@@ -505,6 +505,7 @@ async fn unlink_nudges_remaining_repo() {
                 number: Some(8),
                 url: "https://github.com/acme/web/pull/8".into(),
                 linked_by: PrLinkedBy::Human,
+                project_id: None,
             },
             actor: Actor::Human,
             token: None,

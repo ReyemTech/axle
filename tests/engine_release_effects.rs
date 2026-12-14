@@ -14,10 +14,12 @@ use axle::delivery::engine::model::{
 };
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, ServicePerformer};
 use axle::delivery::engine::registry::ActionHandlers;
-use axle::domain::{DeliveryStage, DeploySource, ReleaseSource, SessionId, TaskEventKind, TaskId};
+use axle::domain::{
+    DeliveryStage, DeploySource, ReleaseSource, SessionId, TaskEventKind, TaskId, TaskStatus,
+};
 use axle::service::delivery::DeliveryService;
-use axle::service::identity::{IdentityInput, IdentityService};
-use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{PrKey, Store};
 use time::Duration;
 use time::OffsetDateTime;
@@ -30,6 +32,9 @@ struct Fx {
     delivery: Arc<DeliveryService>,
     project: axle::domain::Project,
     tasks: Vec<TaskId>,
+    svc: TaskService,
+    owner: Resolved,
+    clock: Arc<TestClock>,
 }
 
 async fn fx(store: Arc<dyn Store>) -> Fx {
@@ -108,6 +113,9 @@ async fn fx(store: Arc<dyn Store>) -> Fx {
         delivery,
         project,
         tasks: ids,
+        svc: tasks,
+        owner,
+        clock,
     }
 }
 
@@ -337,5 +345,94 @@ store_matrix!(
             .await;
         assert!(matches!(got, Performed::Sent(_)), "{got:?}");
         assert_eq!(f.stage(0).await, Some(DeliveryStage::Deployed));
+    }
+);
+
+// A done task's late-linked PR is delivered as usual: its merge, release and deploy move the
+// task's stage, and the task stays done.
+store_matrix!(
+    done_task_late_link_moves_through_stages,
+    |store| async move {
+        let mut f = fx(store).await;
+        let t = f
+            .svc
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.project.id,
+                    title: "done first".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.svc.claim(&f.owner, t.id).await.unwrap();
+        let done = f
+            .svc
+            .complete(&f.owner, t.id, Completion::default())
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        // Linked after it was done: a late link.
+        f.clock.advance(Duration::minutes(1));
+        f.delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/11")
+            .await
+            .unwrap();
+        f.tasks.push(t.id);
+        let status = |f: &Fx| {
+            let store = f.store.clone();
+            async move { store.get_task(t.id).await.unwrap().unwrap().status }
+        };
+        assert_eq!(f.stage(2).await, Some(DeliveryStage::InPr));
+
+        let s = snapshot(11, view(vec![], vec![]));
+        let got = f
+            .perform(
+                2,
+                ActionKind::AdvanceMerged {
+                    sha: Some("merge11".into()),
+                },
+                &s,
+            )
+            .await;
+        assert!(matches!(got, Performed::Sent(_)), "{got:?}");
+        assert_eq!(f.stage(2).await, Some(DeliveryStage::Merged));
+        assert_eq!(status(&f).await, TaskStatus::Done);
+
+        let r1 = release("release:1", "v1", Some(true));
+        let s = snapshot(11, view(vec![r1.clone()], vec![]));
+        let got = f.perform(2, released(r1.clone()), &s).await;
+        assert!(matches!(got, Performed::Sent(_)), "{got:?}");
+        assert_eq!(f.stage(2).await, Some(DeliveryStage::Released));
+        assert_eq!(status(&f).await, TaskStatus::Done);
+
+        let prod = deployment("deployment:9", "production", "merge11");
+        let s = snapshot(11, view(vec![r1], vec![prod]));
+        let got = f
+            .perform(
+                2,
+                ActionKind::AdvanceDeployed {
+                    environment: "production".into(),
+                    deployment: "deployment:9".into(),
+                },
+                &s,
+            )
+            .await;
+        assert!(matches!(got, Performed::Sent(_)), "{got:?}");
+        assert_eq!(f.stage(2).await, Some(DeliveryStage::Deployed));
+        assert_eq!(status(&f).await, TaskStatus::Done);
+        let delivered = f
+            .store
+            .task_events(t.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == TaskEventKind::Delivered)
+            .count();
+        assert_eq!(
+            delivered, 0,
+            "the task was done already: no delivered event"
+        );
     }
 );

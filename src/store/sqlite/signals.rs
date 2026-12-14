@@ -174,7 +174,9 @@ impl SqliteStore {
              AND p.task_id = t.id
               WHERE t.scope_id = ?1 AND t.project_id = ",
             live!(),
-            " AND t.status NOT IN ('done', 'cancelled')
+            " AND t.status <> 'cancelled'
+                AND (t.status <> 'done'
+                     OR (p.state <> 'closed' AND p.linked_at > t.done_at))
                 AND p.merge_commit_sha IS NOT NULL
                 AND substr(lower(p.merge_commit_sha), 1, length(?3)) = ?3
               ORDER BY t.id"

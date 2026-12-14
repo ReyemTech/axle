@@ -2104,6 +2104,7 @@ async fn link_pr(env: &Env, by: &Resolved, task: &Task, n: i64) {
                 number: Some(n),
                 url: format!("https://github.com/reyemtech/axle/pull/{n}"),
                 linked_by: PrLinkedBy::Agent,
+                project_id: None,
             },
             actor: Actor::Agent(by.agent.id, by.session.id),
             token: Some(by.session.token_id),

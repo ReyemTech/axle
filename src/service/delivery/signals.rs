@@ -118,7 +118,8 @@ impl DeliveryService {
         project: &Project,
         signal: Uuid,
     ) -> Result<(SignalOutcome, u32, String), DeliveryError> {
-        let mut matched = self.resolve_refs(project, &s.tasks).await?;
+        let named = self.resolve_refs(project, &s.tasks).await?;
+        let mut matched = named.clone();
         for sha in s.merge_shas.iter().chain(s.sha.as_ref()) {
             let found = self
                 .store
@@ -127,7 +128,11 @@ impl DeliveryService {
             extend_unique(&mut matched, found);
         }
         // A take-over re-applying this signal: the tasks it already moved.
-        extend_unique(&mut matched, self.store.tasks_moved_by(signal).await?);
+        let moved_before = self.store.tasks_moved_by(signal).await?;
+        extend_unique(&mut matched, moved_before.iter().copied());
+        let (matched, held) = self
+            .leave_cross_repo(matched, s.source, &named, &moved_before)
+            .await?;
         // Recorded even when it ships no task: a deploy of it then resolves (to nothing), and
         // a source polling for new versions can tell it has seen this one.
         self.store
@@ -151,7 +156,7 @@ impl DeliveryService {
             }
         }
         let outcome = outcome_of(&matched);
-        let message = release_message(&s.version, !matched.is_empty(), moved);
+        let message = release_message(&s.version, !matched.is_empty(), moved) + &held_note(held);
         Ok((outcome, moved, message))
     }
 
@@ -220,12 +225,17 @@ impl DeliveryService {
             extend_unique(&mut matched, found);
         }
         let named = self.resolve_refs(project, &s.tasks).await?;
-        extend_unique(&mut matched, named);
+        extend_unique(&mut matched, named.iter().copied());
         // A take-over re-applying this signal: the tasks it already moved (some may be done
         // now, which the SHA lookup leaves out).
-        extend_unique(&mut matched, self.store.tasks_moved_by(signal).await?);
-        // A version's tasks may since have closed; only open tasks of the project count, and
-        // those this same signal finished (a take-over re-applying it).
+        let moved_before = self.store.tasks_moved_by(signal).await?;
+        extend_unique(&mut matched, moved_before.iter().copied());
+        let (matched, held) = self
+            .leave_cross_repo(matched, s.source, &named, &moved_before)
+            .await?;
+        // A version's tasks may since have closed; only open tasks of the project count (a
+        // done task still delivering a late-linked PR among them), and those this same signal
+        // finished (a take-over re-applying it).
         let mut open = Vec::new();
         for id in matched {
             let Some(t) = self.store.get_task(id).await? else {
@@ -234,7 +244,17 @@ impl DeliveryService {
             if t.project_id != project.id {
                 continue;
             }
-            let closed = matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled);
+            // A done task with a late link (`store::late_link`) is still delivering its PR.
+            let closed = match t.status {
+                TaskStatus::Cancelled => true,
+                TaskStatus::Done => !self
+                    .store
+                    .task_prs(&[t.id])
+                    .await?
+                    .iter()
+                    .any(|p| crate::store::late_link(&t, p)),
+                _ => false,
+            };
             if !closed || self.moved_by(t.id, signal).await? {
                 open.push(t);
             }
@@ -262,8 +282,39 @@ impl DeliveryService {
             }
         }
         let ids: Vec<TaskId> = open.iter().map(|t| t.id).collect();
-        let message = deploy_message(&s.environment, &s.version, !ids.is_empty(), count, required);
+        let message = deploy_message(&s.environment, &s.version, !ids.is_empty(), count, required)
+            + &held_note(held);
         Ok((outcome_of(&ids), count, message))
+    }
+
+    /// `matched` without the tasks whose open or merged PRs are in more than one repository,
+    /// and how many it left out. Such a task moves to Released or Deployed only on the
+    /// delivery engine's own evidence: the engine sends a GitHub signal naming the task
+    /// (`named`) once every linked PR's own release or deployment shows. Any other signal (a
+    /// generic report, or a GitHub one that only matched a merge SHA) cannot tell which
+    /// repository shipped, so it leaves the task. Tasks this same signal moved already
+    /// (`moved_before`, a take-over re-applying it) are kept.
+    async fn leave_cross_repo(
+        &self,
+        matched: Vec<TaskId>,
+        source: SignalSource,
+        named: &[TaskId],
+        moved_before: &[TaskId],
+    ) -> Result<(Vec<TaskId>, usize), DeliveryError> {
+        let engine = |id: &TaskId| source == SignalSource::Github && named.contains(id);
+        let ask: Vec<TaskId> = matched
+            .iter()
+            .copied()
+            .filter(|id| !engine(id) && !moved_before.contains(id))
+            .collect();
+        if ask.is_empty() {
+            return Ok((matched, 0));
+        }
+        let prs = self.store.task_prs(&ask).await?;
+        let (kept, left): (Vec<TaskId>, Vec<TaskId>) = matched
+            .into_iter()
+            .partition(|id| !ask.contains(id) || !cross_repo(*id, &prs));
+        Ok((kept, left.len()))
     }
 
     /// The project as it is now (a project folded by a merge resolves to the one it moved
@@ -579,6 +630,28 @@ impl DeliveryService {
             .changed(task, TaskEventKind::EnvironmentDeployed)
             .await;
         Ok(())
+    }
+}
+
+/// Whether `task`'s open or merged GitHub PRs in `prs` are in more than one repository.
+fn cross_repo(task: TaskId, prs: &[crate::domain::TaskPr]) -> bool {
+    let mut repos = prs
+        .iter()
+        .filter(|p| p.task_id == task && p.number.is_some())
+        .filter(|p| p.state != crate::domain::PrState::Closed)
+        .map(|p| p.repo.as_str());
+    let Some(first) = repos.next() else {
+        return false;
+    };
+    repos.any(|r| !r.eq_ignore_ascii_case(first))
+}
+
+/// What a result line adds for the tasks `leave_cross_repo` left out.
+fn held_note(held: usize) -> String {
+    match held {
+        0 => String::new(),
+        1 => "; 1 task with PRs in several repositories left to the delivery engine".into(),
+        n => format!("; {n} tasks with PRs in several repositories left to the delivery engine"),
     }
 }
 

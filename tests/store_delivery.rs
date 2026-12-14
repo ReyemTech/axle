@@ -1013,6 +1013,7 @@ fn pr(n: i64, linked_by: PrLinkedBy) -> NewTaskPr {
         number: Some(n),
         url: format!("https://github.com/reyemtech/axle/pull/{n}"),
         linked_by,
+        project_id: None,
     }
 }
 
@@ -1129,11 +1130,11 @@ store_matrix!(link_uniqueness, |store: Arc<dyn Store>| async move {
     assert_eq!(fx.store.task_pr(b.id).await.unwrap(), None);
     assert_eq!(fx.get(b.id).await, b);
 
-    // Done tasks are closed to links; unknown tasks are not found.
-    fx.complete(a.id, T2).await;
+    // Cancelled tasks are closed to links; unknown tasks are not found.
+    fx.svc.cancel(Caller::Human, a.id).await.unwrap();
     assert_eq!(
         fx.link(a.id, 14).await,
-        LinkOutcome::Closed(TaskStatus::Done)
+        LinkOutcome::Closed(TaskStatus::Cancelled)
     );
     assert_eq!(fx.link(TaskId::new(), 15).await, LinkOutcome::NotFound);
 });
@@ -1768,6 +1769,149 @@ store_matrix_raw!(
         let p = fx.get(parent.id).await;
         assert_eq!(p.status, TaskStatus::Done);
         assert_eq!(p.done_at, Some(T3));
+    }
+);
+
+// A done parent that inherited a stage past its project's last one from a child in another
+// project still follows a late link of its own: its own PR has not merged.
+// An active task already at its project's last stage stays followed, as
+// `delivery_in_flight` keeps it, past the settled window: its PR's repository (here another
+// project's) is still read for CI and reviews.
+store_matrix!(active_task_at_last_stage_stays_followed, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[InPr]).await;
+    let other = fx
+        .store
+        .upsert_project("github.com/reyemtech/other", "other", T0)
+        .await
+        .unwrap();
+    let task = fx.claimed("work", None).await;
+    let mut req = fx.link_req(task.id, 70);
+    req.pr.repo = "reyemtech/other".into();
+    req.pr.url = "https://github.com/reyemtech/other/pull/70".into();
+    req.pr.project_id = Some(other.id);
+    assert!(matches!(
+        store.link_pr(&req).await.unwrap(),
+        LinkOutcome::Linked { .. }
+    ));
+    let t = fx.get(task.id).await;
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(t.delivery_stage, Some(InPr), "at its last stage at once");
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.task.id == task.id),
+        "the active task is in flight"
+    );
+    assert!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap()
+            .contains(&(other.id, "reyemtech/other".to_string())),
+        "its PR's repository stays followed past the settled window"
+    );
+});
+
+store_matrix_raw!(
+    late_link_followed_past_inherited_stage,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store.clone()).await;
+        fx.stages(&[InPr, Merged]).await;
+        let other = fx
+            .store
+            .upsert_project("github.com/reyemtech/other", "other", T0)
+            .await
+            .unwrap();
+        settings(&*fx.store, &other, &DeliveryStage::ALL, T0).await;
+        let parent = fx.claimed("parent", None).await;
+        let child = fx.claimed("child", Some(parent.id)).await;
+        fx.link(child.id, 60).await;
+        raw.execute(&format!(
+            "UPDATE tasks SET project_id = '{}' WHERE id = '{}'",
+            other.id, child.id
+        ))
+        .await;
+        fx.complete(child.id, T1).await;
+        set_stage(&raw, child.id, Released).await;
+        fx.complete(parent.id, T2).await;
+        fx.deliver(child.id, T3).await;
+        let p = fx.get(parent.id).await;
+        assert_eq!(p.status, TaskStatus::Done);
+        assert!(p.delivery_stage >= Some(Merged), "{:?}", p.delivery_stage);
+
+        let late = T3 + time::Duration::minutes(5);
+        let mut req = fx.link_req(parent.id, 61);
+        req.now = late;
+        assert!(matches!(
+            store.link_pr(&req).await.unwrap(),
+            LinkOutcome::Linked { .. }
+        ));
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.task.id == parent.id && f.pr.number == Some(61)),
+            "the late link is in flight"
+        );
+        assert!(
+            store
+                .followed_pr_repos(late + time::Duration::hours(1))
+                .await
+                .unwrap()
+                .contains(&(fx.project.id, "reyemtech/axle".to_string())),
+            "its repository is read past the settled window"
+        );
+        let row = store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.task.id == parent.id)
+            .unwrap();
+        assert_eq!(
+            row.task.delivery_stage,
+            Some(InPr),
+            "followed from its own stage"
+        );
+
+        // Its merge is recorded although the stage it shows is already past Merged.
+        let shown = p.delivery_stage;
+        let merged = fx
+            .advance(parent.id, Merged, late + time::Duration::minutes(5))
+            .await
+            .expect("the late link's merge moves the done parent");
+        assert_eq!(merged.task.status, TaskStatus::Done);
+        assert_eq!(
+            merged.task.delivery_stage, shown,
+            "the shown stage never moves back"
+        );
+        assert!(
+            store
+                .task_stages(parent.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.stage == Merged)
+        );
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .all(|f| f.task.id != parent.id),
+            "at its own last stage it is no longer in flight"
+        );
     }
 );
 
@@ -2499,18 +2643,18 @@ store_matrix!(agent_link_permissions, |store: Arc<dyn Store>| async move {
         PrLinkedBy::Human
     );
 
-    // A done task is closed.
-    let finished = dx.fx.claimed("finished", None).await;
-    dx.fx.complete(finished.id, T1).await;
+    // A cancelled task is closed.
+    let dropped = dx.fx.claimed("dropped", None).await;
+    dx.fx.svc.cancel(Caller::Human, dropped.id).await.unwrap();
     let err = dx
         .svc
-        .link_pr(Caller::Agent(&dx.fx.owner), finished.id, &pr_url(7))
+        .link_pr(Caller::Agent(&dx.fx.owner), dropped.id, &pr_url(10))
         .await
         .unwrap_err();
     assert!(
         matches!(
             err,
-            DeliveryError::Task(TaskError::Closed(TaskStatus::Done))
+            DeliveryError::Task(TaskError::Closed(TaskStatus::Cancelled))
         ),
         "{err}"
     );
@@ -2526,12 +2670,22 @@ store_matrix_raw!(
 
         let err = dx
             .svc
-            .link_pr(me, first.id, "https://github.com/other/repo/pull/1")
+            .link_pr(me, first.id, "https://github.com/reyemtech/axle/issues/1")
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "pr must be a pull request in github.com/reyemtech/axle"
+        );
+        let err = dx
+            .svc
+            .link_pr(me, first.id, "https://github.com/other/repo/pull/1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "github.com/other/repo isn't an Axle project yet: register it (Projects in the UI, \
+             or the GitHub App sync), then link again"
         );
 
         dx.svc.link_pr(me, first.id, &pr_url(7)).await.unwrap();
@@ -3394,4 +3548,481 @@ store_matrix!(auto_parent_with_own_pr_goes_delivering, |store: Arc<
     // Its PR merging finishes it.
     fx.deliver(p, T3).await;
     assert_eq!(fx.get(p).await.status, TaskStatus::Done);
+});
+
+// A done task takes a late link while its own PR has not merged; the task stays done. A
+// merged one and a cancelled one refuse.
+store_matrix_raw!(
+    link_refusal_on_done_task,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let fx = Fx::new(store).await;
+
+        // Done, no stage yet: linked, stage in_pr, still done.
+        let bare = fx.claimed("bare", None).await;
+        fx.complete(bare.id, T0).await;
+        let LinkOutcome::Linked { task, .. } = fx.link(bare.id, 21).await else {
+            panic!("a done task without a stage takes a link");
+        };
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.delivery_stage, Some(DeliveryStage::InPr));
+        assert!(task.done_at.is_some());
+        assert!(fx.kinds(bare.id).await.contains(&TaskEventKind::PrLinked));
+        assert!(matches!(
+            fx.link(bare.id, 21).await,
+            LinkOutcome::Unchanged(_)
+        ));
+
+        // Done at in_pr: another PR joins the stack.
+        let in_pr = fx.claimed("in pr", None).await;
+        assert!(matches!(
+            fx.link(in_pr.id, 22).await,
+            LinkOutcome::Linked { .. }
+        ));
+        fx.complete(in_pr.id, T0).await;
+        assert_eq!(fx.get(in_pr.id).await.status, TaskStatus::Done);
+        let LinkOutcome::Linked { task, of, .. } = fx.link(in_pr.id, 23).await else {
+            panic!("a done task at in_pr takes a link");
+        };
+        assert_eq!((task.status, of), (TaskStatus::Done, 2));
+
+        // Done at merged: refused.
+        let merged = fx.claimed("merged", None).await;
+        assert!(matches!(
+            fx.link(merged.id, 24).await,
+            LinkOutcome::Linked { .. }
+        ));
+        fx.complete(merged.id, T0).await;
+        reach_stage(&raw, merged.id, DeliveryStage::Merged).await;
+        assert_eq!(
+            fx.link(merged.id, 25).await,
+            LinkOutcome::AlreadyMerged { number: Some(24) }
+        );
+
+        // Cancelled: refused.
+        let dropped = fx.claimed("dropped", None).await;
+        fx.svc.cancel(Caller::Human, dropped.id).await.unwrap();
+        assert_eq!(
+            fx.link(dropped.id, 26).await,
+            LinkOutcome::Closed(TaskStatus::Cancelled)
+        );
+    }
+);
+
+impl Dx {
+    /// A registered GitHub project for `repo` (`owner/name`).
+    async fn registered(&self, repo: &str) -> Project {
+        self.fx
+            .store
+            .upsert_project(&format!("github.com/{repo}"), repo, T0)
+            .await
+            .unwrap()
+    }
+
+    async fn projects_added(&self, task: TaskId) -> usize {
+        self.fx
+            .kinds(task)
+            .await
+            .into_iter()
+            .filter(|k| *k == TaskEventKind::ProjectsAdded)
+            .count()
+    }
+
+    async fn pr_project(&self, task: TaskId, url: &str) -> axle::domain::ProjectId {
+        let prs = self.fx.store.task_prs(&[task]).await.unwrap();
+        prs.iter().find(|p| p.url == url).unwrap().project_id
+    }
+}
+
+// A PR in a participating project's repo links and is stored under that project; nothing
+// is added.
+store_matrix!(link_through_participating_project, |store: Arc<
+    dyn Store,
+>| async move {
+    let dx = Dx::new(store).await;
+    let other = dx.registered("acme/other").await;
+    let task = dx.fx.claimed("work", None).await;
+    dx.fx
+        .svc
+        .add_projects(Caller::Human, task.id, &[other.id])
+        .await
+        .unwrap();
+    assert_eq!(dx.projects_added(task.id).await, 1);
+    dx.svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            task.id,
+            "https://github.com/Acme/Other/pull/3",
+        )
+        .await
+        .unwrap();
+    let url = "https://github.com/acme/other/pull/3";
+    assert_eq!(dx.pr_project(task.id, url).await, other.id);
+    let pr = dx.fx.store.task_pr(task.id).await.unwrap().unwrap();
+    assert_eq!(pr.repo, "acme/other");
+    assert_eq!(dx.projects_added(task.id).await, 1);
+    // The task's own repo still links under its own project.
+    dx.svc
+        .link_pr(Caller::Agent(&dx.fx.owner), task.id, &pr_url(4))
+        .await
+        .unwrap();
+    assert_eq!(dx.pr_project(task.id, &pr_url(4)).await, dx.fx.project.id);
+});
+
+// A PR in a registered project's repo that does not take part yet adds that project (with
+// its event and thread note) and links.
+store_matrix!(
+    link_adds_registered_project,
+    |store: Arc<dyn Store>| async move {
+        let dx = Dx::new(store).await;
+        let saas = dx.registered("hivepipe/saas").await;
+        let task = dx.fx.claimed("work", None).await;
+        let linked = dx
+            .svc
+            .link_pr(
+                Caller::Agent(&dx.fx.owner),
+                task.id,
+                "https://github.com/HivePipe/saas/pull/1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dx.fx.store.task_projects(task.id).await.unwrap(),
+            vec![saas.id]
+        );
+        assert_eq!(
+            linked,
+            dx.fx.get(task.id).await,
+            "the task as both writes left it"
+        );
+        let added = dx
+            .fx
+            .store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == TaskEventKind::ProjectsAdded)
+            .expect("projects_added recorded");
+        assert_eq!(
+            added.actor,
+            Actor::Agent(dx.fx.owner.agent.id, dx.fx.owner.session.id)
+        );
+        assert_eq!(
+            dx.pr_project(task.id, "https://github.com/hivepipe/saas/pull/1")
+                .await,
+            saas.id
+        );
+        // Linking again adds nothing more.
+        dx.svc
+            .link_pr(
+                Caller::Agent(&dx.fx.owner),
+                task.id,
+                "https://github.com/hivepipe/saas/pull/1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(dx.projects_added(task.id).await, 1);
+    }
+);
+
+// A repo whose only project has a key with more path (a monorepo folder) is registered.
+store_matrix!(link_adds_monorepo_folder_project, |store: Arc<
+    dyn Store,
+>| async move {
+    let dx = Dx::new(store).await;
+    let web = dx.registered("acme/mono/web").await;
+    let task = dx.fx.claimed("work", None).await;
+    dx.svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            task.id,
+            "https://github.com/acme/mono/pull/8",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dx.fx.store.task_projects(task.id).await.unwrap(),
+        vec![web.id]
+    );
+});
+
+// A repo no project has is refused with its own message, and nothing is written.
+store_matrix!(link_unregistered_repo, |store: Arc<dyn Store>| async move {
+    let dx = Dx::new(store).await;
+    let task = dx.fx.claimed("work", None).await;
+    let err = dx
+        .svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            task.id,
+            "https://github.com/HivePipe/saas/pull/1",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "github.com/hivepipe/saas isn't an Axle project yet: register it (Projects in the UI, \
+         or the GitHub App sync), then link again"
+    );
+    assert!(dx.fx.store.task_pr(task.id).await.unwrap().is_none());
+    assert!(dx.fx.store.task_projects(task.id).await.unwrap().is_empty());
+});
+
+// A subtask links through its top-level task's projects, and a new project is added to the
+// top-level task, never to the subtask.
+store_matrix!(subtask_links_through_parent_projects, |store: Arc<
+    dyn Store,
+>| async move {
+    let dx = Dx::new(store).await;
+    let other = dx.registered("acme/other").await;
+    let third = dx.registered("acme/third").await;
+    let parent = dx.fx.claimed("parent", None).await;
+    dx.fx
+        .svc
+        .add_projects(Caller::Human, parent.id, &[other.id])
+        .await
+        .unwrap();
+    let child = dx.fx.claimed("child", Some(parent.id)).await;
+    let mid = dx.fx.claimed("mid", Some(child.id)).await;
+    dx.svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            mid.id,
+            "https://github.com/acme/other/pull/5",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dx.pr_project(mid.id, "https://github.com/acme/other/pull/5")
+            .await,
+        other.id
+    );
+    assert_eq!(dx.projects_added(parent.id).await, 1);
+    dx.svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            mid.id,
+            "https://github.com/acme/third/pull/6",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dx.fx.store.task_projects(parent.id).await.unwrap().len(),
+        2,
+        "the new project joins the top-level task"
+    );
+    assert!(
+        dx.fx
+            .store
+            .task_projects(parent.id)
+            .await
+            .unwrap()
+            .contains(&third.id)
+    );
+    assert!(dx.fx.store.task_projects(mid.id).await.unwrap().is_empty());
+    assert!(
+        dx.fx
+            .store
+            .task_projects(child.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(dx.projects_added(parent.id).await, 2);
+});
+
+// The hivepipe case: a done task links its PR in another registered repo late; it stays
+// done, the project is added, and the PR can be unlinked again. A cancelled task refuses.
+store_matrix!(done_task_links_late, |store: Arc<dyn Store>| async move {
+    let dx = Dx::new(store).await;
+    let saas = dx.registered("hivepipe/saas").await;
+    let task = dx.fx.claimed("work", None).await;
+    dx.fx.complete(task.id, T0).await;
+    let me = Caller::Agent(&dx.fx.owner);
+    let url = "https://github.com/HivePipe/saas/pull/1";
+    let linked = dx.svc.link_pr(me, task.id, url).await.unwrap();
+    assert_eq!(linked.status, TaskStatus::Done);
+    assert_eq!(linked.delivery_stage, Some(DeliveryStage::InPr));
+    assert_eq!(
+        dx.fx.store.task_projects(task.id).await.unwrap(),
+        vec![saas.id]
+    );
+    assert_eq!(dx.projects_added(task.id).await, 1);
+
+    let req = dx.svc.prepare_unlink(me, task.id, url).await.unwrap();
+    let after = dx.svc.unlink_prepared(&req).await.unwrap();
+    assert_eq!(after.status, TaskStatus::Done);
+    assert!(dx.fx.store.task_pr(task.id).await.unwrap().is_none());
+
+    let dropped = dx.fx.claimed("dropped", None).await;
+    dx.fx.svc.cancel(Caller::Human, dropped.id).await.unwrap();
+    let err = dx.svc.link_pr(me, dropped.id, url).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DeliveryError::Task(TaskError::Closed(TaskStatus::Cancelled))
+        ),
+        "{err}"
+    );
+});
+
+// A late link keeps the done task in delivery: its PR's stages move it forward to the last
+// enabled stage, the task stays done, and the PR stays followed (in flight) until then.
+store_matrix!(done_task_late_link_advances_stages, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+    ])
+    .await;
+    let task = fx.claimed("work", None).await;
+    let (done, target) = fx.complete(task.id, T0).await;
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(matches!(target, CompletionTarget::Done));
+    // Done without a PR: no stage moves it.
+    assert!(
+        fx.advance(task.id, DeliveryStage::Merged, T1)
+            .await
+            .is_none()
+    );
+    assert!(store.delivery_in_flight().await.unwrap().is_empty());
+
+    assert!(matches!(
+        fx.link(task.id, 7).await,
+        LinkOutcome::Linked { .. }
+    ));
+    let in_flight = |rows: Vec<axle::store::InFlight>| {
+        rows.iter()
+            .filter(|f| f.task.id == task.id)
+            .map(|f| f.pr.number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        in_flight(store.delivery_in_flight().await.unwrap()),
+        vec![Some(7)],
+        "the late link is followed while the task is done"
+    );
+    let followed = vec![(fx.project.id, "reyemtech/axle".to_string())];
+    assert_eq!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap(),
+        followed,
+        "its repository is read past the settled window"
+    );
+
+    // A release or deploy naming the late link's merge commit finds the done task.
+    store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number: 7,
+                state: axle::domain::PrState::Merged,
+                title: "late".into(),
+                head_ref: "feat/late".into(),
+                head_sha: "h7".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(T2),
+                merge_commit_sha: Some("abcdef1234".into()),
+                mergeable: None,
+            },
+            T2,
+        )
+        .await
+        .unwrap()
+        .expect("the late link's row");
+    assert_eq!(
+        store
+            .tasks_by_merge_sha(fx.project.id, "abcdef1")
+            .await
+            .unwrap(),
+        vec![task.id]
+    );
+    let merged = fx
+        .advance(task.id, DeliveryStage::Merged, T2)
+        .await
+        .expect("a late link moves the done task's stage");
+    assert!(!merged.delivered);
+    assert_eq!(merged.task.status, TaskStatus::Done);
+    assert_eq!(merged.task.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(merged.task.done_at, done.done_at, "done_at is kept");
+    assert_eq!(
+        in_flight(store.delivery_in_flight().await.unwrap()),
+        vec![Some(7)],
+        "still followed until the last stage"
+    );
+
+    let released = fx
+        .advance(task.id, DeliveryStage::Released, T3)
+        .await
+        .expect("released");
+    assert!(!released.delivered);
+    assert_eq!(released.task.status, TaskStatus::Done);
+    assert_eq!(released.task.delivery_stage, Some(DeliveryStage::Released));
+    assert!(
+        in_flight(store.delivery_in_flight().await.unwrap()).is_empty(),
+        "at the last stage it is no longer in flight"
+    );
+    assert_eq!(
+        store.followed_pr_repos(T3).await.unwrap(),
+        followed,
+        "settled: read a while longer"
+    );
+    assert!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "then no longer"
+    );
+    let events = store.task_events(task.id).await.unwrap();
+    assert!(delivered_notes(&events).is_empty(), "no delivered event");
+    let reached = events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::StageReached)
+        .count();
+    assert_eq!(reached, 2);
+    let stored = store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, TaskStatus::Done);
+
+    // A cancelled task never moves, linked or not.
+    let dropped = fx.claimed("dropped", None).await;
+    fx.link(dropped.id, 8).await;
+    fx.svc.cancel(Caller::Human, dropped.id).await.unwrap();
+    assert!(
+        fx.advance(dropped.id, DeliveryStage::Merged, T3)
+            .await
+            .is_none()
+    );
+});
+
+// A done task whose PR was linked before it was done (Mark done skipped its stages) is not
+// moved or followed: only a late link is.
+store_matrix!(done_task_early_link_not_followed, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let task = fx.delivering("work", None, 9).await;
+    fx.deliver(task.id, T2).await;
+    assert!(
+        fx.advance(task.id, DeliveryStage::Merged, T3)
+            .await
+            .is_none()
+    );
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .all(|f| f.task.id != task.id)
+    );
 });

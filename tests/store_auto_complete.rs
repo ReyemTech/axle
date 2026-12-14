@@ -86,6 +86,7 @@ impl Fx {
                     number: Some(12),
                     url: "https://github.com/reyemtech/axle/pull/12".into(),
                     linked_by: PrLinkedBy::Agent,
+                    project_id: None,
                 },
                 actor: Actor::Agent(self.owner.agent.id, self.owner.session.id),
                 token: Some(self.owner.session.token_id),

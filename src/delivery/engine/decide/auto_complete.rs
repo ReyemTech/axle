@@ -455,9 +455,10 @@ pub fn stack_landing(
     stack: &[StackMember],
 ) -> Option<Landed> {
     let own = landing_commit(s, parents).ok()?;
+    // A commit names a landing within its repository: a task may link PRs of several.
     let others = stack
         .iter()
-        .filter(|m| !m.is(s))
+        .filter(|m| !m.is(s) && m.repo.eq_ignore_ascii_case(&s.repo.path))
         .filter_map(|m| m.snapshot.as_ref().map(|p| (m, p)))
         .filter(|(_, p)| p.change.state == CrState::Merged)
         .filter_map(|(m, p)| landing_commit(p, &m.parents).ok());

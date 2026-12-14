@@ -71,7 +71,7 @@ impl DeliveryService {
             .task_prs(&[task.id])
             .await?
             .iter()
-            .find(|p| p.number == Some(number))
+            .find(|p| p.number == Some(number) && p.repo.eq_ignore_ascii_case(&s.repo))
             .map(place)
             .unwrap_or_default();
         let base = defuse(&s.base_ref.replace('`', ""));
@@ -80,7 +80,7 @@ impl DeliveryService {
             .task_prs(&[task.id])
             .await?
             .into_iter()
-            .find(|pr| pr.number == Some(number));
+            .find(|pr| pr.number == Some(number) && pr.repo.eq_ignore_ascii_case(&s.repo));
         let stack_parent = if let Some(current) = current_pr {
             let in_task = self
                 .store
@@ -89,6 +89,7 @@ impl DeliveryService {
                 .into_iter()
                 .find(|pr| {
                     pr.state == PrState::Open
+                        && pr.repo.eq_ignore_ascii_case(&s.repo)
                         && pr.number != Some(number)
                         && pr.head_ref.as_deref() == Some(s.base_ref.as_str())
                 });
@@ -99,7 +100,11 @@ impl DeliveryService {
                     .task_prs(&[parent_task])
                     .await?
                     .into_iter()
-                    .find(|pr| pr.number == Some(parent_number) && pr.state == PrState::Open)
+                    .find(|pr| {
+                        pr.number == Some(parent_number)
+                            && pr.repo.eq_ignore_ascii_case(&s.repo)
+                            && pr.state == PrState::Open
+                    })
             } else {
                 None
             }
@@ -208,7 +213,7 @@ impl DeliveryService {
                      then `git push --force-with-lease`. Your parent PR is still \
                      open; never rebase this branch onto `main` until it merges. CI does not run \
                      checks on a conflicting PR, and Axle does not auto-complete it.",
-                    current_pr_position(self, task.id, number).await?,
+                    current_pr_position(self, task.id, &s.repo, number).await?,
                     current_pr_count(self, task.id).await?,
                 ),
             )
@@ -236,6 +241,7 @@ impl DeliveryService {
 async fn current_pr_position(
     service: &DeliveryService,
     task: crate::domain::TaskId,
+    repo: &str,
     number: i64,
 ) -> Result<u32, DeliveryError> {
     Ok(service
@@ -243,7 +249,7 @@ async fn current_pr_position(
         .task_prs(&[task])
         .await?
         .into_iter()
-        .find(|pr| pr.number == Some(number))
+        .find(|pr| pr.number == Some(number) && pr.repo.eq_ignore_ascii_case(repo))
         .map_or(1, |pr| pr.position))
 }
 

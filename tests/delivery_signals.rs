@@ -908,3 +908,118 @@ store_matrix!(
         assert_eq!(payload["stage"], "released");
     }
 );
+
+// A task with PRs in two repositories moves only on the delivery engine's own evidence (a
+// GitHub signal naming it, sent once every repository shipped): a generic report cannot
+// tell which repository it shipped, so it leaves the task, and a single-repository task in
+// the same report moves as before.
+store_matrix!(
+    generic_signals_leave_a_cross_repository_task,
+    |store: Arc<dyn Store>| async move {
+        let f = Fx::new(store, "github.com/acme/web", ALL).await;
+        f.store
+            .upsert_project("github.com/acme/api", "api", T1)
+            .await
+            .unwrap();
+        let both = f.delivering(1).await;
+        f.delivery
+            .link_pr(Caller::Human, both.id, "https://github.com/acme/api/pull/9")
+            .await
+            .unwrap();
+        f.store
+            .advance_stage(&StageMove {
+                task: both.id,
+                to: DeliveryStage::Merged,
+                implied: vec![],
+                signal_id: None,
+                detail: None,
+                actor: Actor::Human,
+                token: None,
+                now: T1,
+                unblock: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let single = f
+            .merged(2, "bbbbbbbb00000000000000000000000000000000")
+            .await;
+        let mut r = f.release("v1");
+        r.tasks = vec![TaskRef::Id(both.id), TaskRef::Id(single.id)];
+        let res = f.delivery.apply_release(r).await.unwrap();
+        assert_eq!(
+            res.message,
+            "released v1: 1 tasks moved to Released; 1 task with PRs in several \
+             repositories left to the delivery engine"
+        );
+        assert_eq!(
+            f.get(&both).await.delivery_stage,
+            Some(DeliveryStage::Merged)
+        );
+        assert_eq!(
+            f.get(&single).await.delivery_stage,
+            Some(DeliveryStage::Released)
+        );
+        // Not recorded with the version either, so a deploy naming it leaves the task too.
+        let v = f
+            .store
+            .get_version(f.project.id, "v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.task_ids, vec![single.id]);
+        f.store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: "acme/web".into(),
+                    number: 1,
+                    state: PrState::Merged,
+                    title: "t".into(),
+                    head_ref: "feat/a".into(),
+                    head_sha: "aa11".into(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: Some(T1),
+                    merge_commit_sha: Some(SHA.into()),
+                    mergeable: None,
+                },
+                T1,
+            )
+            .await
+            .unwrap();
+        // A merge SHA match alone, even from GitHub, does not name the task.
+        let mut by_sha = f.release("v1.1");
+        by_sha.sha = Some(SHA[..7].into());
+        by_sha.source = SignalSource::Github;
+        f.delivery.apply_release(by_sha).await.unwrap();
+        assert_eq!(
+            f.get(&both).await.delivery_stage,
+            Some(DeliveryStage::Merged)
+        );
+        let mut d = f.deploy("production", SHA);
+        d.tasks = vec![TaskRef::Id(both.id)];
+        f.delivery.apply_deploy(d).await.unwrap();
+        assert_eq!(
+            f.get(&both).await.delivery_stage,
+            Some(DeliveryStage::Merged)
+        );
+        // The engine's own signal names the task: it moves.
+        let mut engine = f.release("v2");
+        engine.tasks = vec![TaskRef::Id(both.id)];
+        engine.source = SignalSource::Github;
+        let res = f.delivery.apply_release(engine).await.unwrap();
+        assert_eq!(res.message, "released v2: 1 tasks moved to Released");
+        assert_eq!(
+            f.get(&both).await.delivery_stage,
+            Some(DeliveryStage::Released)
+        );
+        let mut d = f.deploy("production", "v2");
+        d.source = SignalSource::Github;
+        d.tasks = vec![TaskRef::Id(both.id)];
+        f.delivery.apply_deploy(d).await.unwrap();
+        assert_eq!(
+            f.get(&both).await.delivery_stage,
+            Some(DeliveryStage::Deployed)
+        );
+    }
+);

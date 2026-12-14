@@ -101,6 +101,7 @@ impl Fx {
                     number: Some(n),
                     url: format!("https://github.com/reyemtech/axle/pull/{n}"),
                     linked_by: PrLinkedBy::Agent,
+                    project_id: None,
                 },
                 actor: Actor::Agent(self.owner.agent.id, self.owner.session.id),
                 token: Some(self.owner.session.token_id),

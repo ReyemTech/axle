@@ -92,6 +92,7 @@ store_matrix!(
                     number: Some(7),
                     url: "https://github.com/acme/charlie/pull/7".into(),
                     linked_by: PrLinkedBy::Human,
+                    project_id: None,
                 },
                 actor: Actor::Human,
                 token: None,

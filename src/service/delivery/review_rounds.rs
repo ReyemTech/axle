@@ -155,6 +155,7 @@ impl DeliveryService {
         };
         let claim = ReviewMarkWrite {
             task: task.id,
+            repo: pr.repo.clone(),
             number,
             mark: ReviewMark::Request {
                 head: head.to_string(),
@@ -172,6 +173,7 @@ impl DeliveryService {
             self.store
                 .mark_review(&ReviewMarkWrite {
                     task: task.id,
+                    repo: pr.repo.clone(),
                     number,
                     mark: ReviewMark::Unrequest {
                         head: head.to_string(),
@@ -207,6 +209,7 @@ impl DeliveryService {
         };
         let claim = ReviewMarkWrite {
             task: task.id,
+            repo: pr.repo.clone(),
             number,
             mark: ReviewMark::Rerequest {
                 head: head.to_string(),
@@ -313,6 +316,7 @@ impl DeliveryService {
             .store
             .mark_review(&ReviewMarkWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
                 number,
                 mark: ReviewMark::CapReached,
                 note: None,
@@ -361,6 +365,7 @@ impl DeliveryService {
             .store
             .mark_review(&ReviewMarkWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
                 number,
                 mark: ReviewMark::CapNoted,
                 note: None,
@@ -378,6 +383,7 @@ impl DeliveryService {
                 self.store
                     .mark_review(&ReviewMarkWrite {
                         task: task.id,
+                        repo: pr.repo.clone(),
                         number,
                         mark: ReviewMark::CapUnnoted,
                         note: None,
@@ -444,6 +450,7 @@ impl DeliveryService {
             .store
             .mark_review(&ReviewMarkWrite {
                 task: task.id,
+                repo: pr.repo.clone(),
                 number,
                 mark: ReviewMark::Wanted {
                     head: head.to_string(),

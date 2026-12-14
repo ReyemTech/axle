@@ -1773,6 +1773,15 @@ impl Store for PausingStore {
         self.inner.delivery_settled(since).await
     }
 
+    async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(axle::domain::ProjectId, String)>> {
+        self.before("followed_pr_repos").await;
+        self.maybe_fail("followed_pr_repos")?;
+        self.inner.followed_pr_repos(since).await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         self.before("fallback_candidates").await;
         self.inner.fallback_candidates(repo).await

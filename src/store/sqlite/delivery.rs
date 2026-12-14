@@ -15,7 +15,7 @@ use crate::store::{
     CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome, LinkPrRequest,
     LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied, StoreError,
     StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, finished_by,
-    link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
+    late_link, link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
     pr_linked_event, pr_unlinked_event, push_moved, stacks, stage_delivered_event,
     stage_reached_event, stages_delivered_event,
 };
@@ -44,7 +44,7 @@ const DELIVERING_LEAF_FIRST_SQL: &str = "WITH RECURSIVE chain(id, up, depth) AS 
 const UNLINK_SQL: &str = concat!(
     "UPDATE tasks SET delivery_stage = CASE WHEN ?4 THEN NULL ELSE delivery_stage END,
             version = version + 1, updated_at = ?2
-      WHERE scope_id = ?1 AND id = ?3 AND status NOT IN ('done', 'cancelled', 'delivering')
+      WHERE scope_id = ?1 AND id = ?3 AND status NOT IN ('cancelled', 'delivering')
         AND NOT EXISTS (SELECT 1 FROM task_stages s
                          WHERE s.scope_id = ?1 AND s.task_id = tasks.id
                            AND s.stage IN ('merged', 'released', 'deployed'))
@@ -92,7 +92,7 @@ async fn insert_pr(
     )
     .bind(in_scope)
     .bind(task.id.to_string())
-    .bind(task.project_id.to_string())
+    .bind(pr.project_id.unwrap_or(task.project_id).to_string())
     .bind(&pr.repo)
     .bind(pr.number)
     .bind(&pr.url)
@@ -215,17 +215,25 @@ async fn link_locked(
 }
 
 /// `advance_stage`'s forward-only move of a task the parent rule does not drive: writes the
-/// stage and, when `deliver` (a delivering leaf at the last stage), finishes the task.
+/// stage and, when `deliver` (a delivering leaf at the last stage), finishes the task. A done
+/// task (a late link) is not held by its shown stage, which a child in another project can
+/// have carried past its own; the caller's own-stage check keeps it forward only, and the
+/// shown stage never moves back.
 /// Binds: scope, at, id, stage, stage rank, deliver.
 static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE tasks
-            SET delivery_stage = ?4,
+            SET delivery_stage = CASE WHEN {STAGE_RANK_SQL} < ?5 THEN ?4
+                                      ELSE delivery_stage END,
                 status = CASE WHEN ?6 AND status = 'delivering' THEN 'done' ELSE status END,
                 done_at = CASE WHEN ?6 AND status = 'delivering' THEN ?2 ELSE done_at END,
                 version = version + 1, updated_at = ?2
-          WHERE scope_id = ?1 AND id = ?3 AND status NOT IN ('done', 'cancelled')
-            AND {STAGE_RANK_SQL} < ?5
+          WHERE scope_id = ?1 AND id = ?3 AND status <> 'cancelled'
+            AND (status <> 'done' OR EXISTS (
+                 SELECT 1 FROM task_prs p
+                  WHERE p.scope_id = ?1 AND p.task_id = tasks.id AND p.number IS NOT NULL
+                    AND p.state <> 'closed' AND p.linked_at > tasks.done_at))
+            AND (status = 'done' OR {STAGE_RANK_SQL} < ?5)
           RETURNING {}",
         task_cols!()
     )
@@ -274,10 +282,17 @@ async fn advance_locked(
     let Some(task) = task_locked(conn, in_scope, m.task).await? else {
         return Ok(None);
     };
-    // Forward only, against the task's own stage (see `ParentState`).
-    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
-        || own_stage(conn, in_scope, task.id).await? >= Some(m.to)
-    {
+    // Forward only, against the task's own stage (see `ParentState`). A done task moves
+    // only through a late link (`late_link`), and stays done.
+    let closed = match task.status {
+        TaskStatus::Cancelled => true,
+        TaskStatus::Done => !prs_of(conn, in_scope, task.id)
+            .await?
+            .iter()
+            .any(|p| late_link(&task, p)),
+        _ => false,
+    };
+    if closed || own_stage(conn, in_scope, task.id).await? >= Some(m.to) {
         return Ok(None);
     }
     let has_children = !child_states(conn, in_scope, task.id).await?.is_empty();
@@ -315,7 +330,8 @@ async fn advance_locked(
     }
     insert_moved_stage(conn, in_scope, m, m.to).await?;
     let reached = stage_reached_event(m);
-    let delivered = updated.status == TaskStatus::Done;
+    // A done task moved by a late link stays done: no `delivered` event.
+    let delivered = task.status != TaskStatus::Done && updated.status == TaskStatus::Done;
     let mut moved = Vec::new();
     let mut children_complete = if delivered {
         insert_event(conn, in_scope, &reached, m.token).await?;
@@ -355,7 +371,7 @@ async fn advance_locked(
     )
     .await?;
     Ok(Some(StageMoved {
-        delivered: updated.status == TaskStatus::Done,
+        delivered: task.status != TaskStatus::Done && updated.status == TaskStatus::Done,
         children_complete,
         task: updated,
         unblocked,

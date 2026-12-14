@@ -460,7 +460,8 @@ pub trait Store: Send + Sync {
     // ---- delivery: stage moves and signals ----
 
     /// Moves `m.task` forward to `m.to`, in one transaction that locks the task row first. The
-    /// guard: the task is not `done` / `cancelled` and its own stage (its `task_stages`, see
+    /// guard: the task is not `cancelled`, not `done` unless it has a late link (`late_link`;
+    /// it stays `done`), and its own stage (its `task_stages`, see
     /// `ParentState`) is before `m.to`, so two moves racing for one task have one winner. On
     /// match: a task without children gets `delivery_stage = m.to` (the guarded
     /// `UPDATE … WHERE <STAGE_RANK_SQL> < :rank`); a `delivering` task with children keeps
@@ -511,7 +512,8 @@ pub trait Store: Send + Sync {
         limit: u32,
     ) -> StoreResult<Vec<DeliveryVersion>>;
     /// The project's tasks that are not `done` / `cancelled` whose PR's `merge_commit_sha`
-    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id.
+    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id; also a `done` task
+    /// whose matching PR is a late link (`late_link`).
     async fn tasks_by_merge_sha(
         &self,
         project: ProjectId,
@@ -659,7 +661,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// What the delivery engine follows: tasks that are not `done` / `cancelled` with a linked GitHub
     /// PR (a number), in projects with enabled stages, `github_enabled` and a repo, whose
-    /// furthest stage is before the project's last enabled stage. Oldest waiting first:
+    /// furthest stage is before the project's last enabled stage; also each late link
+    /// (`late_link`: linked after the task was done, not closed unmerged) of a `done` task in
+    /// such a project whose stage is before the last enabled stage. Oldest waiting first:
     /// `waiting_since` is the task's newest `task_stages.reached_at` (its `updated_at`
     /// without one).
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
@@ -667,6 +671,13 @@ pub trait Store: Send + Sync {
     /// their project's last stage (never `cancelled`), with `updated_at` at or after `since`.
     /// The delivery engine decides on them a while longer.
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>>;
+    /// The `(project, repo)` of every linked PR `delivery_in_flight` or
+    /// `delivery_settled(since)` would list (the project the PR row names), deduped, in one
+    /// read: what the engine's reconcile reads besides the projects' own repositories.
+    async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, String)>>;
     /// Fallback-match candidates in `repo` (`owner/name`): tasks that are not `done` /
     /// `cancelled`, with or without PRs (a branch match adds to a task's stack), in projects
     /// mapped to `repo` with enabled stages and `github_enabled`. Oldest first.
@@ -1438,8 +1449,10 @@ pub trait Store: Send + Sync {
     /// `paths_declared` event (payload: `paths_payload`, note: `paths_note`), an unchanged one
     /// records nothing. `None` when the session does not hold the task.
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>>;
-    /// The live reservations at `now`, in `project` (the task's home project) or every project:
-    /// one entry per task, source and (for `pr`) PR, ordered by task id. A declared reservation
+    /// The live reservations at `now`, in `project` or every project: one entry per task,
+    /// source and (for `pr`) PR, ordered by task id. A reservation is in its
+    /// `LiveReservation::project_id`: a `pr` one in its PR's repository's project, a declared
+    /// one in the task's. A declared reservation
     /// is live while the task is `planning`, `claimed`, `blocked` or `review`, its lease has not
     /// expired, and it is held by the agent that declared the paths; a `pr` one while its own
     /// PR is linked to the task and open and the task is neither done nor cancelled (its `pr`

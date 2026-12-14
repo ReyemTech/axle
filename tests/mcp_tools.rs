@@ -2641,7 +2641,11 @@ store_matrix!(
         )
         .await;
         assert!(is_error);
-        assert_eq!(text, "pr must be a pull request in github.com/acme/web-app");
+        assert_eq!(
+            text,
+            "github.com/other/repo isn't an Axle project yet: register it (Projects in the UI, \
+         or the GitHub App sync), then link again"
+        );
 
         let updated = ok(
             &client,
@@ -2726,7 +2730,11 @@ store_matrix!(task_update_bad_pr_changes_nothing, |store: Arc<
     )
     .await;
     assert!(is_error);
-    assert_eq!(text, "pr must be a pull request in github.com/acme/web-app");
+    assert_eq!(
+        text,
+        "github.com/other/repo isn't an Axle project yet: register it (Projects in the UI, \
+         or the GitHub App sync), then link again"
+    );
     let got = ok(&client, "task_get", json!({"id": task["id"]})).await;
     assert_eq!(got["task"]["status"], "claimed");
     assert!(

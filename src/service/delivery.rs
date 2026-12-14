@@ -24,7 +24,7 @@ use time::Duration;
 
 use crate::clock::Clock;
 use crate::config::ServerConfig;
-use crate::delivery::links::{PrUrl, parse_pr_url};
+use crate::delivery::links::{PrUrl, RepoRef, is_github_key, parse_any_pr_url, repo_of_key};
 use crate::delivery::stages::{acting_stage, column, implied_between, next_enabled_after};
 use crate::domain::{
     Actor, DeliverySignal, DeliveryStage, PrLinkedBy, Project, ProjectDelivery, ProjectId,
@@ -341,7 +341,7 @@ impl DeliveryService {
     /// Writes a link `prepare_link` made, alone.
     pub async fn link_prepared(&self, req: &LinkPrRequest) -> Result<Task, DeliveryError> {
         let outcome = self.store.link_pr(req).await?;
-        self.linked(outcome, req.pr.number).await
+        self.linked(outcome, req).await
     }
 
     /// `link_pr`'s checks without a write: the store request that links `raw_url`, for a
@@ -358,7 +358,9 @@ impl DeliveryService {
             .get_task(task)
             .await?
             .ok_or(TaskError::NotFound)?;
-        if matches!(current.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        // A done task takes a late link while its PR has not merged (the store checks the
+        // stage); a cancelled one takes none.
+        if current.status == TaskStatus::Cancelled {
             return Err(TaskError::Closed(current.status).into());
         }
         let (linked_by, actor, token) = match by {
@@ -381,8 +383,9 @@ impl DeliveryService {
             .get_project(current.project_id)
             .await?
             .ok_or(TaskError::UnknownProject)?;
-        let pr = match parse_pr_url(raw_url, &project.key).map_err(DeliveryError::BadPrUrl)? {
+        let pr = match parse_any_pr_url(raw_url, &project.key).map_err(DeliveryError::BadPrUrl)? {
             PrUrl::Github { repo, number, url } => NewTaskPr {
+                project_id: Some(self.pr_project(&current, &project, &repo).await?),
                 repo: repo.to_string(),
                 number: Some(i64::from(number)),
                 url,
@@ -393,6 +396,7 @@ impl DeliveryService {
                 number: None,
                 url,
                 linked_by,
+                project_id: None,
             },
         };
         Ok(LinkPrRequest {
@@ -404,8 +408,118 @@ impl DeliveryService {
         })
     }
 
+    /// The project whose repository holds a GitHub PR the task may link: the task's own
+    /// project, else one of the projects taking part in it (its own, or its top-level
+    /// task's for a subtask), else the registered project of that repository, which
+    /// `linked` then adds to the top-level task. A repository no project has is refused.
+    async fn pr_project(
+        &self,
+        task: &Task,
+        project: &Project,
+        repo: &RepoRef,
+    ) -> Result<ProjectId, DeliveryError> {
+        let holds =
+            |p: &Project| is_github_key(&p.key) && repo_of_key(&p.key).as_ref() == Some(repo);
+        if holds(project) {
+            return Ok(project.id);
+        }
+        let top = self.top_level(task).await?;
+        let mut candidates = vec![top.project_id];
+        candidates.extend(self.store.task_projects(top.id).await?);
+        for id in candidates {
+            if id == project.id {
+                continue;
+            }
+            if let Some(p) = self.store.get_project(id).await?
+                && holds(&p)
+            {
+                return Ok(p.id);
+            }
+        }
+        // The repository's own key first, else a project whose key has more path
+        // (`github.com/acme/mono/web` for `acme/mono`), the oldest of them.
+        let registered = match self
+            .store
+            .get_project_by_key(&format!("github.com/{repo}"))
+            .await?
+        {
+            Some(p) => Some(p),
+            None => self
+                .store
+                .list_projects()
+                .await?
+                .into_iter()
+                .filter(|p| holds(p))
+                .min_by_key(|p| (p.created_at, p.id)),
+        };
+        match registered {
+            Some(p) => Ok(p.id),
+            None => Err(DeliveryError::BadPrUrl(format!(
+                "github.com/{repo} isn't an Axle project yet: register it (Projects in the UI, \
+                 or the GitHub App sync), then link again"
+            ))),
+        }
+    }
+
+    /// The task's top-level ancestor (the task itself when it has no parent).
+    async fn top_level(&self, task: &Task) -> Result<Task, DeliveryError> {
+        let mut top = task.clone();
+        // Bounded: a parent chain is acyclic, the bound only guards a corrupt store.
+        for _ in 0..64 {
+            let Some(parent) = top.parent_id else {
+                return Ok(top);
+            };
+            top = self
+                .store
+                .get_task(parent)
+                .await?
+                .ok_or(TaskError::NotFound)?;
+        }
+        Err(StoreError::Corrupt(format!("task {} has a parent cycle", task.id)).into())
+    }
+
+    /// After a link of a PR in another project's repository: that project takes part in
+    /// the top-level task from now on (append-only; the store skips a project already
+    /// listed, and the top-level task's own). Returns the top-level task when it changed.
+    async fn take_part(
+        &self,
+        task: &Task,
+        req: &LinkPrRequest,
+    ) -> Result<Option<Task>, DeliveryError> {
+        let Some(project) = req.pr.project_id.filter(|p| *p != task.project_id) else {
+            return Ok(None);
+        };
+        let top = self.top_level(task).await?;
+        if top.project_id == project {
+            return Ok(None);
+        }
+        let projects = [project];
+        // Who may link was checked; the link stands for the addition, so the store checks no
+        // editor, and a done task (a late link) takes the project too.
+        let add = crate::service::tasks::add_projects_request(
+            &top,
+            &projects,
+            (req.actor, None, req.token),
+            self.clock.now(),
+            true,
+        );
+        let Some(done) = self.store.add_task_projects(&add).await? else {
+            return Ok(None);
+        };
+        if done.added.is_empty() {
+            return Ok(None);
+        }
+        let notifier = self.notifier();
+        notifier
+            .changed(&done.task, TaskEventKind::ProjectsAdded)
+            .await;
+        notifier.message_created(&add.note).await;
+        Ok(Some(done.task))
+    }
+
     /// `task_update { unlink_pr }`'s checks without a write (as `prepare_link`: the task is
-    /// open, the caller is its creator or owner, the URL is a PR of the project's repo), and
+    /// not cancelled, the caller is its creator or owner, the URL is a PR the task may
+    /// link), and
     /// the task holds that PR (`NotLinked` otherwise). The request names the PR to remove.
     pub async fn prepare_unlink(
         &self,
@@ -427,21 +541,30 @@ impl DeliveryService {
             .await
     }
 
-    /// Announces a link the store made (`number` is the linked PR's) and turns a refusal
-    /// into its error.
+    /// Announces a link the store made for `req` and turns a refusal into its error. A PR
+    /// in another project's repository makes that project take part in the top-level task
+    /// (also when the link was already there, so a retry completes an addition that failed).
     pub async fn linked(
         &self,
         outcome: LinkOutcome,
-        number: Option<i64>,
+        req: &LinkPrRequest,
     ) -> Result<Task, DeliveryError> {
-        let notifier = self.notifier();
         match outcome {
             LinkOutcome::Linked { task: t, .. } => {
-                notifier.changed(&t, TaskEventKind::PrLinked).await;
-                Ok(t)
+                self.notifier().changed(&t, TaskEventKind::PrLinked).await;
+                Ok(self.took_part(t, req).await?)
             }
-            LinkOutcome::Unchanged(t) => Ok(t),
-            refused => Err(link_refused(refused, number)),
+            LinkOutcome::Unchanged(t) => Ok(self.took_part(t, req).await?),
+            refused => Err(link_refused(refused, req.pr.number)),
+        }
+    }
+
+    /// `take_part` for a linked task: the task as it is after it (newer when it is the
+    /// top-level task that took the project).
+    async fn took_part(&self, task: Task, req: &LinkPrRequest) -> Result<Task, DeliveryError> {
+        match self.take_part(&task, req).await? {
+            Some(top) if top.id == task.id => Ok(top),
+            _ => Ok(task),
         }
     }
 
@@ -487,9 +610,7 @@ impl DeliveryService {
         }
         match current.status {
             TaskStatus::Delivering => Err(DeliveryError::Delivering),
-            TaskStatus::Done | TaskStatus::Cancelled => {
-                Err(TaskError::Closed(current.status).into())
-            }
+            TaskStatus::Cancelled => Err(TaskError::Closed(current.status).into()),
             _ => match url {
                 // The link is still there: the stage guard (merged) refused.
                 Some(_) => Err(DeliveryError::AlreadyMerged {

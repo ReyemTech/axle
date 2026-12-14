@@ -500,6 +500,7 @@ store_matrix!(prepared_overlaps_match_overlaps_with, |store| async move {
         source,
         paths: paths.iter().map(|s| s.to_string()).collect(),
         pr,
+        project_id: t.project_id,
     };
     let (t1, t2, t3, t4, t5) = (
         task(1, p),

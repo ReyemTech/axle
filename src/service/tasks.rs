@@ -2015,31 +2015,17 @@ impl TaskService {
         if task.parent_id.is_some() {
             return Err(TaskError::ChildExtraProjects);
         }
-        let now = self.clock.now();
-        let req = AddProjectsRequest {
-            task: id,
-            projects,
-            editor: match by {
-                Caller::Agent(r) => Some((r.agent.id, r.session.id)),
-                Caller::Human => None,
-            },
-            token: by.token(),
-            event: self.event(id, by.actor(), TaskEventKind::ProjectsAdded, None, None),
-            note: Message {
-                id: MessageId::new(),
-                project_id: Some(task.project_id),
-                from: by.actor(),
-                to: Address::Task(id),
-                subject: Some("projects added".into()),
-                body: String::new(),
-                importance: Importance::Normal,
-                task_id: Some(id),
-                reply_to: None,
-                created_at: now,
-                kind: MessageKind::System,
-                options: Vec::new(),
-            },
+        let editor = match by {
+            Caller::Agent(r) => Some((r.agent.id, r.session.id)),
+            Caller::Human => None,
         };
+        let req = add_projects_request(
+            &task,
+            projects,
+            (by.actor(), editor, by.token()),
+            self.clock.now(),
+            false,
+        );
         match self.store.add_task_projects(&req).await? {
             Some(done) => {
                 if !done.added.is_empty() {
@@ -2546,6 +2532,7 @@ impl TaskService {
                             number: Some(i64::from(number)),
                             url,
                             linked_by: PrLinkedBy::CompleteLinks,
+                            project_id: None,
                         }),
                         _ => None,
                     })
@@ -4680,6 +4667,50 @@ fn prefixed(prefix: &str, text: &str) -> String {
         .chars()
         .take(SUBJECT_MAX)
         .collect()
+}
+
+/// The store request that appends `projects` to the top-level `task`, by `who` (the actor,
+/// the agent and session the store checks as editor, `None` for no check, and the token).
+/// When something is added, a `projects_added` event and a system note in the thread record
+/// it. `allow_done`: also on a done task (a late PR link, see `DeliveryService::linked`).
+pub(crate) fn add_projects_request<'a>(
+    task: &Task,
+    projects: &'a [ProjectId],
+    who: (Actor, Option<(AgentId, SessionId)>, Option<TokenId>),
+    now: time::OffsetDateTime,
+    allow_done: bool,
+) -> AddProjectsRequest<'a> {
+    let (actor, editor, token) = who;
+    AddProjectsRequest {
+        task: task.id,
+        projects,
+        editor,
+        allow_done,
+        token,
+        event: TaskEvent {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            at: now,
+            actor,
+            kind: TaskEventKind::ProjectsAdded,
+            note: None,
+            payload: None,
+        },
+        note: Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: actor,
+            to: Address::Task(task.id),
+            subject: Some("projects added".into()),
+            body: String::new(),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        },
+    }
 }
 
 fn actor_of(r: &Resolved) -> Actor {

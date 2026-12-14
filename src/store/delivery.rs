@@ -6,8 +6,8 @@ use crate::delivery::stages::{
     ChildState, CompletionTarget, completion_target, last_enabled, parent_stage,
 };
 use crate::domain::{
-    Actor, DeliveryStage, PrLinkedBy, ProjectDelivery, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskPr, TaskStatus, TokenId,
+    Actor, DeliveryStage, PrLinkedBy, ProjectDelivery, ProjectId, Task, TaskEvent, TaskEventKind,
+    TaskId, TaskPr, TaskStatus, TokenId,
 };
 
 use super::{StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked};
@@ -21,6 +21,9 @@ pub struct NewTaskPr {
     pub number: Option<i64>,
     pub url: String,
     pub linked_by: PrLinkedBy,
+    /// The project whose repository holds the PR, stored on its row: `None` for the task's
+    /// own project. A PR in a participating project's repository names that project.
+    pub project_id: Option<ProjectId>,
 }
 
 /// A request to link a PR (see `Store::link_pr`).
@@ -314,7 +317,9 @@ pub(crate) fn link_refusal(
     own: Option<DeliveryStage>,
     req: &LinkPrRequest,
 ) -> Option<LinkOutcome> {
-    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    // A done task still takes a late link while its own PR has not merged; a cancelled one
+    // takes none.
+    if task.status == TaskStatus::Cancelled {
         return Some(LinkOutcome::Closed(task.status));
     }
     if stack.iter().any(|e| same_pr(e, &req.pr)) {
@@ -511,9 +516,16 @@ pub fn stack_order(prs: &[TaskPr]) -> Vec<TaskPr> {
     });
     let (live, closed): (Vec<&TaskPr>, Vec<&TaskPr>) =
         sorted.into_iter().partition(|p| p.state != PrState::Closed);
-    let heads: std::collections::HashSet<&str> =
-        live.iter().filter_map(|p| p.head_ref.as_deref()).collect();
-    let is_root = |p: &TaskPr| p.base_ref.as_deref().is_none_or(|b| !heads.contains(b));
+    // A branch names a PR within its repository: a task may link PRs of several.
+    let heads: std::collections::HashSet<(&str, &str)> = live
+        .iter()
+        .filter_map(|p| p.head_ref.as_deref().map(|h| (p.repo.as_str(), h)))
+        .collect();
+    let is_root = |p: &TaskPr| {
+        p.base_ref
+            .as_deref()
+            .is_none_or(|b| !heads.contains(&(p.repo.as_str(), b)))
+    };
     let mut placed = vec![false; live.len()];
     let mut out: Vec<&TaskPr> = Vec::with_capacity(prs.len());
     // Depth first from each root, children by `linked_at`; a cycle (no root) is picked up
@@ -533,7 +545,10 @@ pub fn stack_order(prs: &[TaskPr]) -> Vec<TaskPr> {
                 if let Some(head) = live[j].head_ref.as_deref() {
                     // Pushed in reverse so the earliest-linked child comes next.
                     for k in (0..live.len()).rev() {
-                        if !placed[k] && live[k].base_ref.as_deref() == Some(head) {
+                        if !placed[k]
+                            && live[k].repo == live[j].repo
+                            && live[k].base_ref.as_deref() == Some(head)
+                        {
                             stack.push(k);
                         }
                     }
@@ -614,6 +629,17 @@ pub fn stages_from_json(text: &str) -> StoreResult<Vec<DeliveryStage>> {
         .iter()
         .map(|s| s.parse().map_err(StoreError::Corrupt))
         .collect()
+}
+
+/// The furthest of a task's `task_stages` names, read back as one comma-separated list
+/// (`group_concat` / `string_agg`); `None` without a row.
+pub fn own_stages_max(list: Option<&str>) -> StoreResult<Option<DeliveryStage>> {
+    let mut max = None;
+    for name in list.into_iter().flat_map(|l| l.split(',')) {
+        let stage: DeliveryStage = name.parse().map_err(StoreError::Corrupt)?;
+        max = max.max(Some(stage));
+    }
+    Ok(max)
 }
 
 /// The history note of a task that a stage change finished.
@@ -758,6 +784,15 @@ mod stack_tests {
         ];
         let numbers: Vec<_> = order(&prs).into_iter().map(|o| o.0).collect();
         assert_eq!(numbers, vec![Some(2), Some(3), Some(1)]);
+    }
+
+    #[test]
+    fn branches_stack_only_within_one_repository() {
+        // acme/api#1's base `a` is a branch of acme/api, not acme/web#2's head `a`.
+        let mut api = pr(1, "x", "a", 0, PrState::Open);
+        api.repo = "acme/api".into();
+        let prs = [api, pr(2, "a", "main", 1, PrState::Open)];
+        assert_eq!(order(&prs), vec![(Some(1), 1, 2), (Some(2), 2, 2)]);
     }
 
     #[test]

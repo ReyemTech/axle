@@ -559,6 +559,9 @@ pub struct AddProjectsRequest<'a> {
     pub projects: &'a [ProjectId],
     /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
     pub editor: Option<(AgentId, SessionId)>,
+    /// Also on a `done` task (a PR linked late from another project's repository); a
+    /// cancelled task never takes projects.
+    pub allow_done: bool,
     pub token: Option<TokenId>,
     /// Appended when something was added; its payload is filled in.
     pub event: TaskEvent,

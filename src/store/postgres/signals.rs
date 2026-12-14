@@ -165,7 +165,9 @@ impl PostgresStore {
             "SELECT DISTINCT t.id FROM tasks t JOIN task_prs p ON p.task_id = t.id
               WHERE t.project_id = ",
             live!(),
-            " AND t.status NOT IN ('done', 'cancelled')
+            " AND t.status <> 'cancelled'
+                AND (t.status <> 'done'
+                     OR (p.state <> 'closed' AND p.linked_at > t.done_at))
                 AND p.merge_commit_sha IS NOT NULL
                 AND left(lower(p.merge_commit_sha), length($2)) = $2
               ORDER BY t.id"

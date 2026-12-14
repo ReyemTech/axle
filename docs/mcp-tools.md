@@ -760,8 +760,8 @@ merged) changes no status.
 | `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or at the link's `until` stage) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). Each entry may carry `until` with `blocked-by` / `blocks` only (else ``` `until` goes only with a `blocked-by` or `blocks` link ```): `merged`, `released`, `deployed` or `done`. Left out, an existing link keeps its stage and a new one takes [the default](concepts.md#blocked-by-dependencies); a new stage on an existing link replaces it and gates the task again. The response's `until` lists `{id, until}` for each dependency added. The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked by or waits on this one (directly or through other tasks)``; the walk follows both `blocked-by` links and the task a blocked task waits on (`waiting_on`). |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
-| `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
-| `unlink_pr` | string | URL of a PR to remove from the task's stack, such as one opened by mistake. Creator or owner; refused once the task has merged, and for a PR the task does not hold. |
+| `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `cancelled`; a `done` task takes a late link until its PR has merged: it stays done, and delivery follows the PR to Merged, Released and Deployed as usual. The PR may be in the project's repository, in the repository of a project taking part in the task (a subtask uses its top-level task's), or in another registered project's repository, which is then added to the task (the top-level task, for a subtask) as taking part. A repository no project has is refused. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
+| `unlink_pr` | string | URL of a PR to remove from the task's stack, such as one opened by mistake. Creator or owner; refused once the task has merged, on a cancelled task, and for a PR the task does not hold. |
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
 | `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |
@@ -852,7 +852,9 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   path as well). They are live while the PR is open and the task is neither done nor
   cancelled, whatever its lease, so a `delivering` task's PR still reserves its files; they
   end when the PR merges, closes or is unlinked. With a stack of PRs, each PR reserves its
-  own files and is named as their PR: merging the bottom PR ends only its reservations. Each
+  own files and is named as their PR: merging the bottom PR ends only its reservations. A PR
+  linked from another project's repository reserves its files in that project, so it is
+  compared with that project's live work, not with its task's own project. Each
   change records a `pr_paths` event ("PR #12 changes 4 files"). When two open PRs in a
   project start or stop changing the same files, a `pr_overlap` event is recorded per pair of
   PRs (each PR of a stack separately), and a task done or cancelled with its PR still open
@@ -933,7 +935,9 @@ ancestor: …`, `waiting on task <id> would make a cycle: …`,
 `not the owner of this task`, `cannot move a <from> task to <to>`,
 `the task is done` / `the task is cancelled` (a status change on a closed task),
 `child tasks belong to one project` (for `add_projects` on a child),
-`pr must be a pull request in <host>/<owner>/<repo>`, `PR #<n> is already linked to task <id>`,
+`pr must be a pull request in <host>/<owner>/<repo>` (not a pull request URL),
+`github.com/<owner>/<repo> isn't an Axle project yet: register it (Projects in the UI, or the GitHub App sync), then link again`,
+`PR #<n> is already linked to task <id>`,
 `this task was already merged via #<n>; open a new task for follow-up work`, the plan gate error
 while `planning`.
 

@@ -129,6 +129,7 @@ async fn review_cap_and_round_cards_are_hidden_when_requests_are_off() {
             .store
             .mark_review(&ReviewMarkWrite {
                 task: wanted.id,
+                repo: "acme/web-app".into(),
                 number: 13,
                 mark: ReviewMark::Wanted { head: "bb2".into() },
                 note: None,

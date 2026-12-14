@@ -613,8 +613,8 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE scope_id = ?1 AND id = ?2 AND parent_id IS NULL AND status NOT IN ('done',
-               'cancelled')
+             WHERE scope_id = ?1 AND id = ?2 AND parent_id IS NULL AND status <> 'cancelled'
+               AND (status <> 'done' OR ?5)
                AND (?3 IS NULL OR created_by_agent_id = ?3
                     OR (owner_session_id = ?4
                         AND status IN ('planning', 'claimed', 'blocked', 'review')))"
@@ -623,6 +623,7 @@ impl SqliteStore {
         .bind(&id)
         .bind(&agent)
         .bind(&session)
+        .bind(req.allow_done)
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()

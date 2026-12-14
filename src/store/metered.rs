@@ -2299,6 +2299,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, String)>> {
+        self.timed("followed_pr_repos", self.inner.followed_pr_repos(since))
+            .await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         self.timed("fallback_candidates", self.inner.fallback_candidates(repo))
             .await

@@ -175,7 +175,7 @@ async fn link_pr_form() {
         .post_form(
             &format!("{path}/pr"),
             Some(&cookie),
-            &form(&csrf, &[("url", "https://github.com/other/repo/pull/3")]),
+            &form(&csrf, &[("url", "https://github.com/acme/web/issues/3")]),
         )
         .await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);

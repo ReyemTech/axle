@@ -48,10 +48,26 @@ source is on. Axle does not call GitHub for any of the three.
 | Link PR | You | The **Link PR** form in the task page's Delivery panel. |
 
 The URL must be a pull request in the project's repository, for example
-`https://github.com/acme/web-app/pull/42` for the project `github.com/acme/web-app`. A project
-key with more path (`github.com/acme/mono/web`) maps to its repository `acme/mono`; several
-projects may share one. The owner or creator may report a PR in any status except `done` and
-`cancelled`. A task holds a stack of PRs: each PR reported is added to it, never replacing
+`https://github.com/acme/web-app/pull/42` for the project `github.com/acme/web-app`, or in
+the repository of a project taking part in the task (its `add_projects`; a subtask uses its
+top-level task's). A project key with more path (`github.com/acme/mono/web`) maps to its
+repository `acme/mono`; several projects may share one. A PR in the repository of another
+registered Axle project is linked too, and that project is added to the task (to the
+top-level task, for a subtask) as taking part, with a `projects_added` event and a note in
+the thread; the PR is listed under that project, while the task's own project keeps
+deciding its delivery settings. The delivery engine also reads the repository of every
+linked PR it follows (in flight, including a done task's late link, or settled in the
+last 30 minutes), so such a PR is followed even when its project has no stages of its own. A repository no project has is refused: register it first (Projects in the UI,
+or the GitHub App sync).
+
+The owner or creator may report a PR in any status except `cancelled`. A `done` task takes a
+late link while its own PR has not merged: the link is recorded (stage In PR) and the task
+stays done. Delivery then follows that PR as usual: its merge, release and deploy move the
+task's stage to Merged, Released and Deployed, up to the project's last enabled stage, while
+the task stays `done` (no `delivered` event, nothing reopened). A late-linked PR closed
+without merging is no longer followed. The late links alone decide: a PR linked before the
+task was done (still open when it was marked done, say) is not followed and does not hold
+them back. A task holds a stack of PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
 PR sits last. The delivery engine follows every PR of the stack
@@ -60,11 +76,12 @@ rules), it is the last open PR of the stack, else the last merged one; **Merge P
 the first open one. `task_update`'s response says where a reported PR landed
 (`pr_stack`: `PR #13 is 2 of 2 of this task`). The owner or creator removes one PR with
 `task_update { unlink_pr: "<url>" }`; you remove the task's current PR with **Unlink PR**.
-Neither works once the task has merged.
+Neither works once the task has merged, nor on a cancelled task.
 
 Errors an agent can see:
 
-- `pr must be a pull request in github.com/acme/web-app`
+- `pr must be a pull request in github.com/acme/web-app` (not a pull request URL)
+- `github.com/hivepipe/saas isn't an Axle project yet: register it (Projects in the UI, or the GitHub App sync), then link again`
 - `PR #42 is already linked to task <id>`
 - `this task was already merged via #42; open a new task for follow-up work`
 - `https://github.com/acme/web-app/pull/42 is not linked to this task` (`unlink_pr`)
@@ -237,7 +254,11 @@ Without GitHub, Axle computes no containment: a signal names what it ships exact
 
 A short SHA that prefixes several merge commits moves all of their tasks (you named it). A
 version never released, or a SHA no task merged as, is logged as `unmatched` and moves
-nothing. Moving to Released marks Merged as implied when the task had not reached it; a
+nothing. A task with open or merged PRs in more than one repository is left out of every
+generic signal, even one naming it with `--task`: it is not recorded with the version and
+does not move, and the result line says so ("1 task with PRs in several repositories left to
+the delivery engine"). The [GitHub source](#released-and-deployed-from-github) moves it once
+each repository shipped; **Advance stage** on the task page still moves it by hand. Moving to Released marks Merged as implied when the task had not reached it; a
 deploy marks Released implied likewise. A task at the project's last enabled stage becomes
 `done`.
 
@@ -1377,6 +1398,15 @@ Deployed is recorded in every later eligible release that contains it (it does n
 whatever released it first (an older release, a generic report) and whatever was released in
 between (a hotfix from an older line). So a deploy report that names only the newest version
 moves every task that version contains.
+
+**A task with PRs in several repositories** (a PR linked from another project's repository)
+moves to Released, or Deployed, only once **every** one of its merged PRs, including its other
+PRs in the same repository, is in an eligible release (or a successful deployment to the
+required environment) of its own repository, each compared with that PR's own landing commit.
+Until then the engine's decision names the PR it waits for ("acme/api#9 is not in a release
+yet"). Only the engine's own evidence moves such a task: a
+[generic signal](#released-and-deployed-generic-signals) cannot say which repository it
+shipped, so it leaves the task (see below).
 
 ### What "contains" means
 
