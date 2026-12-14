@@ -15,11 +15,33 @@ async fn new_task_form_has_lead_also_and_plan_first() {
     let board = with_rows(&app, "/ui/board", &cookie).await;
     assert!(board.text().contains("Lead project"));
     assert!(board.text().contains("Also involves"));
-    assert_eq!(select_texts(&board, "input[name=also]").len(), 2);
     assert_eq!(
-        select_texts(&board, "input[name=plan_first][checked]").len(),
+        select_texts(&board, ".new-task-fallback form input[name=also]").len(),
+        2,
+        "the no-JavaScript form lists each other project once"
+    );
+    assert_eq!(
+        select_texts(&board, "#new-task-dialog form input[name=also]").len(),
+        2,
+        "the drawer form lists each other project once"
+    );
+    assert_eq!(
+        select_texts(
+            &board,
+            ".new-task-fallback form input[name=plan_first][checked]"
+        )
+        .len(),
         1,
-        "plan first is ticked by default"
+        "plan first is ticked by default in the no-JavaScript form"
+    );
+    assert_eq!(
+        select_texts(
+            &board,
+            "#new-task-dialog form input[name=plan_first][checked]"
+        )
+        .len(),
+        1,
+        "plan first is ticked by default in the drawer form"
     );
     assert!(board.text().contains("Plan first"));
 

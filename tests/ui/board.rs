@@ -1737,7 +1737,7 @@ mod priority {
         let cookie = app.login().await;
         let web = app.agent(WEB, "mac", "claude-code").await;
         let page = app.get("/ui/board", Some(&cookie)).await;
-        let select = "form[action='/ui/tasks'] select[name=priority]";
+        let select = ".new-task-fallback form[action='/ui/tasks'] select[name=priority]";
         assert_eq!(
             select_texts(&page, &format!("{select} option")),
             ["urgent", "high", "normal", "low"]
@@ -2221,7 +2221,21 @@ async fn board_has_a_title_and_one_filter_row() {
     assert_eq!(
         select_texts(
             &page,
-            "[data-component=filter-bar] details.new-task summary"
+            "[data-component=filter-bar] .new-task > button[data-dialog-open=new-task-dialog]"
+        ),
+        ["New task"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            "[data-component=filter-bar] details.new-task-fallback > summary"
+        ),
+        ["New task"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            "[data-component=filter-bar] #new-task-dialog .dialog-title"
         ),
         ["New task"]
     );

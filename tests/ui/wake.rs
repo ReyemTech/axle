@@ -204,7 +204,7 @@ async fn start_now_ticked_by_default() {
     assert_eq!(
         select_texts(
             &board,
-            "form[action='/ui/tasks'] input[name=start_now][value=on][checked]"
+            ".new-task-fallback form[action='/ui/tasks'] input[name=start_now][value=on][checked]"
         )
         .len(),
         1

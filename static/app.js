@@ -602,19 +602,25 @@
   });
 
   // New task: the lead project cannot also be an extra project.
-  function syncLead() {
-    var lead = document.getElementById("new-project");
+  function syncLead(form) {
+    if (!form) return;
+    var lead = form.querySelector('select[name="project"]');
     if (!lead) return;
-    document.querySelectorAll('input[name="also"]').forEach(function (box) {
+    form.querySelectorAll('input[name="also"]').forEach(function (box) {
       var isLead = box.value === lead.value;
       box.disabled = isLead;
       if (isLead) box.checked = false;
     });
   }
   document.addEventListener("change", function (e) {
-    if (e.target && e.target.id === "new-project") syncLead();
+    if (
+      e.target &&
+      (e.target.id === "new-project" || e.target.id === "new-project-dialog")
+    ) {
+      syncLead(e.target.closest("form"));
+    }
   });
-  syncLead();
+  document.querySelectorAll(".new-task form").forEach(syncLead);
 
   document.addEventListener("htmx:afterSettle", afterSwap);
   document.addEventListener("htmx:sseMessage", afterSwap);

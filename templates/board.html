@@ -56,9 +56,11 @@
     </dl>
   </details>
   {% if let Some(token) = shell.csrf %}{% if !projects.is_empty() %}
-  <details class="new-task">
-    <summary class="button-like">New task</summary>
-    <form class="stack" method="post" action="/ui/tasks">
+  <div class="new-task">
+    <button type="button" class="button-like" data-js-only data-dialog-open="new-task-dialog" aria-haspopup="dialog">New task</button>
+    <details class="new-task-fallback">
+      <summary class="button-like">New task</summary>
+      <form class="stack" method="post" action="/ui/tasks">
       {% call ui::csrf(token) %}{% endcall %}
       {{ new_task_picker }}
       <p class="hint">The lead project's agents claim and coordinate the task.</p>
@@ -82,8 +84,40 @@
       <label class="check"><input type="checkbox" name="start_now" value="on" checked> Start now — wake an idle agent to begin</label>
       <button type="submit">Create task</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
-    </form>
-  </details>
+      </form>
+    </details>
+    <dialog id="new-task-dialog" class="dialog drawer" aria-labelledby="new-task-title" data-component="drawer">
+      <header class="drawer-head">
+        <h2 id="new-task-title" class="dialog-title">New task</h2>
+        <button type="button" class="secondary" data-dialog-close aria-label="Close new task form">Close</button>
+      </header>
+      <form class="stack" method="post" action="/ui/tasks">
+        {% call ui::csrf(token) %}{% endcall %}
+        {{ new_task_dialog_picker }}
+        <p class="hint">The lead project's agents claim and coordinate the task.</p>
+        {% if projects.len() > 1 %}
+        <fieldset class="checks">
+          <legend>Also involves</legend>
+          {% for p in projects %}<label class="check"><input type="checkbox" name="also" value="{{ p.id }}"> {% call ui::pill(p) %}{% endcall %}</label>{% endfor %}
+          <p class="hint">Subtasks can go to these projects too. You can add more later.</p>
+        </fieldset>
+        {% endif %}
+        <label for="new-title-dialog">Title</label>
+        <input id="new-title-dialog" name="title" required autofocus>
+        <label for="new-body-dialog">Details</label>
+        <textarea id="new-body-dialog" name="body" rows="4"></textarea>
+        <label for="new-priority-dialog">Priority</label>
+        <select id="new-priority-dialog" name="priority">
+          <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
+        </select>
+        <p class="hint">Agents and autonomy pick higher priority work first.</p>
+        <label class="check"><input type="checkbox" name="plan_first" value="on" checked> Plan first — I approve before work starts</label>
+        <label class="check"><input type="checkbox" name="start_now" value="on" checked> Start now — wake an idle agent to begin</label>
+        <button type="submit">Create task</button>
+        <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+      </form>
+    </dialog>
+  </div>
   {% endif %}{% endif %}
 </div>
 <div id="columns" class="columns"

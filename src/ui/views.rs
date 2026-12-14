@@ -1456,6 +1456,8 @@ struct BoardPage {
     projects: Vec<ProjectOption>,
     /// New task's lead project.
     new_task_picker: ProjectPicker,
+    /// The dialog's picker has its own id because the no-script form is also rendered.
+    new_task_dialog_picker: ProjectPicker,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
     /// The board bar's priority choices: Any, Urgent, High, Normal, Low.
@@ -2500,6 +2502,12 @@ pub async fn board(
     let new_task_picker = picker_over(
         ProjectPicker::new("new-project", "project", "Lead project")
             .required()
+            .recent(recent.clone()),
+        &projects,
+    );
+    let new_task_dialog_picker = picker_over(
+        ProjectPicker::new("new-project-dialog", "project", "Lead project")
+            .required()
             .recent(recent),
         &projects,
     );
@@ -2507,6 +2515,7 @@ pub async fn board(
         shell,
         projects,
         new_task_picker,
+        new_task_dialog_picker,
         filter: filter.map(|p| p.id.to_string()),
         priority_links: priority_links(scope),
         columns_href: with_query("/ui/board/columns", scope, &[]),

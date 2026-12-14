@@ -784,18 +784,21 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .key-lease::after { content: ""; position: absolute; left: 0; top: -3px; width: 16px; height: 8px; background: var(--sig-red); }
 .key-stations { display: inline-flex; gap: 6px; }
 .new-task { min-width: 0; }
-.new-task > summary { list-style: none; background: var(--text); color: var(--bg); border-color: var(--text); }
-.new-task > summary:hover { background: var(--muted); border-color: var(--muted); }
-.new-task[open] > summary { background: var(--card); color: var(--text); border-color: var(--rule-strong); margin-bottom: 12px; }
-.new-task > summary::-webkit-details-marker { display: none; }
-.new-task[open] {
+.new-task > button { background: var(--text); color: var(--bg); border-color: var(--text); }
+.new-task > button:hover { background: var(--muted); border-color: var(--muted); }
+.new-task-fallback > summary { list-style: none; background: var(--text); color: var(--bg); border-color: var(--text); }
+.new-task-fallback > summary:hover { background: var(--muted); border-color: var(--muted); }
+.new-task-fallback > summary::-webkit-details-marker { display: none; }
+.new-task-fallback[open] {
   flex-basis: 100%;
   padding: 14px;
   background: var(--card);
   border: 1px solid var(--card-border);
   border-radius: 6px;
 }
-.new-task[open] > form { max-width: 560px; }
+.new-task-fallback[open] > summary { margin-bottom: 12px; background: var(--card); color: var(--text); border-color: var(--rule-strong); }
+.new-task-fallback[open] > form { max-width: 560px; }
+html.js .new-task-fallback { display: none; }
 
 .columns {
   display: grid;
@@ -1761,6 +1764,24 @@ a.chip:hover { text-decoration: underline; }
   border-radius: 6px;
 }
 .dialog::backdrop { background: rgb(0 0 0 / 0.35); }
+.drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(420px, 100vw);
+  max-width: none;
+  height: 100vh;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: 16px;
+  overflow-y: auto;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+.drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.drawer-head .dialog-title { margin: 0; }
 .dialog-title { margin: 0 0 6px; font-size: 15px; font-weight: 700; }
 .dialog-consequence { margin: 0 0 14px; }
 /* The toast region: bottom right, above the page; each toast is a flash. */
