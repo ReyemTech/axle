@@ -44,7 +44,7 @@ flowchart TB
 |---|---|---|
 | CLI | `src/main.rs`, `src/cli/` | Subcommands `serve`, `bridge`, `hook`, `guard`, `migrate`, `project`, `token`, and the onboarding set `install`, `uninstall`, `login`, `logout`, `status`, `service`, `upgrade`. |
 | HTTP server | `src/http/` | axum router: probes, `/v1`, `/mcp`, `/ui`; bearer-token middleware and rate limit; the version headers on every response and the 426 for a client below `MIN_CLIENT`. |
-| Embedding | `src/embed/`, `src/service/lifecycle.rs` | `ServerBuilder` (validates registrations, wires the state), `Server` and `Running`, the supervisor that runs every job, event subscriber and server-owned task (restart backoff, `JOB_DRAIN`, `axl_job_restarts_total`), the built-in jobs and startup steps of `axl serve`, and the task lifecycle policy (`LifecyclePolicy`, `BuiltinPolicy`). See [embedding.md](embedding.md). |
+| Embedding | `src/embed/`, `src/service/lifecycle.rs` | `ServerBuilder` (validates registrations, wires the state), `Server` and `Running`, the supervisor that runs every job, event subscriber and server-owned task (restart backoff, `JOB_DRAIN`, `axl_job_restarts_total`), the built-in jobs and startup steps of `axl serve`, extension routes and their sign-in (`ExtRoutes`, `RouteAuth`, `Authenticator`: scope admission, rate limit, CSRF and role for principals), and the task lifecycle policy (`LifecyclePolicy`, `BuiltinPolicy`). See [embedding.md](embedding.md). |
 | Versions | `src/version.rs`, `src/cli/upgrade.rs` | The version handshake (semver comparison, `MIN_CLIENT`, the `X-Axl-*-Version` headers every client sends and the server returns) and `axl upgrade` (install-method detection). |
 | MCP tools | `src/mcp/` | The 22 tools on rmcp, identity resolution per call, peer-data framing. |
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, receiver leases for `axl watch` (`receiver.rs`, on the session row), messages, tokens, token usage (ingest, totals, repricing), settings. |
@@ -363,8 +363,9 @@ unacked rows) instead of scanning `messages` on every page
 
 The supported way to embed the server is `axle::embed::ServerBuilder`
 ([embedding.md](embedding.md)): `axl serve` is built with it, and an embedder adds
-background jobs (`with_job`), event subscribers (`with_event_subscriber`) and a task
-lifecycle policy (`with_lifecycle_policy`) without copying `serve`. The builder starts every
+background jobs (`with_job`), event subscribers (`with_event_subscriber`), HTTP routes behind
+the core's auth (`with_routes`, `with_auth`) and a task lifecycle policy
+(`with_lifecycle_policy`) without copying `serve`. The builder starts every
 job, subscriber and server-owned task (the leader campaign, the metrics listener) under one
 supervisor that restarts a failed job with a backoff and bounds shutdown (`JOB_DRAIN`). The
 seams below predate it and still work; they move onto the builder in later releases.

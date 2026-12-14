@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::builtin;
 use super::context::{ScopeContext, ScopeDirectory, ServerContext};
 use super::job::{JobSpec, Per};
+use super::routes::Mount;
 use super::subscriber::SubscriberSpec;
 use super::supervisor::{ShutdownReport, Supervised, Supervisor};
 use crate::http::AppState;
@@ -24,6 +25,7 @@ pub struct Server {
     directory: Arc<dyn ScopeDirectory>,
     jobs: Vec<JobSpec>,
     subscribers: Vec<SubscriberSpec>,
+    routes: Mount,
     metrics_listener: Option<tokio::net::TcpListener>,
     started: bool,
 }
@@ -34,21 +36,25 @@ impl Server {
         directory: Arc<dyn ScopeDirectory>,
         jobs: Vec<JobSpec>,
         subscribers: Vec<SubscriberSpec>,
+        routes: Mount,
     ) -> Self {
         Self {
             state,
             directory,
             jobs,
             subscribers,
+            routes,
             metrics_listener: None,
             started: false,
         }
     }
 
-    /// The full router, for an embedder that owns its listener. Take it after `start`: the
-    /// start adopts stored GitHub credentials, which a router taken before does not see.
+    /// The full router (the core's and every `with_routes` group), for an embedder that
+    /// owns its listener. Take it after `start`: the start adopts stored GitHub
+    /// credentials, which a router taken before does not see.
     pub fn router(&self) -> axum::Router {
-        crate::http::router(self.state.clone())
+        let extensions = self.routes.router(&self.state, self.context());
+        crate::http::router_with(self.state.clone(), extensions)
     }
 
     /// Serves `GET /metrics` on `listener` once started (`AXL_METRICS_BIND` in `axl serve`).
@@ -125,9 +131,10 @@ impl Server {
         let shutdown = self.state.shutdown.clone();
         let http = {
             let shutdown = shutdown.clone();
-            let state = self.state.clone();
+            let app = self.router();
             async move {
-                let result = crate::http::serve(listener, state, signal).await;
+                let result =
+                    crate::http::serve_router(listener, app, shutdown.clone(), signal).await;
                 // Also when the listener failed: the background work stops with it.
                 shutdown.trigger();
                 result

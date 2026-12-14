@@ -201,8 +201,8 @@ fn random_hex() -> String {
 }
 
 /// Equality that takes the same time wherever the inputs differ (both sides are hashed
-/// first, so length differences do not leak either).
-fn constant_time_eq(a: &str, b: &str) -> bool {
+/// first, so length differences do not leak either). `embed::auth` checks CSRF with it.
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
     a.iter()
         .zip(b.iter())
@@ -437,6 +437,12 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(n, _)| *n == name)
         .map(|(_, value)| value)
+}
+
+/// The live UI session the request's cookie names, if any (never starts one): what
+/// `embed::auth` maps to an ambient principal.
+pub(crate) fn live_session(state: &AppState, headers: &HeaderMap) -> Option<SessionCtx> {
+    session_cookie(state, headers).and_then(|id| state.ui.get(id, state.clock.now()))
 }
 
 /// This server's session cookie's value, if sent.

@@ -4,9 +4,9 @@ Axle's server can be linked as a library (`axle-mcp`) and built with
 `axle::embed::ServerBuilder`. `axl serve` is built the same way, so an embedder gets the same
 routes, background work and shutdown, and adds its own pieces without copying `serve`.
 
-This guide covers what the builder supports today: background jobs, event subscribers and
-the task lifecycle policy. Routes, sign-in, MCP tools and engine seams follow in later
-releases (`docs/superpowers/plans/2026-12-11-server-builder.md`).
+This guide covers what the builder supports today: background jobs, event subscribers, HTTP
+routes with your own sign-in, and the task lifecycle policy. MCP tools and engine seams
+follow in later releases (`docs/superpowers/plans/2026-12-11-server-builder.md`).
 
 ## Compatibility
 
@@ -32,8 +32,8 @@ server.serve(listener, async { let _ = tokio::signal::ctrl_c().await; }).await?;
 - `ServerBuilder::new(config, store)` takes one scope's `Store` you opened yourself;
   `with_scope_id`, `with_clock` and `with_prices` set the rest.
 - `build()` checks every registration and returns a `BuildError` (duplicate or invalid
-  name, a zero period, an unsupported placement, no Tokio runtime) before anything is
-  constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
+  name, a zero period, an unsupported placement, a reserved or conflicting route, principal
+  or agent routes without a scope id, no Tokio runtime) before anything is constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
   runtime: wiring the state starts the event bus's outbox relay.
 - `Server::serve(listener, signal)` starts the background work, serves until `signal`, gives
   in-flight requests 5 s, then shuts the background work down.
@@ -131,6 +131,120 @@ let builder = builder.with_event_subscriber(SubscriberSpec::new("acme-audit", So
   buffer of 1,024 events overflowed, or the bus relayed `Event::Lagged`) calls `resync`; so
   does a restart after a panic. A failed `resync` is retried (1 s doubling to 60 s) before
   any further event. An `Err` from `on_event` is logged and the subscriber goes on.
+
+## HTTP routes
+
+```rust
+use axum::extract::{Extension, State};
+use axle::embed::{Caller, ExtRoutes, Role, RouteAuth, RouteSpec, RouteState};
+
+async fn projects(State(ctx): State<RouteState>, Extension(caller): Extension<Caller>) -> String {
+    let scope = caller.scope_context(&ctx).expect("admitted to a served scope");
+    // ... scope.tasks(), scope.settings(None) ...
+    format!("hello {}", caller.subject().unwrap_or_default())
+}
+
+let builder = builder.with_routes(RouteSpec::new(
+    "acme-api",
+    "/api",
+    RouteAuth::Principal { min_role: Role::Viewer },
+    ExtRoutes::new().get("/projects", projects).post("/projects", projects),
+));
+```
+
+- A `RouteSpec` is a named group of routes under one static prefix (`/api`, `/acme/hooks`),
+  behind one `RouteAuth`. Paths are relative to the prefix (`/` is the prefix itself) and
+  use axum's syntax (`/{id}`, `/{*rest}`).
+- `build()` refuses a prefix or path at or under a path the core serves (`/v1`, `/mcp`,
+  `/ui`, `/hooks`, `/healthz`, `/readyz`, `/install.sh`, `/metrics`, `/favicon.ico`:
+  `RESERVED_PREFIXES`), two routes on one method and path (across groups too), two paths
+  axum cannot tell apart (`/a/{id}` and `/a/{name}`), and a duplicate group name. One path
+  may have different methods in different groups.
+- **Layers.** The server's own layers wrap every extension route, outermost first: version
+  headers (`X-Axl-Server-Version`, `X-Axl-Min-Client`), request timing, compression; then
+  the `RouteAuth` check; then the layers you add with `ExtRoutes::layer` (tower layers,
+  applied to your routes only). You cannot remove or reorder the server's layers.
+- Handlers get `State<RouteState>` (the `ServerContext`) and `Extension<Caller>`; they never
+  see the credential itself.
+- A worker (`AXL_ROLE=worker`) mounts no extension route, as it mounts no core API.
+
+| `RouteAuth` | Accepts | `Caller` |
+|---|---|---|
+| `Bearer` | an agent token, as `/v1` does: the token check, `X-Axl-Scope` admission, the per-token rate limit; a token admitted to a scope this server does not serve or list as active is 403 `scope_not_served` | `Agent { token, scope }` |
+| `Principal { min_role }` | a principal from your `Authenticator` (or the default sign-in, below), admitted by the core | `Principal { subject, scope, role }` |
+| `Public` | anyone; your handler verifies its own signature (a webhook). Rate-limited per client IP (`AXL_RATE_LIMIT_PER_SEC` / `_BURST`, client IP from `AXL_TRUSTED_PROXY_HEADER` when set) | `Anonymous` |
+
+## Sign-in (`with_auth`)
+
+Your host authenticates its users; Axle admits them.
+
+```rust
+use axle::embed::{AuthError, Authenticator, Grant, Principal, Role};
+use axum::http::request::Parts;
+
+struct AcmeSessions;
+
+#[async_trait::async_trait]
+impl Authenticator for AcmeSessions {
+    async fn authenticate(&self, parts: &Parts) -> Result<Option<Principal>, AuthError> {
+        let Some(session) = acme_session_cookie(&parts.headers) else {
+            return Ok(None); // not ours: the next authenticator, then 401
+        };
+        let user = lookup(session).await.map_err(|e| AuthError::new(e.to_string()))?;
+        Ok(Some(Principal::ambient(user.id, user.csrf_token, vec![Grant::new(user.scope, Role::Human)])))
+    }
+}
+
+let builder = builder.with_auth(Arc::new(AcmeSessions));
+```
+
+- `Principal::bearer(subject, grants)` is for a credential the client sends explicitly (an
+  `Authorization` header); `Principal::ambient(subject, csrf, grants)` for one the browser
+  sends on its own (a cookie), with the CSRF token you issued for that session.
+- Several `with_auth` calls form a chain, asked in order; the first `Some` wins. The first
+  call replaces the default sign-in.
+- **Fail-closed.** An `AuthError` or a panic in `authenticate` is a 401 (the message goes to
+  the server log), never a pass to the next authenticator or to the handler.
+
+For every `Principal` request the core then does, in this order, whatever your
+authenticator answered:
+
+1. **Scope admission.** A grant for a scope this server does not serve, or that its
+   `ScopeDirectory` does not list as active, is dropped. Of the rest, `X-Axl-Scope` (a
+   scope's name or id) picks one; without the header the principal must have exactly one.
+   Refusals are 403 `scope_not_granted` / `scope_required`, as for agent tokens. Several
+   grants for one scope count with the highest role.
+2. **Rate limit** per `(subject, scope)`: `AXL_RATE_LIMIT_PER_SEC` and
+   `AXL_RATE_LIMIT_BURST`, 429 `rate_limited` with `Retry-After`.
+3. **CSRF**, always, for an ambient credential on every method but GET and HEAD. You cannot
+   turn it off. The request must carry `X-CSRF-Token` equal to the principal's `csrf`
+   (compared in constant time; an empty `csrf` refuses everything), else 403
+   `csrf_required`; and its `Origin` must be `AXL_PUBLIC_URL`'s origin or an http(s) origin
+   on an allowed host (`AXL_ALLOWED_HOSTS`, plus loopback and the bind address), or, with
+   no `Origin`, carry `Sec-Fetch-Site: same-origin`, else 403 `origin_refused`. A bearer
+   credential is exempt.
+4. **Role.** `Viewer` < `Human` < `Owner`; below the route's `min_role` is 403
+   `role_required`.
+5. **Actor.** The handler gets `Caller::Principal`; `Caller::actor()` is `Actor::Human`
+   (record `subject` in the history note).
+
+`with_scopes(Arc<dyn ScopeDirectory>)` tells the server which of its scopes are active; it
+is read on every principal request, so a host that disables a tenant's scope locks its
+users out at once. The default is the server's one scope, always active. Principal and
+Bearer routes need the server's scope id (`for_only_scope`, or `with_scope_id`); `build()`
+refuses them otherwise (`BuildError::ScopeRequired`).
+
+**Default sign-in** (no `with_auth`), so `axl serve` keeps its rules:
+
+| Credential | Principal |
+|---|---|
+| `X-Axl-Admin-Secret` (`AXL_ADMIN_SECRET`) or an approved `axl move` owner grant | `admin`, bearer, `Owner` |
+| an agent token | `token:<id>`, bearer, `Viewer` in each scope it is granted |
+| the web UI's session cookie | `ui`, ambient with the session's CSRF token, `Owner` |
+
+The UI's cookie is scoped to `/ui`, so a browser sends it to extension routes only when they
+are served under a proxy path that rewrites it; a host with its own front end brings its own
+`Authenticator`.
 
 ## Task lifecycle policy
 

@@ -61,6 +61,9 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
 toml = "0.9"
 tower-http = { version = "0.6.11", default-features = false, features = ["compression-br", "compression-gzip"] }
+# `embed::ExtRoutes::layer` takes a tower layer; already in Cargo.lock through axum.
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde", "v5"] }
 askama = "0.16.1"
