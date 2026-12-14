@@ -28,7 +28,7 @@ use time::format_description::well_known::Rfc3339;
 use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
 use super::{
     Action, ActionKind, Decision, MAX_REOPEN_NAMES, ReopenFindings, RuleContext, RuleId,
-    StackMember, TaskLink, fingerprint, short,
+    StackMember, TaskLink, fingerprint, pr_label, short,
 };
 use crate::delivery::engine::model::{
     CheckRollup, CrState, LandedVia, LandingView, MergeState, PrSnapshot, Thread, Verdict,
@@ -533,7 +533,7 @@ fn thread_id(t: &Thread) -> String {
 
 /// The Reopen branch: a delivering task (before Merged) whose open PR `s` has unresolved
 /// threads still on the diff, whenever they were opened, or a thread list not read in full.
-/// Keyed by the head and the set of threads, so a completion with the same threads open on
+/// Keyed by the PR, its head and the set of threads, so a completion with the same threads open on
 /// the same head is not reopened again, and threads opened after a completion still are.
 fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
     let open: Vec<&Thread> = s
@@ -588,8 +588,9 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
     Some(Action {
         rule: RuleId::AUTO_COMPLETE,
         idempotency_key: format!(
-            "auto_complete:{}:reopen@{head}:{}",
+            "auto_complete:{}:reopen:{}@{head}:{}",
             task.task_id,
+            pr_label(s),
             fingerprint(ids.iter().map(String::as_str))
         ),
         reason: format!("{}: back to claimed", parts.join("; ")),
@@ -1548,7 +1549,7 @@ mod tests {
 
     /// The same head and the same open threads key the same reopen, whenever the task was
     /// completed, so a completion with the threads it was sent back for does not reopen it
-    /// twice. A new thread or a new head is a new reopen.
+    /// twice. A new thread, a new head or another PR is a new reopen.
     #[test]
     fn reopen_is_keyed_by_head_and_thread_set() {
         let mut s = clean();
@@ -1570,9 +1571,10 @@ mod tests {
         ));
         assert_eq!(first.idempotency_key, again.idempotency_key);
         assert!(
-            first
-                .idempotency_key
-                .starts_with(&format!("auto_complete:{}:reopen@aaaaaaaa1:", Uuid::nil())),
+            first.idempotency_key.starts_with(&format!(
+                "auto_complete:{}:reopen:github.com/acme/web#7@aaaaaaaa1:",
+                Uuid::nil()
+            )),
             "{}",
             first.idempotency_key
         );
@@ -1588,6 +1590,13 @@ mod tests {
         assert_eq!(k2, act(rule(&swapped, &[], &c, NOW)).idempotency_key);
         // Another thread: a new set.
         assert_ne!(k2, first.idempotency_key);
+        // Another PR of the task at the same head and threads: its own reopen.
+        let mut other = s.clone();
+        other.change.number = 8;
+        assert_ne!(
+            act(rule(&other, &[], &c, NOW)).idempotency_key,
+            first.idempotency_key
+        );
         // Another head: a new reopen.
         let mut pushed = s.clone();
         pushed.change.head_sha = "bbbbbbbb2".into();
