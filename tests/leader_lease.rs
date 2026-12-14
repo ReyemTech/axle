@@ -334,10 +334,11 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_stale_heartbeat_starts_after_the_startup_grace() {
+    async fn a_stale_heartbeat_starts_after_the_startup_grace_and_a_failed_beat_ends_the_term() {
         let (store, schema) = common::pg_store().await;
         let url = url_of(&schema);
         let outcome = common::catch_body(async move {
+            let store = common::pausing_store::PausingStore::new(store);
             let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
             // The old leader's window closed long ago.
             let (started, replica, task) = boot_after_heartbeat(
@@ -351,6 +352,14 @@ mod postgres {
                 started >= STARTUP_GRACE && started < STARTUP_GRACE + Duration::from_secs(3),
                 "led after {started:?}"
             );
+
+            // A term never renews without its heartbeat stored: the next probe's failed
+            // write ends it, though the lock session is healthy.
+            store.fail_once("write_leader_heartbeat");
+            wait_until(POLL_EVERY + Duration::from_secs(3), || {
+                !replica.leader.is_leader()
+            })
+            .await;
             stop(&replica, task).await;
         })
         .await;

@@ -543,8 +543,9 @@ from, so the stored time is never older than the term it could still be running.
 that wins the lock on its first attempt reads the row (`Store::leader_heartbeat`) before
 stamping its own: younger than 12 seconds, it waits until that window has passed, never
 less than 5 seconds (`service::leader::startup_grace`); missing or older, it starts after 5
-seconds. A failed read waits the full takeover grace. A failed write is logged and does not
-end the term (the lock decides who leads). The age compares two replicas' clocks, so it
+seconds. A failed read waits the full takeover grace. A heartbeat write that fails, or
+takes longer than 1 second before a probe, ends the term like a failed probe: a term never
+starts or renews without its stamp stored. The age compares two replicas' clocks, so it
 assumes they are synchronised; a stamp ahead of the reader's clock waits the whole window.
 A network partition keeps the lock held until Postgres notices the dead connection, longer
 than that window.

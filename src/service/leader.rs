@@ -30,7 +30,8 @@ pub const LEADER_WINDOW: Duration =
 /// to notice and stop, plus a margin, while this contender checks its own session.
 pub const TAKEOVER_GRACE: Duration = Duration::from_secs(LEADER_WINDOW.as_secs() + 1);
 /// How long a leader's heartbeat write may take before its session probe is sent: half the
-/// probe's I/O budget, so a slow store cannot use up the probe's own time.
+/// probe's I/O budget, so a slow store cannot use up the probe's own time. A write that
+/// misses it ends the term.
 const BEAT_TIMEOUT: Duration = Duration::from_secs(IO_TIMEOUT.as_secs() / 2);
 /// The shortest a replica that finds the lock free on its first attempt after boot checks
 /// its session before starting work, so a clean start runs its background jobs about five
@@ -201,7 +202,7 @@ impl LeaderLease {
         };
         // Stamped before work can start, so a replica booting after this one's session ends
         // waits out this term's window too.
-        self.beat(beat_at, Instant::now() + IO_TIMEOUT).await;
+        self.beat(beat_at, Instant::now() + IO_TIMEOUT).await?;
         tokio::select! {
             biased;
             result = monitor(&mut connection, acquired_at, self) => result,
@@ -215,19 +216,24 @@ impl LeaderLease {
     }
 
     /// Records that this replica holds the lock and may lead until one [`LEADER_WINDOW`]
-    /// after `beat_at`, giving up at `deadline`. A failed or slow write is logged and does
-    /// not end the term: the advisory lock decides who leads; the heartbeat only tells a
-    /// booting replica how long to wait.
-    async fn beat(&self, beat_at: OffsetDateTime, deadline: Instant) {
+    /// after `beat_at`, giving up at `deadline`. A failed or late write is an error that ends
+    /// the session: a term never starts or renews unless its heartbeat is stored, or a
+    /// replica booting after this session ends could read an older stamp and start early.
+    async fn beat(&self, beat_at: OffsetDateTime, deadline: Instant) -> sqlx::Result<()> {
+        let failed = |why: String| {
+            sqlx::Error::Io(std::io::Error::other(format!(
+                "writing the leader heartbeat: {why}"
+            )))
+        };
         match tokio::time::timeout_at(
             deadline,
             self.store.write_leader_heartbeat(&self.holder, beat_at),
         )
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("axl: writing the leader heartbeat: {e}"),
-            Err(_) => eprintln!("axl: writing the leader heartbeat timed out"),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(failed(e.to_string())),
+            Err(_) => Err(failed("timed out".into())),
         }
     }
 
@@ -257,7 +263,7 @@ async fn monitor(
         // term it could overlap.
         last_probe = Instant::now();
         let beat_at = lease.clock.now();
-        lease.beat(beat_at, next_probe + BEAT_TIMEOUT).await;
+        lease.beat(beat_at, next_probe + BEAT_TIMEOUT).await?;
         lease.queries.fetch_add(1, Ordering::Relaxed);
         connection.ping_before(next_probe + IO_TIMEOUT).await?;
     }
