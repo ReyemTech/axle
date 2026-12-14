@@ -763,6 +763,7 @@ async fn main() -> ExitCode {
             git_guard,
             statusline,
             codex_remote_control,
+            codex_launcher,
             refresh,
         } => {
             if refresh {
