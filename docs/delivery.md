@@ -771,7 +771,9 @@ the engine finishes work its agent left `claimed`:
   bot's receipt for a clean round on it in the conversation, such as Codex's "Reviewed
   commit" comment, or a review [carried forward](#review-rounds-and-findings) to it after a
   rebase-only push; Codex's summary counts only when its round had no findings, and a
-  review request still unanswered on the head keeps it pending); no reviewer's latest
+  review request still unanswered on the head keeps it pending; Axle's own request for an
+  earlier head, which its attribution line names, does not, unless that head had the same
+  patch and was not reviewed since); no reviewer's latest
   decision is a change request; every review thread is resolved, outdated ones included;
   the PR is open, not a draft and not conflicting; and the PR has not stopped at the
   review cap.
@@ -842,7 +844,7 @@ effect while requests are off; its saved value is retained for when requests are
   every commit Codex reviewed, Codex's last round had findings and every review thread is
   resolved (or outdated), no request is pending (Axle's marked request for this head, or
   for another head with the same recorded patch while it is within its timeout, or anyone's
-  posted after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
+  posted after Codex's last round, except Axle's request comment naming an earlier head with another patch), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
   post GitHub refuses gives the claim back for a later pass. After a clean round nothing
   is requested. The comment carries Axle's attribution line (`_Requested by Axle on behalf
