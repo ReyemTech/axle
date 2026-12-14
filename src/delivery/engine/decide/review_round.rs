@@ -1,8 +1,8 @@
 //! `review_round`: ask the review service for its next round, ported from
 //! `service::delivery::review_rounds::decide` and run for any in-flight task whose PR is
 //! open, whatever the task's status (G3). A round is due when the PR is not a draft, CI is
-//! not failing, the head was not reviewed (and no review carries forward to it), the last
-//! round had findings, every thread is settled, and no request is pending. "Pending" is
+//! not failing, the head was not reviewed (and no review carries forward to it), every
+//! thread is settled, and no request is pending. "Pending" is
 //! worked out from the snapshot (a request newer than the last round) or a mark of a request
 //! Axle sent for this head, and lapses after `review_timeout`; the rule then asks again and
 //! says why. Codex answers only requests from people: when the lapsed request is a bot's
@@ -635,12 +635,6 @@ pub fn rule(
             "{name}'s last round is not in the snapshot; nothing to compare the head with"
         ));
     };
-    if last.clean {
-        return skip(format!(
-            "{name}'s last round on {} was clean",
-            short(&last.sha)
-        ));
-    }
     if !s.threads.complete {
         return skip("not every review thread was read; a round waits for all of them".into());
     }
@@ -712,8 +706,8 @@ pub fn rule(
     }
     let round = count + 1;
     let why = format!(
-        "{name}'s last round on {} had findings, every thread is settled and head {} is not \
-         reviewed: round {round} of {max}",
+        "{name}'s last round on {} is not carried to head {}, every thread is settled and the \
+         head is not reviewed: round {round} of {max}",
         short(&last.sha),
         short(head)
     );
@@ -857,8 +851,9 @@ pub(crate) mod tests {
             "review_round:github.com/acme/web#7@bbbbbbbb2:request_review"
         );
         assert!(
-            a.reason
-                .starts_with("request Codex's last round on aaaaaaa had findings")
+            a.reason.starts_with(
+                "request Codex's last round on aaaaaaa is not carried to head bbbbbbb"
+            )
         );
     }
 
@@ -1176,7 +1171,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn review_round_skips_reviewed_head_clean_round_and_open_threads() {
+    fn review_round_requests_a_changed_head_after_a_clean_round_even_when_stacked() {
         let c = ctx(TaskStatus::Claimed);
         let mut s = due();
         s.reviews.items.push(review(
@@ -1191,9 +1186,16 @@ pub(crate) mod tests {
         );
         let mut s = due();
         s.reviews.items[0].comments = Some(0);
+        s.change.target_branch = "feat/parent".into();
+        s.change.patch_hash = Some("new-patch".into());
+        let prior_patch = seen("aaaaaaaa1", "old-patch");
+        let action = act(rule(&s, &[prior_patch], &c, NOW));
         assert_eq!(
-            rule(&s, &[], &c, NOW).reason(),
-            "Codex's last round on aaaaaaa was clean"
+            action.kind,
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 2
+            }
         );
         let mut s = due();
         s.threads.items[0].resolved = false;

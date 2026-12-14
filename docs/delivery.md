@@ -876,14 +876,18 @@ effect while requests are off; its saved value is retained for when requests are
 - **Requests.** For each later round the
   engine posts `review.request_message` (`@codex review` by default) on the PR, once per
   head, whatever
-  the task's status, when the PR is open and not a draft, CI is not failing, the head is past
-  every commit Codex reviewed, Codex's last round had findings and every review thread is
-  resolved (or outdated), no request is pending (Axle's marked request for this head, or
+  the task's status, when the PR is open and not a draft, CI is not failing, the head has not
+  been reviewed and no review carries forward to it from Codex's newest round, and every
+  review thread is resolved (or outdated). This includes a changed, unreviewed patch after
+  a clean round: that round closes review on its head, but does not cover later changes. A
+  head Codex already reviewed gets no repeat request; a rebase/restack with the same patch
+  carries that review forward and spends no round. No request may be pending (Axle's marked
+  request for this head, or
   for another head with the same recorded patch while it is within its timeout, or anyone's
   posted after Codex's last round, except Axle's request comment naming an earlier head with another patch), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
-  post GitHub refuses gives the claim back for a later pass. After a clean round nothing
-  is requested. The comment carries Axle's attribution line (`_Requested by Axle on behalf
+  post GitHub refuses gives the claim back for a later pass. The comment carries Axle's
+  attribution line (`_Requested by Axle on behalf
   of <owner>, round N of M, head <short sha>_`) and the hidden marker
   `<!-- axl:review-request -->`; Axle recognises its own requests, and counts them, by the
   marker, so the message can say anything. A comment starting with the message's first line,
@@ -1166,7 +1170,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 |---|---|---|
 | `ci_note` | CI is failing on the head | notes the failing checks in the task's thread and wakes the owner; holds the note while every failing check also fails on the default branch ("main is red"), then nudges once when main is green |
 | `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | notes the open feedback and wakes the owner (the owner's own replies change nothing, so they post no note) |
-| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes); or Codex has no round yet and replied without reviewing, or posted nothing within `review.first_round_wait` | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
+| `review_round` | Codex has a round and the head is unreviewed with no review carried forward from its newest round, every thread is settled and no request is pending (a request lapses after 30 minutes); this includes a changed head after a clean round. A same-head review or same-patch rebase/restack needs no new round. Or Codex has no round yet and replied without reviewing, or posted nothing within `review.first_round_wait` | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
 | `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and enqueue again |
