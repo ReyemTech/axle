@@ -36,6 +36,8 @@ pub struct AutoMergeRow {
     pub label: &'static str,
     /// The decision's reason (or what was done).
     pub text: String,
+    /// `text` as the panel shows it, summarised when long.
+    pub reason: super::reason::ReasonView,
     /// The high-risk paths and the globs they matched, when that is the reason.
     pub globs: Vec<String>,
     /// The PR carries a pause mark.
@@ -180,6 +182,7 @@ pub async fn panel(
                 state,
                 label,
                 globs: high_globs(&text),
+                reason: super::reason::ReasonView::of(text.as_str()),
                 text,
                 paused: pause_marked(&own),
             }

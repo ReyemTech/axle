@@ -137,6 +137,16 @@ impl EnginePage {
         format!("{}#{}", k.repo_path, k.number)
     }
 
+    /// A row's reason, summarised when long (`ui::reason`).
+    fn reason(&self, a: &EngineAction) -> super::reason::ReasonView {
+        super::reason::ReasonView::of(a.reason.as_str())
+    }
+
+    /// A credential label, short (`App #7`); the template keeps the full key behind a disclosure.
+    fn credential(&self, label: &str) -> String {
+        super::reason::credential_short(label)
+    }
+
     fn rule_label(&self, rule: &str) -> String {
         self.labels.label_or_id(rule)
     }

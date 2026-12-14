@@ -423,6 +423,13 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
             "`Cargo.toml` matches `Cargo.toml`"
         ]
     );
+    // Two high-risk paths: a summary, the full reason behind "Show all".
+    let summary = select_texts(&page, "#auto-merge-12 .auto-merge-reason details summary");
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    assert!(
+        summary[0].contains("High risk: 2 paths — `src/store/a.rs`, `Cargo.toml`"),
+        "{summary:?}"
+    );
     assert_eq!(state(&page, 13), ["waiting"]);
     assert!(
         select_texts(&page, "#auto-merge-13 .auto-merge-reason")[0]

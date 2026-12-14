@@ -458,11 +458,16 @@ It has two tabs:
   seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**, **Stack retarget**, **Conflict
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
   rule an embedder registered, by its label), the
-  decision (**Action:** and what it does, or **Skip**), the reason, the outcome (**done**,
+  decision (**Action:** and what it does, or **Skip**), the reason (it wraps inside its
+  column; a long one, such as a high-risk gate listing several paths, shows a summary like
+  "High risk: 3 paths — `src/a.rs`, `src/b.rs`, +1" with the full text under **Show all**;
+  the task page's auto-merge panel and "What Axle did and why" table show reasons the same
+  way), the outcome (**done**,
   **failed** with its error class and next attempt, **skipped**, such as "already done";
   **pending (retrying)** for an action the engine has not sent yet: another attempt holds it,
   or it was deferred to a later look; **not sent (shadow)** for an embedder's rule that is
-  recorded only), the credential the action uses (`none`
+  recorded only), the credential the action uses, short (**App #7** for
+  `app:installation/7`, **PAT merge** for a stored token; click or tap it for the full key; `none`
   without a write credential) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token).

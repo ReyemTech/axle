@@ -221,7 +221,7 @@ async fn engine_activity_lists_and_filters() {
         "Action: request_review",
         "request round 2 of 3",
         "not sent (shadow)",
-        "app:installation/7",
+        "App #7",
         "acme/api#9",
         "CI note",
         "Skip",
@@ -229,6 +229,8 @@ async fn engine_activity_lists_and_filters() {
     ] {
         assert!(text.contains(want), "missing {want}");
     }
+    // The credential's full key is its title.
+    assert!(page.body.contains(r#"title="app:installation/7""#));
     // Every chip says a word.
     assert!(
         select_texts(&page, "span.chip")
@@ -282,6 +284,81 @@ async fn engine_activity_escapes_reasons() {
     // Shown as text, never as markup.
     assert!(page.text().contains("<b>lint</b>"));
     assert!(!page.body.contains("<b>lint"));
+}
+
+#[tokio::test]
+async fn engine_activity_summarises_long_reasons_and_shortens_credentials() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let long = "PR #390 is high risk: `src/delivery/engine/runner.rs` matches no glob and the \
+                default is high, `src/events.rs` matches `src/events.rs`, `Cargo.toml` matches \
+                `Cargo.toml`";
+    seed(
+        &app,
+        Row {
+            credential: Some("app:installation/7"),
+            ..Row::skip("acme/web", 390, "auto_merge", long)
+        },
+    )
+    .await;
+    seed(&app, Row::skip("acme/web", 391, "ci_note", "CI is passing")).await;
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    // The long reason: a summary, and the full text behind "Show all".
+    let summary = select_texts(&page, "td.engine-reason details.reason-more summary");
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    assert!(
+        summary[0]
+            .contains("High risk: 3 paths — `src/delivery/engine/runner.rs`, `src/events.rs`, +1")
+            && summary[0].contains("Show all"),
+        "{summary:?}"
+    );
+    let full = select_texts(&page, "td.engine-reason details.reason-more .reason-full");
+    assert!(
+        full[0].contains("`Cargo.toml` matches `Cargo.toml`"),
+        "{full:?}"
+    );
+    // The short reason: plain text, no disclosure.
+    let cells = select_texts(&page, "td.engine-reason");
+    assert!(
+        cells.iter().any(|c| c.trim() == "CI is passing"),
+        "{cells:?}"
+    );
+    // The credential: short, the full key in `title`.
+    let cred = select_texts(
+        &page,
+        "td.engine-credential span[title=\"app:installation/7\"]",
+    );
+    assert_eq!(cred, ["App #7"]);
+    // The full key opens without hover (keyboard and touch): it is inside the disclosure.
+    let full = select_texts(&page, "td.engine-credential details .credential-full");
+    assert_eq!(full, ["app:installation/7"]);
+}
+
+#[tokio::test]
+async fn task_page_summarises_long_engine_reasons() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&agent, "ship it", None).await;
+    let long = "x ".repeat(100);
+    seed(
+        &app,
+        Row {
+            task: Some(task.id.as_uuid()),
+            ..Row::skip("acme/platform-infra", 5, "ci_note", long.trim())
+        },
+    )
+    .await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    let summary = select_texts(
+        &page,
+        "table.engine-decisions td.engine-reason details summary",
+    );
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    assert!(summary[0].contains("Show all"), "{summary:?}");
 }
 
 #[tokio::test]
