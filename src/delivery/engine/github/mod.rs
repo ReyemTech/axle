@@ -87,6 +87,8 @@ struct MergeQueueCheck {
     summary: Option<String>,
 }
 
+const MERGE_GROUP_REFS_QUERY: &str = "query($owner:String!,$name:String!,$prefix:String!){repository(owner:$owner,name:$name){refs(refPrefix:$prefix,first:100){nodes{name target{... on Commit{committedDate statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion summary}}}}}}}}}}";
+
 fn first_failed_test(summary: &str) -> Option<String> {
     summary.lines().find_map(|line| {
         let line = line.trim().trim_start_matches(['-', '*', ' ']);
@@ -499,12 +501,11 @@ impl GithubForge {
         number: i64,
     ) -> (Vec<String>, Option<String>) {
         let prefix = format!("gh-readonly-queue/{base}/pr-{number}-");
-        const QUERY: &str = "query($owner:String!,$name:String!,$prefix:String!){repository(owner:$owner,name:$name){refs(refPrefix:$prefix,first:100){nodes{name target{... on Commit{committedDate statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion summary}}}}}}}}}}}";
         let data = self
             .transport
             .graphql::<MergeQueueRefs>(
                 repo,
-                QUERY,
+                MERGE_GROUP_REFS_QUERY,
                 json!({
                     "owner": repo.owner,
                     "name": repo.name,
@@ -796,6 +797,25 @@ pub fn github_host(api_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_group_refs_query_has_balanced_braces() {
+        let mut depth = 0;
+        for brace in MERGE_GROUP_REFS_QUERY
+            .chars()
+            .filter(|character| matches!(character, '{' | '}'))
+        {
+            match brace {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "query closes a block before opening it");
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(depth, 0, "query has unclosed selection sets");
+    }
 
     #[test]
     fn merge_group_failure_reads_jobs_from_latest_matching_queue_ref() {
