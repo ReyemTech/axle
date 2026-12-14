@@ -1,0 +1,750 @@
+//! Delivery merges (`store::delivery_merges`): the follow-up links the writer keeps (reverts
+//! by commit or number, fix-forwards by file overlap, the seven-day window, one credit per
+//! fix, release PRs left out), the outcomes the metrics read, and the migration's backfill,
+//! on both backends.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::delivery::followups::{
+    FOLLOWUP_WINDOW, FollowUp, FollowupKind, MergedByKind, RevertMarks, revert_marks,
+};
+use axle::domain::{ProjectId, SessionId, TaskId};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::{DeliveryMergeFilter, DeliveryMergeWrite, Store};
+use time::{Duration, OffsetDateTime, macros::datetime};
+
+const T0: OffsetDateTime = datetime!(2026-11-01 12:00 UTC);
+const REPO: &str = "o/r";
+
+struct Pr<'a> {
+    number: i64,
+    at: OffsetDateTime,
+    title: &'a str,
+    body: Option<&'a str>,
+    files: &'a [&'a str],
+    release: bool,
+    by: Option<MergedByKind>,
+}
+
+impl<'a> Pr<'a> {
+    fn new(number: i64, at: OffsetDateTime, title: &'a str, files: &'a [&'a str]) -> Self {
+        Pr {
+            number,
+            at,
+            title,
+            body: None,
+            files,
+            release: false,
+            by: Some(MergedByKind::Forge),
+        }
+    }
+}
+
+fn sha(number: i64) -> String {
+    format!("{number:0>8}deadbeef")
+}
+
+async fn record(store: &dyn Store, pr: Pr<'_>) {
+    let revert: RevertMarks = revert_marks(pr.title, pr.body, REPO);
+    let files: Vec<String> = pr.files.iter().map(|s| s.to_string()).collect();
+    let merge_sha = sha(pr.number);
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: REPO,
+            number: pr.number,
+            title: pr.title,
+            merge_sha: Some(&merge_sha),
+            merged_at: pr.at,
+            merged_by: pr.by,
+            is_release: pr.release,
+            revert: &revert,
+            files: &files,
+        })
+        .await
+        .unwrap();
+}
+
+async fn followup(store: &dyn Store, number: i64) -> Option<FollowUp> {
+    store
+        .delivery_merge(REPO, number)
+        .await
+        .unwrap()
+        .expect("recorded")
+        .followup
+}
+
+fn ff(of: i64) -> Option<FollowUp> {
+    Some(FollowUp {
+        of,
+        kind: FollowupKind::FixForward,
+    })
+}
+
+fn rv(of: i64) -> Option<FollowUp> {
+    Some(FollowUp {
+        of,
+        kind: FollowupKind::Revert,
+    })
+}
+
+fn all(since: OffsetDateTime, until: OffsetDateTime) -> DeliveryMergeFilter {
+    DeliveryMergeFilter {
+        project: None,
+        since,
+        until,
+    }
+}
+
+store_matrix!(
+    reverts_link_by_commit_or_number,
+    |store: Arc<dyn Store>| async move {
+        record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+        record(
+            &*store,
+            Pr::new(2, T0 + Duration::hours(1), "feat: b", &["src/b.rs"]),
+        )
+        .await;
+        let body = format!("This reverts commit {}.", &sha(1)[..10]);
+        let mut by_sha = Pr::new(3, T0 + Duration::days(1), "Undo a", &["src/a.rs"]);
+        by_sha.body = Some(&body);
+        record(&*store, by_sha).await;
+        let mut by_number = Pr::new(
+            4,
+            T0 + Duration::hours(1) + FOLLOWUP_WINDOW,
+            "Revert \"feat: b\"",
+            &[],
+        );
+        by_number.body = Some("Reverts O/R#2");
+        record(&*store, by_number).await;
+        assert_eq!(followup(&*store, 3).await, rv(1));
+        assert_eq!(
+            followup(&*store, 4).await,
+            rv(2),
+            "seven days to the second counts"
+        );
+        let m = store.delivery_merge(REPO, 4).await.unwrap().unwrap();
+        assert!(m.is_revert);
+        assert_eq!(m.reverts_number, Some(2));
+        // A day later is too late.
+        let mut late = Pr::new(
+            5,
+            T0 + FOLLOWUP_WINDOW + Duration::days(1),
+            "revert: a",
+            &["src/a.rs"],
+        );
+        let late_body = format!("This reverts commit {}.", sha(1));
+        late.body = Some(&late_body);
+        record(&*store, late).await;
+        assert_eq!(followup(&*store, 5).await, None);
+        let out = store
+            .delivery_merge_outcomes(&all(T0, T0 + Duration::hours(2)))
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.reverted && !o.fixed_forward));
+    }
+);
+
+store_matrix!(
+    fix_forward_credits_most_recent_overlap_once,
+    |store: Arc<dyn Store>| async move {
+        record(
+            &*store,
+            Pr::new(1, T0, "feat: a", &["src/a.rs", "src/b.rs"]),
+        )
+        .await;
+        record(
+            &*store,
+            Pr::new(
+                2,
+                T0 + Duration::hours(1),
+                "feat: b",
+                &["src/b.rs", "Cargo.lock"],
+            ),
+        )
+        .await;
+        record(
+            &*store,
+            Pr::new(
+                3,
+                T0 + Duration::hours(2),
+                "feat: c",
+                &["src/c.rs", "Cargo.lock"],
+            ),
+        )
+        .await;
+        let mut release = Pr::new(4, T0 + Duration::hours(3), "chore: release", &["src/b.rs"]);
+        release.release = true;
+        record(&*store, release).await;
+        record(
+            &*store,
+            Pr::new(
+                5,
+                T0 + Duration::days(1),
+                "fix: b",
+                &["src/b.rs", "src/a.rs", "Cargo.lock"],
+            ),
+        )
+        .await;
+        record(
+            &*store,
+            Pr::new(
+                6,
+                T0 + Duration::days(1),
+                "Fix lockfile",
+                &["Cargo.lock", "CHANGELOG.md"],
+            ),
+        )
+        .await;
+        record(
+            &*store,
+            Pr::new(7, T0 + Duration::days(2), "feat: more b", &["src/b.rs"]),
+        )
+        .await;
+        assert_eq!(
+            followup(&*store, 5).await,
+            ff(2),
+            "the most recent overlap, not the release"
+        );
+        assert_eq!(
+            followup(&*store, 6).await,
+            None,
+            "lockfiles and the changelog do not count"
+        );
+        assert_eq!(followup(&*store, 7).await, None, "not a fix");
+        // Window edge: exactly seven days after #7 counts, a microsecond later does not.
+        record(
+            &*store,
+            Pr::new(
+                8,
+                T0 + Duration::days(2) + FOLLOWUP_WINDOW,
+                "fix: b again",
+                &["src/b.rs"],
+            ),
+        )
+        .await;
+        assert_eq!(followup(&*store, 8).await, ff(7));
+        record(
+            &*store,
+            Pr::new(
+                9,
+                T0 + Duration::days(2) + FOLLOWUP_WINDOW + Duration::microseconds(1),
+                "fix: c",
+                &["src/c.rs"],
+            ),
+        )
+        .await;
+        assert_eq!(followup(&*store, 9).await, None);
+
+        let out = store
+            .delivery_merge_outcomes(&all(T0, T0 + Duration::days(1)))
+            .await
+            .unwrap();
+        let numbers: Vec<i64> = out.iter().map(|o| o.number).collect();
+        assert_eq!(numbers, [1, 2, 3], "release PRs are not merges");
+        let fixed: Vec<i64> = out
+            .iter()
+            .filter(|o| o.fixed_forward)
+            .map(|o| o.number)
+            .collect();
+        assert_eq!(fixed, [2], "one credit per fix");
+    }
+);
+
+store_matrix!(earlier_merge_recorded_later_relinks, |store: Arc<
+    dyn Store,
+>| async move {
+    record(
+        &*store,
+        Pr::new(2, T0 + Duration::days(1), "fix: a", &["src/a.rs"]),
+    )
+    .await;
+    record(
+        &*store,
+        Pr::new(3, T0 + Duration::days(2), "fix: a again", &["src/a.rs"]),
+    )
+    .await;
+    assert_eq!(followup(&*store, 2).await, None);
+    assert_eq!(followup(&*store, 3).await, ff(2));
+    record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+    assert_eq!(followup(&*store, 2).await, ff(1));
+    assert_eq!(followup(&*store, 3).await, ff(2));
+    // A later fix that overlaps a merge recorded afterwards between them moves its credit.
+    record(
+        &*store,
+        Pr::new(
+            4,
+            T0 + Duration::days(1) + Duration::hours(12),
+            "feat: a2",
+            &["src/a.rs"],
+        ),
+    )
+    .await;
+    assert_eq!(followup(&*store, 3).await, ff(4));
+    // Recording the same facts again changes nothing.
+    record(
+        &*store,
+        Pr::new(
+            4,
+            T0 + Duration::days(1) + Duration::hours(12),
+            "feat: a2",
+            &["src/a.rs"],
+        ),
+    )
+    .await;
+    assert_eq!(followup(&*store, 3).await, ff(4));
+});
+
+store_matrix!(merger_kind_upgrades_from_forge_only, |store: Arc<
+    dyn Store,
+>| async move {
+    record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+    let kind = |m: Option<axle::store::DeliveryMerge>| m.unwrap().merged_by_kind;
+    assert_eq!(
+        kind(store.delivery_merge(REPO, 1).await.unwrap()),
+        MergedByKind::Forge
+    );
+    let mut ui = Pr::new(1, T0, "feat: a", &[]);
+    ui.by = Some(MergedByKind::Ui);
+    record(&*store, ui).await;
+    let m = store.delivery_merge(REPO, 1).await.unwrap().unwrap();
+    assert_eq!(m.merged_by_kind, MergedByKind::Ui);
+    assert_eq!(
+        m.files,
+        ["src/a.rs"],
+        "an empty file list keeps the stored files"
+    );
+    record(&*store, Pr::new(1, T0, "feat: a", &[])).await;
+    assert_eq!(
+        kind(store.delivery_merge(REPO, 1).await.unwrap()),
+        MergedByKind::Ui
+    );
+});
+
+/// One project with a task holding `REPO` PR `number`.
+async fn tracked(store: &Arc<dyn Store>, number: i64) -> (ProjectId, TaskId) {
+    let clock = Arc::new(TestClock::new(T0));
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/o/r".into()),
+            host: "merges".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.as_ref().unwrap().id;
+    let service = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::days(14),
+        Duration::days(14),
+        Duration::seconds(90),
+    );
+    let task = service
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "tracked".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    DeliveryService::new(store.clone(), clock.clone())
+        .link_pr(
+            Caller::Human,
+            task.id,
+            &format!("https://github.com/{REPO}/pull/{number}"),
+        )
+        .await
+        .unwrap();
+    (project, task.id)
+}
+
+store_matrix!(project_and_axle_merger_from_task, |store: Arc<
+    dyn Store,
+>| async move {
+    let (project, task) = tracked(&store, 7).await;
+    store
+        .start_pr_merge(
+            task,
+            &axle::store::PendingPrMerge {
+                pr_url: format!("https://github.com/{REPO}/pull/7"),
+                uuid: "u1".into(),
+                head_sha: "h".into(),
+                method: axle::domain::MergeMethod::Squash,
+            },
+        )
+        .await
+        .unwrap();
+    let mut seven = Pr::new(7, T0, "feat: tracked", &["src/a.rs"]);
+    seven.by = None;
+    record(&*store, seven).await;
+    let mut eight = Pr::new(8, T0, "feat: untracked", &["src/b.rs"]);
+    eight.by = None;
+    record(&*store, eight).await;
+    let m = store.delivery_merge(REPO, 7).await.unwrap().unwrap();
+    assert_eq!(m.project_id, Some(project));
+    assert_eq!(
+        m.merged_by_kind,
+        MergedByKind::Ui,
+        "a pending task-page merge"
+    );
+    let m = store.delivery_merge(REPO, 8).await.unwrap().unwrap();
+    assert_eq!(m.project_id, None);
+    assert_eq!(m.merged_by_kind, MergedByKind::Forge);
+    let out = store
+        .delivery_merge_outcomes(&DeliveryMergeFilter {
+            project: Some(project),
+            since: T0 - Duration::days(1),
+            until: T0 + Duration::days(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.iter().map(|o| o.number).collect::<Vec<_>>(), [7]);
+});
+
+/// The migration's backfill: merged PR snapshots into the default branch (with their
+/// counted files) and merged PR rows no snapshot covers, fix-forwards linked as the writer
+/// links them, release PRs flagged, reverts known by title. The database is migrated to
+/// just before the delivery merges, seeded, then migrated the rest of the way.
+mod backfill {
+    use super::*;
+    use common::RawDb;
+    use common::bench::{Seeder, Sizes, id_of};
+
+    const BEFORE: i64 = 202612131900;
+
+    struct MigrationsUpTo(std::path::PathBuf);
+
+    impl MigrationsUpTo {
+        fn new(backend: &str, last: i64) -> Self {
+            let dir = std::env::temp_dir().join(format!("axl-mig-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("migrations")
+                .join(backend);
+            for entry in std::fs::read_dir(&src).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                let version: i64 = name.split('_').next().unwrap().parse().unwrap();
+                if version <= last {
+                    std::fs::copy(src.join(&name), dir.join(&name)).unwrap();
+                }
+            }
+            Self(dir)
+        }
+    }
+
+    impl Drop for MigrationsUpTo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn snapshot(
+        number: i64,
+        title: &str,
+        source: &str,
+        target: &str,
+        merged_at: &str,
+        files: &[&str],
+    ) -> String {
+        serde_json::json!({
+            "change": {
+                "number": number,
+                "title": title,
+                "source_branch": source,
+                "target_branch": target,
+                "default_branch": "main",
+                "merged_at": merged_at,
+                "merge_commit_sha": format!("sha{number}"),
+                "files": files.iter().map(|p| serde_json::json!({"path": p})).collect::<Vec<_>>(),
+            }
+        })
+        .to_string()
+    }
+
+    async fn seed(raw: RawDb) {
+        let token = axle::domain::TokenId::new();
+        raw.execute_raw(&format!(
+            "INSERT INTO tokens (id, label, hash, created_at)
+             VALUES ('{token}', 'bench', 'hash-{token}', '2026-01-01T00:00:00.000000Z')"
+        ))
+        .await
+        .unwrap();
+        let s = Seeder::new(raw.clone(), token, Sizes::at(0.004)).await;
+        s.base().await;
+        s.tasks().await;
+        let (scope, json) = if raw.is_sqlite() {
+            let id = raw
+                .text("SELECT id FROM scopes WHERE name = 'default'")
+                .await;
+            (format!("'{id}'"), "")
+        } else {
+            ("axl_current_scope()".to_string(), "::jsonb")
+        };
+        let rows = [
+            (
+                1,
+                "open",
+                snapshot(
+                    1,
+                    "feat: a",
+                    "feat/a",
+                    "main",
+                    "2026-11-01T12:00:00Z",
+                    &["src/a.rs", "Cargo.lock"],
+                ),
+            ),
+            (
+                2,
+                "merged",
+                snapshot(
+                    2,
+                    "fix: a",
+                    "fix/a",
+                    "main",
+                    "2026-11-02T12:00:00Z",
+                    &["src/a.rs"],
+                ),
+            ),
+            (
+                3,
+                "merged",
+                snapshot(
+                    3,
+                    "chore: release v1",
+                    "release-plz-2026-11-02",
+                    "main",
+                    "2026-11-02T13:00:00Z",
+                    &["src/a.rs"],
+                ),
+            ),
+            (
+                4,
+                "merged",
+                snapshot(
+                    4,
+                    "Fix: lockfile",
+                    "fix/lock",
+                    "main",
+                    "2026-11-03T12:00:00Z",
+                    &["Cargo.lock", "web/CHANGELOG.md"],
+                ),
+            ),
+            (
+                5,
+                "merged",
+                snapshot(
+                    5,
+                    "fix: late",
+                    "fix/late",
+                    "main",
+                    "2026-11-20T12:00:00Z",
+                    &["src/a.rs"],
+                ),
+            ),
+            (
+                6,
+                "merged",
+                snapshot(
+                    6,
+                    "feat: child",
+                    "feat/child",
+                    "feat/a",
+                    "2026-11-01T13:00:00Z",
+                    &["src/a.rs"],
+                ),
+            ),
+            (
+                8,
+                "merged",
+                snapshot(
+                    8,
+                    "Revert \"feat: a\"",
+                    "revert-1",
+                    "main",
+                    "2026-11-02T13:30:00Z",
+                    &["src/a.rs"],
+                ),
+            ),
+            (
+                10,
+                "merged",
+                snapshot(
+                    10,
+                    "feat: a",
+                    "feat/a",
+                    "main",
+                    "2026-11-01T12:00:00Z",
+                    &["src/a.rs", "Cargo.lock"],
+                ),
+            ),
+        ];
+        for (number, state, snap) in rows {
+            let snap = snap.replace('\'', "''");
+            raw.execute_raw(&format!(
+                "INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha,
+                     base_sha, state, draft, ci, merge_state, snapshot, credential, taken_at)
+                 VALUES ({scope}, 'github', 'github.com', 'O/R', {number}, 'h{number}', 'b',
+                         '{state}', FALSE, 'passing', 'clean', '{snap}'{json}, 'app',
+                         '2026-11-21T00:00:00.000000Z')"
+            ))
+            .await
+            .unwrap();
+        }
+        let (task, project) = (id_of(20, 0), id_of(1, 0));
+        raw.execute_raw(&format!(
+            "INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url, linked_by,
+                 head_ref, base_ref, head_sha, title, state, merged_at, merge_commit_sha,
+                 linked_at, default_branch)
+             VALUES ({scope}, '{task}', '{project}', 'o/r', 9,
+                     'https://github.com/o/r/pull/9', 'agent', 'fix/other', 'main', 'h9',
+                     'fix: other', 'merged', '2026-11-04T12:00:00.000000Z', 'sha9',
+                     '2026-11-04T00:00:00.000000Z', 'main')"
+        ))
+        .await
+        .unwrap();
+        raw.execute_raw(&format!(
+            "INSERT INTO task_events (scope_id, id, task_id, kind, payload, created_at)
+             VALUES ({scope}, '{}', '{task}', 'merged_from_ui', '{{\"number\": 9}}'{json},
+                     '2026-11-04T12:00:00.000000Z')",
+            uuid::Uuid::now_v7()
+        ))
+        .await
+        .unwrap();
+    }
+
+    async fn check(store: Arc<dyn Store>) {
+        let get = |n: i64| {
+            let store = store.clone();
+            async move { store.delivery_merge(REPO, n).await.unwrap() }
+        };
+        assert!(get(1).await.is_none(), "an open PR is no merge");
+        assert!(
+            get(6).await.is_none(),
+            "a merge into another branch is not counted"
+        );
+        let first = get(10).await.unwrap();
+        assert_eq!(first.files, ["src/a.rs"], "lockfiles are left out");
+        assert_eq!(first.title, "feat: a");
+        assert_eq!(first.merge_sha.as_deref(), Some("sha10"));
+        assert_eq!(first.merged_at, datetime!(2026-11-01 12:00 UTC));
+        assert_eq!(first.merged_by_kind, MergedByKind::Forge);
+        assert_eq!(get(2).await.unwrap().followup, ff(10));
+        let release = get(3).await.unwrap();
+        assert!(release.is_release);
+        assert_eq!(release.followup, None);
+        assert_eq!(get(4).await.unwrap().followup, None);
+        assert_eq!(get(5).await.unwrap().followup, None, "past the window");
+        let revert = get(8).await.unwrap();
+        assert!(revert.is_revert);
+        assert_eq!(revert.followup, None, "no body to link it by");
+        let row = get(9).await.unwrap();
+        assert_eq!(row.project_id, Some(id_of(1, 0).into()));
+        assert_eq!(row.merged_by_kind, MergedByKind::Ui);
+        assert!(row.files.is_empty());
+        let out = store
+            .delivery_merge_outcomes(&all(T0 - Duration::days(1), T0 + Duration::days(30)))
+            .await
+            .unwrap();
+        let numbers: Vec<i64> = out.iter().map(|o| o.number).collect();
+        assert_eq!(numbers, [10, 2, 8, 4, 9, 5]);
+        assert!(out[0].fixed_forward);
+        // The writer agrees with the backfill: recording #2 again changes nothing.
+        record(
+            &*store,
+            Pr::new(2, datetime!(2026-11-02 12:00 UTC), "fix: a", &["src/a.rs"]),
+        )
+        .await;
+        assert_eq!(get(2).await.unwrap().followup, ff(10));
+    }
+
+    #[tokio::test]
+    async fn sqlite() {
+        let dir = MigrationsUpTo::new("sqlite", BEFORE);
+        let file = common::sqlite_file();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(file.path())
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate::Migrator::new(dir.0.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        let raw = RawDb::Sqlite(pool.clone());
+        seed(raw.clone()).await;
+        let store: Arc<dyn Store> = Arc::new(
+            axle::store::sqlite::SqliteStore::from_pool(pool.clone())
+                .await
+                .unwrap(),
+        );
+        check(store).await;
+        raw.close().await;
+    }
+
+    #[cfg(feature = "pg-tests")]
+    #[tokio::test]
+    async fn postgres() {
+        let schema = common::pg_bare_schema().await;
+        let dir = MigrationsUpTo::new("postgres", BEFORE);
+        let path = dir.0.clone();
+        let outcome = common::catch_body({
+            let options = schema.options();
+            async move {
+                let pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(options.clone())
+                    .await
+                    .unwrap();
+                sqlx::migrate::Migrator::new(path.as_path())
+                    .await
+                    .unwrap()
+                    .run(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "SELECT set_config('axl.scope_id',
+                        (SELECT id::text FROM scopes WHERE name = 'default'), false)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let raw = RawDb::Postgres(pool.clone());
+                seed(raw.clone()).await;
+                let store: Arc<dyn Store> = Arc::new(
+                    axle::store::postgres::PostgresStore::from_pool(pool.clone())
+                        .await
+                        .unwrap(),
+                );
+                check(store).await;
+                pool.close().await;
+            }
+        })
+        .await;
+        drop(dir);
+        schema.drop().await;
+        common::resume(outcome);
+    }
+}

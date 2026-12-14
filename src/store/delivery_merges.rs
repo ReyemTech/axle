@@ -1,0 +1,144 @@
+//! The `delivery_merges` area: one fact row per PR merged into its repo's default branch,
+//! with the follow-up it is (a revert or a fix-forward of an earlier merge) and its counted
+//! changed files. The rules are `delivery::followups`; both backends share the types and
+//! the row merge here.
+//!
+//! - **Writer:** `record_delivery_merge`, called by the delivery engine for each merged PR
+//!   it observes, upserts the row and its files and, in the same transaction, links again
+//!   every merge of the repo that may credit it (`followups::relink`). A write that changes
+//!   nothing returns early.
+//! - **Readers:** `delivery_merge` (one row, with its files) and `delivery_merge_outcomes`
+//!   (the non-release merges in a window, with whether each was reverted or fixed forward).
+
+use time::OffsetDateTime;
+
+use crate::delivery::followups::{FollowUp, MergeFacts, MergedByKind, RevertMarks, counted_path};
+use crate::domain::ProjectId;
+
+pub use crate::delivery::followups::MergeOutcome;
+
+/// What the delivery engine saw of one merged PR.
+#[derive(Debug, Clone)]
+pub struct DeliveryMergeWrite<'a> {
+    /// `owner/name`, as `task_prs.repo` holds it.
+    pub repo: &'a str,
+    pub number: i64,
+    pub title: &'a str,
+    pub merge_sha: Option<&'a str>,
+    pub merged_at: OffsetDateTime,
+    /// Who merged it when the forge says so; `None`: from Axle's own merge records (a merge
+    /// from the task page, an auto-merge), else `forge`.
+    pub merged_by: Option<MergedByKind>,
+    pub is_release: bool,
+    pub revert: &'a RevertMarks,
+    /// The PR's changed files; the store keeps the counted ones (`followups::counted_path`).
+    /// Empty: keep what is stored.
+    pub files: &'a [String],
+}
+
+/// One stored merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryMerge {
+    pub project_id: Option<ProjectId>,
+    pub repo: String,
+    pub number: i64,
+    pub title: String,
+    pub merge_sha: Option<String>,
+    pub merged_at: OffsetDateTime,
+    pub merged_by_kind: MergedByKind,
+    pub is_release: bool,
+    pub is_revert: bool,
+    pub reverts_sha: Option<String>,
+    pub reverts_number: Option<i64>,
+    pub followup: Option<FollowUp>,
+    /// Counted changed files, sorted.
+    pub files: Vec<String>,
+}
+
+impl DeliveryMerge {
+    pub fn facts(&self) -> MergeFacts {
+        MergeFacts {
+            number: self.number,
+            merged_at: self.merged_at,
+            merge_sha: self.merge_sha.clone(),
+            title: self.title.clone(),
+            is_release: self.is_release,
+            is_revert: self.is_revert,
+            reverts_sha: self.reverts_sha.clone(),
+            reverts_number: self.reverts_number,
+            files: self.files.clone(),
+        }
+    }
+}
+
+/// Which merges `delivery_merge_outcomes` reads: merged in `[since, until)`, of `project`
+/// (or a project merged into it) when set.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryMergeFilter {
+    pub project: Option<ProjectId>,
+    pub since: OffsetDateTime,
+    pub until: OffsetDateTime,
+}
+
+/// The counted files of a write, sorted and without duplicates.
+pub fn counted_files(files: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = files.iter().filter(|p| counted_path(p)).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The row a write leaves: `existing` updated with `w`. A known merger (`ui`, `auto`) is
+/// kept over `forge`; revert marks a later write does not carry are kept; an empty file
+/// list keeps the stored files. `project` and `axle_kind` are what the backend looked up
+/// (used only when the stored row has none, or says `forge`).
+pub fn merged_row(
+    existing: Option<&DeliveryMerge>,
+    w: &DeliveryMergeWrite<'_>,
+    project: Option<ProjectId>,
+    axle_kind: MergedByKind,
+) -> DeliveryMerge {
+    let files = counted_files(w.files);
+    let kind = w.merged_by.unwrap_or(axle_kind);
+    DeliveryMerge {
+        project_id: existing.and_then(|e| e.project_id).or(project),
+        repo: w.repo.to_string(),
+        number: w.number,
+        title: w.title.to_string(),
+        merge_sha: w.merge_sha.map(str::to_string),
+        merged_at: w.merged_at,
+        merged_by_kind: match existing.map(|e| e.merged_by_kind) {
+            Some(k) if k != MergedByKind::Forge => k,
+            _ => kind,
+        },
+        is_release: w.is_release,
+        is_revert: w.revert.is_revert || existing.is_some_and(|e| e.is_revert),
+        reverts_sha: w
+            .revert
+            .sha
+            .clone()
+            .or_else(|| existing.and_then(|e| e.reverts_sha.clone())),
+        reverts_number: w
+            .revert
+            .number
+            .or_else(|| existing.and_then(|e| e.reverts_number)),
+        followup: existing.and_then(|e| e.followup),
+        files: if files.is_empty() {
+            existing.map(|e| e.files.clone()).unwrap_or_default()
+        } else {
+            files
+        },
+    }
+}
+
+/// Who merged a PR by Axle's records: an `auto_merged` event (or a live auto-merge action)
+/// naming it is `auto`, a `merged_from_ui` event (or a pending task-page merge) is `ui`.
+pub fn axle_merged_by(auto: bool, ui: bool) -> MergedByKind {
+    if auto {
+        MergedByKind::Auto
+    } else if ui {
+        MergedByKind::Ui
+    } else {
+        MergedByKind::Forge
+    }
+}

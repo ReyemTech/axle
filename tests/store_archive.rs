@@ -175,6 +175,24 @@ async fn seed_store(store: &dyn Store, raw: &RawDb) {
         ts(27)
     ))
     .await;
+    raw.execute(&format!(
+        r#"INSERT INTO delivery_merges
+           (project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
+            is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind)
+           VALUES ('{P1}', 'acme/web', 7, 'feat: a', 'abc123', {}, 'ui', FALSE, FALSE, NULL,
+                   NULL, NULL, NULL),
+                  ('{P1}', 'acme/web', 8, 'Revert "feat: a"', 'def456', {}, 'forge', FALSE,
+                   TRUE, 'abc123', 7, 7, 'revert')"#,
+        ts(28),
+        ts(29)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO delivery_merge_files (repo, number, path, merged_at)
+         VALUES ('acme/web', 7, 'src/a.rs', {})",
+        ts(28)
+    ))
+    .await;
     seed_forge(raw).await;
     for kind in ["TaskChanged", "MessageCreated", "TaskChanged"] {
         store
@@ -1025,7 +1043,7 @@ async fn check_backfill(raw: &RawDb) {
          'forge_credentials', 'forge_webhook_deliveries', 'forge_webhook_health', \
          'engine_observations', 'engine_sends', 'dependency_notices', 'usage_rollup', \
          'rollup_state', 'project_forge_repos', 'task_flow', 'task_flow_rollup', 'ci_episodes', \
-         'autonomy_snapshots'";
+         'autonomy_snapshots', 'delivery_merges', 'delivery_merge_files'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

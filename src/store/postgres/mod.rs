@@ -23,6 +23,7 @@ use super::{
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
+use super::{DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
@@ -44,6 +45,7 @@ mod auth;
 mod autonomy;
 mod delegations;
 mod delivery;
+mod delivery_merges;
 mod done_ack;
 mod engine;
 mod engine_sends;
@@ -1824,6 +1826,21 @@ impl Store for PostgresStore {
     }
 
     // ---- metrics ----
+
+    async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
+        PostgresStore::record_delivery_merge(self, w).await
+    }
+
+    async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
+        PostgresStore::delivery_merge(self, repo, number).await
+    }
+
+    async fn delivery_merge_outcomes(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeOutcome>> {
+        PostgresStore::delivery_merge_outcomes(self, filter).await
+    }
 
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         PostgresStore::process_metrics(self, filter).await

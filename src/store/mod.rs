@@ -21,6 +21,7 @@ mod auth;
 mod autonomy;
 mod delegations;
 mod delivery;
+mod delivery_merges;
 mod engine;
 mod events;
 mod forge;
@@ -53,6 +54,7 @@ pub use auth::*;
 pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
+pub use delivery_merges::*;
 pub use engine::*;
 pub use events::*;
 pub use forge::*;
@@ -1893,6 +1895,21 @@ pub trait Store: Send + Sync {
         &self,
         filter: &ProcessMetricsFilter,
     ) -> StoreResult<ProcessMetrics>;
+
+    // ---- delivery merges (see `store::delivery_merges`) ----
+
+    /// Records one PR merged into its repo's default branch (upserted by `(repo, number)`)
+    /// and its counted files, then links again, in the same transaction, every merge of
+    /// the repo that may now follow it up (`delivery::followups::relink`).
+    async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()>;
+    /// One recorded merge, with its counted files.
+    async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>>;
+    /// The non-release merges in `filter`'s window, oldest first, with whether each was
+    /// reverted or fixed forward.
+    async fn delivery_merge_outcomes(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeOutcome>>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 
