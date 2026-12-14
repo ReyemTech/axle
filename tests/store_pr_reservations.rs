@@ -694,3 +694,153 @@ store_matrix!(
         assert_eq!(stops, [13]);
     }
 );
+
+// A PR linked from another project's repository reserves its files in that project: it
+// overlaps the tasks there that change the same files, not the same-named files of its own
+// task's project.
+store_matrix!(
+    a_cross_project_pr_reserves_in_its_repositorys_project,
+    |store: Arc<dyn Store>| async move {
+        let px = Px::new(store).await;
+        let api = px
+            .store
+            .upsert_project("github.com/acme/api", "api", T0)
+            .await
+            .unwrap();
+        let task_in = |project: axle::domain::ProjectId, title: &'static str| {
+            let px = &px;
+            async move {
+                px.tasks
+                    .create(
+                        Caller::Human,
+                        NewTask {
+                            project_id: project,
+                            title: title.into(),
+                            requires_plan: Some(false),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let read = |repo: &'static str, n: i64| {
+            let px = &px;
+            async move {
+                px.store
+                    .update_pr_snapshot(
+                        &PrSnapshot {
+                            repo: repo.into(),
+                            number: n,
+                            state: PrState::Open,
+                            title: format!("Change {n}"),
+                            head_ref: format!("feat/{n}"),
+                            head_sha: format!("sha{n}"),
+                            base_ref: "main".into(),
+                            default_branch: Some("main".into()),
+                            merged_at: None,
+                            merge_commit_sha: None,
+                            mergeable: None,
+                        },
+                        px.clock.now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let link = |t: Task, url: &'static str| {
+            let px = &px;
+            async move {
+                px.delivery.link_pr(Caller::Human, t.id, url).await.unwrap();
+                t
+            }
+        };
+        // `cross` is a web task with a PR in acme/api; `there` an api task; `home` a web task.
+        let cross = link(
+            task_in(px.project.id, "cross").await,
+            "https://github.com/acme/api/pull/9",
+        )
+        .await;
+        let there = link(
+            task_in(api.id, "there").await,
+            "https://github.com/acme/api/pull/10",
+        )
+        .await;
+        let home = link(
+            task_in(px.project.id, "home").await,
+            "https://github.com/acme/web/pull/1",
+        )
+        .await;
+        read("acme/api", 9).await;
+        read("acme/api", 10).await;
+        read("acme/web", 1).await;
+        let files = strings(&["src/main.rs"]);
+        for (t, n) in [(&there, 10), (&home, 1), (&cross, 9)] {
+            let pr = px
+                .store
+                .task_prs(&[t.id])
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.number == Some(n))
+                .unwrap();
+            assert!(
+                px.delivery
+                    .apply_pr_files(t, &pr, &format!("sha{n}"), &files, false, true)
+                    .await
+                    .unwrap()
+            );
+        }
+        let live_in = |project: axle::domain::ProjectId| {
+            let px = &px;
+            async move {
+                let mut v: Vec<(String, axle::domain::ProjectId)> = px
+                    .store
+                    .live_reservations(Some(project), px.clock.now())
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.task.title, r.project_id))
+                    .collect();
+                v.sort();
+                v
+            }
+        };
+        assert_eq!(
+            live_in(api.id).await,
+            vec![("cross".into(), api.id), ("there".into(), api.id)]
+        );
+        assert_eq!(
+            live_in(px.project.id).await,
+            vec![("home".into(), px.project.id)]
+        );
+        // The overlap recorded on `cross` is with `there`'s PR, not with `home`'s.
+        let overlaps: Vec<String> = px
+            .store
+            .task_events(cross.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::PrOverlap)
+            .map(|e| {
+                e.payload.unwrap()["other_task"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(overlaps, vec![there.id.to_string()]);
+        let live = px
+            .store
+            .live_reservations(None, px.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(
+            overlaps_with(cross.id, api.id, &files, &live)
+                .iter()
+                .map(|o| o.task.id)
+                .collect::<Vec<_>>(),
+            vec![there.id]
+        );
+    }
+);

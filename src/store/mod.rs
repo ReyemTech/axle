@@ -1449,8 +1449,10 @@ pub trait Store: Send + Sync {
     /// `paths_declared` event (payload: `paths_payload`, note: `paths_note`), an unchanged one
     /// records nothing. `None` when the session does not hold the task.
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>>;
-    /// The live reservations at `now`, in `project` (the task's home project) or every project:
-    /// one entry per task, source and (for `pr`) PR, ordered by task id. A declared reservation
+    /// The live reservations at `now`, in `project` or every project: one entry per task,
+    /// source and (for `pr`) PR, ordered by task id. A reservation is in its
+    /// `LiveReservation::project_id`: a `pr` one in its PR's repository's project, a declared
+    /// one in the task's. A declared reservation
     /// is live while the task is `planning`, `claimed`, `blocked` or `review`, its lease has not
     /// expired, and it is held by the agent that declared the paths; a `pr` one while its own
     /// PR is linked to the task and open and the task is neither done nor cancelled (its `pr`

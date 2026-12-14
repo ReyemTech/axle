@@ -437,6 +437,9 @@ pub struct LiveReservation {
     pub paths: Vec<String>,
     /// For `pr`: the linked PR's number.
     pub pr: Option<i64>,
+    /// The project whose files these are: for `pr`, the project of the PR's repository (a
+    /// task can link a PR from another project's repository), else the task's.
+    pub project_id: ProjectId,
 }
 
 /// Another live task whose reservations overlap `mine`: its globs that overlap (`theirs`), the
@@ -489,7 +492,7 @@ struct Hit {
     pr: Option<i64>,
 }
 
-/// The live tasks in `project`, other than `task`, whose reservations overlap `mine`, in
+/// The live tasks, other than `task`, whose reservations in `project` overlap `mine`, in
 /// `live`'s order (one entry per task, whatever the sources).
 pub fn overlaps_with(
     task: TaskId,
@@ -500,7 +503,7 @@ pub fn overlaps_with(
     overlaps_except(project, mine, live, |t| t.id == task)
 }
 
-/// The live tasks in `project` whose reservations overlap `mine`, leaving out every task
+/// The live tasks whose reservations in `project` overlap `mine`, leaving out every task
 /// `skip` picks, in `live`'s order (one entry per task, whatever the sources). The git guard
 /// skips the tasks the committing session holds.
 pub fn overlaps_except(
@@ -539,29 +542,26 @@ impl<'a> PreparedReservations<'a> {
             if counts.contains_key(&r.task.id) {
                 continue;
             }
-            // `paths_of`: every glob of the task, each once.
+            // `paths_of`: every glob of the task, each once with the project it is in.
             let mut seen = BTreeSet::new();
-            let mine: Vec<(&String, &Compiled)> = self
+            let mine: Vec<(ProjectId, &Compiled)> = self
                 .live
                 .iter()
                 .zip(&self.compiled)
                 .filter(|(o, _)| o.task.id == r.task.id)
-                .flat_map(|(_, c)| c.iter())
-                .filter(|(p, _)| seen.insert(*p))
-                .map(|(p, c)| (*p, c))
+                .flat_map(|(o, c)| c.iter().map(move |pc| (o.project_id, pc)))
+                .filter(|(project, (p, _))| seen.insert((*project, *p)))
+                .map(|(project, (_, c))| (project, c))
                 .collect();
             let mut hit: BTreeSet<TaskId> = BTreeSet::new();
             for (o, theirs) in self.live.iter().zip(&self.compiled) {
-                if o.task.project_id != r.task.project_id
-                    || o.task.id == r.task.id
-                    || hit.contains(&o.task.id)
-                {
+                if o.task.id == r.task.id || hit.contains(&o.task.id) {
                     continue;
                 }
-                if theirs
-                    .iter()
-                    .any(|(_, t)| mine.iter().any(|(_, m)| meets(t, m)))
-                {
+                if theirs.iter().any(|(_, t)| {
+                    mine.iter()
+                        .any(|(project, m)| *project == o.project_id && meets(t, m))
+                }) {
                     hit.insert(o.task.id);
                 }
             }
@@ -570,13 +570,13 @@ impl<'a> PreparedReservations<'a> {
         counts
     }
 
-    /// `overlaps_with(live[i].task.id, live[i].task.project_id, &live[i].paths,
-    /// &live[j..=j])`: whether entry `i`'s globs overlap entry `j`'s, as that would answer.
+    /// `overlaps_with(live[i].task.id, live[i].project_id, &live[i].paths, &live[j..=j])`:
+    /// whether entry `i`'s globs overlap entry `j`'s, as that would answer.
     pub fn overlap_between(&self, i: usize, j: usize) -> Option<Overlap> {
         let r = &self.live[i];
         let mine: Vec<(&String, &Compiled)> =
             self.compiled[i].iter().map(|(p, c)| (*p, c)).collect();
-        self.overlaps_in(r.task.project_id, &mine, j..j + 1, |t| t.id == r.task.id)
+        self.overlaps_in(r.project_id, &mine, j..j + 1, |t| t.id == r.task.id)
             .pop()
     }
 
@@ -591,7 +591,7 @@ impl<'a> PreparedReservations<'a> {
         let mut by_task: BTreeMap<TaskId, Hit> = BTreeMap::new();
         for k in entries {
             let r = &self.live[k];
-            if r.task.project_id != project || skip(&r.task) {
+            if r.project_id != project || skip(&r.task) {
                 continue;
             }
             for (theirs, t) in &self.compiled[k] {

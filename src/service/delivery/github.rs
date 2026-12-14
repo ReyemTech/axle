@@ -374,7 +374,7 @@ impl DeliveryService {
             return Ok(None);
         };
         if previous.state == PrState::Open && s.state != PrState::Open {
-            self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
+            self.clear_pr_files(&task, previous.project_id, &s.repo, s.number, &open_prs)
                 .await?;
         }
         self.track_conflict(&task, s, false).await?;
@@ -596,7 +596,8 @@ impl DeliveryService {
     /// Records the files `pr` changes at `head_sha` (names as GitHub lists them, `truncated`
     /// when the list was cut at `MAX_PR_FILES`, `listed` when it is the forge's own file list
     /// rather than a stand-in, see `PrPathsWrite::listed`) as the task's `pr` reservations.
-    /// When they change (a new head or a new set), each other task in the project whose open PR starts
+    /// When they change (a new head or a new set), each other task whose open PR in the same
+    /// repository's project (the PR's, not always the task's) starts
     /// or stops changing the same files gets a `pr_overlap` event on this task (no message:
     /// Needs you shows an overlap only once it lasts, see `ui::needs`), and the boards of
     /// every overlapping task refresh. Returns whether the store took the write (the PR still
@@ -615,20 +616,20 @@ impl DeliveryService {
         };
         let (paths, skipped) = pr_file_globs(files);
         let now = self.clock.now();
-        let live = self
-            .store
-            .live_reservations(Some(task.project_id), now)
-            .await?;
-        let overlaps = overlaps_with(task.id, task.project_id, &paths, &live);
+        // The PR's files are its repository's: compared with the reservations in that
+        // repository's project, which is not the task's for a PR linked from another one.
+        let project = pr.project_id;
+        let live = self.store.live_reservations(Some(project), now).await?;
+        let overlaps = overlaps_with(task.id, project, &paths, &live);
         let prs: Vec<LiveReservation> = live
             .iter()
             .filter(|r| r.source == ReservationSource::Pr)
             .cloned()
             .collect();
         // Per PR on both sides: this PR's own files, and each other task's PR by its number.
-        let old_paths = own_pr_paths(task.id, number, &prs);
-        let before = pr_overlaps(task, &old_paths, &prs);
-        let after = pr_overlaps(task, &paths, &prs);
+        let old_paths = own_pr_paths(task.id, project, number, &prs);
+        let before = pr_overlaps(task, project, &old_paths, &prs);
+        let after = pr_overlaps(task, project, &paths, &prs);
         let Some(recorded) = self
             .store
             .record_pr_paths(&PrPathsWrite {
@@ -675,18 +676,20 @@ impl DeliveryService {
             .collect())
     }
 
-    /// Ends the `pr` reservations of `task`'s PR `repo`#`number` (merged or closed), and the
-    /// overlaps they had; its other PRs keep theirs. `prs` are the live `pr` reservations
-    /// read before the PR's new state was stored, which ended its own.
+    /// Ends the `pr` reservations of `task`'s PR `repo`#`number` (merged or closed; its
+    /// repository is `project`'s), and the overlaps they had; its other PRs keep theirs.
+    /// `prs` are the live `pr` reservations read before the PR's new state was stored, which
+    /// ended its own.
     async fn clear_pr_files(
         &self,
         task: &Task,
+        project: crate::domain::ProjectId,
         repo: &str,
         number: i64,
         prs: &[LiveReservation],
     ) -> Result<(), DeliveryError> {
-        let old_paths = own_pr_paths(task.id, number, prs);
-        let before = pr_overlaps(task, &old_paths, prs);
+        let old_paths = own_pr_paths(task.id, project, number, prs);
+        let before = pr_overlaps(task, project, &old_paths, prs);
         let cleared = self
             .store
             .record_pr_paths(&PrPathsWrite {
@@ -922,19 +925,30 @@ impl DeliveryService {
     }
 }
 
-/// The paths `task`'s PR `number` reserves in `prs` (live `pr` reservations, one per PR).
-fn own_pr_paths(task: TaskId, number: i64, prs: &[LiveReservation]) -> Vec<String> {
+/// The paths `task`'s PR `number` in `project`'s repository reserves in `prs` (live `pr`
+/// reservations, one per PR).
+fn own_pr_paths(
+    task: TaskId,
+    project: crate::domain::ProjectId,
+    number: i64,
+    prs: &[LiveReservation],
+) -> Vec<String> {
     prs.iter()
-        .filter(|r| r.task.id == task && r.pr == Some(number))
+        .filter(|r| r.task.id == task && r.project_id == project && r.pr == Some(number))
         .flat_map(|r| r.paths.iter().cloned())
         .collect()
 }
 
-/// The other tasks' open PRs whose files overlap `paths`: one entry per PR, named by its own
-/// number (`overlaps_with` alone gives one per task).
-fn pr_overlaps(task: &Task, paths: &[String], prs: &[LiveReservation]) -> Vec<Overlap> {
+/// The other tasks' open PRs in `project` whose files overlap `paths`: one entry per PR,
+/// named by its own number (`overlaps_with` alone gives one per task).
+fn pr_overlaps(
+    task: &Task,
+    project: crate::domain::ProjectId,
+    paths: &[String],
+    prs: &[LiveReservation],
+) -> Vec<Overlap> {
     prs.iter()
-        .flat_map(|r| overlaps_with(task.id, task.project_id, paths, std::slice::from_ref(r)))
+        .flat_map(|r| overlaps_with(task.id, project, paths, std::slice::from_ref(r)))
         .collect()
 }
 

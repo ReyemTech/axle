@@ -35,6 +35,17 @@ macro_rules! live {
     };
 }
 
+/// The project a reservation's files are in: a `pr` reservation's PR row's project (the
+/// PR's repository's), else the task's.
+macro_rules! res_project {
+    () => {
+        "COALESCE((SELECT pp.project_id FROM task_prs pp
+                       WHERE pp.scope_id = ?1 AND r.source = 'pr' AND pp.task_id = t.id
+                         AND pp.repo = r.pr_repo AND pp.number = r.pr_number),
+                      t.project_id)"
+    };
+}
+
 impl SqliteStore {
     pub(super) async fn declare_paths(
         &self,
@@ -155,9 +166,13 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             ", r.source AS r_source, r.glob AS r_glob, r.pr_repo AS r_repo,
-                    r.pr_number AS r_pr
+                    r.pr_number AS r_pr, ",
+            res_project!(),
+            " AS r_project
                FROM file_reservations r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.task_id
-              WHERE r.scope_id = ?1 AND (?3 IS NULL OR t.project_id = ?3) AND ",
+              WHERE r.scope_id = ?1 AND (?3 IS NULL OR ",
+            res_project!(),
+            " = ?3) AND ",
             live!(),
             " ORDER BY t.id, r.source, r.pr_repo, r.pr_number, r.glob"
         ))
@@ -194,6 +209,7 @@ impl SqliteStore {
                         source,
                         paths: vec![glob],
                         pr,
+                        project_id: uuid_of(r.try_get::<&str, _>("r_project")?)?,
                     })
                 }
             }

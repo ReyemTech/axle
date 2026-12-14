@@ -852,7 +852,9 @@ Reservations **warn, they never block**: nothing is refused because of an overla
   path as well). They are live while the PR is open and the task is neither done nor
   cancelled, whatever its lease, so a `delivering` task's PR still reserves its files; they
   end when the PR merges, closes or is unlinked. With a stack of PRs, each PR reserves its
-  own files and is named as their PR: merging the bottom PR ends only its reservations. Each
+  own files and is named as their PR: merging the bottom PR ends only its reservations. A PR
+  linked from another project's repository reserves its files in that project, so it is
+  compared with that project's live work, not with its task's own project. Each
   change records a `pr_paths` event ("PR #12 changes 4 files"). When two open PRs in a
   project start or stop changing the same files, a `pr_overlap` event is recorded per pair of
   PRs (each PR of a stack separately), and a task done or cancelled with its PR still open
