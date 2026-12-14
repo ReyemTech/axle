@@ -14,7 +14,11 @@ async fn human_creates_task_visible_on_board() {
     // The board offers the create form.
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&board, "form[action='/ui/tasks'] input[name=title]").len(),
+        select_texts(
+            &board,
+            ".new-task-fallback form[action='/ui/tasks'] input[name=title]",
+        )
+        .len(),
         1
     );
 

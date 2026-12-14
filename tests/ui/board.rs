@@ -1737,7 +1737,7 @@ mod priority {
         let cookie = app.login().await;
         let web = app.agent(WEB, "mac", "claude-code").await;
         let page = app.get("/ui/board", Some(&cookie)).await;
-        let select = "form[action='/ui/tasks'] select[name=priority]";
+        let select = ".new-task-fallback form[action='/ui/tasks'] select[name=priority]";
         assert_eq!(
             select_texts(&page, &format!("{select} option")),
             ["urgent", "high", "normal", "low"]

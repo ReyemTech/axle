@@ -382,12 +382,9 @@ fn stylesheet_polish() {
     // The compose form inside the reader is not pushed right.
     assert!(css.contains(".reader .compose { margin-left: 0; }"));
     // No coloured side-tab borders.
-    for side in [
-        "border-left:",
-        "border-right:",
-        "border-left-color",
-        "border-inline-start",
-    ] {
+    // The drawer intentionally removes its right border to sit flush with the viewport.
+    assert!(css.contains(".drawer {") && css.contains("border-right: 0;"));
+    for side in ["border-left:", "border-left-color", "border-inline-start"] {
         assert!(!css.contains(side), "{side}");
     }
 }
