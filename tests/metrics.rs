@@ -968,4 +968,10 @@ async fn background_jobs_are_timed_and_their_failures_counted() {
     let body = app.body().await;
     assert_eq!(errors(&body, "wake"), Some(1.0), "{body}");
     assert_eq!(count(&body, "wake"), Some(2.0), "{body}");
+
+    // A snapshot that could not be stored still serves here, but counts as a failure.
+    store.fail_once("put_autonomy_snapshot");
+    app.state.autonomy.publish().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(errors(&body, "autonomy_snapshot"), Some(1.0), "{body}");
 }

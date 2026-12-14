@@ -300,7 +300,12 @@ impl AutonomyService {
             Ok(true) => {}
             // Another process stored one computed later: serve that one, announce nothing.
             Ok(false) => return Ok(self.stored().await?.unwrap_or(snap)),
-            Err(e) => eprintln!("axl: autonomy snapshot not stored: {e}"),
+            Err(e) => {
+                // The in-memory snapshot stands, but other processes keep the old one.
+                self.metrics
+                    .tick_error(crate::metrics::TickLoop::AutonomySnapshot);
+                eprintln!("axl: autonomy snapshot not stored: {e}");
+            }
         }
         // With nothing shown before (no snapshot held or stored), nobody is told.
         if let Some(bus) = &self.events

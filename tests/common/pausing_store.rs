@@ -1401,6 +1401,7 @@ impl Store for PausingStore {
 
     async fn put_autonomy_snapshot(&self, row: &AutonomySnapshotRow) -> StoreResult<bool> {
         self.before("put_autonomy_snapshot").await;
+        self.maybe_fail("put_autonomy_snapshot")?;
         self.inner.put_autonomy_snapshot(row).await
     }
 
