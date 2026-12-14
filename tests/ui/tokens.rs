@@ -66,7 +66,6 @@ fn github_ok(stub: &GithubStub) {
     for p in [
         "pulls?per_page=1",
         "commits?per_page=1",
-        "deployments?per_page=1",
         "commits/main/status",
     ] {
         stub.get(
@@ -75,10 +74,10 @@ fn github_ok(stub: &GithubStub) {
         );
     }
     stub.get(
-        "/repos/acme/web/commits/main/check-runs?per_page=1",
+        "/repos/acme/web/deployments?per_page=1",
         vec![
             StubResponse::json(403, json!({}))
-                .header("x-accepted-github-permissions", "checks=read"),
+                .header("x-accepted-github-permissions", "deployments=read"),
         ],
     );
 }

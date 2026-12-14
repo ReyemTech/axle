@@ -862,7 +862,10 @@ and `create` when it hands off, also exit 3 while something is still missing.
 **`axl github token`** stores a fine-grained personal token: the read token, or with
 `--merge` the token that writes (merges, review requests, retargets). It opens GitHub's
 new-token form with the name, a 90-day expiry and the permissions Axle needs already
-filled in ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
+filled in, the same ones as the web UI's create links: Pull requests, Contents, Commit
+statuses and Deployments (read) for the read token, Contents and Pull requests (write) for
+the merge token, with no Checks (GitHub's form has none for fine-grained tokens) and no
+Metadata (always granted) ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
 `--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the
 repositories of your projects, click **Generate**, and paste the token into the hidden
 prompt. The server checks it against every project repository (reads; for a merge token,
@@ -876,7 +879,7 @@ CLI prints each repository's result:
 
 ```text
 acme/web: every permission Axle needs
-acme/api: lacks Checks: read
+acme/api: lacks Deployments: read
 Stored the read token …WXYZ; status: axl github status
 ```
 

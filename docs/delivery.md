@@ -370,10 +370,15 @@ use, with these repository permissions, all **Read-only**:
 |---|---|
 | Metadata | Required by GitHub for every fine-grained token |
 | Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments, review threads (resolved or not, through GraphQL) and the PR's conversation comments (review rounds) |
-| Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
 | Contents | Releases, tags, commits and compare (the releases and tags sources) |
 | Deployments | Deployments and their statuses (the deployments source) |
+
+There is no Checks permission to add: GitHub's form has none for fine-grained tokens, which
+cannot call the Checks REST API. Axle reads check runs on the head SHA through the pull
+request's GraphQL `statusCheckRollup` instead. `axl github token` and the web UI's
+**Create a read token on GitHub** fill in the same permissions (Metadata is always granted,
+so neither asks for it).
 
 This token (`AXL_GITHUB_TOKEN`) is only ever used to read. Every write to GitHub goes
 through a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only.
@@ -530,13 +535,13 @@ first check.
 merge token:
 
 ```sh
-axl github token            # read token: Metadata, Pull requests, Checks, Commit statuses, Contents, Deployments (read)
+axl github token            # read token: Pull requests, Contents, Commit statuses, Deployments (read)
 axl github token --merge    # merge token: Contents and Pull requests (read and write)
 ```
 
 Each opens GitHub's token form already filled in (pick the repositories, click
 **Generate**), takes the token in a hidden prompt, and has the server check it on every
-project repository before storing it: `acme/api: lacks Checks: read` tells you what to add.
+project repository before storing it: `acme/api: lacks Deployments: read` tells you what to add.
 A stored token comes before the env tokens and after the App
 ([GitHub credentials](#github-credentials)).
 

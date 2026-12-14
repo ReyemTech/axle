@@ -236,6 +236,9 @@ impl TokenVerifier {
             path,
             permission,
         };
+        // No Checks probe: a fine-grained token cannot hold Checks (GitHub's form has no such
+        // permission) and the engine reads checks through GraphQL's `statusCheckRollup`, so a
+        // `/check-runs` 403 would report a permission no token can get.
         let mut probes = vec![
             get(
                 format!("/repos/{repo}/pulls?per_page=1"),
@@ -245,10 +248,6 @@ impl TokenVerifier {
             get(
                 format!("/repos/{repo}/deployments?per_page=1"),
                 "deployments=read",
-            ),
-            get(
-                format!("/repos/{repo}/commits/{default_branch}/check-runs?per_page=1"),
-                "checks=read",
             ),
             get(
                 format!("/repos/{repo}/commits/{default_branch}/status"),

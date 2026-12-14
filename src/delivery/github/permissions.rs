@@ -33,7 +33,9 @@ pub fn missing_message(source_short: &str, permission: Option<&str>, repo: &str)
     }
 }
 
-/// What a read token needs on each repository (`docs/delivery.md`, "The token").
+/// What a credential that reads needs on each repository; an App installation's grants are
+/// checked against it. A fine-grained token cannot hold Checks, so the token form asks for
+/// [`READ_TOKEN_PERMISSIONS`] instead.
 pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
     ("pull_requests", "read"),
@@ -43,13 +45,43 @@ pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("deployments", "read"),
 ];
 
-/// What a merge token needs on each repository (`docs/delivery.md`, "The merge token");
-/// [`WORKFLOWS`] is added when the operator opts in.
+/// What a credential that merges needs on each repository; an App installation's grants are
+/// checked against it. [`WORKFLOWS`] is added when the operator opts in.
 pub const MERGE_PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
     ("contents", "write"),
     ("pull_requests", "write"),
 ];
+
+/// What GitHub's fine-grained token form asks for in a read token (`docs/delivery.md`, "The
+/// token"). It has no Checks permission (fine-grained tokens cannot call the Checks API;
+/// Axle reads checks through GraphQL's `statusCheckRollup`), and Metadata: read is always
+/// granted, so neither is a template parameter.
+pub const READ_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
+    ("pull_requests", "read"),
+    ("contents", "read"),
+    ("statuses", "read"),
+    ("deployments", "read"),
+];
+
+/// What GitHub's fine-grained token form asks for in a merge (write) token
+/// (`docs/delivery.md`, "The merge token"); Metadata: read is always granted.
+pub const MERGE_TOKEN_PERMISSIONS: &[(&str, &str)] =
+    &[("contents", "write"), ("pull_requests", "write")];
+
+/// The `<permission>=<level>` parameters of GitHub's fine-grained token template URL, shared
+/// by `axl github token` and the UI's "Create a … token on GitHub" links so they cannot
+/// drift apart: the read set, or the merge set plus [`WORKFLOWS`] when `workflows`.
+pub fn token_form_permissions(merge: bool, workflows: bool) -> Vec<(&'static str, &'static str)> {
+    if !merge {
+        return READ_TOKEN_PERMISSIONS.to_vec();
+    }
+    let mut perms = MERGE_TOKEN_PERMISSIONS.to_vec();
+    if workflows {
+        perms.push(WORKFLOWS);
+    }
+    perms
+}
 
 /// The GitHub App's permissions (spec §7): it reads and writes, so its set covers both.
 pub const APP_PERMISSIONS: &[(&str, &str)] = &[
@@ -185,6 +217,37 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn token_form_permissions_have_no_checks() {
+        for (merge, workflows) in [(false, false), (true, false), (true, true)] {
+            let perms = token_form_permissions(merge, workflows);
+            assert!(!perms.is_empty());
+            assert!(perms.iter().all(|(name, _)| *name != "checks"), "{perms:?}");
+            assert!(
+                perms.iter().all(|(name, _)| *name != "metadata"),
+                "{perms:?}"
+            );
+        }
+        assert_eq!(token_form_permissions(false, true), READ_TOKEN_PERMISSIONS);
+        assert!(token_form_permissions(true, true).contains(&WORKFLOWS));
+        assert!(!token_form_permissions(true, false).contains(&WORKFLOWS));
+    }
+
+    #[test]
+    fn token_sets_cover_the_credential_sets_but_checks_and_metadata() {
+        for (token, full) in [
+            (READ_TOKEN_PERMISSIONS, READ_PERMISSIONS),
+            (MERGE_TOKEN_PERMISSIONS, MERGE_PERMISSIONS),
+        ] {
+            let expected: Vec<_> = full
+                .iter()
+                .filter(|(name, _)| *name != "checks" && *name != "metadata")
+                .collect();
+            assert_eq!(expected.len(), token.len(), "{token:?} vs {full:?}");
+            assert!(expected.iter().all(|p| token.contains(p)), "{token:?}");
+        }
     }
 
     #[test]
