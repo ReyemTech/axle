@@ -755,6 +755,31 @@ impl PostgresStore {
                  ORDER BY done_at DESC, id DESC
                  LIMIT $12"
             ),
+            (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
+                "status IN ('done', 'cancelled') AND ",
+                " AND ($11::uuid IS NULL
+                    OR (COALESCE(done_at, (SELECT e.created_at FROM task_events e
+                                            WHERE e.scope_id = tasks.scope_id
+                                              AND e.task_id = tasks.id
+                                              AND e.kind IN ('cancelled', 'request_declined')
+                                            ORDER BY e.created_at DESC, e.id DESC LIMIT 1)), id)
+                       < (SELECT COALESCE(cursor_task.done_at,
+                                          (SELECT e.created_at FROM task_events e
+                                            WHERE e.scope_id = cursor_task.scope_id
+                                              AND e.task_id = cursor_task.id
+                                              AND e.kind IN ('cancelled', 'request_declined')
+                                            ORDER BY e.created_at DESC, e.id DESC LIMIT 1)),
+                                 cursor_task.id
+                            FROM tasks cursor_task WHERE cursor_task.scope_id = tasks.scope_id
+                              AND cursor_task.id = $11))
+                 ORDER BY COALESCE(done_at, (SELECT e.created_at FROM task_events e
+                                              WHERE e.scope_id = tasks.scope_id
+                                                AND e.task_id = tasks.id
+                                                AND e.kind IN ('cancelled', 'request_declined')
+                                              ORDER BY e.created_at DESC, e.id DESC LIMIT 1)) DESC,
+                          id DESC
+                 LIMIT $12"
+            ),
             (TaskOrder::Created, _, true, _) => list_sql!("parent_id = $4 AND ", created!()),
             (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
             (TaskOrder::Created, false, false, true) => {

@@ -3350,6 +3350,74 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    finished_newest_orders_done_and_cancelled_on_one_cursor,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("h1", "claude-code").await;
+
+        let done_old = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, done_old.id).await.unwrap());
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .complete(&a, done_old.id, done("old"))
+            .await
+            .unwrap();
+
+        let cancelled = env.task(&a, Eligibility::default()).await;
+        env.clock.advance(Duration::minutes(1));
+        env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
+
+        let done_new = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, done_new.id).await.unwrap());
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .complete(&a, done_new.id, done("new"))
+            .await
+            .unwrap();
+
+        let filter = TaskFilter {
+            project: Some(project_of(&a)),
+            order: TaskOrder::FinishedNewest,
+            limit: Some(2),
+            ..TaskFilter::default()
+        };
+        let first = env.store.list_tasks(&filter).await.unwrap();
+        assert_eq!(
+            first.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![done_new.id, cancelled.id]
+        );
+        assert_eq!(first[0].status, TaskStatus::Done);
+        assert_eq!(first[1].status, TaskStatus::Cancelled);
+
+        let second = env
+            .store
+            .list_tasks(&TaskFilter {
+                after: Some(first[1].id),
+                ..filter.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![done_old.id]
+        );
+
+        let done_only = env
+            .store
+            .list_tasks(&TaskFilter {
+                status: Some(TaskStatus::Done),
+                ..filter
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            done_only.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![done_new.id, done_old.id]
+        );
+    }
+);
+
 /// Old low, then normal, high and urgent, a second apart, all open in `by`'s project; the
 /// template they are cloned from is cancelled so it is not a candidate. Returned oldest first.
 async fn mixed_ages(env: &Env, by: &Resolved, sanctioned: bool) -> Vec<Task> {
