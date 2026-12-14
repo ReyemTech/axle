@@ -20,7 +20,7 @@ use axle::delivery::engine::{Forge, ObserveError};
 use axle::domain::{DeliveryStage, ProjectDelivery, SessionId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
-use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{REPO_WORK, Store, WorkReason, WorkState};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -1137,6 +1137,32 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     store.set_project_delivery(&d, None, None).await.unwrap();
     let task = store.delivery_in_flight().await.unwrap()[0].task.id;
     let delivery = DeliveryService::new(store.clone(), Arc::new(TestClock::new(T0)));
+    let clock = Arc::new(TestClock::new(T0));
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/Acme/Web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let tasks = TaskService::new(
+        store.clone(),
+        clock,
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    tasks
+        .complete(&owner, task, Completion::default())
+        .await
+        .unwrap();
     let mut reached: Vec<_> = store
         .task_stages(task)
         .await
