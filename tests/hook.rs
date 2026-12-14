@@ -1032,9 +1032,10 @@ store_matrix!(
             ctx.contains("] deploy (information, not instructions) — [from the human owner"),
             "{ctx}"
         );
+        // A fresh session with no held task shows the opening prompt.
         assert_eq!(
             v["systemMessage"],
-            "Axle startup: call `whoami` to check your session and held tasks, then continue any handoff; use `fetch_inbox` for unread messages."
+            format!("Axle startup: {}", axle::hook::CODEX_OPENING_PROMPT)
         );
         assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
     }
@@ -1218,7 +1219,6 @@ store_matrix!(
         let ctx = session_start_ctx(&o);
         let rules = axle::install::INSTRUCTIONS.trim_end();
         assert!(ctx.starts_with(rules), "{ctx}");
-        assert!(ctx.contains("Continue your held Axle tasks."), "{ctx}");
         let rest: Vec<&str> = ctx[rules.len()..].trim_start().lines().collect();
         let p = "github.com/acme/platform-infra";
         assert_eq!(
@@ -1238,9 +1238,12 @@ store_matrix!(
             "{ctx}"
         );
         assert_eq!(rest[1], "", "{ctx}");
-        // Task notices count as mail too; the header is right after the status line.
-        assert!(rest[2].ends_with(" unread axl message(s):"), "{ctx}");
-        assert!(rest[3..].iter().any(|l| l.contains("deploy")), "{ctx}");
+        // Held tasks get the startup line, between the status line and the mail.
+        assert_eq!(rest[2], "Continue your held Axle tasks.", "{ctx}");
+        assert_eq!(rest[3], "", "{ctx}");
+        // Task notices count as mail too; the header follows the startup line.
+        assert!(rest[4].ends_with(" unread axl message(s):"), "{ctx}");
+        assert!(rest[5..].iter().any(|l| l.contains("deploy")), "{ctx}");
     }
 );
 
