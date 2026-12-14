@@ -129,20 +129,43 @@ pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -
     Ok(())
 }
 
+/// The start of `task`'s open ready-to-merge episode, and the latest time any of its
+/// ready-to-merge episodes started or ended.
+async fn ready_marks(
+    c: &mut PgConnection,
+    task: TaskId,
+) -> StoreResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
+    Ok(sqlx::query_as(
+        "SELECT MAX(started_at) FILTER (WHERE ended_at IS NULL),
+                MAX(COALESCE(ended_at, started_at))
+           FROM delivery_waits
+          WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2",
+    )
+    .bind(task.as_uuid())
+    .bind(WaitKind::ReadyToMerge.as_str())
+    .fetch_one(&mut *c)
+    .await?)
+}
+
 impl PostgresStore {
     pub(super) async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
-        let mut tx = begin(&self.db).await?;
         let kind = WaitKind::ReadyToMerge;
-        let (open_at, last): (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
-            "SELECT MAX(started_at) FILTER (WHERE ended_at IS NULL),
-                    MAX(COALESCE(ended_at, started_at))
-               FROM delivery_waits
-              WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2",
+        // Most readings change nothing: decide on a read connection first, so they open no
+        // write transaction, then again in it.
+        let (open_at, last) = ready_marks(&mut *self.db.read().await?, w.task).await?;
+        if ready_step(open_at, last, w) == ReadyStep::Nothing {
+            return Ok(false);
+        }
+        let mut tx = begin(&self.db).await?;
+        // The task's row lock serialises its readings (the event writers hold it too), so
+        // two at once step one after the other.
+        sqlx::query(
+            "SELECT 1 FROM tasks WHERE scope_id = axl_current_scope() AND id = $1 FOR UPDATE",
         )
         .bind(w.task.as_uuid())
-        .bind(kind.as_str())
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
+        let (open_at, last) = ready_marks(&mut tx, w.task).await?;
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, w.task, kind, w.at).await?,

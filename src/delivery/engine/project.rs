@@ -570,16 +570,25 @@ impl Projector {
     ///   stand-in (the query's first page, kept when the files read failed). A listed list
     ///   is applied once at its head, however incomplete (an oversized PR) it is.
     ///
-    /// Once the rows are written, the task's wait on the owner's merge follows the stack
-    /// as the board badge judges it (`super::waits::track`).
+    /// The task's wait on the owner's merge follows the stack as the board badge judges it
+    /// (`super::waits::track`): an open PR's reading once its rows are written; a merged or
+    /// closed PR's step before its row moves, since the observer does not project a PR
+    /// again once its row says merged or closed, so a step that failed after would be lost.
     pub async fn project(
         &self,
         snap: &PrSnapshot,
         previous: Option<&PrSnapshot>,
     ) -> Result<Option<Task>, DeliveryError> {
+        let store = &**self.delivery.store();
+        if snap.change.state != CrState::Open {
+            if let Some(task) = super::waits::holder(store, snap).await? {
+                super::waits::track(store, task, snap).await?;
+            }
+            return self.project_rows(snap, previous).await;
+        }
         let task = self.project_rows(snap, previous).await?;
         if let Some(task) = &task {
-            super::waits::track(&**self.delivery.store(), task, snap).await?;
+            super::waits::track(store, task.id, snap).await?;
         }
         Ok(task)
     }

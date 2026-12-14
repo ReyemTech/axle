@@ -187,19 +187,24 @@ store_matrix!(
         assert!(f.ready(task, min(10), ReadySeen::Ready).await);
         // A Not ready read before the stretch began is stale.
         assert!(!f.ready(task, min(5), ReadySeen::NotReady).await);
-        // A merge read late, with a merge time before the stretch's start, ends it at the start.
-        assert!(f.ready(task, min(2), MERGED).await);
+        // A merge from before the stretch began (another PR of the stack, projected
+        // again) does not end it.
+        assert!(!f.ready(task, min(2), MERGED).await);
         let waits = f.waits(task).await;
         assert_eq!(waits.len(), 1);
-        assert_eq!(waits[0].ended_at, Some(min(10)));
+        assert_eq!(waits[0].ended_at, None);
+        // A merge read late ends it at the merge's own time.
+        assert!(f.ready(task, min(25), MERGED).await);
+        let waits = f.waits(task).await;
+        assert_eq!(waits[0].ended_at, Some(min(25)));
         assert_eq!(waits[0].outcome, Some(WaitOutcome::Answered));
         // A merge with nothing open writes nothing; a closed PR drops an open stretch.
-        assert!(!f.ready(task, min(20), MERGED).await);
+        assert!(!f.ready(task, min(26), MERGED).await);
         assert!(f.ready(task, min(30), ReadySeen::Ready).await);
         assert!(f.ready(task, min(40), ReadySeen::Closed).await);
         let waits = f.waits(task).await;
         assert_eq!(waits[1].outcome, Some(WaitOutcome::Dropped));
-        assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 0)]);
+        assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 15 * 60)]);
     }
 );
 

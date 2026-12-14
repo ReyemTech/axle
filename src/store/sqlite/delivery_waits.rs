@@ -141,23 +141,41 @@ pub(super) async fn follow_task_event(
     Ok(())
 }
 
+/// The start of `task`'s open ready-to-merge episode, and the latest time any of its
+/// ready-to-merge episodes started or ended.
+async fn ready_marks(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+) -> StoreResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
+    let (open_at, last): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT MAX(CASE WHEN ended_at IS NULL THEN started_at END),
+                MAX(COALESCE(ended_at, started_at))
+           FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
+    )
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(WaitKind::ReadyToMerge.as_str())
+    .fetch_one(&mut *c)
+    .await?;
+    Ok((
+        open_at.as_deref().map(ts::dec).transpose()?,
+        last.as_deref().map(ts::dec).transpose()?,
+    ))
+}
+
 impl SqliteStore {
     pub(super) async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
         let in_scope = self.db.scope();
-        let mut tx = self.db.write().await?;
         let kind = WaitKind::ReadyToMerge;
-        let (open_at, last): (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT MAX(CASE WHEN ended_at IS NULL THEN started_at END),
-                    MAX(COALESCE(ended_at, started_at))
-               FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
-        )
-        .bind(in_scope)
-        .bind(w.task.to_string())
-        .bind(kind.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        let open_at = open_at.as_deref().map(ts::dec).transpose()?;
-        let last = last.as_deref().map(ts::dec).transpose()?;
+        // Most readings change nothing: decide on a read connection first, so they take no
+        // write lock, then again in the write transaction.
+        let (open_at, last) = ready_marks(&mut *self.db.read().await?, in_scope, w.task).await?;
+        if ready_step(open_at, last, w) == ReadyStep::Nothing {
+            return Ok(false);
+        }
+        let mut tx = self.db.write().await?;
+        let (open_at, last) = ready_marks(&mut tx, in_scope, w.task).await?;
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, in_scope, w.task, kind, w.at).await?,

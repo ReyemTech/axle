@@ -146,10 +146,11 @@ pub fn ready_step(
             outcome: WaitOutcome::Dropped,
             merged: false,
         },
-        // A merge ends the stretch whenever it is read: a merge read late still ends it at
-        // its own time (never before the stretch began).
-        (ReadySeen::Merged { .. }, Some(s)) => ReadyStep::Close {
-            at: w.at.max(s),
+        // A merge ends the stretch at its merge time, however late it is read. A merge from
+        // before the stretch began (another PR of the stack, projected again) is not this
+        // stretch's end.
+        (ReadySeen::Merged { .. }, Some(s)) if w.at >= s => ReadyStep::Close {
+            at: w.at,
             outcome: WaitOutcome::Answered,
             merged: true,
         },
@@ -333,14 +334,18 @@ mod tests {
             ready_step(None, None, &w(ReadySeen::NotReady, 5)),
             ReadyStep::Nothing
         );
-        // A merge ends at its time, never before the start.
+        // A merge ends at its time; one from before the stretch began is not its end.
         assert_eq!(
-            ready_step(Some(later), Some(later), &w(m, 5)),
+            ready_step(Some(T0), Some(T0), &w(m, 5)),
             ReadyStep::Close {
-                at: later,
+                at: T0 + time::Duration::minutes(5),
                 outcome: WaitOutcome::Answered,
                 merged: true
             }
+        );
+        assert_eq!(
+            ready_step(Some(later), Some(later), &w(m, 5)),
+            ReadyStep::Nothing
         );
         assert_eq!(ready_step(None, None, &w(m, 5)), ReadyStep::Nothing);
         assert_eq!(
