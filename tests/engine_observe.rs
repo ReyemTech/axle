@@ -19,7 +19,7 @@ use axle::delivery::engine::queue::{enqueue_nudge, enqueue_reconcile};
 use axle::delivery::engine::{Forge, ObserveError};
 use axle::domain::{DeliveryStage, ProjectDelivery, SessionId};
 use axle::service::delivery::DeliveryService;
-use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved as Identity};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{REPO_WORK, Store, WorkReason, WorkState};
 use time::macros::datetime;
@@ -552,7 +552,7 @@ store_matrix_raw!(
 );
 
 /// Links PR `numbers` of `Acme/Web` to in-flight tasks, one task each.
-async fn link_prs(store: &Arc<dyn Store>, numbers: &[i64]) {
+async fn link_prs(store: &Arc<dyn Store>, numbers: &[i64]) -> Identity {
     let clock = Arc::new(TestClock::new(T0));
     let tasks = TaskService::new(
         store.clone(),
@@ -603,6 +603,7 @@ async fn link_prs(store: &Arc<dyn Store>, numbers: &[i64]) {
             .await
             .unwrap();
     }
+    owner
 }
 
 store_matrix!(
@@ -1121,7 +1122,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     use axle::delivery::engine::review::Codex;
     use axle::domain::{DeploySource, ReleaseSource, TaskStatus};
 
-    link_prs(&store, &[9]).await;
+    let owner = link_prs(&store, &[9]).await;
     let p = store.list_projects().await.unwrap().remove(0);
     let mut d = store.get_project_delivery(p.id).await.unwrap().unwrap();
     d.stages = vec![
@@ -1138,20 +1139,6 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     let task = store.delivery_in_flight().await.unwrap()[0].task.id;
     let delivery = DeliveryService::new(store.clone(), Arc::new(TestClock::new(T0)));
     let clock = Arc::new(TestClock::new(T0));
-    let owner = IdentityService::resolve(
-        &*store,
-        &*clock,
-        IdentityInput {
-            project_key: Some("github.com/Acme/Web".into()),
-            host: "mac".into(),
-            harness: "claude-code".into(),
-            session: SessionId::new(),
-            token: common::token(&*store).await,
-            folder: None,
-        },
-    )
-    .await
-    .unwrap();
     let tasks = TaskService::new(
         store.clone(),
         clock,

@@ -1686,10 +1686,9 @@ impl RulePass {
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
             stack_order: &stack_order,
         };
-        let decisions =
-            narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
-                self.lifecycle.may_auto_complete(&f.task, &snap)
-            });
+        let decisions = narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
+            self.lifecycle.may_auto_complete(&f.task, &snap)
+        });
         let head = snap.change.head_sha.as_str();
         let owners: HashMap<String, Owner> = if self.live {
             registry
