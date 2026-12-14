@@ -783,6 +783,10 @@ struct BusyState {
     /// The earliest position of a session's reconcile not settled yet (held mail, a failed
     /// request): a later reconcile asks from no later than it, so held mail stays in reach.
     unsettled: std::collections::HashMap<SessionId, u64>,
+    /// Sessions with a reconcile that started asking and has not settled (or whose unsettled
+    /// position came across a switch): the next reconcile is [`Reconcile::carried`], even
+    /// when its own position is the same.
+    asking: HashSet<SessionId>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
     /// The ids in `seen`, to look them up.
@@ -943,17 +947,16 @@ impl Busy {
         let state = lock(&self.0.state);
         let at = state.cursors.get(&session).copied();
         let earliest = |from: u64| state.unsettled.get(&session).map_or(from, |u| from.min(*u));
-        let carried = |from: u64| state.unsettled.get(&session).is_some_and(|u| *u < from);
+        let carried = state.asking.contains(&session);
         if let Some(stopped) = state.reconcile_switch
             && !state.reconciled.contains(&session)
         {
             // With no position, the old process's stop time is this machine's clock, which
             // may run ahead of the server's: all undelivered mail is asked about instead.
-            let from = at.unwrap_or(0);
             return Some(Reconcile {
-                from_ms: earliest(from),
+                from_ms: earliest(at.unwrap_or(0)),
                 id: format!("axl-reconcile-switch-{session}-{stopped}"),
-                carried: carried(from),
+                carried,
             });
         }
         if let Some(opened) = state.reconnected.get(&session) {
@@ -961,7 +964,7 @@ impl Busy {
             return Some(Reconcile {
                 from_ms: earliest(at),
                 id: format!("axl-reconcile-reconnect-{session}-{at}"),
-                carried: carried(at),
+                carried,
             });
         }
         None
@@ -972,6 +975,7 @@ impl Busy {
         let mut state = lock(&self.0.state);
         let u = state.unsettled.entry(session).or_insert(from_ms);
         *u = (*u).min(from_ms);
+        state.asking.insert(session);
     }
 
     /// `session`'s reconcile `generation` got an answer that settles it; if it is still
@@ -980,6 +984,7 @@ impl Busy {
         let mut state = lock(&self.0.state);
         if state.reconcile_gen.get(&session) == Some(&generation) {
             state.unsettled.remove(&session);
+            state.asking.remove(&session);
         }
     }
 
@@ -1133,6 +1138,7 @@ impl Busy {
                 }
                 if let Some(at) = b.unsettled {
                     state.unsettled.insert(*s, at);
+                    state.asking.insert(*s);
                 }
             }
         }
@@ -1793,6 +1799,17 @@ mod tests {
             .expect("owed after the next reconnect");
         assert_eq!(next.from_ms, 1_700_000_000_000, "from the earlier boundary");
         assert!(next.carried, "carried from an earlier reconcile");
+        // At the same position too: the held mail's boundary is the reconnect's own.
+        let b = SessionId::new();
+        busy.cursor(b, 1_700_000_000_000);
+        busy.reconnected(b, 0);
+        let held = busy.reconcile_for(b).expect("owed after a reconnect");
+        busy.reconciled(b);
+        busy.reconcile_unsettled(b, held.from_ms);
+        busy.reconnected(b, 0);
+        let same = busy.reconcile_for(b).expect("owed at the same position");
+        assert_eq!(same.from_ms, held.from_ms);
+        assert!(same.carried, "carried at the same position");
         let generation = busy.reconciled(a);
         busy.reconcile_settled(a, generation);
         busy.reconnected(a, 0);
