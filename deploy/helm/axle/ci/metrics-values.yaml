@@ -11,3 +11,7 @@ metrics:
     scrapeTimeout: 10s
     labels:
       release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack

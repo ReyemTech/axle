@@ -26,6 +26,8 @@ human who runs them.
 - Deploy: [local](deploy/local.md), [Docker](deploy/docker.md),
   [Kubernetes with Helm](deploy/kubernetes.md), [back up and restore](deploy/backup.md).
 - [Delivery engine](engine.md): run the engine that follows pull requests on GitHub.
+- [Monitoring](monitoring.md): Prometheus metrics, the chart's alerts and their runbooks,
+  and the Grafana dashboard.
 - [Security](security.md): what Axle protects against and what it does not.
 - [Troubleshooting](troubleshooting.md) and [FAQ](faq.md).
 

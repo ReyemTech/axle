@@ -232,7 +232,88 @@
             "labels": {
               "type": "object",
               "additionalProperties": { "type": "string" }
-            }
+            },
+            "namespace": { "type": "string" },
+            "namespaceSelector": { "type": "object" }
+          }
+        },
+        "prometheusRule": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "labels": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "alertLabels": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "selector": { "type": "string" },
+            "runbookBaseUrl": { "type": "string", "minLength": 1 },
+            "rules": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "slowRoute": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "threshold": { "anyOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "string", "pattern": "^[0-9]*\\.?[0-9]+$" }], "description": "Seconds; --set passes decimals as strings" },
+                    "window": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "routes": { "type": "string", "minLength": 1 },
+                    "excludeRoutes": { "type": "string" },
+                    "for": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "severity": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "dbPoolSaturated": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "threshold": { "anyOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "string", "pattern": "^[0-9]*\\.?[0-9]+$" }], "description": "Seconds; --set passes decimals as strings" },
+                    "window": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "for": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "severity": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "backgroundJobFailing": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "window": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "excludeLoops": { "type": "string" },
+                    "for": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "severity": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "outboxRelayFailing": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "window": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "for": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "severity": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "down": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "for": { "type": "string", "pattern": "^([0-9]+(ms|s|m|h|d|w|y))+$" },
+                    "severity": { "type": "string", "minLength": 1 }
+                  }
+                }
+              }
+            },
+            "additionalRules": { "type": "array", "items": { "type": "object" } }
           }
         }
       }

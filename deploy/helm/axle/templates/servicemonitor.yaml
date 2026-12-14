@@ -7,6 +7,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: {{ include "axle.fullname" . }}
+  namespace: {{ $sm.namespace | default .Release.Namespace }}
   labels:
     {{- include "axle.labels" . | nindent 4 }}
     {{- with $sm.labels }}
@@ -18,8 +19,12 @@ spec:
       {{- include "axle.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: metrics
   namespaceSelector:
+    {{- if $sm.namespaceSelector }}
+    {{- toYaml $sm.namespaceSelector | nindent 4 }}
+    {{- else }}
     matchNames:
       - {{ .Release.Namespace }}
+    {{- end }}
   endpoints:
     - port: metrics
       path: /metrics

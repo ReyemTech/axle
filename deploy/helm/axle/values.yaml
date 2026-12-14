@@ -116,6 +116,69 @@ metrics:
     scrapeTimeout: ""
     # Extra labels, e.g. the `release` label your Prometheus selects ServiceMonitors by.
     labels: {}
+    # The namespace the ServiceMonitor is created in. Empty: the release namespace. Set it
+    # when your Prometheus only watches its own namespace for ServiceMonitors.
+    namespace: ""
+    # The ServiceMonitor's namespaceSelector. Empty: only the release namespace (where the
+    # metrics Service is). Example: {any: true}.
+    namespaceSelector: {}
+  # A prometheus-operator PrometheusRule (monitoring.coreos.com/v1) with Axle's alerts. Needs
+  # the operator's CRDs; works with or without serviceMonitor (see `selector`). Every alert's
+  # runbook is in docs/monitoring.md.
+  prometheusRule:
+    enabled: false
+    # The namespace the PrometheusRule is created in. Empty: the release namespace.
+    namespace: ""
+    # Extra labels, e.g. the `release` label your Prometheus selects rules by.
+    labels: {}
+    # Extra labels on every alert, e.g. `team: platform`, for Alertmanager routing.
+    alertLabels: {}
+    # The label matchers that pick this release's series in every expression. Empty:
+    # job="<fullname>-metrics",namespace="<release namespace>", which is what the chart's
+    # ServiceMonitor produces. Set it when another scrape job collects Axle.
+    selector: ""
+    # Where each alert's runbook_url points: <runbookBaseUrl>#<alert name, lower case>.
+    runbookBaseUrl: https://github.com/ReyemTech/axle/blob/main/docs/monitoring.md
+    rules:
+      # p95 latency of one UI or API route above `threshold` seconds.
+      slowRoute:
+        enabled: true
+        threshold: 1.5
+        window: 5m
+        for: 10m
+        severity: warning
+        # Regexes on the `route` label: the routes measured, and those left out because
+        # they stream (SSE, MCP) or move a whole database (import, export, backup).
+        routes: "/ui.*|/v1/.*"
+        excludeRoutes: "/ui/live|/v1/events|/v1/admin/(backup|export|import)|/mcp.*"
+      # p95 wait for a database pool connection above `threshold` seconds, per replica.
+      dbPoolSaturated:
+        enabled: true
+        threshold: 0.25
+        window: 5m
+        for: 10m
+        severity: warning
+      # A background loop failing pass after pass: errors in every `window` for `for`.
+      # `outbox_relay` has its own alert, so it is left out here.
+      backgroundJobFailing:
+        enabled: true
+        window: 15m
+        for: 15m
+        severity: warning
+        excludeLoops: "outbox_relay"
+      # The event outbox relay failing on a replica: its live updates stop.
+      outboxRelayFailing:
+        enabled: true
+        window: 5m
+        for: 5m
+        severity: critical
+      # Prometheus cannot scrape Axle (or no longer finds it).
+      down:
+        enabled: true
+        for: 5m
+        severity: critical
+    # More rules, appended to the `axle` group as written.
+    additionalRules: []
 
 ingress:
   enabled: false

@@ -34,10 +34,21 @@ An `extraEnv` entry named `AXL_PUBLIC_URL` or `AXL_TRUSTED_PROXY_HEADER` overrid
 | `metrics.serviceMonitor.interval` | `30s` | Scrape interval. |
 | `metrics.serviceMonitor.scrapeTimeout` | `""` | Scrape timeout; empty leaves Prometheus's default. |
 | `metrics.serviceMonitor.labels` | `{}` | Extra labels on the ServiceMonitor, such as the `release` label your Prometheus selects by. |
+| `metrics.serviceMonitor.namespace` | `""` | Namespace the ServiceMonitor is created in; empty is the release namespace. |
+| `metrics.serviceMonitor.namespaceSelector` | `{}` | The ServiceMonitor's `namespaceSelector`; empty selects only the release namespace. |
+| `metrics.prometheusRule.enabled` | `false` | Render a prometheus-operator `PrometheusRule` (`monitoring.coreos.com/v1`) with the alerts `AxleSlowRoute`, `AxleDbPoolSaturated`, `AxleBackgroundJobFailing`, `AxleOutboxRelayFailing` and `AxleDown`. Needs `metrics.enabled`; the render fails otherwise. |
+| `metrics.prometheusRule.namespace` | `""` | Namespace the PrometheusRule is created in; empty is the release namespace. |
+| `metrics.prometheusRule.labels` | `{}` | Extra labels on the PrometheusRule, such as the `release` label your Prometheus selects rules by. |
+| `metrics.prometheusRule.alertLabels` | `{}` | Extra labels on every alert, for Alertmanager routing. |
+| `metrics.prometheusRule.selector` | `""` | Label matchers that pick this release's series in every expression; empty is `job="<fullname>-metrics",namespace="<release namespace>"`, what the chart's ServiceMonitor produces. |
+| `metrics.prometheusRule.runbookBaseUrl` | the GitHub `docs/monitoring.md` | Each alert's `runbook_url` is `<runbookBaseUrl>#<alert name in lower case>`. |
+| `metrics.prometheusRule.rules.<alert>` | see `values.yaml` | Per alert (`slowRoute`, `dbPoolSaturated`, `backgroundJobFailing`, `outboxRelayFailing`, `down`): `enabled`, `for`, `severity`, and where it applies `threshold` (seconds), `window`, `routes`/`excludeRoutes` and `excludeLoops`. |
+| `metrics.prometheusRule.additionalRules` | `[]` | More rules, appended to the `axle` group as written. |
 
 The main Service (whatever its `service.type`) and the ingress never carry the metrics port, so a `LoadBalancer` or `NodePort` Service does not expose it. An `extraEnv` entry named
-`AXL_METRICS_BIND` overrides the chart's value. Example values and alerts are in the
-[Kubernetes guide](../../../docs/deploy/kubernetes.md#metrics).
+`AXL_METRICS_BIND` overrides the chart's value. Example values are in the
+[Kubernetes guide](../../../docs/deploy/kubernetes.md#metrics); the alerts, their defaults and
+runbooks, and the Grafana dashboard are in [Monitoring](../../../docs/monitoring.md).
 
 ## UI sign-in (`ui`)
 
@@ -136,4 +147,5 @@ ui:
 ```
 
 `bash tests/helm.sh` renders every mode and checks the variables, the Secret, the schema
-rejections, the merged allowed hosts and the metrics wiring.
+rejections, the merged allowed hosts and the metrics wiring (Service, ServiceMonitor and
+PrometheusRule).
