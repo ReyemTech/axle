@@ -356,7 +356,14 @@ impl PostgresStore {
         let actions = sqlx::query(
             "DELETE FROM engine_actions WHERE ctid IN (
                  SELECT ctid FROM engine_actions
-                  WHERE scope_id = axl_current_scope() AND last_seen_at < $1 LIMIT $2)",
+                  WHERE scope_id = axl_current_scope() AND last_seen_at < $1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_sends e
+                         WHERE e.scope_id = engine_actions.scope_id
+                           AND e.send_key = engine_actions.idempotency_key
+                           AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                           AND e.state IN ('sending', 'failed'))
+                  LIMIT $2)",
         )
         .bind(before)
         .bind(batch)
@@ -375,18 +382,29 @@ impl PostgresStore {
                         WHERE p.scope_id = snap.scope_id AND p.number = snap.number
                           AND lower(p.repo) = lower(snap.repo_path)
                           AND t.status <> 'cancelled'
-                          AND (t.status <> 'done' OR t.updated_at >= $1)
+                          AND ((t.status <> 'done' OR t.updated_at >= $1) OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = snap.scope_id AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed')))
                           AND d.github_enabled AND d.repo IS NOT NULL
                           AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'::jsonb
-                          AND COALESCE(CASE t.delivery_stage
-                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
-                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
-                            < CASE (
-                                SELECT stage.value FROM jsonb_array_elements_text(d.stages)
-                                  WITH ORDINALITY AS stage(value, ord)
-                                 ORDER BY stage.ord DESC LIMIT 1)
-                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
-                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                          AND (
+                              COALESCE(CASE t.delivery_stage
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                                < CASE (
+                                    SELECT stage.value FROM jsonb_array_elements_text(d.stages)
+                                      WITH ORDINALITY AS stage(value, ord)
+                                     ORDER BY stage.ord DESC LIMIT 1)
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_sends e
+                                   WHERE e.scope_id = snap.scope_id AND e.task_id = t.id
+                                     AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                     AND e.state IN ('sending', 'failed'))
+                          )
                     ))
                   LIMIT $2)",
         )

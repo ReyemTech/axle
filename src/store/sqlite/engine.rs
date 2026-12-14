@@ -375,7 +375,14 @@ impl SqliteStore {
         let actions = sqlx::query(
             "DELETE FROM engine_actions WHERE scope_id = ?1 AND rowid IN (
                  SELECT rowid FROM engine_actions
-                  WHERE scope_id = ?1 AND last_seen_at < ?2 LIMIT ?3)",
+                  WHERE scope_id = ?1 AND last_seen_at < ?2
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_sends e
+                         WHERE e.scope_id = engine_actions.scope_id
+                           AND e.send_key = engine_actions.idempotency_key
+                           AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                           AND e.state IN ('sending', 'failed'))
+                  LIMIT ?3)",
         )
         .bind(in_scope)
         .bind(ts::enc(before))
@@ -395,17 +402,28 @@ impl SqliteStore {
                         WHERE p.scope_id = s.scope_id AND p.number = s.number
                           AND lower(p.repo) = lower(s.repo_path)
                           AND t.status <> 'cancelled'
-                          AND (t.status <> 'done' OR t.updated_at >= ?2)
+                          AND ((t.status <> 'done' OR t.updated_at >= ?2) OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = s.scope_id AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed')))
                           AND d.github_enabled = 1 AND d.repo IS NOT NULL
                           AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'
-                          AND COALESCE(CASE t.delivery_stage
-                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
-                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
-                            < CASE (
-                                SELECT stage.value FROM json_each(d.stages) AS stage
-                                 ORDER BY CAST(stage.key AS INTEGER) DESC LIMIT 1)
-                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
-                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                          AND (
+                              COALESCE(CASE t.delivery_stage
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                                < CASE (
+                                    SELECT stage.value FROM json_each(d.stages) AS stage
+                                     ORDER BY CAST(stage.key AS INTEGER) DESC LIMIT 1)
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_sends e
+                                   WHERE e.scope_id = s.scope_id AND e.task_id = t.id
+                                     AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                     AND e.state IN ('sending', 'failed'))
+                          )
                     ))
                   LIMIT ?3)",
         )

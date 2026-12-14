@@ -839,10 +839,6 @@ impl Observer {
                 continue;
             }
             let d = &f.delivery;
-            let release_pending = d.stages.contains(&DeliveryStage::Released)
-                && f.task
-                    .delivery_stage
-                    .is_none_or(|stage| stage < DeliveryStage::Released);
             let deploy_pending = d.stages.contains(&DeliveryStage::Deployed)
                 && f.task
                     .delivery_stage
@@ -851,6 +847,20 @@ impl Observer {
                     || f.task
                         .delivery_stage
                         .is_some_and(|stage| stage >= DeliveryStage::Released));
+            // While waiting for Deployed, keep comparing later releases too: the action
+            // records each containing release on the task, so a deployment naming a later
+            // version can still match it.
+            let record_later_releases = deploy_pending
+                && d.stages.contains(&DeliveryStage::Released)
+                && f.task
+                    .delivery_stage
+                    .is_some_and(|stage| stage >= DeliveryStage::Released);
+            let release_pending = d.stages.contains(&DeliveryStage::Released)
+                && (f
+                    .task
+                    .delivery_stage
+                    .is_none_or(|stage| stage < DeliveryStage::Released)
+                    || record_later_releases);
             let releases_from = match d.release_source {
                 ReleaseSource::GithubReleases if release_pending => Some(ReleaseList::Releases),
                 ReleaseSource::GithubTags if release_pending => Some(ReleaseList::Tags),
@@ -956,7 +966,10 @@ impl Observer {
                                     (Some(p), Some(m)) => p >= m,
                                     _ => true,
                                 };
-                            if !eligible || found || view.releases_error.is_some() {
+                            if !eligible
+                                || (found && !record_later_releases)
+                                || view.releases_error.is_some()
+                            {
                                 continue;
                             }
                             r.contains = known(&r.id);

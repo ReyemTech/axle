@@ -43,7 +43,8 @@ use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
-    InFlight, PrKey, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store, StoreResult,
+    InFlight, PrKey, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
+    StoreResult,
 };
 
 /// The most stacked PRs above a bottom PR that `auto_merge` reads.
@@ -1490,9 +1491,53 @@ impl RulePass {
             .rules()
             .iter()
             .any(|rule| rule.acts_on_terminal());
-        // A parent with live children is not auto-completed. Terminal PRs only need this
-        // read when stacked retargeting can keep its rule active; open PRs use it below.
-        let live_children = if !terminal || settings.retarget_stacked() {
+        // A stage action can write the task stage and fail before writing its signal. Keep
+        // that stage rule active until its send ledger is finished, even after the task
+        // reached its final stage and would normally leave the linked set.
+        let mut stage_replays = HashSet::new();
+        if terminal && self.live {
+            for action in self
+                .store
+                .latest_engine_actions_for_task(f.task.id.as_uuid())
+                .await?
+            {
+                if !matches!(
+                    action.rule.as_str(),
+                    "stage_merged" | "release_stage" | "deploy_stage"
+                ) {
+                    continue;
+                }
+                let Some(idempotency_key) = action.idempotency_key.as_deref() else {
+                    continue;
+                };
+                let Some(send) = self.store.engine_send(idempotency_key).await? else {
+                    continue;
+                };
+                if matches!(send.state, SendState::Sending | SendState::Failed) {
+                    stage_replays.insert(action.rule);
+                }
+            }
+        }
+        // A parent with live children is neither auto-completed nor retargeted. Open PRs
+        // also need this read for both rules; terminal PRs need it when either can run.
+        let terminal_auto_complete = settings.auto_complete()
+            && matches!(
+                f.task.status,
+                crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
+            );
+        let record_later_releases = snap.change.state == CrState::Merged
+            && delivery.has(crate::domain::DeliveryStage::Released)
+            && delivery.has(crate::domain::DeliveryStage::Deployed)
+            && stage.is_some_and(|s| {
+                s >= crate::domain::DeliveryStage::Released
+                    && s < crate::domain::DeliveryStage::Deployed
+            })
+            && matches!(
+                delivery.release_source,
+                crate::domain::ReleaseSource::GithubReleases
+                    | crate::domain::ReleaseSource::GithubTags
+            );
+        let live_children = if !terminal || settings.retarget_stacked() || terminal_auto_complete {
             self.store
                 .children_of(&[f.task.id])
                 .await?
@@ -1504,12 +1549,9 @@ impl RulePass {
         };
         if terminal
             && next_stage.is_none()
+            && stage_replays.is_empty()
             && !has_terminal_rule
-            && !(settings.auto_complete()
-                && matches!(
-                    f.task.status,
-                    crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
-                ))
+            && !terminal_auto_complete
             && !(settings.retarget_stacked() && live_children > 0)
         {
             return Ok(());
@@ -1520,12 +1562,9 @@ impl RulePass {
                 let id = rule.id();
                 let active = has_terminal_rule && rule.acts_on_terminal()
                     || Some(id) == next_stage
-                    || (id == "auto_complete"
-                        && settings.auto_complete()
-                        && matches!(
-                            f.task.status,
-                            crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
-                        ))
+                    || stage_replays.contains(id)
+                    || (id == "release_stage" && record_later_releases)
+                    || (id == "auto_complete" && terminal_auto_complete)
                     || (id == "stack_retarget" && settings.retarget_stacked() && live_children > 0);
                 if active {
                     selected

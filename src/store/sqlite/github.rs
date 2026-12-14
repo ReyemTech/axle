@@ -180,9 +180,19 @@ impl SqliteStore {
                FROM tasks t
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
-              WHERE t.scope_id = ?1
-                AND (CASE WHEN ?2 IS NULL THEN t.status NOT IN ('done', 'cancelled')
-                          ELSE t.status <> 'cancelled' AND t.updated_at >= ?2 END)
+               WHERE t.scope_id = ?1
+                AND (CASE WHEN ?2 IS NULL
+                          THEN t.status NOT IN ('done', 'cancelled') OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = ?1 AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed'))
+                          ELSE t.status <> 'cancelled' AND (t.updated_at >= ?2 OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = ?1 AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed')))
+                          END)
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
@@ -212,9 +222,21 @@ impl SqliteStore {
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
+            let unfinished_stage_send: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM engine_sends e
+                     WHERE e.scope_id = ?1 AND e.task_id = ?2
+                       AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                       AND e.state IN ('sending', 'failed'))",
+            )
+            .bind(in_scope)
+            .bind(task.id.to_string())
+            .fetch_one(&mut *conn)
+            .await?;
             let at_last = task.delivery_stage.is_some_and(|s| s >= last);
-            let keep =
-                !at_last && (settled.is_none() || task.status == crate::domain::TaskStatus::Done);
+            let keep = unfinished_stage_send
+                || (!at_last
+                    && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {
                 continue;
             }
