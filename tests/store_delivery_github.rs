@@ -564,6 +564,7 @@ store_matrix!(
             rounds: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
+            codex_clean_commits: vec![],
             findings: Vec::new(),
             settled: Vec::new(),
             note: note.then(|| g.note(t.id, "review")),
@@ -633,6 +634,7 @@ store_matrix!(
             rounds,
             repo: "acme/web".into(),
             codex_commits: vec![],
+            codex_clean_commits: vec![],
             findings,
             settled,
             note: None,
@@ -728,6 +730,7 @@ store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
                 rounds: Some(4),
                 repo: "acme/web".into(),
                 codex_commits: vec![],
+                codex_clean_commits: vec![],
                 findings: vec![finding(7, Severity::P2)],
                 settled: Vec::new(),
                 note: None,
@@ -786,6 +789,7 @@ store_matrix!(
             rounds: Some(1),
             repo: "acme/web".into(),
             codex_commits: vec![],
+            codex_clean_commits: vec![],
             findings: Vec::new(),
             settled: Vec::new(),
             note: None,
@@ -857,6 +861,81 @@ store_matrix!(health_since_kept, |store: Arc<dyn Store>| async move {
     assert_eq!((h[0].since, h[0].last_ok_at), (T2, Some(T2)));
 });
 
+store_matrix!(clean_codex_rounds_are_kept_apart, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    store
+        .update_pr_snapshot(&g.snap(12, "aa11"), T1)
+        .await
+        .unwrap();
+    let write = |commits: &[&str], clean: &[&str]| ReviewWrite {
+        task: t.id,
+        number: 12,
+        review_state: ReviewState::None,
+        comment_cursor: 0,
+        review_cursor: 0,
+        rounds: None,
+        repo: "acme/web".into(),
+        codex_commits: commits.iter().map(|c| c.to_string()).collect(),
+        codex_clean_commits: clean.iter().map(|c| c.to_string()).collect(),
+        findings: vec![],
+        settled: vec![],
+        note: None,
+        now: T1,
+    };
+    let marks = || async { store.task_pr(t.id).await.unwrap().unwrap().review_marks };
+
+    // A round with findings: reviewed, not clean.
+    assert!(
+        store
+            .record_review(&write(&["0ff1ce0"], &[]))
+            .await
+            .unwrap()
+    );
+    let m = marks().await;
+    assert_eq!(m.codex_commits, ["0ff1ce0"]);
+    assert!(m.codex_clean_commits.is_empty());
+    assert!(m.codex_reviewed("0ff1ce0123") && !m.codex_clean("0ff1ce0123"));
+    // A clean round on the same commit later: only the clean list moves.
+    assert!(
+        store
+            .record_review(&write(&["0ff1ce0"], &["0ff1ce0123"]))
+            .await
+            .unwrap()
+    );
+    let m = marks().await;
+    assert_eq!(m.codex_commits, ["0ff1ce0"]);
+    assert_eq!(m.codex_clean_commits, ["0ff1ce0123"]);
+    assert!(m.codex_clean("0ff1ce0"));
+    // Nothing new: no write. A read that does not see the commit keeps it.
+    assert!(
+        !store
+            .record_review(&write(&["0ff1ce0"], &["0ff1ce0"]))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_review(&write(&["beef000"], &["beef000"]))
+            .await
+            .unwrap()
+    );
+    assert!(marks().await.codex_clean("0ff1ce0"));
+    // A read that sees the commit with findings only drops it, as the engine reads a commit
+    // seen both clean and with findings: not clean.
+    assert!(
+        store
+            .record_review(&write(&["0ff1ce0"], &[]))
+            .await
+            .unwrap()
+    );
+    let m = marks().await;
+    assert!(!m.codex_clean("0ff1ce0") && m.codex_clean("beef000"));
+    assert!(m.codex_reviewed("0ff1ce0"));
+});
+
 store_matrix!(
     review_marks_are_guarded_writes,
     |store: Arc<dyn Store>| async move {
@@ -885,6 +964,7 @@ store_matrix!(
             rounds: Some(commits.len() as i64),
             repo: "acme/web".into(),
             codex_commits: commits.iter().map(|c| c.to_string()).collect(),
+            codex_clean_commits: vec![],
             findings: vec![],
             settled: vec![],
             note: None,
@@ -1090,6 +1170,7 @@ store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
                     rounds: None,
                     repo: repo.into(),
                     codex_commits: vec![],
+                    codex_clean_commits: vec![],
                     findings: vec![finding(id, Severity::P1)],
                     settled: Vec::new(),
                     note: None,
@@ -1111,6 +1192,7 @@ store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
             axle::service::delivery::github::ReviewFacts {
                 state: web.review_state,
                 codex_commits: vec![],
+                codex_clean_commits: vec![],
                 findings: Vec::new(),
                 settled: Vec::new(),
                 present: Some(Vec::new()),

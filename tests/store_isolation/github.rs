@@ -54,6 +54,7 @@ pg_scope_matrix!(
                 rounds: Some(1),
                 repo: "acme/isolated".into(),
                 codex_commits: vec![],
+                codex_clean_commits: vec![],
                 findings: vec![],
                 settled: vec![],
                 note: None,

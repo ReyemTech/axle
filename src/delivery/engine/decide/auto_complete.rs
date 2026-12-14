@@ -1954,8 +1954,9 @@ mod tests {
             p.ci_state = ci_of(s).0;
             p.review_state = review_state_of(s);
             p.checked_at = Some(s.taken_at);
-            p.review_marks.codex_commits =
-                c.reviewer.rounds(s).into_iter().map(|r| r.sha).collect();
+            let facts = crate::delivery::engine::project::review_facts(s, c.reviewer);
+            p.review_marks.codex_commits = facts.codex_commits;
+            p.review_marks.codex_clean_commits = facts.codex_clean_commits;
             p.review_marks.requested_head = head_of(marks, REQUESTED_HEAD);
             p.review_marks.diff_head = head_of(marks, REVIEWED_HEAD);
             p.review_marks.cap_reached = marks
@@ -2013,6 +2014,21 @@ mod tests {
             t(5),
         ));
         fixtures.push(("a Codex summary on its head only", summary_only, vec![]));
+        // A summary that reports findings without review threads: not reviewed.
+        let mut summary_findings = snapshot("aaaaaaaa1");
+        summary_findings.conversation.comments.push(comment(
+            "c0",
+            person("chatgpt-codex-connector[bot]", true),
+            "Codex Review: found issues.\n\n<!-- codex-review-state:v1 {\"code_review\": \
+             {\"status\": \"completed\", \"commit_sha\": \"aaaaaaaa1\", \
+             \"has_any_findings\": true}} -->",
+            t(5),
+        ));
+        fixtures.push((
+            "a Codex summary with findings on its head only",
+            summary_findings,
+            vec![],
+        ));
         let mut answered = clean();
         answered.conversation.comments.push(comment(
             "c1",
@@ -2079,6 +2095,7 @@ mod tests {
                 "the review cap",
                 "a requested round not answered",
                 "a draft",
+                "a Codex summary with findings on its head only",
             ]
             .contains(case)
             {

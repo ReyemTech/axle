@@ -167,19 +167,19 @@ fn review_on_head(pr: &TaskPr) -> bool {
     marks.codex_commits.is_empty() || rounded || on_head(&marks.diff_head)
 }
 
-/// Whether a review stands for `pr`'s head without a PR review object: a Codex round on the
-/// head (Codex can answer with only its summary comment, which GitHub keeps no review for),
-/// or a review carried forward to the head after a rebase-only push. The engine's clean
-/// check accepts both (`by_round`, `carried` in `auto_complete::unclean`), so a PR whose
-/// `review_state` is `None` is reviewed when either holds. The row does not keep whether the
-/// round was clean; a round with findings leaves threads, which the engine's Reopen rule
-/// sends back to claimed (see the module comment).
+/// Whether a review stands for `pr`'s head without a PR review object: a clean Codex round
+/// on the head (Codex can answer with only its summary comment, which GitHub keeps no review
+/// for), or a review carried forward to the head after a rebase-only push. The engine's
+/// clean check accepts both (`by_round`, `carried` in `auto_complete::unclean`), so a PR
+/// whose `review_state` is `None` is reviewed when either holds. A round whose summary
+/// reports findings is not: it may leave no review thread for the engine's Reopen rule, and
+/// a task completed by hand skips the clean check.
 fn reviewed_without_review(pr: &TaskPr) -> bool {
     let Some(head) = pr.head_sha.as_deref().filter(|h| !h.is_empty()) else {
         return false;
     };
     let marks = &pr.review_marks;
-    marks.codex_reviewed(head)
+    marks.codex_clean(head)
         || marks
             .diff_head
             .as_deref()
@@ -520,6 +520,10 @@ pub(crate) mod tests {
         let mut p = ready_pr(7);
         p.review_state = ReviewState::None;
         p.review_marks.codex_commits = vec!["aaaaaaa".into()];
+        // A round whose summary reports findings (no review threads) is no review.
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // A clean round on the head is.
+        p.review_marks.codex_clean_commits = vec!["aaaaaaa".into()];
         assert_eq!(merge_readiness(&[p.clone()]), Readiness::Ready);
         // A review carried forward to this head after a rebase-only push counts too.
         let mut carried = ready_pr(7);

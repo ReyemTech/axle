@@ -1373,6 +1373,10 @@ pub struct PrQueue {
 pub struct ReviewMarks {
     /// The commits Codex reviewed, lowercase, oldest seen first (a receipt may give a prefix).
     pub codex_commits: Vec<String>,
+    /// The commits a clean Codex round (no findings in its summary) was on, lowercase: a
+    /// subset of `codex_commits`, the way the engine's clean check (`auto_complete::unclean`)
+    /// accepts a round as the head's review.
+    pub codex_clean_commits: Vec<String>,
     /// The head Axle posted `@codex review` for.
     pub requested_head: Option<String>,
     /// The head that needed a round while Axle had no write token (its owner was told).
@@ -1394,6 +1398,11 @@ impl ReviewMarks {
         sha_listed(&self.codex_commits, sha)
     }
 
+    /// Whether a clean Codex round was on `sha` (a prefix matches as in `codex_reviewed`).
+    pub fn codex_clean(&self, sha: &str) -> bool {
+        sha_listed(&self.codex_clean_commits, sha)
+    }
+
     /// `codex_commits` as stored: space-separated.
     pub fn codex_text(&self) -> String {
         self.codex_commits.join(" ")
@@ -1412,6 +1421,26 @@ pub fn sha_listed(list: &[String], sha: &str) -> bool {
         && list
             .iter()
             .any(|c| !c.is_empty() && (c.starts_with(&sha) || sha.starts_with(c.as_str())))
+}
+
+/// The clean-round commits `known_clean` after a read that saw `reviewed` rounds, `clean` of
+/// them clean: the new clean ones added (as `merge_commits`), and a commit this read saw
+/// only with findings dropped, as the engine reads a commit seen twice (clean only if every
+/// sighting is, `engine::review`).
+pub fn merge_clean_commits(
+    known_clean: &[String],
+    reviewed: &[String],
+    clean: &[String],
+) -> Vec<String> {
+    let unclean: Vec<String> = reviewed
+        .iter()
+        .filter(|c| !sha_listed(clean, c))
+        .cloned()
+        .collect();
+    merge_commits(known_clean, clean)
+        .into_iter()
+        .filter(|c| !sha_listed(&unclean, c))
+        .collect()
 }
 
 /// `known` with `more` added: each new commit once (a prefix of a known one, or the other way

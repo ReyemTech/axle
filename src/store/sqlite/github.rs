@@ -621,8 +621,8 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(false);
         }
-        let linked: Option<(String, String)> = sqlx::query_as(
-            "SELECT repo, codex_commits FROM task_prs
+        let linked: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT repo, codex_commits, codex_clean_commits FROM task_prs
               WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND repo = ?4",
         )
         .bind(in_scope)
@@ -631,23 +631,30 @@ impl SqliteStore {
         .bind(&w.repo)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((repo, codex)) = linked.filter(|(r, _)| *r == w.repo) else {
+        let Some((repo, codex, clean)) = linked.filter(|(r, _, _)| *r == w.repo) else {
             tx.rollback().await?;
             return Ok(false);
         };
         let rounds = w.rounds.unwrap_or(0);
         let known = ReviewMarks::parse_codex(&codex);
         let merged = merge_commits(&known, &w.codex_commits);
+        let known_clean = ReviewMarks::parse_codex(&clean);
+        let merged_clean = crate::domain::merge_clean_commits(
+            &known_clean,
+            &w.codex_commits,
+            &w.codex_clean_commits,
+        );
         // Requests reserve a round before posting it, and can be rolled back. The
         // metrics count reviewed heads confirmed by this poll.
         if merged.len() > known.len() {
             observe_reviews(&mut tx, in_scope, w, &merged[known.len()..]).await?;
         }
         let mut moved = 0;
-        if merged != known {
+        if merged != known || merged_clean != known_clean {
             moved += sqlx::query(
-                "UPDATE task_prs SET codex_commits = ?2
-                  WHERE scope_id = ?1 AND task_id = ?3 AND number = ?4 AND repo = ?6 AND codex_commits = ?5",
+                "UPDATE task_prs SET codex_commits = ?2, codex_clean_commits = ?7
+                  WHERE scope_id = ?1 AND task_id = ?3 AND number = ?4 AND repo = ?6
+                    AND codex_commits = ?5 AND codex_clean_commits = ?8",
             )
             .bind(in_scope)
             .bind(merged.join(" "))
@@ -655,7 +662,9 @@ impl SqliteStore {
             .bind(w.number)
             .bind(&codex)
             .bind(&w.repo)
-.execute(&mut *tx)
+            .bind(merged_clean.join(" "))
+            .bind(&clean)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         }

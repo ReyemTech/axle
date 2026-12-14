@@ -663,6 +663,7 @@ mod shipping {
                     rounds: None,
                     repo: "acme/web".into(),
                     codex_commits: vec![],
+                    codex_clean_commits: vec![],
                     findings: Vec::new(),
                     settled: Vec::new(),
                     note: None,
@@ -1129,24 +1130,26 @@ mod shipping {
         // No review and no Codex round yet: pending.
         assert_eq!(tags().await, ["needs your merge · review pending"]);
         // Codex's round on the head, from its summary comment.
-        app.state
-            .store
-            .record_review(&axle::store::ReviewWrite {
-                task: task.id,
-                number: 40,
-                review_state: ReviewState::None,
-                comment_cursor: 1,
-                review_cursor: 0,
-                rounds: None,
-                repo: "acme/web".into(),
-                codex_commits: vec![head.into()],
-                findings: Vec::new(),
-                settled: Vec::new(),
-                note: None,
-                now: axle::clock::Clock::now(&*app.clock),
-            })
-            .await
-            .unwrap();
+        let round = |clean: bool| axle::store::ReviewWrite {
+            task: task.id,
+            number: 40,
+            review_state: ReviewState::None,
+            comment_cursor: 1,
+            review_cursor: 0,
+            rounds: None,
+            repo: "acme/web".into(),
+            codex_commits: vec![head.into()],
+            codex_clean_commits: if clean { vec![head.into()] } else { vec![] },
+            findings: Vec::new(),
+            settled: Vec::new(),
+            note: None,
+            now: axle::clock::Clock::now(&*app.clock),
+        };
+        // A summary that reports findings (no review threads) is no review of the head.
+        app.state.store.record_review(&round(false)).await.unwrap();
+        assert_eq!(tags().await, ["needs your merge · review pending"]);
+        // A clean round on the head is.
+        app.state.store.record_review(&round(true)).await.unwrap();
         // No auto-merge decision yet: plain Ready.
         assert_eq!(tags().await, ["Ready to merge"]);
         assert_eq!(card_tags().await, ["Ready to merge"]);

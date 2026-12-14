@@ -180,6 +180,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: Some(commits.len() as i64),
             codex_commits: commits.iter().map(|sha| (*sha).into()).collect(),
+            codex_clean_commits: vec![],
             findings: vec![],
             settled: vec![],
             note: None,

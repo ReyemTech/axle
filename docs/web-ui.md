@@ -273,7 +273,7 @@ The reason names the most important problem across the stack's open PRs, in this
 `removed from queue`, `in merge queue #N`, `draft`, `conflicts`, `CI failing`, `changes requested`, `review cap
 reached`, `behind <default branch>`, `merge blocked` (a branch protection rule), `CI running`,
 `review pending` (no review yet: no pull request review, no Codex round on the current head
-(its summary comment counts) and no review carried to it; a review round Axle asked for on the current head that
+(its summary comment counts when it reports no findings) and no review carried to it; a review round Axle asked for on the current head that
 Codex has not answered; a PR Codex reviewed before a push, with no round on the new head and
 no review carried to it; or GitHub's merge state `unstable`), `no CI`. A draft PR says
 `draft` (GitHub reports it as a blocked merge state; the PR row keeps the word `draft`). When the

@@ -49,6 +49,8 @@ pub struct ReviewFacts {
     pub state: ReviewState,
     /// Commits Codex reviewed (lowercase; a receipt may name a prefix).
     pub codex_commits: Vec<String>,
+    /// The commits of those whose round was clean (no findings in its summary).
+    pub codex_clean_commits: Vec<String>,
     /// Review threads whose first comment carries a severity badge.
     pub findings: Vec<crate::store::NewFinding>,
     /// Findings settled now: answered (a reply by someone else) or outdated.
@@ -425,7 +427,13 @@ impl DeliveryService {
                 .is_some_and(|head| head.eq_ignore_ascii_case(h))
                 && !sha_listed(&known, h)
         });
-        let new_commits = known.len() > pr.review_marks.codex_commits.len();
+        let clean = crate::domain::merge_clean_commits(
+            &pr.review_marks.codex_clean_commits,
+            &facts.codex_commits,
+            &facts.codex_clean_commits,
+        );
+        let new_commits = known.len() > pr.review_marks.codex_commits.len()
+            || clean != pr.review_marks.codex_clean_commits;
         let rounds = known.len() as i64 + i64::from(pending);
         let stored = self.store.review_findings(task.id).await?;
         let findings: Vec<_> = facts
@@ -479,6 +487,7 @@ impl DeliveryService {
                 rounds: Some(rounds),
                 repo: pr.repo.clone(),
                 codex_commits: facts.codex_commits,
+                codex_clean_commits: facts.codex_clean_commits,
                 findings,
                 settled,
                 note: None,
