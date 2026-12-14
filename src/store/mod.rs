@@ -2043,6 +2043,12 @@ pub trait Store: Send + Sync {
     async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool>;
     /// Rows matching `f`, newest `last_seen_at` first, at most `f.row_limit()`.
     async fn list_engine_actions(&self, f: &EngineActionFilter) -> StoreResult<Vec<EngineAction>>;
+    /// Exact counts by structured dequeue reason, for removal actions first seen at or after
+    /// `since`. `None` represents a missing or non-string reason.
+    async fn engine_dequeue_removal_counts_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<EngineDequeueReasonCount>>;
     /// The newest row per (PR, rule) of `task`, ordered by forge, host, repo, number and rule.
     async fn latest_engine_actions_for_task(
         &self,

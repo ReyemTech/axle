@@ -382,6 +382,13 @@ pub struct EngineActionFilter {
     pub limit: u32,
 }
 
+/// A grouped count of structured reasons in the merge-queue dequeue action ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDequeueReasonCount {
+    pub reason: Option<String>,
+    pub count: i64,
+}
+
 impl EngineActionFilter {
     /// The row cap a backend applies.
     pub fn row_limit(&self) -> i64 {

@@ -196,6 +196,19 @@ impl FailureView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRemovalReasonCount {
+    pub reason: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRemovalView {
+    /// Counts by the forge's structured dequeue reason, most frequent first.
+    pub reasons: Vec<QueueRemovalReasonCount>,
+    pub total: i64,
+}
+
 /// The scope's webhook health and the reconcile interval it gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileView {
@@ -225,6 +238,7 @@ pub struct EngineHealth {
     pub repos: Section<Vec<RepoRow>>,
     pub window: HealthWindow,
     pub failures: Section<FailureView>,
+    pub queue_removals: Section<QueueRemovalView>,
 }
 
 impl EngineHealth {
@@ -234,7 +248,8 @@ impl EngineHealth {
         let queue = self.queue.as_ref().map_or(true, |q| !q.rows.is_empty());
         let repos = self.repos.as_ref().map_or(true, |r| !r.is_empty());
         let observes = self.failures.as_ref().map_or(true, |f| f.observes > 0);
-        queue || repos || observes
+        let removals = self.queue_removals.as_ref().map_or(true, |r| r.total > 0);
+        queue || repos || observes || removals
     }
 
     /// When the next reconcile is due: the run loop's plan, else the last reconcile plus
@@ -384,6 +399,28 @@ async fn failures_view(
     Ok(FailureView { observes, failures })
 }
 
+async fn queue_removals_view(
+    store: &dyn Store,
+    now: OffsetDateTime,
+) -> crate::store::StoreResult<QueueRemovalView> {
+    let rows = store
+        .engine_dequeue_removal_counts_since(now - time::Duration::hours(24))
+        .await?;
+    let mut counts = BTreeMap::<String, i64>::new();
+    for row in rows {
+        let reason =
+            crate::delivery::engine::decide::dequeue_note::reason_words(row.reason.as_deref());
+        *counts.entry(reason).or_default() += row.count;
+    }
+    let mut reasons: Vec<_> = counts
+        .into_iter()
+        .map(|(reason, count)| QueueRemovalReasonCount { reason, count })
+        .collect();
+    reasons.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
+    let total = reasons.iter().map(|r| r.count).sum();
+    Ok(QueueRemovalView { reasons, total })
+}
+
 /// The Health tab's figures at `now`. Never fails: each section carries its own read error.
 pub async fn health(
     store: &dyn Store,
@@ -433,6 +470,10 @@ pub async fn health(
         "could not read the observe log",
         failures_view(store, now - window.duration()).await,
     );
+    let queue_removals = logged(
+        "could not read merge-queue removal actions",
+        queue_removals_view(store, now).await,
+    );
     EngineHealth {
         now,
         mode,
@@ -443,6 +484,7 @@ pub async fn health(
         repos,
         window,
         failures,
+        queue_removals,
     }
 }
 
