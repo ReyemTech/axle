@@ -56,6 +56,18 @@ struct Env {
 
 impl Env {
     fn new(store: Arc<dyn Store>) -> Self {
+        Self::with_policy(store, None)
+    }
+
+    /// `new`, with the resume decision made by `policy` (the built-in one when `None`).
+    fn with_policy(
+        store: Arc<dyn Store>,
+        policy: Option<Arc<dyn axle::embed::policy::LifecyclePolicy>>,
+    ) -> Self {
+        let lifecycle = Arc::new(axle::service::lifecycle::Lifecycle::builtin());
+        if let Some(p) = policy {
+            lifecycle.set_policy(p);
+        }
         let clock = Arc::new(TestClock::new(T0));
         let bus = EventBus::new(store.clone(), clock.clone());
         let events = bus.subscribe();
@@ -75,7 +87,8 @@ impl Env {
         let autonomy = Arc::new(
             AutonomyService::new(store.clone(), clock.clone(), &cfg)
                 .with_wake(wake.clone())
-                .with_tasks(tasks.clone()),
+                .with_tasks(tasks.clone())
+                .with_lifecycle(lifecycle),
         );
         Self {
             store,
@@ -661,6 +674,39 @@ store_matrix!(nudge_timeline_backs_off_then_blocks, |store: Arc<
     assert_eq!(t.block.unwrap().reason, REASON);
     // Blocked: never nudged again.
     assert_eq!(env.at(300, &s).await.nudged, 0);
+});
+
+/// Stops after the first unanswered nudge instead of `work.autonomy_max_nudges`.
+struct OneNudge;
+
+impl axle::embed::policy::LifecyclePolicy for OneNudge {
+    fn resume(
+        &self,
+        ctx: &axle::embed::policy::PolicyCtx,
+        input: &axle::embed::policy::ResumeInput,
+    ) -> axle::embed::policy::ResumeAction {
+        use axle::embed::policy::{BuiltinPolicy, ResumeAction};
+        match BuiltinPolicy.resume(ctx, input) {
+            ResumeAction::Nudge(n) if n > 1 => ResumeAction::Stop,
+            other => other,
+        }
+    }
+}
+
+store_matrix!(a_lifecycle_policy_changes_the_nudge_count, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::with_policy(store, Some(Arc::new(OneNudge)));
+    let (s, task) = env.holding("resume").await;
+    env.prompts(s.session.id);
+    assert_eq!(env.at(0, &s).await.nudged, 1);
+    env.turn(&s).await;
+    // Where the built-in sends nudge 2 (minute 16), this policy stops instead.
+    assert_eq!(env.at(15, &s).await.nudged, 0);
+    let stop = env.at(16, &s).await;
+    assert_eq!((stop.nudged, stop.blocked), (0, 1));
+    assert_eq!(env.nudges(task.id).await, 1);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Blocked);
 });
 
 store_matrix!(

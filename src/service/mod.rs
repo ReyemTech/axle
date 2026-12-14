@@ -16,6 +16,7 @@ pub mod handoff;
 pub mod hosts;
 pub mod identity;
 pub mod leader;
+pub mod lifecycle;
 pub mod messages;
 pub(crate) mod overlap;
 pub mod process_metrics;

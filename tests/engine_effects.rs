@@ -422,16 +422,76 @@ store_matrix!(
     }
 );
 
+/// Holds back every auto-complete it is asked about.
+struct NeverComplete;
+
+impl axle::embed::policy::LifecyclePolicy for NeverComplete {
+    fn may_auto_complete(
+        &self,
+        _: &axle::embed::policy::PolicyCtx,
+        _: &Task,
+        _: &PrSnapshot,
+    ) -> bool {
+        false
+    }
+}
+
+store_matrix!(
+    a_completion_does_not_outlive_the_task_version_the_policy_approved,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let delivery =
+            DeliveryService::new(f.store.clone(), f.clock.clone()).with_lifecycle(Arc::new(
+                axle::service::lifecycle::Lifecycle::new(Arc::new(NeverComplete)),
+            ));
+        let t = f.task().await;
+        let at = [("acme/web", 9, "aaaaaaaa1")];
+        let snap = snapshot();
+        // The rule pass decided on an older version; the task changed before the effect ran,
+        // and the policy, asked again about the task as it is now, says no.
+        let decided_on = Task {
+            version: t.version - 1,
+            ..t.clone()
+        };
+        let e = delivery
+            .engine_complete_clean(&decided_on, &at, Some(&snap))
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Moved(_)), "{e:?}");
+        let pr = f.pr().await;
+        let e = delivery
+            .engine_complete_merged(&decided_on, &pr, 9, None, Some(&snap))
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Moved(_)), "{e:?}");
+        assert_eq!(f.task().await.status, TaskStatus::Claimed);
+        // Unchanged since the decision: the approval it carried stands.
+        let e = delivery
+            .engine_complete_clean(&t, &at, Some(&snap))
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Done(_)), "{e:?}");
+    }
+);
+
 store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
     dyn Store,
 >| async move {
     let f = fx(store).await;
     let t = f.task().await;
     let at = [("acme/web", 9, "aaaaaaaa1")];
-    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    let e = f
+        .delivery
+        .engine_complete_clean(&t, &at, None)
+        .await
+        .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     assert_eq!(f.task().await.status, TaskStatus::Delivering);
-    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    let e = f
+        .delivery
+        .engine_complete_clean(&t, &at, None)
+        .await
+        .unwrap();
     assert!(
         !matches!(e, Effect::Done(_)),
         "a delivering task is not completed twice: {e:?}"
@@ -449,7 +509,11 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
     // have resolved the threads before completing again.
     f.clock.advance(Duration::minutes(5));
     let t = f.task().await;
-    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    let e = f
+        .delivery
+        .engine_complete_clean(&t, &at, None)
+        .await
+        .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     let (t, pr) = (f.task().await, f.pr().await);
     let stale = ReopenFindings {
@@ -760,6 +824,7 @@ store_matrix!(
             .engine_complete_clean(
                 &t,
                 &[("acme/web", 9, "bbbbbbbb2"), ("acme/web", 10, "cccccccc3")],
+                None,
             )
             .await
             .unwrap();
@@ -1726,7 +1791,11 @@ store_matrix!(
         store_read(&f, &open).await;
         let at = [("acme/web", 9, "aaaaaaaa1")];
         let t = f.task().await;
-        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let e = f
+            .delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         assert_eq!(f.task().await.status, TaskStatus::Delivering);
         f.clock.advance(Duration::minutes(1));
@@ -1754,7 +1823,11 @@ store_matrix!(
         // the thread still open; one more reopen for this completion, and only one.
         f.clock.advance(Duration::minutes(1));
         let t = f.task().await;
-        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let e = f
+            .delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         f.clock.advance(Duration::minutes(1));
         store_read(&f, &open).await;
@@ -1776,7 +1849,10 @@ store_matrix!(
         // The thread resolved, the task completed and Delivering stays put.
         f.clock.advance(Duration::minutes(1));
         let t = f.task().await;
-        f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        f.delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         let mut resolved = open.clone();
         resolved.threads.items[0].resolved = true;
         f.clock.advance(Duration::minutes(1));

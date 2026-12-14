@@ -5,7 +5,6 @@ use std::sync::Arc;
 use axle::clock::{Clock, SystemClock};
 use axle::config::{Overrides, ServerConfig, backend_from_env};
 use axle::domain::TokenId;
-use axle::http::AppState;
 use axle::service::auth::AuthService;
 use axle::store::{Store, open_store};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -1011,221 +1010,34 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
              NOBYPASSRLS role and migrate with AXL_MIGRATE_DATABASE_URL (docs/configuration.md)"
         );
     }
-    let store = axle::store::only_store(storage.as_ref()).await?;
-    let scope_id = storage.list_scopes(None, 1).await?.first().map(|s| s.id);
     let addr = config.bind;
-    let mut state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
-    if let Some(id) = scope_id {
-        state = state.with_scope_id(id);
-    }
-    // `axl serve` serves one scope, so every installation of the App is this scope's.
-    if let Some(resolver) = &state.credentials {
-        resolver.set_binding(axle::delivery::github::resolver::Binding::Auto);
-    }
-    let state = state.adopt_stored_credentials().await;
-    start_github_credentials(&state).await;
-    state
-        .handoff
-        .clone()
-        .spawn_subscriber(&state.bus, state.shutdown.clone());
-    axle::service::settings::spawn_cache_subscriber(
-        state.cache.clone(),
-        &state.bus,
-        state.shutdown.clone(),
-    );
-    start_forge_webhooks(&state).await;
-    let metrics = match state.config.metrics_bind {
+    let metrics_bind = config.metrics_bind;
+    let server = axle::embed::ServerBuilder::for_only_scope(config, storage.as_ref())
+        .await?
+        .with_prices(prices)
+        .build()?;
+    let metrics = match metrics_bind {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
     };
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!("axl: listening on http://{}", listener.local_addr()?);
-    let metrics = match metrics {
+    let server = match metrics {
         Some(metrics) => {
             eprintln!(
                 "axl: metrics: http://{}/metrics (no sign-in; keep it off the public ingress)",
                 metrics.local_addr()?
             );
-            Some(tokio::spawn(axle::http::serve_metrics(
-                metrics,
-                state.clone(),
-            )))
+            server.with_metrics_listener(metrics)
         }
         None => {
             eprintln!("axl: metrics: off (no AXL_METRICS_BIND)");
-            None
+            server
         }
     };
-    let leader = state.spawn_leader_tasks();
-    let shutdown = state.shutdown.clone();
-    let result = axle::http::serve(listener, state, stop_signal()).await;
-    shutdown.trigger();
-    if let Err(e) = leader.await {
-        eprintln!("axl: background leader task: {e}");
-    }
-    result?;
-    if let Some(metrics) = metrics {
-        // `serve` fired the shutdown, so the metrics listener is stopping too.
-        match tokio::time::timeout(axle::http::SHUTDOWN_DRAIN, metrics).await {
-            Ok(Ok(Err(e))) => eprintln!("axl: metrics listener: {e}"),
-            Ok(Err(e)) => eprintln!("axl: metrics listener: {e}"),
-            _ => {}
-        }
-    }
+    server.serve(listener, stop_signal()).await?;
     eprintln!("axl: stopped");
     Ok(())
-}
-
-/// Says which GitHub credentials the server has (never their text), reads the App's
-/// installations once (15 s at most, so a slow GitHub cannot hold up startup) and keeps
-/// them fresh hourly.
-async fn start_github_credentials(state: &AppState) {
-    use axle::delivery::github::resolver::Binding;
-    use axle::service::forge_credentials::{ForgeCredentialService, error_class};
-    let Some(resolver) = state.credentials.clone() else {
-        eprintln!("axl: GitHub credentials: none");
-        return;
-    };
-    let mut parts = Vec::new();
-    let app = resolver.app().await;
-    let stored = resolver
-        .store()
-        .list_forge_credentials()
-        .await
-        .unwrap_or_default();
-    match &app {
-        Ok(Some(a)) => {
-            let from = if resolver.env_app() { "env" } else { "stored" };
-            let binding = match resolver.binding() {
-                Binding::Auto => "binding auto",
-                Binding::SignedState => "binding signed state",
-            };
-            parts.push(format!("App {} ({from}, {binding})", a.app_id));
-        }
-        Ok(None) => {}
-        Err(e) => parts.push(format!("App: {e}")),
-    }
-    let pats: Vec<&str> = stored
-        .iter()
-        .filter(|c| c.kind == axle::store::ForgeCredentialKind::Pat)
-        .map(|c| c.purpose.as_str())
-        .collect();
-    if !pats.is_empty() {
-        if resolver.secret_key().is_some() {
-            parts.push(format!("stored tokens: {}", pats.join(", ")));
-        } else {
-            parts.push("stored tokens: present but AXL_SECRET_KEY is not set".to_string());
-        }
-    }
-    let env = resolver.env_tokens();
-    let vars: Vec<&str> = [
-        env.read.as_ref().map(|_| "AXL_GITHUB_TOKEN"),
-        env.merge.as_ref().map(|_| "AXL_GITHUB_MERGE_TOKEN"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !vars.is_empty() {
-        parts.push(format!("env: {}", vars.join(", ")));
-    }
-    if parts.is_empty() {
-        parts.push("none".to_string());
-    }
-    eprintln!("axl: GitHub credentials: {}", parts.join(" · "));
-    // The App's settings (permissions, events, webhook) against the manifest: now, once the
-    // installations are bound, then daily; drift is a Needs you card.
-    let app_checks = {
-        let (resolver, state) = (resolver.clone(), state.clone());
-        move || {
-            axle::service::github_app_sync::spawn_checks(
-                resolver,
-                state.store.clone(),
-                state.clock.clone(),
-                state.app_drift.clone(),
-                state.shutdown.clone(),
-            )
-        }
-    };
-    if !matches!(app, Ok(Some(_))) {
-        app_checks();
-        return;
-    }
-    let service = Arc::new(ForgeCredentialService::new(
-        state.store.clone(),
-        state.clock.clone(),
-        resolver,
-    ));
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        service.sync_installations(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => eprintln!(
-            "axl: GitHub App: {} installation(s) bound{}",
-            r.bound + r.refreshed,
-            if r.unbound.is_empty() {
-                String::new()
-            } else {
-                format!(", {} unbound", r.unbound.len())
-            }
-        ),
-        Ok(Err(e)) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
-        Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
-    }
-    // Every bound installation's repositories become projects, in the background; the
-    // leader refreshes installations and projects hourly (`spawn_leader_tasks`).
-    let projects = axle::service::forge_projects::ForgeProjectService::new(
-        state.store.clone(),
-        state.clock.clone(),
-        service.resolver().clone(),
-    )
-    .with_events(state.bus.clone());
-    tokio::spawn(async move {
-        if let Err(e) = projects.reconcile_all().await {
-            eprintln!(
-                "axl: GitHub App: repositories: {}",
-                axle::service::forge_credentials::error_class(&e)
-            );
-        }
-    });
-    app_checks();
-}
-
-/// Says whether the forge webhook endpoint can verify anything (the App's webhook secret, or
-/// projects' hook secrets under `AXL_SECRET_KEY`), and prunes its log hourly.
-async fn start_forge_webhooks(state: &AppState) {
-    let app_secret = match &state.credentials {
-        Some(r) => matches!(r.webhook_secret().await, Ok(Some(_))),
-        None => false,
-    };
-    let hooks = state.config.secret_key.is_some();
-    if !app_secret && !hooks {
-        eprintln!("axl: forge webhooks: off (no App webhook secret, no AXL_SECRET_KEY)");
-        return;
-    }
-    let mut with = Vec::new();
-    if app_secret {
-        with.push("the App's webhook secret");
-    }
-    if hooks {
-        with.push("project hook secrets (?hook=)");
-    }
-    eprintln!(
-        "axl: forge webhooks: POST /v1/forge/github/webhook, verified with {}{}",
-        with.join(" and "),
-        if state.github.is_some() {
-            ""
-        } else {
-            "; the engine is off (no GitHub credential), so deliveries are only counted"
-        }
-    );
-    tokio::spawn(axle::service::forge_webhooks::run_prune(
-        state.store.clone(),
-        state.clock.clone(),
-        state.config.engine_log_retention_days,
-        state.shutdown.clone(),
-    ));
 }
 
 /// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (what Kubernetes sends).

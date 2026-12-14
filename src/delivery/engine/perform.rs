@@ -408,10 +408,11 @@ impl ServicePerformer {
                     .zip(heads.iter().map(String::as_str))
                     .map(|((r, n), h)| (r, n, h))
                     .collect();
-                d.engine_complete_clean(task, &decided).await?
+                d.engine_complete_clean(task, &decided, Some(t.snapshot))
+                    .await?
             }
             ActionKind::CompleteMerged { number, merge_sha } => {
-                d.engine_complete_merged(task, pr, *number, merge_sha.as_deref())
+                d.engine_complete_merged(task, pr, *number, merge_sha.as_deref(), Some(t.snapshot))
                     .await?
             }
             ActionKind::ReopenTask(found) => d.engine_reopen(task, pr, head, found).await?,

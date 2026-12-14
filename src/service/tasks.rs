@@ -545,6 +545,12 @@ pub enum TaskError {
     WaitCycle(TaskId),
     #[error("a task lease TTL must be at least one second")]
     InvalidLeaseTtl,
+    /// The task changed after a decision about it was made on an earlier read.
+    #[error("the task changed while this was decided; read it again and retry")]
+    TaskChanged,
+    /// The lifecycle policy does not let this task be given back now.
+    #[error("this deployment's lifecycle policy does not allow releasing this task")]
+    ReleaseRefused,
     /// An eligibility harness or host outside the label charset or length.
     #[error("invalid {field}: {reason}")]
     InvalidField {
@@ -645,6 +651,8 @@ pub struct TaskService {
     wake_max_depth: u32,
     /// When the request path's lease renewal is due (`renew_if_due`); told about claims.
     throttle: Arc<SessionThrottle>,
+    /// The lifecycle policy (lease length, plan gate, release permission).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 /// How far back a requester's requests count toward `REQUESTS_PER_HOUR`.
@@ -870,7 +878,20 @@ impl TaskService {
             events: None,
             wake: None,
             wake_max_depth: DEFAULT_WAKE_MAX_DEPTH,
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Makes lifecycle decisions through `lifecycle` (`AppState` shares one with every
+    /// service); the built-in policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The lease of a task without its own TTL: the policy's, from `AXL_LEASE_TTL`.
+    fn lease_ttl(&self) -> Duration {
+        self.lifecycle.lease_ttl(self.lease_ttl)
     }
 
     /// Shares `throttle` with the request path (`AppState` holds the same one).
@@ -1194,12 +1215,16 @@ impl TaskService {
         // below, once the parent is read); this is the value it falls back to when the store
         // finds the cover gone under its lock.
         let asked_plan = new.requires_plan;
-        let uncovered_plan = match asked_plan {
+        let project_default = match asked_plan {
             Some(v) => v,
             None => crate::service::settings::effective(&*self.store, Some(new.project_id))
                 .await?
                 .require_plan_default(),
         };
+        let uncovered_plan = self.lifecycle.requires_plan(
+            new.project_id,
+            &crate::service::lifecycle::PlanGateInput::new(asked_plan, project_default),
+        );
         let lease_ttl = match new.lease_ttl {
             Some(d) if d < Duration::SECOND => return Err(TaskError::InvalidLeaseTtl),
             Some(d) => Some(Duration::seconds(d.whole_seconds())),
@@ -1660,7 +1685,7 @@ impl TaskService {
             task: running.id,
             previous_parent: running.parent_id,
             parent: &parent,
-            parent_lease_until: now + self.lease_ttl,
+            parent_lease_until: now + self.lease_ttl(),
             child: &child,
             cover: how.cover,
             token: by.token(),
@@ -1806,7 +1831,7 @@ impl TaskService {
         {
             return Ok(task);
         }
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         self.guarded(
             caller,
             id,
@@ -1905,7 +1930,7 @@ impl TaskService {
             check_body(c)?;
         }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         let mut body = format!(
             "The human approved your plan for \"{}\". The task is claimed by you now: go ahead \
              with the work as planned.",
@@ -1945,7 +1970,7 @@ impl TaskService {
         }
         check_body(note)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         let task = self
             .decide_plan(
                 &task,
@@ -2037,6 +2062,15 @@ impl TaskService {
         id: TaskId,
         note: Option<String>,
     ) -> Result<Task, TaskError> {
+        // Asked before a lapsed owner's sibling session takes the task over (a refused
+        // release must change nothing), and again on the task as it then is.
+        let before = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if !self
+            .lifecycle
+            .may_release(&before, crate::service::lifecycle::ReleaseBy::Owner)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
         self.recover_lapsed_owner(
             caller,
             id,
@@ -2048,23 +2082,36 @@ impl TaskService {
             ],
         )
         .await?;
+        let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if current.version != before.version
+            && !self
+                .lifecycle
+                .may_release(&current, crate::service::lifecycle::ReleaseBy::Owner)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
+        let from = [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+        ];
+        // As `owner_transition`, guarded on the version the policy decided on.
         let task = self
-            .owner_transition(
+            .guarded(
                 caller,
                 id,
-                &[
-                    TaskStatus::Planning,
-                    TaskStatus::Claimed,
-                    TaskStatus::Blocked,
-                    TaskStatus::Review,
-                ],
-                TaskStatus::Open,
-                Some(TaskStatus::Open),
-                LeaseUpdate::Clear,
-                true,
-                TaskEventKind::Released,
-                note,
-                None,
+                Guarded {
+                    from: &from,
+                    target: TaskStatus::Open,
+                    to: Some(TaskStatus::Open),
+                    lease: LeaseUpdate::Clear,
+                    clear_owner: true,
+                    note,
+                    plan_to: Some(PlanState::None),
+                    version: Some(current.version),
+                    ..Guarded::new(TaskEventKind::Released)
+                },
             )
             .await?;
         self.reroute(&task).await;
@@ -3280,22 +3327,30 @@ impl TaskService {
     /// Human only: takes the task away from its owner and reopens it. A sanctioned task is
     /// routed again.
     pub async fn force_release(&self, id: TaskId) -> Result<Task, TaskError> {
+        let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if !self
+            .lifecycle
+            .may_release(&current, crate::service::lifecycle::ReleaseBy::Human)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
+        let from = [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ];
         let task = self
-            .unowned_transition(
+            .unowned_transition_at(
                 id,
                 Actor::Human,
                 None,
-                &[
-                    TaskStatus::Planning,
-                    TaskStatus::Claimed,
-                    TaskStatus::Blocked,
-                    TaskStatus::Review,
-                    TaskStatus::Delivering,
-                ],
+                &from,
                 TaskStatus::Open,
                 true,
                 TaskEventKind::ForceReleased,
-                None,
+                current.version,
             )
             .await?;
         self.reroute(&task).await;
@@ -3414,7 +3469,7 @@ impl TaskService {
         }
         Ok(Some(
             self.store
-                .extend_session_leases(session, now, self.lease_ttl)
+                .extend_session_leases(session, now, self.lease_ttl())
                 .await?,
         ))
     }
@@ -3437,7 +3492,7 @@ impl TaskService {
             let now = self.clock.now();
             let shortest = self
                 .store
-                .shortest_live_lease(session, now, self.lease_ttl)
+                .shortest_live_lease(session, now, self.lease_ttl())
                 .await?;
             let n = match shortest {
                 Some(_) => self.renew_unless_idle(session).await?,
@@ -3738,7 +3793,7 @@ impl TaskService {
         let now = self.clock.now();
         self.throttle.leases_changed(caller.session.id);
         self.store
-            .extend_session_leases(caller.session.id, now, self.lease_ttl)
+            .extend_session_leases(caller.session.id, now, self.lease_ttl())
             .await?;
         let mut out = Vec::with_capacity(held.len());
         for t in held {
@@ -4086,7 +4141,7 @@ impl TaskService {
             },
             now,
             live_since: now - self.presence_stale,
-            default_ttl: self.lease_ttl,
+            default_ttl: self.lease_ttl(),
             event_id: Uuid::now_v7(),
         }
     }
@@ -4221,7 +4276,7 @@ impl TaskService {
                 block: g.block.clone(),
                 // Always: a cancel can finish a `delivering` parent, which unblocks its waiters.
                 unblock: Some(self.unblock_rule()),
-                version: None,
+                version: g.version,
                 sanctioned: None,
             };
             let applied = match link {
@@ -4257,6 +4312,10 @@ impl TaskService {
             }
             self.explain_miss(id, session, g.from, g.target, g.plan_from)
                 .await?;
+            // A decision made on an earlier read of the task does not carry over.
+            if g.version.is_some() {
+                return Err(TaskError::TaskChanged);
+            }
             // The task changed between the guarded write and the re-read; try again.
         }
         Err(TaskError::LeaseLost)
@@ -4389,7 +4448,7 @@ impl TaskService {
     fn unblock_rule(&self) -> UnblockRule {
         UnblockRule {
             live_since: self.clock.now() - self.presence_stale,
-            default_ttl: self.lease_ttl,
+            default_ttl: self.lease_ttl(),
         }
     }
 
@@ -4424,6 +4483,41 @@ impl TaskService {
             None => {
                 let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
                 Err(off_path(task.status, to))
+            }
+        }
+    }
+
+    /// `unowned_transition` (no message), applied only while the task is still at
+    /// `version`: a decision made on that read does not carry over to a changed task
+    /// (`TaskChanged`).
+    #[allow(clippy::too_many_arguments)]
+    async fn unowned_transition_at(
+        &self,
+        id: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        from: &[TaskStatus],
+        to: TaskStatus,
+        clear_owner: bool,
+        kind: TaskEventKind,
+        version: i64,
+    ) -> Result<Task, TaskError> {
+        let req = TransitionRequest {
+            version: Some(version),
+            ..self.unowned_request(id, actor, token, from, to, clear_owner, kind, None)
+        };
+        match self.store.transition_task(&req).await? {
+            Some(done) => {
+                self.after_transition(&done, &req.event, req.token).await;
+                Ok(done.task)
+            }
+            None => {
+                let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+                if from.contains(&task.status) {
+                    Err(TaskError::TaskChanged)
+                } else {
+                    Err(off_path(task.status, to))
+                }
             }
         }
     }
@@ -4539,6 +4633,8 @@ struct Guarded<'a> {
     message: Option<Message>,
     archive_plans: bool,
     block: Option<BlockWrite>,
+    /// Required version (a decision made on a read of the task); `None` skips it.
+    version: Option<i64>,
 }
 
 impl Guarded<'_> {
@@ -4557,6 +4653,7 @@ impl Guarded<'_> {
             message: None,
             archive_plans: false,
             block: None,
+            version: None,
         }
     }
 }

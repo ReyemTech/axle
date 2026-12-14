@@ -277,13 +277,16 @@ impl DeliveryService {
     /// poller's work, so a completion whose guard lost a race (the task changed since it was
     /// read, an edit say) is not left to a later cycle. It is tried again here on a fresh
     /// read, while the task is still `claimed` or `blocked`, up to `MERGE_RETRIES` times;
-    /// past that the error keeps the PR's ETag uncommitted.
+    /// past that the error keeps the PR's ETag uncommitted. With `snapshot` (the engine's
+    /// decision), each fresh read is put to the lifecycle policy again before it is
+    /// written, so a retry never completes a version the policy did not approve.
     pub(super) async fn complete_on_merge(
         &self,
         task: &Task,
         number: i64,
         url: &str,
         merge_sha: Option<&str>,
+        snapshot: Option<&crate::delivery::engine::model::PrSnapshot>,
     ) -> Result<Option<Task>, DeliveryError> {
         if !self.auto_complete_on(task).await? {
             return Ok(None);
@@ -318,6 +321,11 @@ impl DeliveryService {
                 .get_task(task.id)
                 .await?
                 .ok_or(TaskError::NotFound)?;
+            if let Some(snapshot) = snapshot
+                && !self.lifecycle.may_auto_complete(&current, snapshot)
+            {
+                return Ok(None);
+            }
         }
         Err(TaskError::LeaseLost.into())
     }
@@ -419,7 +427,7 @@ impl DeliveryService {
             from: vec![TaskStatus::Delivering],
             to: Some(TaskStatus::Claimed),
             owner: task.owner_session_id,
-            lease: LeaseUpdate::Set(now + task.lease_ttl.unwrap_or(self.lease_ttl)),
+            lease: LeaseUpdate::Set(now + task.lease_ttl.unwrap_or(self.lease_ttl())),
             clear_owner: false,
             now,
             token: None,

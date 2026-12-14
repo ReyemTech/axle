@@ -172,6 +172,12 @@ struct ActionLabels {
     action: AutonomyAction,
 }
 
+/// Labels of `axl_job_restarts_total`: the supervised job or subscriber's name.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct JobLabels {
+    job: String,
+}
+
 /// Labels of `axl_handoff_transitions_total`: the state moved to.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TransitionLabels {
@@ -363,6 +369,7 @@ pub struct Metrics {
     autonomy_held: Family<HeldLabels, Gauge>,
     autonomy_actions: Family<ActionLabels, Counter>,
     handoff_transitions: Family<TransitionLabels, Counter>,
+    job_restarts: Family<JobLabels, Counter>,
     github_requests: Family<GithubLabels, Counter>,
     github_rate_remaining: Family<Unlabelled, Gauge>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
@@ -529,6 +536,13 @@ impl Metrics {
             "Session handoffs moved to a state, by the state moved to",
             handoff_transitions.clone(),
         );
+        let job_restarts = Family::<JobLabels, Counter>::default();
+        registry.register(
+            "job_restarts",
+            "Restarts of a supervised background job or event subscriber after it failed or \
+             panicked, by name",
+            job_restarts.clone(),
+        );
         let github_requests = Family::<GithubLabels, Counter>::default();
         registry.register(
             "github_requests",
@@ -636,6 +650,7 @@ impl Metrics {
             autonomy_held,
             autonomy_actions,
             handoff_transitions,
+            job_restarts,
             github_requests,
             github_rate_remaining,
             store_queries,
@@ -879,6 +894,15 @@ impl Metrics {
     pub fn handoff_transition(&self, to: HandoffState) {
         self.handoff_transitions
             .get_or_create(&TransitionLabels { to: to.as_str() })
+            .inc();
+    }
+
+    /// Counts one restart of the supervised job or subscriber `job`.
+    pub fn job_restart(&self, job: &str) {
+        self.job_restarts
+            .get_or_create(&JobLabels {
+                job: job.to_string(),
+            })
             .inc();
     }
 

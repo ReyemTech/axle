@@ -135,6 +135,8 @@ pub struct DeliveryService {
     merge_locks: [tokio::sync::Mutex<()>; 32],
     /// The request path's renewal throttle, reset for a session a change hands a lease.
     throttle: Option<Arc<crate::service::throttle::SessionThrottle>>,
+    /// The lifecycle policy (the lease of a task sent back to `claimed`).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 impl DeliveryService {
@@ -151,7 +153,19 @@ impl DeliveryService {
             secret_key: None,
             base_url: None,
             merge_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Makes lifecycle decisions through `lifecycle`; the built-in policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The lease of a task without its own TTL: the policy's, from `AXL_LEASE_TTL`.
+    pub(crate) fn lease_ttl(&self) -> Duration {
+        self.lifecycle.lease_ttl(self.lease_ttl)
     }
 
     /// A service that unblocks waiting tasks with the server's lease TTL and presence window,
@@ -170,7 +184,7 @@ impl DeliveryService {
     fn unblock_rule(&self) -> UnblockRule {
         UnblockRule {
             live_since: self.clock.now() - self.presence_stale,
-            default_ttl: self.lease_ttl,
+            default_ttl: self.lease_ttl(),
         }
     }
 

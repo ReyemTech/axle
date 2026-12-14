@@ -46,6 +46,7 @@ pub struct TaskAudience {
 /// Serialised as the variant's fields only (the variant is the SSE event name).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Event {
     MessageCreated {
         id: MessageId,

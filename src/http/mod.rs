@@ -134,6 +134,9 @@ pub struct AppState {
     /// What the last check of the GitHub App's settings found (`service::github_app_sync`):
     /// the Needs you card and the Health tab's line read it. In memory, per replica.
     pub app_drift: Arc<crate::service::github_app_sync::AppDriftState>,
+    /// The lifecycle policy every service decides through (`with_lifecycle_policy`; the
+    /// built-in policy by default).
+    pub lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -247,6 +250,7 @@ impl AppState {
                 .with_cache(cache.clone()),
         );
         let bus = EventBus::with_metrics(store.clone(), clock.clone(), metrics.clone());
+        let lifecycle = Arc::new(crate::service::lifecycle::Lifecycle::builtin());
         let wake = Arc::new(
             WakeService::new(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())
@@ -260,7 +264,8 @@ impl AppState {
                 &config,
             )
             .with_events(bus.clone())
-            .with_metrics(metrics.clone()),
+            .with_metrics(metrics.clone())
+            .with_lifecycle(lifecycle.clone()),
         );
         // Postgres mode writes heartbeat presence every half `presence_stale` (every other
         // beat of a bridge), since each store call there costs a transaction.
@@ -274,14 +279,16 @@ impl AppState {
             TaskService::from_config(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())
                 .with_wake(wake.clone())
-                .with_throttle(throttle.clone()),
+                .with_throttle(throttle.clone())
+                .with_lifecycle(lifecycle.clone()),
         );
         let autonomy = Arc::new(
             crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())
                 .with_wake(wake.clone())
                 .with_tasks(tasks.clone())
-                .with_metrics(metrics.clone()),
+                .with_metrics(metrics.clone())
+                .with_lifecycle(lifecycle.clone()),
         );
         let (credentials, github) = credentials_from_config(&config, &store, &clock);
         let state = Self {
@@ -297,7 +304,8 @@ impl AppState {
                 DeliveryService::from_config(store.clone(), clock.clone(), &config)
                     .with_events(bus.clone())
                     .with_wake(wake.clone())
-                    .with_throttle(throttle.clone()),
+                    .with_throttle(throttle.clone())
+                    .with_lifecycle(lifecycle.clone()),
             ),
             enroll: Arc::new(EnrollService::new(
                 store.clone(),
@@ -346,6 +354,7 @@ impl AppState {
             leader: Arc::new(LeaderLease::new(&config, store.clone(), clock.clone())),
             throttle,
             app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
+            lifecycle,
             config: Arc::new(config),
             store,
             cache,
@@ -456,6 +465,13 @@ impl AppState {
 
     /// Runs the scheduled background work for as long as this replica holds the lease.
     pub fn spawn_leader_tasks(&self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.leader_tasks())
+    }
+
+    /// The future `spawn_leader_tasks` spawns: the leader campaign and, while this replica
+    /// holds the lease, the scheduled background work. Says on the log at once whether the
+    /// delivery engine runs. `embed::Server::start` runs it as a server-owned task.
+    pub fn leader_tasks(&self) -> impl Future<Output = ()> + Send + 'static {
         use crate::delivery::engine::runner::Engine;
 
         let state = self.clone();
@@ -479,7 +495,7 @@ impl AppState {
         } else {
             eprintln!("axl: delivery engine: off (no GitHub credential)");
         }
-        tokio::spawn(async move {
+        async move {
             let work_state = state.clone();
             let shutdown = state.shutdown.clone();
             state
@@ -533,7 +549,7 @@ impl AppState {
                     }
                 })
                 .await;
-        })
+        }
     }
 
     /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff and
@@ -643,6 +659,17 @@ impl AppState {
     pub fn with_scope_id(mut self, scope: crate::domain::ScopeId) -> Self {
         self.scope_id = Some(scope);
         self.engine = crate::delivery::engine::status::EngineRuntime::detached();
+        self.lifecycle.set_scope(Some(scope));
+        self
+    }
+
+    /// Makes every lifecycle decision of this state's services through `policy` (see
+    /// `service::lifecycle`); the built-in policy by default.
+    pub fn with_lifecycle_policy(
+        self,
+        policy: Arc<dyn crate::service::lifecycle::LifecyclePolicy>,
+    ) -> Self {
+        self.lifecycle.set_policy(policy);
         self
     }
 

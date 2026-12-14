@@ -35,6 +35,8 @@ human who runs them.
 
 - [HTTP API](http-api.md): `/v1`, `/healthz`, `/readyz` and the event stream.
 - [Architecture](architecture.md): components, request flow, stores and the event bus.
+- [Embedding](embedding.md): build the server as a library, with your own jobs, event
+  subscribers and task lifecycle policy (`axle::embed`).
 - [Helm chart values](../deploy/helm/axle/README.md).
 
 ## Project

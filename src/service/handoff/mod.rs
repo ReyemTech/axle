@@ -145,6 +145,8 @@ pub struct HandoffService {
     /// there is nothing to look at (one query instead of three on an idle server). SQLite
     /// runs every tick in full, as it always has.
     idle_check: bool,
+    /// The lifecycle policy (whether a trigger asks for a handoff).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 impl HandoffService {
@@ -162,7 +164,29 @@ impl HandoffService {
             presence_stale: cfg.presence_stale,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             idle_check: matches!(cfg.backend, crate::config::Backend::Postgres(_)),
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Decides whether a trigger asks for a handoff through `lifecycle`; the built-in
+    /// policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// Whether the task-done trigger asks for a handoff (the policy's `handoff`).
+    fn task_done_due(
+        &self,
+        project: crate::domain::ProjectId,
+        settings: &crate::settings::HandoffSettings,
+        mode: Mode,
+        holds_other: bool,
+    ) -> bool {
+        use crate::service::lifecycle::{HandoffInput, TaskDoneInput};
+        let input = TaskDoneInput::new(settings.enabled, settings.on_task_done, mode, holds_other);
+        self.lifecycle
+            .handoff(Some(project), &HandoffInput::TaskDone(&input))
     }
 
     /// Overrides whether a tick checks `Store::handoff_tick_due` first (on by default only
@@ -660,7 +684,7 @@ impl HandoffService {
             .handoff();
         let mode = self.reset_mode(session).await?;
         let holds_other = self.holds_any(&s).await?;
-        if !rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other) {
+        if !self.task_done_due(task.project_id, &settings, mode, holds_other) {
             return Ok(());
         }
         // A refusal (not live, one already under way) leaves it be.
@@ -728,14 +752,42 @@ impl HandoffService {
         let settings = settings::effective(&*self.store, Some(project))
             .await?
             .handoff();
-        if reading.percent < f64::from(settings.context_percent) {
-            // Remembered even while a handoff is live: it ends the episode for the next one.
+        let input = |episode_done| rules::ContextInput {
+            enabled: settings.enabled,
+            on_context: settings.on_context,
+            threshold: settings.context_percent,
+            reading: Some((reading.percent, reading.at)),
+            now,
+            episode_done,
+        };
+        let ask = |i: &rules::ContextInput| {
+            self.lifecycle.handoff(
+                Some(project),
+                &crate::service::lifecycle::HandoffInput::Context(i),
+            )
+        };
+        // Below the policy's trigger (asked with the trigger's switches on and the reading
+        // fresh, so only the level counts): remembered even while a handoff is live, it ends
+        // the episode for the next one. The built-in policy's trigger is the setting.
+        let low = !ask(&rules::ContextInput {
+            enabled: true,
+            on_context: true,
+            now: reading.at,
+            ..input(false)
+        });
+        if low {
             self.store
                 .record_runtime(&RuntimeReport {
                     context_low_at: Some(reading.at),
                     ..RuntimeReport::empty(session, now)
                 })
                 .await?;
+        }
+        // The policy decides with the reading in hand, below the setting's threshold too (a
+        // policy may hand off earlier). Asked first as if no episode were done, so a reading
+        // it would not act on costs no further reads; the built-in policy answers `false`
+        // for every reading below the threshold, as before.
+        if !ask(&input(false)) {
             return Ok(());
         }
         if self.store.live_handoff(session).await?.is_some() {
@@ -763,14 +815,7 @@ impl HandoffService {
                 || (low_at.is_none_or(|low| low < h.created_at)
                     && h.context_percent.is_none_or(|p| reading.percent >= p))
         });
-        let due = rules::context_due(&rules::ContextInput {
-            enabled: settings.enabled,
-            on_context: settings.on_context,
-            threshold: settings.context_percent,
-            reading: Some((reading.percent, reading.at)),
-            now,
-            episode_done,
-        });
+        let due = ask(&input(episode_done));
         if due {
             let _ = self
                 .request(session, HandoffTrigger::Context, HandoffBy::Axle, None)
@@ -937,7 +982,8 @@ impl HandoffService {
 
     /// Asks again for the handoff `cancelled` replaced, once (not when the one before it
     /// was outdated too), and only while its trigger still holds: a human request always,
-    /// the context while the latest reading is at or over the threshold, a finished task
+    /// the context while the lifecycle policy still asks at the latest reading (by default
+    /// at or over `handoff.context_percent`), a finished task
     /// while the task-done rule still asks.
     async fn reask(&self, cancelled: &Handoff, s: &Session) -> StoreResult<()> {
         let mut history = self
@@ -962,15 +1008,28 @@ impl HandoffService {
         let due = match cancelled.trigger {
             HandoffTrigger::Human => true,
             HandoffTrigger::Context => {
-                let reading = self.runtime(s.id).await?.and_then(|r| r.context);
-                settings.enabled
-                    && settings.on_context
-                    && reading.is_some_and(|r| r.percent >= f64::from(settings.context_percent))
+                // The same policy decision as the context trigger, so a policy's own
+                // threshold holds here too. Asked as of the reading (`now` its time), so its
+                // age does not count, and outside any episode: this replaces the cancelled one.
+                match self.runtime(s.id).await?.and_then(|r| r.context) {
+                    Some(r) => self.lifecycle.handoff(
+                        Some(cancelled.project_id),
+                        &crate::service::lifecycle::HandoffInput::Context(&rules::ContextInput {
+                            enabled: settings.enabled,
+                            on_context: settings.on_context,
+                            threshold: settings.context_percent,
+                            reading: Some((r.percent, r.at)),
+                            now: r.at,
+                            episode_done: false,
+                        }),
+                    ),
+                    None => false,
+                }
             }
             HandoffTrigger::TaskDone => {
                 let mode = self.reset_mode(s.id).await?;
                 let holds_other = self.holds_any(s).await?;
-                rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other)
+                self.task_done_due(cancelled.project_id, &settings, mode, holds_other)
             }
         };
         if due {

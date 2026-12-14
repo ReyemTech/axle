@@ -1884,6 +1884,48 @@ store_matrix!(context_over_threshold_requests_at_stop, |store: Arc<
     assert_eq!(h.context_percent, Some(72.4));
 });
 
+/// Hands off from 50 % of the context, whatever `handoff.context_percent` says.
+struct EarlyHandoff;
+
+impl axle::embed::policy::LifecyclePolicy for EarlyHandoff {
+    fn handoff(
+        &self,
+        _: &axle::embed::policy::PolicyCtx,
+        input: &axle::embed::policy::HandoffInput<'_>,
+    ) -> bool {
+        match input {
+            axle::embed::policy::HandoffInput::Context(i) => {
+                i.enabled
+                    && i.on_context
+                    && !i.episode_done
+                    && i.reading.is_some_and(|(percent, _)| percent >= 50.0)
+            }
+            _ => false,
+        }
+    }
+}
+
+store_matrix!(a_policy_hands_off_below_the_setting, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    env.state.lifecycle.set_policy(Arc::new(EarlyHandoff));
+    env.setting("handoff.enabled", serde_json::json!(true))
+        .await;
+    // `handoff.context_percent` stays at its default, 70.
+    let a = env.session().await;
+    env.busy(&a).await;
+    assert!(
+        env.stop_at(&a, 45.0).await.is_none(),
+        "below the policy's 50"
+    );
+    let text = env.stop_at(&a, 55.0).await.expect("the policy asked at 55");
+    assert_eq!(
+        text,
+        text::compose_text(HandoffTrigger::Context, Some(55.0), None, true)
+    );
+});
+
 store_matrix!(
     context_threshold_is_the_setting,
     |store: Arc<dyn Store>| async move {
@@ -2459,6 +2501,59 @@ store_matrix!(
         env.busy(&b).await;
         assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
         assert!(live(&env, &b).await.is_none());
+    }
+);
+
+/// Hands off from 90 % of the context, whatever `handoff.context_percent` says.
+struct LateHandoff;
+
+impl axle::embed::policy::LifecyclePolicy for LateHandoff {
+    fn handoff(
+        &self,
+        _: &axle::embed::policy::PolicyCtx,
+        input: &axle::embed::policy::HandoffInput<'_>,
+    ) -> bool {
+        match input {
+            axle::embed::policy::HandoffInput::Context(i) => {
+                i.enabled
+                    && i.on_context
+                    && !i.episode_done
+                    && i.reading.is_some_and(|(percent, _)| percent >= 90.0)
+            }
+            _ => false,
+        }
+    }
+}
+
+store_matrix!(
+    context_handoff_asked_again_through_the_policy,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.state.lifecycle.set_policy(Arc::new(LateHandoff));
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        // `handoff.context_percent` stays at its default, 70.
+        let a = env.session().await;
+        env.busy(&a).await;
+        env.stop_at(&a, 95.0).await;
+        let h = live(&env, &a).await.expect("the policy asked at 95");
+        assert_eq!(h.trigger, HandoffTrigger::Context);
+        env.state
+            .handoff
+            .save(a.session.id, "## Goal")
+            .await
+            .unwrap()
+            .unwrap();
+        // Over the setting's 70, under the policy's 90.
+        env.stop_at(&a, 80.0).await;
+        env.idle(&a).await;
+        env.advance(Duration::seconds(1));
+        env.busy(&a).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+        assert!(
+            live(&env, &a).await.is_none(),
+            "the policy does not ask at 80"
+        );
     }
 );
 

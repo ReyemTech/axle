@@ -189,6 +189,8 @@ pub struct AutonomyService {
     events: Option<crate::events::EventBus>,
     /// The published status snapshot this process serves (`snapshot`).
     hub: snapshot::SnapshotHub,
+    /// The lifecycle policy (the resume decision).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 impl AutonomyService {
@@ -204,7 +206,14 @@ impl AutonomyService {
             metrics: Arc::new(crate::metrics::Metrics::new()),
             events: None,
             hub: snapshot::SnapshotHub::default(),
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Makes the resume decision through `lifecycle`; the built-in policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
     }
 
     /// Publishes the kill switch's setting change on `bus`.
@@ -727,14 +736,17 @@ impl AutonomyService {
                 .into_iter()
                 .next()
                 .map(|w| w.at);
-            let decision = rules::resume_decision(&rules::ResumeInput {
-                now,
-                idle_since: session.turn_state_at.unwrap_or(now),
-                idle_minutes: a.idle_minutes,
-                max_nudges: a.max_nudges,
-                sent,
-                last,
-            });
+            let decision = self.lifecycle.resume(
+                task.project_id,
+                &rules::ResumeInput {
+                    now,
+                    idle_since: session.turn_state_at.unwrap_or(now),
+                    idle_minutes: a.idle_minutes,
+                    max_nudges: a.max_nudges,
+                    sent,
+                    last,
+                },
+            );
             match decision {
                 rules::ResumeAction::Wait => {}
                 rules::ResumeAction::Nudge(n) => {
@@ -964,14 +976,17 @@ impl AutonomyService {
             let Some(idle_since) = s.turn_state_at else {
                 continue;
             };
-            let decision = rules::resume_decision(&rules::ResumeInput {
-                now,
-                idle_since,
-                idle_minutes,
-                max_nudges,
-                sent: n.nudge,
-                last: n.last,
-            });
+            let decision = self.lifecycle.resume(
+                n.task.project_id,
+                &rules::ResumeInput {
+                    now,
+                    idle_since,
+                    idle_minutes,
+                    max_nudges,
+                    sent: n.nudge,
+                    last: n.last,
+                },
+            );
             if decision == rules::ResumeAction::Stop {
                 out.push(n);
             }
