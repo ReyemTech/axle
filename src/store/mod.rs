@@ -27,6 +27,7 @@ mod forge;
 mod github;
 mod handoffs;
 mod hosts;
+mod leader;
 mod limits;
 mod links;
 mod messages;
@@ -59,6 +60,7 @@ pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
+pub use leader::*;
 pub use limits::*;
 pub use links::*;
 pub use messages::*;
@@ -1790,6 +1792,17 @@ pub trait Store: Send + Sync {
     async fn put_autonomy_snapshot(&self, row: &AutonomySnapshotRow) -> StoreResult<bool>;
     /// The scope's published autonomy status snapshot, if one was ever stored.
     async fn autonomy_snapshot(&self) -> StoreResult<Option<AutonomySnapshotRow>>;
+
+    // ---- leader heartbeat (`store::leader`; unscoped, one row per database) ----
+    /// Records that `holder` confirmed its leader lock session at `beat_at`, replacing the
+    /// stored heartbeat.
+    async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// The last leader heartbeat, if a leader ever wrote one.
+    async fn leader_heartbeat(&self) -> StoreResult<Option<LeaderHeartbeat>>;
     /// The billing of each session's newest usage record (by `occurred_at`, then id); a
     /// session with no record is left out.
     async fn session_billing(

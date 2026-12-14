@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use axle::clock::SystemClock;
+use axle::clock::{Clock, SystemClock, TestClock};
 use axle::config::ServerConfig;
 use axle::http::{AppState, metrics_router};
 use axle::store::Store;
@@ -15,6 +15,15 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 fn state(store: Arc<dyn Store>, url: &str, role: Option<&str>) -> AppState {
+    state_with_clock(store, url, role, Arc::new(SystemClock))
+}
+
+fn state_with_clock(
+    store: Arc<dyn Store>,
+    url: &str,
+    role: Option<&str>,
+    clock: Arc<dyn Clock>,
+) -> AppState {
     let config = ServerConfig::from_lookup(|key| match key {
         "DATABASE_URL" => Some(url.into()),
         "AXL_ROLE" => role.map(str::to_owned),
@@ -22,7 +31,7 @@ fn state(store: Arc<dyn Store>, url: &str, role: Option<&str>) -> AppState {
         _ => None,
     })
     .unwrap();
-    AppState::new(store, Arc::new(SystemClock), config)
+    AppState::new(store, clock, config)
 }
 
 async fn scrape(state: &AppState) -> String {
@@ -134,6 +143,118 @@ async fn a_worker_serves_health_and_readiness_on_the_main_listener() {
     }
 }
 
+/// The lease timing: a fresh start leads in about five seconds, a live leader renews well
+/// inside its window, and a takeover waits that whole window out.
+#[test]
+fn lease_timing_keeps_startup_fast_and_takeover_safe() {
+    use axle::service::leader::{
+        FAILOVER_MAX, LEADER_WINDOW, LEASE_IO_TIMEOUT, POLL_EVERY, STARTUP_GRACE, TAKEOVER_GRACE,
+    };
+    use std::time::Duration;
+
+    assert_eq!(POLL_EVERY, Duration::from_secs(10));
+    assert_eq!(
+        60 / POLL_EVERY.as_secs(),
+        6,
+        "lease queries per minute per replica"
+    );
+    assert_eq!(STARTUP_GRACE, Duration::from_secs(5));
+    // A live leader's next probe is due one poll after the last and must answer within
+    // the I/O timeout, so it renews before its window closes.
+    assert_eq!(LEADER_WINDOW, POLL_EVERY + LEASE_IO_TIMEOUT);
+    assert!(TAKEOVER_GRACE > LEADER_WINDOW);
+    assert_eq!(FAILOVER_MAX, POLL_EVERY + TAKEOVER_GRACE);
+    assert_eq!(FAILOVER_MAX, Duration::from_secs(23));
+}
+
+/// A replica that wins the lock on its first attempt reads the leader heartbeat: a fresh one
+/// means the previous leader may still be running, so it waits out that leader's window;
+/// none, or a stale one, starts after the startup grace.
+#[test]
+fn first_lock_waits_out_a_fresh_heartbeat() {
+    use axle::service::leader::{LEADER_WINDOW, STARTUP_GRACE, startup_grace};
+    use std::time::Duration;
+    use time::macros::datetime;
+
+    let clock = TestClock::new(datetime!(2026-12-14 4:00 UTC));
+    let now = clock.now();
+    let secs = time::Duration::seconds;
+
+    assert_eq!(startup_grace(None, now), STARTUP_GRACE);
+    // Beat 3 s ago: the old leader may run 9 s more.
+    assert_eq!(
+        startup_grace(Some(now - secs(3)), now),
+        Duration::from_secs(9)
+    );
+    assert_eq!(startup_grace(Some(now), now), LEADER_WINDOW);
+    // Never less than the startup grace, even near the window's end.
+    assert_eq!(startup_grace(Some(now - secs(10)), now), STARTUP_GRACE);
+    // Stale: the old leader's window has closed.
+    assert_eq!(startup_grace(Some(now - secs(12)), now), STARTUP_GRACE);
+    assert_eq!(startup_grace(Some(now - secs(600)), now), STARTUP_GRACE);
+    // Stamped ahead of this clock (skew): the whole window.
+    assert_eq!(startup_grace(Some(now + secs(30)), now), LEADER_WINDOW);
+    clock.advance(secs(1));
+    assert_eq!(
+        startup_grace(Some(now - secs(3)), clock.now()),
+        Duration::from_secs(8)
+    );
+}
+
+/// The old leader stamps its heartbeat while the contender's lock attempt is in transit: the
+/// contender sends at t=0, the old leader stamps at t=1 and its session ends, and the attempt
+/// answers at t=1.5. Work must not start before the old leader's window closes at t=13, so
+/// the deadline counts from the acquisition, not from the send.
+#[test]
+fn a_heartbeat_stamped_during_the_lock_attempt_is_waited_out() {
+    use axle::service::leader::{LEADER_WINDOW, STARTUP_GRACE, startup_deadline, startup_grace};
+    use std::time::Duration;
+    use time::macros::datetime;
+    use tokio::time::Instant;
+
+    let clock = TestClock::new(datetime!(2026-12-14 4:00 UTC));
+    let millis = time::Duration::milliseconds;
+    let sent_wall = clock.now();
+    let sent = Instant::now();
+    clock.advance(millis(1000));
+    let old_beat_at = clock.now();
+    clock.advance(millis(500));
+    let acquired_wall = clock.now();
+    let acquired_at = sent + Duration::from_millis(1500);
+    let window_end = old_beat_at + LEADER_WINDOW;
+
+    let start_at = startup_deadline(Some(old_beat_at), acquired_wall, acquired_at);
+    assert_eq!(start_at - acquired_at, Duration::from_millis(11_500));
+    assert_eq!(acquired_wall + (start_at - acquired_at), window_end);
+    // Anchored at the send, the stamp looks future-dated and work would start at t=12,
+    // a second before the old leader's window closes.
+    let from_send = sent + startup_grace(Some(old_beat_at), sent_wall);
+    assert!(sent_wall + (from_send - sent) < window_end);
+
+    // No heartbeat, or a stale one: the startup grace from acquisition.
+    assert_eq!(
+        startup_deadline(None, acquired_wall, acquired_at),
+        acquired_at + STARTUP_GRACE
+    );
+    assert_eq!(
+        startup_deadline(
+            Some(acquired_wall - millis(60_000)),
+            acquired_wall,
+            acquired_at
+        ),
+        acquired_at + STARTUP_GRACE
+    );
+    // Stamped after the acquisition (skew): the whole window from acquisition.
+    assert_eq!(
+        startup_deadline(
+            Some(acquired_wall + millis(30_000)),
+            acquired_wall,
+            acquired_at
+        ),
+        acquired_at + LEADER_WINDOW
+    );
+}
+
 #[cfg(feature = "pg-tests")]
 mod postgres {
     use super::*;
@@ -143,12 +264,16 @@ mod postgres {
 
     use axle::config::Backend;
     use axle::metrics::TickLoop;
+    use axle::service::leader::{
+        FAILOVER_MAX, LEADER_WINDOW, POLL_EVERY, STARTUP_GRACE, TAKEOVER_GRACE,
+    };
+    use tokio::time::Instant;
 
     const LOCK_CLASS: i64 = 0x4158_4c4c;
     const WAKE_TICK: &str = "axl_tick_seconds_count{loop=\"wake\"} ";
 
-    async fn wait_until(ready: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    async fn wait_until(within: Duration, ready: impl Fn() -> bool) {
+        tokio::time::timeout(within, async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -158,7 +283,7 @@ mod postgres {
     }
 
     async fn wait_for_background_work(replica: &AppState) {
-        wait_until(|| {
+        wait_until(Duration::from_secs(10), || {
             let samples = replica.metrics.encode();
             TickLoop::ALL.into_iter().all(|kind| {
                 has_sample(
@@ -181,6 +306,145 @@ mod postgres {
         assert!(body.lines().any(|line| line == "axl_leader 0"));
         assert!(!has_sample(body, "axl_sessions_live "));
         assert!(!has_sample(body, "axl_table_rows{"));
+    }
+
+    /// Boots one replica on a fresh schema whose leader heartbeat was written `age` before the
+    /// test clock's time, and returns how long it took to lead, the replica and its task.
+    async fn boot_after_heartbeat(
+        store: Arc<dyn Store>,
+        url: &str,
+        clock: Arc<TestClock>,
+        age: Option<time::Duration>,
+    ) -> (Duration, AppState, tokio::task::JoinHandle<()>) {
+        if let Some(age) = age {
+            store
+                .write_leader_heartbeat("old-leader", clock.now() - age)
+                .await
+                .unwrap();
+        }
+        let replica = state_with_clock(store, url, None, clock);
+        let booted = Instant::now();
+        let task = replica.spawn_leader_tasks();
+        wait_until(LEADER_WINDOW + Duration::from_secs(4), || {
+            replica.leader.is_leader()
+        })
+        .await;
+        (booted.elapsed(), replica, task)
+    }
+
+    fn url_of(schema: &common::pg::TestSchema) -> String {
+        let Backend::Postgres(urls) = schema.backend() else {
+            unreachable!();
+        };
+        urls.url
+    }
+
+    #[tokio::test]
+    async fn a_fresh_heartbeat_delays_the_first_start_and_the_leader_keeps_it_fresh() {
+        let (store, schema) = common::pg_store().await;
+        let url = url_of(&schema);
+        let outcome = common::catch_body(async move {
+            let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
+            // The old leader confirmed its session 3 s ago: it may run 9 s more.
+            let (started, replica, task) = boot_after_heartbeat(
+                store.clone(),
+                &url,
+                clock.clone(),
+                Some(time::Duration::seconds(3)),
+            )
+            .await;
+            let wait = LEADER_WINDOW - Duration::from_secs(3);
+            assert!(
+                started >= wait && started < wait + Duration::from_secs(3),
+                "led after {started:?}"
+            );
+
+            // Stamped at acquisition, before work started, as this replica.
+            let beat = store.leader_heartbeat().await.unwrap().unwrap();
+            assert_eq!(beat.holder, replica.leader.holder());
+            assert_eq!(beat.beat_at, clock.now());
+
+            // Each session probe stamps it again while this replica leads.
+            clock.advance(time::Duration::seconds(30));
+            let probed = clock.now();
+            tokio::time::timeout(POLL_EVERY + Duration::from_secs(3), async {
+                loop {
+                    let beat = store.leader_heartbeat().await.unwrap().unwrap();
+                    if beat.beat_at == probed {
+                        assert_eq!(beat.holder, replica.leader.holder());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the leader's probe wrote the heartbeat");
+            assert!(replica.leader.is_leader());
+            stop(&replica, task).await;
+        })
+        .await;
+        schema.drop().await;
+        common::resume(outcome);
+    }
+
+    #[tokio::test]
+    async fn a_stale_heartbeat_starts_after_the_startup_grace() {
+        let (store, schema) = common::pg_store().await;
+        let url = url_of(&schema);
+        let outcome = common::catch_body(async move {
+            let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
+            // The old leader's window closed long ago.
+            let (started, replica, task) = boot_after_heartbeat(
+                store.clone(),
+                &url,
+                clock,
+                Some(time::Duration::seconds(60)),
+            )
+            .await;
+            assert!(
+                started >= STARTUP_GRACE && started < STARTUP_GRACE + Duration::from_secs(3),
+                "led after {started:?}"
+            );
+
+            stop(&replica, task).await;
+        })
+        .await;
+        schema.drop().await;
+        common::resume(outcome);
+    }
+
+    #[tokio::test]
+    async fn a_term_never_starts_without_its_heartbeat_stored() {
+        let (store, schema) = common::pg_store().await;
+        let Backend::Postgres(urls) = schema.backend_as(common::APP_ROLE) else {
+            unreachable!();
+        };
+        let admin = schema.admin_pool().await;
+        // The replica can read the heartbeat but not stamp it on its lock session.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "REVOKE INSERT, UPDATE ON leader_heartbeat FROM {}",
+            common::APP_ROLE
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let outcome = common::catch_body(async move {
+            let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
+            let replica = state_with_clock(store.clone(), &urls.url, None, clock);
+            let task = replica.spawn_leader_tasks();
+            tokio::time::sleep(STARTUP_GRACE + Duration::from_secs(3)).await;
+            assert!(replica.leader.queries() >= 1, "the replica tried the lock");
+            assert!(
+                !replica.leader.is_leader(),
+                "led without a stored heartbeat"
+            );
+            assert_eq!(store.leader_heartbeat().await.unwrap(), None);
+            stop(&replica, task).await;
+        })
+        .await;
+        admin.close().await;
+        schema.drop().await;
+        common::resume(outcome);
     }
 
     async fn stop(
@@ -243,11 +507,18 @@ mod postgres {
             let second = state(standby_store.clone(), &alternate_url, Some("worker"));
             // A Postgres wake tick starts with its idle check.
             let mut paused_tick = old_store.pause_at("wake_tick_due");
+            let booted = Instant::now();
             let first_task = first.spawn_leader_tasks();
             tokio::time::timeout(Duration::from_secs(12), paused_tick.reached())
                 .await
                 .expect("the leader started a wake tick");
             assert!(first.leader.is_leader());
+            // A fresh start finds the lock free and waits only the startup grace.
+            let started = booted.elapsed();
+            assert!(
+                started >= STARTUP_GRACE && started < STARTUP_GRACE + Duration::from_secs(4),
+                "a fresh start led after {started:?}"
+            );
             assert!(!has_sample(&first.metrics.encode(), WAKE_TICK));
             assert!(
                 scrape(&first)
@@ -292,6 +563,31 @@ mod postgres {
             assert_eq!(holders.len(), 1, "divergent search paths share one lease");
             let first_pid = holders[0];
             assert_ne!(first_pid, standby_pid);
+
+            // A live leader keeps its lease across polls: it outlives its whole window,
+            // probing at least once, while the standby keeps trying.
+            let probes = first.leader.queries();
+            let tries = second.leader.queries();
+            tokio::time::sleep(LEADER_WINDOW + Duration::from_secs(1)).await;
+            assert!(first.leader.is_leader(), "the live leader kept its term");
+            assert!(!second.leader.is_leader());
+            assert!(
+                first.leader.queries() > probes,
+                "the leader probed its session"
+            );
+            assert!(
+                second.leader.queries() > tries,
+                "the standby polled the lock"
+            );
+            let still: Vec<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_locks
+                  WHERE locktype = 'advisory' AND objsubid = 1 AND classid::bigint = $1",
+            )
+            .bind(LOCK_CLASS)
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+            assert!(still.contains(&first_pid) && !still.contains(&standby_pid));
             let samples = scrape(&second).await;
             assert_follower(&samples);
             // The outbox relay runs on every replica; every other loop only on the leader.
@@ -321,7 +617,8 @@ mod postgres {
                 .await
                 .unwrap();
             assert!(terminated);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            let failed = Instant::now();
+            tokio::time::timeout(POLL_EVERY + Duration::from_secs(3), async {
                 loop {
                     let acquired: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -347,7 +644,7 @@ mod postgres {
             assert!(!second.leader.is_leader());
             assert_eq!(standby_store.calls("wake_tick_due"), 0);
 
-            wait_until(|| {
+            wait_until(FAILOVER_MAX + Duration::from_secs(5), || {
                 assert!(!(first.leader.is_leader() && second.leader.is_leader()));
                 if standby_store.calls("wake_tick_due") > 0 {
                     assert!(!first.leader.is_leader());
@@ -359,6 +656,12 @@ mod postgres {
                 second.leader.is_leader() && standby_store.calls("wake_tick_due") > 0
             })
             .await;
+            // The standby waited out the old leader's whole window after taking the lock.
+            let failover = failed.elapsed();
+            assert!(
+                failover >= TAKEOVER_GRACE && failover < FAILOVER_MAX + Duration::from_secs(3),
+                "failover took {failover:?}"
+            );
             drop(paused_tick);
             assert_follower(&scrape(&first).await);
             wait_for_background_work(&second).await;
@@ -370,7 +673,10 @@ mod postgres {
             // A graceful stop also hands the same lease back to the healthy contender.
             stop(&second, second_task).await;
             assert_follower(&scrape(&second).await);
-            wait_until(|| first.leader.is_leader()).await;
+            wait_until(FAILOVER_MAX + Duration::from_secs(5), || {
+                first.leader.is_leader()
+            })
+            .await;
             stop(&first, first_task).await;
             admin.close().await;
         })

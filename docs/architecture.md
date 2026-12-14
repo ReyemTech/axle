@@ -523,6 +523,34 @@ handoff tickers start each Postgres pass with one `EXISTS` read (`Store::wake_ti
 every pass in full. `cargo test --test idle_polls -- --ignored --nocapture` prints the store
 calls per minute of the background loops on an idle store.
 
+The background leader lease (`service::leader`, one advisory lock on a dedicated
+connection per `all` or `worker` replica) sends one query every 10 seconds
+(`POLL_EVERY`): the leader probes its session, a follower tries the lock. That is six
+queries a minute per replica (thirty before, at 2 seconds). A leader whose probe does not
+answer within 2 seconds of its due time (`IO_TIMEOUT`) ends its term, so a live leader
+renews well inside its 12-second window (`LEADER_WINDOW`). A replica that wins the lock on
+its first attempt after boot starts the loops after 5 seconds (`STARTUP_GRACE`); one that
+takes a lock someone else held waits 13 seconds (`TAKEOVER_GRACE`), the old leader's whole
+window plus a margin. Failover after the leader's session ends therefore takes 13 to 23
+seconds (`FAILOVER_MAX`; it was about 7 at the 2-second poll).
+
+The lock alone cannot tell a first attempt's clean start from a takeover: Postgres may have
+just ended a live leader's session (a terminated backend, a server restart) while that
+leader still runs its loops for the rest of its window. So the leader also keeps a durable
+heartbeat, one unscoped row for the whole database (`leader_heartbeat`: the holder's random
+id and a time from its `Clock`). It stamps the row on the lock session itself: once when it
+wins the lock, before work can start, and as every session probe, each time with the instant
+the term's window is measured from. So a term starts or renews only when its stamp is stored
+(a lost session fails the stamp), the stored time is never older than the term it could
+still be running, and the probe stays one query per poll. A replica that wins the lock on
+its first attempt reads the row (`Store::leader_heartbeat`) before stamping its own: younger
+than 12 seconds, it waits until that window has passed, never less than 5 seconds
+(`service::leader::startup_grace`); missing or older, it starts after 5 seconds. A failed
+read waits the full takeover grace. The age compares two replicas' clocks, so it assumes
+they are synchronised; a stamp ahead of the reader's clock waits the whole window. A network
+partition keeps the lock held until Postgres notices the dead connection, longer than that
+window.
+
 Bridge heartbeats are the busiest request on a Postgres server (every live session, every
 30 seconds), so on Postgres the heartbeat path is trimmed (`ServerConfig::trims_heartbeats`);
 SQLite runs every beat in full. Presence is written at most every half `presence_stale`

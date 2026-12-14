@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Each line is `IDLE <backend> <method> <calls/min>`, then `IDLE <backend> total <calls/min>`.
-//! The leader lease is not a store call (it pings its own connection) and is not counted.
+//! The leader lease is not a store call (it pings its own connection) and is not counted
+//! there; `leader_lease_queries_per_minute` counts its queries (six a minute) on Postgres.
 //!
 //! The other tests pin which store calls one idle pass of each loop makes, per backend: on
 //! SQLite every pass runs its full set of reads and writes, exactly as before the Postgres
@@ -214,3 +215,49 @@ store_matrix!(
         assert_eq!(handoff, counts(&[("handoff_tick_due", 1)]), "Postgres mode");
     }
 );
+
+/// The leader lease sends one query per poll: an idle leader probes its session every
+/// `POLL_EVERY` (10 s), six queries a minute, down from thirty at the old 2 s poll.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_lease_queries_per_minute() {
+    use axle::config::Backend;
+    use axle::service::leader::{POLL_EVERY, STARTUP_GRACE};
+
+    let (store, schema) = common::pg_store().await;
+    let Backend::Postgres(urls) = schema.backend() else {
+        unreachable!();
+    };
+    let outcome = common::catch_body(async move {
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some(urls.url.clone()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(store, Arc::new(SystemClock), config);
+        let leader = state.spawn_leader_tasks();
+        tokio::time::timeout(STARTUP_GRACE + Duration::from_secs(5), async {
+            while !state.leader.is_leader() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the replica took the lease");
+        // Leadership starts five seconds after the lock; the probes follow every poll
+        // from the lock, so this window holds exactly two of them.
+        let window = POLL_EVERY * 2 + Duration::from_secs(1);
+        let before = state.leader.queries();
+        tokio::time::sleep(window).await;
+        let sent = state.leader.queries() - before;
+        let per_min = sent as f64 * 60.0 / window.as_secs_f64();
+        println!("IDLE postgres leader_lease {per_min:.1}");
+        assert_eq!(sent, 2, "lease queries in {window:?}");
+        assert!(state.leader.is_leader());
+        state.shutdown.trigger();
+        let _ = tokio::time::timeout(Duration::from_secs(5), leader).await;
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}

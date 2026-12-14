@@ -1792,6 +1792,18 @@ impl Store for PostgresStore {
         PostgresStore::autonomy_snapshot(self).await
     }
 
+    async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::write_leader_heartbeat(self, holder, beat_at).await
+    }
+
+    async fn leader_heartbeat(&self) -> StoreResult<Option<crate::store::LeaderHeartbeat>> {
+        PostgresStore::leader_heartbeat(self).await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],
