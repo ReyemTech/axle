@@ -1996,6 +1996,129 @@ store_matrix!(
     }
 );
 
+/// Fails its first `fails` deliveries, then sends; records every text it was given.
+struct Flaky {
+    fails: std::sync::atomic::AtomicUsize,
+    pokes: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WakeAdapter for Flaky {
+    fn channel(&self) -> WakeChannel {
+        WakeChannel::ClaudeSocket
+    }
+    async fn check(&self) -> bool {
+        true
+    }
+    async fn turn_state(&self) -> Option<TurnState> {
+        None
+    }
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        self.pokes.lock().unwrap().push(text.to_string());
+        let left = self.fails.load(std::sync::atomic::Ordering::SeqCst);
+        if left > 0 {
+            self.fails
+                .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+            PokeOutcome::Failed("not yet".into())
+        } else {
+            PokeOutcome::Sent
+        }
+    }
+}
+
+// A reconcile notice that does not reach the harness is not the end of it: the server is
+// asked again and a new notice goes out, until one is sent.
+#[tokio::test]
+async fn a_reconcile_notice_that_fails_is_sent_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = fake_reconcile_server(
+        vec![(
+            200,
+            r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#,
+        )],
+        true,
+        streams.clone(),
+        asked.clone(),
+    )
+    .await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let bridge = resumed_at(cfg, unix_ms_now());
+    let adapter = Arc::new(Flaky {
+        fails: AtomicUsize::new(2),
+        pokes: Mutex::default(),
+    });
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the third notice", || {
+        adapter.pokes.lock().unwrap().len() >= 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    looped.abort();
+    assert_eq!(
+        adapter.pokes.lock().unwrap().len(),
+        3,
+        "none after the one sent"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+// A stream that ends before its first `Cursor` still leaves a reconcile for the next one,
+// from when it opened.
+#[tokio::test]
+async fn a_stream_that_ends_before_its_first_cursor_still_reconciles() {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let streams = Arc::new(AtomicUsize::new(0));
+    let counted = streams.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                let counted = counted.clone();
+                async move {
+                    // The first stream ends at once; the next ones reach a position.
+                    let body = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        ": hello\n\n"
+                    } else {
+                        "event: Cursor\ndata: {\"at\": 1700000000000}\n\n"
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                }
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(|| async {
+                (
+                    [("content-type", "application/json")],
+                    r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#,
+                )
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+    wait_for("the reconnect's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    looped.abort();
+}
+
 // A replayed mail wake cancelled before the first `Cursor` covers nothing: the reconcile
 // still runs and announces the mail.
 store_matrix!(

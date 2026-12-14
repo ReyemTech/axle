@@ -534,7 +534,9 @@ they are delivered and asks only if none reached the harness (all failed or were
 cancelled). When `wake` is true, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
 this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
 its own for that switch or stream position, so it is delivered once and its outcome is not
-reported to `/v1/wake/result`. Held mail (`held` above 0) and a failed request are asked
+reported to `/v1/wake/result`. A notice that does not reach the harness (held, failed) is
+followed by a new question and, if mail still waits, a new notice. A stream that ends before
+its first `Cursor` is reconciled from when it opened, by the bridge's clock. Held mail (`held` above 0) and a failed request are asked
 about again every heartbeat interval until an answer settles it, a newer reconcile for the
 session takes over, or the bridge switches again (the earliest unsettled position crosses
 the switch). A bridge talking to an older server without this route (a bare 404, with no

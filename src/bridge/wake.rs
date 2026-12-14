@@ -370,6 +370,7 @@ fn spawn_reconcile(
                 return;
             }
         }
+        let mut attempt = 0u32;
         loop {
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
@@ -381,11 +382,35 @@ fn spawn_reconcile(
             }
             match answer {
                 Ok(PendingMail::Wake(count)) => {
-                    busy.reconcile_settled(session, generation);
-                    if busy.saw(&r.id) {
-                        lanes.send(reconcile_wake(session, &r.id, count));
+                    // The first notice goes under the reconcile's own id, once however many
+                    // streams owe it; a retry after a notice that did not reach the
+                    // harness goes under a new one.
+                    let id = if attempt == 0 {
+                        r.id.clone()
+                    } else {
+                        format!("{}-{attempt}", r.id)
+                    };
+                    attempt += 1;
+                    if attempt == 1 && !busy.saw(&id) {
+                        busy.reconcile_settled(session, generation);
+                        return;
                     }
-                    return;
+                    lanes.send(reconcile_wake(session, &id, count));
+                    // Settled only once the notice reached the harness; held, failed or
+                    // deferred, the server is asked again (the mail may be read by then).
+                    let sent = loop {
+                        if let Some(sent) = lanes.pending.delivered(&id) {
+                            break sent;
+                        }
+                        if !busy.reconcile_current(session, generation) {
+                            return;
+                        }
+                        tokio::time::sleep(bridge.inner.config.heartbeat).await;
+                    };
+                    if sent {
+                        busy.reconcile_settled(session, generation);
+                        return;
+                    }
                 }
                 Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => {
                     busy.reconcile_settled(session, generation);
@@ -578,6 +603,11 @@ async fn wake_round(
         }
     }
     let _reading = bridge.inner.busy.reading();
+    // When this stream opened, by this machine's clock: what a reconnect reconciles from if
+    // the stream ends before its first position (the look-back covers clocks that differ).
+    let opened_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -674,7 +704,7 @@ async fn wake_round(
     // stream reconciles from this one's last position. A switch reconciles in the next
     // process instead.
     if !switched {
-        busy.reconnected(session);
+        busy.reconnected(session, opened_ms);
     }
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.
