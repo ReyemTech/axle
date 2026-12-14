@@ -3357,6 +3357,7 @@ store_matrix!(
         let a = env.session("h1", "claude-code").await;
 
         let done_old = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, done_old.id).await.unwrap());
         env.clock.advance(Duration::minutes(1));
         env.svc
             .complete(&a, done_old.id, done("old"))
@@ -3368,6 +3369,7 @@ store_matrix!(
         env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
 
         let done_new = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, done_new.id).await.unwrap());
         env.clock.advance(Duration::minutes(1));
         env.svc
             .complete(&a, done_new.id, done("new"))
