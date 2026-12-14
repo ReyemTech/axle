@@ -748,6 +748,8 @@ pub const CODEX_WHOAMI_FIRST: &str = "Call the axle `whoami` tool once now, befo
 
 /// Codex's TUI displays this SessionStart system message on the first prompt, while hiding
 /// `additionalContext`; keep the resume pointer short and useful there.
+pub const CODEX_OPENING_PROMPT: &str = "Start your Axle session: call whoami, continue any handoff, then fetch_inbox. Then look at the available tasks and ask me (with your question tool, giving the top few as options) whether to start one.";
+
 const CODEX_SESSION_START_SUMMARY: &str = "Axle startup: call `whoami` to check your session and held tasks, \
      then continue any handoff; use `fetch_inbox` for unread messages.";
 
@@ -1315,7 +1317,10 @@ async fn session_start(
         "additionalContext": context,
     }});
     if harness == Harness::Codex {
-        out["systemMessage"] = json!(CODEX_SESSION_START_SUMMARY);
+        out["systemMessage"] = json!(extra.startup.as_ref().map_or_else(
+            || CODEX_SESSION_START_SUMMARY.to_string(),
+            |startup| format!("Axle startup: {startup}"),
+        ));
     }
     Output {
         stdout: Some(out.to_string()),
@@ -1384,6 +1389,7 @@ const HANDOFF_RESERVE: usize = 1_500;
 struct StartExtra {
     handoff: Option<ResumeHandoff>,
     held: Option<HeldView>,
+    startup: Option<String>,
     adopt: Option<String>,
     /// The upgrade notices (`upgrade`), each at most once per session.
     upgrade: Vec<String>,
@@ -1442,6 +1448,7 @@ fn compose_start<'a>(
     parts.extend(rules.map(str::to_string));
     parts.extend(handoff);
     parts.extend(held);
+    parts.extend(x.startup.clone());
     parts.extend(adopt.cloned());
     parts.extend(upgrade.into_iter().cloned());
     let shown = match mail {
@@ -1544,8 +1551,8 @@ async fn session_start_extra(
                 crate::bridge::codex_binding::bound_to(home, pid, info.session_id, thread)
             }),
     };
-    let (items, leases, project) = budget(async {
-        tokio::join!(
+    let (items, leases, project, settings) = budget(async {
+        let (items, leases, project) = tokio::join!(
             fetch(&client, &info, &token),
             async {
                 if !resuming && start.locator.is_none() {
@@ -1571,7 +1578,25 @@ async fn session_start_extra(
                 "project",
                 "session project",
             )
-        )
+        );
+        let settings = if resuming {
+            None
+        } else {
+            let project_key = project
+                .as_ref()
+                .ok()
+                .and_then(|p| p.as_ref())
+                .map(|p| p.key.clone());
+            Some(if let Some(key) = project_key {
+                let query = url::form_urlencoded::Serializer::new(String::from("settings?"))
+                    .append_pair("project", &key)
+                    .finish();
+                get_or_missing::<Value>(&client, &info, &token, &query, "settings").await
+            } else {
+                get_or_missing::<Value>(&client, &info, &token, "settings", "settings").await
+            })
+        };
+        (items, leases, project, settings)
     })
     .await?;
     let items = items?;
@@ -1589,6 +1614,36 @@ async fn session_start_extra(
     // An older server has no /v1/project; a failure here only drops the notice.
     if let Ok(Some(Some(p))) = project {
         extra.adopt = adopt_line(&p);
+    }
+    let settings_known = settings.as_ref().is_some_and(|result| result.is_ok());
+    let settings = settings
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or(Value::Null);
+    let setting = |key: &str| {
+        settings
+            .get("settings")
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.get("value"))
+    };
+    let autonomy_chain = setting("work.autonomy").and_then(Value::as_str) == Some("chain");
+    let (held_known, held_tasks) = match &extra.held {
+        Some(HeldView::Resume(r)) => (true, !r.tasks.is_empty()),
+        Some(HeldView::Leases(l)) => (true, !l.is_empty()),
+        None => (false, false),
+    };
+    if !input.resuming() && extra.handoff.is_none() {
+        if autonomy_chain || held_tasks {
+            extra.startup = Some("Continue your held Axle tasks.".to_string());
+        } else if held_known && settings_known {
+            extra.startup = Some(
+                setting("harness.codex.opening_prompt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(CODEX_OPENING_PROMPT)
+                    .to_string(),
+            );
+        }
     }
     extra.mail = items;
     extra.seen_path = Some(session_file::seen_path(&session_file::path(home, pid)));

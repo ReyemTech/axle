@@ -716,6 +716,15 @@ pub static KEYS: [KeySpec; 45] = [
         default: || json!(false),
     },
     KeySpec {
+        key: "harness.codex.opening_prompt",
+        label: "Codex opening prompt",
+        help: "The prompt `axl codex` and fresh SessionStart hooks use to orient Codex and offer available tasks.",
+        kind: Kind::Text { max: 2000 },
+        per_project: false,
+        enforced: true,
+        default: || json!(crate::hook::CODEX_OPENING_PROMPT),
+    },
+    KeySpec {
         key: "handoff.driver",
         label: "Reset with",
         help: "What clears a session in place after its handoff is saved. Without one, Axle \

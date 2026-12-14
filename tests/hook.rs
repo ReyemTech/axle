@@ -1140,11 +1140,64 @@ store_matrix!(session_start_injects_rules_with_zero_mail, |store: Arc<
     assert_eq!(
         ctx,
         format!(
-            "{}\n\nYou hold no axle task.",
-            axle::install::INSTRUCTIONS.trim_end()
+            "{}\n\nYou hold no axle task.\n\n{}",
+            axle::install::INSTRUCTIONS.trim_end(),
+            axle::hook::CODEX_OPENING_PROMPT
         )
     );
 });
+
+store_matrix!(
+    session_start_prompt_is_shared_across_harnesses_and_omitted_on_resume,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        for harness in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "qwen",
+            "goose",
+            "deepseek",
+        ] {
+            write_session_for(
+                &home.0,
+                l.session,
+                &l.server,
+                "github.com/acme/platform-infra",
+                harness,
+            );
+            let (h, t) = (home.0.clone(), l.token.clone());
+            let args = ["session-start", "--harness", harness];
+            let fresh = tokio::task::spawn_blocking(move || hook_with(&h, &args, "{}", Some(&t)))
+                .await
+                .unwrap();
+            let ctx = session_start_ctx(&fresh);
+            assert!(
+                ctx.contains(axle::hook::CODEX_OPENING_PROMPT),
+                "{harness}: {ctx}"
+            );
+
+            let (h, t) = (home.0.clone(), l.token.clone());
+            let resumed = tokio::task::spawn_blocking(move || {
+                hook_with(
+                    &h,
+                    &["session-start", "--harness", harness],
+                    r#"{"source":"resume"}"#,
+                    Some(&t),
+                )
+            })
+            .await
+            .unwrap();
+            let ctx = session_start_ctx(&resumed);
+            assert!(
+                !ctx.contains(axle::hook::CODEX_OPENING_PROMPT),
+                "{harness}: {ctx}"
+            );
+            assert!(ctx.contains(axle::hook::RULES_POINTER), "{harness}: {ctx}");
+        }
+    }
+);
 
 store_matrix!(
     session_start_status_names_held_tasks_then_mail,
@@ -1165,6 +1218,7 @@ store_matrix!(
         let ctx = session_start_ctx(&o);
         let rules = axle::install::INSTRUCTIONS.trim_end();
         assert!(ctx.starts_with(rules), "{ctx}");
+        assert!(ctx.contains("Continue your held Axle tasks."), "{ctx}");
         let rest: Vec<&str> = ctx[rules.len()..].trim_start().lines().collect();
         let p = "github.com/acme/platform-infra";
         assert_eq!(

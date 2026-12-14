@@ -163,7 +163,7 @@ enum Command {
         /// staged files are reserved by other live work; it never blocks a commit)
         #[arg(
             long,
-            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host"]
+            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host", "codex_launcher"]
         )]
         git_guard: bool,
         /// Only set up the Claude Code statusline reader (opt-in): Claude Code's statusline
@@ -171,7 +171,7 @@ enum Command {
         /// 5-hour and weekly limits to Axle for autonomy
         #[arg(
             long,
-            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host", "git_guard"]
+            conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host", "git_guard", "codex_launcher"]
         )]
         statusline: bool,
         /// Turn on remote control for Codex's app-server daemon without asking
@@ -179,6 +179,9 @@ enum Command {
         /// sessions. `axl uninstall` turns it off again
         #[arg(long)]
         codex_remote_control: bool,
+        /// Add a `cx` shell function that starts Codex with Axle's opening prompt.
+        #[arg(long)]
+        codex_launcher: bool,
         /// Only re-apply this axl's config to the harnesses `axl install` already set up
         /// (as recorded in ~/.axl/install-manifest.json). Never logs in, never starts a local
         /// server, never asks; does nothing when nothing is installed. `axl upgrade` runs it
@@ -186,7 +189,7 @@ enum Command {
             long,
             conflicts_with_all = [
                 "server", "code", "local", "port", "harness", "force", "host", "git_guard",
-                "statusline", "codex_remote_control",
+                "statusline", "codex_remote_control", "codex_launcher",
             ]
         )]
         refresh: bool,
@@ -782,6 +785,7 @@ async fn main() -> ExitCode {
                 port,
                 host,
                 codex_remote_control,
+                codex_launcher,
             })
             .await;
         }
@@ -1595,6 +1599,7 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
                     port: None,
                     host: None,
                     codex_remote_control: false,
+                    codex_launcher: false,
                 },
                 kind,
             )

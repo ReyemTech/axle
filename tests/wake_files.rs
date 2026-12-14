@@ -115,7 +115,7 @@ fn steer_refused_for_peer_mail() {
 
 fn argv(args: &[&str]) -> axle::cli::codex::LaunchPlan {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    launch_plan(&args, "ws://127.0.0.1:4100")
+    launch_plan(&args, "ws://127.0.0.1:4100", "prompt")
 }
 
 #[test]

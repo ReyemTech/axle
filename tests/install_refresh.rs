@@ -149,6 +149,7 @@ async fn install_codex(home: &TempHome, exe: PathBuf) {
             port: None,
             host: None,
             codex_remote_control: false,
+            codex_launcher: false,
         },
     )
     .await

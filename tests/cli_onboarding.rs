@@ -229,6 +229,7 @@ fn args() -> InstallArgs {
         port: None,
         host: None,
         codex_remote_control: false,
+        codex_launcher: false,
     }
 }
 

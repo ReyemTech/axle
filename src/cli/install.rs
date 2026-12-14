@@ -136,6 +136,8 @@ pub struct InstallArgs {
     pub host: Option<String>,
     /// Turn on Codex's daemon remote control without asking (`--codex-remote-control`).
     pub codex_remote_control: bool,
+    /// Add a shell function that starts Codex with Axle's opening prompt.
+    pub codex_launcher: bool,
 }
 
 /// Builds the service manager on demand, so runs that never need local mode never probe
@@ -381,6 +383,7 @@ pub fn refresh_with(
         port: None,
         host: None,
         codex_remote_control: false,
+        codex_launcher: false,
     };
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
     let delegations = (!probe_codex).then(|| codex::installed_delegations(&env.home));
@@ -914,6 +917,25 @@ fn configure_harnesses(
                 manual.push(format!("{}: {e}", display_name(h)));
                 rows.push(HarnessRow {
                     harness: h,
+                    outcome: Outcome::NeedsManual(redact(&e.to_string())),
+                    next_step: Some("make the change shown above, then re-run".into()),
+                });
+            }
+        }
+    }
+
+    if args.codex_launcher {
+        match codex::plan_launcher(&env.home, axl, manifest) {
+            Ok((plan, entries)) => planned.push(Planned {
+                harness: Harness::Codex,
+                plan,
+                entries,
+                adopted: Vec::new(),
+            }),
+            Err(e) => {
+                manual.push(format!("Codex launcher: {e}"));
+                rows.push(HarnessRow {
+                    harness: Harness::Codex,
                     outcome: Outcome::NeedsManual(redact(&e.to_string())),
                     next_step: Some("make the change shown above, then re-run".into()),
                 });

@@ -95,7 +95,7 @@ ends the flow with the error and "Did not finish"; the exit code is the same eit
 ## `axl install`
 
 ```sh
-axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes] [--codex-remote-control]
+axl install [--server URL] [--code CODE] [--harness NAME]... [--local] [--port PORT] [--host NAME] [--force] [--dry-run] [--yes] [--codex-remote-control] [--codex-launcher]
 axl install --refresh [--dry-run]
 ```
 
@@ -114,6 +114,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--dry-run` | Print the planned changes as a diff and write nothing. |
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
 | `--codex-remote-control` | Turn on remote control for Codex's app-server daemon (`codex app-server daemon enable-remote-control`) without asking, so Axle can [wake idle Codex sessions](harnesses/codex.md#waking-an-idle-session). Without it, an interactive terminal is asked; `--yes` alone never turns it on. `axl uninstall` turns it off again. |
+| `--codex-launcher` | Add a `cx` function to the active shell profile (`.zshrc`, `.bashrc`, `config.fish`, or `.profile`) that runs `axl codex`. Existing files get a timestamped backup; the change is recorded in the install manifest and removed by `axl uninstall`. |
 | `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
 | `--statusline` | Only set up the [Claude Code statusline reader](#claude-code-statusline-reader) (opt-in); no server or harness step runs. Works with `--dry-run`. |
 | `--refresh` | Only re-apply this `axl`'s config to the harnesses `axl install` already set up (see [refreshing an install](#refreshing-an-install)). Works with `--dry-run`. |
@@ -407,9 +408,12 @@ axl codex [codex args…]
 
 Starts Codex so Axle can wake it when the managed app-server daemon (or its remote control)
 is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`, then
-`codex --remote <url> [codex args…]`, with `AXL_CODEX_APP_SERVER` set for both. Only
-`-c`/`--config` flags also go to the app-server. It refuses to run under Conductor or T3
-Code, whose own app-server owns the thread. Exits with the TUI's exit code. See
+`codex --remote <url> "<opening prompt>" [codex args…]`, with `AXL_CODEX_APP_SERVER` set
+for both. The prompt uses the `harness.codex.opening_prompt` setting and falls back to Axle's
+built-in start instructions. `codex resume …` skips the opening prompt. Flags and the current
+working directory pass through to Codex; only `-c`/`--config` flags also go to the app-server.
+It refuses to run under Conductor or T3 Code, whose own app-server owns the thread. Exits
+with the TUI's exit code. See
 [Codex: waking an idle session](harnesses/codex.md#waking-an-idle-session).
 
 ## `axl copilot`
