@@ -181,8 +181,19 @@ pub async fn serve(
     signal: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let shutdown = state.shutdown.clone();
+    serve_router(listener, router(state), shutdown, signal).await
+}
+
+/// `serve` for an already composed `app` (`embed::Server` adds its extension routes):
+/// fires `shutdown` when `signal` resolves, then drains for at most `SHUTDOWN_DRAIN`.
+pub(crate) async fn serve_router(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: Shutdown,
+    signal: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let trigger = shutdown.clone();
-    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             signal.await;
@@ -703,6 +714,14 @@ pub struct AuthToken(pub TokenId);
 /// (`/mcp`, Streamable HTTP), and the cookie-session web UI under `/ui`. Must be called
 /// inside a Tokio runtime.
 pub fn router(state: AppState) -> Router {
+    router_with(state, Router::new())
+}
+
+/// `router` with `extensions` (an embedder's routes, already behind their auth layer)
+/// merged in under the server's outer layers: version headers, request timing and
+/// compression wrap them as they wrap the core routes. A worker (`AXL_ROLE=worker`) mounts
+/// only the probes, so no extension route either.
+pub(crate) fn router_with(state: AppState, extensions: Router) -> Router {
     let probes = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz));
@@ -732,13 +751,14 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(crate::ui::routes(state.clone()))
         .merge(mcp)
+        .with_state::<()>(state.clone())
+        .merge(extensions)
         .layer(middleware::from_fn(version_headers))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            state,
             timing::request_timing,
         ))
         .layer(compression())
-        .with_state(state)
 }
 
 /// gzip and brotli for responses whose client asks for them: HTML, CSS, JS, JSON and SVG.

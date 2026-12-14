@@ -15,10 +15,12 @@
 //! `AppState`, the `Store` trait, `Event` variants and service internals are not. See
 //! `docs/embedding.md`.
 
+mod auth;
 mod builder;
 pub(crate) mod builtin;
 mod context;
 mod job;
+mod routes;
 mod server;
 mod subscriber;
 mod supervisor;
@@ -33,15 +35,17 @@ pub mod policy {
     };
 }
 
+pub use auth::{AuthError, Authenticator, CSRF_HEADER, Caller, Credential, Grant, Principal, Role};
 pub use builder::{BuildError, ServerBuilder};
 pub use context::{FixedScopes, ScopeContext, ScopeDirectory, ServerContext};
 pub use job::{Job, JobContext, JobError, JobSpec, Per, Placement, Schedule};
 pub use policy::{BuiltinPolicy, LifecyclePolicy};
+pub use routes::{ExtRoutes, RESERVED_PREFIXES, RouteAuth, RouteSpec, RouteState};
 pub use server::{Running, Server, StartError};
 pub use subscriber::{EventSubscriber, Source, SubscriberError, SubscriberSpec};
 pub use supervisor::{JOB_DRAIN, ShutdownReport, Supervised, TaskKind};
 
 pub use crate::config::ServerConfig;
-pub use crate::domain::{ProjectId, ScopeId, TaskId};
+pub use crate::domain::{Actor, ProjectId, ScopeId, TaskId, TokenId};
 pub use crate::events::Event;
 pub use crate::http::Shutdown;
