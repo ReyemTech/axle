@@ -240,7 +240,7 @@ impl AppState {
             crate::store::metered::MeteredStore::new(store, metrics.clone())
                 .with_cache(cache.clone()),
         );
-        let bus = EventBus::new(store.clone(), clock.clone());
+        let bus = EventBus::with_metrics(store.clone(), clock.clone(), metrics.clone());
         let wake = Arc::new(
             WakeService::new(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())

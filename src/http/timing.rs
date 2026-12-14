@@ -1,4 +1,5 @@
-//! Per-request timing: every request lands in `axl_http_request_seconds{route,method,status}`,
+//! Per-request timing: every request lands in `axl_http_request_seconds{route,method,status}`
+//! and its store call count in `axl_store_calls_per_request{route}`,
 //! and every `/ui` response carries a `Server-Timing` header (`total`, and `store` with the
 //! number of store calls the request made and their summed time). A `/ui` request slower than
 //! `AXL_SLOW_REQUEST_MS` also logs one `slow ui request` line with its profile
@@ -50,6 +51,7 @@ pub async fn request_timing(State(state): State<AppState>, req: Request, next: N
     state
         .metrics
         .http_request(&route, method, res.status().as_u16(), took);
+    state.metrics.store_calls(&route, tally.calls());
     if ui {
         let slow = u64::from(state.config.slow_request_ms);
         if slow > 0 && took.as_millis() >= u128::from(slow) {

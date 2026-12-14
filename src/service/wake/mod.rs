@@ -2129,7 +2129,13 @@ impl WakeService {
     /// reservations (an `expired` attempt and a `WakeResult` each), sends
     /// deferred wakes whose sessions are free now, then places queued work.
     pub async fn tick(&self) -> StoreResult<()> {
-        let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Wake);
+        self.metrics
+            .timed_tick(crate::metrics::TickLoop::Wake, self.tick_pass())
+            .await
+    }
+
+    /// The body of [`Self::tick`].
+    async fn tick_pass(&self) -> StoreResult<()> {
         let now = self.clock.now();
         self.settled_flushed(now);
         if self.idle_check && !self.store.wake_tick_due(now).await? {
@@ -2191,13 +2197,18 @@ impl WakeService {
     }
 
     /// Deletes outbox rows older than `AXL_OUTBOX_RETENTION_DAYS` at the clock's now.
-    /// Nothing is deleted when retention is off.
+    /// Nothing is deleted when retention is off; otherwise the prune is timed in
+    /// `axl_tick_seconds{loop="outbox_prune"}` and a failure counted in
+    /// `axl_tick_errors_total`.
     pub async fn prune_outbox(&self) -> StoreResult<u64> {
         let Some(keep) = self.outbox_retention else {
             return Ok(0);
         };
-        self.store
-            .prune_outbox(self.clock.now() - keep, crate::store::OUTBOX_PRUNE_BATCH)
+        let prune = self
+            .store
+            .prune_outbox(self.clock.now() - keep, crate::store::OUTBOX_PRUNE_BATCH);
+        self.metrics
+            .timed_tick(crate::metrics::TickLoop::OutboxPrune, prune)
             .await
     }
 

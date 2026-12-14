@@ -307,6 +307,7 @@ impl Store for PausingStore {
 
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
         self.before("prune_outbox").await;
+        self.maybe_fail("prune_outbox")?;
         self.inner.prune_outbox(before, batch).await
     }
 
@@ -720,6 +721,7 @@ impl Store for PausingStore {
 
     async fn expire_receivers(&self, now: OffsetDateTime) -> StoreResult<Vec<SessionId>> {
         self.before("expire_receivers").await;
+        self.maybe_fail("expire_receivers")?;
         self.inner.expire_receivers(now).await
     }
 

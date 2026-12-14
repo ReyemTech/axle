@@ -254,9 +254,16 @@ impl AutonomyService {
     /// that do not compute it. A failed store write is logged; the in-memory snapshot
     /// stands. When it says something new, `AutonomyStatusChanged` goes out on the bus, so
     /// open pages re-read what they show of it.
+    /// Timed in `axl_tick_seconds{loop="autonomy_snapshot"}` once the flight lock is held;
+    /// a failure counts in `axl_tick_errors_total`.
     pub async fn publish(&self) -> StoreResult<Arc<StatusSnapshot>> {
         let _flight = self.hub.flight.lock().await;
-        self.publish_locked().await
+        self.metrics
+            .timed_tick(
+                crate::metrics::TickLoop::AutonomySnapshot,
+                self.publish_locked(),
+            )
+            .await
     }
 
     /// `publish`, under the flight lock.

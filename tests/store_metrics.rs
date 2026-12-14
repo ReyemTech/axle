@@ -273,6 +273,7 @@ store_matrix!(db_stats_reports_pool_rows_and_wal, |store: Arc<
     assert_eq!(quick.table_rows, None);
     assert!(quick.pool_size >= 1, "{quick:?}");
     assert!(quick.pool_idle <= quick.pool_size, "{quick:?}");
+    assert!(quick.pool_max >= quick.pool_size, "{quick:?}");
 
     let full = store.db_stats(true).await.unwrap();
     let rows = full.table_rows.expect("asked for rows");

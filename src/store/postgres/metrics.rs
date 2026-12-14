@@ -83,6 +83,7 @@ impl PostgresStore {
     pub(super) async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
         // The pool first, before this call checks a connection out itself.
         let (pool_size, pool_idle) = self.db.pool_counts();
+        let pool_max = self.db.pool_max();
         let table_rows = if table_rows {
             // The statistics collector's live-row estimate: no scan, every scope (the
             // catalogue has no row-level security), current within about a second.
@@ -109,6 +110,7 @@ impl PostgresStore {
         Ok(DbStats {
             pool_size,
             pool_idle,
+            pool_max,
             table_rows,
             sqlite_wal_bytes: None,
         })

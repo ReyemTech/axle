@@ -209,6 +209,9 @@ impl Engine {
             .metrics
             .tick_timer(crate::metrics::TickLoop::DeliveryEngine);
         let mut report = TickReport::default();
+        // A step that failed (and was logged) counts the tick in `axl_tick_errors_total`;
+        // a failed job is the queue's to retry, not a tick error.
+        let mut errored = false;
         let now = self.clock.now();
         if reconcile {
             match enqueue_reconcile(&*self.store, &self.host, now).await {
@@ -216,7 +219,10 @@ impl Engine {
                     report.enqueued += n;
                     self.runtime.note_reconcile(now, n);
                 }
-                Err(e) => (self.log)(format!("engine: enqueue reconcile: {e}")),
+                Err(e) => {
+                    errored = true;
+                    (self.log)(format!("engine: enqueue reconcile: {e}"));
+                }
             }
         }
         for repo in self.handle.take_nudges() {
@@ -227,7 +233,10 @@ impl Engine {
             };
             match enqueue_nudge(&*self.store, &repo, now).await {
                 Ok(_) => report.enqueued += 1,
-                Err(e) => (self.log)(format!("engine: enqueue nudge: {e}")),
+                Err(e) => {
+                    errored = true;
+                    (self.log)(format!("engine: enqueue nudge: {e}"));
+                }
             }
         }
         let (finished, failed) = self
@@ -246,8 +255,13 @@ impl Engine {
                 failed: report.failed,
             };
             if let Err(e) = self.bus.publish(hint).await {
+                errored = true;
                 (self.log)(format!("engine: publish activity: {e}"));
             }
+        }
+        if errored {
+            self.metrics
+                .tick_error(crate::metrics::TickLoop::DeliveryEngine);
         }
         report
     }

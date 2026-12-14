@@ -57,6 +57,11 @@ impl ScopedPool {
         (self.pool.size(), idle)
     }
 
+    /// The most connections the pool opens.
+    pub(super) fn pool_max(&self) -> u32 {
+        self.pool.options().get_max_connections()
+    }
+
     pub(super) fn scope_id(&self) -> ScopeId {
         self.scope
     }

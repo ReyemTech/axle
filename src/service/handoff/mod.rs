@@ -780,7 +780,13 @@ impl HandoffService {
 
     /// Expiry, dead sessions, the reset fallback, safe-point moves and continue prompts.
     pub async fn tick(&self) -> StoreResult<()> {
-        let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Handoff);
+        self.metrics
+            .timed_tick(crate::metrics::TickLoop::Handoff, self.tick_pass())
+            .await
+    }
+
+    /// The body of [`Self::tick`].
+    async fn tick_pass(&self) -> StoreResult<()> {
         let now = self.clock.now();
         if self.idle_check
             && !self
