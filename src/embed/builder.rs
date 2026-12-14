@@ -252,7 +252,8 @@ impl ServerBuilder {
     }
 
     /// Uses `read` (and `merge`, for the Merge PR button and auto-merge) as the scope's
-    /// GitHub credentials instead of the ones the configuration gives.
+    /// GitHub credentials instead of the ones the configuration gives. They are kept as
+    /// given: `Server::start` does not add stored credentials (a `None` merge stays `None`).
     pub fn with_github(
         mut self,
         read: Arc<dyn GithubCredentials>,
@@ -292,6 +293,7 @@ impl ServerBuilder {
         // App is this scope's. With it, installations bind through the signed install state
         // the router hands to the named scope (the resolver's default).
         let one_scope = self.forge_scopes.is_none();
+        let given_github = self.github.is_some();
         if let Some(scopes) = self.forge_scopes {
             state = state.with_forge_scopes(scopes);
         }
@@ -308,7 +310,12 @@ impl ServerBuilder {
         subscribers.extend(self.subscribers);
         let names = self.scope_id.zip(self.scope_name).into_iter().collect();
         let mount = Mount::new(self.routes, self.authenticators, &state.config, names);
-        Ok(Server::new(state, directory, self.jobs, subscribers, mount))
+        let server = Server::new(state, directory, self.jobs, subscribers, mount);
+        Ok(if given_github {
+            server.keep_given_credentials()
+        } else {
+            server
+        })
     }
 
     fn validate(&self) -> Result<Checked, BuildError> {

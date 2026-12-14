@@ -319,7 +319,7 @@ The `AppState` setters they replace still work.
 | `with_action_handler(Arc<dyn ActionHandler>)` | the handler of one custom action kind |
 | `with_observer_extension(Arc<dyn ObserverExtension>)` | facts attached to every PR snapshot (`PrSnapshot::extra[key]`) |
 | `with_forge_scopes(Arc<dyn ForgeScopes>)` | routing of forge deliveries and install callbacks to scopes; App installations then bind only through the signed install state |
-| `with_github(read, merge)` | the scope's GitHub credentials, instead of the configuration's |
+| `with_github(read, merge)` | the scope's GitHub credentials, instead of the configuration's; `start` adds no stored credential to them, so `merge: None` keeps merging off |
 
 Your rule shows on the Engine page (Health tab, **Rule owners**; the Activity tab's rule
 filter) under its label. It records what it would do (`shadow`, **Engine records only**)

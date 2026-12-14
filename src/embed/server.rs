@@ -27,6 +27,9 @@ pub struct Server {
     subscribers: Vec<SubscriberSpec>,
     routes: Mount,
     metrics_listener: Option<tokio::net::TcpListener>,
+    /// Whether `start` fills in GitHub credentials from the store: not when the embedder
+    /// gave its own (`ServerBuilder::with_github`).
+    adopt_credentials: bool,
     started: bool,
 }
 
@@ -45,8 +48,15 @@ impl Server {
             subscribers,
             routes,
             metrics_listener: None,
+            adopt_credentials: true,
             started: false,
         }
+    }
+
+    /// Keeps the GitHub credentials the embedder gave: `start` does not adopt stored ones.
+    pub(crate) fn keep_given_credentials(mut self) -> Self {
+        self.adopt_credentials = false;
+        self
     }
 
     /// The full router (the core's and every `with_routes` group), for an embedder that
@@ -71,7 +81,8 @@ impl Server {
         )
     }
 
-    /// Starts everything, once: adopts stored GitHub credentials and runs the startup
+    /// Starts everything, once: adopts stored GitHub credentials (unless the builder was
+    /// given its own with `with_github`) and runs the startup
     /// steps (credential and webhook banners, the App installation sync capped at 15 s),
     /// then starts the subscribers, the jobs, the metrics listener and the leader campaign
     /// under one supervisor. Keep the `Running`: dropping it aborts every task.
@@ -80,7 +91,9 @@ impl Server {
             return Err(StartError::AlreadyStarted);
         }
         self.started = true;
-        self.state = self.state.clone().adopt_stored_credentials().await;
+        if self.adopt_credentials {
+            self.state = self.state.clone().adopt_stored_credentials().await;
+        }
         let startup = builtin::startup(&self.state).await;
         let ctx = self.context();
         let mut supervisor =
