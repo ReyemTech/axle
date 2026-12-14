@@ -617,7 +617,11 @@ types "continue". The flow, one record per handoff, visible in the UI:
    [`session_handoff`](mcp-tools.md#session_handoff) tool. A save Axle did not ask for is
    refused. Unsaved after 20 minutes, it is asked once more, then the handoff expires.
 3. **Saved.** At the next safe point (idle for 5 seconds, no subagent open, no wake being
-   delivered) the session is reset. Nothing forces a reset: a busy session waits.
+   delivered) the session is reset. Nothing forces a reset: a busy session waits. On Claude
+   Code an open subagent does not hold the safe point, for the compose request or the reset:
+   its subagents keep running through `/clear` and hand back to the fresh session, so the
+   handoff lists them under "In flight (subagents)" instead of waiting. Codex and OpenCode
+   wait for their subagents.
    - **In a herdr pane** (`handoff.driver = herdr`, the default), the session's bridge clears
      it in place: it checks that the pane still holds this exact Claude session (`herdr pane
      get`, the session id compared hashed) and is not waiting on a prompt, waits for the pane

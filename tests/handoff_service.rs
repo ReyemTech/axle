@@ -397,7 +397,7 @@ store_matrix!(human_request_on_idle_wakes_compose, |store: Arc<
     assert_eq!(wakes[0].1, WakeTrigger::HandoffCompose);
     assert_eq!(
         wakes[0].2,
-        text::compose_text(HandoffTrigger::Human, None, None)
+        text::compose_text(HandoffTrigger::Human, None, None, true)
     );
     assert_eq!(env.sent(&a, WakeTrigger::HandoffCompose).await, 1);
 });
@@ -413,7 +413,7 @@ store_matrix!(
         let h = env.human(&a).await.unwrap();
         assert_eq!(h.state, HandoffState::Requested);
         assert!(env.wakes().is_empty());
-        // Idle but settling, or with a subagent open: asked later, not now.
+        // Idle but settling, or (Codex) with a subagent open: asked later, not now.
         let b = env.session().await;
         env.state
             .wake
@@ -426,7 +426,7 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(env.human(&b).await.unwrap().state, HandoffState::Requested);
-        let c = env.session().await;
+        let c = env.session_as("mac", "codex").await;
         env.idle(&c).await;
         env.dispatch(&c).await;
         assert_eq!(env.human(&c).await.unwrap().state, HandoffState::Requested);
@@ -674,7 +674,7 @@ store_matrix!(
         assert_eq!(id, h.id);
         assert_eq!(
             compose,
-            text::compose_text(HandoffTrigger::Human, None, None)
+            text::compose_text(HandoffTrigger::Human, None, None, true)
         );
         let h = env.get(&h).await;
         assert_eq!(h.state, HandoffState::Composing);
@@ -719,8 +719,9 @@ store_matrix!(check_not_deliverable_records_only, |store: Arc<
 store_matrix!(
     check_holds_with_open_subagent,
     |store: Arc<dyn Store>| async move {
+        // Codex (and OpenCode) subagents end with the session: the handoff waits for them.
         let env = Env::new(store);
-        let a = env.session().await;
+        let a = env.session_as("mac", "codex").await;
         let h = env.human(&a).await.unwrap();
         env.dispatch(&a).await;
         assert!(
@@ -732,6 +733,56 @@ store_matrix!(
                 .is_none()
         );
         assert_eq!(env.get(&h).await.state, HandoffState::Requested);
+    }
+);
+
+store_matrix!(
+    claude_code_subagents_do_not_hold_the_handoff,
+    |store: Arc<dyn Store>| async move {
+        // Claude Code subagents keep running through /clear and hand back to the fresh
+        // session: an open one does not hold the compose request, and the prompt asks for
+        // them to be listed instead of waited for.
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        let h = env.human(&a).await.unwrap();
+        env.dispatch(&a).await;
+        let (id, text) = env
+            .state
+            .handoff
+            .on_stop(a.session.id, true, None)
+            .await
+            .unwrap()
+            .expect("asked to compose");
+        assert_eq!(id, h.id);
+        assert_eq!(
+            text,
+            text::compose_text(HandoffTrigger::Human, None, None, true)
+        );
+        assert!(text.contains("In flight (subagents)"), "{text}");
+        assert_eq!(env.get(&h).await.state, HandoffState::Composing);
+        // Idle with a wake channel: the compose wake goes out despite the open subagent.
+        let b = env.session().await;
+        env.idle(&b).await;
+        env.dispatch(&b).await;
+        env.wakes();
+        assert_eq!(env.human(&b).await.unwrap().state, HandoffState::Composing);
+        let wakes = env.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(
+            wakes[0].2,
+            text::compose_text(HandoffTrigger::Human, None, None, true)
+        );
+        // Codex keeps today's wording.
+        let c = env.session_as("mac", "codex").await;
+        env.idle(&c).await;
+        env.wakes();
+        assert_eq!(env.human(&c).await.unwrap().state, HandoffState::Composing);
+        let wakes = env.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert_eq!(
+            wakes[0].2,
+            text::compose_text(HandoffTrigger::Human, None, None, false)
+        );
     }
 );
 
@@ -747,7 +798,7 @@ store_matrix!(
         env.busy(&busy).await;
         let settling = env.session().await;
         let h_settling = env.saved(&settling).await;
-        let sub = env.session().await;
+        let sub = env.session_as("mac", "codex").await;
         let h_sub = env.saved(&sub).await;
         env.idle(&sub).await;
         env.dispatch(&sub).await;
@@ -768,6 +819,14 @@ store_matrix!(
         for h in [&h_busy, &h_settling, &h_sub] {
             assert_eq!(env.get(h).await.state, HandoffState::Saved);
         }
+        // A Claude Code subagent does not hold the reset: it survives the /clear.
+        let cc = env.session().await;
+        let h_cc = env.saved(&cc).await;
+        env.idle(&cc).await;
+        env.dispatch(&cc).await;
+        env.beat(&cc).await;
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h_cc).await.state, HandoffState::AwaitingClear);
     }
 );
 
@@ -1811,7 +1870,7 @@ store_matrix!(context_over_threshold_requests_at_stop, |store: Arc<
     let text = env.stop_at(&a, 72.4).await.expect("asked at once");
     assert_eq!(
         text,
-        text::compose_text(HandoffTrigger::Context, Some(72.4), None)
+        text::compose_text(HandoffTrigger::Context, Some(72.4), None, true)
     );
     let h = env
         .store()

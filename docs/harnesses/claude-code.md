@@ -416,7 +416,10 @@ back to the third-party file or the estimate.
 **Clearing in place.** Inside herdr (`HERDR_PANE_ID`) or, opt-in, tmux (`TMUX_PANE`), the
 `session-start` hook writes `~/.axl/sessions/<pid>.pane.json` (0600: the pane, and for herdr
 its binary and socket paths, which never leave the machine), and the bridge heartbeats the
-driver and pane. When a saved handoff's session reaches a safe point, the bridge runs the
+driver and pane. Open subagents do not hold a Claude Code handoff: they keep running through
+`/clear` and hand back to the fresh session, so the compose prompt asks the agent to list them
+under "In flight (subagents)" rather than wait for them. When a saved handoff's session
+reaches a safe point, the bridge runs the
 reset: herdr's `pane get` must show this Claude session (compared hashed) and not `blocked`;
 `agent wait --until idle --timeout 30000`; the same check again; then `agent prompt <pane>
 /clear`, without `--wait`, in its own process group. herdr learns a new Claude session id

@@ -393,7 +393,8 @@ impl HandoffService {
         let Some(h) = self.composing(&h, now).await? else {
             return Ok(None);
         };
-        Ok(Some((h.id, compose_for(&h))))
+        let survive = self.subagents_survive_clear(&s).await?;
+        Ok(Some((h.id, compose_for(&h, survive))))
     }
 
     /// A turn report of `session`: going idle moves its handoff on when it is at a safe
@@ -1093,9 +1094,10 @@ impl HandoffService {
         {
             return Ok(h);
         }
+        let survive = self.subagents_survive_clear(s).await?;
         let sent = self
             .wake
-            .wake_handoff(s.id, WakeTrigger::HandoffCompose, compose_for(&h))
+            .wake_handoff(s.id, WakeTrigger::HandoffCompose, compose_for(&h, survive))
             .await?;
         if sent.is_none() {
             return Ok(h);
@@ -1367,6 +1369,7 @@ impl HandoffService {
             .iter()
             .filter(|d| matches!(d.status, DelegationStatus::Active | DelegationStatus::Quiet))
             .count();
+        let subagents_survive_clear = self.subagents_survive_clear(s).await?;
         Ok(SafeInput {
             turn: s.turn_state,
             idle_for: match s.turn_state {
@@ -1376,7 +1379,17 @@ impl HandoffService {
             at_stop,
             open_delegations: u32::try_from(open).unwrap_or(u32::MAX),
             reserved: s.wake_until.is_some_and(|u| u > now),
+            subagents_survive_clear,
         })
+    }
+
+    /// Whether session `s`'s subagents keep running through a reset (its agent's harness).
+    async fn subagents_survive_clear(&self, s: &Session) -> StoreResult<bool> {
+        Ok(self
+            .store
+            .get_agent(s.agent_id)
+            .await?
+            .is_some_and(|a| harness_subagents_survive_clear(&a.harness)))
     }
 
     /// `Store::transition_handoff`, counting a move that happened.
@@ -1412,11 +1425,19 @@ fn shares_harness_pid(harness: &str) -> bool {
     harness == "codex"
 }
 
-/// The compose text for `h`: its trigger, context reading and finished task.
-fn compose_for(h: &Handoff) -> String {
+/// Whether subagents of `harness` keep running through a `/clear` and hand back to the fresh
+/// session (Claude Code), so a handoff need not wait for them.
+fn harness_subagents_survive_clear(harness: &str) -> bool {
+    harness == "claude-code"
+}
+
+/// The compose text for `h`: its trigger, context reading and finished task, and whether
+/// the session's subagents survive the reset.
+fn compose_for(h: &Handoff, subagents_survive_clear: bool) -> String {
     text::compose_text(
         h.trigger,
         h.context_percent,
         h.task_id.map(short_id).as_deref(),
+        subagents_survive_clear,
     )
 }

@@ -844,7 +844,8 @@ The Stop hook asks whether to block the ending turn with a session handoff reque
 `context` is optional and recorded for the session. Its `source` is `claude_statusline`,
 `claude_statusline_file` (a third-party statusline's file; `tokens` and `window` are then
 null), `claude_transcript`, `codex_app_server` or `codex_rollout`. When a handoff is requested and the session
-is at a safe point (no subagent open, no wake being delivered), the handoff moves to
+is at a safe point (no subagent open, except on Claude Code, whose subagents survive the
+clear; no wake being delivered), the handoff moves to
 `composing` and the answer carries the text the hook blocks with:
 
 ```json
