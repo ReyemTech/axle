@@ -84,11 +84,6 @@ struct MergeQueueCheck {
     typename: String,
     name: Option<String>,
     conclusion: Option<String>,
-    output: Option<MergeQueueCheckOutput>,
-}
-
-#[derive(Debug, Deserialize)]
-struct MergeQueueCheckOutput {
     summary: Option<String>,
 }
 
@@ -127,7 +122,7 @@ fn failing_merge_group_jobs(data: MergeQueueRefs, prefix: &str) -> (Vec<String>,
         .collect();
     let failed_test = failures
         .iter()
-        .filter_map(|check| check.output.as_ref()?.summary.as_deref())
+        .filter_map(|check| check.summary.as_deref())
         .find_map(first_failed_test);
     (jobs, failed_test)
 }
@@ -504,7 +499,7 @@ impl GithubForge {
         number: i64,
     ) -> (Vec<String>, Option<String>) {
         let prefix = format!("gh-readonly-queue/{base}/pr-{number}-");
-        const QUERY: &str = "query($owner:String!,$name:String!,$prefix:String!){repository(owner:$owner,name:$name){refs(refPrefix:$prefix,first:100){nodes{name target{... on Commit{committedDate statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion output{summary}}}}}}}}}}}}";
+        const QUERY: &str = "query($owner:String!,$name:String!,$prefix:String!){repository(owner:$owner,name:$name){refs(refPrefix:$prefix,first:100){nodes{name target{... on Commit{committedDate statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name conclusion summary}}}}}}}}}}}";
         let data = self
             .transport
             .graphql::<MergeQueueRefs>(
@@ -816,7 +811,7 @@ mod tests {
                     "committedDate": "2026-12-13T11:00:00Z",
                     "statusCheckRollup": {"contexts": {"nodes": [
                         {"__typename": "CheckRun", "name": "test (1/4)", "conclusion": "FAILURE",
-                            "output": {"summary": "test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED"}},
+                            "summary": "test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED"},
                         {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS"},
                         {"__typename": "StatusContext", "context": "legacy", "state": "FAILURE"}
                     ]}}

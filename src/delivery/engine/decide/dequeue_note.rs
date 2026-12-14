@@ -16,6 +16,15 @@ pub const DEQUEUE_NOTE_WINDOW: time::Duration = time::Duration::hours(24);
 
 pub struct DequeueNote;
 
+fn same_repo(
+    left: &crate::delivery::engine::model::ForgeRepo,
+    right: &crate::delivery::engine::model::ForgeRepo,
+) -> bool {
+    left.forge == right.forge
+        && left.host.eq_ignore_ascii_case(&right.host)
+        && left.path.eq_ignore_ascii_case(&right.path)
+}
+
 /// The forge's reason in words: an `UPPER_SNAKE` code reads as lower-case words; free text
 /// is kept as it is.
 pub fn reason_words(reason: Option<&str>) -> String {
@@ -40,20 +49,28 @@ fn failed_lower_pr(s: &PrSnapshot, ctx: &RuleContext, reason: Option<&str>) -> O
         return None;
     }
     let failed = |snapshot: &PrSnapshot| {
-        let reason = snapshot
-            .dequeued()?
-            .reason
-            .as_deref()?
-            .trim()
-            .to_ascii_uppercase();
-        matches!(reason.as_str(), "FAILED_CHECKS" | "CI_FAILURE")
+        snapshot
+            .dequeued()
+            .and_then(|removal| removal.reason.as_deref())
+            .is_some_and(|reason| {
+                matches!(
+                    reason.trim().to_ascii_uppercase().as_str(),
+                    "FAILED_CHECKS" | "CI_FAILURE"
+                )
+            })
     };
-    if let Some(current) = ctx.stack.iter().position(|member| member.is(s))
-        && let Some(lower) = ctx.stack[..current]
-            .iter()
-            .rev()
-            .find(|member| member.snapshot.as_ref().is_some_and(failed))
-    {
+    if let Some(current) = ctx.stack.iter().position(|member| {
+        member.is(s)
+            && member
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| same_repo(&snapshot.repo, &s.repo))
+    }) && let Some(lower) = ctx.stack[..current].iter().rev().find(|member| {
+        member
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| same_repo(&snapshot.repo, &s.repo) && failed(snapshot))
+    }) {
         return Some(lower.number);
     }
     let membership = s.stack.as_ref()?.membership.as_ref()?;
@@ -67,7 +84,11 @@ fn failed_lower_pr(s: &PrSnapshot, ctx: &RuleContext, reason: Option<&str>) -> O
         .find_map(|number| {
             ctx.stack_members
                 .iter()
-                .find(|member| member.change.number == *number && failed(member))
+                .find(|member| {
+                    member.change.number == *number
+                        && same_repo(&member.repo, &s.repo)
+                        && failed(member)
+                })
                 .map(|_| *number)
         })
 }
@@ -473,6 +494,70 @@ mod tests {
             panic!("{:?}", unrelated.kind);
         };
         assert_eq!(failed_lower_pr, None);
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_a_failure_from_another_forge_host() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.repo.host = "github.example".into();
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("other-repo-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: lower.repo.path.clone(),
+                number: lower.change.number,
+                snapshot: Some(lower.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: current.repo.path.clone(),
+                number: current.change.number,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        assert_eq!(
+            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            None
+        );
+
+        current.stack = Some(crate::delivery::engine::model::StackView {
+            membership: Some(crate::delivery::engine::model::StackMembership {
+                number: 6,
+                position: 2,
+                size: 2,
+                open: true,
+                members: vec![6, current.change.number],
+            }),
+            read_at: NOW,
+            since: None,
+        });
+        c.stack = &[];
+        let stack_members = [lower];
+        c.stack_members = &stack_members;
+        assert_eq!(
+            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            None
+        );
     }
 
     #[test]
