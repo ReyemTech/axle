@@ -40,9 +40,7 @@ pub fn current_queue_removal(
         return None;
     }
     let removed = removed?;
-    let Some(removed_head) = removed.head_sha.as_deref() else {
-        return None;
-    };
+    let removed_head = removed.head_sha.as_deref()?;
     if !removed_head.eq_ignore_ascii_case(pr_head) {
         return None;
     }

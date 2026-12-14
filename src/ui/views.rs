@@ -644,9 +644,15 @@ impl ShipTag {
                 let suffix = text
                     .strip_prefix("removed from queue")
                     .unwrap_or_default()
-                    .trim_start_matches(|c| matches!(c, ':' | ' ' | '·'));
-                if suffix.is_empty() {
+                    .trim_start_matches([':', ' ', '·']);
+                if suffix.is_empty() && r.other_pr.is_none() {
                     "Removed from queue".into()
+                } else if let Some(pr) = r.other_pr {
+                    if suffix.is_empty() {
+                        format!("Removed from queue · PR #{pr}")
+                    } else {
+                        format!("Removed from queue · PR #{pr}: {suffix}")
+                    }
                 } else {
                     format!("Removed from queue · {suffix}")
                 }
@@ -689,8 +695,11 @@ impl ShipTag {
             }
             Self::RemovedFromQueue(r) => match &r.blocker {
                 Blocker::RemovedFromQueue(removed) => {
-                    let mut details =
-                        vec![format!("Removed from the merge queue at {}", removed.at)];
+                    let removed_pr = r
+                        .other_pr
+                        .map(|pr| format!("PR #{pr} was removed from the merge queue"))
+                        .unwrap_or_else(|| "Removed from the merge queue".into());
+                    let mut details = vec![format!("{removed_pr} at {}", removed.at)];
                     if let Some(reason) = &removed.reason {
                         details.push(format!("GitHub reason: {reason}"));
                     }
@@ -3044,5 +3053,25 @@ mod tests {
             other_pr: None,
         });
         assert_eq!(tag.text(), "Removed from queue");
+    }
+
+    #[test]
+    fn a_stacked_queue_removal_names_the_removed_pull_request() {
+        let tag = ShipTag::RemovedFromQueue(MergeReason {
+            blocker: Blocker::RemovedFromQueue(RemovedFromQueue {
+                reason: None,
+                at: datetime!(2026-11-27 9:00 UTC),
+                failed_jobs: Vec::new(),
+                failed_test: None,
+                failed_lower_pr: None,
+            }),
+            other_pr: Some(80),
+        });
+
+        assert_eq!(tag.text(), "Removed from queue · PR #80");
+        assert!(
+            tag.tip()
+                .contains("PR #80 was removed from the merge queue")
+        );
     }
 }
