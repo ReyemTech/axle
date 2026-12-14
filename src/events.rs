@@ -332,6 +332,10 @@ pub struct EventBus {
     local_tx: broadcast::Sender<Event>,
     origin: uuid::Uuid,
     relay_ready: watch::Receiver<bool>,
+    /// The GitHub host the delivery engine reads, once the GitHub source is on
+    /// (`enable_engine_nudges`): a task change then nudges the engine for its PRs' repos.
+    /// Shared by every clone, so services built before the source turned on see it.
+    engine_host: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 /// Counts one publish as under way until dropped.
@@ -390,7 +394,25 @@ impl EventBus {
             local_tx,
             origin,
             relay_ready,
+            engine_host: Arc::default(),
         }
+    }
+
+    /// The delivery engine runs for GitHub at `host` (`AppState::with_github`): from now on a
+    /// task's status change nudges it for each repo of the task's PRs (`Notifier::changed`).
+    pub fn enable_engine_nudges(&self, host: String) {
+        *self
+            .engine_host
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    }
+
+    /// The host `enable_engine_nudges` set; `None` while the GitHub source is off.
+    pub fn engine_host(&self) -> Option<String> {
+        self.engine_host
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// How many events have been published or relayed so far. Counted after the outbox

@@ -365,6 +365,20 @@ async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
     let f = fx(&[], &["acme/web"]).await;
     let engine = Engine::from_state(&f.state).unwrap();
     let interval = std::time::Duration::from_secs(600);
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "acme/web".into(),
+    }
+    .key(REPO_WORK);
+
+    // The fixture's claim and PR link nudged the engine for the repo (due now); run that
+    // nudge so the queue starts empty.
+    assert!(f.store.engine_work(&key).await.unwrap().is_some());
+    assert_eq!(engine.next_wake_in(interval).await, MIN_WAKE);
+    f.stub.on("POST", "/graphql", vec![page(vec![], 4999)]);
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (1, 0));
     assert_eq!(
         engine.next_wake_in(interval).await,
         interval,
@@ -376,12 +390,6 @@ async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
         .on("POST", "/graphql", vec![StubResponse::json(502, json!({}))]);
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.failed), (1, 1));
-    let key = ForgeRepo {
-        forge: ForgeKind::Github,
-        host: host_of(&f),
-        path: "acme/web".into(),
-    }
-    .key(REPO_WORK);
     let retry_at = f.store.engine_work(&key).await.unwrap().unwrap().not_before;
     let backoff = std::time::Duration::try_from(retry_at - T0).unwrap();
     assert!(backoff < interval, "backoff {backoff:?}");

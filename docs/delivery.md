@@ -636,7 +636,10 @@ The delivery engine runs whenever a GitHub credential is configured (a token or 
 It reads each repository of a project with stages on a **reconcile** (every
 `AXL_ENGINE_RECONCILE_SECS`, default 10 min, while [webhooks](#webhooks) are healthy;
 otherwise every `AXL_GITHUB_POLL_SECS`, default 90 s, at most), on a webhook, after **Recheck
-now** and after a merge from the task page:
+now**, after a merge from the task page, and at once when a task with a linked PR changes
+status (claimed, released, blocked or unblocked, review, `task_complete` to delivering,
+cancelled, reopened) or gets a PR linked, so a gate that reads the task's state (auto-merge,
+auto-complete) does not wait for the next reconcile:
 
 1. One GraphQL query per page of 20 open PRs (up to 5 pages a pass; a bigger repository is
    read in turns): state, draft, branches and head, `mergeable` and the merge state, the last
