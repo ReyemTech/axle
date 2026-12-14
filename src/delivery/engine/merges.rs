@@ -3,7 +3,7 @@
 //! `store::delivery_merges` and `delivery::followups`).
 
 use super::model::{CrState, PrSnapshot};
-use super::project::row_repo;
+use super::project::{files_of, row_repo};
 use crate::delivery::followups::{is_release_branch, revert_marks};
 use crate::store::{DeliveryMergeWrite, Store, StoreResult};
 
@@ -28,7 +28,8 @@ pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
     }
     let repo = row_repo(&snap.repo.path);
     let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
-    let files: Vec<String> = c.files.iter().map(|f| f.path.clone()).collect();
+    // A renamed file names its old path too, so a fix to either path overlaps it.
+    let (files, _) = files_of(snap);
     store
         .record_delivery_merge(&DeliveryMergeWrite {
             repo: &repo,
@@ -39,6 +40,7 @@ pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
             merged_by: None,
             is_release: is_release_branch(&c.source_branch),
             revert: &revert,
+            body_read: c.body.is_some(),
             files: &files,
             observed_at: Some(snap.taken_at),
         })

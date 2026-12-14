@@ -64,6 +64,7 @@ async fn record(store: &dyn Store, pr: Pr<'_>) {
             merged_by: pr.by,
             is_release: pr.release,
             revert: &revert,
+            body_read: pr.body.is_some(),
             files: &files,
             observed_at: None,
         })
@@ -436,6 +437,7 @@ store_matrix!(
                         merged_by: Some(MergedByKind::Forge),
                         is_release: false,
                         revert: &revert,
+                        body_read: false,
                         files: &files,
                         observed_at: Some(at),
                     })
@@ -457,6 +459,28 @@ store_matrix!(
         assert_eq!(title(store.clone()).await, "fix: newest");
     }
 );
+
+store_matrix!(an_edited_description_clears_revert_marks, |store: Arc<
+    dyn Store,
+>| async move {
+    record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+    let body = format!("This reverts commit {}.", &sha(1)[..10]);
+    let mut undo = Pr::new(2, T0 + Duration::hours(1), "Undo a", &["src/b.rs"]);
+    undo.body = Some(&body);
+    record(&*store, undo).await;
+    assert_eq!(followup(&*store, 2).await, rv(1));
+    let unread = Pr::new(2, T0 + Duration::hours(1), "Undo a", &["src/b.rs"]);
+    record(&*store, unread).await;
+    assert_eq!(
+        followup(&*store, 2).await,
+        rv(1),
+        "a body not read keeps the marks"
+    );
+    let mut edited = Pr::new(2, T0 + Duration::hours(1), "Undo a", &["src/b.rs"]);
+    edited.body = Some("Not a revert after all.");
+    record(&*store, edited).await;
+    assert_eq!(followup(&*store, 2).await, None);
+});
 
 store_matrix!(task_link_replaces_stored_project, |store: Arc<
     dyn Store,

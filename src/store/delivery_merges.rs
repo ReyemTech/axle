@@ -33,6 +33,9 @@ pub struct DeliveryMergeWrite<'a> {
     pub merged_by: Option<MergedByKind>,
     pub is_release: bool,
     pub revert: &'a RevertMarks,
+    /// The description was read: `revert` (from the title and body) replaces the stored
+    /// marks. `false`: marks the write does not carry are kept (a body not read).
+    pub body_read: bool,
     /// The PR's changed files; the store keeps the counted ones (`followups::counted_path`).
     /// Empty: keep what is stored.
     pub files: &'a [String],
@@ -100,8 +103,8 @@ pub fn counted_files(files: &[String]) -> Vec<String> {
 }
 
 /// The row a write leaves: `existing` updated with `w`. A known merger (`ui`, `auto`) is
-/// kept over `forge`; revert marks a later write does not carry are kept; an empty file
-/// list keeps the stored files. `project` is what the backend looked up now (the task
+/// kept over `forge`; revert marks a later write does not carry are kept unless it read
+/// the description (`body_read`); an empty file list keeps the stored files. `project` is what the backend looked up now (the task
 /// holding the PR, else the repo's project) and replaces the stored one, so a merge first
 /// attributed by its repo moves to the task's project once a task links it; `None` keeps
 /// the stored project. `axle_kind` is used only when the stored row says `forge`.
@@ -113,6 +116,8 @@ pub fn merged_row(
 ) -> DeliveryMerge {
     let files = counted_files(w.files);
     let kind = w.merged_by.unwrap_or(axle_kind);
+    // The stored revert marks a write without its description does not replace.
+    let kept = existing.filter(|_| !w.body_read);
     DeliveryMerge {
         project_id: project.or(existing.and_then(|e| e.project_id)),
         repo: w.repo.to_string(),
@@ -125,16 +130,16 @@ pub fn merged_row(
             _ => kind,
         },
         is_release: w.is_release,
-        is_revert: w.revert.is_revert || existing.is_some_and(|e| e.is_revert),
+        is_revert: w.revert.is_revert || kept.is_some_and(|e| e.is_revert),
         reverts_sha: w
             .revert
             .sha
             .clone()
-            .or_else(|| existing.and_then(|e| e.reverts_sha.clone())),
+            .or_else(|| kept.and_then(|e| e.reverts_sha.clone())),
         reverts_number: w
             .revert
             .number
-            .or_else(|| existing.and_then(|e| e.reverts_number)),
+            .or_else(|| kept.and_then(|e| e.reverts_number)),
         followup: existing.and_then(|e| e.followup),
         files: if files.is_empty() {
             existing.map(|e| e.files.clone()).unwrap_or_default()

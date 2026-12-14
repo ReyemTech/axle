@@ -166,6 +166,7 @@ async fn delivery_health_followup_rate() {
                     merged_by: None,
                     is_release: false,
                     revert: &revert,
+                    body_read: false,
                     files: &files,
                     observed_at: None,
                 })
