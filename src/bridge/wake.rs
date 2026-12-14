@@ -316,17 +316,43 @@ fn reconcile_wake(session: SessionId, id: &str, count: u32) -> String {
     .to_string()
 }
 
-/// Asks the server once whether mail since `r` would wake `session` and, if so, queues one
-/// mail wake. Settled before it asks: a failed or missing endpoint (an older server) is
+/// The server's answer to a reconcile (`POST /v1/wake/pending`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingMail {
+    /// This many messages would wake the session now.
+    Wake(u32),
+    /// Some would, but are held for now (wake-ups paused, quiet hours, peer mail while the
+    /// session is busy): asked again later, as the router will not resend its wake.
+    Held,
+    /// Nothing would wake it.
+    Nothing,
+}
+
+/// Asks the server whether mail since `r` would wake `session` and, if so, queues one mail
+/// wake. Held mail and failed requests are asked about again every heartbeat interval,
+/// until an answer settles it, a newer reconcile for the session takes over, or a switch
+/// starts (the next process reconciles itself). A missing endpoint (an older server) is
 /// given up silently, as the bridge fails open.
 fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconcile) {
-    bridge.inner.busy.reconciled(session);
+    let generation = bridge.inner.busy.reconciled(session);
     let (bridge, lanes) = (bridge.clone(), lanes.clone());
     tokio::spawn(async move {
-        if let Ok(Some(count)) = bridge.wake_pending(&lanes.http, session, r.after()).await
-            && bridge.inner.busy.saw(&r.id)
-        {
-            lanes.send(reconcile_wake(session, &r.id, count));
+        let busy = &bridge.inner.busy;
+        loop {
+            if busy.switching() || !busy.reconcile_current(session, generation) {
+                return;
+            }
+            match bridge.wake_pending(&lanes.http, session, r.after()).await {
+                Ok(PendingMail::Wake(count)) => {
+                    if busy.saw(&r.id) {
+                        lanes.send(reconcile_wake(session, &r.id, count));
+                    }
+                    return;
+                }
+                Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => return,
+                Ok(PendingMail::Held) | Err(Rejected::Other(_)) => {}
+            }
+            tokio::time::sleep(bridge.inner.config.heartbeat).await;
         }
     });
 }
@@ -451,9 +477,10 @@ async fn wake_round(
     // The durable reconcile this stream owes (after a switch or a reconnect), read before
     // this stream's own positions replace the last one. Only with a wake channel to use.
     let mut reconcile = usable.then(|| busy.reconcile_for(session)).flatten();
-    // Whether this stream handed a mail wake to a lane before its first position: the
-    // session reads its whole inbox for it, so the reconcile has nothing to add.
-    let mut mail_woken = false;
+    // The mail wakes (by id) this stream handed to a lane before its first position and
+    // that were not cancelled since: the session reads its whole inbox for one, so the
+    // reconcile has nothing to add.
+    let mut mail_wakes: Vec<Option<String>> = Vec::new();
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
@@ -551,7 +578,7 @@ async fn wake_round(
                         busy.cursor(session, at);
                     }
                     if let Some(r) = reconcile.take() {
-                        if mail_woken {
+                        if !mail_wakes.is_empty() {
                             busy.reconciled(session);
                         } else {
                             spawn_reconcile(bridge, lanes, session, r);
@@ -572,13 +599,19 @@ async fn wake_round(
                 match event.as_str() {
                     "WakeRequested" | "AutonomyWakeRequested" if usable => {
                         if event == "WakeRequested"
-                            && serde_json::from_str::<WakeData>(&data).is_ok_and(|w| w.is_mail())
+                            && let Ok(w) = serde_json::from_str::<WakeData>(&data)
+                            && w.is_mail()
                         {
-                            mail_woken = true;
+                            mail_wakes.push(w.id);
                         }
                         lanes.send(data);
                     }
-                    "WakeCancelled" => lanes.cancel(data),
+                    "WakeCancelled" => {
+                        if let Ok(c) = serde_json::from_str::<WakeCancelData>(&data) {
+                            mail_wakes.retain(|id| id.as_deref() != Some(c.id.as_str()));
+                        }
+                        lanes.cancel(data);
+                    }
                     "ResetRequested" => {
                         if let Some(r) = &resets {
                             r.send(data);

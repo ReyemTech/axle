@@ -774,6 +774,8 @@ struct BusyState {
     /// Sessions whose stream ended after it had reached a position: the next one
     /// reconciles from it.
     reconnected: HashSet<SessionId>,
+    /// Each session's latest reconcile: an older one still retrying gives way to it.
+    reconcile_gen: std::collections::HashMap<SessionId, u64>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
     /// The ids in `seen`, to look them up.
@@ -941,14 +943,22 @@ impl Busy {
         None
     }
 
-    /// `session`'s reconcile is settled (asked, or not needed): none until the next switch
-    /// or reconnect.
-    pub fn reconciled(&self, session: SessionId) {
+    /// `session`'s reconcile is taken (being asked, or not needed): none owed until the
+    /// next switch or reconnect. Returns its generation ([`Busy::reconcile_current`]).
+    pub fn reconciled(&self, session: SessionId) -> u64 {
         let mut state = lock(&self.0.state);
         if state.reconcile_switch.is_some() {
             state.reconciled.insert(session);
         }
         state.reconnected.remove(&session);
+        let generation = state.reconcile_gen.entry(session).or_default();
+        *generation += 1;
+        *generation
+    }
+
+    /// Whether `generation` is still `session`'s latest reconcile.
+    pub fn reconcile_current(&self, session: SessionId, generation: u64) -> bool {
+        lock(&self.0.state).reconcile_gen.get(&session) == Some(&generation)
     }
 
     /// `session`'s stream ended (not for a switch): its next one reconciles from the last

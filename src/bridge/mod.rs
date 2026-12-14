@@ -1300,14 +1300,13 @@ impl Bridge {
 
 impl Bridge {
     /// Whether direct mail newer than `after` would wake `session` now (`POST
-    /// /v1/wake/pending`): `Some(count)` when it would, `None` when not. A server without the
-    /// route answers `Rejected::NotFound`.
+    /// /v1/wake/pending`). A server without the route answers `Rejected::NotFound`.
     async fn wake_pending(
         &self,
         http: &reqwest::Client,
         session: SessionId,
         after: uuid::Uuid,
-    ) -> Result<Option<u32>, Rejected> {
+    ) -> Result<wake::PendingMail, Rejected> {
         use std::sync::atomic::Ordering;
         if self.inner.wake_pending_missing.load(Ordering::SeqCst) {
             return Err(Rejected::NotFound);
@@ -1337,13 +1336,21 @@ impl Bridge {
             .json()
             .await
             .map_err(|e| Rejected::Other(format!("wake reconcile answer was invalid: {e}")))?;
-        let wake = body.get("wake").and_then(serde_json::Value::as_bool) == Some(true);
-        let count = body
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|c| u32::try_from(c).ok())
-            .unwrap_or(1);
-        Ok(wake.then_some(count.max(1)))
+        let number = |key: &str| {
+            body.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u32::try_from(c).ok())
+                .unwrap_or(0)
+        };
+        Ok(
+            if body.get("wake").and_then(serde_json::Value::as_bool) == Some(true) {
+                wake::PendingMail::Wake(number("count").max(1))
+            } else if number("held") > 0 {
+                wake::PendingMail::Held
+            } else {
+                wake::PendingMail::Nothing
+            },
+        )
     }
 }
 

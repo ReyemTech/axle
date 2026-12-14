@@ -529,12 +529,14 @@ stream's last `Cursor` position less 10 minutes, with no random bits. The answer
 `/v1/receiver/pending` gives, by the same rules: `200 {"wake": bool, "count", "newer",
 "held", "cursor"}`.
 
-When `wake` is true and the stream did not already hand over a mail wake before its first
-`Cursor`, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
+When `wake` is true and the stream did not already hand over a mail wake (one not
+cancelled since) before its first `Cursor`, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
 this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
 its own for that switch or stream position, so it is delivered once and its outcome is not
-reported to `/v1/wake/result`. A bridge talking to an older server without this route (404)
-stops asking for the rest of the process; any other failure is skipped silently. Task,
+reported to `/v1/wake/result`. Held mail (`held` above 0) and a failed request are asked
+about again every heartbeat interval until an answer settles it, a newer reconcile for the
+session takes over, or the bridge switches again. A bridge talking to an older server
+without this route (404) stops asking for the rest of the process, silently. Task,
 autonomy and handoff-reset wakes have no durable source to reconcile from yet: only mail is
 covered.
 
