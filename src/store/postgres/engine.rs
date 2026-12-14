@@ -6,7 +6,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::store::{
-    ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
+    ActionOutcome, DecisionKind, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
     ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreResult, StoredSnapshot, WorkEnd,
 };
