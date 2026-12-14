@@ -4,8 +4,15 @@
 
 use crate::domain::{HandoffTrigger, PaneDriver};
 
-/// What the agent is asked to do (the `<why>` is per trigger).
-pub fn compose_text(trigger: HandoffTrigger, percent: Option<f64>, task: Option<&str>) -> String {
+/// What the agent is asked to do (the `<why>` is per trigger). `subagents_survive_clear`
+/// (Claude Code) asks it to list its running subagents instead of waiting for them: they
+/// keep running through the reset and hand back to the fresh session.
+pub fn compose_text(
+    trigger: HandoffTrigger,
+    percent: Option<f64>,
+    task: Option<&str>,
+    subagents_survive_clear: bool,
+) -> String {
     let why = match (trigger, percent, task) {
         (HandoffTrigger::Context, Some(p), _) => format!("your context is {}% full", p.round()),
         (HandoffTrigger::Context, None, _) => "your context is filling".to_string(),
@@ -17,15 +24,30 @@ pub fn compose_text(trigger: HandoffTrigger, percent: Option<f64>, task: Option<
         }
         (HandoffTrigger::Human, _, _) => "the owner asked for a handoff".to_string(),
     };
+    let (wait, in_flight) = if subagents_survive_clear {
+        (
+            "If a build, test run or background shell you started yourself is still running, \
+             wait for it to finish first. Do not wait for your subagents: they keep running and \
+             report to the fresh session, so list each running one under In flight (subagents) \
+             (what it is doing, its worktree and branch) so the next session expects its \
+             hand-back.",
+            " In flight (subagents);",
+        )
+    } else {
+        (
+            "If a build, test run, background shell or subagent of yours is still running, \
+             wait for it to finish first.",
+            "",
+        )
+    };
     format!(
         "Axle: {why}, so this session will continue in a fresh one. Write a handoff now, as \
-         you would for a colleague who starts cold. If a build, test run, background shell or \
-         subagent of yours is still running, wait for it to finish first. Pull live facts \
+         you would for a colleague who starts cold. {wait} Pull live facts \
          (`git status -sb`, `git log --oneline -5`) rather than memory. Use these sections, \
          skipping only empty ones: Goal; Decisions made (and why); Files touched; Git / branch \
-         state; Done so far; Next steps; Open questions; Resume commands. Then call the axle \
-         `session_handoff` tool with `action: \"save\"` and the markdown as `body`, and end \
-         your turn. Do not start new work."
+         state;{in_flight} Done so far; Next steps; Open questions; Resume commands. Then call \
+         the axle `session_handoff` tool with `action: \"save\"` and the markdown as `body`, \
+         and end your turn. Do not start new work."
     )
 }
 
@@ -121,16 +143,33 @@ mod tests {
                     `action: \"save\"` and the markdown as `body`, and end your turn. Do not \
                     start new work.";
         assert_eq!(
-            compose_text(HandoffTrigger::Context, Some(72.4), None),
+            compose_text(HandoffTrigger::Context, Some(72.4), None, false),
             format!("Axle: your context is 72% full{tail}")
         );
         assert_eq!(
-            compose_text(HandoffTrigger::TaskDone, None, Some("axl-1234abcd")),
+            compose_text(HandoffTrigger::TaskDone, None, Some("axl-1234abcd"), false),
             format!("Axle: you finished `axl-1234abcd` and the next task should start clean{tail}")
         );
         assert_eq!(
-            compose_text(HandoffTrigger::Human, Some(50.0), None),
+            compose_text(HandoffTrigger::Human, Some(50.0), None, false),
             format!("Axle: the owner asked for a handoff{tail}")
+        );
+        let claude = "Axle: your context is 72% full, so this session will continue in a fresh \
+                      one. Write a handoff now, as you would for a colleague who starts cold. If \
+                      a build, test run or background shell you started yourself is still \
+                      running, wait for it to finish first. Do not wait for your subagents: they \
+                      keep running and report to the fresh session, so list each running one \
+                      under In flight (subagents) (what it is doing, its worktree and branch) so \
+                      the next session expects its hand-back. Pull live facts (`git status -sb`, \
+                      `git log --oneline -5`) rather than memory. Use these sections, skipping \
+                      only empty ones: Goal; Decisions made (and why); Files touched; Git / \
+                      branch state; In flight (subagents); Done so far; Next steps; Open \
+                      questions; Resume commands. Then call the axle `session_handoff` tool with \
+                      `action: \"save\"` and the markdown as `body`, and end your turn. Do not \
+                      start new work.";
+        assert_eq!(
+            compose_text(HandoffTrigger::Context, Some(72.4), None, true),
+            claude
         );
         assert_eq!(
             SAVED_DRIVER,

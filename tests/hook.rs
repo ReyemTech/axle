@@ -3171,7 +3171,8 @@ store_matrix!(
             axle::service::handoff::text::compose_text(
                 axle::domain::HandoffTrigger::Human,
                 None,
-                None
+                None,
+                true
             )
         );
         assert_eq!(

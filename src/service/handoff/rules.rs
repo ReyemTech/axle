@@ -38,6 +38,9 @@ pub struct SafeInput {
     pub open_delegations: u32,
     /// A wake is reserved for the session (`wake_until > now`): mid-delivery.
     pub reserved: bool,
+    /// The session's subagents keep running through a reset and report to the fresh session
+    /// (Claude Code), so open delegations do not hold the safe point.
+    pub subagents_survive_clear: bool,
 }
 
 /// Why a session is not at a safe point.
@@ -65,7 +68,7 @@ pub fn safe_point(i: &SafeInput) -> Result<(), NotSafe> {
             _ => return Err(NotSafe::Settling),
         }
     }
-    if i.open_delegations > 0 {
+    if i.open_delegations > 0 && !i.subagents_survive_clear {
         return Err(NotSafe::Subagents(i.open_delegations));
     }
     if i.reserved {
@@ -175,6 +178,7 @@ mod tests {
             at_stop: false,
             open_delegations: 0,
             reserved: false,
+            subagents_survive_clear: false,
         }
     }
 
@@ -220,6 +224,39 @@ mod tests {
             ..at_stop
         };
         assert_eq!(safe_point(&stop_reserved), Err(NotSafe::Reserved));
+    }
+
+    #[test]
+    fn subagents_that_survive_clear_do_not_hold_the_safe_point() {
+        let survive = SafeInput {
+            open_delegations: 3,
+            subagents_survive_clear: true,
+            ..idle(60)
+        };
+        assert_eq!(safe_point(&survive), Ok(()));
+        let gated = SafeInput {
+            subagents_survive_clear: false,
+            ..survive
+        };
+        assert_eq!(safe_point(&gated), Err(NotSafe::Subagents(3)));
+        // The other conditions still hold.
+        let busy = SafeInput {
+            turn: TurnState::Busy,
+            ..survive
+        };
+        assert_eq!(safe_point(&busy), Err(NotSafe::Busy));
+        let reserved = SafeInput {
+            reserved: true,
+            ..survive
+        };
+        assert_eq!(safe_point(&reserved), Err(NotSafe::Reserved));
+        let at_stop = SafeInput {
+            turn: TurnState::Busy,
+            idle_for: None,
+            at_stop: true,
+            ..survive
+        };
+        assert_eq!(safe_point(&at_stop), Ok(()));
     }
 
     fn runtime(driver: Option<PaneDriver>, usable: bool) -> SessionRuntime {

@@ -209,6 +209,12 @@ The compose text (exact; `<why>` per trigger):
 `<why>`: "your context is 72% full" / "you finished `axl-1234abcd` and the next task should
 start clean" / "the owner asked for a handoff".
 
+*Amendment (axl-b5059457):* on Claude Code the wait sentence asks only for builds, test runs
+and background shells the agent started itself, and asks it to list running subagents under a
+new "In flight (subagents)" section (after "Git / branch state") instead of waiting: Claude
+Code subagents survive `/clear` and hand back to the fresh session. Exact text in
+`src/service/handoff/text.rs` and `docs/mcp-tools.md`.
+
 The structure is the skill's (`SKILL.md` Step 1) minus the "Generated" line: Axle stamps the
 time, session, agent, trigger and context % itself.
 
@@ -231,7 +237,9 @@ A session is at a safe point when, all at once (`HandoffService::safe_point`):
 
 1. its turn state is `idle` for at least `IDLE_SETTLE` (5 s), or the call is the Stop hook of
    a turn that is ending (the hook path);
-2. it has no open delegation (`active` or `quiet`; `lost` and finished ones do not count);
+2. it has no open delegation (`active` or `quiet`; `lost` and finished ones do not count).
+   *Amendment (axl-b5059457):* skipped on Claude Code (`SafeInput::subagents_survive_clear`),
+   whose subagents keep running through `/clear` and report to the fresh session;
 3. it has no live wake reservation (`wake_until > now`): a wake is not mid-delivery;
 4. for the **reset** (not the compose): the handoff is `saved` (the agent's save is its
    statement that nothing of its own is still running, per the compose text);

@@ -1103,6 +1103,14 @@ of a turn or as a wake prompt when it is idle, to write a handoff:
 > Open questions; Resume commands. Then call the axle `session_handoff` tool with
 > `action: "save"` and the markdown as `body`, and end your turn. Do not start new work.
 
+On Claude Code, whose subagents keep running through `/clear` and hand back to the fresh
+session, the wait sentence reads instead: "If a build, test run or background shell you started
+yourself is still running, wait for it to finish first. Do not wait for your subagents: they
+keep running and report to the fresh session, so list each running one under In flight
+(subagents) (what it is doing, its worktree and branch) so the next session expects its
+hand-back." The section list then gains "In flight (subagents)" after "Git / branch state".
+Codex and OpenCode keep the text above.
+
 `<why>` is "the owner asked for a handoff", "your context is 72% full" or "you finished
 `axl-1234abcd` and the next task should start clean". The new session receives the handoff
 once at SessionStart (see [concepts: session handoff](concepts.md#session-handoff)) and then
