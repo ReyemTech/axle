@@ -752,6 +752,20 @@ impl HandoffService {
         let settings = settings::effective(&*self.store, Some(project))
             .await?
             .handoff();
+        let input = |episode_done| rules::ContextInput {
+            enabled: settings.enabled,
+            on_context: settings.on_context,
+            threshold: settings.context_percent,
+            reading: Some((reading.percent, reading.at)),
+            now,
+            episode_done,
+        };
+        let ask = |i: &rules::ContextInput| {
+            self.lifecycle.handoff(
+                Some(project),
+                &crate::service::lifecycle::HandoffInput::Context(i),
+            )
+        };
         if reading.percent < f64::from(settings.context_percent) {
             // Remembered even while a handoff is live: it ends the episode for the next one.
             self.store
@@ -760,6 +774,12 @@ impl HandoffService {
                     ..RuntimeReport::empty(session, now)
                 })
                 .await?;
+        }
+        // The policy decides with the reading in hand, below the setting's threshold too (a
+        // policy may hand off earlier). Asked first as if no episode were done, so a reading
+        // it would not act on costs no further reads; the built-in policy answers `false`
+        // for every reading below the threshold, as before.
+        if !ask(&input(false)) {
             return Ok(());
         }
         if self.store.live_handoff(session).await?.is_some() {
@@ -787,17 +807,7 @@ impl HandoffService {
                 || (low_at.is_none_or(|low| low < h.created_at)
                     && h.context_percent.is_none_or(|p| reading.percent >= p))
         });
-        let due = self.lifecycle.handoff(
-            Some(project),
-            &crate::service::lifecycle::HandoffInput::Context(&rules::ContextInput {
-                enabled: settings.enabled,
-                on_context: settings.on_context,
-                threshold: settings.context_percent,
-                reading: Some((reading.percent, reading.at)),
-                now,
-                episode_done,
-            }),
-        );
+        let due = ask(&input(episode_done));
         if due {
             let _ = self
                 .request(session, HandoffTrigger::Context, HandoffBy::Axle, None)
