@@ -1404,6 +1404,7 @@ async fn wake_pending_reads_a_made_up_after_as_a_time() {
     let first = app.send_from_human(Address::Session(session), "one").await;
     let mid = axle::clock::Clock::now(&*app.clock) + time::Duration::minutes(10);
     app.clock.advance(time::Duration::minutes(20));
+    let sent_second = axle::clock::Clock::now(&*app.clock);
     let second = app.send_from_human(Address::Session(session), "two").await;
 
     let ask = |after: Value| {
@@ -1439,6 +1440,10 @@ async fn wake_pending_reads_a_made_up_after_as_a_time() {
         body,
         json!({"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": late})
     );
+    // A made-up id sorts before any message of its millisecond: mail sent in that very
+    // millisecond counts.
+    let body = ask(json!(v7_at(sent_second))).await;
+    assert_eq!(body["count"], 1, "{body}");
 }
 
 #[tokio::test]

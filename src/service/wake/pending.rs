@@ -49,7 +49,7 @@ impl WakeService {
     /// delivered nor acked and newer than `after` would wake the session now, by the same
     /// rules the router applies when the mail is sent. It reads only; nothing is logged.
     /// An `after` that is no message's id is read as a time (its UUIDv7 timestamp): mail
-    /// created after it counts.
+    /// created at or after it counts.
     /// Project-wide and task-thread mail are never considered: project mail wakes nobody,
     /// and task wakes are not mail (they come back with the next hook or nudge).
     pub async fn receiver_pending(
@@ -78,8 +78,10 @@ impl WakeService {
                 if since.is_some() { None } else { after },
             )
             .await?;
+        // A made-up id sorts before every message of its millisecond, so mail created in
+        // that millisecond counts.
         if let Some(since) = since {
-            mail.retain(|m| since.is_none_or(|t| m.created_at > t));
+            mail.retain(|m| since.is_none_or(|t| m.created_at >= t));
         }
         let cursor = mail.last().map(|m| m.id).or(after);
         let newer = u32::try_from(mail.len()).unwrap_or(u32::MAX);

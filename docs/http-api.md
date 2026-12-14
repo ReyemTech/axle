@@ -494,7 +494,7 @@ What an `axl watch` asks after a gap in its event stream (a reconnect or a `Lagg
 since a wake published during the gap is not sent again. Body:
 `{"session_id", "receiver_id", "after"}`, where `after` is the newest message id the watcher
 has accounted for (absent on its first call). An `after` that names no message (one since purged) counts by its UUIDv7
-time: mail created after it. Only the live holder of the session's receiver
+time: mail created at or after it. Only the live holder of the session's receiver
 lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": after}`.
 
 The server looks at direct mail to the session or its agent that is neither acked nor
@@ -524,7 +524,7 @@ reads only: nothing is logged and no lease or reservation changes.
 
 `after` is a message id, as for `/v1/receiver/pending`; absent, all undelivered direct mail
 counts. An id that names no message (one since purged, or one the bridge makes up) is read
-as a time: mail created after its UUIDv7 timestamp counts. The bridge sends a UUIDv7 for its
+as a time: mail created at or after its UUIDv7 timestamp counts. The bridge sends a UUIDv7 for its
 stream's last `Cursor` position less 10 minutes, with no random bits (after a switch with
 no position, the Unix epoch: all undelivered mail). The answer is the one
 `/v1/receiver/pending` gives, by the same rules: `200 {"wake": bool, "count", "newer",
