@@ -538,7 +538,9 @@ this session. Read them with fetch_inbox.`) on the lane that never steers, under
 its own for that switch or stream position, so it is delivered once and its outcome is not
 reported to `/v1/wake/result`. A notice that does not reach the harness (held, failed) is
 followed by a new question and, if mail still waits, a new notice. A stream that ends before
-its first `Cursor` is reconciled from when it opened, by the bridge's clock. Held mail (`held` above 0) and a failed request are asked
+its first `Cursor` is reconciled from when it opened, by the server's clock (the stream
+response's `Date` header; without one, all undelivered mail is asked about). Held mail
+(`held` above 0, even beside waking mail whose notice was delivered) and a failed request are asked
 about again every heartbeat interval until an answer settles it, a newer reconcile for the
 session takes over, or the bridge switches again (the earliest unsettled position crosses
 the switch). A bridge talking to an older server without this route (a bare 404, with no

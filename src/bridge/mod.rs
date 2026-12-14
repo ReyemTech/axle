@@ -1353,7 +1353,10 @@ impl Bridge {
         };
         Ok(
             if body.get("wake").and_then(serde_json::Value::as_bool) == Some(true) {
-                wake::PendingMail::Wake(number("count").max(1))
+                wake::PendingMail::Wake {
+                    count: number("count").max(1),
+                    held: number("held"),
+                }
             } else if number("held") > 0 {
                 wake::PendingMail::Held
             } else {

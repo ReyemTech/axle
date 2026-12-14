@@ -776,7 +776,7 @@ struct BusyState {
     /// Sessions whose switch reconcile is done.
     reconciled: HashSet<SessionId>,
     /// Sessions whose stream ended: the next one reconciles from its last position, else
-    /// from when it opened (this machine's clock; a replay never uses it).
+    /// from when it opened (the server's clock, from its `Date`; a replay never uses it).
     reconnected: std::collections::HashMap<SessionId, u64>,
     /// Each session's latest reconcile: an older one still retrying gives way to it.
     reconcile_gen: std::collections::HashMap<SessionId, u64>,
@@ -990,7 +990,7 @@ impl Busy {
         lock(&self.0.state).reconcile_gen.get(&session) == Some(&generation)
     }
 
-    /// `session`'s stream, opened at `opened_ms` (this machine's clock), ended (not for a
+    /// `session`'s stream, opened at `opened_ms` (the server's clock), ended (not for a
     /// switch): its next one reconciles from the last position it reached, or from when it
     /// opened if it reached none.
     ///

@@ -1914,6 +1914,56 @@ async fn a_held_or_failed_reconcile_is_asked_again_until_it_wakes() {
     assert!(pokes[0].contains("1 unread Axle message is"), "{pokes:?}");
 }
 
+// Waking mail beside held mail: the notice for the waking mail does not settle the
+// reconcile, which keeps asking (without repeating the same notice) until the held mail
+// wakes too.
+#[tokio::test]
+async fn held_mail_beside_waking_mail_is_asked_about_after_the_notice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let both = r#"{"wake": true, "count": 1, "newer": 2, "held": 1, "cursor": null}"#;
+    let server = fake_reconcile_server(
+        vec![
+            (200, both),
+            (200, both),
+            (200, both),
+            (
+                200,
+                r#"{"wake": true, "count": 2, "newer": 2, "held": 0, "cursor": null}"#,
+            ),
+        ],
+        true,
+        streams.clone(),
+        asked.clone(),
+    )
+    .await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let bridge = resumed_at(cfg, unix_ms_now());
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the notice once the hold ends", || {
+        adapter.pokes.lock().unwrap().len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    looped.abort();
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        4,
+        "asked until all of it woke"
+    );
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(
+        pokes.len(),
+        2,
+        "one notice per answer that changed: {pokes:?}"
+    );
+    assert!(pokes[0].contains("1 unread Axle message is"), "{pokes:?}");
+    assert!(pokes[1].contains("2 unread Axle messages are"), "{pokes:?}");
+}
+
 // An unknown session's 404 names its error: unlike an older server's bare 404 it does not
 // stop the reconcile for good, so the next stream asks again.
 #[tokio::test]

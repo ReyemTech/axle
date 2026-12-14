@@ -319,8 +319,9 @@ fn reconcile_wake(session: SessionId, id: &str, count: u32) -> String {
 /// The server's answer to a reconcile (`POST /v1/wake/pending`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingMail {
-    /// This many messages would wake the session now.
-    Wake(u32),
+    /// `count` messages would wake the session now; `held` more would but are held for now
+    /// (asked again after the notice, as the router will not resend their wakes).
+    Wake { count: u32, held: u32 },
     /// Some would, but are held for now (wake-ups paused, quiet hours, peer mail while the
     /// session is busy): asked again later, as the router will not resend its wake.
     Held,
@@ -395,6 +396,9 @@ fn spawn_reconcile(
             }
         }
         let mut attempt = 0u32;
+        // The answer the last delivered notice announced while some mail was still held:
+        // the same answer again is that mail still unread, not news.
+        let mut announced: Option<(u32, u32)> = None;
         loop {
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
@@ -405,7 +409,8 @@ fn spawn_reconcile(
                 return;
             }
             match answer {
-                Ok(PendingMail::Wake(count)) => {
+                Ok(PendingMail::Wake { count, held }) if announced == Some((count, held)) => {}
+                Ok(PendingMail::Wake { count, held }) => {
                     let id = if let Some(waiting) = lanes.pending.outstanding_notice() {
                         // An earlier reconcile's notice still waits for the harness (a
                         // reconnect replaced that reconcile): it announces this mail too.
@@ -440,8 +445,12 @@ fn spawn_reconcile(
                         tokio::time::sleep(bridge.inner.config.heartbeat).await;
                     };
                     if sent {
-                        busy.reconcile_settled(session, generation);
-                        return;
+                        // Held mail is asked about again until it wakes or is read.
+                        if held == 0 {
+                            busy.reconcile_settled(session, generation);
+                            return;
+                        }
+                        announced = Some((count, held));
                     }
                 }
                 Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => {
@@ -462,6 +471,17 @@ fn wake_made_ms(id: &str) -> Option<u64> {
     let (secs, nanos) = uuid.get_timestamp()?.to_unix();
     secs.checked_mul(1000)?
         .checked_add(u64::from(nanos / 1_000_000))
+}
+
+/// An HTTP `Date` (IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`) as Unix ms.
+fn http_date_ms(date: &str) -> Option<u64> {
+    let format = time::macros::format_description!(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+    );
+    let at = time::PrimitiveDateTime::parse(date, &format)
+        .ok()?
+        .assume_utc();
+    u64::try_from(at.unix_timestamp()).ok()?.checked_mul(1000)
 }
 
 fn default_wake_trigger() -> WakeTrigger {
@@ -643,12 +663,17 @@ async fn wake_round(
             DeferredKind::Wake => bridge.inner.busy.restore(vec![d]),
         }
     }
+    // When this stream opened, by the server's clock (its `Date` header, to the second):
+    // what a reconnect reconciles from if the stream ends before its first position. Never
+    // this machine's clock, which may run ahead of the server's; with no `Date`, all
+    // undelivered mail is asked about.
+    let opened_ms = response
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(http_date_ms)
+        .unwrap_or(0);
     let _reading = bridge.inner.busy.reading();
-    // When this stream opened, by this machine's clock: what a reconnect reconciles from if
-    // the stream ends before its first position (the look-back covers clocks that differ).
-    let opened_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -1351,6 +1376,23 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_http_date_reads_as_server_unix_ms() {
+        assert_eq!(
+            http_date_ms("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777_000)
+        );
+        assert_eq!(http_date_ms("yesterday"), None);
+    }
+
+    #[test]
+    fn a_wake_id_reads_as_when_the_server_made_it() {
+        let id = uuid::Builder::from_unix_timestamp_millis(1_700_000_000_123, &[9; 10]).into_uuid();
+        assert_eq!(wake_made_ms(&format!("wake-{id}")), Some(1_700_000_000_123));
+        assert_eq!(wake_made_ms("wake-mail"), None);
+        assert_eq!(wake_made_ms(&id.to_string()), None);
+    }
 
     #[test]
     fn cancellation_survives_duplicate_request_until_original_exits() {
