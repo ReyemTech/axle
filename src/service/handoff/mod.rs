@@ -766,8 +766,16 @@ impl HandoffService {
                 &crate::service::lifecycle::HandoffInput::Context(i),
             )
         };
-        if reading.percent < f64::from(settings.context_percent) {
-            // Remembered even while a handoff is live: it ends the episode for the next one.
+        // Below the policy's trigger (asked with the trigger's switches on and the reading
+        // fresh, so only the level counts): remembered even while a handoff is live, it ends
+        // the episode for the next one. The built-in policy's trigger is the setting.
+        let low = !ask(&rules::ContextInput {
+            enabled: true,
+            on_context: true,
+            now: reading.at,
+            ..input(false)
+        });
+        if low {
             self.store
                 .record_runtime(&RuntimeReport {
                     context_low_at: Some(reading.at),

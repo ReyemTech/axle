@@ -912,7 +912,7 @@ impl DeliveryService {
         }
         Ok(
             match self
-                .complete_on_merge(&task, number, &pr.url, merge_sha)
+                .complete_on_merge(&task, number, &pr.url, merge_sha, snapshot)
                 .await?
             {
                 Some(_) => Effect::Done(format!("completed the task on the merge of PR #{number}")),
