@@ -141,6 +141,29 @@ pub(super) async fn follow_task_event(
     Ok(())
 }
 
+/// The task a ready-to-merge write is about: the one holding a merged or closed PR while
+/// its row is still open, else the write's own.
+async fn ready_task(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    w: &ReadyWaitWrite<'_>,
+) -> StoreResult<Option<TaskId>> {
+    let Some((repo, number)) = w.seen.pr() else {
+        return Ok(w.task);
+    };
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT task_id FROM task_prs
+          WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND state = 'open'
+          ORDER BY task_id LIMIT 1",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(number)
+    .fetch_optional(&mut *c)
+    .await?;
+    id.as_deref().map(uuid_of).transpose()
+}
+
 /// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
 /// episodes was read or ended.
 async fn ready_marks(
@@ -175,22 +198,31 @@ impl SqliteStore {
         let kind = WaitKind::ReadyToMerge;
         // Most readings change nothing: decide on a read connection first, so they take no
         // write lock, then again in the write transaction.
-        let (open_at, last) = ready_marks(&mut *self.db.read().await?, in_scope, w.task).await?;
-        if ready_step(open_at, last, w) == ReadyStep::Nothing {
-            return Ok(false);
+        {
+            let mut c = self.db.read().await?;
+            let Some(task) = ready_task(&mut c, in_scope, w).await? else {
+                return Ok(false);
+            };
+            let (open_at, last) = ready_marks(&mut c, in_scope, task).await?;
+            if ready_step(open_at, last, w) == ReadyStep::Nothing {
+                return Ok(false);
+            }
         }
         let mut tx = self.db.write().await?;
-        let (open_at, last) = ready_marks(&mut tx, in_scope, w.task).await?;
+        let Some(task) = ready_task(&mut tx, in_scope, w).await? else {
+            return Ok(false);
+        };
+        let (open_at, last) = ready_marks(&mut tx, in_scope, task).await?;
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
-            ReadyStep::Open => open(&mut tx, in_scope, w.task, kind, w.at).await?,
+            ReadyStep::Open => open(&mut tx, in_scope, task, kind, w.at).await?,
             ReadyStep::Seen => {
                 sqlx::query(
                     "UPDATE delivery_waits SET seen_at = ?4
                       WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3 AND ended_at IS NULL",
                 )
                 .bind(in_scope)
-                .bind(w.task.to_string())
+                .bind(task.to_string())
                 .bind(kind.as_str())
                 .bind(ts::enc(w.at))
                 .execute(&mut *tx)
@@ -212,7 +244,7 @@ impl SqliteStore {
                     }
                     _ => (outcome, None),
                 };
-                close(&mut tx, in_scope, w.task, kind, at, outcome, pr).await?;
+                close(&mut tx, in_scope, task, kind, at, outcome, pr).await?;
             }
         }
         tx.commit().await?;

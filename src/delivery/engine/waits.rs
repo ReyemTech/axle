@@ -5,16 +5,27 @@
 //! PR ends the stretch from `DeliveryService::apply_change`, whichever path (the engine, a
 //! merge from the task page) moves its row.
 
+use std::sync::LazyLock;
+
+use tokio::sync::Mutex;
+
 use crate::clock::Clock;
 use crate::domain::{PrState, TaskId, TaskStatus};
 use crate::service::delivery::readiness::{Readiness, merge_readiness};
-use crate::store::{BranchSide, PrSnapshot, ReadySeen, ReadyWaitWrite, Store, StoreResult};
+use crate::store::{PrSnapshot, ReadySeen, ReadyWaitWrite, Store, StoreResult};
 
-/// Records the reading of `task`'s stack as its rows stand now, at the clock's time (the
-/// rows are read now, so a reading is never older than an earlier one): Ready opens the
-/// stretch, anything in the way ends it. A stack the badge cannot judge yet (Unknown)
-/// changes nothing. Whether a step was written.
+/// Serialises the readings of one task (striped by task id): its rows are read, judged and
+/// the reading dated and written under the lock, so a reading written later is never older
+/// than one written before it. The server runs as a single replica, so in-process is enough.
+static READINGS: LazyLock<[Mutex<()>; 32]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+
+/// Records the reading of `task`'s stack as its rows stand now, dated by the clock: Ready
+/// opens the stretch, anything in the way ends it. A stack the badge cannot judge yet
+/// (Unknown) changes nothing. Whether a step was written.
 pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> StoreResult<bool> {
+    let stripe = task.as_uuid().as_u128() as usize % READINGS.len();
+    let _held = READINGS[stripe].lock().await;
     let status = store.get_task(task).await?.map(|t| t.status);
     let seen = if status != Some(TaskStatus::Delivering) {
         ReadySeen::NotReady
@@ -27,7 +38,7 @@ pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> Stor
     };
     store
         .record_ready_wait(&ReadyWaitWrite {
-            task,
+            task: Some(task),
             at: clock.now(),
             seen,
         })
@@ -35,35 +46,38 @@ pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> Stor
 }
 
 /// Ends the ready-to-merge stretch of the task holding `s` (a merged or closed PR, read
-/// before its row moves): a merge at its merge time, a close at `now`. Only a row still open
-/// moves the stretch, so a PR read merged or closed again changes nothing; so does anything
-/// else, or a PR no task holds. Whether a step was written.
+/// before its row moves): a merge at its merge time, a close at `now`. The store finds the
+/// task by the PR's repo and number while its row is still open, so a PR read merged or
+/// closed again changes nothing; so does anything else, or a PR no task holds. Whether a
+/// step was written.
 pub async fn terminal(
     store: &dyn Store,
     s: &PrSnapshot,
     now: time::OffsetDateTime,
 ) -> StoreResult<bool> {
+    let pr = (s.repo.as_str(), s.number);
     let (seen, at) = match (s.state, s.merged_at) {
         (PrState::Merged, Some(at)) => (
             ReadySeen::Merged {
-                repo: &s.repo,
-                number: s.number,
+                repo: pr.0,
+                number: pr.1,
             },
             at,
         ),
-        (PrState::Closed, _) => (ReadySeen::Closed, now),
+        (PrState::Closed, _) => (
+            ReadySeen::Closed {
+                repo: pr.0,
+                number: pr.1,
+            },
+            now,
+        ),
         _ => return Ok(false),
     };
-    let Some(task) = store
-        .prs_by_branch(&s.repo, &s.head_ref, BranchSide::Head)
-        .await?
-        .into_iter()
-        .find(|p| p.number == Some(s.number) && p.state == PrState::Open)
-        .map(|p| p.task_id)
-    else {
-        return Ok(false);
-    };
     store
-        .record_ready_wait(&ReadyWaitWrite { task, at, seen })
+        .record_ready_wait(&ReadyWaitWrite {
+            task: None,
+            at,
+            seen,
+        })
         .await
 }

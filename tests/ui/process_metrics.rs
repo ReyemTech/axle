@@ -238,7 +238,7 @@ async fn delivery_health_owner_waits() {
             assert!(
                 store
                     .record_ready_wait(&ReadyWaitWrite {
-                        task,
+                        task: Some(task),
                         at: now - time::Duration::minutes(minutes_ago),
                         seen,
                     })
@@ -247,20 +247,30 @@ async fn delivery_health_owner_waits() {
             );
         }
     };
-    let merged = ReadySeen::Merged {
-        repo: "acme/infra",
-        number: 1,
-    };
+
     // This period: waits of 1h, 2h and 10h; the previous period: one of 30 minutes.
     let days = 24 * 60;
-    for (ago, wait) in [
-        (3 * days, 60),
-        (4 * days, 120),
-        (5 * days, 600),
-        (40 * days, 30),
+    for (number, ago, wait) in [
+        (1, 3 * days, 60),
+        (2, 4 * days, 120),
+        (3, 5 * days, 600),
+        (4, 40 * days, 30),
     ] {
         let task = app.task(&alice, "Ready", None).await.id;
+        app.state
+            .delivery
+            .link_pr(
+                Caller::Human,
+                task,
+                &format!("https://github.com/acme/platform-infra/pull/{number}"),
+            )
+            .await
+            .unwrap();
         ready(task, ago + wait, ReadySeen::Ready).await;
+        let merged = ReadySeen::Merged {
+            repo: "acme/platform-infra",
+            number,
+        };
         ready(task, ago, merged).await;
     }
     let (_, token) = app.state.auth.create("metrics reader").await.unwrap();

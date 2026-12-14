@@ -96,17 +96,30 @@ pub enum ReadySeen<'a> {
     Ready,
     /// Something stands in the way, or the task is not `delivering`.
     NotReady,
-    /// The PR closed unmerged.
-    Closed,
+    /// PR `repo`#`number` of the stack closed unmerged.
+    Closed { repo: &'a str, number: i64 },
     /// PR `repo`#`number` of the stack merged (at the write's `at`, its merge time).
     Merged { repo: &'a str, number: i64 },
 }
 
-/// A ready-to-merge reading of `task`'s stack taken at `at` (the snapshot's time; a merge's
-/// time for `Merged`).
+impl ReadySeen<'_> {
+    /// The PR a merge or close names.
+    pub fn pr(&self) -> Option<(&str, i64)> {
+        match *self {
+            Self::Merged { repo, number } | Self::Closed { repo, number } => Some((repo, number)),
+            _ => None,
+        }
+    }
+}
+
+/// A ready-to-merge reading taken at `at` (when the stack was judged; a merge's time for
+/// `Merged`). `task` is the task whose stack was read (`Ready`, `NotReady`; nothing is
+/// written without it). A merge or close names its PR instead: the store finds the task
+/// holding it while its row is still open, in the write's transaction, so a PR whose row
+/// already says merged or closed changes nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadyWaitWrite<'a> {
-    pub task: TaskId,
+    pub task: Option<TaskId>,
     pub at: OffsetDateTime,
     pub seen: ReadySeen<'a>,
 }
@@ -153,7 +166,7 @@ pub fn ready_step(
             outcome: WaitOutcome::Broken,
             merged: false,
         },
-        (ReadySeen::Closed, Some(o)) if w.at >= o.seen_at => ReadyStep::Close {
+        (ReadySeen::Closed { .. }, Some(o)) if w.at >= o.seen_at => ReadyStep::Close {
             at: w.at,
             outcome: WaitOutcome::Dropped,
             merged: false,
@@ -302,7 +315,7 @@ mod tests {
 
     fn w(seen: ReadySeen<'_>, min: i64) -> ReadyWaitWrite<'_> {
         ReadyWaitWrite {
-            task: TaskId::from(Uuid::nil()),
+            task: Some(TaskId::from(Uuid::nil())),
             at: T0 + time::Duration::minutes(min),
             seen,
         }
@@ -369,7 +382,17 @@ mod tests {
         );
         assert_eq!(ready_step(None, None, &w(m, 5)), ReadyStep::Nothing);
         assert_eq!(
-            ready_step(open(0, 0), Some(T0), &w(ReadySeen::Closed, 1)),
+            ready_step(
+                open(0, 0),
+                Some(T0),
+                &w(
+                    ReadySeen::Closed {
+                        repo: "acme/web",
+                        number: 1
+                    },
+                    1
+                )
+            ),
             close(1, WaitOutcome::Dropped, false)
         );
     }

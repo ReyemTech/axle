@@ -81,6 +81,20 @@ impl Fixture {
             .id
     }
 
+    /// A task holding `o/r` PR `number`.
+    async fn task_with_pr(&self, number: i64) -> TaskId {
+        let task = self.task(false).await;
+        axle::service::delivery::DeliveryService::new(self.store.clone(), self.clock.clone())
+            .link_pr(
+                Caller::Human,
+                task,
+                &format!("https://github.com/o/r/pull/{number}"),
+            )
+            .await
+            .unwrap();
+        task
+    }
+
     async fn claim(&self, task: TaskId) {
         match self.service.claim(&self.owner, task).await.unwrap() {
             axle::service::tasks::ClaimOutcome::Claimed(_) => {}
@@ -94,7 +108,11 @@ impl Fixture {
 
     async fn ready(&self, task: TaskId, at: OffsetDateTime, seen: ReadySeen<'_>) -> bool {
         self.store
-            .record_ready_wait(&ReadyWaitWrite { task, at, seen })
+            .record_ready_wait(&ReadyWaitWrite {
+                task: Some(task),
+                at,
+                seen,
+            })
             .await
             .unwrap()
     }
@@ -129,12 +147,16 @@ const MERGED: ReadySeen<'static> = ReadySeen::Merged {
     repo: "o/r",
     number: 7,
 };
+const CLOSED: ReadySeen<'static> = ReadySeen::Closed {
+    repo: "o/r",
+    number: 7,
+};
 
 store_matrix!(ready_counts_the_last_unbroken_stretch, |store: Arc<
     dyn Store,
 >| async move {
     let f = fixture(&store).await;
-    let task = f.task(false).await;
+    let task = f.task_with_pr(7).await;
     assert!(f.ready(task, min(0), ReadySeen::Ready).await);
     // Still Ready: the reading is noted, and a Not ready from before it is stale.
     assert!(f.ready(task, min(5), ReadySeen::Ready).await);
@@ -186,7 +208,7 @@ store_matrix!(
     ready_stale_and_late_readings,
     |store: Arc<dyn Store>| async move {
         let f = fixture(&store).await;
-        let task = f.task(false).await;
+        let task = f.task_with_pr(7).await;
         assert!(f.ready(task, min(10), ReadySeen::Ready).await);
         // A Not ready read before the stretch began is stale.
         assert!(!f.ready(task, min(5), ReadySeen::NotReady).await);
@@ -204,7 +226,7 @@ store_matrix!(
         // A merge with nothing open writes nothing; a closed PR drops an open stretch.
         assert!(!f.ready(task, min(26), MERGED).await);
         assert!(f.ready(task, min(30), ReadySeen::Ready).await);
-        assert!(f.ready(task, min(40), ReadySeen::Closed).await);
+        assert!(f.ready(task, min(40), CLOSED).await);
         let waits = f.waits(task).await;
         assert_eq!(waits[1].outcome, Some(WaitOutcome::Dropped));
         assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 15 * 60)]);

@@ -129,6 +129,24 @@ pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -
     Ok(())
 }
 
+/// The task a ready-to-merge write is about: the one holding a merged or closed PR while
+/// its row is still open, else the write's own.
+async fn ready_task(c: &mut PgConnection, w: &ReadyWaitWrite<'_>) -> StoreResult<Option<TaskId>> {
+    let Some((repo, number)) = w.seen.pr() else {
+        return Ok(w.task);
+    };
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT task_id FROM task_prs
+          WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2 AND state = 'open'
+          ORDER BY task_id LIMIT 1",
+    )
+    .bind(repo)
+    .bind(number)
+    .fetch_optional(&mut *c)
+    .await?;
+    Ok(id.map(TaskId::from))
+}
+
 /// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
 /// episodes was read or ended.
 async fn ready_marks(
@@ -162,30 +180,39 @@ impl PostgresStore {
         let kind = WaitKind::ReadyToMerge;
         // Most readings change nothing: decide on a read connection first, so they open no
         // write transaction, then again in it.
-        let (open_at, last) = ready_marks(&mut *self.db.read().await?, w.task).await?;
-        if ready_step(open_at, last, w) == ReadyStep::Nothing {
-            return Ok(false);
+        {
+            let mut c = self.db.read().await?;
+            let Some(task) = ready_task(&mut c, w).await? else {
+                return Ok(false);
+            };
+            let (open_at, last) = ready_marks(&mut c, task).await?;
+            if ready_step(open_at, last, w) == ReadyStep::Nothing {
+                return Ok(false);
+            }
         }
         let mut tx = begin(&self.db).await?;
+        let Some(task) = ready_task(&mut tx, w).await? else {
+            return Ok(false);
+        };
         // The task's row lock serialises its readings (the event writers hold it too), so
         // two at once step one after the other.
         sqlx::query(
             "SELECT 1 FROM tasks WHERE scope_id = axl_current_scope() AND id = $1 FOR UPDATE",
         )
-        .bind(w.task.as_uuid())
+        .bind(task.as_uuid())
         .execute(&mut *tx)
         .await?;
-        let (open_at, last) = ready_marks(&mut tx, w.task).await?;
+        let (open_at, last) = ready_marks(&mut tx, task).await?;
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
-            ReadyStep::Open => open(&mut tx, w.task, kind, w.at).await?,
+            ReadyStep::Open => open(&mut tx, task, kind, w.at).await?,
             ReadyStep::Seen => {
                 sqlx::query(
                     "UPDATE delivery_waits SET seen_at = $3
                       WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2
                         AND ended_at IS NULL",
                 )
-                .bind(w.task.as_uuid())
+                .bind(task.as_uuid())
                 .bind(kind.as_str())
                 .bind(w.at)
                 .execute(&mut *tx)
@@ -206,7 +233,7 @@ impl PostgresStore {
                     }
                     _ => (outcome, None),
                 };
-                close(&mut tx, w.task, kind, at, outcome, pr).await?;
+                close(&mut tx, task, kind, at, outcome, pr).await?;
             }
         }
         tx.commit().await?;

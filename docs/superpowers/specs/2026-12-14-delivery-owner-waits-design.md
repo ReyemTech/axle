@@ -44,12 +44,16 @@ The shared rules are pure functions in `store::delivery_waits`.
   `delivery::engine::waits::reading`: the board badge's own rule
   (`service::delivery::readiness::merge_readiness` over the task's `task_prs`, only for a
   `delivering` task, as `ShipTag::with_readiness` does), dated by the clock when it is
-  judged, since it reads the rows as they stand then, not the snapshot. Unknown (merge
+  judged, since it reads the rows as they stand then, not the snapshot. A task's readings
+  are read, judged, dated and written under an in-process lock striped by task id (the
+  server is a single replica), so a reading written later is never older than one before. Unknown (merge
   state not read yet) changes nothing. A merged or closed PR ends the stretch in
   `DeliveryService::apply_change` (`waits::terminal`), before the row moves, on every path
   that moves it (the engine, a merge from the task page): once the row says merged or
-  closed nothing projects the PR again, so a step that failed after would be lost, and a
-  row already merged or closed changes nothing, so a re-read never ends a later stretch.
+  closed nothing projects the PR again, so a step that failed after would be lost. The
+  write names the PR, and the store finds the task holding it by repo and number while its
+  row is still open, in the write's transaction, so a row already merged or closed changes
+  nothing and a re-read never ends a later stretch.
   `Store::record_ready_wait` applies `ready_step` in one transaction (on Postgres under the
   task's row lock): Ready opens an episode when none is open and the reading is not older
   than the task's latest episode change, or notes its time (`seen_at`) on the open one; Not
@@ -86,9 +90,6 @@ shows a table (p50, p90, samples, the previous period) and a 12-week p50 strip.
 
 ## Known limits
 
-- Two projections of one task's PRs at once can read the rows in one order and write
-  their readings in the other; the window is the time between reading the rows and
-  writing the reading, and the next reading corrects it.
 - A Ready stretch starts at the first observation that reads it Ready; a blocker that
   appears and clears between two observations is not seen. Review-round marks written by
   the rules between observations are read at the next one.
