@@ -390,7 +390,10 @@ fn minutes_left(now: OffsetDateTime, due: OffsetDateTime) -> i64 {
 /// - with neither, round 1 is requested once `first_round_wait` passed since the PR was
 ///   opened or marked ready (`ChangeRequest::ready_since`).
 ///
-/// Round 1 counts toward `review_max_rounds` as any round does.
+/// Round 1 counts toward `review_max_rounds` as any round does. Every key here is scoped
+/// `:after:<time>` (the lapsed request, the reply, or when the PR became ready), so the
+/// performer posts it as a re-request: Axle may have asked on this head before (an earlier
+/// ready period, or the request a reply answered), and each attempt is its own action.
 fn first_round(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -505,7 +508,7 @@ fn first_round(
         }
         return request(
             format!("{name} replied without reviewing: {line}"),
-            format!(":after_reply:{}", at.unix_timestamp()),
+            format!(":reply:after:{}", at.unix_timestamp()),
         );
     }
     let Some(since) = s.change.ready_since() else {
@@ -536,7 +539,7 @@ fn first_round(
             ctx.first_round_wait.whole_minutes(),
             when(since)
         ),
-        ":first_round_wait".into(),
+        format!(":first_round_wait:after:{}", since.unix_timestamp()),
     )
 }
 
@@ -926,7 +929,7 @@ pub(crate) mod tests {
         assert_eq!(
             a.idempotency_key,
             format!(
-                "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:after_reply:{}",
+                "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:reply:after:{}",
                 datetime!(2026-12-09 11:58:08 UTC).unix_timestamp()
             )
         );
@@ -974,7 +977,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             a.idempotency_key,
-            "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:first_round_wait"
+            format!(
+                "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:first_round_wait:after:{}",
+                datetime!(2026-12-09 11:50 UTC).unix_timestamp()
+            )
         );
         assert!(
             a.reason.starts_with(
