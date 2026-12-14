@@ -329,16 +329,47 @@ pub(crate) enum PendingMail {
 }
 
 /// Asks the server whether mail since `r` would wake `session` and, if so, queues one mail
-/// wake. Held mail and failed requests are asked about again every heartbeat interval,
+/// wake. With `covering` (the mail wakes the stream handed over before its first position)
+/// it first waits for them: one that reached the harness settles it (the session reads its
+/// whole inbox), while failed or cancelled ones leave the question to the server. Held mail and failed requests are asked about again every heartbeat interval,
 /// until an answer settles it, a newer reconcile for the session takes over, or a switch
 /// starts (the next process reconciles itself). A missing endpoint (an older server) is
 /// given up silently, as the bridge fails open.
-fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconcile) {
+fn spawn_reconcile(
+    bridge: &Bridge,
+    lanes: &Lanes,
+    session: SessionId,
+    r: Reconcile,
+    covering: Vec<Option<String>>,
+) {
     let generation = bridge.inner.busy.reconciled(session);
     bridge.inner.busy.reconcile_unsettled(session, r.from_ms);
     let (bridge, lanes) = (bridge.clone(), lanes.clone());
     tokio::spawn(async move {
         let busy = &bridge.inner.busy;
+        if !covering.is_empty() {
+            let outcomes = loop {
+                if busy.switching() || !busy.reconcile_current(session, generation) {
+                    return;
+                }
+                // A wake from a server that gives no ids cannot be followed: taken as sent.
+                let outcomes: Option<Vec<bool>> = covering
+                    .iter()
+                    .map(|id| {
+                        id.as_deref()
+                            .map_or(Some(true), |id| lanes.pending.delivered(id))
+                    })
+                    .collect();
+                if let Some(outcomes) = outcomes {
+                    break outcomes;
+                }
+                tokio::time::sleep(bridge.inner.config.heartbeat).await;
+            };
+            if outcomes.contains(&true) {
+                busy.reconcile_settled(session, generation);
+                return;
+            }
+        }
         loop {
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
@@ -487,9 +518,9 @@ async fn wake_round(
     // The durable reconcile this stream owes (after a switch or a reconnect), read before
     // this stream's own positions replace the last one. Only with a wake channel to use.
     let mut reconcile = usable.then(|| busy.reconcile_for(session)).flatten();
-    // The mail wakes (by id) this stream handed to a lane before its first position and
-    // that were not cancelled since: the session reads its whole inbox for one, so the
-    // reconcile has nothing to add.
+    // The mail wakes (by id) this stream handed to a lane before its first position: once
+    // one reaches the harness, the session reads its whole inbox, so the reconcile has
+    // nothing to add.
     let mut mail_wakes: Vec<Option<String>> = Vec::new();
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
@@ -589,14 +620,8 @@ async fn wake_round(
                     }
                     if let Some(r) = reconcile.take() {
                         // Consulted only here: not kept for the rest of the stream.
-                        let covered = !std::mem::take(&mut mail_wakes).is_empty();
-                        if covered {
-                            // The session reads its whole inbox, held mail included.
-                            let generation = busy.reconciled(session);
-                            busy.reconcile_settled(session, generation);
-                        } else {
-                            spawn_reconcile(bridge, lanes, session, r);
-                        }
+                        let covering = std::mem::take(&mut mail_wakes);
+                        spawn_reconcile(bridge, lanes, session, r, covering);
                     }
                     continue;
                 }
@@ -621,14 +646,7 @@ async fn wake_round(
                         }
                         lanes.send(data);
                     }
-                    "WakeCancelled" => {
-                        if !mail_wakes.is_empty()
-                            && let Ok(c) = serde_json::from_str::<WakeCancelData>(&data)
-                        {
-                            mail_wakes.retain(|id| id.as_deref() != Some(c.id.as_str()));
-                        }
-                        lanes.cancel(data);
-                    }
+                    "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
                         if let Some(r) = &resets {
                             r.send(data);
@@ -679,6 +697,8 @@ struct PendingState {
     active: std::collections::HashSet<String>,
     cancelled: CancelledIds,
     settled_cleanup: CancelledIds,
+    /// Recent wakes whose delivery reached the harness (`sent`).
+    sent: CancelledIds,
 }
 
 #[derive(Default)]
@@ -795,6 +815,22 @@ impl Pending {
             state.settled_cleanup.remove(id);
         }
         cancelled && cleanup_possible
+    }
+
+    /// Records that wake `id` reached the harness; before [`Pending::finish`].
+    fn mark_sent(&self, id: &str) {
+        self.state
+            .lock()
+            .expect("pending lock")
+            .sent
+            .insert(id.to_string());
+    }
+
+    /// `None` while wake `id` is queued or being delivered; then whether it reached the
+    /// harness.
+    fn delivered(&self, id: &str) -> Option<bool> {
+        let state = self.state.lock().expect("pending lock");
+        (!state.ids.contains(id)).then(|| state.sent.ids.contains(id))
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
@@ -950,13 +986,16 @@ fn lane(
             ))
             .catch_unwind()
             .await;
-            let cleanup_possible = match one {
-                Ok(cleanup_possible) => cleanup_possible,
+            let (cleanup_possible, sent) = match one {
+                Ok(handled) => handled,
                 Err(_) => {
                     bridge.problem("a wake failed unexpectedly; continuing");
-                    false
+                    (false, false)
                 }
             };
+            if sent && let Some(id) = id.as_deref() {
+                pending.mark_sent(id);
+            }
             // Reported (or given up on): the same wake sent again is a new one.
             if let Some(id) = id
                 && pending.finish(&id, cleanup_possible)
@@ -969,7 +1008,8 @@ fn lane(
     queue
 }
 
-/// Delivers one `WakeRequested` through the adapter and reports the outcome.
+/// Delivers one `WakeRequested` through the adapter and reports the outcome. Returns
+/// whether a cancel would still need the adapter's cleanup, and whether it was sent.
 async fn handle(
     bridge: &Bridge,
     adapter: &dyn WakeAdapter,
@@ -977,19 +1017,19 @@ async fn handle(
     http: &reqwest::Client,
     data: &str,
     pending: &Pending,
-) -> bool {
+) -> (bool, bool) {
     let Ok(wake) = serde_json::from_str::<WakeData>(data) else {
         bridge.problem("a wake event could not be read; ignoring it");
-        return false;
+        return (false, false);
     };
     // The server only sends a session its own wakes; this guards a confused one.
     if wake.session != session {
-        return false;
+        return (false, false);
     }
     if let Some(id) = wake.id.as_deref()
         && pending.is_cancelled(id)
     {
-        return false;
+        return (false, false);
     }
     let autonomy = matches!(
         wake.trigger,
@@ -997,7 +1037,7 @@ async fn handle(
     );
     if autonomy && wake.id.is_none() {
         bridge.problem("an autonomy wake had no id; ignoring it");
-        return false;
+        return (false, false);
     }
     let delivery = match wake.id.clone() {
         Some(id) => Delivery::with_id(id, wake.text, wake.task, wake.steer_ok),
@@ -1025,12 +1065,13 @@ async fn handle(
     };
     let outcome = perform.await;
     let Some(outcome) = outcome else {
-        return false;
+        return (false, false);
     };
     let cleanup_possible = matches!(outcome, PokeOutcome::Sent | PokeOutcome::Failed(_));
+    let sent = outcome == PokeOutcome::Sent;
     // The server routed no wake for a reconcile's notice: nothing to report.
     if wake.reconcile {
-        return cleanup_possible;
+        return (cleanup_possible, sent);
     }
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
@@ -1050,7 +1091,7 @@ async fn handle(
         Err(Rejected::NotFound) => bridge.problem("wake result: the server has no such route"),
         Err(Rejected::Other(reason)) => bridge.problem(&reason),
     }
-    cleanup_possible
+    (cleanup_possible, sent)
 }
 
 struct DeliveryValidity<'a> {

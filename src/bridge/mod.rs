@@ -1322,9 +1322,18 @@ impl Bridge {
             .map_err(|e| Rejected::Other(format!("cannot reach the server at {url}: {e}")))?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
-            self.inner
-                .wake_pending_missing
-                .store(true, Ordering::SeqCst);
+            // A route this server lacks is a bare 404; an unknown session's names its error
+            // and says nothing about the other sessions.
+            let body = response.text().await.unwrap_or_default();
+            if serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").cloned())
+                .is_none()
+            {
+                self.inner
+                    .wake_pending_missing
+                    .store(true, Ordering::SeqCst);
+            }
             return Err(Rejected::NotFound);
         }
         if !status.is_success() {

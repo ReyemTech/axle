@@ -1913,6 +1913,89 @@ async fn a_held_or_failed_reconcile_is_asked_again_until_it_wakes() {
     assert!(pokes[0].contains("1 unread Axle message is"), "{pokes:?}");
 }
 
+// An unknown session's 404 names its error: unlike an older server's bare 404 it does not
+// stop the reconcile for good, so the next stream asks again.
+#[tokio::test]
+async fn an_unknown_sessions_404_does_not_turn_the_reconcile_off() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = fake_reconcile_server(
+        vec![
+            (404, r#"{"error": "unknown session"}"#),
+            (
+                200,
+                r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#,
+            ),
+        ],
+        false,
+        streams.clone(),
+        asked.clone(),
+    )
+    .await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let bridge = resumed_at(cfg, unix_ms_now());
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the next stream's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    looped.abort();
+    assert!(asked.load(Ordering::SeqCst) >= 2);
+}
+
+// A replayed mail wake that fails to reach the harness covers nothing either: once it has
+// failed, the reconcile asks and announces the mail.
+store_matrix!(
+    a_failed_replayed_mail_wake_does_not_skip_the_reconcile,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+        let before = unix_ms_now() - 1_000;
+        human_mail(
+            &state,
+            axle::domain::Address::Session(session),
+            "in the gap",
+        )
+        .await;
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::DirectMessage,
+                text: "mail wake".into(),
+                steer_ok: false,
+                id: Some("wake-mail".into()),
+            })
+            .await
+            .unwrap();
+        let bridge = resumed_at(cfg, before);
+        let adapter = Arc::new(Recording {
+            steers: Mutex::default(),
+            pokes: Mutex::default(),
+            outcome: PokeOutcome::Failed("no harness".into()),
+        });
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+        wait_for("the reconcile's wake after the failure", || {
+            let pokes = adapter.pokes.lock().unwrap();
+            pokes.first().is_some_and(|p| p == "mail wake")
+                && pokes.iter().any(|p| p.contains("unread Axle message"))
+        })
+        .await;
+        looped.abort();
+    }
+);
+
 // A replayed mail wake cancelled before the first `Cursor` covers nothing: the reconcile
 // still runs and announces the mail.
 store_matrix!(
@@ -1934,7 +2017,13 @@ store_matrix!(
             "in the gap",
         )
         .await;
+        // The cancel comes first, so it wins over the wake whatever the adapter's speed (a
+        // wake that reached the harness before its cancel did cover the mail).
         for event in [
+            Event::WakeCancelled {
+                session,
+                id: "wake-mail".into(),
+            },
             Event::WakeRequested {
                 session,
                 task: None,
@@ -1942,10 +2031,6 @@ store_matrix!(
                 text: "mail wake".into(),
                 steer_ok: false,
                 id: Some("wake-mail".into()),
-            },
-            Event::WakeCancelled {
-                session,
-                id: "wake-mail".into(),
             },
         ] {
             state.bus.publish(event).await.unwrap();
@@ -1963,6 +2048,15 @@ store_matrix!(
                 .any(|p| p.contains("unread Axle message"))
         })
         .await;
+        assert!(
+            !adapter
+                .pokes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "mail wake"),
+            "the cancelled wake is never delivered"
+        );
         looped.abort();
     }
 );
