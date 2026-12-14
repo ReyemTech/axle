@@ -486,9 +486,11 @@ async fn unlink_nudges_remaining_repo() {
     let task = f
         .task_id
         .expect("fixture creates a task for its first repo");
+    let configured_host = host_of(&f);
+    assert_ne!(configured_host, "github.com");
     let key = ForgeRepo {
         forge: ForgeKind::Github,
-        host: "github.com".into(),
+        host: configured_host,
         path: "acme/web".into(),
     }
     .key(REPO_WORK);
@@ -522,6 +524,13 @@ async fn unlink_nudges_remaining_repo() {
     assert_eq!(
         f.store.engine_work(&key).await.unwrap().unwrap().reason,
         axle::store::WorkReason::Nudge
+    );
+    assert!(
+        f.store
+            .engine_work(&key7("github.com"))
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

@@ -45,6 +45,8 @@ fn nudges_engine(kind: TaskEventKind) -> bool {
 pub(crate) struct Notifier {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    /// The delivery engine's forge host, derived from its configured API URL.
+    engine_host: String,
     events: Option<EventBus>,
     /// Wakes a parent's owner after its thread gets a child note.
     wake: Option<Arc<WakeService>>,
@@ -57,10 +59,12 @@ impl Notifier {
         store: Arc<dyn Store>,
         clock: Arc<dyn Clock>,
         events: Option<EventBus>,
+        engine_host: String,
     ) -> Self {
         Self {
             store,
             clock,
+            engine_host,
             events,
             wake: None,
             throttle: None,
@@ -151,21 +155,15 @@ impl Notifier {
         let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo) else {
             return;
         };
-        let project = match self.store.get_project(task.project_id).await {
-            Ok(Some(project)) => project
-                .key
-                .split_once('/')
-                .map(|(host, _)| host.to_string()),
-            Ok(None) => None,
+        match self.store.get_project(task.project_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
             Err(e) => {
                 eprintln!("axl: failed to read project of task {}: {e}", task.id);
                 return;
             }
-        };
-        let Some(host) = project else {
-            return;
-        };
-        if let Err(e) = bus.nudge_engine(&host, &repo).await {
+        }
+        if let Err(e) = bus.nudge_engine(&self.engine_host, &repo).await {
             eprintln!(
                 "axl: failed to nudge the remaining PR of task {}: {e}",
                 task.id
