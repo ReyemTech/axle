@@ -16,6 +16,7 @@ use super::auto_complete::{AutoOutcome, place};
 use super::github::{MAX_REVIEW_ITEMS, quote};
 use super::review_rounds::{CapNote, Requested};
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::ReopenFindings;
 use crate::delivery::github::client::{GhError, GithubClient, StackError};
 use crate::delivery::github::stacks::RemoteStack;
 use crate::delivery::links::RepoRef;
@@ -904,13 +905,14 @@ impl DeliveryService {
         )
     }
 
-    /// Back to claimed: `threads` review threads opened after the completion on `head`.
+    /// Back to claimed: `found`, the unresolved review threads on `head` (opened before or
+    /// after the completion) or a thread list not read in full.
     pub async fn engine_reopen(
         &self,
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        threads: usize,
+        found: &ReopenFindings,
     ) -> Result<Effect, DeliveryError> {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
@@ -918,12 +920,26 @@ impl DeliveryService {
         if task.owner_session_id.is_none() {
             return Ok(Effect::Already("no session holds the task".into()));
         }
+        // Decided on one completion: a task completed again since (perhaps after resolving
+        // the threads) is judged afresh by the next pass, not reopened on this read.
+        if let Some(decided) = found.completed_at {
+            let latest = self
+                .store
+                .task_events(task.id)
+                .await?
+                .iter()
+                .rev()
+                .find(|e| crate::store::completes_into_delivering(e))
+                .map(|e| e.at);
+            if latest.is_some_and(|l| l != decided) {
+                return Ok(Effect::Already(
+                    "the task was completed again since this reopen was decided".into(),
+                ));
+            }
+        }
         let number = pr.number.unwrap_or_default();
         Ok(
-            match self
-                .reopen_counted(&task, pr, number, head, threads)
-                .await?
-            {
+            match self.reopen_counted(&task, pr, number, head, found).await? {
                 AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
                 AutoOutcome::Nothing => Effect::Already("no new findings to reopen for".into()),
                 _ => Effect::Done("sent the task back to its owner".into()),

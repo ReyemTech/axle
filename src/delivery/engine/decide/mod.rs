@@ -74,6 +74,34 @@ impl RuleId {
     }
 }
 
+/// Review threads the most named in a reopen note.
+pub const MAX_REOPEN_NAMES: usize = 10;
+
+/// What a reopen found on a delivering task's PR (`ActionKind::ReopenTask`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReopenFindings {
+    /// Unresolved review threads still on the diff.
+    pub threads: usize,
+    /// How many of `threads` were opened before the task's completion: the agent completed
+    /// the task with them open, so `unclean` never ran on them.
+    pub preexisting: usize,
+    /// The unresolved threads, named (`path:line` and a link), at most `MAX_REOPEN_NAMES`.
+    pub names: Vec<String>,
+    /// The completion the decision read: a task completed again since is not reopened on
+    /// this (older) read. `None`: no completion was recorded, nothing to check.
+    pub completed_at: Option<OffsetDateTime>,
+}
+
+impl ReopenFindings {
+    /// `threads` unresolved threads, every one opened after the completion.
+    pub fn after_completion(threads: usize) -> Self {
+        Self {
+            threads,
+            ..Self::default()
+        }
+    }
+}
+
 /// What an action would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKind {
@@ -116,8 +144,9 @@ pub enum ActionKind {
         number: i64,
         merge_sha: Option<String>,
     },
-    /// Back to `claimed`: new review findings after completion.
-    ReopenTask { threads: usize },
+    /// Back to `claimed`: the PR of a delivering task has unresolved review threads, opened
+    /// before or after its completion.
+    ReopenTask(ReopenFindings),
     /// Record the Merged stage at merge commit `sha`.
     AdvanceMerged { sha: Option<String> },
     /// Record the Released stage by `release` (`release:<id>` or `tag:<name>`).
@@ -445,7 +474,14 @@ impl ActionKind {
             Self::CompleteMerged { number, merge_sha } => {
                 json!({ "number": number, "merge_sha": merge_sha })
             }
-            Self::ReopenTask { threads } => json!({ "threads": threads }),
+            Self::ReopenTask(f) => json!({
+                "threads": f.threads,
+                "preexisting": f.preexisting,
+                "names": f.names,
+                "completed_at": f.completed_at.and_then(|t| {
+                    t.format(&time::format_description::well_known::Rfc3339).ok()
+                }),
+            }),
             Self::AdvanceMerged { sha } => json!({ "sha": sha }),
             Self::AdvanceReleased { version, release } => {
                 json!({ "version": version, "release": release })

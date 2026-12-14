@@ -991,7 +991,12 @@ mod shipping {
         let row = app.state.store.task_pr(task.id).await.unwrap().unwrap();
         app.state
             .delivery
-            .engine_reopen(&task, &row, "0000060", 1)
+            .engine_reopen(
+                &task,
+                &row,
+                "0000060",
+                &axle::delivery::engine::decide::ReopenFindings::after_completion(1),
+            )
             .await
             .unwrap();
         let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
@@ -999,6 +1004,120 @@ mod shipping {
         let page = app.get("/ui/board", Some(&cookie)).await;
         assert_eq!(shipping(&page).1, ["PR open · agent working"]);
         assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert!(select_texts(&card, "[data-chip=ship-ready]").is_empty());
+    }
+
+    /// axl-02087c0b: the agent completed the task itself while its PR already had an
+    /// unresolved review thread (its own `task_complete` never ran the engine's clean check).
+    /// The PR row looks clean, but the engine's Reopen rule now sends the task back to
+    /// claimed on that older thread too, so its card never says Ready.
+    #[tokio::test]
+    async fn a_task_completed_with_threads_already_open_is_not_ready() {
+        use axle::delivery::engine::model::PrSnapshot as EngineSnapshot;
+        use axle::delivery::engine::perform::ServicePerformer;
+        use axle::delivery::engine::registry::ActionHandlers;
+        use axle::delivery::engine::review::Codex;
+        use axle::delivery::engine::rules::RulePass;
+        use axle::domain::{CiState, ReviewState, TaskStatus};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = delivering(&app, &web, "completed with a thread open", &pr(61)).await;
+        read_pr(
+            &app,
+            task.id,
+            61,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        // The bug this guards: the rows alone say Ready.
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["Ready to merge"]);
+        // The engine's read of PR #61: clean but for a thread opened before the completion.
+        let opened = axle::clock::Clock::now(&*app.clock) - time::Duration::minutes(10);
+        let snap: EngineSnapshot = serde_json::from_value(serde_json::json!({
+            "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+            "change": {
+                "number": 61, "state": "open", "draft": false, "title": "t",
+                "author": {"login": "octo", "bot": false},
+                "source_branch": "feat/61", "target_branch": "main", "default_branch": "main",
+                "head_sha": "0000061", "base_sha": "base", "mergeable": true,
+                "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+                "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+                "merged_at": null, "merge_method": null
+            },
+            "checks": {"rollup": "passing", "complete": true, "items": []},
+            "reviews": {"items": [{
+                "reviewer": {"login": "rev", "bot": false}, "access": "collaborator",
+                "verdict": "approved", "head_sha": "0000061",
+                "submitted_at": "2026-12-09T08:30:00Z", "comments": 0
+            }]},
+            "threads": {"items": [{
+                "resolved": false, "outdated": false, "path": "src/app.rs", "line": 12,
+                "first": {
+                    "id": "t1", "author": {"login": "rev", "bot": false}, "body": "fix this",
+                    "created_at": opened
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
+                    "url": null
+                }
+            }], "complete": true},
+            "conversation": {"comments": [], "complete": true},
+            "taken_at": "2026-12-09T09:00:00Z",
+            "observed_with": "env:AXL_GITHUB_TOKEN"
+        }))
+        .unwrap();
+        // Read after the completion.
+        app.clock.advance(time::Duration::minutes(1));
+        let mut snap = snap;
+        snap.taken_at = axle::clock::Clock::now(&*app.clock);
+        let k = snap.key();
+        let json = snap.to_json();
+        let now = axle::clock::Clock::now(&*app.clock);
+        app.state
+            .store
+            .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                key: &k,
+                head_sha: "0000061",
+                base_sha: "base",
+                state: "open",
+                draft: false,
+                ci: "passing",
+                merge_state: "clean",
+                patch_hash: None,
+                snapshot: &json,
+                credential: "env:AXL_GITHUB_TOKEN",
+                taken_at: now,
+            })
+            .await
+            .unwrap();
+        let log: axle::delivery::engine::log::LogSink = Arc::new(|_| {});
+        RulePass::new(
+            app.state.store.clone(),
+            app.clock.clone(),
+            "github.com".into(),
+            None,
+            Arc::new(Codex),
+            log,
+        )
+        .with_live(Arc::new(ServicePerformer::new(
+            app.state.delivery.clone(),
+            None,
+            Arc::new(ActionHandlers::new()),
+        )))
+        .run()
+        .await;
+        let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Claimed, "the Reopen rule's effect");
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        assert!(!shipping(&page).1.contains(&"Ready to merge".to_string()));
         let card = app
             .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
             .await;

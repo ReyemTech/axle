@@ -465,6 +465,9 @@ impl Forge for GithubForge {
             let mut from_kept = cursor.is_some();
             let mut page = 1;
             while page <= query::MAX_PAGES {
+                // The page's PRs are turned into snapshots one at a time after it is read:
+                // each records when this read started, which its data is at least as new as.
+                let started = self.clock.now();
                 let read = self
                     .read_prs(
                         &r,
@@ -498,6 +501,7 @@ impl Forge for GithubForge {
                         .snapshot(&r, repo, pr, default_branch.as_deref(), k)
                         .await?;
                     snap.main = main.clone();
+                    snap.read_started_at = Some(started);
                     snapshots.push(snap);
                 }
                 if !page_info.has_next_page {
@@ -543,6 +547,7 @@ impl Forge for GithubForge {
         known: Option<&KnownHead>,
     ) -> Result<Option<PrSnapshot>, ObserveError> {
         let r = Self::repo_ref(repo)?;
+        let started = self.clock.now();
         let data: query::OneData = self
             .read_prs(
                 &r,
@@ -564,6 +569,7 @@ impl Forge for GithubForge {
                     .snapshot(&r, repo, pr, default_branch.as_deref(), known)
                     .await?;
                 snap.main = main;
+                snap.read_started_at = Some(started);
                 Ok(Some(snap))
             }
         }

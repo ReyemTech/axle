@@ -135,7 +135,7 @@ a skip. The details of when each acts are in
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` | note and a wake, once per head |
 | `dequeue_note` | the open PR was removed from its merge queue (at its current head, within 24 hours) while the task is `claimed` or `delivering` | note with GitHub's reason and a wake, once per removal |
-| `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or got new findings after completion | complete the task, or send it back to `claimed` |
+| `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or a delivering task's PR has unresolved review threads (opened before or after completion) | complete the task, or send it back to `claimed` |
 | `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |

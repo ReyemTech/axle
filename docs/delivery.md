@@ -782,11 +782,21 @@ the engine finishes work its agent left `claimed`:
   branch is completed (into `delivering` at Merged, or `done` at the last stage), with
   "Auto-completed: PR merged", whatever the review said: the merge is the owner's decision.
   A task whose PRs were all closed unmerged never reaches Merged.
-- **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) gets a review thread
-  after the completion that is unresolved and still on the diff goes back to `claimed` for
-  its owner (a fresh lease), with a high-importance note "Back to claimed: new review
-  findings on PR #12", a `reopened` event, and the usual review wake. Threads already open
-  when the task was completed never send it back, and a merge never does.
+- **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) has
+  a review thread that is unresolved and still on the diff goes back to `claimed` for its owner (a fresh lease), with a
+  high-importance note, a `reopened` event, and the usual review wake. This holds whether
+  the thread was opened after the completion ("Back to claimed: new review findings on PR
+  #12") or was already open when the agent completed the task itself with `task_complete`,
+  which does not run the clean check ("Back to claimed: unresolved review threads on PR
+  #12"). A thread that was already open counts once GitHub was read after the
+  completion, so a thread resolved just before completing does not send the task back on
+  a stale read. A PR with more review threads than Axle reads does not go back for that
+  alone, only for an unresolved thread among those read (auto-complete still refuses it). The note names each thread (`path:line` and its
+  link, up to 10). It happens once per completion, head and set of open threads, so
+  passes over the same state do not send it back twice; completing the task again while
+  threads are still open sends it back again, so a task never sits in `delivering` (or
+  shows "Ready to merge") with an open
+  thread. A merge never sends a task back.
 
 **Parents with live subtasks are skipped.** A task with any subtask that is not `done` or
 `cancelled` (a `delivering` subtask counts as live) is completed by neither a clean PR nor a

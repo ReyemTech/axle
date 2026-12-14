@@ -370,6 +370,7 @@ pub(crate) fn to_snapshot(
         threads,
         conversation,
         taken_at,
+        read_started_at: None,
         observed_with: label.to_string(),
         delivery: None,
         landing: None,

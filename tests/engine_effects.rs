@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
-use axle::delivery::engine::decide::{Action, ActionKind, RuleId};
+use axle::delivery::engine::decide::{Action, ActionKind, ReopenFindings, RuleId};
 use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, ServicePerformer};
 use axle::delivery::engine::registry::ActionHandlers;
@@ -440,11 +440,29 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
     let (t, pr) = (f.task().await, f.pr().await);
     let e = f
         .delivery
-        .engine_reopen(&t, &pr, "aaaaaaaa1", 2)
+        .engine_reopen(&t, &pr, "aaaaaaaa1", &ReopenFindings::after_completion(2))
         .await
         .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     assert_eq!(f.task().await.status, TaskStatus::Claimed);
+    // A reopen decided on an earlier completion does not undo a later one: the agent may
+    // have resolved the threads before completing again.
+    f.clock.advance(Duration::minutes(5));
+    let t = f.task().await;
+    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    assert!(matches!(e, Effect::Done(_)), "{e:?}");
+    let (t, pr) = (f.task().await, f.pr().await);
+    let stale = ReopenFindings {
+        completed_at: Some(T0),
+        ..ReopenFindings::after_completion(1)
+    };
+    let e = f
+        .delivery
+        .engine_reopen(&t, &pr, "aaaaaaaa1", &stale)
+        .await
+        .unwrap();
+    assert!(matches!(e, Effect::Already(_)), "{e:?}");
+    assert_eq!(f.task().await.status, TaskStatus::Delivering);
 });
 
 store_matrix!(engine_effect_stages, |store: Arc<dyn Store>| async move {
@@ -1651,3 +1669,128 @@ mod stacks {
         }
     );
 }
+
+/// `snap` with an unresolved thread `id` on `src/app.rs:line`, opened at `at`.
+fn with_thread(mut snap: PrSnapshot, id: &str, line: i64, at: OffsetDateTime) -> PrSnapshot {
+    use axle::delivery::engine::model::{Comment, Person, Thread};
+    snap.threads.items.push(Thread {
+        last: None,
+        number: None,
+        repliers: Vec::new(),
+        resolved: false,
+        outdated: false,
+        path: Some("src/app.rs".into()),
+        line: Some(line),
+        first: Some(Comment {
+            id: id.into(),
+            author: Some(Person {
+                login: "rev".into(),
+                bot: false,
+            }),
+            body: "fix this".into(),
+            created_at: at,
+            url: Some(format!("{URL}#discussion_{id}")),
+        }),
+    });
+    snap
+}
+
+/// The task's Axle notes whose subject is `subject`, bodies only.
+async fn note_bodies(f: &Fx, subject: &str) -> Vec<String> {
+    f.store
+        .task_thread(f.task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == MessageKind::System && m.subject.as_deref() == Some(subject))
+        .map(|m| m.body)
+        .collect()
+}
+
+/// Stores `snap` as GitHub's read of PR #9 taken now.
+async fn store_read(f: &Fx, snap: &PrSnapshot) {
+    let mut snap = snap.clone();
+    snap.taken_at = f.clock.now();
+    store_snapshot(f, &snap).await;
+}
+
+store_matrix!(
+    engine_reopens_a_task_completed_with_threads_already_open,
+    |store: Arc<dyn Store>| async move {
+        // axl-02087c0b: the agent completed the task itself while PR #9 still had an
+        // unresolved thread (its own `task_complete` never ran the clean check). The live
+        // pass sends it back to claimed, naming the thread, once per completion and state.
+        let f = fx(store).await;
+        let pass = live_pass(&f);
+        let open = with_thread(clean_at("aaaaaaaa1"), "t1", 12, T0 - Duration::minutes(10));
+        store_read(&f, &open).await;
+        let at = [("acme/web", 9, "aaaaaaaa1")];
+        let t = f.task().await;
+        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        assert!(matches!(e, Effect::Done(_)), "{e:?}");
+        assert_eq!(f.task().await.status, TaskStatus::Delivering);
+        f.clock.advance(Duration::minutes(1));
+        // A read from before the completion may be stale: nothing reopens on it.
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Delivering, "stale read");
+        // GitHub read again after the completion, the thread still open.
+        store_read(&f, &open).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Claimed, "reopened");
+        let notes = note_bodies(&f, "Back to claimed: unresolved review threads on PR #9").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("completed while PR #9"),
+            "the note says the thread predates the completion: {}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains(&format!("`src/app.rs:12` ({URL}#discussion_t1)")),
+            "the note names the thread: {}",
+            notes[0]
+        );
+
+        // Passes over the same state do not reopen twice: the agent completes again with
+        // the thread still open; one more reopen for this completion, and only one.
+        f.clock.advance(Duration::minutes(1));
+        let t = f.task().await;
+        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        assert!(matches!(e, Effect::Done(_)), "{e:?}");
+        f.clock.advance(Duration::minutes(1));
+        store_read(&f, &open).await;
+        pass.run().await;
+        assert_eq!(
+            f.task().await.status,
+            TaskStatus::Claimed,
+            "a new completion"
+        );
+        f.clock.advance(Duration::minutes(1));
+        pass.run().await;
+        assert_eq!(
+            note_bodies(&f, "Back to claimed: unresolved review threads on PR #9")
+                .await
+                .len(),
+            2
+        );
+
+        // The thread resolved, the task completed and Delivering stays put.
+        f.clock.advance(Duration::minutes(1));
+        let t = f.task().await;
+        f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let mut resolved = open.clone();
+        resolved.threads.items[0].resolved = true;
+        f.clock.advance(Duration::minutes(1));
+        store_read(&f, &resolved).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Delivering, "clean");
+        let open = resolved;
+
+        // A thread opened after this completion is a new state: back to claimed again.
+        f.clock.advance(Duration::minutes(1));
+        let newer = with_thread(open, "t2", 20, f.clock.now());
+        f.clock.advance(Duration::minutes(1));
+        store_read(&f, &newer).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Claimed, "new thread");
+    }
+);
