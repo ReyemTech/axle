@@ -28,6 +28,20 @@ struct SpanDef {
     id: &'static str,
 }
 
+/// How long the page waits for each live database read. During an outage the reads give up
+/// quickly and the page still shows its in-memory readings.
+const DB_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `fut`, or an error once [`DB_READ_TIMEOUT`] has passed.
+async fn bounded<T, E: std::fmt::Display>(
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(DB_READ_TIMEOUT, fut).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err("timed out".to_string()),
+    }
+}
+
 const SPANS: [SpanDef; 2] = [
     SpanDef {
         minutes: 15,
@@ -150,12 +164,19 @@ pub(super) async fn health_page(
     let now = health.now();
     let windows: Vec<WindowSummary> = SPANS.iter().map(|d| health.summary(d.minutes)).collect();
 
-    // Live reads: a failing database must not take the page down with it.
-    let db = state.store.db_stats(true).await;
-    let counts = state
-        .store
-        .metrics_counts(now, now - state.config.presence_stale)
-        .await;
+    // Live reads: a failing database must not take the page down with it, nor hold it up.
+    // The pool's counts come from the pool itself, without a connection; the reads that need
+    // one run together, each bounded by `DB_READ_TIMEOUT`.
+    let db = state.store.db_stats(false).await;
+    let (table_rows, counts, shell) = tokio::join!(
+        bounded(state.store.db_stats(true)),
+        bounded(
+            state
+                .store
+                .metrics_counts(now, now - state.config.presence_stale)
+        ),
+        bounded(Shell::load(&state, &session, Nav::Settings)),
+    );
     let unavailable = || "unavailable".to_string();
 
     let mut pool = Vec::new();
@@ -209,7 +230,7 @@ pub(super) async fn health_page(
         ),
     ];
 
-    let tables = match db.as_ref().ok().and_then(|s| s.table_rows.as_ref()) {
+    let tables = match table_rows.as_ref().ok().and_then(|s| s.table_rows.as_ref()) {
         Some(rows) => rows.iter().fold(
             DataTable::new(
                 "Rows in growing tables",
@@ -298,7 +319,7 @@ pub(super) async fn health_page(
 
     html(&HealthPage {
         // The page reads memory; it still renders when the top bar's counts cannot be read.
-        shell: match Shell::load(&state, &session, Nav::Settings).await {
+        shell: match shell {
             Ok(shell) => shell,
             Err(e) => {
                 eprintln!("axl: health page: top bar counts unavailable: {e}");

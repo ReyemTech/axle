@@ -407,6 +407,10 @@ each restart and cover at most the last hour.
   store calls, pool wait and checkouts, and the slowest store methods (`method ×calls time`).
 - **Table rows:** the tables that grow with use (as `axl_table_rows`).
 
+Readings that need the database (live sessions, table rows, the top bar's counts) wait at
+most 2 seconds each and read `unavailable` when the database cannot answer in time; the
+rest of the page comes from memory and still renders during a database outage.
+
 The page does not refresh by itself; **Refresh** reloads it. Under `axl serve` whoever can
 sign in to the web UI is the server's owner and so its instance admin. A program that embeds
 Axle and serves tenants from one process takes the page away from their sessions
