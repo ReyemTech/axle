@@ -61,8 +61,21 @@
 //!    coordinator is an agent: the question is posted again to the human with the same quick
 //!    replies (a Needs you card), once (`escalated_at` on the mark).
 //!
-//! With `delivery.register_stacks` off it skips; a draft PR (or a draft sibling, before the
-//! ask) is skipped. The rule is pure: everything it reads is in [`StackOrderContext`], which
+//! **Drafts.** A draft cannot merge first, so it goes above every ready (non-draft) sibling:
+//! the question offers only the ready siblings as quick replies (and recommends among
+//! them). With exactly one ready sibling, nothing is asked: the ordering task is created
+//! with the engine's own decision posted as its answer, "#N at the bottom (decided by Axle:
+//! the others are drafts)" ([`DECIDED_NOTE`], which [`answer`] reads although the engine
+//! wrote it; a later "#N at the bottom" post still replaces it, under the same lock), and
+//! the order is carried out as for an answer. Every sibling a draft: nothing is asked. Two
+//! or more drafts end up sharing the bottom PR's branch and are ordered by a later round.
+//! A draft's own pass skips ("PR is a draft") until a round holding it is open; from then
+//! on it carries out its part (rebase, retarget) like any upper PR. With a draft upper, or a
+//! draft bottom the owner chose with "#N at the bottom" (the choice is honoured), the
+//! retarget alone completes the round: `stack_register` stacks it once it is ready. A draft
+//! that becomes ready mid-round changes nothing: it stays an upper PR of the order in effect.
+//!
+//! With `delivery.register_stacks` off it skips. The rule is pure: everything it reads is in [`StackOrderContext`], which
 //! the rule pass fills (`RulePass::stack_order`).
 
 use time::OffsetDateTime;
@@ -108,6 +121,10 @@ pub const MARK_CLOSING: &str = "closing";
 /// The start of the note that refuses a changed bottom while the earlier order is partly
 /// carried out; the rule reads it back, so it is posted once per answer.
 pub const LOCKED_NOTE: &str = "The stack order is already being carried out";
+/// What marks the engine's own decision in the ordering task's thread: posted (as
+/// [`decided_answer`]) when exactly one sibling is not a draft, and read back as the answer
+/// although the engine wrote it.
+pub const DECIDED_NOTE: &str = "(decided by Axle: the others are drafts)";
 /// The quick replies a question carries at most (the UI's limit); any sibling can still be
 /// named in a post.
 pub const MAX_OPTIONS: usize = 4;
@@ -153,6 +170,14 @@ pub fn options(prs: &[i64]) -> Vec<String> {
         .take(MAX_OPTIONS)
         .map(|n| format!("#{n} at the bottom"))
         .collect()
+}
+
+/// The engine's own answer when `lower` is the one sibling that is not a draft.
+pub fn decided_answer(lower: i64) -> String {
+    format!(
+        "#{lower} at the bottom {DECIDED_NOTE}. A draft cannot merge first, so it goes above \
+         every ready PR. Post \"#N at the bottom\" in this thread to change it."
+    )
 }
 
 fn list(prs: &[i64]) -> String {
@@ -339,14 +364,18 @@ pub fn bottom_of(text: &str, prs: &[i64]) -> Option<i64> {
 }
 
 /// The decision in the ordering task's thread: the newest post that is not the engine's own
-/// and names exactly one sibling as "#N at the bottom".
+/// (except the engine's decision, [`DECIDED_NOTE`]) and names exactly one sibling as "#N at
+/// the bottom".
 pub fn answer(thread: &[ThreadPost], prs: &[i64]) -> Option<i64> {
     answer_post(thread, prs).map(|(n, _)| n)
 }
 
 /// `answer` with the time of the post that gave it.
 fn answer_post(thread: &[ThreadPost], prs: &[i64]) -> Option<(i64, OffsetDateTime)> {
-    let mut posts: Vec<&ThreadPost> = thread.iter().filter(|p| !p.engine).collect();
+    let mut posts: Vec<&ThreadPost> = thread
+        .iter()
+        .filter(|p| !p.engine || p.body.contains(DECIDED_NOTE))
+        .collect();
     // The thread is in posting order; a stable sort by time keeps that order for ties.
     posts.sort_by_key(|p| p.at);
     posts
@@ -389,12 +418,29 @@ pub fn clean(s: &PrSnapshot) -> bool {
     s.checks.rollup == CheckRollup::Passing && findings_note::items(s).is_empty()
 }
 
-/// The recommended lower PR: the lowest-numbered clean one, else the lowest number.
-pub fn recommend(members: &[SetMember]) -> i64 {
+/// Whether the member is read and a draft.
+fn is_draft(m: &SetMember) -> bool {
+    m.snapshot.as_ref().is_some_and(|s| s.change.draft)
+}
+
+/// The siblings that can go at the bottom: those that are not drafts (a draft cannot merge
+/// first), lowest number first.
+pub fn choices(members: &[SetMember]) -> Vec<i64> {
     members
         .iter()
+        .filter(|m| !is_draft(m))
+        .map(|m| m.number)
+        .collect()
+}
+
+/// The recommended lower PR among those that are not drafts: the lowest-numbered clean one,
+/// else the lowest number.
+pub fn recommend(members: &[SetMember]) -> i64 {
+    let ready: Vec<&SetMember> = members.iter().filter(|m| !is_draft(m)).collect();
+    ready
+        .iter()
         .find(|m| m.snapshot.as_ref().is_some_and(clean))
-        .or(members.first())
+        .or(ready.first())
         .map_or(0, |m| m.number)
 }
 
@@ -458,6 +504,34 @@ pub fn facts(set: &SiblingSet, recommended: i64) -> String {
             overlap.join(", ")
         ));
     }
+    let drafts: Vec<i64> = set
+        .members
+        .iter()
+        .filter(|m| is_draft(m))
+        .map(|m| m.number)
+        .collect();
+    let ready = choices(&set.members);
+    if !drafts.is_empty() {
+        out.push_str(&format!(
+            "\n{} {} a draft, which cannot merge first, so {} above the ready PR{}.\n",
+            hashes(&drafts),
+            if drafts.len() == 1 { "is" } else { "are" },
+            if drafts.len() == 1 {
+                "it goes"
+            } else {
+                "they go"
+            },
+            if ready.len() == 1 { "" } else { "s" },
+        ));
+    }
+    if let [only] = ready.as_slice() {
+        out.push_str(&format!(
+            "\nDecided by Axle: #{only} at the bottom, the only PR that is not a draft. Axle \
+             asks each other PR's owner to rebase it onto #{only} and retargets it there. To \
+             change it, post \"#N at the bottom\" in this task's thread."
+        ));
+        return out;
+    }
     let why = match set.member(recommended).and_then(|m| m.snapshot.as_ref()) {
         Some(s) if clean(s) => "green CI and no open review findings",
         _ => "no PR is clean, so the lowest number",
@@ -491,7 +565,8 @@ pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
 /// upper, GitHub shows it in an open stack right above `lower`. The retarget alone
 /// completes the round while another open PR outside the round also targets the parent's
 /// branch (a sibling joined mid-round: that stack cannot be registered, `stack_register`
-/// waits for the new set's order, and that round waits for this one), and without a write
+/// waits for the new set's order, and that round waits for this one), while any PR of the
+/// chain is a draft (`stack_register` skips a chain holding one), and without a write
 /// credential (the engine cannot register the stack itself; asking for that is
 /// `stack_register`'s own job, outside this round).
 fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
@@ -510,7 +585,11 @@ fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
             && x.change.target_branch == set.branch()
             && set.member(x.change.number).is_none()
     });
-    if joined || !ctx.can_write {
+    // `stack_register` does not stack a chain holding a draft: with a draft anywhere in the
+    // chosen chain (an upper, or a bottom the owner chose with "#N at the bottom"), the
+    // retarget alone completes the round, and the stack is registered once it is ready.
+    let draft = lower.change.draft || uppers.iter().any(|m| is_draft(m));
+    if joined || !ctx.can_write || draft {
         return true;
     }
     match uppers.as_slice() {
@@ -560,7 +639,17 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: OffsetDateTime) -> Decision 
         return skip(reason);
     }
     let number = s.change.number;
-    if s.change.draft {
+    // A draft is never asked about, but once a round that holds it is open (the order was
+    // asked or decided from a ready sibling's pass), its own pass carries out its part: it
+    // goes on top.
+    let in_round = ctx.stack_order.sets.iter().any(|x| {
+        x.member(number).is_some()
+            && x.ask.as_ref().is_some_and(|a| {
+                a.status
+                    .is_some_and(|st| !matches!(st, TaskStatus::Done | TaskStatus::Cancelled))
+            })
+    });
+    if s.change.draft && !in_round {
         return skip("PR is a draft".into());
     }
     let mut first: Option<Decision> = None;
@@ -610,6 +699,10 @@ fn decide_set(
         list(&prs)
     );
     let Some(ask) = &set.ask else {
+        // Asked from a ready sibling's pass only.
+        if s.change.draft {
+            return skip("PR is a draft".into());
+        }
         // Asked only while the set stands as found: every sibling open, on the parent's
         // branch, and read.
         if set.parent.change.state != CrState::Open {
@@ -628,15 +721,32 @@ fn decide_set(
                     m.number
                 ));
             }
-            if ms.change.draft {
-                return skip(format!("sibling PR #{} is a draft", m.number));
-            }
         }
+        // Drafts go on top: only a sibling that is not a draft can be the bottom. This pass
+        // is a ready sibling's, so there is one at least; with exactly one, the engine picks
+        // it without asking. Drafts are ordered among themselves by a later round, when
+        // they share the bottom PR's branch.
+        let ready = choices(&set.members);
         // Under the parent PR's task, else this PR's own.
         let Some(parent_task) = set.parent_task.or(ctx.task.map(|t| t.task_id)) else {
             return skip(format!("parent PR #{p} is linked to no task"));
         };
         let recommended = recommend(&set.members);
+        let decided = match ready.as_slice() {
+            [only] if ready.len() < prs.len() => Some(*only),
+            _ => None,
+        };
+        // The engine decides alone only on fresh reads: a stale snapshot may still show a
+        // draft that has since been marked ready, which would make it a choice to ask about.
+        if decided.is_some()
+            && let Some(m) = set.members.iter().find(|m| m.stale)
+        {
+            return skip(format!(
+                "PR #{}'s snapshot is out of date: waiting for a fresh read before deciding \
+                 the order",
+                m.number
+            ));
+        }
         let to = match set.coordinator {
             Coordinator::Agent(a) => format!("coordinator agent {a}"),
             Coordinator::Human => "the human".to_string(),
@@ -645,12 +755,20 @@ fn decide_set(
             Some(prev) => format!("{set_key}:ask:after:{prev}"),
             None => format!("{set_key}:ask"),
         };
-        return act(
-            ask_key,
-            format!(
+        let reason = match decided {
+            Some(n) => format!(
+                "siblings {} on `{branch}`: #{n} at the bottom (decided by Axle: the others are \
+                 drafts)",
+                hashes(&prs)
+            ),
+            None => format!(
                 "siblings {} on `{branch}`: ask {to} which goes at the bottom",
                 hashes(&prs)
             ),
+        };
+        return act(
+            ask_key,
+            reason,
             ActionKind::AskStackOrder {
                 parent: p,
                 prs: prs.clone(),
@@ -658,6 +776,8 @@ fn decide_set(
                 parent_task,
                 coordinator: set.coordinator.agent(),
                 recommended,
+                choices: ready,
+                decided,
                 body: facts(set, recommended),
             },
         );
@@ -768,6 +888,12 @@ fn decide_set(
                     order_task: ask.task,
                     parent: p,
                     prs: prs.clone(),
+                    // The ready siblings as they are now (a draft marked ready since the
+                    // ask is offered too); every one a draft again: all of them.
+                    choices: match choices(&set.members) {
+                        c if c.is_empty() => prs.clone(),
+                        c => c,
+                    },
                 },
             );
         }
@@ -1071,11 +1197,14 @@ mod tests {
             parent_task,
             coordinator,
             recommended,
+            choices,
+            decided,
             body,
         } = &a.kind
         else {
             panic!("{a:?}");
         };
+        assert_eq!((choices.as_slice(), *decided), (&[8, 9][..], None));
         assert_eq!(
             (*parent, prs.as_slice(), branch.as_str()),
             (5, &[8, 9][..], "feat/b")
@@ -1170,7 +1299,8 @@ mod tests {
             ActionKind::EscalateStackOrder {
                 order_task: ORDER,
                 parent: 5,
-                prs: vec![8, 9]
+                prs: vec![8, 9],
+                choices: vec![8, 9],
             }
         );
         assert_eq!(
@@ -1381,18 +1511,219 @@ mod tests {
         let mut draft = member(&c, 8);
         draft.change.draft = true;
         assert_eq!(decide_with(&draft, &c, true).reason(), "PR is a draft");
-        let mut s = set(&[8, 9], Coordinator::Human, None);
-        s.members[1].snapshot.as_mut().unwrap().change.draft = true;
-        let c2 = with(s);
-        assert_eq!(
-            decide_with(&member(&c2, 8), &c2, true).reason(),
-            "sibling PR #9 is a draft"
-        );
         let lone = pr(7, "feat/7", "feat/b", None);
         assert!(matches!(
             decide_with(&lone, &c, true),
             Decision::Skip { .. }
         ));
+    }
+
+    /// `set`, with the members `drafts` marked drafts.
+    fn with_drafts(prs: &[i64], drafts: &[i64], ask: Option<OrderAsk>) -> StackOrderContext {
+        let mut s = set(prs, Coordinator::Agent(COORD), ask);
+        for m in &mut s.members {
+            if drafts.contains(&m.number) {
+                m.snapshot.as_mut().unwrap().change.draft = true;
+            }
+        }
+        with(s)
+    }
+
+    #[test]
+    fn one_ready_sibling_and_a_draft_is_decided_without_a_question() {
+        // #8 is a draft, #9 is ready: #9 goes at the bottom, nothing is asked.
+        let c = with_drafts(&[8, 9], &[8], None);
+        // The draft's own pass does not ask.
+        assert_eq!(
+            decide_with(&member(&c, 8), &c, true).reason(),
+            "PR is a draft"
+        );
+        let a = acted(decide_with(&member(&c, 9), &c, true));
+        let ActionKind::AskStackOrder {
+            prs,
+            choices,
+            decided,
+            recommended,
+            body,
+            ..
+        } = &a.kind
+        else {
+            panic!("{a:?}");
+        };
+        assert_eq!(prs.as_slice(), &[8, 9]);
+        assert_eq!(
+            (choices.as_slice(), *decided, *recommended),
+            (&[9][..], Some(9), 9)
+        );
+        assert!(body.contains("Decided by Axle: #9 at the bottom"), "{body}");
+        assert!(body.contains("#8 is a draft"), "{body}");
+        assert!(
+            a.reason
+                .contains("#9 at the bottom (decided by Axle: the others are drafts)"),
+            "{}",
+            a.reason
+        );
+        assert_eq!(
+            a.idempotency_key,
+            "stack_order:github.com/acme/web#5:8,9:ask"
+        );
+
+        // Once created, the engine's posted decision is the answer: the draft is the upper
+        // PR, so its own pass (no longer skipped) asks its owner to rebase it onto #9.
+        let decided = asked(Some(COORD), &[(true, &decided_answer(9))]);
+        assert_eq!(answer(&decided.thread, &[8, 9]), Some(9));
+        let c = with_drafts(&[8, 9], &[8], Some(decided));
+        let wake = acted(decide_with(&member(&c, 8), &c, true));
+        match wake.kind {
+            ActionKind::WakeStackOrder {
+                lower,
+                ref lower_branch,
+                ..
+            } => assert_eq!((lower, lower_branch.as_str()), (9, "feat/9")),
+            k => panic!("{k:?}"),
+        }
+        // No escalation: the round is answered.
+        let mut late = with_drafts(
+            &[8, 9],
+            &[8],
+            Some(asked(Some(COORD), &[(true, &decided_answer(9))])),
+        );
+        late.sets[0].ask.as_mut().unwrap().asked_at = NOW - time::Duration::hours(30);
+        assert!(!matches!(
+            decide_with(&member(&late, 9), &late, true),
+            Decision::Act(Action {
+                kind: ActionKind::EscalateStackOrder { .. },
+                ..
+            })
+        ));
+        // The bottom's own pass waits for the draft to move.
+        assert!(
+            decide_with(&member(&c, 9), &c, true)
+                .reason()
+                .contains("PR #9 is at the bottom"),
+        );
+
+        // The draft retargeted onto #9: the round is done although stack_register does not
+        // stack a draft.
+        let mut s = set(
+            &[8, 9],
+            Coordinator::Agent(COORD),
+            Some(asked(Some(COORD), &[(true, &decided_answer(9))])),
+        );
+        let d = s.members[0].snapshot.as_mut().unwrap();
+        d.change.draft = true;
+        d.change.target_branch = "feat/9".into();
+        let c = with(s);
+        assert!(matches!(
+            acted(decide_with(&member(&c, 9), &c, true)).kind,
+            ActionKind::CloseStackOrder { done: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_stale_sibling_snapshot_defers_the_engine_decision() {
+        // #8 reads as a draft, but its snapshot is stale: it may be ready by now.
+        let mut c = with_drafts(&[8, 9], &[8], None);
+        c.sets[0].members[0].stale = true;
+        assert!(
+            decide_with(&member(&c, 9), &c, true)
+                .reason()
+                .contains("PR #8's snapshot is out of date"),
+        );
+    }
+
+    #[test]
+    fn a_human_answer_replaces_the_engine_decision() {
+        let thread = asked(
+            Some(COORD),
+            &[(true, &decided_answer(9)), (false, "#8 at the bottom")],
+        );
+        assert_eq!(answer(&thread.thread, &[8, 9]), Some(8));
+        // Other engine posts never answer.
+        let other = asked(Some(COORD), &[(true, "#9 at the bottom")]);
+        assert_eq!(answer(&other.thread, &[8, 9]), None);
+    }
+
+    #[test]
+    fn a_draft_chosen_as_the_bottom_completes_once_the_ready_sibling_is_retargeted() {
+        // #8 is a draft; the owner overrides the engine's decision with "#8 at the bottom".
+        let ask = || {
+            asked(
+                Some(COORD),
+                &[(true, &decided_answer(9)), (false, "#8 at the bottom")],
+            )
+        };
+        assert_eq!(answer(&ask().thread, &[8, 9]), Some(8));
+        // The ready #9 retargeted onto the draft's branch: stack_register skips a chain
+        // holding a draft, so the retarget alone completes the round (with a write
+        // credential too).
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask()));
+        s.members[0].snapshot.as_mut().unwrap().change.draft = true;
+        s.members[1].snapshot.as_mut().unwrap().change.target_branch = "feat/8".into();
+        let c = with(s);
+        for n in [8, 9] {
+            assert!(
+                matches!(
+                    acted(decide_with(&member(&c, n), &c, true)).kind,
+                    ActionKind::CloseStackOrder { done: true, .. }
+                ),
+                "PR #{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_ready_siblings_and_a_draft_ask_about_the_two() {
+        let c = with_drafts(&[7, 8, 9], &[7], None);
+        let a = acted(decide_with(&member(&c, 8), &c, true));
+        let ActionKind::AskStackOrder {
+            prs,
+            choices,
+            decided,
+            recommended,
+            body,
+            ..
+        } = &a.kind
+        else {
+            panic!("{a:?}");
+        };
+        assert_eq!(prs.as_slice(), &[7, 8, 9]);
+        assert_eq!(
+            (choices.as_slice(), *decided, *recommended),
+            (&[8, 9][..], None, 8)
+        );
+        assert_eq!(options(choices), ["#8 at the bottom", "#9 at the bottom"]);
+        assert!(body.contains("#7 is a draft"), "{body}");
+        assert!(body.contains("Recommendation: #8 at the bottom"), "{body}");
+        assert!(a.reason.contains("ask coordinator agent"), "{}", a.reason);
+        // Unanswered past the stall: the human is offered the same two, not the draft.
+        let mut late = asked(Some(COORD), &[]);
+        late.asked_at = NOW - time::Duration::hours(7);
+        let c = with_drafts(&[7, 8, 9], &[7], Some(late));
+        match acted(decide_with(&member(&c, 8), &c, true)).kind {
+            ActionKind::EscalateStackOrder { prs, choices, .. } => {
+                assert_eq!((prs, choices), (vec![7, 8, 9], vec![8, 9]));
+            }
+            k => panic!("{k:?}"),
+        }
+        // A draft that becomes ready mid-round stays an upper PR of the order in effect.
+        let ask = asked(Some(COORD), &[(false, "#9 at the bottom")]);
+        let c = with_drafts(&[7, 8, 9], &[], Some(ask));
+        match acted(decide_with(&member(&c, 7), &c, true)).kind {
+            ActionKind::WakeStackOrder { lower, .. } => assert_eq!(lower, 9),
+            k => panic!("{k:?}"),
+        }
+    }
+
+    #[test]
+    fn every_sibling_a_draft_skips() {
+        let c = with_drafts(&[8, 9], &[8, 9], None);
+        for n in [8, 9] {
+            assert_eq!(
+                decide_with(&member(&c, n), &c, true).reason(),
+                "PR is a draft"
+            );
+        }
     }
 
     fn commit(sha: &str) -> Commit {

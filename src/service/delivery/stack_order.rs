@@ -14,8 +14,9 @@ use uuid::Uuid;
 use super::engine_effects::Effect;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::stack_order::{
-    Coordinator, LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING, MARK_COORDINATOR,
-    MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, MEMBER_HEAD, mark_rule, options, title,
+    Coordinator, DECIDED_NOTE, LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING,
+    MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, MEMBER_HEAD, decided_answer,
+    mark_rule, options, title,
 };
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
@@ -36,6 +37,11 @@ pub struct OrderAsk<'a> {
     pub parent_task: Uuid,
     pub coordinator: Option<Uuid>,
     pub recommended: i64,
+    /// The siblings the question offers (those that are not drafts).
+    pub choices: &'a [i64],
+    /// The one sibling that is not a draft, put at the bottom by the engine: the decision
+    /// is posted as the answer instead of the question.
+    pub decided: Option<i64>,
     pub body: &'a str,
 }
 
@@ -167,6 +173,34 @@ impl DeliveryService {
         Ok(m)
     }
 
+    /// Posts the engine's own decision in the ordering task `task`'s thread (no quick
+    /// replies, normal importance: nothing is asked).
+    async fn order_answer(
+        &self,
+        task: &Task,
+        to: Address,
+        subject: String,
+        body: String,
+    ) -> Result<Message, DeliveryError> {
+        let m = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to,
+            subject: Some(subject),
+            body,
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let m = self.store.insert_message(&m, None).await?;
+        self.notifier().message_created(&m).await;
+        Ok(m)
+    }
+
     /// Wakes `agent` about stack ordering (fail-open: a failed wake is logged).
     async fn order_wake(&self, agent: Uuid) {
         if let Some(wake) = &self.wake
@@ -277,6 +311,7 @@ impl DeliveryService {
                 break;
             }
         }
+        let reused = existing.is_some();
         let order = match existing {
             Some(t) => t,
             None => {
@@ -337,16 +372,36 @@ impl DeliveryService {
         let to = ask
             .coordinator
             .map_or(Address::Human, |a| Address::Agent(a.into()));
-        self.order_question(
-            &order,
-            to,
-            subject.clone(),
-            question(ask.prs, ask.branch, Some(ask.recommended)),
-            ask.prs,
-        )
-        .await?;
-        if let Some(agent) = ask.coordinator {
-            self.order_wake(agent).await;
+        match ask.decided {
+            // The engine's own decision, posted as the answer (`stack_order::answer` reads
+            // it): no question, no quick replies, nobody woken. The order is carried out
+            // next, and a later "#N at the bottom" post still replaces it.
+            Some(lower) => {
+                // A lost attempt that posted the decision already: not posted again, or it
+                // would replace a human's "#N at the bottom" posted since.
+                let posted =
+                    reused
+                        && self.store.task_thread(order.id).await?.iter().any(|m| {
+                            m.kind == MessageKind::System && m.body.contains(DECIDED_NOTE)
+                        });
+                if !posted {
+                    self.order_answer(&order, to, subject.clone(), decided_answer(lower))
+                        .await?;
+                }
+            }
+            None => {
+                self.order_question(
+                    &order,
+                    to,
+                    subject.clone(),
+                    question(ask.choices, ask.branch, Some(ask.recommended)),
+                    ask.choices,
+                )
+                .await?;
+                if let Some(agent) = ask.coordinator {
+                    self.order_wake(agent).await;
+                }
+            }
         }
         let detail = serde_json::json!({
             MARK_TASK: order.id.to_string(),
@@ -615,14 +670,16 @@ impl DeliveryService {
         Ok(Effect::Done(format!("posted \"{subject}\"")))
     }
 
-    /// Escalates the unanswered ordering question to the human (a Needs you card with the
-    /// same quick replies), once: `escalated_at` on the mark.
+    /// Escalates the unanswered ordering question to the human (a Needs you card with one
+    /// quick reply per sibling in `choices`, those that are not drafts), once:
+    /// `escalated_at` on the mark.
     pub async fn engine_stack_order_escalate(
         &self,
         key: &PrKey,
         order_task: Uuid,
         parent: i64,
         prs: &[i64],
+        choices: &[i64],
     ) -> Result<Effect, DeliveryError> {
         let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
         let Some(mark) = mark else {
@@ -644,9 +701,9 @@ impl DeliveryService {
             .map_or(String::new(), |(_, b)| b.to_string());
         let body = format!(
             "The coordinator has not answered within `needs_you.escalate_after_hours`. {}",
-            question(prs, &branch, None)
+            question(choices, &branch, None)
         );
-        self.order_question(&order, Address::Human, order.title.clone(), body, prs)
+        self.order_question(&order, Address::Human, order.title.clone(), body, choices)
             .await?;
         let now = self.clock.now();
         let mut detail = mark.detail.clone();

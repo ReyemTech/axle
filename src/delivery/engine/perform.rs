@@ -532,6 +532,8 @@ impl ServicePerformer {
                 parent_task,
                 coordinator,
                 recommended,
+                choices,
+                decided,
                 body,
             } => {
                 let tasks = match self.tasks() {
@@ -545,6 +547,8 @@ impl ServicePerformer {
                     parent_task: *parent_task,
                     coordinator: *coordinator,
                     recommended: *recommended,
+                    choices,
+                    decided: *decided,
                     body,
                 };
                 d.engine_stack_order_ask(tasks, t.key, ask).await?
@@ -608,8 +612,9 @@ impl ServicePerformer {
                 order_task,
                 parent,
                 prs,
+                choices,
             } => {
-                d.engine_stack_order_escalate(t.key, *order_task, *parent, prs)
+                d.engine_stack_order_escalate(t.key, *order_task, *parent, prs, choices)
                     .await?
             }
             ActionKind::CloseStackOrder {

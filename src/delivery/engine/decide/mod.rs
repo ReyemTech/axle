@@ -199,7 +199,9 @@ pub enum ActionKind {
     /// Ask `coordinator` (an agent; `None`: the human) which of the sibling PRs `prs` (on
     /// parent PR `parent`'s branch `branch`) goes at the bottom: an ordering subtask of
     /// `parent_task` holding `body` (the facts), the question with one quick reply per
-    /// sibling, and the ordering mark on the parent PR (`stack_order`).
+    /// sibling in `choices` (the siblings that are not drafts), and the ordering mark on the
+    /// parent PR (`stack_order`). `decided`: the one sibling that is not a draft, put at the
+    /// bottom by the engine itself: no question, the decision is posted as the answer.
     AskStackOrder {
         parent: i64,
         prs: Vec<i64>,
@@ -207,6 +209,8 @@ pub enum ActionKind {
         parent_task: Uuid,
         coordinator: Option<Uuid>,
         recommended: i64,
+        choices: Vec<i64>,
+        decided: Option<i64>,
         body: String,
     },
     /// A note in the upper PR's task and a wake: rebase `upper_branch` from `parent_branch`
@@ -247,11 +251,13 @@ pub enum ActionKind {
         moved: Vec<i64>,
         coordinator: Option<Uuid>,
     },
-    /// The unanswered ordering question of `order_task` goes to the human (Needs you).
+    /// The unanswered ordering question of `order_task` goes to the human (Needs you), with
+    /// one quick reply per sibling in `choices` (those that are not drafts).
     EscalateStackOrder {
         order_task: Uuid,
         parent: i64,
         prs: Vec<i64>,
+        choices: Vec<i64>,
     },
     /// Close the ordering task `order_task`: done (the order is in place) or cancelled (the
     /// sibling set broke). A task change, not about an open PR: it is sent from a merged or
@@ -527,6 +533,8 @@ impl ActionKind {
                 parent_task,
                 coordinator,
                 recommended,
+                choices,
+                decided,
                 ..
             } => json!({
                 "parent": parent,
@@ -535,6 +543,8 @@ impl ActionKind {
                 "parent_task": parent_task,
                 "coordinator": coordinator,
                 "recommended": recommended,
+                "choices": choices,
+                "decided": decided,
             }),
             Self::WakeStackOrder {
                 lower,
@@ -584,7 +594,13 @@ impl ActionKind {
                 order_task,
                 parent,
                 prs,
-            } => json!({ "order_task": order_task, "parent": parent, "prs": prs }),
+                choices,
+            } => json!({
+                "order_task": order_task,
+                "parent": parent,
+                "prs": prs,
+                "choices": choices,
+            }),
             Self::CloseStackOrder {
                 order_task,
                 parent,
