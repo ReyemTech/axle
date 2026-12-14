@@ -117,7 +117,8 @@ leave it off and add a scrape job for `<release>-axle-metrics.<namespace>.svc:94
 
 `metrics.prometheusRule.enabled` renders a `PrometheusRule` with the alerts below, in one
 group named `axle`. It needs `metrics.enabled` (the render fails otherwise) but not the
-ServiceMonitor.
+ServiceMonitor. Each alert can be turned off on its own; with all of them off and no
+`additionalRules`, no PrometheusRule is rendered.
 
 | Alert | Fires when | Default for | Severity |
 |---|---|---|---|

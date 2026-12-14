@@ -2,8 +2,11 @@
 {{- if and $pr.enabled (not .Values.metrics.enabled) }}
 {{- fail "metrics.prometheusRule.enabled needs metrics.enabled=true: the alerts read the metrics port, which only exists when metrics are on" }}
 {{- end }}
-{{- if and $pr.enabled .Values.metrics.enabled }}
 {{- $r := $pr.rules }}
+{{- /* With every alert off and no additionalRules there is nothing to render: an empty
+`rules` list would fail the CRD's validation. */}}
+{{- $any := or $r.slowRoute.enabled $r.dbPoolSaturated.enabled $r.backgroundJobFailing.enabled $r.outboxRelayFailing.enabled $r.down.enabled (not (empty $pr.additionalRules)) }}
+{{- if and $pr.enabled .Values.metrics.enabled $any }}
 {{- $sel := $pr.selector | default (printf "job=%q,namespace=%q" (include "axle.metricsServiceName" .) .Release.Namespace) }}
 {{- $runbook := $pr.runbookBaseUrl | trimSuffix "/" }}
 apiVersion: monitoring.coreos.com/v1

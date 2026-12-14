@@ -377,6 +377,14 @@ expect "$(rule AxleDown --set $P.alertLabels.team=platform | yq '.labels.team + 
 expect "$(doc PrometheusRule -f "$M" --set $P.rules.slowRoute.enabled=false --set $P.rules.down.enabled=false \
   | yq '[.spec.groups[0].rules[].alert] | join(",")')" AxleDbPoolSaturated,AxleBackgroundJobFailing,AxleOutboxRelayFailing \
   "alerts turned off one by one"
+all_off="--set $P.rules.slowRoute.enabled=false --set $P.rules.dbPoolSaturated.enabled=false
+  --set $P.rules.backgroundJobFailing.enabled=false --set $P.rules.outboxRelayFailing.enabled=false
+  --set $P.rules.down.enabled=false"
+# shellcheck disable=SC2086
+expect "$(count PrometheusRule -f "$M" $all_off)" 0 "no PrometheusRule with every alert off"
+# shellcheck disable=SC2086
+expect "$(doc PrometheusRule -f "$M" $all_off --set "$P.additionalRules[0].alert=Extra" --set "$P.additionalRules[0].expr=vector(1)" \
+  | yq '[.spec.groups[0].rules[].alert] | join(",")')" Extra "only additionalRules with every alert off"
 expect "$(doc PrometheusRule -f "$M" --set "$P.additionalRules[0].alert=Extra" --set "$P.additionalRules[0].expr=vector(1)" \
   | yq '.spec.groups[0].rules[-1].alert')" Extra "additionalRules appended"
 expect "$(doc PrometheusRule -f "$M" -n axle --set $P.namespace=monitoring | yq '.metadata.namespace')" monitoring \
