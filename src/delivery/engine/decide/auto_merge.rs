@@ -1167,6 +1167,8 @@ mod tests {
                 at: AT,
                 reason: Some("CI_FAILURE".into()),
                 head_sha: Some(head(7)),
+                failed_jobs: vec![],
+                failed_test: None,
             }),
         });
         fails(
@@ -1957,6 +1959,8 @@ mod tests {
                 at: AT,
                 reason: None,
                 head_sha: Some(head(1)),
+                failed_jobs: vec![],
+                failed_test: None,
             }),
         });
         // A removal that was not Axle's: held.

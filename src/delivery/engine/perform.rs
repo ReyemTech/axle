@@ -453,9 +453,25 @@ impl ServicePerformer {
                 };
                 d.engine_deploy(task, deployment, environment, &sha).await?
             }
-            ActionKind::NoteDequeued { reason, at } => {
-                d.engine_dequeue_note(task, pr, head, reason.as_deref(), *at, since)
-                    .await?
+            ActionKind::NoteDequeued {
+                reason,
+                at,
+                failed_lower_pr,
+                failed_jobs,
+                failed_test,
+            } => {
+                d.engine_dequeue_note(
+                    task,
+                    pr,
+                    head,
+                    reason.as_deref(),
+                    *at,
+                    *failed_lower_pr,
+                    failed_jobs,
+                    failed_test.as_deref(),
+                    since,
+                )
+                .await?
             }
             ActionKind::HoldCiMainRed {
                 branch,

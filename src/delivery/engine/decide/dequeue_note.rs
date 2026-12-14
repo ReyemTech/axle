@@ -8,7 +8,8 @@
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, open_skip, pr_label, short};
 use crate::delivery::engine::model::PrSnapshot;
 use crate::domain::TaskStatus;
-use crate::store::EngineMark;
+use crate::mcp::defuse;
+use crate::store::{EngineMark, cap_chars};
 
 /// How old a removal may be and still be noted.
 pub const DEQUEUE_NOTE_WINDOW: time::Duration = time::Duration::hours(24);
@@ -28,6 +29,47 @@ pub fn reason_words(reason: Option<&str>) -> String {
         }
         Some(r) => r.to_string(),
     }
+}
+
+/// The lower PR whose failed merge-group run made GitHub invalidate a stacked follower.
+/// Only attribute a known stack-invalidation reason, and only to a lower member whose latest
+/// removal explicitly says checks failed.
+fn failed_lower_pr(s: &PrSnapshot, ctx: &RuleContext, reason: Option<&str>) -> Option<i64> {
+    let reason = reason?.trim().to_ascii_uppercase();
+    if reason != "STACK_INVALIDATED" {
+        return None;
+    }
+    let failed = |snapshot: &PrSnapshot| {
+        let reason = snapshot
+            .dequeued()?
+            .reason
+            .as_deref()?
+            .trim()
+            .to_ascii_uppercase();
+        matches!(reason.as_str(), "FAILED_CHECKS" | "CI_FAILURE")
+    };
+    if let Some(current) = ctx.stack.iter().position(|member| member.is(s))
+        && let Some(lower) = ctx.stack[..current]
+            .iter()
+            .rev()
+            .find(|member| member.snapshot.as_ref().is_some_and(failed))
+    {
+        return Some(lower.number);
+    }
+    let membership = s.stack.as_ref()?.membership.as_ref()?;
+    let current = membership
+        .members
+        .iter()
+        .position(|n| *n == s.change.number)?;
+    membership.members[..current]
+        .iter()
+        .rev()
+        .find_map(|number| {
+            ctx.stack_members
+                .iter()
+                .find(|member| member.change.number == *number && failed(member))
+                .map(|_| *number)
+        })
 }
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Decision {
@@ -67,16 +109,42 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
         ));
     }
     let words = reason_words(removed.reason.as_deref());
+    let failed_lower_pr = failed_lower_pr(s, ctx, removed.reason.as_deref());
+    let failed_jobs = removed.failed_jobs.clone();
+    let failed_test = removed
+        .failed_test
+        .as_deref()
+        .map(|line| defuse(&cap_chars(line, 200)));
+    let jobs = failed_jobs
+        .iter()
+        .map(|job| defuse(&cap_chars(job, 120)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let job_detail = if jobs.is_empty() {
+        String::new()
+    } else {
+        format!("; failed merge-group jobs: {jobs}")
+    };
+    let test_detail = failed_test
+        .as_deref()
+        .map(|line| format!("; first failed test/panic: {line}"))
+        .unwrap_or_default();
+    let attribution = failed_lower_pr
+        .map(|number| format!("; lower PR #{number} failed merge-group checks"))
+        .unwrap_or_default();
     Decision::Act(Action {
         rule: RuleId::DEQUEUE_NOTE,
         idempotency_key: format!("dequeue_note:{}@{}", pr_label(s), removed.id),
         reason: format!(
-            "removed from the merge queue at head {}: {words}",
+            "removed from the merge queue at head {}: {words}{job_detail}{test_detail}{attribution}",
             short(head)
         ),
         kind: ActionKind::NoteDequeued {
             reason: removed.reason.clone(),
             at: removed.at,
+            failed_lower_pr,
+            failed_jobs,
+            failed_test,
         },
     })
 }
@@ -142,6 +210,8 @@ mod tests {
             at: datetime!(2026-12-09 11:30 UTC),
             reason: Some("MERGE_CONFLICT".into()),
             head_sha: Some("aaaaaaaa1".into()),
+            failed_jobs: vec![],
+            failed_test: None,
         }
     }
 
@@ -246,6 +316,9 @@ mod tests {
             ActionKind::NoteDequeued {
                 reason: Some("MERGE_CONFLICT".into()),
                 at: datetime!(2026-12-09 11:30 UTC),
+                failed_lower_pr: None,
+                failed_jobs: vec![],
+                failed_test: None,
             }
         );
         assert!(a.reason.contains("merge conflict"), "{}", a.reason);
@@ -329,5 +402,117 @@ mod tests {
         );
         assert_eq!(reason_words(Some("  ")), "no reason given");
         assert_eq!(reason_words(None), "no reason given");
+    }
+
+    #[test]
+    fn stack_invalidated_names_the_nearest_lower_pr_with_failed_checks() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("lower-failure")
+            }),
+        });
+        let current = dequeued("follower-invalidated");
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: 6,
+                snapshot: Some(lower),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        let mut current = current;
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let a = act(rule(&current, &c, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteDequeued {
+                reason: Some("STACK_INVALIDATED".into()),
+                at: datetime!(2026-12-09 11:30 UTC),
+                failed_lower_pr: Some(6),
+                failed_jobs: vec![],
+                failed_test: None,
+            }
+        );
+        assert!(a.reason.contains("lower PR #6 failed merge-group checks"));
+
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("BASE_BRANCH_UPDATED".into());
+        let unrelated = act(rule(&current, &c, NOW));
+        assert!(!unrelated.reason.contains("lower PR #6"));
+        let ActionKind::NoteDequeued {
+            failed_lower_pr, ..
+        } = unrelated.kind
+        else {
+            panic!("{:?}", unrelated.kind);
+        };
+        assert_eq!(failed_lower_pr, None);
+    }
+
+    #[test]
+    fn failed_merge_group_job_is_in_activity_reason() {
+        let mut s = dequeued("failed-job");
+        s.merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .failed_jobs = vec!["test (1/4)".into(), "sqlite_scope_lint".into()];
+        s.merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .failed_test = Some("test example::fails ... FAILED".into());
+        let a = act(rule(&s, &ctx(TaskStatus::Delivering), NOW));
+        assert!(
+            a.reason
+                .contains("failed merge-group jobs: test (1/4), sqlite_scope_lint")
+        );
+        assert!(
+            a.reason
+                .contains("first failed test/panic: test example::fails ... FAILED")
+        );
+        let ActionKind::NoteDequeued {
+            failed_jobs,
+            failed_test,
+            ..
+        } = a.kind
+        else {
+            panic!("{:?}", a.kind);
+        };
+        assert_eq!(failed_jobs, ["test (1/4)", "sqlite_scope_lint"]);
+        assert_eq!(
+            failed_test.as_deref(),
+            Some("test example::fails ... FAILED")
+        );
     }
 }

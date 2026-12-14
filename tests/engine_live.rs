@@ -133,6 +133,9 @@ fn kind(rule: &str) -> ActionKind {
         "dequeue_note" => ActionKind::NoteDequeued {
             reason: Some("CI_FAILURE".into()),
             at: T0,
+            failed_lower_pr: None,
+            failed_jobs: vec![],
+            failed_test: None,
         },
         _ => ActionKind::Custom {
             kind: CUSTOM.into(),

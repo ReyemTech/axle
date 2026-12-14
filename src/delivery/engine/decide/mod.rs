@@ -161,6 +161,13 @@ pub enum ActionKind {
     NoteDequeued {
         reason: Option<String>,
         at: time::OffsetDateTime,
+        /// The nearest lower PR whose merge-group checks failed, when this removal only
+        /// invalidated the rest of its stack.
+        failed_lower_pr: Option<i64>,
+        /// Failing Actions job names from the merge-group run, when available.
+        failed_jobs: Vec<String>,
+        /// A failed test/panic line from the check-run summary, when available.
+        failed_test: Option<String>,
     },
     /// No note and no wake: every check failing on the PR's head also fails on `branch`'s
     /// head `main_sha` ("main is red"). Leaves a hold mark on the PR's head.
@@ -496,9 +503,18 @@ impl ActionKind {
                 environment,
                 deployment,
             } => json!({ "environment": environment, "deployment": deployment }),
-            Self::NoteDequeued { reason, at } => json!({
+            Self::NoteDequeued {
+                reason,
+                at,
+                failed_lower_pr,
+                failed_jobs,
+                failed_test,
+            } => json!({
                 "reason": reason,
                 "at": at.format(&time::format_description::well_known::Rfc3339).ok(),
+                "failed_lower_pr": failed_lower_pr,
+                "failed_jobs": failed_jobs,
+                "failed_test": failed_test,
             }),
             Self::HoldCiMainRed {
                 branch,
