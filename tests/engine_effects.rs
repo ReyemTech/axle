@@ -445,6 +445,24 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
         .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     assert_eq!(f.task().await.status, TaskStatus::Claimed);
+    // A reopen decided on an earlier completion does not undo a later one: the agent may
+    // have resolved the threads before completing again.
+    f.clock.advance(Duration::minutes(5));
+    let t = f.task().await;
+    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    assert!(matches!(e, Effect::Done(_)), "{e:?}");
+    let (t, pr) = (f.task().await, f.pr().await);
+    let stale = ReopenFindings {
+        completed_at: Some(T0),
+        ..ReopenFindings::after_completion(1)
+    };
+    let e = f
+        .delivery
+        .engine_reopen(&t, &pr, "aaaaaaaa1", &stale)
+        .await
+        .unwrap();
+    assert!(matches!(e, Effect::Already(_)), "{e:?}");
+    assert_eq!(f.task().await.status, TaskStatus::Delivering);
 });
 
 store_matrix!(engine_effect_stages, |store: Arc<dyn Store>| async move {

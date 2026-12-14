@@ -920,6 +920,23 @@ impl DeliveryService {
         if task.owner_session_id.is_none() {
             return Ok(Effect::Already("no session holds the task".into()));
         }
+        // Decided on one completion: a task completed again since (perhaps after resolving
+        // the threads) is judged afresh by the next pass, not reopened on this read.
+        if let Some(decided) = found.completed_at {
+            let latest = self
+                .store
+                .task_events(task.id)
+                .await?
+                .iter()
+                .rev()
+                .find(|e| crate::store::completes_into_delivering(e))
+                .map(|e| e.at);
+            if latest.is_some_and(|l| l != decided) {
+                return Ok(Effect::Already(
+                    "the task was completed again since this reopen was decided".into(),
+                ));
+            }
+        }
         let number = pr.number.unwrap_or_default();
         Ok(
             match self.reopen_counted(&task, pr, number, head, found).await? {

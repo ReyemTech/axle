@@ -87,6 +87,9 @@ pub struct ReopenFindings {
     pub preexisting: usize,
     /// The unresolved threads, named (`path:line` and a link), at most `MAX_REOPEN_NAMES`.
     pub names: Vec<String>,
+    /// The completion the decision read: a task completed again since is not reopened on
+    /// this (older) read. `None`: no completion was recorded, nothing to check.
+    pub completed_at: Option<OffsetDateTime>,
 }
 
 impl ReopenFindings {
@@ -475,6 +478,9 @@ impl ActionKind {
                 "threads": f.threads,
                 "preexisting": f.preexisting,
                 "names": f.names,
+                "completed_at": f.completed_at.and_then(|t| {
+                    t.format(&time::format_description::well_known::Rfc3339).ok()
+                }),
             }),
             Self::AdvanceMerged { sha } => json!({ "sha": sha }),
             Self::AdvanceReleased { version, release } => {

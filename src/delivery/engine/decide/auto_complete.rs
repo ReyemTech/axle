@@ -573,6 +573,7 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
             .take(MAX_REOPEN_NAMES)
             .map(|t| thread_name(t))
             .collect(),
+        completed_at: task.completed_at,
     };
     let fresh = found.threads - preexisting;
     let mut parts = Vec::new();
@@ -1459,6 +1460,7 @@ mod tests {
             a.kind,
             ActionKind::ReopenTask(ReopenFindings {
                 names: vec!["a review thread".into()],
+                completed_at: Some(datetime!(2026-12-09 10:30 UTC)),
                 ..ReopenFindings::after_completion(1)
             })
         );
@@ -1522,6 +1524,7 @@ mod tests {
                 names: vec![
                     "`src/app.rs:12` (https://github.com/acme/web/pull/7#discussion_t1)".into()
                 ],
+                completed_at: Some(datetime!(2026-12-09 10:30 UTC)),
             })
         );
         assert_eq!(
@@ -1640,6 +1643,7 @@ mod tests {
                 names: vec![
                     "`src/app.rs:20` (https://github.com/acme/web/pull/7#discussion_t2)".into()
                 ],
+                completed_at: Some(done_at),
                 ..ReopenFindings::after_completion(1)
             })
         );
