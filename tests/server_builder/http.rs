@@ -692,6 +692,17 @@ async fn build_refuses_reserved_conflicting_and_invalid_routes() {
         ))
         .build()
         .unwrap();
+    // An empty group is accepted and serves nothing.
+    let empty = host_builder()
+        .await
+        .with_routes(RouteSpec::new("a", "/api", viewer, ExtRoutes::new()))
+        .build()
+        .unwrap()
+        .router();
+    assert_eq!(
+        send(&empty, bearer("GET", "/api", "owner")).await.status,
+        StatusCode::NOT_FOUND
+    );
     // A public-only server needs no scope id.
     ServerBuilder::new(config(), store().await)
         .with_routes(spec("a", "/acme", RouteAuth::Public))

@@ -330,6 +330,10 @@ impl Mount {
     pub(crate) fn router(&self, state: &AppState, server: ServerContext) -> Router {
         let mut out = Router::new();
         for spec in &self.specs {
+            // An empty group serves nothing (and axum refuses a layer on no routes).
+            if spec.routes.routes.is_empty() {
+                continue;
+            }
             let mut routes: Router<RouteState> = Router::new();
             for (_, path, method_router) in &spec.routes.routes {
                 routes = routes.route(&full_path(spec.prefix, path), method_router.clone());
