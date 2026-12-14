@@ -1383,7 +1383,7 @@ names it: "Overridden in: axle, web-app", each a link to that project's row. Key
 make sense as defaults (where `/ui` lands, the theme, the all-projects budget) read "Set in
 your defaults only" on a project, with **Change in your defaults**.
 
-The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups**, **Autonomy**
+The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups** (with `harness.*`), **Autonomy**
 (the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff** and
 **Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
 counts its rows. **Search settings** narrows the rows by label, key or help as you type,
