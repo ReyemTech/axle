@@ -718,17 +718,18 @@ impl LandingView {
 
 impl PrSnapshot {
     /// Whether unresolved thread `t` re-raises a settled finding (`Threads::re_raised`),
-    /// with Axle's review requests in the conversation (`REQUEST_MARKER`) as the proof
-    /// that the earlier thread was settled: Axle posts one only once every review thread is
-    /// resolved or outdated. A request past the conversation read proves nothing, so the
-    /// thread then blocks.
+    /// with Axle's requests for round 2 or later in the conversation as the proof that the
+    /// earlier thread was settled: Axle posts one only once every review thread is resolved
+    /// or outdated. A round 1 request is posted whatever the threads say, and a request past
+    /// the conversation read proves nothing, so the thread then blocks.
     pub fn re_raised(&self, t: &Thread) -> bool {
-        let marker = crate::service::delivery::review_rounds::REQUEST_MARKER;
+        use crate::service::delivery::review_rounds::request_round;
         self.threads.re_raised(t, |from, to| {
-            self.conversation
-                .comments
-                .iter()
-                .any(|c| c.body.contains(marker) && from < c.created_at && c.created_at < to)
+            self.conversation.comments.iter().any(|c| {
+                from < c.created_at
+                    && c.created_at < to
+                    && request_round(&c.body).is_some_and(|r| r > 1)
+            })
         })
     }
 

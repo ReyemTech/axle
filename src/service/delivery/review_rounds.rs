@@ -105,6 +105,22 @@ pub fn request_head(body: &str) -> Option<String> {
         })
 }
 
+/// The round an Axle request comment asked for (`request_body`'s attribution line, "round
+/// N of M"). `None` for a comment without `REQUEST_MARKER` or whose attribution line names
+/// no round.
+pub fn request_round(body: &str) -> Option<i64> {
+    if !body.contains(REQUEST_MARKER) {
+        return None;
+    }
+    body.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("_Requested by Axle"))
+        .find_map(|l| {
+            let rest = &l[l.find(", round ")? + ", round ".len()..];
+            rest[..rest.find(' ')?].parse().ok()
+        })
+}
+
 /// Whether `e`, from a post with the owner's token, is a definitive refusal of that token
 /// (no access to the repo, not accepted, or no longer resolvable), so the App should post.
 fn refuses_token(e: &crate::delivery::github::client::GhError) -> bool {
@@ -506,6 +522,9 @@ mod tests {
             Some("posted as the App"),
         );
         assert_eq!(request_head(&noted).as_deref(), Some("9e3d72d"));
+        assert_eq!(request_round(&body), Some(3));
+        assert_eq!(request_round(&noted), Some(2));
+        assert_eq!(request_round("@codex review"), None);
         // A manual request, or a marker without an attribution line, names no head.
         assert_eq!(request_head("@codex review"), None);
         assert_eq!(

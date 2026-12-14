@@ -262,19 +262,25 @@ mod tests {
         s.threads.items = vec![thread("t1", "rev", true, false), again];
         // Not re-raised until Axle's request shows the earlier thread was settled first.
         assert!(!items(&s)[0].re_raised);
-        s.conversation.comments.push(comment(
-            "c1",
-            person("axle-app[bot]", true),
-            &crate::service::delivery::review_rounds::request_body(
-                "@codex review",
-                "mario",
-                2,
-                5,
-                "aaaaaaaa1",
-                None,
-            ),
-            datetime!(2026-12-09 10:30 UTC),
-        ));
+        let asked = |round| {
+            comment(
+                "c1",
+                person("axle-app[bot]", true),
+                &crate::service::delivery::review_rounds::request_body(
+                    "@codex review",
+                    "mario",
+                    round,
+                    5,
+                    "aaaaaaaa1",
+                    None,
+                ),
+                datetime!(2026-12-09 10:30 UTC),
+            )
+        };
+        // Round 1 is requested whatever the threads say: no proof.
+        s.conversation.comments.push(asked(1));
+        assert!(!items(&s)[0].re_raised);
+        s.conversation.comments = vec![asked(2)];
         let found = items(&s);
         assert_eq!(found.len(), 1);
         assert!(found[0].re_raised);
