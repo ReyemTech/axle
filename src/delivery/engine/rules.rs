@@ -514,7 +514,9 @@ impl RulePass {
     /// carried across a rebase-only push counts as the old poller counts it. Each member is
     /// read under its own repository (a task can span repositories, and two of its PRs can
     /// share a number), and a merged member carries its stack parents, so a task-level rule
-    /// can tell whether its work reached the default branch.
+    /// can tell whether its work reached the default branch. A done task delivering a late
+    /// link (`store::late_link`) is decided by its late links alone: its PRs from before it
+    /// was done are no longer followed, so their stored state would hold it back forever.
     async fn stack(
         &self,
         f: &InFlight,
@@ -522,7 +524,12 @@ impl RulePass {
         now: time::OffsetDateTime,
     ) -> StoreResult<Vec<StackMember>> {
         let mut out = Vec::new();
-        for pr in self.store.task_prs(&[f.task.id]).await? {
+        let prs = self.store.task_prs(&[f.task.id]).await?;
+        let late = prs.iter().any(|p| crate::store::late_link(&f.task, p));
+        for pr in prs {
+            if late && f.task.done_at.is_some_and(|done| pr.linked_at <= done) {
+                continue;
+            }
             let Some(number) = pr.number else { continue };
             let Some(repo) = RepoRef::parse(&pr.repo) else {
                 continue;

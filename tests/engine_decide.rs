@@ -1425,3 +1425,49 @@ store_matrix!(
         );
     }
 );
+
+// A task marked done with its PR still open, then given a late link in another repository:
+// the late link delivers on its own. The PR from before the task was done is behind it (it is
+// no longer followed), so it does not hold the late link's Merged back.
+store_matrix!(
+    a_late_link_is_not_held_by_a_pr_from_before_done,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery.mark_done(task).await.unwrap();
+        store_snapshot(&store, &snapshot("passing")).await;
+        clock.advance(Duration::minutes(1));
+        store
+            .upsert_project("github.com/acme/api", "api", T0)
+            .await
+            .unwrap();
+        delivery
+            .link_pr(Caller::Human, task, "https://github.com/acme/api/pull/3")
+            .await
+            .unwrap();
+        let mut api = snapshot("passing");
+        api.repo.path = "acme/api".into();
+        api.change.number = 3;
+        api.change.state = axle::delivery::engine::model::CrState::Merged;
+        api.change.merge_commit_sha = Some("mmmmmmmm3".into());
+        api.change.merged_at = Some(T0 + Duration::minutes(1));
+        store_snapshot(&store, &api).await;
+        pass(&store, &clock).run().await;
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("stage_merged".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.key.repo_path == "acme/api" && r.key.number == 3)
+            .expect("the late link is decided");
+        assert_eq!(row.decision, DecisionKind::Action, "{}", row.reason);
+    }
+);
