@@ -452,6 +452,10 @@ impl AppState {
             });
         }
         self.engine_handle = Some(engine_handle);
+        self.bus
+            .enable_engine_nudges(crate::delivery::engine::github::github_host(
+                &self.config.github.api_url,
+            ));
         self.github = Some(providers);
         self
     }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::clock::Clock;
+use crate::delivery::links::RepoRef;
 use crate::domain::{
     Actor, Address, Importance, Message, MessageId, MessageKind, Task, TaskEventKind, TaskId,
     TaskStatus, TokenId, WakeTrigger,
@@ -12,6 +13,31 @@ use crate::events::{Event, EventBus, TaskAudience};
 use crate::service::throttle::SessionThrottle;
 use crate::service::wake::{RouteOutcome, WakeService};
 use crate::store::{NoticeKey, NoticeKind, NoticeWoke, Store, TaskFilter, Unblocked};
+
+/// The changes after which the delivery engine re-reads the task's PRs at once: status
+/// moves (claimed, released, blocked, unblocked, review, done or delivering, cancelled,
+/// reopened, approvals) and PR links. The engine's own records (stages, CI, merges, overlaps)
+/// are left out, so a pass does not nudge itself again.
+fn nudges_engine(kind: TaskEventKind) -> bool {
+    matches!(
+        kind,
+        TaskEventKind::Claimed
+            | TaskEventKind::Released
+            | TaskEventKind::Blocked
+            | TaskEventKind::Unblocked
+            | TaskEventKind::Review
+            | TaskEventKind::Done
+            | TaskEventKind::Cancelled
+            | TaskEventKind::LeaseExpiredTakeover
+            | TaskEventKind::ForceReleased
+            | TaskEventKind::ChildrenComplete
+            | TaskEventKind::PlanApproved
+            | TaskEventKind::RequestApproved
+            | TaskEventKind::Reopened
+            | TaskEventKind::PrLinked
+            | TaskEventKind::PrRelinked
+    )
+}
 
 /// Publishes events and posts the automatic parent-thread messages. Every failure is logged:
 /// the change being announced has already committed.
@@ -104,6 +130,45 @@ impl Notifier {
                 }),
             })
             .await;
+        }
+        if nudges_engine(kind) {
+            self.nudge_engine(task).await;
+        }
+    }
+
+    /// Asks the delivery engine to re-read each repo of `task`'s GitHub PRs now, once per
+    /// repo, so a gate that reads the task's state (auto-merge, auto-complete) follows the
+    /// change at once instead of at the next reconcile. Nothing while the GitHub source is off
+    /// (`EventBus::engine_host`) or the task has no PR. Best effort: the change has committed.
+    async fn nudge_engine(&self, task: &Task) {
+        let Some(bus) = &self.events else {
+            return;
+        };
+        let Some(host) = bus.engine_host() else {
+            return;
+        };
+        let prs = match self.store.task_prs(&[task.id]).await {
+            Ok(prs) => prs,
+            Err(e) => {
+                eprintln!("axl: failed to read the PRs of task {}: {e}", task.id);
+                return;
+            }
+        };
+        let mut repos: Vec<RepoRef> = Vec::new();
+        for pr in prs.iter().filter(|p| p.number.is_some()) {
+            if let Some(repo) = RepoRef::parse(&pr.repo)
+                && !repos.contains(&repo)
+            {
+                repos.push(repo);
+            }
+        }
+        for repo in repos {
+            if let Err(e) = bus.nudge_engine(&host, &repo).await {
+                eprintln!(
+                    "axl: failed to nudge the delivery engine for {repo} after task {} changed: {e}",
+                    task.id
+                );
+            }
         }
     }
 
