@@ -150,6 +150,7 @@ impl Messages {
 /// One finished task, on the Finished tasks tab and in Home's Recent.
 pub struct FinishedRow {
     pub id: String,
+    pub outcome: &'static str,
     pub title: String,
     pub project: ProjectLabel,
     /// The parent `(id, title)` when the task is a subtask.
@@ -706,10 +707,10 @@ async fn finished(
             let id: TaskId = raw
                 .parse()
                 .map_err(|_| UiError::NotFound("No such page."))?;
-            // The cursor must be a done task in the filtered project, like every page's last row.
+            // The cursor must be a finished task in the filtered project, like every page's last row.
             match state.store.get_task(id).await? {
                 Some(t)
-                    if t.status == TaskStatus::Done
+                    if matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
                         && project.is_none_or(|p| p == t.project_id) => {}
                 _ => return Err(UiError::NotFound("No such page.")),
             }
@@ -722,9 +723,11 @@ async fn finished(
     let all = settings::all_effective(&*state.store).await?;
     let mut filter = TaskFilter {
         project,
-        status: Some(TaskStatus::Done),
+        // The auto-acked view is specifically about done tasks; the ordinary finished view
+        // includes both done and cancelled outcomes.
+        status: auto.then_some(TaskStatus::Done),
         title: (!search.is_empty()).then(|| search.to_string()),
-        order: TaskOrder::DoneNewest,
+        order: TaskOrder::FinishedNewest,
         after,
         limit: Some(FINISHED_PAGE + 1),
         done: DoneFilter::Any,
@@ -818,6 +821,7 @@ pub(super) async fn finished_rows(
         let done_at = t.done_at.unwrap_or(t.updated_at);
         rows.push(FinishedRow {
             id: t.id.to_string(),
+            outcome: t.status.as_str(),
             title: t.title.clone(),
             project: labels.project(t.project_id),
             parent,

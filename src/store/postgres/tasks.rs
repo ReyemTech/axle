@@ -755,6 +755,14 @@ impl PostgresStore {
                  ORDER BY done_at DESC, id DESC
                  LIMIT $12"
             ),
+            (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
+                "status IN ('done', 'cancelled') AND ",
+                " AND ($11::uuid IS NULL
+                    OR (COALESCE(done_at, updated_at), id) < (
+                        SELECT COALESCE(done_at, updated_at), id FROM tasks WHERE id = $11))
+                 ORDER BY COALESCE(done_at, updated_at) DESC, id DESC
+                 LIMIT $12"
+            ),
             (TaskOrder::Created, _, true, _) => list_sql!("parent_id = $4 AND ", created!()),
             (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
             (TaskOrder::Created, false, false, true) => {

@@ -875,6 +875,9 @@ pub enum TaskOrder {
     /// returned, whatever `status` says (the stores add a literal `status = 'done'`, which
     /// also lets them use the `tasks_done` index).
     DoneNewest,
+    /// `(COALESCE(done_at, updated_at), id)` descending across done and cancelled rows;
+    /// `after` is a cursor into that combined order.
+    FinishedNewest,
 }
 
 /// `q` as a LIKE pattern with `\` as the escape: `%q%` with `% _ \` escaped.

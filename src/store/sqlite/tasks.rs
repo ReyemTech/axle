@@ -176,6 +176,15 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                  ORDER BY done_at DESC, id DESC
                  LIMIT ?13"
         ),
+        (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
+            "status IN ('done', 'cancelled') AND ",
+            " AND (?12 IS NULL
+                    OR (COALESCE(done_at, updated_at), id) < (
+                        SELECT COALESCE(done_at, updated_at), id FROM tasks
+                         WHERE scope_id = ?1 AND id = ?12))
+                 ORDER BY COALESCE(done_at, updated_at) DESC, id DESC
+                 LIMIT ?13"
+        ),
         (TaskOrder::Created, _, true, _) => list_sql!("parent_id = ?5 AND ", created!()),
         (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
         (TaskOrder::Created, false, false, true) => list_sql!("status = ?3 AND ", created!()),

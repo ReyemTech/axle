@@ -11,13 +11,19 @@ fn hidden_values(page: &Page, css: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn history_lists_every_done_task_paged() {
+async fn history_lists_done_and_cancelled_tasks_in_one_paged_order() {
     let app = app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let mut last = None;
+    let mut cancelled_id = None;
     for i in 0..=50 {
         let t = app.task(&infra, &format!("t{i}"), None).await;
-        app.complete(&infra, t.id).await;
+        if i == 50 {
+            app.state.tasks.cancel(Caller::Human, t.id).await.unwrap();
+            cancelled_id = Some(t.id);
+        } else {
+            app.complete(&infra, t.id).await;
+        }
         app.clock.advance(time::Duration::minutes(1));
         last = Some(t);
     }
@@ -33,11 +39,30 @@ async fn history_lists_every_done_task_paged() {
     assert_eq!(titles.len(), 50);
     assert_eq!(titles[0], "child");
     assert_eq!(titles[1], "t50");
+    let mut outcomes = vec!["done".to_string(); 50];
+    outcomes[1] = "cancelled".to_string();
+    assert_eq!(
+        select_texts(&p1, ".history-row .finished-outcome"),
+        outcomes
+    );
     let next = href_of(&p1, "a[rel=next]");
     let p2 = app.get(&next, Some(&cookie)).await;
     assert_eq!(p2.status, StatusCode::OK);
     assert_eq!(select_texts(&p2, ".history-row .title"), ["t1", "t0"]);
     assert!(select_texts(&p2, "a[rel=next]").is_empty());
+
+    // A cancelled row is a valid cursor into the same order as done rows.
+    let after_cancelled = app
+        .get(
+            &format!("/ui/activity?view=finished&after={}", cancelled_id.unwrap()),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(after_cancelled.status, StatusCode::OK);
+    assert_eq!(
+        select_texts(&after_cancelled, ".history-row .title")[0],
+        "t49"
+    );
 
     let bad = app
         .get("/ui/activity?view=finished&after=nope", Some(&cookie))
@@ -173,6 +198,12 @@ async fn ack_these_clears_the_auto_acked_count() {
         let t = app.task(&infra, title, None).await;
         app.complete(&infra, t.id).await;
     }
+    let cancelled = app.task(&infra, "cancelled", None).await;
+    app.state
+        .tasks
+        .cancel(Caller::Human, cancelled.id)
+        .await
+        .unwrap();
     app.clock.advance(time::Duration::days(8));
     let recent = app.task(&infra, "recent", None).await;
     app.complete(&infra, recent.id).await;
