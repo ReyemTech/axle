@@ -121,17 +121,19 @@ BEGIN
                                   s.snapshot -> 'main' ->> 'branch')) m
         ON CONFLICT (scope_id, repo, number) DO NOTHING;
 
+        -- A renamed file counts by its old path too (`previous_path`).
         INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
-        SELECT DISTINCT sc, dm.repo, dm.number, f ->> 'path', dm.merged_at
+        SELECT DISTINCT sc, dm.repo, dm.number, p.path, dm.merged_at
           FROM pr_snapshots s
           JOIN delivery_merges dm
             ON dm.scope_id = sc AND dm.repo = lower(s.repo_path) AND dm.number = s.number
           CROSS JOIN LATERAL jsonb_array_elements(
               CASE WHEN jsonb_typeof(s.snapshot -> 'change' -> 'files') = 'array'
                    THEN s.snapshot -> 'change' -> 'files' ELSE '[]'::jsonb END) f
+          CROSS JOIN LATERAL (VALUES (f ->> 'path'), (f ->> 'previous_path')) p(path)
          WHERE s.scope_id = sc AND s.state = 'merged'
-           AND f ->> 'path' IS NOT NULL
-           AND regexp_replace(f ->> 'path', '^.*/', '') NOT IN (
+           AND p.path IS NOT NULL
+           AND regexp_replace(p.path, '^.*/', '') NOT IN (
                'CHANGELOG.md', 'Cargo.lock', 'package-lock.json', 'npm-shrinkwrap.json',
                'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb', 'bun.lock', 'Gemfile.lock',
                'poetry.lock', 'uv.lock', 'Pipfile.lock', 'composer.lock', 'go.sum',

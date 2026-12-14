@@ -116,17 +116,20 @@ WITH ignored(name) AS (VALUES
     ('yarn.lock'), ('pnpm-lock.yaml'), ('bun.lockb'), ('bun.lock'), ('Gemfile.lock'),
     ('poetry.lock'), ('uv.lock'), ('Pipfile.lock'), ('composer.lock'), ('go.sum'),
     ('flake.lock'), ('mix.lock'), ('Package.resolved'), ('Podfile.lock'), ('pubspec.lock'))
+-- A renamed file counts by its old path too (`previous_path`).
 INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
-SELECT DISTINCT dm.scope_id, dm.repo, dm.number, json_extract(f.value, '$.path'), dm.merged_at
-  FROM pr_snapshots s
-  JOIN delivery_merges dm
-    ON dm.scope_id = s.scope_id AND dm.repo = lower(s.repo_path) AND dm.number = s.number
-  JOIN json_each(s.snapshot, '$.change.files') f
- WHERE s.state = 'merged'
-   AND json_extract(f.value, '$.path') IS NOT NULL
+SELECT DISTINCT x.scope_id, x.repo, x.number, x.path, x.merged_at
+  FROM (SELECT dm.scope_id, dm.repo, dm.number, json_extract(f.value, k.key) AS path,
+               dm.merged_at
+          FROM pr_snapshots s
+          JOIN delivery_merges dm
+            ON dm.scope_id = s.scope_id AND dm.repo = lower(s.repo_path) AND dm.number = s.number
+          JOIN json_each(s.snapshot, '$.change.files') f
+          JOIN (SELECT '$.path' AS key UNION ALL SELECT '$.previous_path') k
+         WHERE s.state = 'merged') x
+ WHERE x.path IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM ignored i
-                    WHERE json_extract(f.value, '$.path') = i.name
-                       OR json_extract(f.value, '$.path') GLOB '*/' || i.name)
+                    WHERE x.path = i.name OR x.path GLOB '*/' || i.name)
 ON CONFLICT (scope_id, repo, number, path) DO NOTHING;
 
 -- Merged PR rows no snapshot covers (no files). A row without a recorded default branch

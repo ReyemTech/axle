@@ -576,7 +576,11 @@ mod backfill {
                 "default_branch": "main",
                 "merged_at": merged_at,
                 "merge_commit_sha": format!("sha{number}"),
-                "files": files.iter().map(|p| serde_json::json!({"path": p})).collect::<Vec<_>>(),
+                // `new <- old`: a rename, with its old path.
+                "files": files.iter().map(|p| match p.split_once(" <- ") {
+                    Some((path, old)) => serde_json::json!({"path": path, "previous_path": old}),
+                    None => serde_json::json!({"path": p}),
+                }).collect::<Vec<_>>(),
             }
         })
         .to_string()
@@ -687,6 +691,30 @@ mod backfill {
                 ),
             ),
             (
+                11,
+                "merged",
+                snapshot(
+                    11,
+                    "refactor: move old",
+                    "refactor/move",
+                    "main",
+                    "2026-11-05T12:00:00Z",
+                    &["src/new.rs <- src/old.rs"],
+                ),
+            ),
+            (
+                12,
+                "merged",
+                snapshot(
+                    12,
+                    "fix: old",
+                    "fix/old",
+                    "main",
+                    "2026-11-06T12:00:00Z",
+                    &["src/old.rs"],
+                ),
+            ),
+            (
                 10,
                 "merged",
                 snapshot(
@@ -767,7 +795,13 @@ mod backfill {
             .await
             .unwrap();
         let numbers: Vec<i64> = out.iter().map(|o| o.number).collect();
-        assert_eq!(numbers, [10, 2, 8, 4, 9, 5]);
+        assert_eq!(numbers, [10, 2, 8, 4, 9, 11, 12, 5]);
+        assert_eq!(
+            get(11).await.unwrap().files,
+            ["src/new.rs", "src/old.rs"],
+            "a rename keeps its old path"
+        );
+        assert_eq!(get(12).await.unwrap().followup, ff(11));
         assert!(out[0].fixed_forward);
         // The writer agrees with the backfill: recording #2 again changes nothing.
         record(

@@ -107,7 +107,7 @@ repository.
 ## Backfill
 
 The migration backfills, per scope, from merged PR snapshots whose target is the default
-branch (title, merge SHA, files) and from merged `task_prs` rows not already covered (no
+branch (title, merge SHA, files, a renamed file's old path included) and from merged `task_prs` rows not already covered (no
 files). It attributes projects and mergers the same way as the writer and links
 fix-forwards exactly as `followups::link` does. Neither source holds a PR body, so a
 backfilled revert is recognised by its title but linked to nothing.
