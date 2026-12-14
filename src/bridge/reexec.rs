@@ -737,6 +737,10 @@ pub struct WakeBook {
     /// milliseconds by the server's clock): the next process asks to replay from it.
     #[serde(default)]
     pub cursor: Option<u64>,
+    /// The earliest position of a reconcile not settled yet (held mail, failed requests):
+    /// the next process reconciles from no later than it.
+    #[serde(default)]
+    pub unsettled: Option<u64>,
 }
 
 /// Reads a session's current [`WakeBook`].
@@ -1070,7 +1074,10 @@ impl Busy {
 
     /// Every session's wake book, for the resume file; empty books are left out.
     pub fn wake_books(&self) -> Vec<(SessionId, WakeBook)> {
-        let cursors = lock(&self.0.state).cursors.clone();
+        let (cursors, unsettled) = {
+            let state = lock(&self.0.state);
+            (state.cursors.clone(), state.unsettled.clone())
+        };
         let mut books: Vec<_> = lock(&self.0.books)
             .iter()
             .map(|(s, read)| (*s, read()))
@@ -1081,6 +1088,7 @@ impl Busy {
             )
             .map(|(s, mut b)| {
                 b.cursor = cursors.get(&s).copied().or(b.cursor);
+                b.unsettled = unsettled.get(&s).copied().or(b.unsettled);
                 (s, b)
             })
             .filter(|(_, b)| *b != WakeBook::default())
@@ -1096,6 +1104,9 @@ impl Busy {
             for (s, b) in &books {
                 if let Some(at) = b.cursor {
                     state.cursors.insert(*s, at);
+                }
+                if let Some(at) = b.unsettled {
+                    state.unsettled.insert(*s, at);
                 }
             }
         }
@@ -1555,6 +1566,7 @@ mod tests {
                     settled_cleanup: vec!["wake-9".into()],
                     cancelled: vec!["wake-8".into()],
                     cursor: None,
+                    unsettled: None,
                 },
             )],
         }
@@ -1778,6 +1790,18 @@ mod tests {
             busy.reconcile_for(b).map(|r| r.from_ms),
             Some(1_700_000_200_000),
             "settled: from the position again"
+        );
+
+        // An unsettled position crosses an in-place switch in the wake book.
+        busy.reconcile_unsettled(b, 1_600_000_000_000);
+        busy.track_wakes(b, Arc::new(WakeBook::default));
+        let books = busy.wake_books();
+        let next = Busy::default();
+        next.resume_from(Some(1_700_000_300_000), &[]);
+        next.restore_wake_books(books);
+        assert_eq!(
+            next.reconcile_for(b).map(|r| r.from_ms),
+            Some(1_600_000_000_000)
         );
 
         // The id asked about is 10 minutes before the position, with no random bits.

@@ -343,7 +343,12 @@ fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconc
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
             }
-            match bridge.wake_pending(&lanes.http, session, r.after()).await {
+            let answer = bridge.wake_pending(&lanes.http, session, r.after()).await;
+            // A newer reconcile took over while this one asked: it answers instead.
+            if !busy.reconcile_current(session, generation) {
+                return;
+            }
+            match answer {
                 Ok(PendingMail::Wake(count)) => {
                     busy.reconcile_settled(session, generation);
                     if busy.saw(&r.id) {
@@ -722,6 +727,7 @@ impl Pending {
             settled_cleanup: state.settled_cleanup.order.iter().cloned().collect(),
             cancelled: state.cancelled.order.iter().cloned().collect(),
             cursor: None,
+            unsettled: None,
         }
     }
 
@@ -1264,6 +1270,7 @@ mod tests {
                     settled_cleanup: vec!["wake-2".into()],
                     cancelled: vec!["wake-3".into()],
                     cursor: None,
+                    unsettled: None,
                 }
             )]
         );
