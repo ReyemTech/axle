@@ -13,6 +13,29 @@ use crate::delivery::engine::model::{
     Person, PrSnapshot, Review, Reviews, Thread, Threads, Verdict,
 };
 
+/// Lines past the cut kept for their revert marks, and the characters kept of each.
+const KEPT_MARK_LINES: usize = 8;
+const MARK_LINE_MAX: usize = 200;
+
+/// A description cut at `BODY_MAX` characters, followed by the lines after the cut that
+/// hold a revert mark (`This reverts commit`, `Reverts`), so a long description still links
+/// the merge it reverts (`delivery::followups::revert_marks`).
+pub(crate) fn clip_body(body: &str) -> String {
+    let Some((cut, _)) = body.char_indices().nth(BODY_MAX) else {
+        return body.to_string();
+    };
+    let mut out = body[..cut].to_string();
+    for line in body[cut..]
+        .lines()
+        .filter(|l| l.contains("This reverts commit ") || l.contains("Reverts "))
+        .take(KEPT_MARK_LINES)
+    {
+        out.push('\n');
+        out.extend(line.trim().chars().take(MARK_LINE_MAX));
+    }
+    out
+}
+
 fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
     s.and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
 }
@@ -250,7 +273,7 @@ pub(crate) fn to_snapshot(
         state,
         draft: pr.is_draft,
         title: pr.title.clone(),
-        body: pr.body.as_ref().map(|b| b.chars().take(BODY_MAX).collect()),
+        body: pr.body.as_deref().map(clip_body),
         author: pr.author.as_ref().map(person),
         source_branch: pr.head_ref_name.clone(),
         target_branch: pr.base_ref_name.clone(),
@@ -780,6 +803,28 @@ mod tests {
         );
         assert_eq!(items[0].access, Access::Unknown);
         assert_eq!(items[0].verdict, Verdict::ChangesRequested);
+    }
+}
+
+#[cfg(test)]
+mod clip_body_tests {
+    use super::*;
+    use crate::delivery::followups::revert_marks;
+
+    #[test]
+    fn a_long_body_keeps_its_revert_lines_past_the_cut() {
+        let short = "This reverts commit abcdef1.";
+        assert_eq!(clip_body(short), short);
+        let body = format!(
+            "{}\nmore text\nThis reverts commit abcdef1234.\nReverts o/r#7\n",
+            "x".repeat(BODY_MAX + 10)
+        );
+        let clipped = clip_body(&body);
+        assert!(clipped.starts_with(&"x".repeat(BODY_MAX)));
+        assert!(!clipped.contains("more text"));
+        let marks = revert_marks("Undo", Some(&clipped), "o/r");
+        assert_eq!(marks.sha.as_deref(), Some("abcdef1234"));
+        assert_eq!(marks.number, Some(7));
     }
 }
 

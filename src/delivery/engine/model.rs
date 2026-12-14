@@ -113,8 +113,8 @@ pub struct ChangeRequest {
     pub state: CrState,
     pub draft: bool,
     pub title: String,
-    /// The description, cut at `BODY_MAX` characters (`None`: not read, or an older
-    /// snapshot). Read for its revert marks (`delivery::followups::revert_marks`).
+    /// The description, cut at `BODY_MAX` characters and followed by the revert-mark lines
+    /// past the cut (`None`: not read, or an older snapshot). Read for its revert marks (`delivery::followups::revert_marks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub author: Option<Person>,

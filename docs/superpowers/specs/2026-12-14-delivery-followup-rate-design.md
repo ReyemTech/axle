@@ -104,6 +104,10 @@ the snapshot. A failure that would only repeat (`NotFound`, `Query`, `Decode`) k
 query's page, marked `files_complete = false` when cut, so one bad PR does not stall its
 repository.
 
+The snapshot keeps the PR description to `BODY_MAX` (4,000) characters, followed by up
+to 8 lines past the cut that hold a revert mark, so a long description still links the
+merge it reverts.
+
 ## Backfill
 
 The migration backfills, per scope, from merged PR snapshots whose target is the default
