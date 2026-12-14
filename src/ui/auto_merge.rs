@@ -230,46 +230,72 @@ pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     matches!(state, "merged" | "queued" | "ready" | "would-merge").then_some(MergeRisk::Low)
 }
 
-/// The risk tier of each stack's current PR (`store::current_pr`), by its URL, from its
-/// newest `auto_merge` decision: one read for every stack of a board render. Only open PRs
-/// with a number and a head are asked for.
+/// The risk tier of each stack's current PR (`store::current_pr`), by its URL, from the
+/// newest `auto_merge` decision of every open PR of the stack (one read for every stack of a
+/// board render). A stack merges together, so its tier is the stack's: `High` when any open
+/// PR's decision is high risk (the owner merges that one), `Low` only when every open PR's
+/// decision cleared the gates (a stacked PR "covered by" the bottom's decision is not taken
+/// when the bottom's own decision says it cannot merge), `None` otherwise. Only open PRs with
+/// a number and a head are asked for.
 pub async fn merge_risks<'a>(
     store: &dyn crate::store::Store,
     host: &str,
     stacks: impl IntoIterator<Item = &'a [crate::domain::TaskPr]>,
 ) -> crate::store::StoreResult<std::collections::HashMap<String, MergeRisk>> {
-    let current: Vec<(&crate::domain::TaskPr, PrKey, &str)> = stacks
+    let key_of = |p: &crate::domain::TaskPr| {
+        Some(PrKey {
+            forge: "github".into(),
+            host: host.to_string(),
+            repo_path: p.repo.to_ascii_lowercase(),
+            number: p.number?,
+        })
+    };
+    // Each stack with an open current PR, and its open PRs with their keys and heads.
+    let judged: Vec<(&crate::domain::TaskPr, Vec<(PrKey, &str)>)> = stacks
         .into_iter()
-        .filter_map(crate::store::current_pr)
-        .filter(|p| p.state == PrState::Open)
-        .filter_map(|p| {
-            let head = p.head_sha.as_deref().filter(|h| !h.is_empty())?;
-            let key = PrKey {
-                forge: "github".into(),
-                host: host.to_string(),
-                repo_path: p.repo.to_ascii_lowercase(),
-                number: p.number?,
-            };
-            Some((p, key, head))
+        .filter_map(|stack| {
+            let current = crate::store::current_pr(stack).filter(|p| p.state == PrState::Open)?;
+            let open = stack
+                .iter()
+                .filter(|p| p.state == PrState::Open && p.merged_at.is_none())
+                .map(|p| Some((key_of(p)?, p.head_sha.as_deref().filter(|h| !h.is_empty())?)))
+                .collect::<Option<Vec<_>>>()?;
+            Some((current, open))
         })
         .collect();
-    if current.is_empty() {
+    let keys: Vec<PrKey> = judged
+        .iter()
+        .flat_map(|(_, open)| open.iter().map(|(k, _)| k.clone()))
+        .collect();
+    if keys.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let keys: Vec<PrKey> = current.iter().map(|(_, k, _)| k.clone()).collect();
     let actions = store
         .latest_engine_actions_of_rule("auto_merge", &keys)
         .await?;
-    Ok(current
-        .into_iter()
-        .filter_map(|(p, k, head)| {
-            let a = actions.iter().find(|a| {
+    let risk = |k: &PrKey, head: &str| {
+        actions
+            .iter()
+            .find(|a| {
                 a.key.number == k.number
                     && a.key.forge == k.forge
                     && a.key.host == k.host
                     && a.key.repo_path.eq_ignore_ascii_case(&k.repo_path)
-            })?;
-            risk_of(a, head).map(|r| (p.url.clone(), r))
+            })
+            .and_then(|a| risk_of(a, head))
+    };
+    Ok(judged
+        .into_iter()
+        .filter_map(|(current, open)| {
+            let tiers: Vec<Option<MergeRisk>> = open.iter().map(|(k, h)| risk(k, h)).collect();
+            let tier = if tiers.contains(&Some(MergeRisk::High)) {
+                MergeRisk::High
+            } else if tiers.iter().all(|t| *t == Some(MergeRisk::Low)) {
+                MergeRisk::Low
+            } else {
+                return None;
+            };
+            Some((current.url.clone(), tier))
         })
         .collect())
 }
