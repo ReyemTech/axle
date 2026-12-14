@@ -1922,7 +1922,7 @@ store_matrix!(a_policy_hands_off_below_the_setting, |store: Arc<
     let text = env.stop_at(&a, 55.0).await.expect("the policy asked at 55");
     assert_eq!(
         text,
-        text::compose_text(HandoffTrigger::Context, Some(55.0), None)
+        text::compose_text(HandoffTrigger::Context, Some(55.0), None, true)
     );
 });
 
