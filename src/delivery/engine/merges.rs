@@ -2,7 +2,6 @@
 //! `delivery_merges` fact when it merged into its repo's default branch (see
 //! `store::delivery_merges` and `delivery::followups`).
 
-use super::log::LogSink;
 use super::model::{CrState, PrSnapshot};
 use super::project::row_repo;
 use crate::delivery::followups::{is_release_branch, revert_marks};
@@ -44,14 +43,4 @@ pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
         })
         .await
         .map(|()| true)
-}
-
-/// `record`, logging a failure: a merge record never fails the observation.
-pub async fn record_logged(store: &dyn Store, snap: &PrSnapshot, log: &LogSink) {
-    if let Err(e) = record(store, snap).await {
-        log(format!(
-            "engine: merge record {}#{}: {e}",
-            snap.repo.path, snap.change.number
-        ));
-    }
 }

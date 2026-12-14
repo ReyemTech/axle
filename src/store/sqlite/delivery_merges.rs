@@ -333,9 +333,14 @@ impl SqliteStore {
                FROM delivery_merges m
               WHERE m.scope_id = ?1 AND m.is_release = 0
                 AND m.merged_at >= ?2 AND m.merged_at < ?3
-                AND (?4 IS NULL OR m.project_id = ?4
-                     OR m.project_id IN (SELECT p.id FROM projects p
-                                          WHERE p.scope_id = ?1 AND p.merged_into = ?4))
+                AND (?4 IS NULL OR EXISTS (
+                     SELECT 1 FROM projects p
+                      WHERE p.scope_id = ?1 AND (p.id = ?4 OR p.merged_into = ?4)
+                        AND p.id = COALESCE(
+                            (SELECT t.project_id FROM task_prs t
+                              WHERE t.scope_id = ?1 AND t.repo = m.repo AND t.number = m.number
+                              LIMIT 1),
+                            m.project_id)))
               ORDER BY m.merged_at, m.repo, m.number",
         )
         .bind(in_scope)

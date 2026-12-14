@@ -312,12 +312,19 @@ impl PostgresStore {
                FROM delivery_merges m
               WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
                 AND m.merged_at >= $1 AND m.merged_at < $2
-                AND ($3::uuid IS NULL OR m.project_id = $3::uuid
-                     OR m.project_id IN (SELECT p.id FROM projects p
-                                          WHERE p.scope_id = axl_current_scope() AND p.merged_into = $3))
+                AND ($3::uuid IS NULL OR EXISTS (
+                     SELECT 1 FROM projects p
+                      WHERE p.scope_id = axl_current_scope()
+                        AND (p.id = $3::uuid OR p.merged_into = $3::uuid)
+                        AND p.id = COALESCE(
+                            (SELECT t.project_id FROM task_prs t
+                              WHERE t.scope_id = axl_current_scope() AND t.repo = m.repo
+                                AND t.number = m.number
+                              LIMIT 1),
+                            m.project_id)))
               ORDER BY m.merged_at, m.repo, m.number",
         )
-            .bind(filter.since)
+        .bind(filter.since)
         .bind(filter.until)
         .bind(filter.project.map(|p| p.as_uuid()))
         .fetch_all(&mut *self.db.read().await?)

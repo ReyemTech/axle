@@ -8,7 +8,9 @@
 //!   every merge of the repo that may credit it (`followups::relink`). A write that changes
 //!   nothing returns early.
 //! - **Readers:** `delivery_merge` (one row, with its files) and `delivery_merge_outcomes`
-//!   (the non-release merges in a window, with whether each was reverted or fixed forward).
+//!   (the non-release merges in a window, with whether each was reverted or fixed forward;
+//!   a project filter matches the project of the task holding the PR now, else the stored
+//!   one, so a merge linked after it was recorded counts in its task's project).
 
 use time::OffsetDateTime;
 

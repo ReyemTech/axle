@@ -47,7 +47,7 @@ to the merge it reverts. An untracked pull request is recorded when the engine
 reads it merged (a webhook, for example); one that only disappears from the
 open list is not read again. A merge counts in the project of the task that
 holds it, else in the project whose repository it is; once a task links it, it
-moves to the task's project the next time it is read. Fix-forwards compare up
+counts in the task's project. Fix-forwards compare up
 to 300 changed file paths per pull request; a larger pull request is compared
 on its first 300.
 

@@ -431,6 +431,19 @@ store_matrix!(task_link_replaces_stored_project, |store: Arc<
         None
     );
     let (project, _) = tracked(&store, 9).await;
+    let filtered = store
+        .delivery_merge_outcomes(&DeliveryMergeFilter {
+            project: Some(project),
+            since: T0 - Duration::days(1),
+            until: T0 + Duration::days(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered.iter().map(|o| o.number).collect::<Vec<_>>(),
+        [9],
+        "counted in the task's project before the merge is read again"
+    );
     record(&*store, Pr::new(9, T0, "feat: later linked", &["src/a.rs"])).await;
     assert_eq!(
         store
