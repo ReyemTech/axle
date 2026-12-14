@@ -32,8 +32,9 @@ server.serve(listener, async { let _ = tokio::signal::ctrl_c().await; }).await?;
 - `ServerBuilder::new(config, store)` takes one scope's `Store` you opened yourself;
   `with_scope_id`, `with_clock` and `with_prices` set the rest.
 - `build()` checks every registration and returns a `BuildError` (duplicate or invalid
-  name, a zero period, an unsupported placement) before anything is constructed. It binds
-  no listener and starts no job or subscriber.
+  name, a zero period, an unsupported placement, no Tokio runtime) before anything is
+  constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
+  runtime: wiring the state starts the event bus's outbox relay.
 - `Server::serve(listener, signal)` starts the background work, serves until `signal`, gives
   in-flight requests 5 s, then shuts the background work down.
 - To own the listener yourself: `let running = server.start().await?;` then serve

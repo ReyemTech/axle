@@ -94,6 +94,14 @@ async fn refuses_bad_registrations_and_runs_nothing() {
     assert_eq!(runs.load(Ordering::SeqCst), 0, "a refused build ran a job");
 }
 
+#[test]
+fn build_needs_a_runtime() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let b = rt.block_on(builder());
+    drop(rt);
+    assert_eq!(b.build().err(), Some(BuildError::NoRuntime));
+}
+
 #[tokio::test]
 async fn build_starts_no_job_or_subscriber() {
     let (job, runs) = Counting::new(Then::Return);

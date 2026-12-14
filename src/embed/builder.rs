@@ -33,6 +33,11 @@ pub enum BuildError {
     /// lease runs registered jobs).
     #[error("job {job:?}: once-per-cluster jobs are not supported yet")]
     PlacementNotSupported { job: String },
+    /// `build()` was called outside a Tokio runtime. The event bus starts its outbox relay
+    /// when the state is wired, so a server built without one would never hear other
+    /// replicas' events.
+    #[error("build the server inside a Tokio runtime")]
+    NoRuntime,
 }
 
 /// Builds the server `axl serve` runs, with an embedder's jobs, subscribers and lifecycle
@@ -108,9 +113,10 @@ impl ServerBuilder {
         self
     }
 
-    /// Validates every registration, then wires the state. Binds nothing, opens no
-    /// connection, and starts no job or subscriber (`Server::start` does). On an error
-    /// nothing was constructed.
+    /// Validates every registration, then wires the state. Binds nothing and starts no job
+    /// or subscriber (`Server::start` does). Call it inside a Tokio runtime: wiring the
+    /// state starts the event bus's outbox relay (`BuildError::NoRuntime` otherwise). On
+    /// an error nothing was constructed.
     pub fn build(self) -> Result<Server, BuildError> {
         self.validate()?;
         let mut state = AppState::new(self.store, self.clock, self.config);
@@ -134,6 +140,9 @@ impl ServerBuilder {
     }
 
     fn validate(&self) -> Result<(), BuildError> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(BuildError::NoRuntime);
+        }
         let mut taken: HashSet<&str> = builtin::RESERVED.into_iter().collect();
         let mut claim = |kind: &'static str, name: &'static str| {
             if !valid_name(name) {
