@@ -32,6 +32,9 @@
       <label for="engine-credential">Credential</label>
       <input id="engine-credential" type="text" name="credential" value="{{ a.filters.credential }}" placeholder="app:installation/7">
     </div>
+    <div class="field">
+      <label class="check"><input type="checkbox" name="include_terminal_skips" value="true"{% if a.filters.include_terminal_skips %} checked{% endif %}> Show terminal-state skips</label>
+    </div>
     <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
   </form>
   {% if a.rows.is_empty() %}

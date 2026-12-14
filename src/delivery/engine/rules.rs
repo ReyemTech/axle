@@ -1461,6 +1461,82 @@ impl RulePass {
             .map(|r| r.stage)
             .max()
             .max(f.task.delivery_stage);
+        let delivery = DeliveryContext::of(&f.delivery);
+        let terminal = snap.change.state != CrState::Open;
+        let stage = stage.or(f.task.delivery_stage);
+        let next_stage = if snap.change.state == CrState::Merged {
+            if stage.is_none_or(|s| s < crate::domain::DeliveryStage::Merged)
+                && delivery.has(crate::domain::DeliveryStage::Merged)
+            {
+                Some("stage_merged")
+            } else if delivery.has(crate::domain::DeliveryStage::Released)
+                && stage.is_none_or(|s| s < crate::domain::DeliveryStage::Released)
+            {
+                Some("release_stage")
+            } else if delivery.has(crate::domain::DeliveryStage::Deployed)
+                && stage.is_none_or(|s| s < crate::domain::DeliveryStage::Deployed)
+                && (!delivery.has(crate::domain::DeliveryStage::Released)
+                    || stage.is_some_and(|s| s >= crate::domain::DeliveryStage::Released))
+            {
+                Some("deploy_stage")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_terminal_rule = self
+            .registry
+            .rules()
+            .iter()
+            .any(|rule| rule.acts_on_terminal());
+        // A parent with live children is not auto-completed. Terminal PRs only need this
+        // read when stacked retargeting can keep its rule active; open PRs use it below.
+        let live_children = if !terminal || settings.retarget_stacked() {
+            self.store
+                .children_of(&[f.task.id])
+                .await?
+                .iter()
+                .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
+                .count()
+        } else {
+            0
+        };
+        if terminal
+            && next_stage.is_none()
+            && !has_terminal_rule
+            && !(settings.auto_complete()
+                && matches!(
+                    f.task.status,
+                    crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
+                ))
+            && !(settings.retarget_stacked() && live_children > 0)
+        {
+            return Ok(());
+        }
+        let registry = if terminal {
+            let mut selected = RuleRegistry::new();
+            for rule in self.registry.rules() {
+                let id = rule.id();
+                let active = has_terminal_rule && rule.acts_on_terminal()
+                    || Some(id) == next_stage
+                    || (id == "auto_complete"
+                        && settings.auto_complete()
+                        && matches!(
+                            f.task.status,
+                            crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
+                        ))
+                    || (id == "stack_retarget" && settings.retarget_stacked() && live_children > 0);
+                if active {
+                    selected
+                        .register(rule.clone())
+                        .expect("registered rule ids are unique");
+                }
+            }
+            Arc::new(selected)
+        } else {
+            self.registry.clone()
+        };
         let completed_at = events
             .iter()
             .rev()
@@ -1480,7 +1556,6 @@ impl RulePass {
         let stack_order = self
             .stack_order(&repo, &snap, &parents, &siblings, &settings)
             .await?;
-        let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
         marks.extend(virtual_marks(&key, &f.pr, now));
@@ -1494,14 +1569,6 @@ impl RulePass {
             &self.log,
         )
         .await;
-        // A parent with live children is not auto-completed: one read of its children.
-        let live_children = self
-            .store
-            .children_of(&[f.task.id])
-            .await?
-            .iter()
-            .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
-            .count();
         let task_id: Uuid = f.task.id.as_uuid();
         let mode = Mode::from_word(settings.auto_merge());
         let auto_merge_ctx = if mode == Mode::Off {
@@ -1537,12 +1604,12 @@ impl RulePass {
             stack_order: &stack_order,
         };
         let decisions =
-            narrow_auto_complete(decide(&self.registry, &snap, &marks, &ctx, now), || {
+            narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
                 self.lifecycle.may_auto_complete(&f.task, &snap)
             });
         let head = snap.change.head_sha.as_str();
         let owners: HashMap<String, Owner> = if self.live {
-            self.registry
+            registry
                 .rules()
                 .iter()
                 .map(|r| (r.id().to_string(), owner(&settings, r.id())))

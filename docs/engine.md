@@ -123,8 +123,11 @@ figures and the event bus live in the process.
 
 ## The rules
 
-Twelve built-in rules. Each runs on every pass for every in-flight PR and records an action or
-a skip. The details of when each acts are in
+Thirteen built-in rules. Open PRs run through the open-PR rules on each pass. A merged PR is
+checked only for the next stage its project enables: Merged, then Released, then Deployed.
+After a stage is recorded, its rule stops running; once the final enabled stage is reached,
+the PR leaves the linked delivery set. A closed PR that was not merged also leaves that set.
+The details of when each rule acts are in
 [The delivery engine](delivery.md#the-delivery-engine).
 
 | Rule | Decides | Effect |
@@ -151,7 +154,8 @@ treated as active until the engine records the expiry.
 
 Built-in rules always act. `delivery.engine_rules` only matters for an embedder's rules
 ([Extend it](#extend-it)); an entry for a built-in rule is ignored, and the Engine page says
-so.
+so. An embedder's rule can opt into merged and closed PRs with `Rule::acts_on_terminal`; by
+default, custom rules run on open PRs only.
 
 ## Guarantees
 

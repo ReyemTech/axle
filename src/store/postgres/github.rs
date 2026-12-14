@@ -152,8 +152,8 @@ impl PostgresStore {
         self.delivery_rows(Some(since)).await
     }
 
-    /// In flight (`settled: None`), or settled since a time: `done`, or at the project's
-    /// last stage, and updated at or after it.
+    /// In flight (`settled: None`), or recently done with an unfinished stage (`settled`):
+    /// final-stage PRs are never linked again.
     async fn delivery_rows(&self, settled: Option<OffsetDateTime>) -> StoreResult<Vec<InFlight>> {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
@@ -198,6 +198,9 @@ impl PostgresStore {
             let (Some(task), Some(pr)) = (task, pr) else {
                 continue;
             };
+            if pr.state == crate::domain::PrState::Closed && pr.merged_at.is_none() {
+                continue;
+            }
             let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
                 continue;
             };
@@ -205,10 +208,8 @@ impl PostgresStore {
                 continue;
             };
             let at_last = task.delivery_stage.is_some_and(|s| s >= last);
-            let keep = match settled {
-                None => !at_last,
-                Some(_) => at_last || task.status == crate::domain::TaskStatus::Done,
-            };
+            let keep =
+                !at_last && (settled.is_none() || task.status == crate::domain::TaskStatus::Done);
             if !keep {
                 continue;
             }

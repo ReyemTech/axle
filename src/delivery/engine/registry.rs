@@ -26,6 +26,11 @@ pub trait Rule: Send + Sync {
     fn id(&self) -> &'static str;
     /// The rule in a few words, for the UI (`CI note`).
     fn label(&self) -> &'static str;
+    /// Whether an embedder's rule can still act on a merged or closed PR. Built-ins are
+    /// selected by the engine's stage and task rules; custom rules opt in explicitly.
+    fn acts_on_terminal(&self) -> bool {
+        false
+    }
     fn decide(
         &self,
         s: &PrSnapshot,

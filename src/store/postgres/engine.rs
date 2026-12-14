@@ -364,9 +364,31 @@ impl PostgresStore {
         .await?
         .rows_affected();
         let snapshots = sqlx::query(
-            "DELETE FROM pr_snapshots WHERE ctid IN (
-                 SELECT ctid FROM pr_snapshots
-                  WHERE scope_id = axl_current_scope() AND taken_at < $1 LIMIT $2)",
+            "DELETE FROM pr_snapshots AS target WHERE target.ctid IN (
+                 SELECT snap.ctid FROM pr_snapshots snap
+                  WHERE snap.scope_id = axl_current_scope() AND snap.taken_at < $1
+                    AND NOT (snap.state = 'merged' AND EXISTS (
+                        SELECT 1 FROM task_prs p
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = p.scope_id
+                        JOIN project_delivery d
+                          ON d.project_id = t.project_id AND d.scope_id = t.scope_id
+                        WHERE p.scope_id = snap.scope_id AND p.number = snap.number
+                          AND lower(p.repo) = lower(snap.repo_path)
+                          AND t.status <> 'cancelled'
+                          AND (t.status <> 'done' OR t.updated_at >= $1)
+                          AND d.github_enabled AND d.repo IS NOT NULL
+                          AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'::jsonb
+                          AND COALESCE(CASE t.delivery_stage
+                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                            < CASE (
+                                SELECT stage.value FROM jsonb_array_elements_text(d.stages)
+                                  WITH ORDINALITY AS stage(value, ord)
+                                 ORDER BY stage.ord DESC LIMIT 1)
+                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                    ))
+                  LIMIT $2)",
         )
         .bind(before)
         .bind(batch)
@@ -487,6 +509,44 @@ impl PostgresStore {
             ))
             .execute(&mut *tx)
             .await?;
+        if w.decision == DecisionKind::Skip {
+            let recent = sqlx::query(concat!(
+                "SELECT ",
+                action_cols!(),
+                " FROM engine_actions
+                  WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
+                    AND head_sha = $5 AND rule = $6 AND task_id IS NOT DISTINCT FROM $7
+                    AND decision = $8 AND action_kind IS NOT DISTINCT FROM $9
+                    AND idempotency_key IS NOT DISTINCT FROM $10 AND reason = $11
+                    AND mode = $12 AND outcome = $13 AND error_class IS NOT DISTINCT FROM $14
+                    AND credential IS NOT DISTINCT FROM $15
+                  ORDER BY first_seen_at DESC, id DESC LIMIT 1"
+            ))
+            .bind(&w.key.forge)
+            .bind(&w.key.host)
+            .bind(&w.key.repo_path)
+            .bind(w.key.number)
+            .bind(w.head_sha)
+            .bind(w.rule)
+            .bind(w.task_id)
+            .bind(w.decision.as_str())
+            .bind(w.action_kind)
+            .bind(w.idempotency_key)
+            .bind(w.reason)
+            .bind(w.mode.as_str())
+            .bind(w.outcome.as_str())
+            .bind(w.error_class)
+            .bind(w.credential)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = recent {
+                let action = action_from(&row)?;
+                if action.last_seen_at > w.now - time::Duration::hours(1) {
+                    tx.commit().await?;
+                    return Ok(action);
+                }
+            }
+        }
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
                 SET last_seen_at = $13, seen_count = seen_count + 1
@@ -586,8 +646,11 @@ impl PostgresStore {
                 AND ($3::text IS NULL OR head_sha = $3) AND ($4::text IS NULL OR rule = $4)
                 AND ($5::text IS NULL OR outcome = $5) AND ($6::text IS NULL OR credential = $6)
                 AND ($7::uuid IS NULL OR task_id = $7)
-              ORDER BY last_seen_at DESC, id DESC
-              LIMIT $8"
+                AND ($8::boolean OR NOT (decision = 'skip' AND
+                     (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
+                      reason LIKE 'PR was closed without merging%')))
+              ORDER BY first_seen_at DESC, id DESC
+              LIMIT $9"
         ))
         .bind(f.repo_path.as_deref())
         .bind(f.number)
@@ -596,6 +659,7 @@ impl PostgresStore {
         .bind(f.outcome.map(ActionOutcome::as_str))
         .bind(f.credential.as_deref())
         .bind(f.task_id)
+        .bind(f.include_terminal_skips)
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;

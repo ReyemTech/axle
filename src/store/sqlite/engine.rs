@@ -385,8 +385,29 @@ impl SqliteStore {
         .rows_affected();
         let snapshots = sqlx::query(
             "DELETE FROM pr_snapshots WHERE scope_id = ?1 AND rowid IN (
-                 SELECT rowid FROM pr_snapshots
-                  WHERE scope_id = ?1 AND taken_at < ?2 LIMIT ?3)",
+                 SELECT s.rowid FROM pr_snapshots s
+                  WHERE s.scope_id = ?1 AND s.taken_at < ?2
+                    AND NOT (s.state = 'merged' AND EXISTS (
+                        SELECT 1 FROM task_prs p
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = p.scope_id
+                        JOIN project_delivery d
+                          ON d.project_id = t.project_id AND d.scope_id = t.scope_id
+                        WHERE p.scope_id = s.scope_id AND p.number = s.number
+                          AND lower(p.repo) = lower(s.repo_path)
+                          AND t.status <> 'cancelled'
+                          AND (t.status <> 'done' OR t.updated_at >= ?2)
+                          AND d.github_enabled = 1 AND d.repo IS NOT NULL
+                          AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'
+                          AND COALESCE(CASE t.delivery_stage
+                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                            < CASE (
+                                SELECT stage.value FROM json_each(d.stages) AS stage
+                                 ORDER BY CAST(stage.key AS INTEGER) DESC LIMIT 1)
+                              WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                              WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                    ))
+                  LIMIT ?3)",
         )
         .bind(in_scope)
         .bind(ts::enc(before))
@@ -513,6 +534,44 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The write lock is held, so the newest-row check and the change see one state.
+        if w.decision == DecisionKind::Skip {
+            let recent = sqlx::query(concat!(
+                "SELECT ",
+                action_cols!(),
+                " FROM engine_actions
+                  WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                    AND number = ?5 AND head_sha = ?6 AND rule = ?7 AND task_id IS ?8
+                    AND decision = ?9 AND action_kind IS ?10 AND idempotency_key IS ?11
+                    AND reason = ?12 AND mode = ?13 AND outcome = ?14
+                    AND error_class IS ?15 AND credential IS ?16
+                  ORDER BY first_seen_at DESC, id DESC LIMIT 1"
+            ))
+            .bind(in_scope)
+            .bind(&w.key.forge)
+            .bind(&w.key.host)
+            .bind(&w.key.repo_path)
+            .bind(w.key.number)
+            .bind(w.head_sha)
+            .bind(w.rule)
+            .bind(w.task_id.map(|t| t.to_string()))
+            .bind(w.decision.as_str())
+            .bind(w.action_kind)
+            .bind(w.idempotency_key)
+            .bind(w.reason)
+            .bind(w.mode.as_str())
+            .bind(w.outcome.as_str())
+            .bind(w.error_class)
+            .bind(w.credential)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = recent {
+                let action = action_from(&row)?;
+                if action.last_seen_at > w.now - time::Duration::hours(1) {
+                    tx.commit().await?;
+                    return Ok(action);
+                }
+            }
+        }
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
                 SET last_seen_at = ?14, seen_count = seen_count + 1
@@ -617,8 +676,11 @@ impl SqliteStore {
                 AND (?4 IS NULL OR head_sha = ?4) AND (?5 IS NULL OR rule = ?5)
                 AND (?6 IS NULL OR outcome = ?6) AND (?7 IS NULL OR credential = ?7)
                 AND (?8 IS NULL OR task_id = ?8)
-              ORDER BY last_seen_at DESC, id DESC
-              LIMIT ?9"
+                AND (?9 OR NOT (decision = 'skip' AND
+                     (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
+                      reason LIKE 'PR was closed without merging%')))
+              ORDER BY first_seen_at DESC, id DESC
+              LIMIT ?10"
         ))
         .bind(in_scope)
         .bind(f.repo_path.as_deref())
@@ -628,6 +690,7 @@ impl SqliteStore {
         .bind(f.outcome.map(ActionOutcome::as_str))
         .bind(f.credential.as_deref())
         .bind(f.task_id.map(|t| t.to_string()))
+        .bind(f.include_terminal_skips)
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
