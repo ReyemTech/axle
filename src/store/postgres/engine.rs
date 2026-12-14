@@ -688,10 +688,11 @@ impl PostgresStore {
         let rows = sqlx::query_as::<_, (Option<String>, i64)>(
             "SELECT CASE WHEN jsonb_typeof(detail->'reason') = 'string'
                          THEN detail->>'reason' END AS structured_reason,
-                    COUNT(*) AS count
+                    COUNT(DISTINCT idempotency_key) AS count
                FROM engine_actions
               WHERE scope_id = axl_current_scope() AND rule = 'dequeue_note'
-                AND action_kind = 'note_dequeued' AND first_seen_at >= $1
+                AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
+                AND first_seen_at >= $1
               GROUP BY structured_reason",
         )
         .bind(since)

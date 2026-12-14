@@ -94,6 +94,25 @@ async fn dequeue_action(
     reason: Option<&str>,
     first_seen_at: OffsetDateTime,
 ) {
+    dequeue_action_row(
+        store,
+        number,
+        reason,
+        first_seen_at,
+        "removed from merge queue",
+        ActionOutcome::Pending,
+    )
+    .await;
+}
+
+async fn dequeue_action_row(
+    store: &Arc<dyn Store>,
+    number: i64,
+    reason: Option<&str>,
+    first_seen_at: OffsetDateTime,
+    action_reason: &str,
+    outcome: ActionOutcome,
+) {
     let k = key("acme/web", number);
     let detail = serde_json::json!({
         "reason": reason,
@@ -109,9 +128,9 @@ async fn dequeue_action(
             decision: DecisionKind::Action,
             action_kind: Some("note_dequeued"),
             idempotency_key: Some(&idempotency_key),
-            reason: "removed from merge queue",
+            reason: action_reason,
             mode: ActionMode::Shadow,
-            outcome: ActionOutcome::Pending,
+            outcome,
             error_class: None,
             credential: None,
             detail: &detail,
@@ -302,13 +321,31 @@ store_matrix!(
 store_matrix!(
     health_counts_queue_removal_reasons_from_recent_actions,
     |store: Arc<dyn Store>| async move {
-        dequeue_action(&store, 7, Some("FAILED_CHECKS"), T0 - Duration::hours(2)).await;
+        dequeue_action_row(
+            &store,
+            7,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(2),
+            "removed from merge queue",
+            ActionOutcome::Done,
+        )
+        .await;
         dequeue_action(&store, 8, Some("FAILED_CHECKS"), T0 - Duration::hours(3)).await;
         dequeue_action(&store, 9, Some("MERGE_CONFLICT"), T0 - Duration::hours(4)).await;
         dequeue_action(&store, 10, None, T0 - Duration::hours(24)).await;
         dequeue_action(&store, 11, Some("FAILED_CHECKS"), T0 - Duration::hours(25)).await;
-        // The grouped store query must be exact even when the number of ledger rows exceeds
-        // the Engine activity table's normal page cap.
+        let repeated_key = "dequeue_note:acme/web#7@removal-7";
+        dequeue_action_row(
+            &store,
+            7,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(2),
+            &format!("already done ({repeated_key})"),
+            ActionOutcome::Skipped,
+        )
+        .await;
+        // The grouped store query must deduplicate repeated observations and remain exact
+        // even when the number of ledger rows exceeds the Engine activity table's normal page cap.
         for number in 100..600 {
             dequeue_action(
                 &store,
