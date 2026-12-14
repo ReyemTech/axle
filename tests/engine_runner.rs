@@ -494,7 +494,9 @@ async fn unlink_nudges_remaining_repo() {
         path: "acme/web".into(),
     }
     .key(REPO_WORK);
-    assert!(f.store.engine_work(&key).await.unwrap().is_none());
+    // Linking the fixture's first PR already nudges its repo. A later unlink must refresh
+    // that existing queue row so it rechecks the remaining PR immediately.
+    let linked_work = f.store.engine_work(&key).await.unwrap().unwrap();
     f.store
         .link_pr(&LinkPrRequest {
             task,
@@ -510,6 +512,8 @@ async fn unlink_nudges_remaining_repo() {
         })
         .await
         .unwrap();
+    let linked_again = f.store.engine_work(&key).await.unwrap().unwrap();
+    f.clock.advance(Duration::seconds(1));
     f.state
         .delivery
         .unlink_pr(
@@ -521,10 +525,10 @@ async fn unlink_nudges_remaining_repo() {
         .await
         .unwrap();
     assert_eq!(f.store.task_prs(&[task]).await.unwrap().len(), 1);
-    assert_eq!(
-        f.store.engine_work(&key).await.unwrap().unwrap().reason,
-        axle::store::WorkReason::Nudge
-    );
+    let unlinked_work = f.store.engine_work(&key).await.unwrap().unwrap();
+    assert_eq!(unlinked_work.reason, axle::store::WorkReason::Nudge);
+    assert!(unlinked_work.updated_at > linked_again.updated_at);
+    assert!(linked_again.updated_at >= linked_work.updated_at);
     assert!(
         f.store
             .engine_work(&key7("github.com"))

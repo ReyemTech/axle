@@ -138,6 +138,9 @@ impl Notifier {
                 self.nudge_remaining_pr(task, bus).await;
             }
         }
+        if nudges_engine(kind) {
+            self.nudge_engine(task).await;
+        }
     }
 
     /// Recheck the task's remaining current PR after an unlink changes its tracked PR set.
@@ -168,9 +171,6 @@ impl Notifier {
                 "axl: failed to nudge the remaining PR of task {}: {e}",
                 task.id
             );
-        }
-        if nudges_engine(kind) {
-            self.nudge_engine(task).await;
         }
     }
 
