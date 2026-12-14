@@ -375,6 +375,8 @@ impl Observer {
         let key = snap.key();
         let value =
             serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
+        // Every merged PR seen, tracked or not, is recorded as a merge (logged on failure).
+        super::merges::record_logged(&*self.store, snap, &self.log).await;
         self.store
             .upsert_pr_snapshot(&SnapshotWrite {
                 key: &key,

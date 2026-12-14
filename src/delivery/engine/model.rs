@@ -113,6 +113,10 @@ pub struct ChangeRequest {
     pub state: CrState,
     pub draft: bool,
     pub title: String,
+    /// The description, cut at `BODY_MAX` characters (`None`: not read, or an older
+    /// snapshot). Read for its revert marks (`delivery::followups::revert_marks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     pub author: Option<Person>,
     pub source_branch: String,
     pub target_branch: String,
@@ -268,6 +272,9 @@ impl Reviews {
         latest
     }
 }
+
+/// Characters kept of a change request's description.
+pub const BODY_MAX: usize = 4_000;
 
 /// Characters kept per comment body.
 pub const COMMENT_BODY_MAX: usize = 4_000;
@@ -742,6 +749,7 @@ mod tests {
                 state: CrState::Merged,
                 draft: false,
                 title: "Add thing".into(),
+                body: None,
                 author: Some(person("octo", false)),
                 source_branch: "feat/thing".into(),
                 target_branch: "main".into(),

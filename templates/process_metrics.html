@@ -20,6 +20,74 @@
   </div>
   <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
 </form>
+{% let f = report.delivery.followups %}
+<section aria-labelledby="metrics-delivery">
+  <div class="section-head">
+    <h2 id="metrics-delivery" class="section-title">Delivery health</h2>
+    <span class="muted">Merges into the default branch, release PRs left out</span>
+  </div>
+  {% call layout::table("Delivery health", "") %}
+      <thead>
+        <tr>
+          <th scope="col">Measure</th>
+          <th scope="col" class="num">Last {{ report.days }} days</th>
+          <th scope="col" class="num">Previous {{ report.days }} days</th>
+          <th scope="col">Change</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr data-measure="followup-rate">
+          <th scope="row">Follow-ups per 1,000 merges</th>
+          <td class="num">{{ f.current.rate_words() }}</td>
+          <td class="num">{{ f.previous.rate_words() }}</td>
+          <td>{{ f.rate_change_words() }}</td>
+        </tr>
+        <tr data-measure="reverts">
+          <th scope="row">Merges reverted</th>
+          <td class="num">{{ f.current.counts.reverted }}</td>
+          <td class="num">{{ f.previous.counts.reverted }}</td>
+          <td>{{ self.count_change(f.current.counts.reverted, f.previous.counts.reverted) }}</td>
+        </tr>
+        <tr data-measure="fix-forwards">
+          <th scope="row">Merges fixed forward</th>
+          <td class="num">{{ f.current.counts.fixed_forward }}</td>
+          <td class="num">{{ f.previous.counts.fixed_forward }}</td>
+          <td>{{ self.count_change(f.current.counts.fixed_forward, f.previous.counts.fixed_forward) }}</td>
+        </tr>
+        <tr data-measure="merges">
+          <th scope="row">Merges</th>
+          <td class="num">{{ f.current.counts.merges }}</td>
+          <td class="num">{{ f.previous.counts.merges }}</td>
+          <td>{{ self.count_change(f.current.counts.merges, f.previous.counts.merges) }}</td>
+        </tr>
+      </tbody>
+  {% endcall %}
+  {% call layout::table("Follow-ups per 1,000 merges, last 12 weeks", "followup-weeks", true) %}
+      <thead>
+        <tr>
+          <th scope="col">Week of</th>
+          {% for w in f.weeks %}
+          <th scope="col" class="num">{{ w.start_label() }}{% if w.provisional %} (provisional){% endif %}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">Per 1,000 merges</th>
+          {% for w in f.weeks %}<td class="num">{{ w.rate_words() }}</td>{% endfor %}
+        </tr>
+        <tr>
+          <th scope="row">Followed up</th>
+          {% for w in f.weeks %}<td class="num">{{ w.counts.followed_up }}</td>{% endfor %}
+        </tr>
+        <tr>
+          <th scope="row">Merges</th>
+          {% for w in f.weeks %}<td class="num">{{ w.counts.merges }}</td>{% endfor %}
+        </tr>
+      </tbody>
+  {% endcall %}
+  <p class="muted">A merge is followed up when a revert or a fix-forward (a <code>fix</code> PR that touches the same files) merged within {{ f.window_days }} days after it; each merge counts once. Merges from the last {{ f.window_days }} days are provisional: they can still be followed up.</p>
+</section>
 <section aria-labelledby="metrics-stages">
   <div class="section-head">
     <h2 id="metrics-stages" class="section-title">Cycle time by stage</h2>

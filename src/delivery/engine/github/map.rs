@@ -8,9 +8,9 @@ use time::OffsetDateTime;
 use super::query::{GqlActor, GqlComment, GqlPr, GqlProtection, GqlRollup, Named};
 use crate::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueRemoval, QueueState};
 use crate::delivery::engine::model::{
-    Access, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState, Checks,
-    Comment, Commit, Conversation, CrState, ForgeRepo, MainView, MergeMethod, MergeState, Person,
-    PrSnapshot, Review, Reviews, Thread, Threads, Verdict,
+    Access, BODY_MAX, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState,
+    Checks, Comment, Commit, Conversation, CrState, ForgeRepo, MainView, MergeMethod, MergeState,
+    Person, PrSnapshot, Review, Reviews, Thread, Threads, Verdict,
 };
 
 fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
@@ -250,6 +250,7 @@ pub(crate) fn to_snapshot(
         state,
         draft: pr.is_draft,
         title: pr.title.clone(),
+        body: pr.body.as_ref().map(|b| b.chars().take(BODY_MAX).collect()),
         author: pr.author.as_ref().map(person),
         source_branch: pr.head_ref_name.clone(),
         target_branch: pr.base_ref_name.clone(),

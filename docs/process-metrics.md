@@ -4,6 +4,49 @@ The signed-in **Metrics** page at `/ui/metrics` reports on one project or
 all projects. Choose the last 7, 30, or 90 days. The default is 30 days.
 The JSON endpoint, `GET /v1/metrics`, uses the same filters and definitions.
 
+## Delivery health
+
+The **Delivery health** section, at the top of the page, reports what happened
+after merges: how many were reverted or fixed forward within a week.
+
+- A **merge** is a pull request merged into its repository's default branch.
+  Release pull requests (source branch `release-plz-*`) are not merges.
+- A **revert** is a merged pull request whose title starts with `Revert "` or
+  matches `^revert(\(.+\))?!?:` (`revert:`, `revert!:`, `revert(scope):`), or
+  whose description contains `This reverts commit <sha>` (at least 7 hex
+  characters) or `Reverts <owner>/<repo>#N` (the same repository). It follows up
+  the merge whose merge commit is `<sha>`, or whose number is `N`.
+- A **fix-forward** is a merged pull request that is not a revert, whose title
+  starts with `fix` in any case (`fix:`, `fix(ui):`, `Fix the …`), and that
+  shares at least one changed file with an earlier merge in the same
+  repository. Lockfiles (`Cargo.lock`, `package-lock.json`, `yarn.lock`,
+  `pnpm-lock.yaml`, `go.sum`, `Gemfile.lock`, `poetry.lock`, `uv.lock` and
+  similar) and `CHANGELOG.md` are ignored. It follows up only the most recent
+  such merge.
+- Either one counts when it merged within 7 days after the merge it follows up
+  (exactly 7 days still counts). Merges are ordered by merge time, then number.
+- The **follow-up rate** is the number of distinct merges in the period that
+  were reverted or fixed forward, per 1,000 merges in the period. A merge with
+  both counts once in the rate and once in each of **Merges reverted** and
+  **Merges fixed forward**.
+- Follow-ups are dated by the merge they follow up, not by when the revert or
+  fix merged. Merges from the last 7 days can still be followed up, so their
+  numbers are provisional, and the page says so.
+
+The table compares the selected period with the one before it, and the change
+is written out (`up 12% (worse)`, `down 5% (better)`, `up 2`). Below it, a
+strip shows the last 12 weeks (each ending at the snapshot), with each week's
+rate, follow-ups and merges.
+
+Axle records each merged pull request the delivery engine observes, whether a
+task holds it or not, with who merged it: from the task page, by auto-merge,
+or anyone else. On upgrade, merged pull requests already seen are backfilled
+from stored snapshots and linked pull request rows. Those carry no
+description, so a backfilled revert is recognised by its title but not linked
+to the merge it reverts. An untracked pull request is recorded when the engine
+reads it merged (a webhook, for example); one that only disappears from the
+open list is not read again.
+
 ## Cycle time
 
 The page shows the number of samples and the average duration for each interval.

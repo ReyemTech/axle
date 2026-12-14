@@ -1162,3 +1162,9 @@ projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
   or `null` when there are no episodes in the period.
 - `stalled_tasks` with current idle ages, thresholds and activity timestamps,
   and `refused_wakes` from retained wake log entries during the period.
+- `delivery.followups`, the follow-up rate ([definitions](process-metrics.md#delivery-health)):
+  `window_days` (7), `provisional_since` (merges after it may still be followed
+  up), `current` and `previous` (the period before), `rate_change_percent`
+  (`null` without a comparable previous rate) and `weeks` (the last 12, oldest
+  first). Each period has `start`, `end`, `merges`, `followed_up`, `reverted`,
+  `fixed_forward`, `rate_per_1000` (`null` without merges) and `provisional`.

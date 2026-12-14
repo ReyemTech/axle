@@ -374,7 +374,9 @@ plain open task that waits to be claimed.
 
 ## Metrics
 
-**Metrics** (`/ui/metrics`) shows completed cycle times, in-progress ages,
+**Metrics** (`/ui/metrics`) opens with **Delivery health**: the follow-up
+rate (merges reverted or fixed forward within 7 days, per 1,000 merges) with
+its parts, the previous period and a 12-week strip. Below it, it shows completed cycle times, in-progress ages,
 review rounds by pull request, failing checks, observed same-head CI recovery
 and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused

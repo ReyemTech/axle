@@ -300,6 +300,7 @@ pub(crate) mod tests {
                 state: CrState::Open,
                 draft: false,
                 title: "Add thing".into(),
+                body: None,
                 author: Some(person("octo", false)),
                 source_branch: "feat/thing".into(),
                 target_branch: "main".into(),
