@@ -1077,6 +1077,176 @@ mod shipping {
         );
     }
 
+    /// #402: Codex reviewed the head through its summary comment only (no PR review, so
+    /// `review_state` stays None). The engine called it clean; the badge does too, and names
+    /// the risk tier auto-merge decided for the PR at its head.
+    #[tokio::test]
+    async fn a_codex_round_without_a_review_is_ready_with_the_auto_merge_risk() {
+        use axle::domain::{CiState, ReviewState};
+        use axle::store::{ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey};
+
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = app.task(&web, "summary only", None).await;
+        app.claim(&web, task.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), task.id, &pr(40))
+            .await
+            .unwrap();
+        app.state
+            .tasks
+            .complete(
+                &web,
+                task.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        read_pr(
+            &app,
+            task.id,
+            40,
+            "clean",
+            CiState::Passing,
+            ReviewState::None,
+        )
+        .await;
+        let head = "0000040";
+        let tags = || async { shipping(&app.get("/ui/board", Some(&cookie)).await).1 };
+        let card_tags = || async {
+            select_texts(
+                &app.get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+                    .await,
+                ".ship-tag",
+            )
+        };
+        // No review and no Codex round yet: pending.
+        assert_eq!(tags().await, ["needs your merge · review pending"]);
+        // Codex's round on the head, from its summary comment.
+        app.state
+            .store
+            .record_review(&axle::store::ReviewWrite {
+                task: task.id,
+                number: 40,
+                review_state: ReviewState::None,
+                comment_cursor: 1,
+                review_cursor: 0,
+                rounds: None,
+                repo: "acme/web".into(),
+                codex_commits: vec![head.into()],
+                findings: Vec::new(),
+                settled: Vec::new(),
+                note: None,
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+        // No auto-merge decision yet: plain Ready.
+        assert_eq!(tags().await, ["Ready to merge"]);
+        assert_eq!(card_tags().await, ["Ready to merge"]);
+
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 40,
+        };
+        let decide = |head: &'static str,
+                      kind: Option<&'static str>,
+                      reason: &'static str,
+                      detail: serde_json::Value| {
+            let app = &app;
+            let key = key.clone();
+            async move {
+                app.clock.advance(time::Duration::minutes(1));
+                app.state
+                    .store
+                    .record_engine_action(&EngineActionWrite {
+                        key: &key,
+                        head_sha: head,
+                        rule: "auto_merge",
+                        task_id: Some(task.id.as_uuid()),
+                        decision: if kind.is_some() {
+                            DecisionKind::Action
+                        } else {
+                            DecisionKind::Skip
+                        },
+                        action_kind: kind,
+                        idempotency_key: kind.map(|_| reason),
+                        reason,
+                        mode: ActionMode::Live,
+                        outcome: if kind.is_some() {
+                            ActionOutcome::Pending
+                        } else {
+                            ActionOutcome::Skipped
+                        },
+                        error_class: None,
+                        credential: None,
+                        detail: &detail,
+                        now: axle::clock::Clock::now(&*app.clock),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        // Auto-merge classed it high risk: the owner merges.
+        decide(
+            head,
+            Some("note_auto_merge_blocked"),
+            "auto-merge waits: PR #40 is high risk: `src/store/a.rs` matches `src/store/**`",
+            serde_json::json!({
+                "reason": "PR #40 is high risk: `src/store/a.rs` matches `src/store/**`"
+            }),
+        )
+        .await;
+        assert_eq!(tags().await, ["Ready to merge · high risk"]);
+        assert_eq!(card_tags().await, ["Ready to merge · high risk"]);
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        let tip = page.attrs(&format!("{SHIPPING} [data-chip=ship-ready]"), "title");
+        assert_eq!(tip.len(), 1);
+        assert!(
+            tip[0].contains("High risk: auto-merge leaves this merge to you"),
+            "{tip:?}"
+        );
+
+        // A newer decision at the head: it cleared every gate, auto-merge takes it.
+        decide(
+            head,
+            Some("merge_pr"),
+            "merge PR #40",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(tags().await, ["Ready to merge · low risk"]);
+        assert_eq!(card_tags().await, ["Ready to merge · low risk"]);
+
+        // The newest decision is about another head: no tier is known for this one.
+        decide(
+            "0000999",
+            None,
+            "PR #40 is high risk: `Cargo.toml` matches `Cargo.toml`",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(tags().await, ["Ready to merge"]);
+
+        // A decision that stopped before the risk gate says nothing of it either.
+        decide(
+            head,
+            None,
+            "delivery.auto_merge is off",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(tags().await, ["Ready to merge"]);
+    }
+
     /// Review threads are not on the PR rows: only a delivering task (past the engine's
     /// clean check, threads included) is judged. A claimed task whose PR looks clean is still
     /// the agent's, on the board and on its card alone.

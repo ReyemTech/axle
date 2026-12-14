@@ -2004,6 +2004,15 @@ mod tests {
         let mut codex_only = snapshot("aaaaaaaa1");
         codex_only.reviews.items.push(codex_on("aaaaaaaa1", t(5)));
         fixtures.push(("a Codex round on its head", codex_only, vec![]));
+        // #402: Codex answered with only its summary comment, so GitHub keeps no PR review.
+        let mut summary_only = snapshot("aaaaaaaa1");
+        summary_only.conversation.comments.push(comment(
+            "c0",
+            person("chatgpt-codex-connector[bot]", true),
+            "Codex Review: Didn't find any major issues.\n\nReviewed commit: `aaaaaaaa1`",
+            t(5),
+        ));
+        fixtures.push(("a Codex summary on its head only", summary_only, vec![]));
         let mut answered = clean();
         answered.conversation.comments.push(comment(
             "c1",
@@ -2076,7 +2085,7 @@ mod tests {
                 assert!(matches!(ready, Readiness::NotReady(_)), "{case}: {ready:?}");
             }
         }
-        assert_eq!(clean_seen, 5, "every clean fixture was checked");
+        assert_eq!(clean_seen, 6, "every clean fixture was checked");
         let words = |s: &PrSnapshot, marks: &[EngineMark]| match merge_readiness(&[row(s, marks)]) {
             Readiness::NotReady(r) => r.text(),
             other => format!("{other:?}"),

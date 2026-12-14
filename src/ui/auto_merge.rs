@@ -191,6 +191,86 @@ pub async fn panel(
     Ok(Some(AutoMergePanel { mode, rows }))
 }
 
+/// The risk tier auto-merge decided for a PR (`risk_tiers::classify`, its gate 6), as the
+/// board's "Ready to merge" tag names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRisk {
+    /// A high-risk path: auto-merge leaves the merge to the owner.
+    High,
+    /// It cleared every gate, risk included: auto-merge takes it.
+    Low,
+}
+
+impl MergeRisk {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::High => "high risk",
+            Self::Low => "low risk",
+        }
+    }
+}
+
+/// The risk tier `a` (a PR's newest `auto_merge` decision) shows for the PR at `head`:
+/// `High` when a high-risk gate stopped it (its own, or a PR's below it in the stack), `Low`
+/// when it cleared every gate (a merge sent or about to be, a shadow "would merge", or a
+/// stacked PR that is ready). `None` for a decision at another head (a push since), or one
+/// that stopped at an earlier gate, so the tier was never reached, or at a later gate that
+/// leaves the merge to the owner anyway (a release PR, no write credential).
+pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
+    if a.rule != "auto_merge" || !a.head_sha.eq_ignore_ascii_case(head) {
+        return None;
+    }
+    let (state, _, text) = row_of(Some(a));
+    if text.contains(" is high risk: ") {
+        return Some(MergeRisk::High);
+    }
+    matches!(state, "merged" | "queued" | "ready" | "would-merge").then_some(MergeRisk::Low)
+}
+
+/// The risk tier of each stack's current PR (`store::current_pr`), by its URL, from its
+/// newest `auto_merge` decision: one read for every stack of a board render. Only open PRs
+/// with a number and a head are asked for.
+pub async fn merge_risks<'a>(
+    store: &dyn crate::store::Store,
+    host: &str,
+    stacks: impl IntoIterator<Item = &'a [crate::domain::TaskPr]>,
+) -> crate::store::StoreResult<std::collections::HashMap<String, MergeRisk>> {
+    let current: Vec<(&crate::domain::TaskPr, PrKey, &str)> = stacks
+        .into_iter()
+        .filter_map(crate::store::current_pr)
+        .filter(|p| p.state == PrState::Open)
+        .filter_map(|p| {
+            let head = p.head_sha.as_deref().filter(|h| !h.is_empty())?;
+            let key = PrKey {
+                forge: "github".into(),
+                host: host.to_string(),
+                repo_path: p.repo.to_ascii_lowercase(),
+                number: p.number?,
+            };
+            Some((p, key, head))
+        })
+        .collect();
+    if current.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let keys: Vec<PrKey> = current.iter().map(|(_, k, _)| k.clone()).collect();
+    let actions = store
+        .latest_engine_actions_of_rule("auto_merge", &keys)
+        .await?;
+    Ok(current
+        .into_iter()
+        .filter_map(|(p, k, head)| {
+            let a = actions.iter().find(|a| {
+                a.key.number == k.number
+                    && a.key.forge == k.forge
+                    && a.key.host == k.host
+                    && a.key.repo_path.eq_ignore_ascii_case(&k.repo_path)
+            })?;
+            risk_of(a, head).map(|r| (p.url.clone(), r))
+        })
+        .collect())
+}
+
 #[derive(Deserialize)]
 pub struct PauseForm {
     pr: i64,
@@ -275,5 +355,112 @@ mod tests {
             done_words("already done (PR #9 merged by auto-merge)"),
             "PR #9 merged by auto-merge"
         );
+    }
+
+    fn decision(kind: Option<&str>, reason: &str, detail: serde_json::Value) -> EngineAction {
+        let at = time::macros::datetime!(2026-12-09 12:00 UTC);
+        EngineAction {
+            id: uuid::Uuid::nil(),
+            key: PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 9,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "auto_merge".into(),
+            task_id: None,
+            decision: if kind.is_some() {
+                DecisionKind::Action
+            } else {
+                DecisionKind::Skip
+            },
+            action_kind: kind.map(str::to_string),
+            idempotency_key: None,
+            reason: reason.into(),
+            mode: crate::store::ActionMode::Live,
+            outcome: if kind.is_some() {
+                ActionOutcome::Pending
+            } else {
+                ActionOutcome::Skipped
+            },
+            error_class: None,
+            credential: None,
+            detail,
+            first_seen_at: at,
+            last_seen_at: at,
+            seen_count: 1,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn the_risk_tier_comes_from_the_newest_decision_at_the_head() {
+        let none = serde_json::Value::Null;
+        let high = decision(
+            Some("note_auto_merge_blocked"),
+            "auto-merge waits: PR #9 is high risk: `src/a.rs` matches `src/**`",
+            serde_json::json!({ "reason": "PR #9 is high risk: `src/a.rs` matches `src/**`" }),
+        );
+        assert_eq!(risk_of(&high, "aaaaaaaa1"), Some(MergeRisk::High));
+        assert_eq!(risk_of(&high, "AAAAAAAA1"), Some(MergeRisk::High));
+        // A push since: the decision is about another head.
+        assert_eq!(risk_of(&high, "bbbbbbbb2"), None);
+        // High because a PR below it is.
+        let below = decision(
+            None,
+            "ready, waiting on #8 (PR #8 is high risk: `Cargo.toml` matches `Cargo.toml`)",
+            none.clone(),
+        );
+        assert_eq!(risk_of(&below, "aaaaaaaa1"), Some(MergeRisk::High));
+        for low in [
+            decision(Some("merge_pr"), "merge PR #9", none.clone()),
+            decision(
+                Some("merge_stack"),
+                "merge #8, #9 (up to #9) as one GitHub stack",
+                none.clone(),
+            ),
+            decision(
+                None,
+                "shadow: would merge #9 (up to #9); nothing is sent in shadow",
+                none.clone(),
+            ),
+            decision(
+                None,
+                "ready: covered by PR #8's decision, which merges the stack up to here",
+                none.clone(),
+            ),
+        ] {
+            assert_eq!(
+                risk_of(&low, "aaaaaaaa1"),
+                Some(MergeRisk::Low),
+                "{}",
+                low.reason
+            );
+        }
+        // Stopped before the risk gate, or after it at a gate that leaves it to the owner.
+        for unknown in [
+            decision(None, "delivery.auto_merge is off", none.clone()),
+            decision(
+                Some("note_auto_merge_blocked"),
+                "auto-merge waits: CI is failing on PR #9",
+                serde_json::json!({ "reason": "CI is failing on PR #9" }),
+            ),
+            decision(
+                None,
+                "PR #9 is a release PR (delivery.auto_merge_release_prs is off)",
+                none.clone(),
+            ),
+            decision(
+                None,
+                "would merge #9, but no write credential covers this repository",
+                none.clone(),
+            ),
+        ] {
+            assert_eq!(risk_of(&unknown, "aaaaaaaa1"), None, "{}", unknown.reason);
+        }
+        let mut failed = decision(Some("merge_pr"), "failed for good: 405", none);
+        failed.outcome = ActionOutcome::Failed;
+        assert_eq!(risk_of(&failed, "aaaaaaaa1"), None);
     }
 }

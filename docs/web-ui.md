@@ -259,6 +259,8 @@ matters more. Each card carries a tag saying what it waits on:
 | Tag | Meaning |
 |---|---|
 | `Ready to merge` | Delivering and in PR, and every open pull request of its stack is ready: GitHub has read it, CI passes, it merges cleanly (`clean`, or `has_hooks`), no reviewer asked for changes, the review cap is not reached, and it is not in the merge queue. A green outline. |
+| `Ready to merge · high risk` | Ready, and auto-merge's newest decision on the card's PR, at its current head, found a high-risk path (on it, or on a PR below it in the stack): auto-merge leaves the merge to you. The task page's auto-merge panel names the paths. |
+| `Ready to merge · low risk` | Ready, and that decision cleared every auto-merge gate, risk included: auto-merge takes it (or, in shadow mode, would). With no such decision at the head (auto-merge off, a push since, or a decision that stopped before or after the risk gate) the tag says only `Ready to merge`. |
 | `Removed from queue · <reason>` | The latest merge-queue removal is still at the PR's current head and the PR has not rejoined the queue. Its danger-tone badge tooltip shows GitHub's reason, failed jobs and first failed test when available; a stacked follower names the lower PR whose failure removed it. A new push or re-queue clears the badge. |
 | `needs your merge · <reason>` | Delivering and in PR: the pull request waits for your merge, and the reason says what still stands in the way (below). Without a GitHub read (or for a project not on GitHub) it says only `needs your merge`. |
 | `PR open · agent working` | Still claimed, with an open PR: the agent is working through review. |
@@ -270,7 +272,8 @@ matters more. Each card carries a tag saying what it waits on:
 The reason names the most important problem across the stack's open PRs, in this order:
 `removed from queue`, `in merge queue #N`, `draft`, `conflicts`, `CI failing`, `changes requested`, `review cap
 reached`, `behind <default branch>`, `merge blocked` (a branch protection rule), `CI running`,
-`review pending` (no review yet; a review round Axle asked for on the current head that
+`review pending` (no review yet: no pull request review, no Codex round on the current head
+(its summary comment counts) and no review carried to it; a review round Axle asked for on the current head that
 Codex has not answered; a PR Codex reviewed before a push, with no round on the new head and
 no review carried to it; or GitHub's merge state `unstable`), `no CI`. A draft PR says
 `draft` (GitHub reports it as a blocked merge state; the PR row keeps the word `draft`). When the

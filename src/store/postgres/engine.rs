@@ -863,6 +863,37 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn latest_engine_actions_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineAction>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let forges: Vec<&str> = keys.iter().map(|k| k.forge.as_str()).collect();
+        let hosts: Vec<&str> = keys.iter().map(|k| k.host.as_str()).collect();
+        let repos: Vec<&str> = keys.iter().map(|k| k.repo_path.as_str()).collect();
+        let numbers: Vec<i64> = keys.iter().map(|k| k.number).collect();
+        let rows = sqlx::query(concat!(
+            "SELECT DISTINCT ON (forge, host, repo_path, number) ",
+            action_cols!(),
+            " FROM engine_actions
+              WHERE rule = $1
+                AND (forge, host, repo_path, number) IN (
+                    SELECT * FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[]))
+              ORDER BY forge, host, repo_path, number, last_seen_at DESC, id DESC"
+        ))
+        .bind(rule)
+        .bind(&forges)
+        .bind(&hosts)
+        .bind(&repos)
+        .bind(&numbers)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
     pub(super) async fn engine_marks_of_rule(
         &self,
         rule: &str,
