@@ -236,7 +236,9 @@ model and an adapter.
 - `decide(snapshot, task, marks, settings) -> Vec<Decision>` is pure and runs per PR.
   Stack-level rules take every PR of the task.
 - **A `Decision`** is an `Action` (with an idempotency key) or a `Skip { rule, reason }`.
-  **Every rule returns one of the two on every run.**
+  Every applicable rule returns one of the two on every run. Rules that cannot apply under
+  the project's configured stages are not evaluated and do not produce decisions; the
+  Engine page lists these unavailable stage rules per project.
 - **Rules**, one module each, ported from today's behaviour:
   - link the PR to its task;
   - CI changed → note and wake;

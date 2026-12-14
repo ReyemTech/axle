@@ -1054,10 +1054,11 @@ pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
         .map(|t| format!("task is {}", t.status.as_str()))
 }
 
-/// One decision per rule in `registry`, in its order. A rule whose `needs` include a stale
-/// field (`PrSnapshot::stale`) of the PR or of another PR the context holds
+/// One decision per applicable rule in `registry`, in its order. A rule that does not apply
+/// to the project's configured delivery stages is omitted. A rule whose `needs` include a
+/// stale field (`PrSnapshot::stale`) of the PR or of another PR the context holds
 /// (`RuleContext::snapshots`), or an action whose guard below reads one, becomes a skip that
-/// waits for a read (`Decision::needs_read`). The common skip applies to every rule,
+/// waits for a read (`Decision::needs_read`). The common skip applies to every applicable rule,
 /// and so does the open-PR guard: an action about an open PR (`ActionKind::needs_open_pr`)
 /// decided on a merged or closed PR, or for a finished task, becomes the skip `open_skip`
 /// gives, whichever rule returned it.
@@ -1075,6 +1076,7 @@ pub fn decide(
     registry
         .rules()
         .iter()
+        .filter(|rule| rule.applies(ctx.delivery))
         .map(|rule| {
             if let Some(reason) = common_skip(ctx) {
                 return Decision::skip(RuleId(rule.id()), reason);
@@ -1188,7 +1190,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decide_returns_one_decision_per_rule() {
+    fn decide_returns_one_decision_per_applicable_rule() {
         let open = snapshot("aaaaaaaa1");
         let mut merged = snapshot("aaaaaaaa1");
         merged.change.state = CrState::Merged;
@@ -1201,7 +1203,6 @@ pub(crate) mod tests {
             ..ctx(TaskStatus::Claimed)
         };
         let registry = RuleRegistry::builtin();
-        let ids: Vec<&str> = registry.rules().iter().map(|r| r.id()).collect();
         for (s, c) in [
             (&open, ctx(TaskStatus::Claimed)),
             (&merged, ctx(TaskStatus::Claimed)),
@@ -1210,6 +1211,12 @@ pub(crate) mod tests {
             (&open, unlinked),
         ] {
             let out = decide(&registry, s, &[], &c, NOW);
+            let ids: Vec<&str> = registry
+                .rules()
+                .iter()
+                .filter(|r| r.applies(c.delivery))
+                .map(|r| r.id())
+                .collect();
             assert_eq!(
                 out.iter().map(|d| d.rule().as_str()).collect::<Vec<_>>(),
                 ids
