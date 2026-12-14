@@ -448,8 +448,14 @@ fn spawn_reconcile(
                                 || lanes.pending.announced().as_deref() == newest.as_deref()
                                 || !busy.saw(&fresh)
                             {
-                                busy.reconcile_settled(session, generation);
-                                return;
+                                if held == 0 {
+                                    busy.reconcile_settled(session, generation);
+                                    return;
+                                }
+                                // Already announced, but held mail is still asked about.
+                                announced = Some((count, held, newest.clone()));
+                                tokio::time::sleep(bridge.inner.config.heartbeat).await;
+                                continue;
                             }
                             id = fresh;
                         }
