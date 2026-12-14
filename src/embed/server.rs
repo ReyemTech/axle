@@ -122,8 +122,24 @@ impl Server {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let running = self.start().await.map_err(std::io::Error::other)?;
-        let result = crate::http::serve(listener, self.state.clone(), signal).await;
-        running.shutdown().await;
+        let shutdown = self.state.shutdown.clone();
+        let http = {
+            let shutdown = shutdown.clone();
+            let state = self.state.clone();
+            async move {
+                let result = crate::http::serve(listener, state, signal).await;
+                // Also when the listener failed: the background work stops with it.
+                shutdown.trigger();
+                result
+            }
+        };
+        // The jobs' drain starts when shutdown fires, beside the requests' drain, so a job
+        // gets `JOB_DRAIN` from the cancel signal, not after in-flight requests finished.
+        let jobs = async move {
+            shutdown.wait().await;
+            running.shutdown().await
+        };
+        let (result, _report) = tokio::join!(http, jobs);
         result
     }
 }

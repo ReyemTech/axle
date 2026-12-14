@@ -81,8 +81,8 @@ impl Job for Digest {
 let builder = builder.with_job(JobSpec::every("acme-digest", Duration::from_secs(3600), Arc::new(Digest)));
 ```
 
-- `Schedule::Every(period)` runs at start and then once per period; a slow run delays the
-  next one. `Schedule::Loop` (`JobSpec::looping`) runs once and must return when
+- `Schedule::Every(period)` runs at start, then again a full period after each run ends
+  (a slow run never makes the next one start at once). `Schedule::Loop` (`JobSpec::looping`) runs once and must return when
   `ctx.cancel` fires.
 - `Per::Server` (default) runs one instance; `.per_scope()` runs one per served scope with
   `ctx.scope` set.

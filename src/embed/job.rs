@@ -37,8 +37,8 @@ pub enum Per {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Schedule {
-    /// `run` once per period, the first time at start. A slow run delays the next one
-    /// (`MissedTickBehavior::Delay`, as the built-in tickers do).
+    /// `run` at start, then again a full period after each run ends (so a slow run never
+    /// makes the next one start at once).
     Every(Duration),
     /// `run` once; the job owns its timing and returns when `JobContext::cancel` fires. A
     /// return before that counts as a failure and the job is restarted.

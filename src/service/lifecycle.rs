@@ -204,8 +204,19 @@ impl Lifecycle {
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
+    /// Records the scope the services' store serves. The first scope set stays: a state
+    /// cloned and given another scope still shares these services, whose store (and so
+    /// whose decisions) belong to the first scope.
     pub fn set_scope(&self, scope: Option<ScopeId>) {
-        *self.scope.write().unwrap_or_else(|e| e.into_inner()) = scope;
+        let mut current = self.scope.write().unwrap_or_else(|e| e.into_inner());
+        match (*current, scope) {
+            (None, _) => *current = scope,
+            (Some(had), Some(asked)) if had != asked => eprintln!(
+                "axl: lifecycle policy: these services already serve scope {had}; keeping it \
+                 for their decisions (build a separate AppState for scope {asked})"
+            ),
+            _ => {}
+        }
     }
 
     pub fn policy(&self) -> Arc<dyn LifecyclePolicy> {
@@ -279,6 +290,15 @@ mod tests {
             clamp_lease(Duration::minutes(30), configured),
             Duration::minutes(30)
         );
+    }
+
+    #[test]
+    fn the_first_scope_stays() {
+        let l = Lifecycle::builtin();
+        let (a, b) = (ScopeId::new(), ScopeId::new());
+        l.set_scope(Some(a));
+        l.set_scope(Some(b));
+        assert_eq!(l.ctx(None).scope, Some(a));
     }
 
     #[test]

@@ -293,20 +293,21 @@ async fn drive_job(
                 Ok(()) => "returned before shutdown".to_string(),
                 Err(why) => why,
             },
-            Schedule::Every(period) => {
-                let mut every = tokio::time::interval(period);
-                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = cancel.wait() => return,
-                        _ = every.tick() => {}
-                    }
-                    if let Err(why) = attempt(&*job, ctx()).await {
-                        break why;
-                    }
+            Schedule::Every(period) => loop {
+                if cancel.is_triggered() {
+                    return;
                 }
-            }
+                if let Err(why) = attempt(&*job, ctx()).await {
+                    break why;
+                }
+                // A full period after the run ends, so a slow run never makes the next
+                // one start at once.
+                tokio::select! {
+                    biased;
+                    () = cancel.wait() => return,
+                    () = tokio::time::sleep(period) => {}
+                }
+            },
         };
         if !back_off(
             "job",
