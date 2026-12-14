@@ -219,14 +219,15 @@ fn pending_request_on_same_patch(
 ) -> Option<(String, OffsetDateTime)> {
     let head = s.change.head_sha.as_str();
     let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty())?;
-    let last = rounds.last()?;
+    // With no round yet (round 1), every request is after the last round.
+    let last_at = rounds.last().and_then(|r| r.at);
     marks.iter().find_map(|m| {
         let requested_head = mark_str(m, REQUESTED_HEAD)?;
         if same(requested_head, head) {
             return None;
         }
         let asked = OffsetDateTime::parse(mark_str(m, AT)?, &Rfc3339).ok()?;
-        if now < asked || now - asked >= timeout || last.at.is_some_and(|at| asked <= at) {
+        if now < asked || now - asked >= timeout || last_at.is_some_and(|at| asked <= at) {
             return None;
         }
         let contexts = patch_contexts(marks, requested_head);
@@ -437,6 +438,19 @@ fn first_round(
         .iter()
         .filter_map(|c| ctx.reviewer.non_review_reply(c).map(|l| (c.created_at, l)))
         .max_by_key(|(t, _)| *t);
+    // Axle's request for an earlier head with the same patch (a pure rebase since) still
+    // stands for this one while it is within its timeout, even when its comment is no
+    // longer in the snapshot.
+    if let Some((from, at)) = pending_request_on_same_patch(s, marks, &[], now, timeout)
+        && reply.as_ref().is_none_or(|(r, _)| at > *r)
+    {
+        return skip(format!(
+            "a review request at {} is pending on head {} with the same patch; waiting for \
+             {name}'s first round",
+            when(at),
+            short(&from)
+        ));
+    }
     let asked = newest_request(s, marks, ctx, &[], None);
     if let Some((at, bot)) = asked.filter(|(t, _)| reply.as_ref().is_none_or(|(r, _)| t > r)) {
         if now - at < timeout {
@@ -1048,6 +1062,35 @@ pub(crate) mod tests {
             rule(&s, &[], &c, NOW).reason(),
             "waiting for Codex's first round (10 min left)"
         );
+    }
+
+    #[test]
+    fn first_round_request_on_the_same_patch_stays_pending_across_a_rebase() {
+        // Axle asked for round 1 on cccccccc3, whose comment is no longer in the snapshot;
+        // HEAD is a pure rebase of it (the same patch). The request stands for its timeout.
+        let c = ctx(TaskStatus::Claimed);
+        let s = fresh(datetime!(2026-12-09 11:00 UTC));
+        let marks = [
+            seen("cccccccc3", "hash-1"),
+            mark(json!({"requested_head": "cccccccc3", "at": "2026-12-09T11:50:00Z"})),
+        ];
+        assert_eq!(
+            rule(&s, &marks, &c, NOW).reason(),
+            "a review request at 2026-12-09T11:50:00Z is pending on head ccccccc with the same \
+             patch; waiting for Codex's first round"
+        );
+        // Lapsed: round 1 is requested.
+        assert!(matches!(
+            act(rule(&s, &marks, &c, datetime!(2026-12-09 12:21 UTC))).kind,
+            ActionKind::RequestReview { round: 1, .. }
+        ));
+        // Another patch: not this head's request.
+        let mut other = s.clone();
+        other.change.patch_hash = Some("hash-2".into());
+        assert!(matches!(
+            act(rule(&other, &marks, &c, NOW)).kind,
+            ActionKind::RequestReview { round: 1, .. }
+        ));
     }
 
     #[test]
