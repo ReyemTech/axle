@@ -54,8 +54,8 @@ pub enum BuildError {
     /// A prefix that is not a static path, or a route path that is not `/…`.
     #[error("{path:?}: {reason}")]
     InvalidPath { path: String, reason: &'static str },
-    /// `RouteAuth::Principal` routes on a server that does not know its scope's id
-    /// (`ServerBuilder::new` without `with_scope_id`): no grant could ever be admitted.
+    /// `RouteAuth::Principal` or `Bearer` routes on a server that does not know its scope's
+    /// id (`ServerBuilder::new` without `with_scope_id`): no caller could be admitted to it.
     #[error("routes {routes:?} need the server's scope id: use for_only_scope or with_scope_id")]
     ScopeRequired { routes: String },
 }
@@ -239,7 +239,7 @@ impl ServerBuilder {
             let principal: Vec<&str> = self
                 .routes
                 .iter()
-                .filter(|r| matches!(r.auth, RouteAuth::Principal { .. }))
+                .filter(|r| !matches!(r.auth, RouteAuth::Public))
                 .map(|r| r.name)
                 .collect();
             if !principal.is_empty() {

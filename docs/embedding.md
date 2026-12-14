@@ -33,7 +33,7 @@ server.serve(listener, async { let _ = tokio::signal::ctrl_c().await; }).await?;
   `with_scope_id`, `with_clock` and `with_prices` set the rest.
 - `build()` checks every registration and returns a `BuildError` (duplicate or invalid
   name, a zero period, an unsupported placement, a reserved or conflicting route, principal
-  routes without a scope id, no Tokio runtime) before anything is constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
+  or agent routes without a scope id, no Tokio runtime) before anything is constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
   runtime: wiring the state starts the event bus's outbox relay.
 - `Server::serve(listener, signal)` starts the background work, serves until `signal`, gives
   in-flight requests 5 s, then shuts the background work down.
@@ -170,7 +170,7 @@ let builder = builder.with_routes(RouteSpec::new(
 
 | `RouteAuth` | Accepts | `Caller` |
 |---|---|---|
-| `Bearer` | an agent token, as `/v1` does: the token check, `X-Axl-Scope` admission, the per-token rate limit | `Agent { token, scope }` |
+| `Bearer` | an agent token, as `/v1` does: the token check, `X-Axl-Scope` admission, the per-token rate limit; a token admitted to a scope this server does not serve or list as active is 403 `scope_not_served` | `Agent { token, scope }` |
 | `Principal { min_role }` | a principal from your `Authenticator` (or the default sign-in, below), admitted by the core | `Principal { subject, scope, role }` |
 | `Public` | anyone; your handler verifies its own signature (a webhook). Rate-limited per client IP (`AXL_RATE_LIMIT_PER_SEC` / `_BURST`, client IP from `AXL_TRUSTED_PROXY_HEADER` when set) | `Anonymous` |
 
@@ -230,9 +230,9 @@ authenticator answered:
 
 `with_scopes(Arc<dyn ScopeDirectory>)` tells the server which of its scopes are active; it
 is read on every principal request, so a host that disables a tenant's scope locks its
-users out at once. The default is the server's one scope, always active. Principal routes
-need the server's scope id (`for_only_scope`, or `with_scope_id`); `build()` refuses them
-otherwise (`BuildError::ScopeRequired`).
+users out at once. The default is the server's one scope, always active. Principal and
+Bearer routes need the server's scope id (`for_only_scope`, or `with_scope_id`); `build()`
+refuses them otherwise (`BuildError::ScopeRequired`).
 
 **Default sign-in** (no `with_auth`), so `axl serve` keeps its rules:
 

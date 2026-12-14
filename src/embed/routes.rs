@@ -344,7 +344,10 @@ impl Mount {
             let routes: Router = routes.with_state(server.clone());
             let routes = match spec.auth {
                 RouteAuth::Bearer => routes
-                    .route_layer(middleware::from_fn(auth::agent_caller))
+                    .route_layer(middleware::from_fn_with_state(
+                        server.clone(),
+                        auth::agent_caller,
+                    ))
                     .route_layer(middleware::from_fn_with_state(
                         state.clone(),
                         crate::http::require_token,

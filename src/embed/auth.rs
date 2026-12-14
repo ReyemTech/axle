@@ -479,8 +479,14 @@ fn origin_of(url: &str) -> Option<&str> {
 }
 
 /// The `RouteAuth::Bearer` layer, inside `require_token`: turns its extensions into a
-/// `Caller`.
-pub(crate) async fn agent_caller(mut req: Request, next: Next) -> Response {
+/// `Caller`. A token admitted to a scope this server does not serve (or does not list as
+/// active) is refused, as a principal's grant would be, so `Caller::scope_context` always
+/// resolves in the handler.
+pub(crate) async fn agent_caller(
+    State(server): State<ServerContext>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let token = req.extensions().get::<AuthToken>().map(|t| t.0);
     let scope = req
         .extensions()
@@ -489,6 +495,13 @@ pub(crate) async fn agent_caller(mut req: Request, next: Next) -> Response {
     let (Some(token), Some(scope)) = (token, scope) else {
         return unauthorized();
     };
+    if !server.directory().active().contains(&scope) || server.scope(scope).is_none() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "scope_not_served",
+            "this server does not serve that scope",
+        );
+    }
     req.extensions_mut().insert(Caller::Agent { token, scope });
     next.run(req).await
 }

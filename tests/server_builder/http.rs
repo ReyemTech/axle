@@ -400,8 +400,11 @@ async fn principals_are_rate_limited_per_subject() {
 
 #[tokio::test]
 async fn bearer_routes_take_agent_tokens_and_public_routes_take_anyone() {
-    let server = ServerBuilder::new(http_config(), store().await)
-        .with_scope_id(scope())
+    let config = http_config();
+    let storage = axle::store::open_storage(&config.backend).await.unwrap();
+    let server = ServerBuilder::for_only_scope(config, storage.as_ref())
+        .await
+        .unwrap()
         .with_routes(spec("acme-agents", "/agents", RouteAuth::Bearer))
         .with_routes(spec("acme-hooks", "/acme-hooks", RouteAuth::Public))
         .build()
@@ -703,6 +706,13 @@ async fn build_refuses_reserved_conflicting_and_invalid_routes() {
         send(&empty, bearer("GET", "/api", "owner")).await.status,
         StatusCode::NOT_FOUND
     );
+    // Agent routes need it too: a token could not be admitted to an unnamed scope.
+    let err = ServerBuilder::new(config(), store().await)
+        .with_routes(spec("a", "/agents", RouteAuth::Bearer))
+        .build()
+        .err()
+        .expect("ScopeRequired");
+    assert!(format!("{err:?}").starts_with("ScopeRequired"), "{err:?}");
     // A public-only server needs no scope id.
     ServerBuilder::new(config(), store().await)
         .with_routes(spec("a", "/acme", RouteAuth::Public))
