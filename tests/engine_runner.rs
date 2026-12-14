@@ -11,7 +11,7 @@ use axle::config::ServerConfig;
 use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
 use axle::delivery::engine::runner::{Engine, MIN_WAKE};
 use axle::delivery::links::RepoRef;
-use axle::domain::{DeliveryStage, SessionId};
+use axle::domain::{Actor, DeliveryStage, SessionId, TaskId};
 use axle::http::AppState;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask};
@@ -31,6 +31,7 @@ struct Fx {
     raw: common::RawDb,
     clock: Arc<TestClock>,
     state: AppState,
+    task_id: Option<TaskId>,
 }
 
 fn config(url: &str, env: &[(&str, &str)]) -> ServerConfig {
@@ -56,6 +57,7 @@ async fn fx(env: &[(&str, &str)], repos: &[&str]) -> Fx {
     let clock = Arc::new(TestClock::new(T0));
     let state = AppState::new(store.clone(), clock.clone(), config(&stub.url, env));
     let (tok, _) = state.auth.create("test").await.unwrap();
+    let mut task_id = None;
     for (i, repo) in repos.iter().enumerate() {
         let key = format!("github.com/{repo}");
         let owner = IdentityService::resolve(
@@ -91,6 +93,7 @@ async fn fx(env: &[(&str, &str)], repos: &[&str]) -> Fx {
                 )
                 .await
                 .unwrap();
+            task_id = Some(t.id);
             state.tasks.claim(&owner, t.id).await.unwrap();
             state
                 .delivery
@@ -110,6 +113,7 @@ async fn fx(env: &[(&str, &str)], repos: &[&str]) -> Fx {
         raw,
         clock,
         state,
+        task_id,
     }
 }
 
@@ -425,14 +429,14 @@ async fn bus_nudge_reaches_the_delivery_engine() {
 
     f.state
         .bus
-        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .nudge_engine(&host_of(&f), &RepoRef::parse("acme/web").unwrap())
         .await
         .unwrap();
 
     let key = ForgeRepo {
         forge: ForgeKind::Github,
         host: host_of(&f),
-        path: "other/repo".into(),
+        path: "acme/web".into(),
     }
     .key(REPO_WORK);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -448,6 +452,77 @@ async fn bus_nudge_reaches_the_delivery_engine() {
 
     shutdown.trigger();
     runner.await.unwrap();
+}
+
+#[tokio::test]
+async fn untracked_project_nudges_nothing() {
+    let f = fx(&[], &[]).await;
+    let mut events = f.state.bus.subscribe();
+    f.state
+        .bus
+        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .await
+        .unwrap();
+
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "other/repo".into(),
+    }
+    .key(REPO_WORK);
+    assert!(f.store.engine_work(&key).await.unwrap().is_none());
+    assert!(!matches!(
+        events.try_recv(),
+        Ok(axle::events::Event::EngineNudge { .. })
+    ));
+}
+
+#[tokio::test]
+async fn unlink_nudges_remaining_repo() {
+    use axle::domain::PrLinkedBy;
+    use axle::store::{LinkPrRequest, NewTaskPr};
+
+    let f = fx(&[], &["acme/web"]).await;
+    let task = f
+        .task_id
+        .expect("fixture creates a task for its first repo");
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    }
+    .key(REPO_WORK);
+    assert!(f.store.engine_work(&key).await.unwrap().is_none());
+    f.store
+        .link_pr(&LinkPrRequest {
+            task,
+            pr: NewTaskPr {
+                repo: "acme/web".into(),
+                number: Some(8),
+                url: "https://github.com/acme/web/pull/8".into(),
+                linked_by: PrLinkedBy::Human,
+            },
+            actor: Actor::Human,
+            token: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    f.state
+        .delivery
+        .unlink_pr(
+            task,
+            Some("https://github.com/acme/web/pull/8"),
+            Actor::Human,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.store.task_prs(&[task]).await.unwrap().len(), 1);
+    assert_eq!(
+        f.store.engine_work(&key).await.unwrap().unwrap().reason,
+        axle::store::WorkReason::Nudge
+    );
 }
 
 #[tokio::test]

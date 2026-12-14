@@ -25,6 +25,8 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   the task page, a merge from the task page). The observer claims the item and reads the
   forge, mostly one GraphQL query per page of open PRs
   ([what it reads](delivery.md#what-it-reads)).
+  Webhook and manual nudges are queued only for repositories the engine currently tracks.
+  Unlinking a PR nudges the task's remaining current PR so its delivery state is refreshed.
 - **Snapshot.** What it read is stored as one forge-neutral snapshot per PR
   (`pr_snapshots`): state, head, CI, reviews, threads, files and, for merged PRs waiting on
   later stages, releases and deployments.

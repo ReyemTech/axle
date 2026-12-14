@@ -130,6 +130,46 @@ impl Notifier {
                 }),
             })
             .await;
+            if kind == TaskEventKind::PrUnlinked {
+                self.nudge_remaining_pr(task, bus).await;
+            }
+        }
+    }
+
+    /// Recheck the task's remaining current PR after an unlink changes its tracked PR set.
+    async fn nudge_remaining_pr(&self, task: &Task, bus: &EventBus) {
+        let prs = match self.store.task_prs(&[task.id]).await {
+            Ok(prs) => prs,
+            Err(e) => {
+                eprintln!("axl: failed to read remaining PRs of task {}: {e}", task.id);
+                return;
+            }
+        };
+        let Some(pr) = crate::store::current_pr(&prs) else {
+            return;
+        };
+        let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo) else {
+            return;
+        };
+        let project = match self.store.get_project(task.project_id).await {
+            Ok(Some(project)) => project
+                .key
+                .split_once('/')
+                .map(|(host, _)| host.to_string()),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("axl: failed to read project of task {}: {e}", task.id);
+                return;
+            }
+        };
+        let Some(host) = project else {
+            return;
+        };
+        if let Err(e) = bus.nudge_engine(&host, &repo).await {
+            eprintln!(
+                "axl: failed to nudge the remaining PR of task {}: {e}",
+                task.id
+            );
         }
         if nudges_engine(kind) {
             self.nudge_engine(task).await;
