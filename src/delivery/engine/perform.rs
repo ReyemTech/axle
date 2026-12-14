@@ -16,7 +16,9 @@ use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
-use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
+use crate::service::delivery::engine_effects::{
+    Effect, Feedback, MainFixed, QueueRemovalNote, StackOp,
+};
 use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderLocked, OrderRebase};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
@@ -464,12 +466,14 @@ impl ServicePerformer {
                     task,
                     pr,
                     head,
-                    reason.as_deref(),
-                    *at,
-                    *failed_lower_pr,
-                    failed_jobs,
-                    failed_test.as_deref(),
-                    since,
+                    QueueRemovalNote {
+                        reason: reason.as_deref(),
+                        at: *at,
+                        failed_lower_pr: *failed_lower_pr,
+                        failed_jobs,
+                        failed_test: failed_test.as_deref(),
+                        since,
+                    },
                 )
                 .await?
             }

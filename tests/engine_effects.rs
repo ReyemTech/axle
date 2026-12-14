@@ -13,7 +13,7 @@ use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, Servi
 use axle::delivery::engine::registry::ActionHandlers;
 use axle::domain::{DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus};
 use axle::service::delivery::DeliveryService;
-use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed};
+use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed, QueueRemovalNote};
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{PrKey, Store};
@@ -325,17 +325,22 @@ store_matrix!(
         let (t, pr) = (f.task().await, f.pr().await);
         let at = datetime!(2026-12-09 9:30 UTC);
         let subject = "PR #9 removed from the merge queue";
+        let failed_jobs = ["test (1/4)".into(), "sqlite_scope_lint".into()];
         f.delivery
             .engine_dequeue_note(
                 &t,
                 &pr,
                 "aaaaaaaa1",
-                Some("CI_FAILURE"),
-                at,
-                None,
-                &["test (1/4)".into(), "sqlite_scope_lint".into()],
-                Some("test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED"),
-                None,
+                QueueRemovalNote {
+                    reason: Some("CI_FAILURE"),
+                    at,
+                    failed_lower_pr: None,
+                    failed_jobs: &failed_jobs,
+                    failed_test: Some(
+                        "test sqlite_scope_lint::sqlite_sql_mentions_scope_id ... FAILED",
+                    ),
+                    since: None,
+                },
             )
             .await
             .unwrap();
@@ -364,12 +369,14 @@ store_matrix!(
                 &t,
                 &pr,
                 "aaaaaaaa1",
-                Some("STACK_INVALIDATED"),
-                at,
-                Some(8),
-                &[],
-                None,
-                None,
+                QueueRemovalNote {
+                    reason: Some("STACK_INVALIDATED"),
+                    at,
+                    failed_lower_pr: Some(8),
+                    failed_jobs: &[],
+                    failed_test: None,
+                    since: None,
+                },
             )
             .await
             .unwrap();
@@ -392,12 +399,14 @@ store_matrix!(
                 &t,
                 &pr,
                 "aaaaaaaa1",
-                Some("CI_FAILURE"),
-                at,
-                None,
-                &[],
-                None,
-                Some(OffsetDateTime::UNIX_EPOCH),
+                QueueRemovalNote {
+                    reason: Some("CI_FAILURE"),
+                    at,
+                    failed_lower_pr: None,
+                    failed_jobs: &[],
+                    failed_test: None,
+                    since: Some(OffsetDateTime::UNIX_EPOCH),
+                },
             )
             .await
             .unwrap();

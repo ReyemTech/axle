@@ -39,6 +39,16 @@ pub struct MainFixed<'a> {
     pub parent: Option<i64>,
 }
 
+/// The forge facts attached to a merge-queue removal note.
+pub struct QueueRemovalNote<'a> {
+    pub reason: Option<&'a str>,
+    pub at: OffsetDateTime,
+    pub failed_lower_pr: Option<i64>,
+    pub failed_jobs: &'a [String],
+    pub failed_test: Option<&'a str>,
+    pub since: Option<OffsetDateTime>,
+}
+
 /// What an engine effect did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -487,13 +497,16 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        reason: Option<&str>,
-        at: OffsetDateTime,
-        failed_lower_pr: Option<i64>,
-        failed_jobs: &[String],
-        failed_test: Option<&str>,
-        since: Option<OffsetDateTime>,
+        note: QueueRemovalNote<'_>,
     ) -> Result<Effect, DeliveryError> {
+        let QueueRemovalNote {
+            reason,
+            at,
+            failed_lower_pr,
+            failed_jobs,
+            failed_test,
+            since,
+        } = note;
         let number = pr.number.unwrap_or_default();
         let where_ = place(pr);
         let short = &head[..head.len().min(7)];
