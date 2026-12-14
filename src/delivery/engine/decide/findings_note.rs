@@ -280,6 +280,12 @@ mod tests {
         // Round 1 is requested whatever the threads say: no proof.
         s.conversation.comments.push(asked(1));
         assert!(!items(&s)[0].re_raised);
+        // A request within `SETTLED_MARGIN` of the earlier thread may have been decided on
+        // a read from before it: no proof either.
+        let mut soon = asked(2);
+        soon.created_at = datetime!(2026-12-09 10:05 UTC);
+        s.conversation.comments = vec![soon];
+        assert!(!items(&s)[0].re_raised);
         s.conversation.comments = vec![asked(2)];
         let found = items(&s);
         assert_eq!(found.len(), 1);

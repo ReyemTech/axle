@@ -716,17 +716,26 @@ impl LandingView {
     }
 }
 
+/// How long after a thread was opened Axle's review request must come to show the thread
+/// was settled when it was posted (`PrSnapshot::re_raised`): more than the time between the
+/// engine's read and its post.
+pub const SETTLED_MARGIN: time::Duration = time::Duration::minutes(10);
+
 impl PrSnapshot {
     /// Whether unresolved thread `t` re-raises a settled finding (`Threads::re_raised`),
     /// with Axle's requests for round 2 or later in the conversation as the proof that the
     /// earlier thread was settled: Axle posts one only once every review thread is resolved
     /// or outdated. A round 1 request is posted whatever the threads say, and a request past
     /// the conversation read proves nothing, so the thread then blocks.
+    ///
+    /// The engine decides on a read taken a little before it posts, so a thread opened in
+    /// between was not seen as open: the request counts only `SETTLED_MARGIN` or more after
+    /// the earlier thread was opened.
     pub fn re_raised(&self, t: &Thread) -> bool {
         use crate::service::delivery::review_rounds::request_round;
         self.threads.re_raised(t, |from, to| {
             self.conversation.comments.iter().any(|c| {
-                from < c.created_at
+                from + SETTLED_MARGIN <= c.created_at
                     && c.created_at < to
                     && request_round(&c.body).is_some_and(|r| r > 1)
             })

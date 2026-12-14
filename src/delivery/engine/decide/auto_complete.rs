@@ -1654,7 +1654,8 @@ mod tests {
             unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("PR #7 has 1 unresolved review thread(s)")
         );
-        // Axle asked for round 2 at 10:10 (every thread was settled then); Codex answered it
+        // Axle asked for round 2 at 10:10, 10 minutes after the first thread (every thread
+        // was settled then); Codex answered it
         // on the head at 10:15.
         s.conversation.comments.push(comment(
             "c1",
