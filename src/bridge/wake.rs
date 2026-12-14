@@ -374,12 +374,11 @@ fn spawn_reconcile(
                 }
                 tokio::time::sleep(bridge.inner.config.heartbeat).await;
             };
-            if outcomes.contains(&true) {
-                // A wake from a server that gives no ids: when it arrived is unknown.
-                if covering.iter().any(Option::is_none) {
-                    busy.reconcile_settled(session, generation);
-                    return;
-                }
+            // Narrowed only by wakes it can follow: one from a server that gives no ids may
+            // have failed or been held, and when it arrived is unknown, so the whole gap is
+            // asked about. Nor past mail held from an earlier reconcile (`carried`): the
+            // covering wake does not show that mail woke the session.
+            if outcomes.contains(&true) && !r.carried && covering.iter().all(Option::is_some) {
                 // Asked from when the server made the earliest delivered wake (its id's
                 // UUIDv7 time, by the server's clock), never from this machine's clock or
                 // from when its result was reported: both can be later than the delivery,
@@ -438,15 +437,16 @@ fn spawn_reconcile(
                             format!("{}-{attempt}", r.id)
                         };
                         attempt += 1;
-                        if attempt == 1 && !busy.saw(&id) {
+                        // Only a notice that reached the harness counts: one that was only
+                        // tried (and failed, or was replaced before its retry) is sent again.
+                        if attempt == 1 && lanes.pending.notice_delivered(&r.id) {
                             // This id announced mail before (streams that ended at the same
                             // position): settled only if the newest mail is what it
                             // announced; newer mail gets a notice of its own.
-                            let fresh =
-                                format!("{}-{}", r.id, newest.as_deref().unwrap_or("unknown"));
+                            let fresh = notice_key(&r.id, newest.as_deref());
                             if newest.is_none()
                                 || lanes.pending.announced().as_deref() == newest.as_deref()
-                                || !busy.saw(&fresh)
+                                || lanes.pending.notice_delivered(&fresh)
                             {
                                 if held == 0 {
                                     busy.reconcile_settled(session, generation);
@@ -475,7 +475,9 @@ fn spawn_reconcile(
                         tokio::time::sleep(bridge.inner.config.heartbeat).await;
                     };
                     if sent {
+                        lanes.pending.notice_sent(&r.id);
                         if let Some(newest) = &newest {
+                            lanes.pending.notice_sent(&notice_key(&r.id, Some(newest)));
                             lanes.pending.set_announced(newest);
                         }
                         // Held mail is asked about again until it wakes or is read.
@@ -495,6 +497,12 @@ fn spawn_reconcile(
             tokio::time::sleep(bridge.inner.config.heartbeat).await;
         }
     });
+}
+
+/// The id of reconcile `id`'s notice for mail up to `newest`: a later notice under the
+/// same reconcile id for newer mail.
+fn notice_key(id: &str, newest: Option<&str>) -> String {
+    format!("{id}-{}", newest.unwrap_or("unknown"))
 }
 
 /// When the server made wake `id` (Unix ms, the server's clock): the UUIDv7 time of a
@@ -833,6 +841,9 @@ struct PendingState {
     notice: Option<String>,
     /// The newest message the last delivered reconcile notice announced.
     announced: Option<String>,
+    /// Reconcile ids (and [`notice_key`]s) whose notice reached the harness: a later
+    /// reconcile under the same id dedupes against these, never against notices only tried.
+    notices_sent: CancelledIds,
 }
 
 #[derive(Default)]
@@ -963,6 +974,25 @@ impl Pending {
     /// The newest message (by id) a delivered reconcile notice announced.
     fn announced(&self) -> Option<String> {
         self.state.lock().expect("pending lock").announced.clone()
+    }
+
+    /// Whether a notice for reconcile id (or [`notice_key`]) `key` reached the harness.
+    fn notice_delivered(&self, key: &str) -> bool {
+        self.state
+            .lock()
+            .expect("pending lock")
+            .notices_sent
+            .ids
+            .contains(key)
+    }
+
+    /// Records that a notice for reconcile id (or [`notice_key`]) `key` reached the harness.
+    fn notice_sent(&self, key: &str) {
+        self.state
+            .lock()
+            .expect("pending lock")
+            .notices_sent
+            .insert(key.to_string());
     }
 
     /// Records the newest message a delivered reconcile notice announced.

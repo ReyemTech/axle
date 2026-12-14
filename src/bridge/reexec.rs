@@ -812,6 +812,10 @@ pub struct Reconcile {
     pub from_ms: u64,
     /// The id of the mail wake it may queue: one per switch or position, so it runs once.
     pub id: String,
+    /// Carried from an earlier reconcile that had not settled (its mail still held when the
+    /// stream reconnected): `from_ms` is that earlier boundary, and a covering mail wake
+    /// does not narrow the question past it, or the held mail would be dropped.
+    pub carried: bool,
 }
 
 impl Reconcile {
@@ -939,14 +943,17 @@ impl Busy {
         let state = lock(&self.0.state);
         let at = state.cursors.get(&session).copied();
         let earliest = |from: u64| state.unsettled.get(&session).map_or(from, |u| from.min(*u));
+        let carried = |from: u64| state.unsettled.get(&session).is_some_and(|u| *u < from);
         if let Some(stopped) = state.reconcile_switch
             && !state.reconciled.contains(&session)
         {
             // With no position, the old process's stop time is this machine's clock, which
             // may run ahead of the server's: all undelivered mail is asked about instead.
+            let from = at.unwrap_or(0);
             return Some(Reconcile {
-                from_ms: earliest(at.unwrap_or(0)),
+                from_ms: earliest(from),
                 id: format!("axl-reconcile-switch-{session}-{stopped}"),
+                carried: carried(from),
             });
         }
         if let Some(opened) = state.reconnected.get(&session) {
@@ -954,6 +961,7 @@ impl Busy {
             return Some(Reconcile {
                 from_ms: earliest(at),
                 id: format!("axl-reconcile-reconnect-{session}-{at}"),
+                carried: carried(at),
             });
         }
         None
@@ -1766,6 +1774,32 @@ mod tests {
     // A switch owes each session one reconcile, from its last position (else the stop
     // time); a stream that ended owes one from its position, else from when it opened;
     // settling clears both.
+    // A reconcile still unsettled (its mail held) when the stream reconnects at a later
+    // position is carried: the next one asks from the earlier boundary, marked so.
+    #[test]
+    fn an_unsettled_reconcile_is_carried_by_the_next() {
+        let busy = Busy::default();
+        let a = SessionId::new();
+        busy.cursor(a, 1_700_000_000_000);
+        busy.reconnected(a, 0);
+        let first = busy.reconcile_for(a).expect("owed after a reconnect");
+        assert!(!first.carried, "nothing earlier to carry");
+        busy.reconciled(a);
+        busy.reconcile_unsettled(a, first.from_ms);
+        busy.cursor(a, 1_700_000_001_000);
+        busy.reconnected(a, 0);
+        let next = busy
+            .reconcile_for(a)
+            .expect("owed after the next reconnect");
+        assert_eq!(next.from_ms, 1_700_000_000_000, "from the earlier boundary");
+        assert!(next.carried, "carried from an earlier reconcile");
+        let generation = busy.reconciled(a);
+        busy.reconcile_settled(a, generation);
+        busy.reconnected(a, 0);
+        let settled = busy.reconcile_for(a).expect("owed after a reconnect");
+        assert!(!settled.carried, "settled: nothing carried");
+    }
+
     #[test]
     fn reconciles_are_owed_once_per_switch_and_per_reconnect() {
         let busy = Busy::default();
