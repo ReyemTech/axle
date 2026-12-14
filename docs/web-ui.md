@@ -204,8 +204,10 @@ subtask's outcome. The board shows the top bar's [project scope](#the-top-bar); 
 project picker of its own. A link with `?project=` shows that project (or All projects with
 `?project=`) without changing the remembered scope. One row above the columns holds the
 filters: **Priority** (Any, Urgent, High, Normal, Low), **View** (Detailed or Compact), the
-autonomy chip, **Key** and **New task**. The **New task** form lists every project for its
-lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
+autonomy chip, **Key** and **New task**. With JavaScript, **New task** opens a drawer dialog
+beside the board; closing it keeps the draft. Without JavaScript, its disclosure expands the
+same form inline. The form lists every project for its lead and **Also involves** choices.
+Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `Queued #2` (the open
@@ -362,15 +364,15 @@ Click **Key** for the legend.
 
 ### New task
 
-**New task** opens a form: a **lead project** (whose agents claim and coordinate the task),
-**Also involves** (other projects subtasks may go to), a title and details, and **Plan
-first — I approve before work starts**, ticked by default, and a **Priority** (urgent,
-high, normal or low; normal is selected). See
+**New task** opens a drawer dialog with a form: a **lead project** (whose agents claim and
+coordinate the task), **Also involves** (other projects subtasks may go to), a title and
+details, and **Plan first — I approve before work starts**, ticked by default, and a
+**Priority** (urgent, high, normal or low; normal is selected). See
 [the plan gate](concepts.md#the-plan-gate). **Start now — wake an idle agent to begin** is
 also ticked by default: the task is routed to a free session at once. Untick it to create a
 plain open task that waits to be claimed.
 
-<img src="images/new-task-form.webp" width="1440" alt="The New task form on the board: lead project select, Also involves checkboxes for other projects, title, details, priority and ticked Plan first and Start now checkboxes, above the task columns.">
+<img src="images/new-task-form.webp" width="1440" alt="The New task form: lead project select, Also involves checkboxes for other projects, title, details, priority and ticked Plan first and Start now checkboxes.">
 
 ## Metrics
 
