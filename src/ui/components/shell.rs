@@ -155,6 +155,15 @@ impl Shell {
         }
     }
 
+    /// The signed-in shell without the top bar's counts, for a page that must render when
+    /// the database cannot be read (the server health page).
+    pub fn without_pulse(session: &SessionCtx, nav: Nav) -> Self {
+        Self {
+            partial: session.partial,
+            ..Self::content_only(session, nav)
+        }
+    }
+
     /// The signed-in shell for a page that computed the pulse itself (it loaded Needs you
     /// anyway, so the bar does not build it twice).
     pub fn with_pulse(session: &SessionCtx, nav: Nav, pulse: Pulse) -> Self {

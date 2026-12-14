@@ -33,9 +33,6 @@ pub const OTHER_ROUTES: &str = "(other routes)";
 /// Slow requests kept, newest first.
 pub const SLOW_KEEP: usize = 50;
 
-/// Failed passes remembered per background loop (for the last hour's count).
-const ERRORS_KEEP: usize = 64;
-
 /// Upper bounds of the request latency buckets, in milliseconds; a further bucket holds
 /// everything slower.
 pub const LATENCY_BOUNDS_MS: [f64; 15] = [
@@ -156,7 +153,9 @@ struct LoopState {
     last_took: Option<std::time::Duration>,
     runs: u64,
     errors_total: u64,
-    errors: VecDeque<OffsetDateTime>,
+    last_error_at: Option<OffsetDateTime>,
+    /// Failed passes per minute (minute, count), newest first, at most [`SLOTS`] minutes.
+    error_minutes: VecDeque<(i64, u64)>,
 }
 
 /// One route's requests over a window.
@@ -314,10 +313,15 @@ impl HealthWindow {
         let mut loops = lock(&self.loops);
         if let Some(s) = loops.get_mut(loop_index(r#loop)) {
             s.errors_total += 1;
-            if s.errors.len() == ERRORS_KEEP {
-                s.errors.pop_back();
+            s.last_error_at = Some(now);
+            let minute = minute_of(now);
+            match s.error_minutes.front_mut() {
+                Some((m, n)) if *m == minute => *n += 1,
+                _ => {
+                    s.error_minutes.push_front((minute, 1));
+                    s.error_minutes.truncate(SLOTS);
+                }
             }
-            s.errors.push_front(now);
         }
     }
 
@@ -387,7 +391,8 @@ impl HealthWindow {
 
     /// Every background loop, in [`TickLoop::ALL`] order.
     pub fn loops(&self) -> Vec<LoopSummary> {
-        let hour_ago = self.clock.now() - Duration::hours(1);
+        let now = minute_of(self.clock.now());
+        let window = i64::try_from(SLOTS).unwrap_or(60);
         let loops = lock(&self.loops);
         TickLoop::ALL
             .iter()
@@ -398,8 +403,13 @@ impl HealthWindow {
                 last_took: s.last_took,
                 runs: s.runs,
                 errors_total: s.errors_total,
-                errors_last_hour: s.errors.iter().filter(|t| **t > hour_ago).count() as u64,
-                last_error_at: s.errors.front().copied(),
+                errors_last_hour: s
+                    .error_minutes
+                    .iter()
+                    .filter(|(m, _)| (0..window).contains(&(now - m)))
+                    .map(|(_, n)| n)
+                    .sum(),
+                last_error_at: s.last_error_at,
             })
             .collect()
     }
@@ -436,6 +446,33 @@ mod tests {
         assert!(q.over);
         assert_eq!(q.to_string(), "> 30.00 s");
         assert_eq!(quantile(&LATENCY_BOUNDS_MS, &[0; LAT_N], 0.5), None);
+    }
+
+    #[test]
+    fn counts_every_loop_error_of_the_last_hour() {
+        let clock = Arc::new(crate::clock::TestClock::new(
+            time::macros::datetime!(2026-12-13 10:00 UTC),
+        ));
+        let window = HealthWindow::new(clock.clone());
+        for _ in 0..100 {
+            window.tick_error(TickLoop::Wake);
+        }
+        clock.advance(Duration::minutes(30));
+        for _ in 0..50 {
+            window.tick_error(TickLoop::Wake);
+        }
+        let wake = |w: &HealthWindow| {
+            w.loops()
+                .into_iter()
+                .find(|l| l.r#loop == TickLoop::Wake)
+                .unwrap()
+        };
+        assert_eq!(wake(&window).errors_last_hour, 150);
+        clock.advance(Duration::minutes(40));
+        let l = wake(&window);
+        assert_eq!(l.errors_last_hour, 50);
+        assert_eq!(l.errors_total, 150);
+        assert!(l.last_error_at.is_some());
     }
 
     #[test]

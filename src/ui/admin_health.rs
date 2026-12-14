@@ -297,7 +297,14 @@ pub(super) async fn health_page(
         .collect();
 
     html(&HealthPage {
-        shell: Shell::load(&state, &session, Nav::Settings).await?,
+        // The page reads memory; it still renders when the top bar's counts cannot be read.
+        shell: match Shell::load(&state, &session, Nav::Settings).await {
+            Ok(shell) => shell,
+            Err(e) => {
+                eprintln!("axl: health page: top bar counts unavailable: {e}");
+                Shell::without_pulse(&session, Nav::Settings)
+            }
+        },
         snapshot_at: now
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default(),
