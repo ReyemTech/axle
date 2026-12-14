@@ -2435,8 +2435,7 @@ async fn a_bridge_clock_ahead_of_the_server_still_recovers_mail_after_the_delive
     let after: uuid::Uuid = fake.afters.lock().unwrap()[0].parse().unwrap();
     assert!(
         uuid_ms(&after) <= server_now,
-        "asked from the server's clock ({}), not the bridge's",
-        uuid_ms(&after)
+        "asked from the server's clock, not the bridge's"
     );
     let pokes = adapter.pokes.lock().unwrap().clone();
     assert_eq!(pokes[0], "mail wake");
