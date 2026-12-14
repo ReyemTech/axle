@@ -201,6 +201,60 @@ fn first_lock_waits_out_a_fresh_heartbeat() {
     );
 }
 
+/// The old leader stamps its heartbeat while the contender's lock attempt is in transit: the
+/// contender sends at t=0, the old leader stamps at t=1 and its session ends, and the attempt
+/// answers at t=1.5. Work must not start before the old leader's window closes at t=13, so
+/// the deadline counts from the acquisition, not from the send.
+#[test]
+fn a_heartbeat_stamped_during_the_lock_attempt_is_waited_out() {
+    use axle::service::leader::{LEADER_WINDOW, STARTUP_GRACE, startup_deadline, startup_grace};
+    use std::time::Duration;
+    use time::macros::datetime;
+    use tokio::time::Instant;
+
+    let clock = TestClock::new(datetime!(2026-12-14 4:00 UTC));
+    let millis = time::Duration::milliseconds;
+    let sent_wall = clock.now();
+    let sent = Instant::now();
+    clock.advance(millis(1000));
+    let old_beat_at = clock.now();
+    clock.advance(millis(500));
+    let acquired_wall = clock.now();
+    let acquired_at = sent + Duration::from_millis(1500);
+    let window_end = old_beat_at + LEADER_WINDOW;
+
+    let start_at = startup_deadline(Some(old_beat_at), acquired_wall, acquired_at);
+    assert_eq!(start_at - acquired_at, Duration::from_millis(11_500));
+    assert_eq!(acquired_wall + (start_at - acquired_at), window_end);
+    // Anchored at the send, the stamp looks future-dated and work would start at t=12,
+    // a second before the old leader's window closes.
+    let from_send = sent + startup_grace(Some(old_beat_at), sent_wall);
+    assert!(sent_wall + (from_send - sent) < window_end);
+
+    // No heartbeat, or a stale one: the startup grace from acquisition.
+    assert_eq!(
+        startup_deadline(None, acquired_wall, acquired_at),
+        acquired_at + STARTUP_GRACE
+    );
+    assert_eq!(
+        startup_deadline(
+            Some(acquired_wall - millis(60_000)),
+            acquired_wall,
+            acquired_at
+        ),
+        acquired_at + STARTUP_GRACE
+    );
+    // Stamped after the acquisition (skew): the whole window from acquisition.
+    assert_eq!(
+        startup_deadline(
+            Some(acquired_wall + millis(30_000)),
+            acquired_wall,
+            acquired_at
+        ),
+        acquired_at + LEADER_WINDOW
+    );
+}
+
 #[cfg(feature = "pg-tests")]
 mod postgres {
     use super::*;

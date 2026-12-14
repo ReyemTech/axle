@@ -50,18 +50,38 @@ enum Election {
 /// How long a replica that won the lock on its first attempt after boot waits before
 /// starting work, given the stored leader heartbeat and the time it won the lock.
 ///
+/// `acquired_at` must be read after the lock attempt has answered, not before it was sent:
+/// the previous leader can stamp while the attempt is in transit, and only an instant taken
+/// after acquisition is guaranteed to be later than that stamp.
+///
 /// A leader stamps the heartbeat when it wins the lock and with every session probe (the
-/// stamp is the probe's start), and its term ends at most [`LEADER_WINDOW`] after that. So when the heartbeat is younger than the
-/// window, the previous leader may still be running: wait the rest of its window, and never
-/// less than [`STARTUP_GRACE`]. With no heartbeat, or a stale one, wait [`STARTUP_GRACE`].
-/// A heartbeat stamped in the future (clock skew between replicas) waits the whole window.
-/// The age compares two replicas' clocks, so it assumes they are synchronised (NTP).
-pub fn startup_grace(heartbeat: Option<OffsetDateTime>, now: OffsetDateTime) -> Duration {
+/// stamp is the probe's start), and its term ends at most [`LEADER_WINDOW`] after that. So
+/// when the heartbeat is younger than the window, the previous leader may still be running:
+/// wait the rest of its window, and never less than [`STARTUP_GRACE`]. With no heartbeat, or
+/// a stale one, wait [`STARTUP_GRACE`]. A heartbeat stamped later than `acquired_at` (clock
+/// skew between replicas) waits the whole window: the previous leader's last successful
+/// probe started before its session ended, so before this acquisition, and its term ends
+/// within one window of it whatever the clocks say. The age compares two replicas' clocks,
+/// so it assumes they are synchronised (NTP).
+pub fn startup_grace(heartbeat: Option<OffsetDateTime>, acquired_at: OffsetDateTime) -> Duration {
     let Some(beat_at) = heartbeat else {
         return STARTUP_GRACE;
     };
-    let age = Duration::try_from(now - beat_at).unwrap_or(Duration::ZERO);
+    let age = Duration::try_from(acquired_at - beat_at).unwrap_or(Duration::ZERO);
     LEADER_WINDOW.saturating_sub(age).max(STARTUP_GRACE)
+}
+
+/// When a replica that won the lock on its first attempt after boot may start work: the later
+/// of [`STARTUP_GRACE`] after acquisition and the end of the previous leader's window
+/// (`beat_at + LEADER_WINDOW`), never more than [`LEADER_WINDOW`] after acquisition (see
+/// [`startup_grace`]). `acquired_wall` and `acquired_at` are the same instant, read from the
+/// heartbeat clock and the monotonic clock after the lock attempt answered.
+pub fn startup_deadline(
+    heartbeat: Option<OffsetDateTime>,
+    acquired_wall: OffsetDateTime,
+    acquired_at: Instant,
+) -> Instant {
+    acquired_at + startup_grace(heartbeat, acquired_wall)
 }
 
 pub struct LeaderLease {
@@ -168,46 +188,55 @@ impl LeaderLease {
         Work: Future<Output = ()>,
     {
         let mut connection = LeaderConnection::connect(url).await?;
-        let (acquired_at, beat_at, first) = loop {
+        let (acquired_at, acquired_wall, first) = loop {
             self.queries.fetch_add(1, Ordering::Relaxed);
-            let (sent, beat_at) = (Instant::now(), self.clock.now());
             let acquired = connection.try_acquire().await?;
             let first = std::mem::replace(booting, false);
             if acquired {
-                break (sent, beat_at, first);
+                // Read after the attempt answered, not before it was sent: the previous
+                // leader may have stamped while the attempt was in transit, and every
+                // deadline and the first stamp below must be later than that stamp.
+                break (Instant::now(), self.clock.now(), first);
             }
             tokio::time::sleep(POLL_EVERY).await;
         };
-        let grace = if first {
+        let start_at = if first {
             // Read the previous leader's heartbeat before this replica stamps its own.
             match tokio::time::timeout(IO_TIMEOUT, self.store.leader_heartbeat()).await {
-                Ok(Ok(heartbeat)) => startup_grace(heartbeat.map(|h| h.beat_at), beat_at),
+                Ok(Ok(heartbeat)) => {
+                    startup_deadline(heartbeat.map(|h| h.beat_at), acquired_wall, acquired_at)
+                }
                 Ok(Err(e)) => {
                     eprintln!("axl: reading the leader heartbeat: {e}; waiting the takeover grace");
-                    TAKEOVER_GRACE
+                    acquired_at + TAKEOVER_GRACE
                 }
                 Err(_) => {
                     eprintln!(
                         "axl: reading the leader heartbeat timed out; waiting the takeover grace"
                     );
-                    TAKEOVER_GRACE
+                    acquired_at + TAKEOVER_GRACE
                 }
             }
         } else {
-            TAKEOVER_GRACE
+            acquired_at + TAKEOVER_GRACE
         };
         // Stamped on the lock session before work can start: if the session is lost first,
         // the stamp fails and the term never starts; once stored, a replica booting after
-        // this session ends waits out this term's window too.
+        // this session ends waits out this term's window too. The stamp is the acquisition
+        // instant, so with synchronised clocks it is never older than the stamp it replaces
+        // (the previous session ended before this acquisition). If skew makes the stored
+        // stamp later, `startup_deadline` already waited the whole window for it, and this
+        // stamp still bounds the previous term: that term ends within one window of this
+        // acquisition, so a replica waiting out this stamp's window waits out both.
         self.queries.fetch_add(1, Ordering::Relaxed);
         connection
-            .beat_before(Instant::now() + IO_TIMEOUT, &self.holder, beat_at)
+            .beat_before(Instant::now() + IO_TIMEOUT, &self.holder, acquired_wall)
             .await?;
         tokio::select! {
             biased;
             result = monitor(&mut connection, acquired_at, self) => result,
             () = async {
-                tokio::time::sleep_until(acquired_at + grace).await;
+                tokio::time::sleep_until(start_at).await;
                 let _held = self.mark_leading();
                 eprintln!("axl: acquired background leadership");
                 work().await;
