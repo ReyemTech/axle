@@ -1356,6 +1356,10 @@ impl Bridge {
                 wake::PendingMail::Wake {
                     count: number("count").max(1),
                     held: number("held"),
+                    newest: body
+                        .get("cursor")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
                 }
             } else if number("held") > 0 {
                 wake::PendingMail::Held

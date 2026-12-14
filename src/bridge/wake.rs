@@ -317,11 +317,16 @@ fn reconcile_wake(session: SessionId, id: &str, count: u32) -> String {
 }
 
 /// The server's answer to a reconcile (`POST /v1/wake/pending`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingMail {
     /// `count` messages would wake the session now; `held` more would but are held for now
     /// (asked again after the notice, as the router will not resend their wakes).
-    Wake { count: u32, held: u32 },
+    /// `newest` is the newest message the server considered (its `cursor`).
+    Wake {
+        count: u32,
+        held: u32,
+        newest: Option<String>,
+    },
     /// Some would, but are held for now (wake-ups paused, quiet hours, peer mail while the
     /// session is busy): asked again later, as the router will not resend its wake.
     Held,
@@ -398,7 +403,7 @@ fn spawn_reconcile(
         let mut attempt = 0u32;
         // The answer the last delivered notice announced while some mail was still held:
         // the same answer again is that mail still unread, not news.
-        let mut announced: Option<(u32, u32)> = None;
+        let mut announced: Option<(u32, u32, Option<String>)> = None;
         loop {
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
@@ -409,8 +414,16 @@ fn spawn_reconcile(
                 return;
             }
             match answer {
-                Ok(PendingMail::Wake { count, held }) if announced == Some((count, held)) => {}
-                Ok(PendingMail::Wake { count, held }) => {
+                Ok(PendingMail::Wake {
+                    count,
+                    held,
+                    newest,
+                }) if announced.as_ref() == Some(&(count, held, newest.clone())) => {}
+                Ok(PendingMail::Wake {
+                    count,
+                    held,
+                    newest,
+                }) => {
                     let id = if let Some(waiting) = lanes.pending.outstanding_notice() {
                         // An earlier reconcile's notice still waits for the harness (a
                         // reconnect replaced that reconcile): it announces this mail too.
@@ -419,15 +432,26 @@ fn spawn_reconcile(
                         // The first notice goes under the reconcile's own id, once however
                         // many streams owe it; a retry after a notice that did not reach
                         // the harness goes under a new one.
-                        let id = if attempt == 0 {
+                        let mut id = if attempt == 0 {
                             r.id.clone()
                         } else {
                             format!("{}-{attempt}", r.id)
                         };
                         attempt += 1;
                         if attempt == 1 && !busy.saw(&id) {
-                            busy.reconcile_settled(session, generation);
-                            return;
+                            // This id announced mail before (streams that ended at the same
+                            // position): settled only if the newest mail is what it
+                            // announced; newer mail gets a notice of its own.
+                            let fresh =
+                                format!("{}-{}", r.id, newest.as_deref().unwrap_or("unknown"));
+                            if newest.is_none()
+                                || lanes.pending.announced().as_deref() == newest.as_deref()
+                                || !busy.saw(&fresh)
+                            {
+                                busy.reconcile_settled(session, generation);
+                                return;
+                            }
+                            id = fresh;
                         }
                         lanes.send(reconcile_wake(session, &id, count));
                         lanes.pending.set_notice(&id);
@@ -445,12 +469,15 @@ fn spawn_reconcile(
                         tokio::time::sleep(bridge.inner.config.heartbeat).await;
                     };
                     if sent {
+                        if let Some(newest) = &newest {
+                            lanes.pending.set_announced(newest);
+                        }
                         // Held mail is asked about again until it wakes or is read.
                         if held == 0 {
                             busy.reconcile_settled(session, generation);
                             return;
                         }
-                        announced = Some((count, held));
+                        announced = Some((count, held, newest));
                     }
                 }
                 Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => {
@@ -798,6 +825,8 @@ struct PendingState {
     /// The last reconcile notice queued: while it waits, a later reconcile adopts it
     /// instead of queuing another, so a session has at most one outstanding.
     notice: Option<String>,
+    /// The newest message the last delivered reconcile notice announced.
+    announced: Option<String>,
 }
 
 #[derive(Default)]
@@ -923,6 +952,16 @@ impl Pending {
             .expect("pending lock")
             .sent
             .insert(id.to_string());
+    }
+
+    /// The newest message (by id) a delivered reconcile notice announced.
+    fn announced(&self) -> Option<String> {
+        self.state.lock().expect("pending lock").announced.clone()
+    }
+
+    /// Records the newest message a delivered reconcile notice announced.
+    fn set_announced(&self, newest: &str) {
+        self.state.lock().expect("pending lock").announced = Some(newest.to_string());
     }
 
     /// The reconcile notice still queued or being delivered, if any.

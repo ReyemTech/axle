@@ -932,7 +932,8 @@ impl Busy {
     }
 
     /// The reconcile `session`'s next stream owes, if any: once after an in-place switch
-    /// (from its last position, else from when the old process stopped), and after a stream
+    /// (from its last position, else from the start: no server position is known), and
+    /// after a stream
     /// that had reached a position ended (from that position). `None` otherwise.
     pub fn reconcile_for(&self, session: SessionId) -> Option<Reconcile> {
         let state = lock(&self.0.state);
@@ -941,8 +942,10 @@ impl Busy {
         if let Some(stopped) = state.reconcile_switch
             && !state.reconciled.contains(&session)
         {
+            // With no position, the old process's stop time is this machine's clock, which
+            // may run ahead of the server's: all undelivered mail is asked about instead.
             return Some(Reconcile {
-                from_ms: earliest(at.unwrap_or(stopped)),
+                from_ms: earliest(at.unwrap_or(0)),
                 id: format!("axl-reconcile-switch-{session}-{stopped}"),
             });
         }
@@ -1784,7 +1787,10 @@ mod tests {
         let ra = busy.reconcile_for(a).expect("owed after a switch");
         assert_eq!(ra.from_ms, 1_700_000_000_000, "from the position");
         let rb = busy.reconcile_for(b).expect("each session");
-        assert_eq!(rb.from_ms, 1_700_000_100_000, "else from the stop");
+        assert_eq!(
+            rb.from_ms, 0,
+            "else all of it: the stop is this machine's clock"
+        );
         assert_ne!(ra.id, rb.id);
         busy.reconciled(a);
         assert_eq!(busy.reconcile_for(a), None, "once per switch");

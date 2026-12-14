@@ -525,7 +525,8 @@ reads only: nothing is logged and no lease or reservation changes.
 `after` is a message id, as for `/v1/receiver/pending`; absent, all undelivered direct mail
 counts. An id that names no message (one since purged, or one the bridge makes up) is read
 as a time: mail created after its UUIDv7 timestamp counts. The bridge sends a UUIDv7 for its
-stream's last `Cursor` position less 10 minutes, with no random bits. The answer is the one
+stream's last `Cursor` position less 10 minutes, with no random bits (after a switch with
+no position, the Unix epoch: all undelivered mail). The answer is the one
 `/v1/receiver/pending` gives, by the same rules: `200 {"wake": bool, "count", "newer",
 "held", "cursor"}`.
 
@@ -537,7 +538,9 @@ waits for a busy harness, a later reconcile adopts it instead of queuing another
 this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
 its own for that switch or stream position, so it is delivered once and its outcome is not
 reported to `/v1/wake/result`. A notice that does not reach the harness (held, failed) is
-followed by a new question and, if mail still waits, a new notice. A stream that ends before
+followed by a new question and, if mail still waits, a new notice. A later reconcile at
+the same position sends a notice only when the answer's `cursor` (its newest message) is
+not the one a delivered notice already announced. A stream that ends before
 its first `Cursor` is reconciled from when it opened, by the server's clock (the stream
 response's `Date` header; without one, all undelivered mail is asked about). Held mail
 (`held` above 0, even beside waking mail whose notice was delivered) and a failed request are asked
