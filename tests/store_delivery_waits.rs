@@ -825,3 +825,36 @@ store_matrix!(
         assert!(f.waits(task).await.is_empty());
     }
 );
+
+store_matrix!(
+    a_merge_read_again_is_one_sample,
+    |store: Arc<dyn Store>| async move {
+        // The terminal write ran, then the PR row update failed, so the row is still open: a
+        // reading opens a stretch again, and the merge is read and written a second time.
+        let f = fixture(&store).await;
+        let task = f.task_with_pr(7).await;
+        assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+        assert!(f.ready(task, min(10), MERGED).await);
+        assert!(f.ready(task, min(20), ReadySeen::Ready).await);
+        assert!(f.ready(task, min(10), MERGED).await, "ends the new stretch");
+        assert!(!f.ready(task, min(10), MERGED).await, "nothing left open");
+        assert_eq!(
+            f.waits(task).await.iter().map(shape).collect::<Vec<_>>(),
+            [
+                (
+                    WaitKind::ReadyToMerge,
+                    T0,
+                    Some(min(10)),
+                    Some(WaitOutcome::Answered)
+                ),
+                (
+                    WaitKind::ReadyToMerge,
+                    min(20),
+                    Some(min(20)),
+                    Some(WaitOutcome::Broken)
+                ),
+            ]
+        );
+        assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 10 * 60)]);
+    }
+);

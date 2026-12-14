@@ -214,6 +214,25 @@ pub fn ready_step_for(
     }
 }
 
+/// `step` once the store knows whether a ready-to-merge episode of the task already ended
+/// by this same merge (`recorded`: one names the PR, `DeliveryWait::repo`/`number`). The
+/// terminal write runs before the PR row moves and is not in its transaction, so a row
+/// update that failed after it leaves the row open, and the merge is read and written
+/// again: that retry never counts a second sample. A stretch a reading opened in between
+/// ends as broken.
+pub fn once_per_merge(step: ReadyStep, recorded: bool) -> ReadyStep {
+    match step {
+        ReadyStep::Close {
+            at, merged: true, ..
+        } if recorded => ReadyStep::Close {
+            at,
+            outcome: WaitOutcome::Broken,
+            merged: false,
+        },
+        other => other,
+    }
+}
+
 /// Whether a task row with `status` (`None`: gone) as an event leaves it ends its open
 /// ready-to-merge stretch: the task left `delivering` (cancelled, reopened to `claimed`,
 /// done without a merge), so the owner is no longer waited on; the stretch ends broken.
@@ -366,6 +385,25 @@ mod tests {
             at: T0 + time::Duration::minutes(min),
             seen,
         }
+    }
+
+    #[test]
+    fn a_merge_is_answered_once() {
+        let answered = ReadyStep::Close {
+            at: T0,
+            outcome: WaitOutcome::Answered,
+            merged: true,
+        };
+        assert_eq!(once_per_merge(answered, false), answered);
+        assert_eq!(
+            once_per_merge(answered, true),
+            ReadyStep::Close {
+                at: T0,
+                outcome: WaitOutcome::Broken,
+                merged: false,
+            }
+        );
+        assert_eq!(once_per_merge(ReadyStep::Open, true), ReadyStep::Open);
     }
 
     #[test]

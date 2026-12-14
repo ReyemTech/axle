@@ -79,8 +79,10 @@ pub async fn reading(
 /// merge time, a close at `now`. The store finds the task by the PR's repo and number while
 /// its row is still open, so a PR read merged or closed again changes nothing; so does
 /// anything else, or a PR no task holds. A task that is not `delivering` records no sample:
-/// the store ends a stretch it still has open as broken (`store::ready_step_for`). Whether a
-/// step was written.
+/// the store ends a stretch it still has open as broken (`store::ready_step_for`). It is not
+/// in the row update's transaction: a merge written again after a failed row update ends
+/// any stretch opened since as broken, never a second sample (`store::once_per_merge`).
+/// Whether a step was written.
 pub async fn terminal(
     store: &dyn Store,
     s: &PrSnapshot,

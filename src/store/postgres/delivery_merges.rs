@@ -126,9 +126,15 @@ pub(super) async fn axle_kind(
                         AND jsonb_typeof(e.payload -> 'numbers') = 'array'
                         AND (e.payload -> 'numbers') @> to_jsonb($2::bigint))
              OR EXISTS (SELECT 1 FROM engine_actions a
-                         WHERE a.scope_id = axl_current_scope() AND lower(a.repo_path) = $1 AND a.number = $2
-                           AND a.action_kind IN ('merge_pr', 'merge_stack') AND a.mode = 'live'
-                           AND a.outcome IN ('pending', 'done')),
+                         WHERE a.scope_id = axl_current_scope() AND lower(a.repo_path) = $1
+                           AND a.mode = 'live' AND a.outcome IN ('pending', 'done')
+                           AND ((a.action_kind = 'merge_pr' AND a.number = $2)
+                                OR (a.action_kind = 'merge_stack'
+                                    AND (a.number = $2
+                                         OR (jsonb_typeof(a.detail -> 'heads') = 'array'
+                                             AND (a.detail -> 'heads')
+                                                 @> jsonb_build_array(
+                                                        jsonb_build_object('number', $2::bigint))))))),
              EXISTS (SELECT 1 FROM task_events e
                       WHERE e.scope_id = axl_current_scope() AND e.kind = 'merged_from_ui'
                         AND e.payload ->> 'number' = $2::text

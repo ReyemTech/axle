@@ -131,9 +131,14 @@ pub(super) async fn axle_kind(
                         AND EXISTS (SELECT 1 FROM json_each(e.payload, '$.numbers') j
                                      WHERE j.value = ?3))
              OR EXISTS (SELECT 1 FROM engine_actions a
-                         WHERE a.scope_id = ?1 AND lower(a.repo_path) = ?2 AND a.number = ?3
-                           AND a.action_kind IN ('merge_pr', 'merge_stack') AND a.mode = 'live'
-                           AND a.outcome IN ('pending', 'done')),
+                         WHERE a.scope_id = ?1 AND lower(a.repo_path) = ?2 AND a.mode = 'live'
+                           AND a.outcome IN ('pending', 'done')
+                           AND ((a.action_kind = 'merge_pr' AND a.number = ?3)
+                                OR (a.action_kind = 'merge_stack'
+                                    AND (a.number = ?3
+                                         OR EXISTS (SELECT 1 FROM json_each(a.detail, '$.heads') h
+                                                     WHERE json_extract(h.value, '$.number')
+                                                           = ?3))))),
              EXISTS (SELECT 1 FROM task_events e
                       WHERE e.scope_id = ?1 AND e.kind = 'merged_from_ui'
                         AND json_extract(e.payload, '$.number') = ?3

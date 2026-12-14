@@ -248,6 +248,15 @@ async fn delivery_health_owner_waits() {
         }
     };
 
+    super::stage_board::set_stages(
+        &app,
+        &alice,
+        &[
+            axle::domain::DeliveryStage::InPr,
+            axle::domain::DeliveryStage::Merged,
+        ],
+    )
+    .await;
     // This period: waits of 1h, 2h and 10h; the previous period: one of 30 minutes.
     let days = 24 * 60;
     for (number, ago, wait) in [
@@ -256,16 +265,15 @@ async fn delivery_health_owner_waits() {
         (3, 5 * days, 600),
         (4, 40 * days, 30),
     ] {
-        let task = app.task(&alice, "Ready", None).await.id;
-        app.state
-            .delivery
-            .link_pr(
-                Caller::Human,
-                task,
-                &format!("https://github.com/acme/platform-infra/pull/{number}"),
-            )
-            .await
-            .unwrap();
+        // Only a delivering task waits on the owner's merge.
+        let task = super::stage_board::delivering(
+            &app,
+            &alice,
+            "Ready",
+            &format!("https://github.com/acme/platform-infra/pull/{number}"),
+        )
+        .await
+        .id;
         ready(task, ago + wait, ReadySeen::Ready).await;
         let merged = ReadySeen::Merged {
             repo: "acme/platform-infra",

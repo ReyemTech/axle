@@ -12,7 +12,7 @@ use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
     DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, drops_ready,
-    follows_event, merge_outcome, ready_left, ready_step_for, task_wait_changes,
+    follows_event, merge_outcome, once_per_merge, ready_left, ready_step_for, task_wait_changes,
 };
 
 use super::PostgresStore;
@@ -202,6 +202,29 @@ async fn ready_marks(
     Ok((status, open, last))
 }
 
+/// Whether one of `task`'s ready-to-merge episodes already ended by the merge `w` names
+/// (`store::once_per_merge`); `false` for any other write.
+async fn merge_recorded(
+    c: &mut PgConnection,
+    task: TaskId,
+    w: &ReadyWaitWrite<'_>,
+) -> StoreResult<bool> {
+    let ReadySeen::Merged { repo, number } = w.seen else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM delivery_waits
+                         WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2
+                           AND ended_at IS NOT NULL AND repo = $3 AND number = $4)",
+    )
+    .bind(task.as_uuid())
+    .bind(WaitKind::ReadyToMerge.as_str())
+    .bind(repo)
+    .bind(number)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
 impl PostgresStore {
     pub(super) async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
         let kind = WaitKind::ReadyToMerge;
@@ -230,7 +253,11 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?;
         let (status, open_at, last) = ready_marks(&mut tx, task).await?;
-        match ready_step_for(status.as_deref(), open_at, last, w) {
+        let recorded = merge_recorded(&mut tx, task, w).await?;
+        match once_per_merge(
+            ready_step_for(status.as_deref(), open_at, last, w),
+            recorded,
+        ) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, task, kind, w.at).await?,
             ReadyStep::Seen => {

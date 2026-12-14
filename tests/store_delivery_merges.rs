@@ -887,3 +887,61 @@ mod backfill {
         common::resume(outcome);
     }
 }
+
+// Axle's stack auto-merge is one `merge_stack` action keyed by one PR of the stack; every PR
+// its `heads` list is Axle's merge, so an upper PR merged before the `auto_merged` audit is
+// recorded is never counted as the owner's. A PR outside the run is not.
+store_matrix!(a_stack_auto_merge_names_every_pr_it_merged, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey};
+    let key = PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: REPO.into(),
+        number: 7,
+    };
+    let detail = serde_json::json!({
+        "up_to": 8,
+        "heads": [{"number": 7, "head": "a7"}, {"number": 8, "head": "a8"}],
+        "evidence": [],
+    });
+    store
+        .record_engine_action(&EngineActionWrite {
+            key: &key,
+            head_sha: "a7",
+            rule: "auto_merge",
+            task_id: None,
+            decision: DecisionKind::Action,
+            action_kind: Some("merge_stack"),
+            idempotency_key: None,
+            reason: "stack clear",
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Pending,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    for n in [7, 8, 9] {
+        let mut pr = Pr::new(n, T0, "feat: stack", &["src/a.rs"]);
+        pr.by = None;
+        record(&*store, pr).await;
+    }
+    let kind = |n: i64| {
+        let store = store.clone();
+        async move {
+            store
+                .delivery_merge(REPO, n)
+                .await
+                .unwrap()
+                .unwrap()
+                .merged_by_kind
+        }
+    };
+    assert_eq!(kind(7).await, MergedByKind::Auto, "the keyed PR");
+    assert_eq!(kind(8).await, MergedByKind::Auto, "an upper PR of the run");
+    assert_eq!(kind(9).await, MergedByKind::Forge, "outside the run");
+});

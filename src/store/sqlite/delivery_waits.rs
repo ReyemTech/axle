@@ -10,7 +10,7 @@ use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
     DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, drops_ready,
-    follows_event, merge_outcome, ready_left, ready_step_for, task_wait_changes,
+    follows_event, merge_outcome, once_per_merge, ready_left, ready_step_for, task_wait_changes,
 };
 
 use super::SqliteStore;
@@ -224,6 +224,31 @@ async fn ready_marks(
     Ok((status, open, last.as_deref().map(ts::dec).transpose()?))
 }
 
+/// Whether one of `task`'s ready-to-merge episodes already ended by the merge `w` names
+/// (`store::once_per_merge`); `false` for any other write.
+async fn merge_recorded(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    w: &ReadyWaitWrite<'_>,
+) -> StoreResult<bool> {
+    let ReadySeen::Merged { repo, number } = w.seen else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM delivery_waits
+                         WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3
+                           AND ended_at IS NOT NULL AND repo = ?4 AND number = ?5)",
+    )
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(WaitKind::ReadyToMerge.as_str())
+    .bind(repo)
+    .bind(number)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
 impl SqliteStore {
     pub(super) async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
         let in_scope = self.db.scope();
@@ -245,7 +270,11 @@ impl SqliteStore {
             return Ok(false);
         };
         let (status, open_at, last) = ready_marks(&mut tx, in_scope, task).await?;
-        match ready_step_for(status.as_deref(), open_at, last, w) {
+        let recorded = merge_recorded(&mut tx, in_scope, task, w).await?;
+        match once_per_merge(
+            ready_step_for(status.as_deref(), open_at, last, w),
+            recorded,
+        ) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, in_scope, task, kind, w.at).await?,
             ReadyStep::Seen => {
