@@ -246,7 +246,25 @@ sum by (reason) (axl_autonomy_held_tasks)
 axl_github_rate_limit_remaining
 ```
 
-Example alerts, as a prometheus-operator `PrometheusRule` (the same `rules` work in a plain
+The chart ships Axle's operational alerts (slow routes, a saturated database pool, failing
+background jobs, a failing event relay, Axle down) as a `PrometheusRule`; every threshold,
+duration and severity is a value, and each alert links to its runbook. See
+[Monitoring: Alert rules](../monitoring.md#alert-rules):
+
+```yaml
+metrics:
+  enabled: true
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack   # whatever your Prometheus selects rules by
+```
+
+A Grafana dashboard is in `deploy/grafana/axle.json`
+([Monitoring: Grafana dashboard](../monitoring.md#grafana-dashboard)).
+
+More example alerts on the workflow series, which the chart does not ship, as a
+prometheus-operator `PrometheusRule` of your own (the same `rules` work in a plain
 Prometheus rules file):
 
 ```yaml
@@ -286,8 +304,8 @@ spec:
             summary: "Axle could not read the database for its gauges"
 ```
 
-`AxleScrapeErrors` is the closest signal to database trouble: the server does not yet export
-store latency, so there is no p95 query to alert on.
+`AxleScrapeErrors` means the leader could not read the database for its gauges; the chart's
+`AxleDbPoolSaturated` and `AxleSlowRoute` cover database latency.
 
 ## Check the chart
 
@@ -296,5 +314,5 @@ bash tests/helm.sh
 ```
 
 It lints and renders every mode and asserts the variables, the Secret, the schema
-rejections, the merged allowed hosts, and the metrics Service, ServiceMonitor and ingress
-backend.
+rejections, the merged allowed hosts, and the metrics Service, ServiceMonitor,
+PrometheusRule and ingress backend.

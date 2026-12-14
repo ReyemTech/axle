@@ -299,6 +299,9 @@ The endpoint has no authentication, so only the scraper should reach it: a clust
 Service port, a private network or a loopback bind with a local agent. Never route it through
 the public ingress. See [Security: metrics](security.md#metrics).
 
+[Monitoring](monitoring.md) covers scraping, the Helm chart's alert rules and their
+runbooks, and the Grafana dashboard.
+
 Every name starts `axl_`; counters end `_total`. Label values come from fixed sets, so the
 number of series stays small. The one exception is `axl_account_limit_used_percent`, whose
 `host`, `harness` and `account` grow with the machines and harness logins you enrol.
