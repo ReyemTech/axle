@@ -267,6 +267,74 @@ impl ServerHandler for AxleMcp {
             .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
+
+    /// The core tools (in the catalog's order), then the embedder's (`with_mcp_tools`, in
+    /// registration order).
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let mut tools = self.tool_router.list_all();
+        tools.extend(self.state.mcp_tools.definitions().iter().cloned());
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
+    /// A core tool through the tool router; an embedder's after resolving the caller.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if let Some((tool, _)) = self.state.mcp_tools.get(&request.name) {
+            return Ok(self.call_extension(tool, request, &context).await.into());
+        }
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router
+            .get(name)
+            .cloned()
+            .or_else(|| self.state.mcp_tools.get(name).map(|(_, def)| def.clone()))
+    }
+}
+
+impl AxleMcp {
+    /// Runs an embedder's tool: resolves the caller and records the call as a core tool
+    /// call does, then hands the handler the caller and the scope.
+    async fn call_extension(
+        &self,
+        tool: &crate::embed::ExtTool,
+        request: rmcp::model::CallToolRequestParams,
+        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> CallToolResult {
+        let Some(parts) = context.extensions.get::<Parts>() else {
+            return render(Err(ToolError::internal(
+                "an extension tool call reached /mcp without its HTTP request",
+            )));
+        };
+        let me = match self.identify(parts).await {
+            Ok(me) => me,
+            Err(e) => return render(Err(e)),
+        };
+        let ctx = crate::embed::tools::ToolContext::new(
+            me,
+            crate::embed::ScopeContext::new(self.state.clone()),
+        );
+        crate::embed::tools::run(tool, ctx, request.arguments.unwrap_or_default()).await
+    }
 }
 
 /// What the caller presents, from the `X-Axl-*` headers. Missing host / harness are

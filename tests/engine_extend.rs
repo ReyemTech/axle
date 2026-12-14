@@ -1,7 +1,8 @@
 //! An embedder extends the delivery engine through the public API only: it registers its
 //! own rule and action handler on `AppState`, the rule pass records the rule's decisions in
 //! `engine_actions`, the Activity tab lists them under the rule's label, and a duplicate rule
-//! id is refused.
+//! id is refused. The same registrations through `embed::ServerBuilder` reach the Engine
+//! page, and `build()` runs the registry's checks.
 
 #[allow(unused_macros)]
 mod common;
@@ -561,4 +562,184 @@ fn old_snapshot_without_extra_decodes() {
     let s: PrSnapshot = serde_json::from_value(json).unwrap();
     assert!(s.extra.is_empty() && s.extra_errors.is_empty() && s.delivery.is_none());
     assert_eq!(s.extra::<Plan>("acme.plan").map(|p| p.plan), None);
+}
+
+// ---------------------------------------------------------------- through the builder
+
+use axle::embed::{BuildError, ServerBuilder};
+
+fn builder_config() -> ServerConfig {
+    ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+async fn builder() -> ServerBuilder {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    ServerBuilder::new(builder_config(), store)
+}
+
+/// Signs in to `app`'s UI and GETs `path`: the status and body.
+async fn ui_get(app: &axum::Router, path: &str) -> (StatusCode, String) {
+    let login = app
+        .clone()
+        .oneshot(
+            Request::post("/ui/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("secret={SECRET}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, body)
+}
+
+/// The Rule owners row of `rule` on the Health tab.
+fn owner_row(body: &str, rule: &str) -> String {
+    let doc = scraper::Html::parse_document(body);
+    let sel = scraper::Selector::parse(&format!("tr[data-rule=\"{rule}\"]")).unwrap();
+    doc.select(&sel)
+        .next()
+        .unwrap_or_else(|| panic!("no owner row for {rule}: {body}"))
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[tokio::test]
+async fn builder_rule_shows_on_the_engine_page_as_shadow_until_set_to_engine() {
+    let server = builder()
+        .await
+        .with_engine_rule(Arc::new(Ping))
+        .with_action_handler(Arc::new(PingHandler))
+        .with_observer_extension(Arc::new(PlanFact))
+        .build()
+        .unwrap();
+    let app = server.router();
+    let (status, body) = ui_get(&app, "/ui/engine/health").await;
+    assert_eq!(status, StatusCode::OK);
+    let row = owner_row(&body, "acme.ping");
+    assert!(row.contains("Acme ping"), "{row}");
+    assert!(row.contains("Engine records only"), "{row}");
+    assert!(row.contains("not set (the default)"), "{row}");
+    // The built-in rules are still there, and still act.
+    assert!(owner_row(&body, "ci_note").contains("Engine acts"));
+    // The Activity tab filters by it (an unknown rule is a 400).
+    assert_eq!(
+        ui_get(&app, "/ui/engine/activity?rule=acme.ping").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        ui_get(&app, "/ui/engine/activity?rule=acme.nope").await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // The owner sets it to `engine` in the defaults.
+    let ctx = server.context();
+    let store = ctx.scopes()[0].store().clone();
+    axle::service::settings::set(
+        &*store,
+        T0,
+        axle::settings::SettingScope::User,
+        "delivery.engine_rules",
+        &serde_json::json!({ "acme.ping": "engine" }),
+    )
+    .await
+    .unwrap();
+    let (_, body) = ui_get(&app, "/ui/engine/health").await;
+    let row = owner_row(&body, "acme.ping");
+    assert!(row.contains("Engine acts"), "{row}");
+}
+
+#[tokio::test]
+async fn builder_runs_the_registry_checks() {
+    struct Builtin;
+    #[async_trait]
+    impl ActionHandler for Builtin {
+        fn kind(&self) -> &str {
+            "note_ci_failing"
+        }
+        async fn execute(&self, _: &Action, _: &ActionTarget<'_>) -> HandlerOutcome {
+            HandlerOutcome::Done
+        }
+    }
+    struct Shadowing;
+    impl Rule for Shadowing {
+        fn id(&self) -> &'static str {
+            "ci_note"
+        }
+        fn label(&self) -> &'static str {
+            "Mine"
+        }
+        fn decide(
+            &self,
+            _: &PrSnapshot,
+            _: &[EngineMark],
+            _: &RuleContext,
+            _: OffsetDateTime,
+        ) -> Decision {
+            Decision::skip(RuleId("ci_note"), "never")
+        }
+    }
+    let cases: Vec<(ServerBuilder, BuildError)> = vec![
+        (
+            builder()
+                .await
+                .with_engine_rule(Arc::new(Ping))
+                .with_engine_rule(Arc::new(Ping)),
+            BuildError::Registry(RegistryError::DuplicateRule("acme.ping".into())),
+        ),
+        (
+            builder().await.with_engine_rule(Arc::new(Shadowing)),
+            BuildError::Registry(RegistryError::DuplicateRule("ci_note".into())),
+        ),
+        (
+            builder()
+                .await
+                .with_action_handler(Arc::new(PingHandler))
+                .with_action_handler(Arc::new(PingHandler)),
+            BuildError::Registry(RegistryError::DuplicateHandler("acme.ping".into())),
+        ),
+        (
+            builder().await.with_action_handler(Arc::new(Builtin)),
+            BuildError::Registry(RegistryError::BuiltinKind("note_ci_failing".into())),
+        ),
+        (
+            builder()
+                .await
+                .with_observer_extension(Arc::new(PlanFact))
+                .with_observer_extension(Arc::new(PlanFact)),
+            BuildError::DuplicateName {
+                kind: "observer extension",
+                name: "acme.plan".into(),
+            },
+        ),
+    ];
+    for (builder, want) in cases {
+        assert_eq!(builder.build().err(), Some(want));
+    }
 }

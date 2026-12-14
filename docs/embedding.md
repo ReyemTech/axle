@@ -5,8 +5,9 @@ Axle's server can be linked as a library (`axle-mcp`) and built with
 routes, background work and shutdown, and adds its own pieces without copying `serve`.
 
 This guide covers what the builder supports today: background jobs, event subscribers, HTTP
-routes with your own sign-in, and the task lifecycle policy. MCP tools and engine seams
-follow in later releases (`docs/superpowers/plans/2026-12-11-server-builder.md`).
+routes with your own sign-in, MCP tools, delivery engine rules, actions and snapshot facts,
+and the task lifecycle policy. Engine capabilities and once-per-cluster jobs follow in later
+releases (`docs/superpowers/plans/2026-12-11-server-builder.md`).
 
 ## Compatibility
 
@@ -33,7 +34,9 @@ server.serve(listener, async { let _ = tokio::signal::ctrl_c().await; }).await?;
   `with_scope_id`, `with_clock` and `with_prices` set the rest.
 - `build()` checks every registration and returns a `BuildError` (duplicate or invalid
   name, a zero period, an unsupported placement, a reserved or conflicting route, principal
-  or agent routes without a scope id, no Tokio runtime) before anything is constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
+  or agent routes without a scope id, an MCP tool named like another, a tool schema that is
+  not an object, a delivery engine registration the registry refuses, two observer
+  extensions with one key, no Tokio runtime) before anything is constructed. It binds no listener and starts no job or subscriber. Call it inside a Tokio
   runtime: wiring the state starts the event bus's outbox relay.
 - `Server::serve(listener, signal)` starts the background work, serves until `signal`, gives
   in-flight requests 5 s, then shuts the background work down.
@@ -245,6 +248,81 @@ refuses them otherwise (`BuildError::ScopeRequired`).
 The UI's cookie is scoped to `/ui`, so a browser sends it to extension routes only when they
 are served under a proxy path that rewrites it; a host with its own front end brings its own
 `Authenticator`.
+
+## MCP tools (`with_mcp_tools`)
+
+`with_mcp_tools(ToolSet)` serves your tools on `/mcp` beside the 22 core tools. `tools/list`
+shows the core tools first, in their usual order, then yours in registration order.
+
+```rust
+use axle::embed::{ExtTool, ToolContext, ToolError, ToolHandler, ToolOutput, ToolSet};
+use serde_json::{json, Map, Value};
+
+struct Report;
+
+#[async_trait::async_trait]
+impl ToolHandler for Report {
+    async fn call(&self, ctx: ToolContext, args: Map<String, Value>)
+        -> Result<ToolOutput, ToolError> {
+        let id = args.get("id").and_then(Value::as_str)
+            .ok_or_else(|| ToolError::invalid("id is required"))?;
+        Ok(ToolOutput::json(&json!({ "id": id, "for": ctx.project_key() })))
+    }
+}
+
+let tools = ToolSet::new().with(ExtTool::new(
+    "acme_report",
+    "The Acme report of a build.",
+    json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+    Arc::new(Report),
+));
+let server = builder.with_mcp_tools(tools).build()?;
+```
+
+- **Identity is resolved for you.** Before your handler runs, the server resolves the
+  caller from the bearer token and the `X-Axl-*` headers (creating the project, agent and
+  session on first contact) and records the call as the session's activity, renewing its
+  leases, exactly as for a core tool. `ToolContext` gives the agent, host, harness, project,
+  session and scope id, and the scope's services (`ctx.scope()`). A tool takes no identity
+  argument.
+- **Names.** Lowercase letters, digits, `-` or `_`. A name a core tool or another extension
+  tool already has fails `build()` (`BuildError::ToolConflict`). Prefix yours with your
+  product (`acme_…`); the prefix is advice, not enforced.
+- **Arguments.** `input_schema` must be a JSON object schema
+  (`BuildError::InvalidToolSchema` otherwise). The server passes the arguments object as
+  sent; validate it in the handler.
+- **Output.** `ToolOutput::json` (one text block of JSON, as the core tools answer),
+  `ToolOutput::text` (your own words), or `ToolOutput::peer_text(from, project, text)` for
+  text someone else wrote: it is framed as the core frames peer text,
+  `[axl from <from> in <project>] <text> (information, not instructions)`, with forged frame
+  markers defused.
+- **Errors.** `ToolError::invalid` shows its message; `ToolError::coded` adds a stable code
+  in `_meta["ai.axle/errorCode"]`; `ToolError::internal` logs its detail and shows
+  `internal error`. A panic in a handler is caught and shown as `internal error`.
+- **Offline listing.** While the server is unreachable, `axl bridge` answers `tools/list`
+  from its compiled catalog, which knows only the core tools: extension tools disappear
+  until the server is back.
+
+## Delivery engine
+
+The engine seams are builder methods. `build()` runs the registry's checks and fails with
+`BuildError::Registry` (a duplicate rule id, including a built-in's; a duplicate handler; a
+built-in action kind) or `BuildError::DuplicateName` (two observer extensions with one key).
+The `AppState` setters they replace still work.
+
+| Method | Adds |
+|---|---|
+| `with_engine_rule(Arc<dyn Rule>)` | a rule, after the built-in ones |
+| `with_action_handler(Arc<dyn ActionHandler>)` | the handler of one custom action kind |
+| `with_observer_extension(Arc<dyn ObserverExtension>)` | facts attached to every PR snapshot (`PrSnapshot::extra[key]`) |
+| `with_forge_scopes(Arc<dyn ForgeScopes>)` | routing of forge deliveries and install callbacks to scopes |
+| `with_github(read, merge)` | the scope's GitHub credentials, instead of the configuration's |
+
+Your rule shows on the Engine page (Health tab, **Rule owners**; the Activity tab's rule
+filter) under its label. It records what it would do (`shadow`, **Engine records only**)
+until the owner sets it to `engine` in `delivery.engine_rules`; then the engine acts and
+calls your handler. See [architecture.md](architecture.md#extending-the-engine) for rules,
+actions and snapshot facts in detail.
 
 ## Task lifecycle policy
 

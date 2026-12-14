@@ -1,5 +1,6 @@
 //! The embedding API: build the server `axl serve` runs, with your own background jobs,
-//! event subscribers and task lifecycle policy, without copying `serve`.
+//! event subscribers, routes, sign-in, MCP tools, delivery engine rules and task lifecycle
+//! policy, without copying `serve`.
 //!
 //! ```no_run
 //! # async fn demo(config: axle::config::ServerConfig, storage: std::sync::Arc<dyn axle::store::Storage>)
@@ -24,6 +25,7 @@ mod routes;
 mod server;
 mod subscriber;
 mod supervisor;
+pub(crate) mod tools;
 
 /// The task lifecycle policy (`ServerBuilder::with_lifecycle_policy`).
 pub mod policy {
@@ -44,6 +46,12 @@ pub use routes::{ExtRoutes, RESERVED_PREFIXES, RouteAuth, RouteSpec, RouteState}
 pub use server::{Running, Server, StartError};
 pub use subscriber::{EventSubscriber, Source, SubscriberError, SubscriberSpec};
 pub use supervisor::{JOB_DRAIN, ShutdownReport, Supervised, TaskKind};
+pub use tools::{ExtTool, ToolContext, ToolError, ToolHandler, ToolOutput, ToolSet};
+
+pub use crate::delivery::engine::extend::ObserverExtension;
+pub use crate::delivery::engine::registry::{ActionHandler, RegistryError, Rule};
+pub use crate::delivery::github::credentials::GithubCredentials;
+pub use crate::http::forge::ForgeScopes;
 
 pub use crate::config::ServerConfig;
 pub use crate::domain::{Actor, ProjectId, ScopeId, TaskId, TokenId};
