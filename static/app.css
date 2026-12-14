@@ -1728,6 +1728,8 @@ a.chip:hover { text-decoration: underline; }
 /* A shortened credential opens to its full key on click, tap or keyboard, not only on hover. */
 .credential-more summary { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
 .credential-full { display: block; margin-top: 4px; }
+/* A Budget row names the installation's account; "App installation 7" is quiet meta beside it. */
+.credential-detail { font-weight: 400; font-size: 12.5px; }
 .reason-toggle { color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
 .reason-more:not([open]) .reason-hide, .reason-more[open] .reason-show { display: none; }
 .reason-full { display: block; margin-top: 4px; white-space: normal; overflow-wrap: anywhere; }

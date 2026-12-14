@@ -162,7 +162,7 @@
         {% for b in rt.budgets %}
         {% for s in b.shares %}
         <tr>
-          <th scope="row" class="mono">{{ b.credential }}</th>
+          <th scope="row" class="engine-credential">{% call ui::credential_name(self.credential(b), b.credential) %}{% endcall %}</th>
           <td>{{ self.api_label(s) }}</td>
           <td>{{ self.window_reset(s) }}</td>
           <td>{{ self.share_text(s) }}</td>
@@ -173,7 +173,7 @@
         </tr>
         {% else %}
         <tr>
-          <th scope="row" class="mono">{{ b.credential }}</th>
+          <th scope="row" class="engine-credential">{% call ui::credential_name(self.credential(b), b.credential) %}{% endcall %}</th>
           <td colspan="6"><span class="muted">no budget share (uncapped)</span></td>
           <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>

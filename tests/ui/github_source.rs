@@ -897,8 +897,32 @@ async fn webhook_block_shows_counts_and_state() {
     let app = with_token().await;
     linked(&app).await;
     record_webhook(&app, "77", axle::store::WebhookOutcome::Accepted).await;
+    record_webhook(&app, "78", axle::store::WebhookOutcome::Accepted).await;
     app.clock.advance(time::Duration::minutes(1));
     record_webhook(&app, "", axle::store::WebhookOutcome::BadSignature).await;
+    // Installation 77 is bound to `acme`; 78 is not known.
+    {
+        use axle::store::{AccountBinding, AccountStatus, ForgeAccountWrite, RepoSelection};
+        app.state
+            .store
+            .upsert_forge_account(&ForgeAccountWrite {
+                forge: "github",
+                host: "github.com",
+                external_id: "77",
+                account_login: "acme",
+                account_kind: "organization",
+                app_id: "123",
+                selection: RepoSelection::All,
+                repositories: &[],
+                permissions: &serde_json::json!({}),
+                events: &[],
+                status: AccountStatus::Active,
+                binding: AccountBinding::Auto,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
     let cookie = app.login().await;
     let page = app.get("/ui/projects", Some(&cookie)).await;
     let text = page.text();
@@ -908,7 +932,9 @@ async fn webhook_block_shows_counts_and_state() {
         text.contains("bad signature (check the webhook secret)"),
         "{text}"
     );
-    assert!(text.contains("Installation 77"), "{text}");
+    assert!(text.contains("Installation 77 · acme"), "{text}");
+    assert!(text.contains("Installation 78"), "{text}");
+    assert!(!text.contains("Installation 78 ·"), "{text}");
     assert!(text.contains("1 accepted"), "{text}");
     assert!(text.contains("Unverified requests"), "{text}");
     assert!(text.contains("1 bad signature"), "{text}");

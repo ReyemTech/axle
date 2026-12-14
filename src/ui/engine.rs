@@ -71,6 +71,8 @@ pub(super) struct ActivityView {
     repos: PickerOptions,
     rows: Vec<EngineAction>,
     capped: bool,
+    /// The rows' App installations' accounts, read once for the page.
+    names: super::reason::InstallationNames,
 }
 
 /// One entry of the rule filter.
@@ -142,9 +144,14 @@ impl EnginePage {
         super::reason::ReasonView::of(a.reason.as_str())
     }
 
-    /// A credential label, short (`App #7`); the template keeps the full key behind a disclosure.
+    /// A credential label, short (`App · ReyemTech`, or `App installation 7` when the
+    /// installation's account is not known); the template keeps the full key behind a
+    /// disclosure.
     fn credential(&self, label: &str) -> String {
-        super::reason::credential_short(label)
+        match &self.activity {
+            Some(a) => a.names.short(label),
+            None => super::reason::credential_short(label),
+        }
     }
 
     fn rule_label(&self, rule: &str) -> String {
@@ -314,7 +321,13 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
     };
     let rows = state.store.list_engine_actions(&filter).await?;
     let repos = super::options::repo_choices(&given(&q.repo).unwrap_or_default());
+    let labels: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.credential.as_deref())
+        .collect();
+    let names = super::reason::InstallationNames::load(state, &labels).await;
     Ok(ActivityView {
+        names,
         repos,
         capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
         filters: ActivityFilters {
@@ -384,7 +397,18 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
         0 => "in sync".to_string(),
         n => format!("{n} missing (run axl github app sync)"),
     });
-    Ok(HealthPanel { h, app_settings }.render()?)
+    let labels: Vec<&str> = h
+        .runtime
+        .iter()
+        .flat_map(|rt| rt.budgets.iter().map(|b| b.credential.as_str()))
+        .collect();
+    let names = super::reason::InstallationNames::load(state, &labels).await;
+    Ok(HealthPanel {
+        h,
+        app_settings,
+        names,
+    }
+    .render()?)
 }
 
 /// The Health tab's panel. Figures from memory (start, reconcile, budget) say "this
@@ -396,6 +420,8 @@ struct HealthPanel {
     /// The GitHub App's settings against the manifest (`service::github_app_sync`): "in
     /// sync" or "N missing"; `None` before the server checked an App.
     app_settings: Option<String>,
+    /// The budgets' App installations' accounts, read once for the panel.
+    names: super::reason::InstallationNames,
 }
 
 /// `90s`, `10m`, `2h`.
@@ -433,6 +459,12 @@ fn took(ms: i64) -> String {
 }
 
 impl HealthPanel {
+    /// A budget's credential: the installation's account with `App installation 7` beside
+    /// it; the template keeps the full key behind a disclosure.
+    fn credential(&self, b: &CredentialBudget) -> super::reason::CredentialName {
+        self.names.name(&b.credential)
+    }
+
     fn ago(&self, t: &OffsetDateTime) -> String {
         ago(self.h.now, *t)
     }

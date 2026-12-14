@@ -106,3 +106,10 @@
 {% macro reason(r) -%}
 {% if let Some(s) = r.summary %}<details class="reason-more"><summary><span class="reason-summary">{{ s }}</span> <span class="reason-toggle reason-show">Show all</span><span class="reason-toggle reason-hide">Show less</span></summary><span class="reason-full">{{ r.full }}</span></details>{% else %}{{ r.full }}{% endif %}
 {%- endmacro %}
+
+{#- A credential as the Budget table names it (`crate::ui::reason::CredentialName`): the App
+    installation's account with "App installation 7" muted beside it, the full key behind
+    the disclosure (click, tap or keyboard, not only hover); a key with no shorter name as is. -#}
+{% macro credential_name(n, key) -%}
+{% if n.name.as_str() != key.as_str() %}<details class="credential-more"><summary><span class="credential-name" title="{{ key }}">{{ n.name }}</span>{% if let Some(d) = n.detail %} <span class="muted credential-detail">{{ d }}</span>{% endif %}</summary><span class="credential-full mono">{{ key }}</span></details>{% else %}<span class="mono">{{ key }}</span>{% endif %}
+{%- endmacro %}
