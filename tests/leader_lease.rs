@@ -134,6 +134,30 @@ async fn a_worker_serves_health_and_readiness_on_the_main_listener() {
     }
 }
 
+/// The lease timing: a fresh start leads in about five seconds, a live leader renews well
+/// inside its window, and a takeover waits that whole window out.
+#[test]
+fn lease_timing_keeps_startup_fast_and_takeover_safe() {
+    use axle::service::leader::{
+        FAILOVER_MAX, LEADER_WINDOW, LEASE_IO_TIMEOUT, POLL_EVERY, STARTUP_GRACE, TAKEOVER_GRACE,
+    };
+    use std::time::Duration;
+
+    assert_eq!(POLL_EVERY, Duration::from_secs(10));
+    assert_eq!(
+        60 / POLL_EVERY.as_secs(),
+        6,
+        "lease queries per minute per replica"
+    );
+    assert_eq!(STARTUP_GRACE, Duration::from_secs(5));
+    // A live leader's next probe is due one poll after the last and must answer within
+    // the I/O timeout, so it renews before its window closes.
+    assert_eq!(LEADER_WINDOW, POLL_EVERY + LEASE_IO_TIMEOUT);
+    assert!(TAKEOVER_GRACE > LEADER_WINDOW);
+    assert_eq!(FAILOVER_MAX, POLL_EVERY + TAKEOVER_GRACE);
+    assert_eq!(FAILOVER_MAX, Duration::from_secs(23));
+}
+
 #[cfg(feature = "pg-tests")]
 mod postgres {
     use super::*;
@@ -143,12 +167,16 @@ mod postgres {
 
     use axle::config::Backend;
     use axle::metrics::TickLoop;
+    use axle::service::leader::{
+        FAILOVER_MAX, LEADER_WINDOW, POLL_EVERY, STARTUP_GRACE, TAKEOVER_GRACE,
+    };
+    use tokio::time::Instant;
 
     const LOCK_CLASS: i64 = 0x4158_4c4c;
     const WAKE_TICK: &str = "axl_tick_seconds_count{loop=\"wake\"} ";
 
-    async fn wait_until(ready: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    async fn wait_until(within: Duration, ready: impl Fn() -> bool) {
+        tokio::time::timeout(within, async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -158,7 +186,7 @@ mod postgres {
     }
 
     async fn wait_for_background_work(replica: &AppState) {
-        wait_until(|| {
+        wait_until(Duration::from_secs(10), || {
             let samples = replica.metrics.encode();
             TickLoop::ALL.into_iter().all(|kind| {
                 has_sample(
@@ -243,11 +271,18 @@ mod postgres {
             let second = state(standby_store.clone(), &alternate_url, Some("worker"));
             // A Postgres wake tick starts with its idle check.
             let mut paused_tick = old_store.pause_at("wake_tick_due");
+            let booted = Instant::now();
             let first_task = first.spawn_leader_tasks();
             tokio::time::timeout(Duration::from_secs(12), paused_tick.reached())
                 .await
                 .expect("the leader started a wake tick");
             assert!(first.leader.is_leader());
+            // A fresh start finds the lock free and waits only the startup grace.
+            let started = booted.elapsed();
+            assert!(
+                started >= STARTUP_GRACE && started < STARTUP_GRACE + Duration::from_secs(4),
+                "a fresh start led after {started:?}"
+            );
             assert!(!has_sample(&first.metrics.encode(), WAKE_TICK));
             assert!(
                 scrape(&first)
@@ -292,6 +327,31 @@ mod postgres {
             assert_eq!(holders.len(), 1, "divergent search paths share one lease");
             let first_pid = holders[0];
             assert_ne!(first_pid, standby_pid);
+
+            // A live leader keeps its lease across polls: it outlives its whole window,
+            // probing at least once, while the standby keeps trying.
+            let probes = first.leader.queries();
+            let tries = second.leader.queries();
+            tokio::time::sleep(LEADER_WINDOW + Duration::from_secs(1)).await;
+            assert!(first.leader.is_leader(), "the live leader kept its term");
+            assert!(!second.leader.is_leader());
+            assert!(
+                first.leader.queries() > probes,
+                "the leader probed its session"
+            );
+            assert!(
+                second.leader.queries() > tries,
+                "the standby polled the lock"
+            );
+            let still: Vec<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_locks
+                  WHERE locktype = 'advisory' AND objsubid = 1 AND classid::bigint = $1",
+            )
+            .bind(LOCK_CLASS)
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+            assert!(still.contains(&first_pid) && !still.contains(&standby_pid));
             let samples = scrape(&second).await;
             assert_follower(&samples);
             // The outbox relay runs on every replica; every other loop only on the leader.
@@ -321,7 +381,8 @@ mod postgres {
                 .await
                 .unwrap();
             assert!(terminated);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            let failed = Instant::now();
+            tokio::time::timeout(POLL_EVERY + Duration::from_secs(3), async {
                 loop {
                     let acquired: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -347,7 +408,7 @@ mod postgres {
             assert!(!second.leader.is_leader());
             assert_eq!(standby_store.calls("wake_tick_due"), 0);
 
-            wait_until(|| {
+            wait_until(FAILOVER_MAX + Duration::from_secs(5), || {
                 assert!(!(first.leader.is_leader() && second.leader.is_leader()));
                 if standby_store.calls("wake_tick_due") > 0 {
                     assert!(!first.leader.is_leader());
@@ -359,6 +420,12 @@ mod postgres {
                 second.leader.is_leader() && standby_store.calls("wake_tick_due") > 0
             })
             .await;
+            // The standby waited out the old leader's whole window after taking the lock.
+            let failover = failed.elapsed();
+            assert!(
+                failover >= TAKEOVER_GRACE && failover < FAILOVER_MAX + Duration::from_secs(3),
+                "failover took {failover:?}"
+            );
             drop(paused_tick);
             assert_follower(&scrape(&first).await);
             wait_for_background_work(&second).await;
@@ -370,7 +437,10 @@ mod postgres {
             // A graceful stop also hands the same lease back to the healthy contender.
             stop(&second, second_task).await;
             assert_follower(&scrape(&second).await);
-            wait_until(|| first.leader.is_leader()).await;
+            wait_until(FAILOVER_MAX + Duration::from_secs(5), || {
+                first.leader.is_leader()
+            })
+            .await;
             stop(&first, first_task).await;
             admin.close().await;
         })
