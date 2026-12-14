@@ -1202,6 +1202,46 @@ mod tests {
     }
 
     #[test]
+    fn gate_four_reads_axles_request_for_an_earlier_head_as_not_pending() {
+        use crate::delivery::engine::review::tests::comment;
+        use crate::service::delivery::review_rounds::request_body;
+        let task = Some(link(TaskStatus::Delivering));
+        let asked_for = |head: &str| {
+            comment(
+                "c1",
+                person("axle-app[bot]", true),
+                &request_body("@codex review", "mario", 3, 5, head, None),
+                AT - time::Duration::minutes(5),
+            )
+        };
+        // Axle asked for 0dd00000 and Codex answered it there; a push moved the head to
+        // #7's: the gate names the missing review, not an unanswered request.
+        let mut moved = pr(7, "feat/a", "main");
+        moved.reviews.items = vec![review(codex(), "0dd00000", Some(0), AT)];
+        moved.conversation.comments.push(asked_for("0dd00000"));
+        let g = gate_of(&moved, &[], task, &am(Mode::Shadow, &moved));
+        fails(g.clone(), "has no review on head");
+        assert!(!matches!(&g, Gate::Fail(why) if why.contains("not answered")));
+        // Reviewed clean on its head: the old request does not hold it back.
+        let mut reviewed = pr(7, "feat/a", "main");
+        reviewed.conversation.comments.push(asked_for("0dd00000"));
+        assert_eq!(
+            gate_of(&reviewed, &[], task, &am(Mode::Shadow, &reviewed)),
+            Gate::Ready { note: None }
+        );
+        // A request for this head that Codex has not answered still holds it.
+        let mut asked = pr(7, "feat/a", "main");
+        asked.reviews.items = vec![review(codex(), "0dd00000", Some(0), AT)];
+        let mut c = asked_for(&head(7));
+        c.created_at = AT + time::Duration::minutes(1);
+        asked.conversation.comments.push(c);
+        fails(
+            gate_of(&asked, &[], task, &am(Mode::Shadow, &asked)),
+            "not answered yet",
+        );
+    }
+
+    #[test]
     fn gate_five_main() {
         let task = Some(link(TaskStatus::Delivering));
         let s = pr(7, "feat/a", "main");

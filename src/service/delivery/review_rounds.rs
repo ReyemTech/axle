@@ -78,6 +78,24 @@ pub fn request_body(
     body
 }
 
+/// The head an Axle request comment names (`request_body`'s attribution line, "head
+/// `abc1234`"), lowercase: a prefix of the commit it asked for. `None` for a comment without
+/// `REQUEST_MARKER` (a manual request names no head) or whose attribution line names none.
+pub fn request_head(body: &str) -> Option<String> {
+    if !body.contains(REQUEST_MARKER) {
+        return None;
+    }
+    body.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("_Requested by Axle"))
+        .find_map(|l| {
+            let rest = &l[l.rfind("head `")? + "head `".len()..];
+            let sha = &rest[..rest.find('`')?];
+            (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| sha.to_ascii_lowercase())
+        })
+}
+
 /// Whether `e`, from a post with the owner's token, is a definitive refusal of that token
 /// (no access to the repo, not accepted, or no longer resolvable), so the App should post.
 fn refuses_token(e: &crate::delivery::github::client::GhError) -> bool {
@@ -445,6 +463,33 @@ impl DeliveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_names_its_head() {
+        let head = "9E3D72Dabcdef0123456789abcdef0123456789";
+        let body = request_body("@codex review", "mario", 3, 5, head, None);
+        assert_eq!(request_head(&body).as_deref(), Some("9e3d72d"));
+        let noted = request_body(
+            "@codex review",
+            "mario",
+            2,
+            5,
+            head,
+            Some("posted as the App"),
+        );
+        assert_eq!(request_head(&noted).as_deref(), Some("9e3d72d"));
+        // A manual request, or a marker without an attribution line, names no head.
+        assert_eq!(request_head("@codex review"), None);
+        assert_eq!(
+            request_head(&format!("@codex review\n{REQUEST_MARKER}")),
+            None
+        );
+        // An attribution line without the marker is not Axle's.
+        assert_eq!(
+            request_head("_Requested by Axle on behalf of x, round 2 of 3, head `abcdef1`_"),
+            None
+        );
+    }
 
     #[test]
     fn the_patch_hash_ignores_hunk_headers_and_file_order() {

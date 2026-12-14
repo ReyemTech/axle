@@ -113,6 +113,20 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
                 .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body))
+        // Axle's request for an earlier head (its attribution line names it) is not
+        // pending on this one, unless that head had this patch and the reviewer has not
+        // answered it there (`request_for_another_head`): the checks below decide this
+        // head (a review carried to it, or none). A request naming this head, or none (a
+        // manual one), keeps the rule above.
+        .filter(|c| {
+            !super::review_round::request_for_another_head(
+                &c.body,
+                c.created_at,
+                s,
+                marks,
+                &rounds,
+            )
+        })
         .any(|c| !answered(c.created_at))
         // A request Axle recorded for this head (`REQUESTED_HEAD`): the conversation read
         // keeps only the latest comments, so its comment can be past the read and still be
@@ -1000,6 +1014,116 @@ mod tests {
                 assert_ne!(got.as_deref(), pending, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn axles_request_for_an_earlier_head_is_not_pending_on_this_one() {
+        use crate::service::delivery::review_rounds::request_body;
+        // PR #392's shape: Axle asked for head 0dd00000 (round 3), Codex answered it clean
+        // there, then pushes moved the head to aaaaaaaa1 and nobody asked again.
+        let t = |m| datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(m);
+        let codex_on = |sha: &str, at| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(at),
+            comments: Some(0),
+        };
+        let asked_for = |head: &str, at| {
+            comment(
+                "c1",
+                person("axle-app[bot]", true),
+                &request_body("@codex review", "mario", 3, 5, head, None),
+                at,
+            )
+        };
+        let c = ctx(TaskStatus::Claimed);
+        let pending = Some("a review request on PR #7 is not answered yet");
+        let no_review = Some("PR #7 has no review on head aaaaaaa");
+        // Only Codex reviews: no human approval on the head.
+        let mut base = clean();
+        base.reviews.items.clear();
+
+        // Answered on the old head, then a push: no review on the new head, not pending.
+        let mut answered = base.clone();
+        answered
+            .conversation
+            .comments
+            .push(asked_for("0dd00000", t(1)));
+        answered.reviews.items.push(codex_on("0dd00000", t(2)));
+        assert_eq!(unclean(&answered, &[], &c).as_deref(), no_review);
+
+        // Never answered on the old head, then a push: still not this head's request.
+        let mut unanswered_old = base.clone();
+        unanswered_old
+            .conversation
+            .comments
+            .push(asked_for("0dd00000", t(1)));
+        assert_eq!(unclean(&unanswered_old, &[], &c).as_deref(), no_review);
+
+        // A request naming this head, unanswered: pending, as before.
+        let mut this_head = base.clone();
+        this_head
+            .conversation
+            .comments
+            .push(asked_for("aaaaaaaa1", t(1)));
+        this_head.reviews.items.push(codex_on("0dd00000", t(2)));
+        assert_eq!(unclean(&this_head, &[], &c).as_deref(), pending);
+        // Answered on this head: clean.
+        this_head.reviews.items.push(codex_on("aaaaaaaa1", t(3)));
+        assert_eq!(unclean(&this_head, &[], &c), None);
+
+        // A manual request names no head: answered only on this head, as before.
+        let mut manual = base.clone();
+        manual.conversation.comments.push(comment(
+            "c2",
+            person("octo", false),
+            "@codex review",
+            t(1),
+        ));
+        manual.reviews.items.push(codex_on("0dd00000", t(2)));
+        assert_eq!(unclean(&manual, &[], &c).as_deref(), pending);
+
+        // A pure rebase: the old head had this patch when Axle asked, and Codex has not
+        // answered there yet. The request still stands for this head, approval or not.
+        use super::super::review_round::{PATCH_HEAD, PATCH_MARK, PATCH_SEQ, PATCH_TARGET};
+        let patch = |hash: &str| EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "0dd00000".into(),
+            rule: format!("{PATCH_MARK}#0"),
+            detail: serde_json::json!({
+                PATCH_HEAD: "0dd00000",
+                PATCH_TARGET: "main",
+                "patch_hash": hash,
+                PATCH_SEQ: 0,
+            }),
+            created_at: t(0),
+        };
+        let mut rebased = clean();
+        rebased.change.patch_hash = Some("h".into());
+        rebased
+            .conversation
+            .comments
+            .push(asked_for("0dd00000", t(1)));
+        assert_eq!(unclean(&rebased, &[patch("h")], &c).as_deref(), pending);
+        // Another patch on the old head: not this head's request.
+        assert_eq!(unclean(&rebased, &[patch("x")], &c), None);
+        // Answered on the old head: closed there; the head stands on its own reviews.
+        rebased.reviews.items.push(codex_on("0dd00000", t(2)));
+        assert_eq!(unclean(&rebased, &[patch("h")], &c), None);
+
+        // The old head's request does not hide a new one for this head.
+        let mut both = answered.clone();
+        let mut again = asked_for("aaaaaaaa1", t(5));
+        again.id = "c3".into();
+        both.conversation.comments.push(again);
+        assert_eq!(unclean(&both, &[], &c).as_deref(), pending);
     }
 
     #[test]

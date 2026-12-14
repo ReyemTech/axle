@@ -19,7 +19,7 @@ use super::marks::{
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
 use crate::delivery::engine::review::{ReviewRound as Round, distinct_rounds, reviewed};
-use crate::service::delivery::review_rounds::REQUEST_MARKER;
+use crate::service::delivery::review_rounds::{REQUEST_MARKER, request_head};
 use crate::store::EngineMark;
 
 fn mark_str<'a>(m: &'a EngineMark, field: &str) -> Option<&'a str> {
@@ -246,6 +246,40 @@ fn pending_request_on_same_patch(
     })
 }
 
+/// Whether request comment `body`, posted at `asked`, is Axle's request for an earlier head
+/// that no longer stands for `s`'s head: its attribution line names another head
+/// (`request_head`), and either the reviewer answered it on that head (a round there at or
+/// after it) or that head's patch, as recorded before the request, is not known to be the
+/// snapshot's. A request on the same recorded patch stays pending across a pure rebase, as
+/// `pending_request_on_same_patch` reads Axle's marks. A request that names `s`'s head, or
+/// no head (a manual one), is not for another head.
+pub fn request_for_another_head(
+    body: &str,
+    asked: OffsetDateTime,
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    rounds: &[Round],
+) -> bool {
+    let Some(named) = request_head(body) else {
+        return false;
+    };
+    if same(&named, &s.change.head_sha) {
+        return false;
+    }
+    let answered_there = rounds
+        .iter()
+        .any(|r| same(&r.sha, &named) && r.at.is_none_or(|at| at >= asked));
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty());
+    let same_patch = hash.is_some()
+        && patch_contexts(marks, &named)
+            .iter()
+            .rev()
+            .find(|c| c.at <= asked)
+            .and_then(|c| c.hash.as_deref())
+            == hash;
+    answered_there || !same_patch
+}
+
 /// Whether `m` still holds for `s`'s head: any mark but a `CARRY_MARK`, or a `CARRY_MARK`
 /// whose carried target branch and patch hash are the snapshot's. A carry whose context
 /// changed since (a retarget without a push), or whose context it does not name, certifies
@@ -396,6 +430,10 @@ pub fn rule(
                 .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
+        // Axle's request for an earlier head (its attribution line names it) is not
+        // pending on this one unless that head had the same patch: Axle asks for the new
+        // head. One naming this head, or none, is.
+        .filter(|c| !request_for_another_head(&c.body, c.created_at, s, marks, &rounds))
         .collect();
     // A timed mark is Axle's own request, made by its credential. Its author is the author
     // of that request's own comment: the one the mark names (`request_comment`). A mark that
@@ -708,6 +746,70 @@ pub(crate) mod tests {
         let mut s = due();
         s.change.draft = true;
         assert_eq!(rule(&s, &[], &c, NOW).reason(), "PR is a draft");
+    }
+
+    #[test]
+    fn axles_request_for_an_earlier_head_does_not_hold_the_new_heads_round() {
+        use crate::service::delivery::review_rounds::request_body;
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let asked_for = |head: &str| {
+            comment(
+                "c1",
+                person("axle-app[bot]", true),
+                &request_body("@codex review", "mario", 2, 5, head, None),
+                asked,
+            )
+        };
+        let c = ctx(TaskStatus::Claimed);
+        let pending = "a review request at 2026-12-09T11:50:00Z is pending; waiting for Codex";
+        // Axle asked for the old head aaaaaaaa1, then a push moved it to HEAD: the request is
+        // not this head's, so Axle asks for HEAD now, not after the timeout.
+        let mut old = due();
+        old.conversation.comments.push(asked_for("aaaaaaaa1"));
+        let a = act(rule(&old, &[], &c, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 2
+            }
+        );
+        assert!(!a.reason.contains("went unanswered"), "{}", a.reason);
+        // A pure rebase: Axle asked for cccccccc3 (never reviewed), which had this patch
+        // when it asked. Still pending.
+        let mut rebased = due();
+        rebased.conversation.comments.push(asked_for("cccccccc3"));
+        rebased.change.patch_hash = Some("h".into());
+        let patch = EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "cccccccc3".into(),
+            rule: format!("{PATCH_MARK}#0"),
+            detail: json!({
+                PATCH_HEAD: "cccccccc3",
+                PATCH_TARGET: "main",
+                PATCH_HASH: "h",
+                PATCH_SEQ: 0,
+            }),
+            created_at: datetime!(2026-12-09 11:00 UTC),
+        };
+        assert_eq!(rule(&rebased, &[patch], &c, NOW).reason(), pending);
+        // A request naming HEAD is pending, as is a manual one that names no head.
+        let mut here = due();
+        here.conversation.comments.push(asked_for(HEAD));
+        assert_eq!(rule(&here, &[], &c, NOW).reason(), pending);
+        let mut manual = due();
+        manual.conversation.comments.push(comment(
+            "c1",
+            person("octo", false),
+            "@codex review",
+            asked,
+        ));
+        assert_eq!(rule(&manual, &[], &c, NOW).reason(), pending);
     }
 
     #[test]
