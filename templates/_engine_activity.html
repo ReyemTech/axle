@@ -61,7 +61,7 @@
           <td class="mono">{{ self.decision(row) }}</td>
           <td class="engine-reason">{% call ui::reason(self.reason(row)) %}{% endcall %}</td>
           <td>{% call ui::chip("outcome-" ~ row.outcome.as_str(), self.outcome(row)) %}{% endcall %}</td>
-          <td class="mono engine-credential">{% if let Some(c) = row.credential %}<span title="{{ c }}">{{ self.credential(c) }}</span>{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="mono engine-credential">{% if let Some(c) = row.credential %}{% let short = self.credential(c) %}{% if short.as_str() != c.as_str() %}<details class="credential-more"><summary><span title="{{ c }}">{{ short }}</span></summary><span class="credential-full">{{ c }}</span></details>{% else %}{{ c }}{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num" title="first seen {{ row.first_seen_at }}">{{ row.seen_count }}</td>
         </tr>
         {% endfor %}

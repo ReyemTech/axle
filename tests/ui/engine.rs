@@ -330,6 +330,9 @@ async fn engine_activity_summarises_long_reasons_and_shortens_credentials() {
         "td.engine-credential span[title=\"app:installation/7\"]",
     );
     assert_eq!(cred, ["App #7"]);
+    // The full key opens without hover (keyboard and touch): it is inside the disclosure.
+    let full = select_texts(&page, "td.engine-credential details .credential-full");
+    assert_eq!(full, ["app:installation/7"]);
 }
 
 #[tokio::test]

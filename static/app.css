@@ -1725,6 +1725,9 @@ a.chip:hover { text-decoration: underline; }
 .engine-table td.engine-reason { white-space: normal; overflow-wrap: anywhere; min-width: 16rem; }
 .engine-table .engine-credential { white-space: normal; overflow-wrap: anywhere; }
 .reason-more summary { cursor: pointer; overflow-wrap: anywhere; }
+/* A shortened credential opens to its full key on click, tap or keyboard, not only on hover. */
+.credential-more summary { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+.credential-full { display: block; margin-top: 4px; }
 .reason-toggle { color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
 .reason-more:not([open]) .reason-hide, .reason-more[open] .reason-show { display: none; }
 .reason-full { display: block; margin-top: 4px; white-space: normal; overflow-wrap: anywhere; }

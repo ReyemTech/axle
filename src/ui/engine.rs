@@ -142,7 +142,7 @@ impl EnginePage {
         super::reason::ReasonView::of(a.reason.as_str())
     }
 
-    /// A credential label, short (`App #7`); the template puts the full one in `title`.
+    /// A credential label, short (`App #7`); the template keeps the full key behind a disclosure.
     fn credential(&self, label: &str) -> String {
         super::reason::credential_short(label)
     }
