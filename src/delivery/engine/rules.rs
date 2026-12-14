@@ -1522,6 +1522,7 @@ impl RulePass {
             }),
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
+            first_round_wait: settings.review_first_round_wait(),
             can_write: credential.is_some(),
             reviewer,
             auto_complete: settings.auto_complete(),

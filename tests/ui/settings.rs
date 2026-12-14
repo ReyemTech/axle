@@ -57,7 +57,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Interface 5",
             "Work and wake-ups 6",
             "Autonomy 6",
-            "Review 8",
+            "Review 9",
             "Delivery 10",
             "Needs you 3",
             "Handoff 5",

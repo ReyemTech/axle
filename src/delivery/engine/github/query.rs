@@ -43,6 +43,7 @@ macro_rules! fragment {
     "reviews(last: 100) { totalCount nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { ", thread_page!(), "} ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
+    "readyEvents: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) { nodes { ... on ReadyForReviewEvent { createdAt } } } ",
     "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
         )
     };
@@ -335,6 +336,11 @@ pub(crate) struct GqlPr {
     pub state: String,
     #[serde(default)]
     pub is_draft: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// The last `ReadyForReviewEvent`: when the PR was last marked ready for review.
+    #[serde(default)]
+    pub ready_events: Conn<GqlCreated>,
     pub author: Option<GqlActor>,
     #[serde(default)]
     pub head_ref_name: String,
@@ -376,6 +382,13 @@ pub(crate) struct GqlQueueEntry {
     #[serde(default)]
     pub position: i64,
     pub enqueued_at: Option<String>,
+}
+
+/// A timeline event read only for its time.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlCreated {
+    pub created_at: Option<String>,
 }
 
 /// An `AddedToMergeQueueEvent` or a `RemovedFromMergeQueueEvent`: one flat shape.

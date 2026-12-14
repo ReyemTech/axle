@@ -238,7 +238,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 44] = [
+pub static KEYS: [KeySpec; 45] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -335,6 +335,19 @@ pub static KEYS: [KeySpec; 44] = [
         per_project: true,
         enforced: true,
         default: || json!(DEFAULT_REVIEWER_LOGIN),
+    },
+    KeySpec {
+        key: "review.first_round_wait",
+        label: "First round wait",
+        help: "Minutes Axle waits for the reviewer's own first round on a pull request that is \
+               ready for review and whose CI is not failing, counted from when it was opened \
+               or marked ready. With no round by then, Axle requests round 1. When the \
+               reviewer replies without reviewing (a setup message, a usage limit, an error), \
+               Axle requests round 1 at once.",
+        kind: Kind::Int { min: 1, max: 240 },
+        per_project: true,
+        enforced: true,
+        default: || json!(15),
     },
     KeySpec {
         key: "review.blocking_severity",
@@ -1334,6 +1347,11 @@ impl Effective {
     /// `review.max_rounds`.
     pub fn review_max_rounds(&self) -> i64 {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
+    }
+
+    /// `review.first_round_wait`: how long the reviewer has for its own first round.
+    pub fn review_first_round_wait(&self) -> time::Duration {
+        time::Duration::minutes(self.value("review.first_round_wait").as_i64().unwrap_or(15))
     }
 
     /// `review.request_message`: the text of Axle's review request.

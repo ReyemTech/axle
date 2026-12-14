@@ -144,6 +144,29 @@ pub struct ChangeRequest {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub merged_at: Option<OffsetDateTime>,
     pub merge_method: Option<MergeMethod>,
+    /// When the change request was opened (`None` in a snapshot stored before it was read).
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opened_at: Option<OffsetDateTime>,
+    /// When it was last marked ready for review (`None` when it never was a draft, or the
+    /// forge did not say).
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ready_at: Option<OffsetDateTime>,
+}
+
+impl ChangeRequest {
+    /// When the change request last became ready for review: the later of when it was
+    /// opened and when it was marked ready; `None` when neither is known.
+    pub fn ready_since(&self) -> Option<OffsetDateTime> {
+        self.opened_at.max(self.ready_at)
+    }
 }
 
 word_enum!(CheckRollup {
@@ -769,6 +792,8 @@ mod tests {
                 merge_commit_sha: Some("ccc".into()),
                 merged_at: Some(datetime!(2026-12-09 11:00 UTC)),
                 merge_method: Some(MergeMethod::Linear),
+                opened_at: Some(datetime!(2026-12-09 9:00 UTC)),
+                ready_at: None,
             },
             checks: Checks {
                 rollup: CheckRollup::Passing,

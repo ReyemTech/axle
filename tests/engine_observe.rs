@@ -65,6 +65,8 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             merge_commit_sha: None,
             merged_at: None,
             merge_method: None,
+            opened_at: None,
+            ready_at: None,
         },
         checks: Checks {
             rollup: CheckRollup::None,
@@ -1191,6 +1193,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         }),
         review_max_rounds: 3,
         review_timeout: Duration::minutes(30),
+        first_round_wait: Duration::minutes(15),
         can_write: false,
         reviewer: &Codex,
         auto_complete: true,
