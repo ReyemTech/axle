@@ -9,8 +9,8 @@
 //!   default branch (directly or through merged stacked parents) → complete, from the PR
 //!   that merged last.
 //! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads
-//!   still on the diff, or a thread list not read in full → back to `claimed`. Threads
-//!   opened before the completion count too: an agent's own `task_complete` moves the task
+//!   still on the diff → back to `claimed`. Threads opened before the completion count too
+//!   (on a snapshot taken after it): an agent's own `task_complete` moves the task
 //!   to `delivering` without `unclean` running, and the board's "Ready to merge" badge
 //!   relies on no delivering task's PR having an open thread. Once per completion, head and
 //!   set of threads (the idempotency key), so the same state does not reopen the task twice.
@@ -532,36 +532,39 @@ fn thread_id(t: &Thread) -> String {
 }
 
 /// The Reopen branch: a delivering task (before Merged) whose open PR `s` has unresolved
-/// threads still on the diff, whenever they were opened, or a thread list not read in full.
+/// threads still on the diff. A thread opened after the completion always counts. One
+/// already open at the completion counts once the snapshot was taken after the completion:
+/// an older read may still show a thread the agent resolved just before completing.
+///
+/// A thread list not read in full does not reopen on its own: for a PR with more threads
+/// than Axle reads, no completion could ever stand. Auto-complete still refuses such a PR.
+///
 /// Keyed by the PR, the completion, its head and the set of threads: the same state is
 /// reopened once. Each completion is its own episode, so a thread resolved and later
 /// unresolved on the same head (which a snapshot cannot tell from one never resolved), or a
 /// completion with threads still open, sends the task back again.
 fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
+    let read_after = task.completed_at.is_none_or(|done_at| s.taken_at > done_at);
+    let before = |t: &Thread| {
+        task.completed_at
+            .is_some_and(|done_at| t.first.as_ref().is_none_or(|c| c.created_at <= done_at))
+    };
     let open: Vec<&Thread> = s
         .threads
         .items
         .iter()
         .filter(|t| !t.resolved && !t.outdated)
+        .filter(|t| read_after || !before(t))
         .collect();
-    let unread = !s.threads.complete;
-    if open.is_empty() && !unread {
+    if open.is_empty() {
         return None;
     }
-    let preexisting = task.completed_at.map_or(0, |done_at| {
-        open.iter()
-            .filter(|t| t.first.as_ref().is_none_or(|c| c.created_at <= done_at))
-            .count()
-    });
+    let preexisting = open.iter().filter(|t| before(t)).count();
     let mut ids: Vec<String> = open.iter().map(|t| thread_id(t)).collect();
     ids.sort_unstable();
-    if unread {
-        ids.push("unread".into());
-    }
     let found = ReopenFindings {
         threads: open.len(),
         preexisting,
-        unread,
         names: open
             .iter()
             .take(MAX_REOPEN_NAMES)
@@ -584,16 +587,16 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
             None => format!("{fresh} unresolved review thread(s) on PR #{n}"),
         });
     }
-    if unread {
-        parts.push(format!("not every review thread on PR #{n} was read"));
-    }
     Some(Action {
         rule: RuleId::AUTO_COMPLETE,
+        // The completion at full precision: a complete, reopen and complete again within
+        // one second is still two episodes.
         idempotency_key: format!(
             "auto_complete:{}:reopen:{}@{head}:{}:{}",
             task.task_id,
             pr_label(s),
-            task.completed_at.map_or(0, OffsetDateTime::unix_timestamp),
+            task.completed_at
+                .map_or(0, OffsetDateTime::unix_timestamp_nanos),
             fingerprint(ids.iter().map(String::as_str))
         ),
         reason: format!("{}: back to claimed", parts.join("; ")),
@@ -1513,7 +1516,6 @@ mod tests {
             ActionKind::ReopenTask(ReopenFindings {
                 threads: 1,
                 preexisting: 1,
-                unread: false,
                 names: vec![
                     "`src/app.rs:12` (https://github.com/acme/web/pull/7#discussion_t1)".into()
                 ],
@@ -1537,17 +1539,19 @@ mod tests {
             "task is delivering with no new findings; the stack is not clean: PR #7 has 1 \
              unresolved review thread(s)"
         );
-        // A thread list not read in full reopens too: threads past the read may be open.
+        // A thread list not read in full does not reopen on its own (a PR with more threads
+        // than Axle reads could never stay completed); the stack is still not clean.
         let mut partial = clean();
         partial.threads.complete = false;
-        let a = act(rule(&partial, &[], &c, NOW));
-        assert_eq!(
-            a.kind,
-            ActionKind::ReopenTask(ReopenFindings {
-                unread: true,
-                ..ReopenFindings::default()
-            })
-        );
+        assert!(matches!(
+            rule(&partial, &[], &c, NOW),
+            Decision::Skip { .. }
+        ));
+        // A snapshot read before the completion may still show a thread the agent resolved
+        // just before completing: an older thread reopens only on a later read.
+        let mut stale = s.clone();
+        stale.taken_at = datetime!(2026-12-09 10:15 UTC);
+        assert!(matches!(rule(&stale, &[], &c, NOW), Decision::Skip { .. }));
     }
 
     /// One completion, head and set of open threads key one reopen, so the same state does
@@ -1570,7 +1574,7 @@ mod tests {
             format!(
                 "auto_complete:{}:reopen:github.com/acme/web#7@aaaaaaaa1:{}:{}",
                 Uuid::nil(),
-                datetime!(2026-12-09 10:30 UTC).unix_timestamp(),
+                datetime!(2026-12-09 10:30 UTC).unix_timestamp_nanos(),
                 fingerprint(["t1"])
             )
         );

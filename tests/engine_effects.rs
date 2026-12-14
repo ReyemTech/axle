@@ -1689,6 +1689,13 @@ async fn note_bodies(f: &Fx, subject: &str) -> Vec<String> {
         .collect()
 }
 
+/// Stores `snap` as GitHub's read of PR #9 taken now.
+async fn store_read(f: &Fx, snap: &PrSnapshot) {
+    let mut snap = snap.clone();
+    snap.taken_at = f.clock.now();
+    store_snapshot(f, &snap).await;
+}
+
 store_matrix!(
     engine_reopens_a_task_completed_with_threads_already_open,
     |store: Arc<dyn Store>| async move {
@@ -1698,13 +1705,18 @@ store_matrix!(
         let f = fx(store).await;
         let pass = live_pass(&f);
         let open = with_thread(clean_at("aaaaaaaa1"), "t1", 12, T0 - Duration::minutes(10));
-        store_snapshot(&f, &open).await;
+        store_read(&f, &open).await;
         let at = [("acme/web", 9, "aaaaaaaa1")];
         let t = f.task().await;
         let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         assert_eq!(f.task().await.status, TaskStatus::Delivering);
         f.clock.advance(Duration::minutes(1));
+        // A read from before the completion may be stale: nothing reopens on it.
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Delivering, "stale read");
+        // GitHub read again after the completion, the thread still open.
+        store_read(&f, &open).await;
         pass.run().await;
         assert_eq!(f.task().await.status, TaskStatus::Claimed, "reopened");
         let notes = note_bodies(&f, "Back to claimed: unresolved review threads on PR #9").await;
@@ -1727,7 +1739,7 @@ store_matrix!(
         let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         f.clock.advance(Duration::minutes(1));
-        store_snapshot(&f, &open).await;
+        store_read(&f, &open).await;
         pass.run().await;
         assert_eq!(
             f.task().await.status,
@@ -1750,7 +1762,7 @@ store_matrix!(
         let mut resolved = open.clone();
         resolved.threads.items[0].resolved = true;
         f.clock.advance(Duration::minutes(1));
-        store_snapshot(&f, &resolved).await;
+        store_read(&f, &resolved).await;
         pass.run().await;
         assert_eq!(f.task().await.status, TaskStatus::Delivering, "clean");
         let open = resolved;
@@ -1759,7 +1771,7 @@ store_matrix!(
         f.clock.advance(Duration::minutes(1));
         let newer = with_thread(open, "t2", 20, f.clock.now());
         f.clock.advance(Duration::minutes(1));
-        store_snapshot(&f, &newer).await;
+        store_read(&f, &newer).await;
         pass.run().await;
         assert_eq!(f.task().await.status, TaskStatus::Claimed, "new thread");
     }

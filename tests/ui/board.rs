@@ -1073,6 +1073,10 @@ mod shipping {
             "observed_with": "env:AXL_GITHUB_TOKEN"
         }))
         .unwrap();
+        // Read after the completion.
+        app.clock.advance(time::Duration::minutes(1));
+        let mut snap = snap;
+        snap.taken_at = axle::clock::Clock::now(&*app.clock);
         let k = snap.key();
         let json = snap.to_json();
         let now = axle::clock::Clock::now(&*app.clock);

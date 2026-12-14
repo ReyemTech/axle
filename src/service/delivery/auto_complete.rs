@@ -115,7 +115,7 @@ fn threads_text(n: usize) -> String {
 pub fn reopen_note(pr: &TaskPr, number: i64, found: &ReopenFindings) -> (String, String, String) {
     let fresh = found.threads.saturating_sub(found.preexisting);
     let at = place(pr);
-    let subject = if found.preexisting > 0 || found.unread {
+    let subject = if found.preexisting > 0 {
         format!("Back to claimed: unresolved review threads on PR #{number}{at}")
     } else {
         format!("Back to claimed: new review findings on PR #{number}{at}")
@@ -138,12 +138,6 @@ pub fn reopen_note(pr: &TaskPr, number: i64, found: &ReopenFindings) -> (String,
                 pr.url
             )
         });
-    }
-    if found.unread {
-        why.push(format!(
-            "PR #{number}{at} has more review threads than Axle reads, so it cannot tell they \
-             are all resolved"
-        ));
     }
     let mut body = format!("Back to claimed: {}.", why.join("; "));
     if !found.names.is_empty() {
@@ -170,13 +164,11 @@ pub fn reopen_note(pr: &TaskPr, number: i64, found: &ReopenFindings) -> (String,
             threads_text(found.threads),
             found.preexisting
         )
-    } else if found.threads > 0 {
+    } else {
         format!(
             "{} on PR #{number} after completion; back to claimed",
             threads_text(found.threads)
         )
-    } else {
-        format!("review threads on PR #{number} not read in full; back to claimed")
     };
     (subject, body, event_note)
 }
@@ -416,7 +408,7 @@ impl DeliveryService {
         head: &str,
         found: &ReopenFindings,
     ) -> Result<AutoOutcome, DeliveryError> {
-        if found.threads == 0 && !found.unread {
+        if found.threads == 0 {
             return Ok(AutoOutcome::Nothing);
         }
         let now = self.clock.now();
@@ -444,7 +436,6 @@ impl DeliveryService {
                     "head_sha": head,
                     "threads": found.threads,
                     "preexisting": found.preexisting,
-                    "unread": found.unread,
                 })),
             },
             plan_from: None,

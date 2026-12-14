@@ -85,9 +85,6 @@ pub struct ReopenFindings {
     /// How many of `threads` were opened before the task's completion: the agent completed
     /// the task with them open, so `unclean` never ran on them.
     pub preexisting: usize,
-    /// The thread list was not read in full (more than one page): threads past the read
-    /// may be unresolved.
-    pub unread: bool,
     /// The unresolved threads, named (`path:line` and a link), at most `MAX_REOPEN_NAMES`.
     pub names: Vec<String>,
 }
@@ -145,7 +142,7 @@ pub enum ActionKind {
         merge_sha: Option<String>,
     },
     /// Back to `claimed`: the PR of a delivering task has unresolved review threads, opened
-    /// before or after its completion, or a thread list not read in full.
+    /// before or after its completion.
     ReopenTask(ReopenFindings),
     /// Record the Merged stage at merge commit `sha`.
     AdvanceMerged { sha: Option<String> },
@@ -477,7 +474,6 @@ impl ActionKind {
             Self::ReopenTask(f) => json!({
                 "threads": f.threads,
                 "preexisting": f.preexisting,
-                "unread": f.unread,
                 "names": f.names,
             }),
             Self::AdvanceMerged { sha } => json!({ "sha": sha }),
