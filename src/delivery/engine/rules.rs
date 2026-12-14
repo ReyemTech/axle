@@ -1920,7 +1920,10 @@ mod tests {
             rule: RuleId::AUTO_COMPLETE,
             idempotency_key: "auto_complete:t:reopen@h:1".into(),
             reason: "findings".into(),
-            kind: ActionKind::ReopenTask { threads: 1 },
+            kind: ActionKind::ReopenTask(crate::delivery::engine::decide::ReopenFindings {
+                threads: 1,
+                ..Default::default()
+            }),
         });
         let skip = Decision::skip(RuleId::AUTO_COMPLETE, "not clean");
         let all = vec![complete.clone(), reopen.clone(), skip.clone()];
