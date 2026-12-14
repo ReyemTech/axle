@@ -545,6 +545,9 @@ pub enum TaskError {
     WaitCycle(TaskId),
     #[error("a task lease TTL must be at least one second")]
     InvalidLeaseTtl,
+    /// The task changed after a decision about it was made on an earlier read.
+    #[error("the task changed while this was decided; read it again and retry")]
+    TaskChanged,
     /// The lifecycle policy does not let this task be given back now.
     #[error("this deployment's lifecycle policy does not allow releasing this task")]
     ReleaseRefused,
@@ -658,18 +661,6 @@ const REQUEST_RATE_WINDOW: Duration = Duration::HOUR;
 const DEFAULT_WAKE_MAX_DEPTH: u32 = 2;
 /// The thread note when the human declines a request without a note.
 const DECLINED_NOTE: &str = "The human declined this request.";
-
-/// The statuses a release decided on `observed` may start from: only the observed one when
-/// it is allowed, so a task that moved after the lifecycle policy looked at it is refused
-/// by the guarded transition (the decision lost the race); `allowed` otherwise, so the
-/// transition reports why it cannot apply.
-fn decided_from(observed: TaskStatus, allowed: &[TaskStatus]) -> Vec<TaskStatus> {
-    if allowed.contains(&observed) {
-        vec![observed]
-    } else {
-        allowed.to_vec()
-    }
-}
 
 /// A guarded write that agents retry only when a re-read says the guard should now pass.
 const MAX_GUARD_RETRIES: usize = 3;
@@ -2089,27 +2080,28 @@ impl TaskService {
         {
             return Err(TaskError::ReleaseRefused);
         }
-        let from = decided_from(
-            current.status,
-            &[
-                TaskStatus::Planning,
-                TaskStatus::Claimed,
-                TaskStatus::Blocked,
-                TaskStatus::Review,
-            ],
-        );
+        let from = [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+        ];
+        // As `owner_transition`, guarded on the version the policy decided on.
         let task = self
-            .owner_transition(
+            .guarded(
                 caller,
                 id,
-                &from,
-                TaskStatus::Open,
-                Some(TaskStatus::Open),
-                LeaseUpdate::Clear,
-                true,
-                TaskEventKind::Released,
-                note,
-                None,
+                Guarded {
+                    from: &from,
+                    target: TaskStatus::Open,
+                    to: Some(TaskStatus::Open),
+                    lease: LeaseUpdate::Clear,
+                    clear_owner: true,
+                    note,
+                    plan_to: Some(PlanState::None),
+                    version: Some(current.version),
+                    ..Guarded::new(TaskEventKind::Released)
+                },
             )
             .await?;
         self.reroute(&task).await;
@@ -3332,18 +3324,15 @@ impl TaskService {
         {
             return Err(TaskError::ReleaseRefused);
         }
-        let from = decided_from(
-            current.status,
-            &[
-                TaskStatus::Planning,
-                TaskStatus::Claimed,
-                TaskStatus::Blocked,
-                TaskStatus::Review,
-                TaskStatus::Delivering,
-            ],
-        );
+        let from = [
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ];
         let task = self
-            .unowned_transition(
+            .unowned_transition_at(
                 id,
                 Actor::Human,
                 None,
@@ -3351,7 +3340,7 @@ impl TaskService {
                 TaskStatus::Open,
                 true,
                 TaskEventKind::ForceReleased,
-                None,
+                current.version,
             )
             .await?;
         self.reroute(&task).await;
@@ -4277,7 +4266,7 @@ impl TaskService {
                 block: g.block.clone(),
                 // Always: a cancel can finish a `delivering` parent, which unblocks its waiters.
                 unblock: Some(self.unblock_rule()),
-                version: None,
+                version: g.version,
                 sanctioned: None,
             };
             let applied = match link {
@@ -4313,6 +4302,10 @@ impl TaskService {
             }
             self.explain_miss(id, session, g.from, g.target, g.plan_from)
                 .await?;
+            // A decision made on an earlier read of the task does not carry over.
+            if g.version.is_some() {
+                return Err(TaskError::TaskChanged);
+            }
             // The task changed between the guarded write and the re-read; try again.
         }
         Err(TaskError::LeaseLost)
@@ -4484,6 +4477,41 @@ impl TaskService {
         }
     }
 
+    /// `unowned_transition` (no message), applied only while the task is still at
+    /// `version`: a decision made on that read does not carry over to a changed task
+    /// (`TaskChanged`).
+    #[allow(clippy::too_many_arguments)]
+    async fn unowned_transition_at(
+        &self,
+        id: TaskId,
+        actor: Actor,
+        token: Option<TokenId>,
+        from: &[TaskStatus],
+        to: TaskStatus,
+        clear_owner: bool,
+        kind: TaskEventKind,
+        version: i64,
+    ) -> Result<Task, TaskError> {
+        let req = TransitionRequest {
+            version: Some(version),
+            ..self.unowned_request(id, actor, token, from, to, clear_owner, kind, None)
+        };
+        match self.store.transition_task(&req).await? {
+            Some(done) => {
+                self.after_transition(&done, &req.event, req.token).await;
+                Ok(done.task)
+            }
+            None => {
+                let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+                if from.contains(&task.status) {
+                    Err(TaskError::TaskChanged)
+                } else {
+                    Err(off_path(task.status, to))
+                }
+            }
+        }
+    }
+
     /// The request behind `unowned_transition`.
     #[allow(clippy::too_many_arguments)]
     fn unowned_request(
@@ -4595,6 +4623,8 @@ struct Guarded<'a> {
     message: Option<Message>,
     archive_plans: bool,
     block: Option<BlockWrite>,
+    /// Required version (a decision made on a read of the task); `None` skips it.
+    version: Option<i64>,
 }
 
 impl Guarded<'_> {
@@ -4613,6 +4643,7 @@ impl Guarded<'_> {
             message: None,
             archive_plans: false,
             block: None,
+            version: None,
         }
     }
 }

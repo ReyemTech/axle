@@ -129,7 +129,8 @@ let builder = builder.with_event_subscriber(SubscriberSpec::new("acme-audit", So
   events relayed from other replicas.
 - Each subscriber runs as its own task per scope, so a slow one lags alone. A lag (its
   buffer of 1,024 events overflowed, or the bus relayed `Event::Lagged`) calls `resync`; so
-  does a restart after a panic. An `Err` from `on_event` is logged and the subscriber goes on.
+  does a restart after a panic. A failed `resync` is retried (1 s doubling to 60 s) before
+  any further event. An `Err` from `on_event` is logged and the subscriber goes on.
 
 ## Task lifecycle policy
 
@@ -170,5 +171,6 @@ also keeps these guard rails whatever a policy answers:
 - `may_auto_complete` is asked only after the built-in criteria passed, so it can only hold
   a completion back;
 - `may_release` can refuse (`TaskError::ReleaseRefused`) but never let a caller release a
-  task it does not hold; force release stays human-only;
+  task it does not hold; force release stays human-only; the release applies only while the
+  task is still the version the policy saw (`TaskError::TaskChanged` otherwise);
 - a policy cannot add a status or a transition, or write task state.

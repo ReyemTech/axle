@@ -373,13 +373,29 @@ async fn listen(
     cancel: &Shutdown,
     resync_first: bool,
 ) {
+    // A failed resync is retried (1 s doubling to 60 s) before any further event, so a
+    // transient failure never leaves the subscriber without the state it missed. `false`:
+    // shutdown started meanwhile.
     let resync = || async {
-        if let Err(e) = subscriber.resync(scope).await {
-            eprintln!("axl: subscriber {name}: resync: {e}");
+        let mut wait = BACKOFF_START;
+        loop {
+            match subscriber.resync(scope).await {
+                Ok(()) => return true,
+                Err(e) => eprintln!(
+                    "axl: subscriber {name}: resync: {e}; retrying in {}s",
+                    wait.as_secs()
+                ),
+            }
+            tokio::select! {
+                biased;
+                () = cancel.wait() => return false,
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(BACKOFF_MAX);
         }
     };
-    if resync_first {
-        resync().await;
+    if resync_first && !resync().await {
+        return;
     }
     loop {
         let next = tokio::select! {
@@ -387,7 +403,11 @@ async fn listen(
             () = cancel.wait() => return,
         };
         match next {
-            Ok(Event::Lagged { .. }) | Err(RecvError::Lagged(_)) => resync().await,
+            Ok(Event::Lagged { .. }) | Err(RecvError::Lagged(_)) => {
+                if !resync().await {
+                    return;
+                }
+            }
             Ok(event) => {
                 if subscriber.wants(&event)
                     && let Err(e) = subscriber.on_event(scope, &event).await

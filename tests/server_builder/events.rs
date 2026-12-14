@@ -78,3 +78,55 @@ async fn a_lagging_subscriber_resyncs_and_does_not_slow_another() {
     assert!(slow.seen().len() < total, "the lagged events were skipped");
     running.shutdown().await;
 }
+
+/// Fails its first resync, then succeeds.
+struct FlakyResync {
+    calls: AtomicUsize,
+    /// `on_event` waits here, so the subscriber falls behind.
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl EventSubscriber for FlakyResync {
+    async fn on_event(&self, _: &ScopeContext, _: &Event) -> Result<(), SubscriberError> {
+        self.gate.acquire().await.unwrap().forget();
+        Ok(())
+    }
+
+    async fn resync(&self, _: &ScopeContext) -> Result<(), SubscriberError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("store unavailable".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_resync_is_retried() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let flaky = Arc::new(FlakyResync {
+        calls: AtomicUsize::new(0),
+        gate: gate.clone(),
+    });
+    let mut server = builder()
+        .await
+        .with_event_subscriber(SubscriberSpec::new("flaky", Source::All, flaky.clone()))
+        .build()
+        .unwrap();
+    let running = server.start().await.unwrap();
+    let scope = server.context().scopes()[0].clone();
+    // More than the subscriber's buffer while it is stuck on the first: it lags.
+    for i in 0..1100 {
+        scope.publish(changed(&format!("k{i}"))).await.unwrap();
+    }
+    gate.add_permits(2000);
+    assert!(
+        eventually(Duration::from_secs(5), || flaky
+            .calls
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await,
+        "the failed resync was retried"
+    );
+    running.shutdown().await;
+}
