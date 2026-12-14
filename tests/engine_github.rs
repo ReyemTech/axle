@@ -977,6 +977,23 @@ async fn merged_pr_past_the_first_file_page_lists_its_files() {
     assert!(s.change.files_complete && s.change.files_listed);
     assert_eq!(s.change.patch_hash, None);
     assert_eq!(file_gets(&stub), 1);
+    // Recorded open at this head without a list (its read failed): listed now, the
+    // recorded hash kept.
+    let known = KnownHead {
+        head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
+        patch_hash: Some("h".into()),
+        patch_failed_at: None,
+        files: None,
+    };
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.change.files_complete && s.change.files_listed);
+    assert_eq!(s.change.patch_hash.as_deref(), Some("h"));
+    assert_eq!(file_gets(&stub), 2);
 }
 
 /// A closed PR carries the recorded patch hash only when its head is the recorded head:

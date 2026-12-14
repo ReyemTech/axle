@@ -315,14 +315,26 @@ impl GithubForge {
                 && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
         });
         let open = pr.state == "OPEN";
-        // A merge whose files run past the query's first page has them listed once, so its
-        // merge record (`delivery_merges`) links fix-forwards on every file; the patch hash
-        // is left unread, since no decision reads a merged change's patch.
+        // A merge whose files run past the query's first page has them listed unless the
+        // recorded head already holds a list, so its merge record (`delivery_merges`) links
+        // fix-forwards on every file. The recorded patch hash is kept; none is read, since
+        // no decision reads a merged change's patch.
         let merged_cut = pr.state == "MERGED" && !pr.files.is_complete();
-        let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
-            (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
-            _ => !open || k.files.is_some(),
+        let carried = recorded.filter(|k| {
+            let listed = !merged_cut || k.files.is_some();
+            listed
+                && match (&k.patch_hash, k.patch_failed_at) {
+                    (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
+                    _ => !open || k.files.is_some(),
+                }
         });
+        let kept_hash = || {
+            let hash = recorded.and_then(|k| k.patch_hash.clone());
+            let failed = recorded
+                .and_then(|k| k.patch_failed_at)
+                .filter(|_| hash.is_none());
+            (hash, failed)
+        };
         let (hash, failed_at, files) = match carried {
             Some(k) => (
                 k.patch_hash.clone(),
@@ -354,22 +366,29 @@ impl GithubForge {
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok(Some(read)) => (
-                    None,
-                    None,
-                    Some(ListedFiles {
-                        files: read.files,
-                        complete: read.complete,
-                    }),
-                ),
-                // The query's first page stays (`files_complete` false); never retried.
+                Ok(Some(read)) => {
+                    let (hash, failed) = kept_hash();
+                    (
+                        hash,
+                        failed,
+                        Some(ListedFiles {
+                            files: read.files,
+                            complete: read.complete,
+                        }),
+                    )
+                }
+                // The query's first page stays (`files_complete` false); the next read of
+                // this merge lists its files again.
                 Ok(None)
                 | Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
-                ) => (None, None, None),
+                ) => {
+                    let (hash, failed) = kept_hash();
+                    (hash, failed, None)
+                }
                 Err(e) => return Err(e),
             },
             None => (None, None, None),
