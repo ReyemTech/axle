@@ -52,18 +52,25 @@ fn merged_commit(
     Ok(sha)
 }
 
-/// The first merged PR of the task's stack in another repository whose own release or
-/// deployment `shipped` does not show yet, as a skip reason. A commit names a landing within
-/// its repository, so a task with PRs in several moves only once each of them shipped.
+/// For a task with PRs in several repositories: the first other PR of its stack (in any of
+/// them, `s`'s own repository included) whose own release or deployment `shipped` does not
+/// show yet, as a skip reason. A commit names a landing within its repository and the
+/// observer compares each PR's own landing there, so the task moves only once every PR
+/// shipped. A task in one repository waits for nothing here: its landing is the stack's
+/// last one.
 fn other_repo_waiting(
     s: &PrSnapshot,
     ctx: &RuleContext,
     what: &str,
     shipped: impl Fn(&PrSnapshot) -> bool,
 ) -> Option<String> {
+    let same_repo = |m: &super::StackMember| m.repo.eq_ignore_ascii_case(&s.repo.path);
+    if ctx.stack.iter().all(same_repo) {
+        return None;
+    }
     ctx.stack
         .iter()
-        .filter(|m| !m.repo.eq_ignore_ascii_case(&s.repo.path))
+        .filter(|m| !(same_repo(m) && m.number == s.change.number))
         .find_map(|m| match &m.snapshot {
             None => Some(format!("{}#{} has not been read yet", m.repo, m.number)),
             Some(p) if p.change.state == CrState::Closed => None,
@@ -532,6 +539,52 @@ mod tests {
         let mut c = at(DeliveryStage::Released, &d);
         c.stack = &stack;
         assert!(matches!(deploy_rule(&web, &c), Decision::Act(_)));
+    }
+
+    #[test]
+    fn a_same_repo_sibling_of_a_cross_repo_task_is_waited_for_too() {
+        use crate::delivery::engine::decide::StackMember;
+        let d = delivery();
+        let member = |s: PrSnapshot| StackMember {
+            repo: s.repo.path.clone(),
+            number: s.change.number,
+            snapshot: Some(s),
+            marks: vec![],
+            parents: vec![],
+        };
+        let shipped = || {
+            merged(
+                vec![rel("v1.0.0", Some(true))],
+                vec![dep("production", DeployState::Success, Some(true))],
+            )
+        };
+        let web = shipped();
+        // acme/web#8, merged later, is in no release or deployment yet.
+        let mut sibling = merged(vec![rel("v1.0.0", Some(false))], vec![]);
+        sibling.change.number = 8;
+        let mut api = shipped();
+        api.repo.path = "acme/api".into();
+        api.change.number = 9;
+        let stack = [member(web.clone()), member(sibling), member(api)];
+        let mut c = at(DeliveryStage::Merged, &d);
+        c.stack = &stack;
+        assert_eq!(
+            release_rule(&web, &c).reason(),
+            format!("{}#8 is not in a release yet", web.repo.path)
+        );
+        let mut c = at(DeliveryStage::Released, &d);
+        c.stack = &stack;
+        assert_eq!(
+            deploy_rule(&web, &c).reason(),
+            format!("{}#8 is not in a deployment yet", web.repo.path)
+        );
+        // In one repository the stack's landing speaks for every PR: nothing to wait for.
+        let mut sibling = merged(vec![rel("v1.0.0", Some(false))], vec![]);
+        sibling.change.number = 8;
+        let stack = [member(web.clone()), member(sibling)];
+        let mut c = at(DeliveryStage::Merged, &d);
+        c.stack = &stack;
+        assert!(matches!(release_rule(&web, &c), Decision::Act(_)));
     }
 
     #[test]
