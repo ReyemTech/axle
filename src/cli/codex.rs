@@ -61,51 +61,71 @@ pub fn launch_plan(args: &[String], url: &str, opening_prompt: &str) -> LaunchPl
         }
     }
     let mut tui = vec!["--remote".to_string(), url.to_string()];
-    if !is_resume(args) {
+    if should_open_with_prompt(args) {
         tui.push(opening_prompt.to_string());
     }
     tui.extend(args.iter().cloned());
     LaunchPlan { server, tui }
 }
 
-/// Whether Codex is explicitly resuming an existing conversation.
-pub fn is_resume(args: &[String]) -> bool {
-    const VALUES: &[&str] = &[
-        "-c",
-        "--config",
-        "--profile",
-        "-m",
-        "--model",
-        "--sandbox",
-        "--ask-for-approval",
-        "--cd",
-        "-C",
-        "--add-dir",
-    ];
-    let mut skip_value = false;
-    for arg in args {
+/// Codex's top-level options that take a separate value (`--profile work`), so the value is
+/// not mistaken for the prompt or a subcommand.
+const VALUE_OPTIONS: &[&str] = &[
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "--env",
+    "-i",
+    "--image",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
+];
+
+/// The first positional argument: the user's prompt or a subcommand (`resume`, `exec`, …).
+/// Everything after `--` is positional. An unknown option's value counts as positional too,
+/// so a misread leaves the invocation alone rather than adding a second prompt.
+fn first_positional(args: &[String]) -> Option<&str> {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         if arg == "--" {
-            break;
+            return it.next().map(String::as_str);
         }
-        if skip_value {
-            skip_value = false;
+        if VALUE_OPTIONS.contains(&arg.as_str()) {
+            it.next();
             continue;
         }
-        if VALUES.contains(&arg.as_str()) {
-            skip_value = true;
+        if arg.starts_with('-') && arg.len() > 1 {
             continue;
         }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return arg == "resume";
+        return Some(arg);
     }
-    false
+    None
 }
 
-/// Whether Codex should be started with its Axle opening prompt, used by the shell wrapper.
+/// Whether Codex is explicitly resuming an existing conversation.
+pub fn is_resume(args: &[String]) -> bool {
+    first_positional(args) == Some("resume")
+}
+
+/// Whether Codex should be started with its Axle opening prompt (by `axl codex` and the
+/// `cx` shell function): only for a plain interactive start. A prompt of the user's own or
+/// any subcommand (`resume`, `fork`, `exec`, …) is left as given, since Codex takes a
+/// single positional prompt.
 pub fn should_open_with_prompt(args: &[String]) -> bool {
-    !is_resume(args)
+    first_positional(args).is_none()
 }
 
 /// Read the configured prompt, falling back to the shared built-in text when Axle settings
@@ -300,6 +320,33 @@ mod tests {
             ]
         );
         assert!(!should_open_with_prompt(&resumed));
+    }
+
+    #[test]
+    fn launch_plan_leaves_user_prompts_and_subcommands_alone() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for args in [
+            a(&["fix the failing tests"]),
+            a(&["--model", "o3", "fix this"]),
+            a(&["fork", "--last"]),
+            a(&["exec", "do it"]),
+            a(&["--enable", "hooks", "resume", "--last"]),
+            a(&["-p", "work", "resume"]),
+            a(&["--", "-starts with a dash"]),
+        ] {
+            assert!(!should_open_with_prompt(&args), "{args:?}");
+            let plan = launch_plan(&args, "ws://localhost:1234", "open axle");
+            assert!(!plan.tui.iter().any(|t| t == "open axle"), "{args:?}");
+        }
+        assert!(is_resume(&a(&["--enable", "hooks", "resume", "--last"])));
+        assert!(is_resume(&a(&["-p", "work", "resume"])));
+        for args in [
+            a(&[]),
+            a(&["--full-auto"]),
+            a(&["--enable", "hooks", "-m", "o3"]),
+        ] {
+            assert!(should_open_with_prompt(&args), "{args:?}");
+        }
     }
 
     #[test]

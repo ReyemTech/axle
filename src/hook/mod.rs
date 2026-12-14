@@ -1290,12 +1290,12 @@ async fn session_start(
     extra.upgrade = notices;
     let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
     // Room for the line `run` adds when a Codex thread cannot be tied to one bridge.
+    let system_message = codex_system_message(extra.startup.as_deref());
     if harness == Harness::Codex {
-        let system_message_field =
-            serde_json::json!({"systemMessage": CODEX_SESSION_START_SUMMARY})
-                .to_string()
-                .len()
-                .saturating_sub(1);
+        let system_message_field = serde_json::json!({"systemMessage": system_message})
+            .to_string()
+            .len()
+            .saturating_sub(1);
         room = room.saturating_sub(system_message_field);
         room = room.saturating_sub(budget::json_len(CODEX_WHOAMI_FIRST) + budget::PART_SEP);
     }
@@ -1317,15 +1317,25 @@ async fn session_start(
         "additionalContext": context,
     }});
     if harness == Harness::Codex {
-        out["systemMessage"] = json!(extra.startup.as_ref().map_or_else(
-            || CODEX_SESSION_START_SUMMARY.to_string(),
-            |startup| format!("Axle startup: {startup}"),
-        ));
+        out["systemMessage"] = json!(system_message);
     }
     Output {
         stdout: Some(out.to_string()),
         stderr,
     }
+}
+
+/// Of the budget, at most this much goes to Codex's SessionStart `systemMessage`; a longer
+/// configured opening prompt shows the fixed summary there (it is still in the context).
+const CODEX_SYSTEM_MESSAGE_MAX: usize = 1_000;
+
+/// Codex's visible SessionStart line: the startup instruction when there is one and it is
+/// short enough, else the fixed summary.
+fn codex_system_message(startup: Option<&str>) -> String {
+    startup
+        .map(|s| format!("Axle startup: {s}"))
+        .filter(|m| budget::json_len(m) <= CODEX_SYSTEM_MESSAGE_MAX)
+        .unwrap_or_else(|| CODEX_SESSION_START_SUMMARY.to_string())
 }
 
 /// The upgrade notices (`upgrade`): a refresh when the install manifest is from an older axl,
@@ -1408,9 +1418,10 @@ enum HeldView {
 /// The SessionStart context in `room` escaped bytes, and the mail it lists. Filled in
 /// priority order: the adopt notice, the upgrade notices and the human's own messages (with
 /// the mail count),
-/// then the rules (whole on a fresh start or `/clear`, else `RULES_POINTER`), the session
-/// handoff (cut to fit, keeping `HANDOFF_RESERVE`), the held tasks (whole entries), and the
-/// rest of the mail. Shown in the order rules, handoff, tasks, notice, mail.
+/// then the rules (whole on a fresh start or `/clear`, else `RULES_POINTER`), the startup
+/// line, the session handoff (cut to fit, keeping `HANDOFF_RESERVE`), the held tasks (whole
+/// entries), and the rest of the mail. Shown in the order rules, handoff, tasks, startup,
+/// notice, mail.
 fn compose_start<'a>(
     full_rules: bool,
     x: &StartExtra,
@@ -1437,6 +1448,10 @@ fn compose_start<'a>(
         .into_iter()
         .flatten()
         .find(|r| take(&mut left, json_len(r) + PART_SEP));
+    let startup = x
+        .startup
+        .as_ref()
+        .filter(|s| take(&mut left, json_len(s) + PART_SEP));
     let handoff = x.handoff.as_ref().and_then(|h| fit_handoff(h, &mut left));
     let held = match &x.held {
         Some(HeldView::Resume(r)) => resume_block(r, &mut left),
@@ -1448,7 +1463,7 @@ fn compose_start<'a>(
     parts.extend(rules.map(str::to_string));
     parts.extend(handoff);
     parts.extend(held);
-    parts.extend(x.startup.clone());
+    parts.extend(startup.cloned());
     parts.extend(adopt.cloned());
     parts.extend(upgrade.into_iter().cloned());
     let shown = match mail {
@@ -1551,8 +1566,11 @@ async fn session_start_extra(
                 crate::bridge::codex_binding::bound_to(home, pid, info.session_id, thread)
             }),
     };
-    let (items, leases, project, settings) = budget(async {
-        let (items, leases, project) = tokio::join!(
+    // Settings are optional and need the project, so they get what is left of the same
+    // budget afterwards: a slow settings read costs only the opening prompt.
+    let deadline = tokio::time::Instant::now() + network_budget();
+    let (items, leases, project) = budget(async {
+        tokio::join!(
             fetch(&client, &info, &token),
             async {
                 if !resuming && start.locator.is_none() {
@@ -1578,28 +1596,30 @@ async fn session_start_extra(
                 "project",
                 "session project",
             )
-        );
-        let settings = if resuming {
-            None
-        } else {
-            let project_key = project
-                .as_ref()
-                .ok()
-                .and_then(|p| p.as_ref())
-                .and_then(|p| p.as_ref())
-                .map(|p| p.key.clone());
-            Some(if let Some(key) = project_key {
-                let query = url::form_urlencoded::Serializer::new(String::from("settings?"))
-                    .append_pair("project", &key)
-                    .finish();
-                get_or_missing::<Value>(&client, &info, &token, &query, "settings").await
-            } else {
-                get_or_missing::<Value>(&client, &info, &token, "settings", "settings").await
-            })
-        };
-        (items, leases, project, settings)
+        )
     })
     .await?;
+    let settings = if resuming {
+        None
+    } else {
+        let query = match project
+            .as_ref()
+            .ok()
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.as_ref())
+        {
+            Some(p) => url::form_urlencoded::Serializer::new(String::from("settings?"))
+                .append_pair("project", &p.key)
+                .finish(),
+            None => "settings".to_string(),
+        };
+        let read = get_or_missing::<Value>(&client, &info, &token, &query, "settings");
+        Some(
+            tokio::time::timeout_at(deadline, read)
+                .await
+                .unwrap_or_else(|_| Err("axle server timed out".to_string())),
+        )
+    };
     let items = items?;
     let mut extra = StartExtra::default();
     let mut stderr = None;
@@ -3252,6 +3272,35 @@ mod tests {
         // Room for the notice alone: it stays.
         let (ctx, _) = compose_start(true, &x, &[], json_len(&notice) + PART_SEP);
         assert_eq!(ctx, notice);
+    }
+
+    #[test]
+    fn startup_line_is_budgeted_and_the_codex_message_stays_bounded() {
+        use super::budget::{PART_SEP, json_len};
+        use super::{
+            CODEX_SESSION_START_SUMMARY, CODEX_SYSTEM_MESSAGE_MAX, RULES_POINTER, StartExtra,
+            codex_system_message, compose_start,
+        };
+        let startup = "Continue your held Axle tasks.".to_string();
+        let x = StartExtra {
+            startup: Some(startup.clone()),
+            ..StartExtra::default()
+        };
+        let (ctx, _) = compose_start(false, &x, &[], 100_000);
+        assert_eq!(ctx, format!("{RULES_POINTER}\n\n{startup}"));
+        // No room left after the pointer: the startup line is dropped, not overflowed.
+        let (ctx, _) = compose_start(false, &x, &[], json_len(RULES_POINTER) + PART_SEP);
+        assert_eq!(ctx, RULES_POINTER);
+        assert_eq!(
+            codex_system_message(Some(&startup)),
+            format!("Axle startup: {startup}")
+        );
+        assert_eq!(codex_system_message(None), CODEX_SESSION_START_SUMMARY);
+        let long = "x".repeat(CODEX_SYSTEM_MESSAGE_MAX);
+        assert_eq!(
+            codex_system_message(Some(&long)),
+            CODEX_SESSION_START_SUMMARY
+        );
     }
     use super::{Harness, Item, SessionProject, adopt_line, clean, framed};
 

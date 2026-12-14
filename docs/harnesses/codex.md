@@ -152,7 +152,7 @@ It starts `codex app-server --listen ws://127.0.0.1:<free port>`, waits for its 
 then runs the TUI as `codex --remote <url> "<opening prompt>" [codex args…]`, with
 `AXL_CODEX_APP_SERVER=<url>` set for both. The prompt is the `harness.codex.opening_prompt`
 setting (the default asks Codex to call `whoami`, continue a handoff, read the inbox and offer
-top available tasks through its question tool). `codex resume …` skips that prompt. SessionStart
+top available tasks through its question tool). A prompt of your own (`cx "fix the tests"`) or any subcommand (`resume`, `fork`, `exec`, …) skips it, since Codex takes one prompt. SessionStart
 uses the same configured text on a fresh start when no task is held and autonomy is not `chain`;
 resumed sessions keep the normal continue wording, and held work or `chain` says to continue
 held tasks. Only `-c`/`--config` flags also go to the app-server; `--profile` and the rest stay

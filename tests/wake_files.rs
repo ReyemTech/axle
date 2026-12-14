@@ -165,7 +165,8 @@ fn codex_launcher_forwards_only_config_flags() {
 fn codex_launcher_without_args_runs_the_tui_remote() {
     let p = argv(&[]);
     assert_eq!(p.server, ["app-server", "--listen", "ws://127.0.0.1:4100"]);
-    assert_eq!(p.tui, ["--remote", "ws://127.0.0.1:4100"]);
+    // A plain start opens with the Axle prompt.
+    assert_eq!(p.tui, ["--remote", "ws://127.0.0.1:4100", "prompt"]);
 }
 
 #[test]

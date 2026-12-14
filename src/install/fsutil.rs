@@ -262,14 +262,15 @@ fn is_marker(line: &str, marker: &str) -> bool {
     line.trim_end_matches(['\r', '\n']) == marker
 }
 
-fn block_range(lines: &[&str]) -> Result<Option<(usize, usize)>, BlockError> {
-    let Some(start) = lines.iter().position(|l| is_marker(l, BLOCK_START)) else {
+fn block_range(
+    lines: &[&str],
+    open: &str,
+    close: &str,
+) -> Result<Option<(usize, usize)>, BlockError> {
+    let Some(start) = lines.iter().position(|l| is_marker(l, open)) else {
         return Ok(None);
     };
-    match lines[start + 1..]
-        .iter()
-        .position(|l| is_marker(l, BLOCK_END))
-    {
+    match lines[start + 1..].iter().position(|l| is_marker(l, close)) {
         Some(off) => Ok(Some((start, start + 1 + off))),
         None => Err(BlockError { line: start + 1 }),
     }
@@ -278,12 +279,20 @@ fn block_range(lines: &[&str]) -> Result<Option<(usize, usize)>, BlockError> {
 /// Puts `body` between the axle markers: replaced in place when a block exists, otherwise
 /// appended after one blank line. Idempotent. Errors on an orphan start marker.
 pub fn upsert_block(text: &str, body: &str) -> Result<String, BlockError> {
-    let block = format!(
-        "{BLOCK_START}\n{}\n{BLOCK_END}\n",
-        body.trim_end_matches('\n')
-    );
+    upsert_marked_block(text, BLOCK_START, BLOCK_END, body)
+}
+
+/// `upsert_block` between the `open` and `close` marker lines, for a block that must not
+/// share the plain axle markers with another block in the same file.
+pub fn upsert_marked_block(
+    text: &str,
+    open: &str,
+    close: &str,
+    body: &str,
+) -> Result<String, BlockError> {
+    let block = format!("{open}\n{}\n{close}\n", body.trim_end_matches('\n'));
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if let Some((start, end)) = block_range(&lines)? {
+    if let Some((start, end)) = block_range(&lines, open, close)? {
         let mut out: String = lines[..start].concat();
         out.push_str(&block);
         out.push_str(&lines[end + 1..].concat());
@@ -304,8 +313,13 @@ pub fn upsert_block(text: &str, body: &str) -> Result<String, BlockError> {
 /// `upsert_block` exactly when the original text ended in a newline (or was empty).
 /// Errors on an orphan start marker.
 pub fn remove_block(text: &str) -> Result<String, BlockError> {
+    remove_marked_block(text, BLOCK_START, BLOCK_END)
+}
+
+/// `remove_block` for a block between the `open` and `close` marker lines.
+pub fn remove_marked_block(text: &str, open: &str, close: &str) -> Result<String, BlockError> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let Some((mut start, end)) = block_range(&lines)? else {
+    let Some((mut start, end)) = block_range(&lines, open, close)? else {
         return Ok(text.to_string());
     };
     if start > 0 && lines[start - 1].trim_end_matches(['\r', '\n']).is_empty() {

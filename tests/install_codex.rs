@@ -758,7 +758,8 @@ fn codex_launcher_profile_is_backed_up_recorded_and_restored() {
     let (initial, _) = plan_launcher(home.path(), Path::new(AXL), &manifest).unwrap();
     assert_eq!(initial.edits.len(), 1);
     let profile = initial.edits[0].path.clone();
-    let original = "# my shell setup\n";
+    // Another axle block in the profile is neither replaced nor removed.
+    let original = "# my shell setup\n# >>> axle >>>\nexport KEEP=1\n# <<< axle <<<\n";
     std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
     std::fs::write(&profile, original).unwrap();
     // Re-plan with the file present, as install does when it encounters an existing profile.
@@ -768,6 +769,11 @@ fn codex_launcher_profile_is_backed_up_recorded_and_restored() {
     apply(&plan, datetime!(2026-12-13 10:11:12 UTC)).unwrap();
     let changed = std::fs::read_to_string(profile).unwrap();
     assert!(changed.contains("axl codex"), "{changed}");
+    assert!(changed.starts_with(original), "{changed}");
+    assert!(
+        changed.contains("# >>> axle codex launcher >>>"),
+        "{changed}"
+    );
     let backup = profile.with_file_name(format!(
         "{}.axl-backup-20261213T101112Z",
         profile.file_name().unwrap().to_string_lossy()

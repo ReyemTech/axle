@@ -25,6 +25,7 @@ use serde_json::Value;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 use super::claude_code::{plan_server_url, read, shell_word};
+use super::fsutil::{remove_marked_block, upsert_marked_block};
 use super::{
     BLOCK_END, BLOCK_START, EditError, EntryKind, FileEdit, Harness, INSTRUCTIONS, Manifest,
     ManifestEntry, Plan, is_axl_hook_command, remove_block, upsert_block,
@@ -569,6 +570,19 @@ fn plan_agents(cx: &mut Ctx) -> Result<(), EditError> {
     Ok(())
 }
 
+/// The `cx` launcher's own markers, so it never replaces (or, on uninstall, removes) another
+/// `# >>> axle >>>` block in the same shell profile.
+pub const LAUNCHER_START: &str = "# >>> axle codex launcher >>>";
+pub const LAUNCHER_END: &str = "# <<< axle codex launcher <<<";
+
+fn launcher_orphan(file: &Path, e: &super::BlockError) -> String {
+    format!(
+        "{}:{}: `{LAUNCHER_START}` has no matching `{LAUNCHER_END}`; add the end line or remove the start line, then re-run",
+        file.display(),
+        e.line
+    )
+}
+
 /// Adds the `cx` function that wraps `axl codex` in the active shell profile.
 pub fn plan_launcher(
     home: &Path,
@@ -600,12 +614,16 @@ pub fn plan_launcher(
         ),
     };
     let before = read(&file)?;
-    let after = upsert_block(before.as_deref().unwrap_or(""), &body).map_err(|e| {
-        EditError::NeedsManual {
-            reason: e.describe(&file),
-            snippet: body.clone(),
-            file: file.clone(),
-        }
+    let after = upsert_marked_block(
+        before.as_deref().unwrap_or(""),
+        LAUNCHER_START,
+        LAUNCHER_END,
+        &body,
+    )
+    .map_err(|e| EditError::NeedsManual {
+        reason: launcher_orphan(&file, &e),
+        snippet: body.clone(),
+        file: file.clone(),
     })?;
     let mut entries = Vec::new();
     if before.is_none() {
@@ -717,11 +735,14 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     for entry in mine.iter().filter(|e| e.key == "codex-launcher") {
         let file = &entry.file;
         if let Some(before) = read(file)? {
-            let after = remove_block(&before).map_err(|e| EditError::NeedsManual {
-                reason: e.describe(file),
-                snippet: "remove the `# >>> axle >>>` launcher block by hand".into(),
-                file: file.clone(),
-            })?;
+            let after =
+                remove_marked_block(&before, LAUNCHER_START, LAUNCHER_END).map_err(|e| {
+                    EditError::NeedsManual {
+                        reason: launcher_orphan(file, &e),
+                        snippet: format!("remove the `{LAUNCHER_START}` block by hand"),
+                        file: file.clone(),
+                    }
+                })?;
             let gone = created(file) && after.trim().is_empty();
             plan.edits.push(FileEdit {
                 path: file.clone(),

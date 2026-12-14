@@ -410,7 +410,7 @@ Starts Codex so Axle can wake it when the managed app-server daemon (or its remo
 is not available: it runs `codex app-server --listen ws://127.0.0.1:<free port>`, then
 `codex --remote <url> "<opening prompt>" [codex args…]`, with `AXL_CODEX_APP_SERVER` set
 for both. The prompt uses the `harness.codex.opening_prompt` setting and falls back to Axle's
-built-in start instructions. `codex resume …` skips the opening prompt. Flags and the current
+built-in start instructions. A prompt of your own or any subcommand (`resume`, `fork`, `exec`, …) skips the opening prompt, since Codex takes one prompt. Flags and the current
 working directory pass through to Codex; only `-c`/`--config` flags also go to the app-server.
 It refuses to run under Conductor or T3 Code, whose own app-server owns the thread. Exits
 with the TUI's exit code. See
