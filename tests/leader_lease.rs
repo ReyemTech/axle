@@ -334,11 +334,10 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_stale_heartbeat_starts_after_the_startup_grace_and_a_failed_beat_ends_the_term() {
+    async fn a_stale_heartbeat_starts_after_the_startup_grace() {
         let (store, schema) = common::pg_store().await;
         let url = url_of(&schema);
         let outcome = common::catch_body(async move {
-            let store = common::pausing_store::PausingStore::new(store);
             let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
             // The old leader's window closed long ago.
             let (started, replica, task) = boot_after_heartbeat(
@@ -353,13 +352,31 @@ mod postgres {
                 "led after {started:?}"
             );
 
-            // A term never renews without its heartbeat stored: the next probe's failed
-            // write ends it, though the lock session is healthy.
+            stop(&replica, task).await;
+        })
+        .await;
+        schema.drop().await;
+        common::resume(outcome);
+    }
+
+    #[tokio::test]
+    async fn a_term_never_starts_without_its_heartbeat_stored() {
+        let (store, schema) = common::pg_store().await;
+        let url = url_of(&schema);
+        let outcome = common::catch_body(async move {
+            let store = common::pausing_store::PausingStore::new(store);
+            let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
+            // The stamp written on winning the lock fails: the session ends before work
+            // starts, and the next attempt is a takeover, not a fresh start.
             store.fail_once("write_leader_heartbeat");
-            wait_until(POLL_EVERY + Duration::from_secs(3), || {
-                !replica.leader.is_leader()
-            })
-            .await;
+            let replica = state_with_clock(store.clone(), &url, None, clock);
+            let task = replica.spawn_leader_tasks();
+            tokio::time::sleep(STARTUP_GRACE + Duration::from_secs(3)).await;
+            assert!(store.calls("write_leader_heartbeat") >= 1);
+            assert!(
+                !replica.leader.is_leader(),
+                "led without a stored heartbeat"
+            );
             stop(&replica, task).await;
         })
         .await;

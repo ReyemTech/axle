@@ -29,10 +29,6 @@ pub const LEADER_WINDOW: Duration =
 /// After taking a lock someone else held, give the previous leader its entire window
 /// to notice and stop, plus a margin, while this contender checks its own session.
 pub const TAKEOVER_GRACE: Duration = Duration::from_secs(LEADER_WINDOW.as_secs() + 1);
-/// How long a leader's heartbeat write may take before its session probe is sent: half the
-/// probe's I/O budget, so a slow store cannot use up the probe's own time. A write that
-/// misses it ends the term.
-const BEAT_TIMEOUT: Duration = Duration::from_secs(IO_TIMEOUT.as_secs() / 2);
 /// The shortest a replica that finds the lock free on its first attempt after boot checks
 /// its session before starting work, so a clean start runs its background jobs about five
 /// seconds after boot. A first attempt cannot tell a clean start from a takeover by the lock
@@ -54,8 +50,8 @@ enum Election {
 /// How long a replica that won the lock on its first attempt after boot waits before
 /// starting work, given the stored leader heartbeat and the time it won the lock.
 ///
-/// A leader stamps the heartbeat just before each successful session probe, and its term
-/// ends at most [`LEADER_WINDOW`] after that probe. So when the heartbeat is younger than the
+/// A leader stamps the heartbeat when it wins the lock and with every session probe (the
+/// stamp is the probe's start), and its term ends at most [`LEADER_WINDOW`] after that. So when the heartbeat is younger than the
 /// window, the previous leader may still be running: wait the rest of its window, and never
 /// less than [`STARTUP_GRACE`]. With no heartbeat, or a stale one, wait [`STARTUP_GRACE`].
 /// A heartbeat stamped in the future (clock skew between replicas) waits the whole window.
@@ -215,10 +211,11 @@ impl LeaderLease {
         }
     }
 
-    /// Records that this replica holds the lock and may lead until one [`LEADER_WINDOW`]
-    /// after `beat_at`, giving up at `deadline`. A failed or late write is an error that ends
-    /// the session: a term never starts or renews unless its heartbeat is stored, or a
-    /// replica booting after this session ends could read an older stamp and start early.
+    /// Records, once per term before work can start, that this replica holds the lock and
+    /// may lead until one [`LEADER_WINDOW`] after `beat_at`, giving up at `deadline`. (Each
+    /// later probe stamps it on the lock session, see [`monitor`].) A failed or late write
+    /// ends the session: a term never starts unless its heartbeat is stored, or a replica
+    /// booting after this session ends could read an older stamp and start early.
     async fn beat(&self, beat_at: OffsetDateTime, deadline: Instant) -> sqlx::Result<()> {
         let failed = |why: String| {
             sqlx::Error::Io(std::io::Error::other(format!(
@@ -257,15 +254,16 @@ async fn monitor(
     loop {
         let next_probe = last_probe + POLL_EVERY;
         tokio::time::sleep_until(next_probe).await;
-        // A successful probe extends the term to one window past this instant, so the
-        // heartbeat carries this instant and is stored before the probe can renew: a replica
-        // that wins the lock after this session ends never reads an older stamp than the
-        // term it could overlap.
+        // A successful probe extends the term to one window past this instant. The probe is
+        // the heartbeat write itself, stamped with this instant, so the term renews only
+        // when its stamp is stored: a replica that wins the lock after this session ends
+        // never reads an older stamp than the term it could overlap.
         last_probe = Instant::now();
         let beat_at = lease.clock.now();
-        lease.beat(beat_at, next_probe + BEAT_TIMEOUT).await?;
         lease.queries.fetch_add(1, Ordering::Relaxed);
-        connection.ping_before(next_probe + IO_TIMEOUT).await?;
+        connection
+            .beat_before(next_probe + IO_TIMEOUT, &lease.holder, beat_at)
+            .await?;
     }
 }
 

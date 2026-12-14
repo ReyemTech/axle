@@ -537,17 +537,17 @@ The lock alone cannot tell a first attempt's clean start from a takeover: Postgr
 just ended a live leader's session (a terminated backend, a server restart) while that
 leader still runs its loops for the rest of its window. So the leader also keeps a durable
 heartbeat, one unscoped row for the whole database (`leader_heartbeat`: the holder's random
-id and a time from its `Clock`, via `Store::write_leader_heartbeat`). It stamps the row when
-it wins the lock and before every session probe, with the instant its window is measured
-from, so the stored time is never older than the term it could still be running. A replica
-that wins the lock on its first attempt reads the row (`Store::leader_heartbeat`) before
-stamping its own: younger than 12 seconds, it waits until that window has passed, never
-less than 5 seconds (`service::leader::startup_grace`); missing or older, it starts after 5
-seconds. A failed read waits the full takeover grace. A heartbeat write that fails, or
-takes longer than 1 second before a probe, ends the term like a failed probe: a term never
-starts or renews without its stamp stored. The age compares two replicas' clocks, so it
-assumes they are synchronised; a stamp ahead of the reader's clock waits the whole window.
-A network partition keeps the lock held until Postgres notices the dead connection, longer
+id and a time from its `Clock`). It stamps the row when it wins the lock, before work can
+start (`Store::write_leader_heartbeat`), and every session probe is that row's upsert on the
+lock session itself, stamped with the instant the term's window is measured from. So a term
+renews only when its stamp is stored, the stored time is never older than the term it could
+still be running, and the probe stays one query per poll. A replica that wins the lock on
+its first attempt reads the row (`Store::leader_heartbeat`) before stamping its own: younger
+than 12 seconds, it waits until that window has passed, never less than 5 seconds
+(`service::leader::startup_grace`); missing or older, it starts after 5 seconds. A failed
+read waits the full takeover grace; a failed stamp ends the term like a failed probe. The
+age compares two replicas' clocks, so it assumes they are synchronised; a stamp ahead of the
+reader's clock waits the whole window. A network partition keeps the lock held until Postgres notices the dead connection, longer
 than that window.
 
 Bridge heartbeats are the busiest request on a Postgres server (every live session, every

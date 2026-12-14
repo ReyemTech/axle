@@ -39,10 +39,31 @@ impl LeaderConnection {
         .await
     }
 
-    pub(crate) async fn ping_before(&mut self, deadline: Instant) -> sqlx::Result<()> {
+    /// Probes the lock session by stamping the leader heartbeat on it: one statement that
+    /// succeeds only while the session lives, so the heartbeat is stored exactly when the
+    /// probe renews the term. The table is unscoped (no row-level security) and resolves
+    /// through the same search path as `scopes`.
+    pub(crate) async fn beat_before(
+        &mut self,
+        deadline: Instant,
+        holder: &str,
+        beat_at: time::OffsetDateTime,
+    ) -> sqlx::Result<()> {
         // Taking the advisory lock again would increment its hold count. Probe the
         // existing session instead.
-        round_trip(deadline, self.0.ping()).await
+        round_trip(
+            deadline,
+            sqlx::query(
+                "INSERT INTO leader_heartbeat (id, holder, beat_at) VALUES (1, $1, $2)
+                 ON CONFLICT (id) DO UPDATE
+                    SET holder = excluded.holder, beat_at = excluded.beat_at",
+            )
+            .bind(holder)
+            .bind(beat_at)
+            .execute(&mut self.0),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
