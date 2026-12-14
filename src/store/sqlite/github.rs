@@ -189,12 +189,19 @@ impl SqliteStore {
                             AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                             AND e.state IN ('sending', 'failed'))
                      OR EXISTS (
+                         SELECT 1 FROM engine_marks am
+                          WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(p.repo)
+                            AND am.number = p.number AND am.rule = 'auto_merge_request'
+                            AND p.state = 'merged'
+                            AND lower(am.head_sha) = lower(p.head_sha)
+                            AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)
+                     OR EXISTS (
                          SELECT 1 FROM engine_marks m
-                         JOIN engine_marks o ON o.scope_id = m.scope_id
+                         JOIN engine_marks o ON o.scope_id = ?1
                            AND o.forge = m.forge AND o.host = m.host
                            AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
                            AND o.head_sha = 'stack_order'
-                         JOIN tasks ot ON ot.scope_id = o.scope_id
+                         JOIN tasks ot ON ot.scope_id = ?1
                            AND ot.id = json_extract(o.detail, '$.task')
                           WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(p.repo)
                             AND m.number = p.number
@@ -247,11 +254,11 @@ impl SqliteStore {
             let pending_stack_order: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT 1 FROM engine_marks m
-                    JOIN engine_marks o ON o.scope_id = m.scope_id
+                    JOIN engine_marks o ON o.scope_id = ?1
                       AND o.forge = m.forge AND o.host = m.host
                       AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
                       AND o.head_sha = 'stack_order'
-                    JOIN tasks ot ON ot.scope_id = o.scope_id
+                    JOIN tasks ot ON ot.scope_id = ?1
                       AND ot.id = json_extract(o.detail, '$.task')
                      WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(?2)
                        AND m.number = ?3
@@ -270,6 +277,24 @@ impl SqliteStore {
             .bind(pr.number)
             .fetch_one(&mut *conn)
             .await?;
+            let pending_auto_merge_audit = if pr.merged_at.is_some() {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM engine_marks am
+                         WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(?2)
+                           AND am.number = ?3 AND am.rule = 'auto_merge_request'
+                           AND lower(am.head_sha) = lower(?4)
+                           AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)",
+                )
+                .bind(in_scope)
+                .bind(&pr.repo)
+                .bind(pr.number)
+                .bind(pr.head_sha.as_deref().unwrap_or_default())
+                .fetch_one(&mut *conn)
+                .await?
+            } else {
+                false
+            };
             if pr.state == crate::domain::PrState::Closed
                 && pr.merged_at.is_none()
                 && !pending_stack_order
@@ -283,6 +308,7 @@ impl SqliteStore {
             );
             let keep = unfinished_stage_send
                 || pending_stack_order
+                || pending_auto_merge_audit
                 || (settled.is_none() && active_task)
                 || (!at_last
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));

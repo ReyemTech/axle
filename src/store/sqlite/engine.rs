@@ -378,7 +378,7 @@ impl SqliteStore {
                   WHERE scope_id = ?1 AND last_seen_at < ?2
                     AND NOT EXISTS (
                         SELECT 1 FROM engine_sends e
-                         WHERE e.scope_id = engine_actions.scope_id
+                         WHERE e.scope_id = ?1 AND e.scope_id = engine_actions.scope_id
                            AND e.send_key = engine_actions.idempotency_key
                            AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                            AND e.state IN ('sending', 'failed'))
@@ -396,15 +396,17 @@ impl SqliteStore {
                   WHERE s.scope_id = ?1 AND s.taken_at < ?2
                     AND NOT (s.state = 'merged' AND EXISTS (
                         SELECT 1 FROM task_prs p
-                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = p.scope_id
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = ?1
+                          AND t.scope_id = p.scope_id
                         JOIN project_delivery d
-                          ON d.project_id = t.project_id AND d.scope_id = t.scope_id
-                        WHERE p.scope_id = s.scope_id AND p.number = s.number
+                          ON d.project_id = t.project_id AND d.scope_id = ?1
+                          AND d.scope_id = t.scope_id
+                        WHERE p.scope_id = ?1 AND p.scope_id = s.scope_id AND p.number = s.number
                           AND lower(p.repo) = lower(s.repo_path)
                           AND t.status <> 'cancelled'
                           AND ((t.status <> 'done' OR t.updated_at >= ?2) OR EXISTS (
                               SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = s.scope_id AND e.task_id = t.id
+                               WHERE e.scope_id = ?1 AND e.scope_id = s.scope_id AND e.task_id = t.id
                                  AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                                  AND e.state IN ('sending', 'failed')))
                           AND d.github_enabled = 1 AND d.repo IS NOT NULL
@@ -420,20 +422,29 @@ impl SqliteStore {
                                   WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
                               OR EXISTS (
                                   SELECT 1 FROM engine_sends e
-                                   WHERE e.scope_id = s.scope_id AND e.task_id = t.id
+                                   WHERE e.scope_id = ?1 AND e.scope_id = s.scope_id
+                                     AND e.task_id = t.id
                                      AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                                      AND e.state IN ('sending', 'failed'))
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_marks am
+                                   WHERE am.scope_id = ?1 AND am.scope_id = s.scope_id
+                                     AND lower(am.repo_path) = lower(p.repo)
+                                     AND am.number = p.number
+                                     AND lower(am.head_sha) = lower(s.head_sha)
+                                     AND am.rule = 'auto_merge_request'
+                                     AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)
                           )
                     ))
                     AND NOT EXISTS (
                         SELECT 1 FROM engine_marks m
-                        JOIN engine_marks o ON o.scope_id = m.scope_id
+                        JOIN engine_marks o ON o.scope_id = ?1 AND o.scope_id = m.scope_id
                           AND o.forge = m.forge AND o.host = m.host
                           AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
                           AND o.head_sha = 'stack_order'
-                        JOIN tasks ot ON ot.scope_id = o.scope_id
+                        JOIN tasks ot ON ot.scope_id = ?1 AND ot.scope_id = o.scope_id
                           AND ot.id = json_extract(o.detail, '$.task')
-                         WHERE m.scope_id = s.scope_id AND m.number = s.number
+                         WHERE m.scope_id = ?1 AND m.scope_id = s.scope_id AND m.number = s.number
                            AND lower(m.repo_path) = lower(s.repo_path)
                            AND m.head_sha IN ('stack_order', 'stack_order_member')
                            AND m.rule LIKE 'stack_order:%'
@@ -571,7 +582,7 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The write lock is held, so the newest-row check and the change see one state.
-        if w.decision == DecisionKind::Skip {
+        if w.decision == DecisionKind::Skip && matches!(w.reason, "PR is merged" | "PR is closed") {
             let recent = sqlx::query(concat!(
                 "SELECT ",
                 action_cols!(),

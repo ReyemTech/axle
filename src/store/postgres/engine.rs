@@ -359,7 +359,8 @@ impl PostgresStore {
                   WHERE scope_id = axl_current_scope() AND last_seen_at < $1
                     AND NOT EXISTS (
                         SELECT 1 FROM engine_sends e
-                         WHERE e.scope_id = engine_actions.scope_id
+                         WHERE e.scope_id = axl_current_scope()
+                           AND e.scope_id = engine_actions.scope_id
                            AND e.send_key = engine_actions.idempotency_key
                            AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                            AND e.state IN ('sending', 'failed'))
@@ -376,15 +377,18 @@ impl PostgresStore {
                   WHERE snap.scope_id = axl_current_scope() AND snap.taken_at < $1
                     AND NOT (snap.state = 'merged' AND EXISTS (
                         SELECT 1 FROM task_prs p
-                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = p.scope_id
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = axl_current_scope()
+                          AND t.scope_id = p.scope_id
                         JOIN project_delivery d
-                          ON d.project_id = t.project_id AND d.scope_id = t.scope_id
+                          ON d.project_id = t.project_id AND d.scope_id = axl_current_scope()
+                          AND d.scope_id = t.scope_id
                         WHERE p.scope_id = snap.scope_id AND p.number = snap.number
                           AND lower(p.repo) = lower(snap.repo_path)
                           AND t.status <> 'cancelled'
                           AND ((t.status <> 'done' OR t.updated_at >= $1) OR EXISTS (
                               SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = snap.scope_id AND e.task_id = t.id
+                               WHERE e.scope_id = axl_current_scope()
+                                 AND e.scope_id = snap.scope_id AND e.task_id = t.id
                                  AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                                  AND e.state IN ('sending', 'failed')))
                           AND d.github_enabled AND d.repo IS NOT NULL
@@ -401,20 +405,33 @@ impl PostgresStore {
                                   WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
                               OR EXISTS (
                                   SELECT 1 FROM engine_sends e
-                                   WHERE e.scope_id = snap.scope_id AND e.task_id = t.id
+                                   WHERE e.scope_id = axl_current_scope()
+                                     AND e.scope_id = snap.scope_id AND e.task_id = t.id
                                      AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
                                      AND e.state IN ('sending', 'failed'))
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_marks am
+                                   WHERE am.scope_id = axl_current_scope()
+                                     AND am.scope_id = snap.scope_id
+                                     AND lower(am.repo_path) = lower(p.repo)
+                                     AND am.number = p.number
+                                     AND lower(am.head_sha) = lower(snap.head_sha)
+                                     AND am.rule = 'auto_merge_request'
+                                     AND am.detail->>'audited' IS DISTINCT FROM 'true')
                           )
                     ))
                     AND NOT EXISTS (
                         SELECT 1 FROM engine_marks m
-                        JOIN engine_marks o ON o.scope_id = m.scope_id
+                        JOIN engine_marks o ON o.scope_id = axl_current_scope()
+                          AND o.scope_id = m.scope_id
                           AND o.forge = m.forge AND o.host = m.host
                           AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
                           AND o.head_sha = 'stack_order'
-                        JOIN tasks ot ON ot.scope_id = o.scope_id
+                        JOIN tasks ot ON ot.scope_id = axl_current_scope()
+                          AND ot.scope_id = o.scope_id
                           AND ot.id = (o.detail->>'task')::uuid
-                         WHERE m.scope_id = snap.scope_id AND m.number = snap.number
+                         WHERE m.scope_id = axl_current_scope()
+                           AND m.scope_id = snap.scope_id AND m.number = snap.number
                            AND lower(m.repo_path) = lower(snap.repo_path)
                            AND m.head_sha IN ('stack_order', 'stack_order_member')
                            AND m.rule LIKE 'stack_order:%'
@@ -545,7 +562,7 @@ impl PostgresStore {
             ))
             .execute(&mut *tx)
             .await?;
-        if w.decision == DecisionKind::Skip {
+        if w.decision == DecisionKind::Skip && matches!(w.reason, "PR is merged" | "PR is closed") {
             let recent = sqlx::query(concat!(
                 "SELECT ",
                 action_cols!(),

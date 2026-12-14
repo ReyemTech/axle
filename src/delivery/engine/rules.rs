@@ -1303,7 +1303,11 @@ impl RulePass {
                 && g.pr.repo.eq_ignore_ascii_case(&snapshot.repo.path)
                 && g.task.project_id == project
         });
-        let mut marks = self.store.engine_marks(&key).await?;
+        let mut marks = if terminal && snap.change.state == CrState::Merged {
+            self.store.engine_marks(&key).await?
+        } else {
+            Vec::new()
+        };
         let task = match row {
             Some(g) => {
                 marks.extend(virtual_marks(&key, &g.pr, now));
@@ -1479,6 +1483,18 @@ impl RulePass {
             .max(f.task.delivery_stage);
         let delivery = DeliveryContext::of(&f.delivery);
         let terminal = snap.change.state != CrState::Open;
+        let mut marks = self.store.engine_marks(&key).await?;
+        let pending_auto_merge_audit = terminal
+            && snap.change.state == CrState::Merged
+            && marks.iter().rev().any(|mark| {
+                mark.rule == super::decide::auto_merge::REQUEST_MARK_RULE
+                    && mark.head_sha.eq_ignore_ascii_case(&snap.change.head_sha)
+                    && mark
+                        .detail
+                        .get(super::decide::auto_merge::AUDITED)
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+            });
         // A terminal PR must stay linked until it closes its orphaned ordering round. A live
         // sibling may no longer reach a closed parent after GitHub retargets the chain.
         let terminal_stack_order = terminal
@@ -1573,6 +1589,7 @@ impl RulePass {
             && next_stage.is_none()
             && stage_replays.is_empty()
             && !terminal_stack_order
+            && !pending_auto_merge_audit
             && !has_terminal_rule
             && !terminal_auto_complete
             && !(settings.retarget_stacked() && live_children > 0)
@@ -1587,6 +1604,7 @@ impl RulePass {
                     || Some(id) == next_stage
                     || stage_replays.contains(id)
                     || (id == "release_stage" && record_later_releases)
+                    || (id == "auto_merge" && pending_auto_merge_audit)
                     || (id == "stack_order" && terminal_stack_order)
                     || (id == "auto_complete" && terminal_auto_complete)
                     || (id == "stack_retarget" && settings.retarget_stacked() && live_children > 0);
@@ -1620,7 +1638,9 @@ impl RulePass {
             .stack_order(&repo, &snap, &parents, &siblings, &settings)
             .await?;
         let credential = self.write_key(&repo).await;
-        let mut marks = self.store.engine_marks(&key).await?;
+        if !terminal || snap.change.state != CrState::Merged {
+            marks = self.store.engine_marks(&key).await?;
+        }
         marks.extend(virtual_marks(&key, &f.pr, now));
         record_review_carry(
             &*self.store,
