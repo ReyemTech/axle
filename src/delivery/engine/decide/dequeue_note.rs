@@ -59,19 +59,34 @@ fn failed_lower_pr(s: &PrSnapshot, ctx: &RuleContext, reason: Option<&str>) -> O
                 )
             })
     };
-    if let Some(current) = ctx.stack.iter().position(|member| {
-        member.is(s)
-            && member
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| same_repo(&snapshot.repo, &s.repo))
-    }) && let Some(lower) = ctx.stack[..current].iter().rev().find(|member| {
-        member
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| same_repo(&snapshot.repo, &s.repo) && failed(snapshot))
-    }) {
-        return Some(lower.number);
+    // `ctx.stack` is the task's linked PRs, not necessarily a topological ordering: a task
+    // can contain independent roots and forks. Walk actual branch ancestry instead of
+    // treating every earlier item as a possible cause.
+    let mut branch = s.change.target_branch.as_str();
+    let mut child_number = s.change.number;
+    for _ in 0..ctx.stack.len() {
+        let mut candidates = ctx
+            .stack
+            .iter()
+            .filter_map(|member| member.snapshot.as_ref())
+            .filter(|candidate| {
+                candidate.change.number != child_number
+                    && same_repo(&candidate.repo, &s.repo)
+                    && candidate.change.source_branch == branch
+            });
+        let Some(lower) = candidates.next() else {
+            break;
+        };
+        // Duplicate source branches make the ancestry ambiguous; leave attribution to the
+        // forge's explicit stack membership below.
+        if candidates.next().is_some() {
+            break;
+        }
+        if failed(lower) {
+            return Some(lower.change.number);
+        }
+        child_number = lower.change.number;
+        branch = &lower.change.target_branch;
     }
     let membership = s.stack.as_ref()?.membership.as_ref()?;
     let current = membership
@@ -436,15 +451,10 @@ mod tests {
                 ..removal("lower-failure")
             }),
         });
-        let current = dequeued("follower-invalidated");
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "feat/thing".into();
+        lower.change.source_branch = "feat/thing".into();
         let stack = [
-            crate::delivery::engine::decide::StackMember {
-                repo: "acme/web".into(),
-                number: 6,
-                snapshot: Some(lower),
-                marks: vec![],
-                parents: vec![],
-            },
             crate::delivery::engine::decide::StackMember {
                 repo: "acme/web".into(),
                 number: 7,
@@ -452,10 +462,16 @@ mod tests {
                 marks: vec![],
                 parents: vec![],
             },
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: 6,
+                snapshot: Some(lower),
+                marks: vec![],
+                parents: vec![],
+            },
         ];
         let mut c = ctx(TaskStatus::Delivering);
         c.stack = &stack;
-        let mut current = current;
         current
             .merge_queue
             .as_mut()
@@ -494,6 +510,44 @@ mod tests {
             panic!("{:?}", unrelated.kind);
         };
         assert_eq!(failed_lower_pr, None);
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_an_independent_same_repo_pr() {
+        let mut unrelated = snapshot("bbbbbbbb2");
+        unrelated.change.number = 6;
+        unrelated.change.source_branch = "feat/unrelated".into();
+        unrelated.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("independent-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "main".into();
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: current.change.number,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: unrelated.change.number,
+                snapshot: Some(unrelated),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        assert_eq!(
+            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            None
+        );
     }
 
     #[test]
