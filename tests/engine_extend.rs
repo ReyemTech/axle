@@ -705,7 +705,32 @@ async fn builder_runs_the_registry_checks() {
             Decision::skip(RuleId("ci_note"), "never")
         }
     }
+    struct Shouting;
+    impl Rule for Shouting {
+        fn id(&self) -> &'static str {
+            "Acme.Ping"
+        }
+        fn label(&self) -> &'static str {
+            "Shouting"
+        }
+        fn decide(
+            &self,
+            _: &PrSnapshot,
+            _: &[EngineMark],
+            _: &RuleContext,
+            _: OffsetDateTime,
+        ) -> Decision {
+            Decision::skip(RuleId("Acme.Ping"), "never")
+        }
+    }
     let cases: Vec<(ServerBuilder, BuildError)> = vec![
+        (
+            builder().await.with_engine_rule(Arc::new(Shouting)),
+            BuildError::InvalidName {
+                kind: "engine rule",
+                name: "Acme.Ping".into(),
+            },
+        ),
         (
             builder()
                 .await

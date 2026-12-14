@@ -308,7 +308,9 @@ let server = builder.with_mcp_tools(tools).build()?;
 
 The engine seams are builder methods. `build()` runs the registry's checks and fails with
 `BuildError::Registry` (a duplicate rule id, including a built-in's; a duplicate handler; a
-built-in action kind) or `BuildError::DuplicateName` (two observer extensions with one key).
+built-in action kind), `BuildError::InvalidName` (a rule id `delivery.engine_rules` cannot
+name: it takes lowercase letters, digits, `_`, `.` and `-`, at most 64 bytes) or
+`BuildError::DuplicateName` (two observer extensions with one key).
 The `AppState` setters they replace still work.
 
 | Method | Adds |

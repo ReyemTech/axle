@@ -32,7 +32,8 @@ pub enum BuildError {
     /// Two registrations (or one and a built-in) share a name.
     #[error("{kind} name {name:?} is already taken")]
     DuplicateName { kind: &'static str, name: String },
-    /// A name that is empty or not `[a-z0-9_-]`.
+    /// A name that is empty or not `[a-z0-9_-]` (an engine rule id also allows `.`, up to
+    /// 64 bytes).
     #[error("{kind} name {name:?} must be non-empty lowercase letters, digits, '-' or '_'")]
     InvalidName { kind: &'static str, name: String },
     /// `Schedule::Every` with a zero period.
@@ -220,7 +221,9 @@ impl ServerBuilder {
 
     /// Runs `rule` in the delivery engine after the built-in rules. It only records what it
     /// would do (`shadow`) until the owner sets it to `engine` in `delivery.engine_rules`.
-    /// A duplicate id fails `build()` (`BuildError::Registry`).
+    /// A duplicate id fails `build()` (`BuildError::Registry`), and so does one the setting
+    /// cannot name (`BuildError::InvalidName`: lowercase letters, digits, `_`, `.` or `-`, at
+    /// most 64 bytes).
     pub fn with_engine_rule(mut self, rule: Arc<dyn Rule>) -> Self {
         self.rules.push(rule);
         self
@@ -350,6 +353,13 @@ impl ServerBuilder {
         } else {
             let mut rules = RuleRegistry::builtin();
             for rule in &self.rules {
+                // An id `delivery.engine_rules` cannot name could never be set to `engine`.
+                if !crate::settings::rule_id_ok(rule.id()) {
+                    return Err(BuildError::InvalidName {
+                        kind: "engine rule",
+                        name: rule.id().to_string(),
+                    });
+                }
                 rules.register(rule.clone())?;
             }
             Some(rules)
