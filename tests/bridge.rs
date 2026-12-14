@@ -2358,6 +2358,98 @@ async fn failed_notices_replaced_by_reconnects_do_not_settle_the_reconcile() {
     assert_eq!(pokes.len(), 3, "none after the one sent: {pokes:?}");
 }
 
+// A notice for waking mail beside held mail announced the newest message, but not the
+// held mail: when a reconnect at the same position finds that mail released (the same
+// newest message, now all of it waking), it is announced, not taken as already told.
+#[tokio::test]
+async fn held_mail_released_after_a_reconnect_at_the_same_position_is_announced() {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let adapter = recording();
+    let streams = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (counted, poked, answered) = (streams.clone(), adapter.clone(), asked.clone());
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                let (counted, poked) = (counted.clone(), poked.clone());
+                async move {
+                    // Every stream reaches the same position. The first ends at once, the
+                    // second once the first notice went out (its reconcile is replaced
+                    // while it asks again); the third stays open.
+                    let n = counted.fetch_add(1, Ordering::SeqCst);
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::convert::Infallible>(
+                            "event: Cursor\ndata: {\"at\": 1700000000000}\n\n".to_string(),
+                        )
+                    });
+                    let rest = futures_util::stream::unfold((), move |()| {
+                        let poked = poked.clone();
+                        async move {
+                            loop {
+                                if n == 0 || (n == 1 && !poked.pokes.lock().unwrap().is_empty()) {
+                                    return None;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                if n >= 2 {
+                                    return Some((Ok(": keep-alive\n\n".to_string()), ()));
+                                }
+                            }
+                        }
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(move || {
+                let answered = answered.clone();
+                async move {
+                    // Slow enough that the first reconcile's next question is overtaken.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    // First one waking message beside one held (the newest); then both wake.
+                    let body = if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+                        r#"{"wake": true, "count": 1, "newer": 2, "held": 1,
+                            "cursor": "0190f2a0-0000-7000-8000-000000000002"}"#
+                    } else {
+                        r#"{"wake": true, "count": 2, "newer": 2, "held": 0,
+                            "cursor": "0190f2a0-0000-7000-8000-000000000002"}"#
+                    };
+                    ([("content-type", "application/json")], body)
+                }
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+    wait_for("the open stream", || streams.load(Ordering::SeqCst) >= 3).await;
+    wait_for("the released mail's notice", || {
+        adapter.pokes.lock().unwrap().len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    looped.abort();
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 2, "{pokes:?}");
+    assert!(pokes[0].contains("1 unread Axle message is"), "{pokes:?}");
+    assert!(pokes[1].contains("2 unread Axle messages are"), "{pokes:?}");
+}
+
 // Mail held from an earlier reconcile (still asking when the stream reconnected) is
 // carried by the next one: a mail wake the next stream delivers before its first `Cursor`
 // does not narrow the question past that held mail, which is asked about until it wakes.

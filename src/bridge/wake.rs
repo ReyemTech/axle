@@ -402,7 +402,7 @@ fn spawn_reconcile(
         let mut attempt = 0u32;
         // The answer the last delivered notice announced while some mail was still held:
         // the same answer again is that mail still unread, not news.
-        let mut announced: Option<(u32, u32, Option<String>)> = None;
+        let mut announced: Option<Announced> = None;
         loop {
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
@@ -441,11 +441,13 @@ fn spawn_reconcile(
                         // tried (and failed, or was replaced before its retry) is sent again.
                         if attempt == 1 && lanes.pending.notice_delivered(&r.id) {
                             // This id announced mail before (streams that ended at the same
-                            // position): settled only if the newest mail is what it
-                            // announced; newer mail gets a notice of its own.
-                            let fresh = notice_key(&r.id, newest.as_deref());
-                            if newest.is_none()
-                                || lanes.pending.announced().as_deref() == newest.as_deref()
+                            // position): settled only if the answer is the one it announced
+                            // (the same newest message, and as much of it waking and held);
+                            // newer mail, or held mail released since, gets a notice of its
+                            // own.
+                            let answer = (count, held, newest.clone());
+                            let fresh = notice_key(&r.id, &answer);
+                            if lanes.pending.announced().as_ref() == Some(&answer)
                                 || lanes.pending.notice_delivered(&fresh)
                             {
                                 if held == 0 {
@@ -475,11 +477,10 @@ fn spawn_reconcile(
                         tokio::time::sleep(bridge.inner.config.heartbeat).await;
                     };
                     if sent {
+                        let answer = (count, held, newest.clone());
                         lanes.pending.notice_sent(&r.id);
-                        if let Some(newest) = &newest {
-                            lanes.pending.notice_sent(&notice_key(&r.id, Some(newest)));
-                            lanes.pending.set_announced(newest);
-                        }
+                        lanes.pending.notice_sent(&notice_key(&r.id, &answer));
+                        lanes.pending.set_announced(answer);
                         // Held mail is asked about again until it wakes or is read.
                         if held == 0 {
                             busy.reconcile_settled(session, generation);
@@ -499,10 +500,17 @@ fn spawn_reconcile(
     });
 }
 
-/// The id of reconcile `id`'s notice for mail up to `newest`: a later notice under the
-/// same reconcile id for newer mail.
-fn notice_key(id: &str, newest: Option<&str>) -> String {
-    format!("{id}-{}", newest.unwrap_or("unknown"))
+/// A reconcile answer a notice announced: how many messages would wake the session, how
+/// many more were held, and the newest message the server considered.
+type Announced = (u32, u32, Option<String>);
+
+/// The id of reconcile `id`'s notice for `answer`: a later notice under the same reconcile
+/// id for newer mail, or for held mail released since.
+fn notice_key(id: &str, (count, held, newest): &Announced) -> String {
+    format!(
+        "{id}-{}-{count}-{held}",
+        newest.as_deref().unwrap_or("unknown")
+    )
 }
 
 /// When the server made wake `id` (Unix ms, the server's clock): the UUIDv7 time of a
@@ -839,8 +847,8 @@ struct PendingState {
     /// The last reconcile notice queued: while it waits, a later reconcile adopts it
     /// instead of queuing another, so a session has at most one outstanding.
     notice: Option<String>,
-    /// The newest message the last delivered reconcile notice announced.
-    announced: Option<String>,
+    /// The answer the last delivered reconcile notice announced.
+    announced: Option<Announced>,
     /// Reconcile ids (and [`notice_key`]s) whose notice reached the harness: a later
     /// reconcile under the same id dedupes against these, never against notices only tried.
     notices_sent: CancelledIds,
@@ -971,8 +979,8 @@ impl Pending {
             .insert(id.to_string());
     }
 
-    /// The newest message (by id) a delivered reconcile notice announced.
-    fn announced(&self) -> Option<String> {
+    /// The answer the last delivered reconcile notice announced.
+    fn announced(&self) -> Option<Announced> {
         self.state.lock().expect("pending lock").announced.clone()
     }
 
@@ -995,9 +1003,9 @@ impl Pending {
             .insert(key.to_string());
     }
 
-    /// Records the newest message a delivered reconcile notice announced.
-    fn set_announced(&self, newest: &str) {
-        self.state.lock().expect("pending lock").announced = Some(newest.to_string());
+    /// Records the answer a delivered reconcile notice announced.
+    fn set_announced(&self, answer: Announced) {
+        self.state.lock().expect("pending lock").announced = Some(answer);
     }
 
     /// The reconcile notice still queued or being delivered, if any.
