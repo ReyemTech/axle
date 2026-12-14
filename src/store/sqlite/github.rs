@@ -14,11 +14,11 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{
-    delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
+    delivery_from, insert_event, insert_message, own_stage, parse_text, pr_from, prs_of, task_from,
     task_locked, ts, uuid_of,
 };
 use super::process_metrics::{observe_ci, observe_reviews};
-use crate::store::{LinkedRepoRow, followed_pairs, stages_from_json};
+use crate::store::{LinkedRepoRow, followed_pairs, own_stages_max, stages_from_json};
 
 /// The project's stored delivery settings.
 async fn delivery_of(
@@ -204,9 +204,16 @@ impl SqliteStore {
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            if !late_link(&task, &pr) || task.delivery_stage.is_some_and(|s| s >= last) {
+            // The task's own stage: a done parent's `delivery_stage` can be inherited from a
+            // child in another project, past its own last stage with no PR of its own merged.
+            let own = own_stage(&mut conn, in_scope, task.id).await?;
+            if !late_link(&task, &pr) || own.is_some_and(|s| s >= last) {
                 continue;
             }
+            // Delivery follows the late link from its own stage (`acting_stage`), so the row
+            // carries that one as the task's stage.
+            let mut task = task;
+            task.delivery_stage = own;
             let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);
             out.push(InFlight {
                 task,
@@ -230,6 +237,8 @@ impl SqliteStore {
             "SELECT p.project_id AS project_id, p.repo AS repo, t.status AS status,
                     t.delivery_stage AS delivery_stage, t.updated_at AS updated_at,
                     d.stages AS stages,
+                    (SELECT group_concat(s.stage) FROM task_stages s
+                      WHERE s.scope_id = ?1 AND s.task_id = t.id) AS own_stages,
                     (t.status = 'done' AND t.done_at IS NOT NULL AND p.state <> 'closed'
                      AND p.linked_at > t.done_at) AS late
                FROM tasks t
@@ -254,6 +263,7 @@ impl SqliteStore {
                     .try_get::<Option<&str>, _>("delivery_stage")?
                     .map(parse_text)
                     .transpose()?,
+                own: own_stages_max(row.try_get("own_stages")?)?,
                 updated_at: ts::dec(row.try_get("updated_at")?)?,
                 late: row.try_get::<Option<bool>, _>("late")?.unwrap_or(false),
                 stages: stages_from_json(row.try_get("stages")?)?,

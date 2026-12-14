@@ -631,6 +631,17 @@ pub fn stages_from_json(text: &str) -> StoreResult<Vec<DeliveryStage>> {
         .collect()
 }
 
+/// The furthest of a task's `task_stages` names, read back as one comma-separated list
+/// (`group_concat` / `string_agg`); `None` without a row.
+pub fn own_stages_max(list: Option<&str>) -> StoreResult<Option<DeliveryStage>> {
+    let mut max = None;
+    for name in list.into_iter().flat_map(|l| l.split(',')) {
+        let stage: DeliveryStage = name.parse().map_err(StoreError::Corrupt)?;
+        max = max.max(Some(stage));
+    }
+    Ok(max)
+}
+
 /// The history note of a task that a stage change finished.
 pub fn delivered_note(stages: &[DeliveryStage]) -> String {
     match crate::delivery::stages::last_enabled(stages) {

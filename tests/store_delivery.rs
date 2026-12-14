@@ -1772,6 +1772,104 @@ store_matrix_raw!(
     }
 );
 
+// A done parent that inherited a stage past its project's last one from a child in another
+// project still follows a late link of its own: its own PR has not merged.
+store_matrix_raw!(
+    late_link_followed_past_inherited_stage,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store.clone()).await;
+        fx.stages(&[InPr, Merged]).await;
+        let other = fx
+            .store
+            .upsert_project("github.com/reyemtech/other", "other", T0)
+            .await
+            .unwrap();
+        settings(&*fx.store, &other, &DeliveryStage::ALL, T0).await;
+        let parent = fx.claimed("parent", None).await;
+        let child = fx.claimed("child", Some(parent.id)).await;
+        fx.link(child.id, 60).await;
+        raw.execute(&format!(
+            "UPDATE tasks SET project_id = '{}' WHERE id = '{}'",
+            other.id, child.id
+        ))
+        .await;
+        fx.complete(child.id, T1).await;
+        set_stage(&raw, child.id, Released).await;
+        fx.complete(parent.id, T2).await;
+        fx.deliver(child.id, T3).await;
+        let p = fx.get(parent.id).await;
+        assert_eq!(p.status, TaskStatus::Done);
+        assert!(p.delivery_stage >= Some(Merged), "{:?}", p.delivery_stage);
+
+        let late = T3 + time::Duration::minutes(5);
+        let mut req = fx.link_req(parent.id, 61);
+        req.now = late;
+        assert!(matches!(
+            store.link_pr(&req).await.unwrap(),
+            LinkOutcome::Linked { .. }
+        ));
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.task.id == parent.id && f.pr.number == Some(61)),
+            "the late link is in flight"
+        );
+        assert!(
+            store
+                .followed_pr_repos(late + time::Duration::hours(1))
+                .await
+                .unwrap()
+                .contains(&(fx.project.id, "reyemtech/axle".to_string())),
+            "its repository is read past the settled window"
+        );
+        let row = store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.task.id == parent.id)
+            .unwrap();
+        assert_eq!(
+            row.task.delivery_stage,
+            Some(InPr),
+            "followed from its own stage"
+        );
+
+        // Its merge is recorded although the stage it shows is already past Merged.
+        let shown = p.delivery_stage;
+        let merged = fx
+            .advance(parent.id, Merged, late + time::Duration::minutes(5))
+            .await
+            .expect("the late link's merge moves the done parent");
+        assert_eq!(merged.task.status, TaskStatus::Done);
+        assert_eq!(
+            merged.task.delivery_stage, shown,
+            "the shown stage never moves back"
+        );
+        assert!(
+            store
+                .task_stages(parent.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.stage == Merged)
+        );
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .all(|f| f.task.id != parent.id),
+            "at its own last stage it is no longer in flight"
+        );
+    }
+);
+
 store_matrix!(complete_without_stages_ignores_links, |store: Arc<
     dyn Store,
 >| async move {

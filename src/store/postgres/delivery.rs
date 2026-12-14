@@ -206,12 +206,16 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
 }
 
 /// `advance_stage`'s forward-only move of a task the parent rule does not drive: writes the
-/// stage and, when `deliver` (a delivering leaf at the last stage), finishes the task.
+/// stage and, when `deliver` (a delivering leaf at the last stage), finishes the task. A done
+/// task (a late link) is not held by its shown stage, which a child in another project can
+/// have carried past its own; the caller's own-stage check keeps it forward only, and the
+/// shown stage never moves back.
 /// Binds: at, id, stage, stage rank, deliver.
 static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE tasks
-            SET delivery_stage = $3,
+            SET delivery_stage = CASE WHEN {STAGE_RANK_SQL} < $4::int4 THEN $3
+                                      ELSE delivery_stage END,
                 status = CASE WHEN $5::boolean AND status = 'delivering' THEN 'done'
                               ELSE status END,
                 done_at = CASE WHEN $5::boolean AND status = 'delivering' THEN $1
@@ -222,7 +226,7 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
                  SELECT 1 FROM task_prs p
                   WHERE p.task_id = tasks.id AND p.number IS NOT NULL
                     AND p.state <> 'closed' AND p.linked_at > tasks.done_at))
-            AND {STAGE_RANK_SQL} < $4::int4
+            AND (status = 'done' OR {STAGE_RANK_SQL} < $4::int4)
           RETURNING {}",
         task_cols!()
     )

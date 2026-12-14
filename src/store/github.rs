@@ -19,6 +19,8 @@ pub struct PendingPrMerge {
 /// A task the delivery engine follows (see `Store::delivery_in_flight`).
 #[derive(Debug, Clone)]
 pub struct InFlight {
+    /// The task. A late link's row (`late_link`) carries the task's own stage as its
+    /// `delivery_stage`, the stage delivery follows that PR from, not the stage it shows.
     pub task: Task,
     pub pr: TaskPr,
     pub delivery: ProjectDelivery,
@@ -50,6 +52,9 @@ pub struct LinkedRepoRow {
     pub repo: String,
     pub status: TaskStatus,
     pub stage: Option<DeliveryStage>,
+    /// The furthest stage the task's own PRs reached (its `task_stages`), never a parent's
+    /// derived `stage`: a late link is followed until this one reaches the last stage.
+    pub own: Option<DeliveryStage>,
     pub updated_at: OffsetDateTime,
     /// The row is a late link of a done task (`late_link`).
     pub late: bool,
@@ -65,7 +70,8 @@ impl LinkedRepoRow {
         };
         let at_last = self.stage.is_some_and(|s| s >= last);
         let open = !matches!(self.status, TaskStatus::Done | TaskStatus::Cancelled);
-        let in_flight = !at_last && (open || self.late);
+        let own_at_last = self.own.is_some_and(|s| s >= last);
+        let in_flight = (open && !at_last) || (self.late && !own_at_last);
         let settled = self.status != TaskStatus::Cancelled
             && self.updated_at >= since
             && (at_last || self.status == TaskStatus::Done);
