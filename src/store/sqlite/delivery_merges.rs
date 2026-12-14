@@ -1,0 +1,393 @@
+//! Delivery merges on SQLite (see `store::delivery_merges`). A write transaction is the
+//! database's single writer, so the relink needs no lock of its own.
+
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
+use time::OffsetDateTime;
+
+use crate::delivery::followups::{
+    FOLLOWUP_WINDOW, FollowUp, FollowupKind, MergeFacts, MergedByKind, relink,
+};
+use crate::domain::ProjectId;
+use crate::store::{
+    DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome, StoreError, StoreResult,
+    axle_merged_by, merged_row, stale_write,
+};
+
+use super::SqliteStore;
+use super::common::{opt_uuid, ts, uuid_of};
+
+/// The `delivery_merges` columns `merge_from` reads.
+macro_rules! merge_cols {
+    () => {
+        "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
+         is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind"
+    };
+}
+
+fn merge_from(row: &SqliteRow) -> StoreResult<DeliveryMerge> {
+    let kind: &str = row.try_get("merged_by_kind")?;
+    let of: Option<i64> = row.try_get("followup_of_number")?;
+    let fk: Option<&str> = row.try_get("followup_kind")?;
+    Ok(DeliveryMerge {
+        project_id: opt_uuid(row, "project_id")?,
+        repo: row.try_get("repo")?,
+        number: row.try_get("number")?,
+        title: row.try_get("title")?,
+        merge_sha: row.try_get("merge_sha")?,
+        merged_at: ts::dec(row.try_get("merged_at")?)?,
+        merged_by_kind: MergedByKind::parse(kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("merged_by_kind {kind}")))?,
+        is_release: row.try_get("is_release")?,
+        is_revert: row.try_get("is_revert")?,
+        reverts_sha: row.try_get("reverts_sha")?,
+        reverts_number: row.try_get("reverts_number")?,
+        followup: match (of, fk.and_then(FollowupKind::parse)) {
+            (Some(of), Some(kind)) => Some(FollowUp { of, kind }),
+            _ => None,
+        },
+        files: Vec::new(),
+    })
+}
+
+async fn files_of(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    number: i64,
+) -> StoreResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT path FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2 AND number = ?3
+         ORDER BY path",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(number)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+async fn merge_of(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    number: i64,
+) -> StoreResult<Option<DeliveryMerge>> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        merge_cols!(),
+        " FROM delivery_merges WHERE scope_id = ?1 AND repo = ?2 AND number = ?3"
+    ))
+    .bind(in_scope)
+    .bind(repo)
+    .bind(number)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let mut m = merge_from(&row)?;
+    m.files = files_of(c, in_scope, repo, number).await?;
+    Ok(Some(m))
+}
+
+/// The project of the task holding the PR, else of a project whose delivery repo or App
+/// repository it is.
+async fn project_of(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    number: i64,
+) -> StoreResult<Option<ProjectId>> {
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(
+             (SELECT p.project_id FROM task_prs p
+               WHERE p.scope_id = ?1 AND p.repo = ?2 AND p.number = ?3 LIMIT 1),
+             (SELECT d.project_id FROM project_delivery d
+               WHERE d.scope_id = ?1 AND lower(d.repo) = ?2 ORDER BY d.project_id LIMIT 1),
+             (SELECT f.project_id FROM project_forge_repos f
+               WHERE f.scope_id = ?1 AND lower(f.full_name) = ?2 AND f.visible = 1
+               ORDER BY f.project_id LIMIT 1))",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(number)
+    .fetch_one(&mut *c)
+    .await?;
+    id.as_deref().map(uuid_of).transpose()
+}
+
+/// Who merged the PR by Axle's records (`store::axle_merged_by`).
+async fn axle_kind(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    number: i64,
+) -> StoreResult<MergedByKind> {
+    let (auto, ui): (bool, bool) = sqlx::query_as(
+        "SELECT
+             EXISTS (SELECT 1 FROM task_events e
+                      WHERE e.scope_id = ?1 AND e.kind = 'auto_merged'
+                        AND e.task_id IN (SELECT p.task_id FROM task_prs p
+                                           WHERE p.scope_id = ?1 AND p.repo = ?2)
+                        AND EXISTS (SELECT 1 FROM json_each(e.payload, '$.numbers') j
+                                     WHERE j.value = ?3))
+             OR EXISTS (SELECT 1 FROM engine_actions a
+                         WHERE a.scope_id = ?1 AND lower(a.repo_path) = ?2 AND a.number = ?3
+                           AND a.action_kind IN ('merge_pr', 'merge_stack') AND a.mode = 'live'
+                           AND a.outcome IN ('pending', 'done')),
+             EXISTS (SELECT 1 FROM task_events e
+                      WHERE e.scope_id = ?1 AND e.kind = 'merged_from_ui'
+                        AND json_extract(e.payload, '$.number') = ?3
+                        AND e.task_id IN (SELECT p.task_id FROM task_prs p
+                                           WHERE p.scope_id = ?1 AND p.repo = ?2
+                                             AND p.number = ?3))
+             OR EXISTS (SELECT 1 FROM pending_pr_merges m
+                         WHERE m.scope_id = ?1
+                           AND m.pr_url IN (SELECT p.url FROM task_prs p
+                                             WHERE p.scope_id = ?1 AND p.repo = ?2
+                                               AND p.number = ?3))",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(number)
+    .fetch_one(&mut *c)
+    .await?;
+    Ok(axle_merged_by(auto, ui))
+}
+
+/// The repo's merges in `[from, to]`, with their files.
+async fn facts_between(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> StoreResult<Vec<DeliveryMerge>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        merge_cols!(),
+        " FROM delivery_merges WHERE scope_id = ?1 AND repo = ?2 AND merged_at >= ?3
+           AND merged_at <= ?4 ORDER BY merged_at, number"
+    ))
+    .bind(in_scope)
+    .bind(repo)
+    .bind(ts::enc(from))
+    .bind(ts::enc(to))
+    .fetch_all(&mut *c)
+    .await?;
+    let mut out = rows
+        .iter()
+        .map(merge_from)
+        .collect::<StoreResult<Vec<_>>>()?;
+    let files: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT number, path FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2
+           AND merged_at >= ?3 AND merged_at <= ?4 ORDER BY number, path",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(ts::enc(from))
+    .bind(ts::enc(to))
+    .fetch_all(&mut *c)
+    .await?;
+    for (number, path) in files {
+        if let Some(m) = out.iter_mut().find(|m| m.number == number) {
+            m.files.push(path);
+        }
+    }
+    Ok(out)
+}
+
+impl SqliteStore {
+    pub(super) async fn record_delivery_merge(
+        &self,
+        w: &DeliveryMergeWrite<'_>,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let seen: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT observed_at FROM delivery_merges
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(w.repo)
+        .bind(w.number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let seen = seen.flatten().as_deref().map(ts::dec).transpose()?;
+        if stale_write(seen, w.observed_at) {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let existing = merge_of(&mut tx, in_scope, w.repo, w.number).await?;
+        let project = project_of(&mut tx, in_scope, w.repo, w.number).await?;
+        let kind = match existing.as_ref().map(|e| e.merged_by_kind) {
+            Some(k) if k != MergedByKind::Forge => k,
+            _ if w.merged_by.is_some() => MergedByKind::Forge,
+            _ => axle_kind(&mut tx, in_scope, w.repo, w.number).await?,
+        };
+        let row = merged_row(existing.as_ref(), w, project, kind);
+        if existing.as_ref() == Some(&row) {
+            if let Some(at) = w.observed_at {
+                sqlx::query(
+                    "UPDATE delivery_merges SET observed_at = ?4
+                      WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+                )
+                .bind(in_scope)
+                .bind(w.repo)
+                .bind(w.number)
+                .bind(ts::enc(at))
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO delivery_merges (scope_id, project_id, repo, number, title, merge_sha,
+                 merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
+                 observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT (scope_id, repo, number) DO UPDATE SET
+                 project_id = excluded.project_id, title = excluded.title,
+                 merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
+                 merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
+                 is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
+                 reverts_number = excluded.reverts_number,
+                 observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
+        )
+        .bind(in_scope)
+        .bind(row.project_id.map(|p| p.to_string()))
+        .bind(&row.repo)
+        .bind(row.number)
+        .bind(&row.title)
+        .bind(&row.merge_sha)
+        .bind(ts::enc(row.merged_at))
+        .bind(row.merged_by_kind.as_str())
+        .bind(row.is_release)
+        .bind(row.is_revert)
+        .bind(&row.reverts_sha)
+        .bind(row.reverts_number)
+        .bind(w.observed_at.map(ts::enc))
+        .execute(&mut *tx)
+        .await?;
+        if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
+            sqlx::query(
+                "DELETE FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+            )
+            .bind(in_scope)
+            .bind(&row.repo)
+            .bind(row.number)
+            .execute(&mut *tx)
+            .await?;
+            for path in &row.files {
+                sqlx::query(
+                    "INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .bind(in_scope)
+                .bind(&row.repo)
+                .bind(row.number)
+                .bind(path)
+                .bind(ts::enc(row.merged_at))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        sqlx::query(
+            "UPDATE delivery_merge_files SET merged_at = ?4
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(&row.repo)
+        .bind(row.number)
+        .bind(ts::enc(row.merged_at))
+        .execute(&mut *tx)
+        .await?;
+        let near = facts_between(
+            &mut tx,
+            in_scope,
+            &row.repo,
+            row.merged_at - FOLLOWUP_WINDOW,
+            row.merged_at + FOLLOWUP_WINDOW,
+        )
+        .await?;
+        let facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
+        for (number, link) in relink(&facts, row.merged_at) {
+            let stored = near
+                .iter()
+                .find(|m| m.number == number)
+                .and_then(|m| m.followup);
+            if stored == link {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5
+                  WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+            )
+            .bind(in_scope)
+            .bind(&row.repo)
+            .bind(number)
+            .bind(link.map(|l| l.of))
+            .bind(link.map(|l| l.kind.as_str()))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn delivery_merge(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Option<DeliveryMerge>> {
+        let in_scope = self.db.scope();
+        merge_of(&mut *self.db.read().await?, in_scope, repo, number).await
+    }
+
+    pub(super) async fn delivery_merge_outcomes(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeOutcome>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT m.repo, m.number, m.merged_at,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = ?1 AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'revert') AS reverted,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = ?1 AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward') AS fixed_forward
+               FROM delivery_merges m
+              WHERE m.scope_id = ?1 AND m.is_release = 0
+                AND m.merged_at >= ?2 AND m.merged_at < ?3
+                AND (?4 IS NULL OR EXISTS (
+                     SELECT 1 FROM projects p
+                      WHERE p.scope_id = ?1 AND (p.id = ?4 OR p.merged_into = ?4)
+                        AND p.id = COALESCE(
+                            (SELECT t.project_id FROM task_prs t
+                              WHERE t.scope_id = ?1 AND t.repo = m.repo AND t.number = m.number
+                              LIMIT 1),
+                            m.project_id)))
+              ORDER BY m.merged_at, m.repo, m.number",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(filter.since))
+        .bind(ts::enc(filter.until))
+        .bind(filter.project.map(|p| p.to_string()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(MergeOutcome {
+                    repo: r.try_get("repo")?,
+                    number: r.try_get("number")?,
+                    merged_at: ts::dec(r.try_get("merged_at")?)?,
+                    reverted: r.try_get("reverted")?,
+                    fixed_forward: r.try_get("fixed_forward")?,
+                })
+            })
+            .collect()
+    }
+}

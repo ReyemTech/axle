@@ -10,8 +10,10 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::delivery::engine::forge::{KnownHead, KnownHeads, ListedFiles};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
+use axle::delivery::engine::merges;
 use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
 use axle::delivery::engine::{Forge, ObserveError};
+use axle::delivery::followups::{FollowUp, FollowupKind};
 use axle::delivery::github::credentials::{
     CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, SecretToken,
     StaticToken, TokenPurpose,
@@ -939,6 +941,167 @@ async fn observe_merged_pr() {
     assert_eq!(s.change.patch_hash.as_deref(), Some("h"));
     assert_eq!(file_gets(&stub), 0);
     assert!(!f.capabilities().exact_merge_method);
+}
+
+/// A merge first seen merged whose files run past the query's first page lists them over
+/// REST once (its merge record links fix-forwards on every file); the patch hash stays
+/// unread.
+#[tokio::test]
+async fn merged_pr_past_the_first_file_page_lists_its_files() {
+    let stub = GithubStub::start().await;
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["files"] = json!({"totalCount": 2, "nodes": [
+        {"path": "a", "additions": 1, "deletions": 0, "changeType": "MODIFIED"}]});
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([
+            file("a", Some("+x")),
+            file("b", Some("+y"))
+        ]))],
+    );
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let paths: Vec<&str> = s.change.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["a", "b"]);
+    assert!(s.change.files_complete && s.change.files_listed);
+    assert_eq!(s.change.patch_hash, None);
+    assert_eq!(file_gets(&stub), 1);
+    // Recorded open at this head without a list (its read failed): listed now, the
+    // recorded hash kept.
+    let known = KnownHead {
+        head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
+        patch_hash: Some("h".into()),
+        patch_failed_at: None,
+        files: None,
+    };
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.change.files_complete && s.change.files_listed);
+    assert_eq!(s.change.patch_hash.as_deref(), Some("h"));
+    assert_eq!(file_gets(&stub), 2);
+}
+
+/// A merged PR within the query's first file page that renames a file lists its files
+/// over REST (the query names only the new path), so its merge record keeps the old path:
+/// a fix renaming `src/a.rs` to `src/b.rs` follows up an earlier merge touching `src/a.rs`.
+#[tokio::test]
+async fn merged_rename_lists_its_files_and_links_the_old_path() {
+    let stub = GithubStub::start().await;
+    let mut earlier = gql_pr(1, "a1");
+    earlier["state"] = json!("MERGED");
+    earlier["title"] = json!("feat: a");
+    earlier["mergedAt"] = json!("2026-12-08T11:00:00Z");
+    earlier["files"] = json!({"totalCount": 1, "nodes": [
+        {"path": "src/a.rs", "additions": 1, "deletions": 0, "changeType": "MODIFIED"}]});
+    let mut fix = gql_pr(2, "b2");
+    fix["state"] = json!("MERGED");
+    fix["title"] = json!("fix: a");
+    fix["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    fix["files"] = json!({"totalCount": 1, "nodes": [
+        {"path": "src/b.rs", "additions": 0, "deletions": 0, "changeType": "RENAMED"}]});
+    let one = |pr: Value| {
+        StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))
+    };
+    stub.on("POST", "/graphql", vec![one(earlier), one(fix)]);
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::ok(json!([
+            {"filename": "src/b.rs", "previous_filename": "src/a.rs", "status": "renamed"}
+        ]))],
+    );
+    pr_head(&stub, 2, "b2");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let (store, _db) = common::sqlite_store().await;
+    let first = f
+        .observe_one(&forge_repo(&stub), 1, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        file_gets(&stub),
+        0,
+        "a complete page without renames is not listed"
+    );
+    let second = f
+        .observe_one(&forge_repo(&stub), 2, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(file_gets(&stub), 1);
+    assert!(second.change.files_listed && second.change.files_complete);
+    assert_eq!(
+        second.change.files[0].previous_path.as_deref(),
+        Some("src/a.rs")
+    );
+    for s in [&first, &second] {
+        assert!(merges::record(&*store, s).await.unwrap());
+    }
+    let row = store.delivery_merge("acme/web", 2).await.unwrap().unwrap();
+    assert_eq!(
+        row.followup,
+        Some(FollowUp {
+            of: 1,
+            kind: FollowupKind::FixForward
+        })
+    );
+}
+
+/// A merged PR whose file list read fails transiently fails the observation instead of
+/// returning the query's first page as final, so the retry lists every file.
+#[tokio::test]
+async fn merged_file_list_read_failure_is_retried() {
+    let stub = GithubStub::start().await;
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["files"] = json!({"totalCount": 2, "nodes": [
+        {"path": "a", "additions": 1, "deletions": 0, "changeType": "MODIFIED"}]});
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![
+            StubResponse::status(502),
+            StubResponse::ok(json!([file("a", Some("+x")), file("b", Some("+y"))])),
+        ],
+    );
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let err = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ObserveError::Transient(_)), "{err:?}");
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let paths: Vec<&str> = s.change.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["a", "b"]);
+    assert!(s.change.files_complete && s.change.files_listed);
 }
 
 /// A closed PR carries the recorded patch hash only when its head is the recorded head:

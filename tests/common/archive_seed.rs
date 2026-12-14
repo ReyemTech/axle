@@ -594,8 +594,8 @@ pub async fn seed_later(raw: &RawDb) {
     }
 }
 
-/// `seed`, `seed_rest`, `seed_later`, `seed_forge`, `seed_webhooks` and `seed_rollups`: a
-/// row in every scoped table.
+/// `seed`, `seed_rest`, `seed_later`, `seed_forge`, `seed_webhooks`, `seed_rollups` and
+/// `seed_delivery_merges`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -603,6 +603,29 @@ pub async fn seed_all(raw: &RawDb) {
     seed_forge(raw).await;
     seed_webhooks(raw).await;
     seed_rollups(raw).await;
+    seed_delivery_merges(raw).await;
+}
+
+/// Two merges of `acme/web` (one reverting the other) and a counted file of the first.
+pub async fn seed_delivery_merges(raw: &RawDb) {
+    raw.execute(&format!(
+        r#"INSERT INTO delivery_merges
+           (project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
+            is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind)
+           VALUES ('{P1}', 'acme/web', 7, 'feat: a', 'abc123', {}, 'ui', FALSE, FALSE, NULL,
+                   NULL, NULL, NULL),
+                  ('{P1}', 'acme/web', 8, 'Revert "feat: a"', 'def456', {}, 'forge', FALSE,
+                   TRUE, 'abc123', 7, 7, 'revert')"#,
+        ts(28),
+        ts(29)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO delivery_merge_files (repo, number, path, merged_at)
+         VALUES ('acme/web', 7, 'src/a.rs', {})",
+        ts(28)
+    ))
+    .await;
 }
 
 /// The derived rollup rows of `seed`'s usage record (its "no task" allocation's cell), a

@@ -1929,6 +1929,27 @@ impl Store for MeteredStore {
 
     // ---- metrics ----
 
+    async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
+        self.timed("record_delivery_merge", self.inner.record_delivery_merge(w))
+            .await
+    }
+
+    async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
+        self.timed("delivery_merge", self.inner.delivery_merge(repo, number))
+            .await
+    }
+
+    async fn delivery_merge_outcomes(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeOutcome>> {
+        self.timed(
+            "delivery_merge_outcomes",
+            self.inner.delivery_merge_outcomes(filter),
+        )
+        .await
+    }
+
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         self.timed("process_metrics", self.inner.process_metrics(filter))
             .await

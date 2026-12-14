@@ -297,6 +297,10 @@ impl GithubForge {
     /// PR linked to a task after it was first seen still reserves every file, renames with
     /// their old path.
     ///
+    /// A merged PR without a recorded list lists its files when the query's page is cut or
+    /// names a rename or copy; a transient failure of that read fails the snapshot, so the
+    /// merge is read again rather than recorded from the query's page.
+    ///
     /// The review threads past the query's first page are read first (`read_threads`), so
     /// a PR with more than one page of threads is complete once every page is read.
     async fn snapshot(
@@ -315,10 +319,34 @@ impl GithubForge {
                 && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
         });
         let open = pr.state == "OPEN";
-        let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
-            (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
-            _ => !open || k.files.is_some(),
+        // A merge whose files run past the query's first page, or that renames or copies a
+        // file (the query names only the new path), has them listed unless the recorded head
+        // already holds a list, so its merge record (`delivery_merges`) links fix-forwards on
+        // every file and on a renamed file's old path. The recorded patch hash is kept; none
+        // is read, since no decision reads a merged change's patch.
+        let merged_unlisted = pr.state == "MERGED"
+            && (!pr.files.is_complete()
+                || pr
+                    .files
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .any(|f| matches!(f.change_type.as_deref(), Some("RENAMED" | "COPIED"))));
+        let carried = recorded.filter(|k| {
+            let listed = !merged_unlisted || k.files.is_some();
+            listed
+                && match (&k.patch_hash, k.patch_failed_at) {
+                    (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
+                    _ => !open || k.files.is_some(),
+                }
         });
+        let kept_hash = || {
+            let hash = recorded.and_then(|k| k.patch_hash.clone());
+            let failed = recorded
+                .and_then(|k| k.patch_failed_at)
+                .filter(|_| hash.is_none());
+            (hash, failed)
+        };
         let (hash, failed_at, files) = match carried {
             Some(k) => (
                 k.patch_hash.clone(),
@@ -344,6 +372,36 @@ impl GithubForge {
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
                 ) => (None, Some(now), None),
+                Err(e) => return Err(e),
+            },
+            None if merged_unlisted => match self
+                .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
+                .await
+            {
+                Ok(Some(read)) => {
+                    let (hash, failed) = kept_hash();
+                    (
+                        hash,
+                        failed,
+                        Some(ListedFiles {
+                            files: read.files,
+                            complete: read.complete,
+                        }),
+                    )
+                }
+                // A transient failure fails the snapshot, so the merge is not stored (and
+                // recorded) with the query's first page as final: the item is retried and
+                // lists the files then. A failure that would only repeat (the PR gone, a
+                // refused query, an undecodable list) keeps the query's page, without old
+                // paths and `files_complete` false when it is cut, so one bad PR does not
+                // stall its repository.
+                Err(e @ ObserveError::Transient(_)) => return Err(e),
+                Ok(None)
+                | Err(ObserveError::NotFound | ObserveError::Query { .. } | ObserveError::Decode) =>
+                {
+                    let (hash, failed) = kept_hash();
+                    (hash, failed, None)
+                }
                 Err(e) => return Err(e),
             },
             None => (None, None, None),

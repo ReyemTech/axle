@@ -2,6 +2,7 @@
 //! guarded writes and the services call these), and the GitHub source that reads PR state.
 
 pub mod engine;
+pub mod followups;
 pub mod github;
 pub mod install_state;
 pub mod links;

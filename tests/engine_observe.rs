@@ -47,6 +47,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             state,
             draft: false,
             title: format!("t{n}"),
+            body: None,
             author: None,
             source_branch: "feat/x".into(),
             target_branch: "main".into(),

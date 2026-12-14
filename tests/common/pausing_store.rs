@@ -1460,6 +1460,24 @@ impl Store for PausingStore {
 
     // ---- metrics ----
 
+    async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
+        self.before("record_delivery_merge").await;
+        self.inner.record_delivery_merge(w).await
+    }
+
+    async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
+        self.before("delivery_merge").await;
+        self.inner.delivery_merge(repo, number).await
+    }
+
+    async fn delivery_merge_outcomes(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<MergeOutcome>> {
+        self.before("delivery_merge_outcomes").await;
+        self.inner.delivery_merge_outcomes(filter).await
+    }
+
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         self.before("process_metrics").await;
         self.inner.process_metrics(filter).await

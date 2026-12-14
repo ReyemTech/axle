@@ -9,7 +9,8 @@ use super::views::{UiError, UiResult, html};
 use crate::domain::{Project, ProjectId};
 use crate::http::AppState;
 use crate::service::process_metrics::{
-    PERIODS, ProcessMetricsError, ProcessMetricsQuery, ProcessMetricsReport, report,
+    PERIODS, ProcessMetricsError, ProcessMetricsQuery, ProcessMetricsReport, count_change_words,
+    report,
 };
 
 #[derive(Template)]
@@ -29,6 +30,10 @@ impl MetricsPage {
             .iter()
             .find(|project| project.id == *id)
             .map_or("", |project| project.display_name.as_str())
+    }
+
+    fn count_change(&self, current: &i64, previous: &i64) -> String {
+        count_change_words(*current, *previous)
     }
 
     fn age(&self, seconds: &i64) -> String {

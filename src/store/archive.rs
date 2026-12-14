@@ -384,6 +384,18 @@ pub const TABLES: &[TableSpec] = &[
         "head_sha" => Text, "observed_at" => Ts, "kind" => Text, "ci_state" => Text,
         "item_count" => Int, "check_names" => Json,
     ]),
+    // Delivery merges: facts the engine observed once (the follow-up rate's history).
+    export!("delivery_merges", key: ["repo", "number"], order: "repo, number", deferred: [],
+        identity: None, columns: [
+        "project_id" => Uuid, "repo" => Text, "number" => Int, "title" => Text,
+        "merge_sha" => Text, "merged_at" => Ts, "merged_by_kind" => Text, "is_release" => Bool,
+        "is_revert" => Bool, "reverts_sha" => Text, "reverts_number" => Int,
+        "followup_of_number" => Int, "followup_kind" => Text, "observed_at" => Ts,
+    ]),
+    export!("delivery_merge_files", key: ["repo", "number", "path"],
+        order: "repo, number, path", deferred: [], identity: None, columns: [
+        "repo" => Text, "number" => Int, "path" => Text, "merged_at" => Ts,
+    ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [
         "task_id" => Uuid, "stage" => Text, "reached_at" => Ts, "implied" => Bool,

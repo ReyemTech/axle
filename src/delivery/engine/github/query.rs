@@ -31,7 +31,7 @@ macro_rules! thread_page {
 macro_rules! fragment {
     () => {
         concat!(
-    "fragment Cr on PullRequest { id number title state isDraft url createdAt updatedAt ",
+    "fragment Cr on PullRequest { id number title body state isDraft url createdAt updatedAt ",
     "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
     "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
     "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
@@ -333,6 +333,8 @@ pub(crate) struct GqlPr {
     pub number: i64,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
     pub state: String,
     #[serde(default)]
     pub is_draft: bool,

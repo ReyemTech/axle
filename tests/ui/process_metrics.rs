@@ -126,3 +126,98 @@ async fn process_metrics_defaults_to_the_top_bar_scope() {
         Some("")
     );
 }
+
+/// Delivery health: `/v1/metrics` carries `delivery.followups` and `/ui/metrics` shows the
+/// rate, its parts and the 12-week strip, with the direction in words.
+#[tokio::test]
+async fn delivery_health_followup_rate() {
+    use axle::clock::Clock;
+    use axle::delivery::followups::{RevertMarks, revert_marks};
+    use axle::store::DeliveryMergeWrite;
+    let app = app().await;
+    let now = app.clock.now();
+    // (number, days ago, title, body, files)
+    type Merge<'a> = (i64, i64, &'a str, Option<&'a str>, &'a [&'a str]);
+    let merges: [Merge; 5] = [
+        // The previous 30 days: two merges, none followed up.
+        (1, 40, "feat: old a", None, &["old.rs"]),
+        (2, 39, "feat: old b", None, &["old2.rs"]),
+        // This period: four merges, one fixed forward, one reverted.
+        (3, 20, "feat: a", None, &["a.rs"]),
+        (4, 19, "fix: a", None, &["a.rs"]),
+        (5, 10, "feat: b", None, &["b.rs"]),
+    ];
+    let record = |number: i64,
+                  days: i64,
+                  title: &'static str,
+                  body: Option<&'static str>,
+                  files: &'static [&'static str]| {
+        let store = app.state.store.clone();
+        async move {
+            let revert: RevertMarks = revert_marks(title, body, "acme/infra");
+            let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+            store
+                .record_delivery_merge(&DeliveryMergeWrite {
+                    repo: "acme/infra",
+                    number,
+                    title,
+                    merge_sha: Some(&format!("{number:0>8}abcdef")),
+                    merged_at: now - time::Duration::days(days),
+                    merged_by: None,
+                    is_release: false,
+                    revert: &revert,
+                    body_read: false,
+                    files: &files,
+                    observed_at: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    for (n, d, t, b, f) in merges {
+        record(n, d, t, b, f).await;
+    }
+    record(
+        6,
+        9,
+        "Revert \"feat: b\"",
+        Some("Reverts acme/infra#5"),
+        &[],
+    )
+    .await;
+    let (_, token) = app.state.auth.create("metrics reader").await.unwrap();
+    let api = app
+        .send(
+            Request::get("/v1/metrics?days=30")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK, "{}", api.body);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    let f = &data["delivery"]["followups"];
+    assert_eq!(f["window_days"], 7);
+    assert_eq!(f["current"]["merges"], 4);
+    assert_eq!(f["current"]["followed_up"], 2);
+    assert_eq!(f["current"]["reverted"], 1);
+    assert_eq!(f["current"]["fixed_forward"], 1);
+    assert_eq!(f["current"]["rate_per_1000"], 500.0);
+    assert_eq!(f["previous"]["merges"], 2);
+    assert_eq!(f["previous"]["rate_per_1000"], 0.0);
+    assert_eq!(f["weeks"].as_array().unwrap().len(), 12);
+    assert_eq!(f["weeks"][11]["provisional"], true);
+    assert_eq!(f["weeks"][9]["provisional"], false);
+
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK);
+    assert!(ui.body.contains("Delivery health"), "{}", ui.body);
+    let section = &ui.body[ui.body.find("Delivery health").unwrap()..];
+    assert!(section.contains("Follow-ups per 1,000 merges"));
+    assert!(section.contains("500.0"));
+    assert!(section.contains("up from zero (worse)"));
+    assert!(section.contains("up 2"), "merges went from 2 to 4");
+    assert!(section.contains("(provisional)"));
+    assert!(section.find("Delivery health") < section.find("Cycle time by stage"));
+}
