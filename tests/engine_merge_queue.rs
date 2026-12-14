@@ -135,6 +135,8 @@ async fn a_removed_pr_carries_its_latest_removal() {
             at: datetime!(2026-12-09 11:30 UTC),
             reason: Some("CI_FAILURE".into()),
             head_sha: Some("aaa111".into()),
+            failed_jobs: vec![],
+            failed_test: None,
         })
     );
 }

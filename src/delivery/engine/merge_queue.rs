@@ -94,6 +94,12 @@ pub struct QueueRemoval {
     /// The PR's head when it was removed (`None`: not given).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// Names of failing jobs from the matching merge-group Actions run, when cheaply read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_jobs: Vec<String>,
+    /// First failed test or panic line from the check run's output summary, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_test: Option<String>,
 }
 
 /// What the observer read about the change request and the merge queue. `None` on the
@@ -152,6 +158,8 @@ mod tests {
             at: datetime!(2026-12-09 11:00 UTC),
             reason: Some("CI_FAILURE".into()),
             head_sha: Some("aaaaaaaa1".into()),
+            failed_jobs: vec![],
+            failed_test: None,
         }
     }
 

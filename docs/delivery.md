@@ -1066,7 +1066,12 @@ While a PR is queued the engine sends no review requests (nor the note asking th
 request one, nor the cap comment) and no rebase or restack nudges (`conflict_note`, the
 retarget command note): the queue is already testing it, and a push would take it out. On a
 dequeue, `dequeue_note` tells the task's owner, with GitHub's reason, once per removal (see
-[the delivery engine](#the-delivery-engine)).
+[the delivery engine](#the-delivery-engine)). For a failed-check removal, Axle also looks for
+the matching synthetic merge-group ref and names its failed check runs when GitHub exposes
+them. If a check's output summary includes a failed-test or panic line, Axle includes its
+first such line. When GitHub reports a stack invalidation and a lower PR in the same task or forge
+stack has a recorded failed-check removal, the note and Engine Activity identify that lower
+PR as the cause.
 
 Reading merge queues needs the GitHub App's **Merge queues: read** permission (see
 [keeping the App in sync](#keeping-the-app-in-sync)). When GitHub refuses those fields (an App that

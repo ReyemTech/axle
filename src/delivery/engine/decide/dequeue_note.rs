@@ -8,12 +8,26 @@
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, open_skip, pr_label, short};
 use crate::delivery::engine::model::PrSnapshot;
 use crate::domain::TaskStatus;
-use crate::store::EngineMark;
+use crate::mcp::defuse;
+use crate::store::{EngineMark, cap_chars};
 
 /// How old a removal may be and still be noted.
 pub const DEQUEUE_NOTE_WINDOW: time::Duration = time::Duration::hours(24);
 
+/// Queue-removal events from a single failed merge group should be close together. A lower
+/// PR's stale failure cannot explain a later follower invalidation after it was re-enqueued.
+const STACK_FAILURE_CORRELATION_WINDOW: time::Duration = time::Duration::minutes(5);
+
 pub struct DequeueNote;
+
+fn same_repo(
+    left: &crate::delivery::engine::model::ForgeRepo,
+    right: &crate::delivery::engine::model::ForgeRepo,
+) -> bool {
+    left.forge == right.forge
+        && left.host.eq_ignore_ascii_case(&right.host)
+        && left.path.eq_ignore_ascii_case(&right.path)
+}
 
 /// The forge's reason in words: an `UPPER_SNAKE` code reads as lower-case words; free text
 /// is kept as it is.
@@ -28,6 +42,80 @@ pub fn reason_words(reason: Option<&str>) -> String {
         }
         Some(r) => r.to_string(),
     }
+}
+
+/// The lower PR whose failed merge-group run made GitHub invalidate a stacked follower.
+/// Only attribute a known stack-invalidation reason, and only to a lower member whose latest
+/// removal explicitly says checks failed.
+fn failed_lower_pr(
+    s: &PrSnapshot,
+    ctx: &RuleContext,
+    removal: &crate::delivery::engine::merge_queue::QueueRemoval,
+) -> Option<i64> {
+    let reason = removal.reason.as_deref()?.trim().to_ascii_uppercase();
+    if reason != "STACK_INVALIDATED" {
+        return None;
+    }
+    let failed = |snapshot: &PrSnapshot| {
+        snapshot.dequeued().is_some_and(|lower_removal| {
+            let same_episode = lower_removal.at <= removal.at
+                && removal.at - lower_removal.at <= STACK_FAILURE_CORRELATION_WINDOW;
+            same_episode
+                && lower_removal.reason.as_deref().is_some_and(|reason| {
+                    matches!(
+                        reason.trim().to_ascii_uppercase().as_str(),
+                        "FAILED_CHECKS" | "CI_FAILURE"
+                    )
+                })
+        })
+    };
+    // `ctx.stack` is the task's linked PRs, not necessarily a topological ordering: a task
+    // can contain independent roots and forks. Walk actual branch ancestry instead of
+    // treating every earlier item as a possible cause.
+    let mut branch = s.change.target_branch.as_str();
+    let mut child_number = s.change.number;
+    for _ in 0..ctx.stack.len() {
+        let mut candidates = ctx
+            .stack
+            .iter()
+            .filter_map(|member| member.snapshot.as_ref())
+            .filter(|candidate| {
+                candidate.change.number != child_number
+                    && same_repo(&candidate.repo, &s.repo)
+                    && candidate.change.source_branch == branch
+            });
+        let Some(lower) = candidates.next() else {
+            break;
+        };
+        // Duplicate source branches make the ancestry ambiguous; leave attribution to the
+        // forge's explicit stack membership below.
+        if candidates.next().is_some() {
+            break;
+        }
+        if failed(lower) {
+            return Some(lower.change.number);
+        }
+        child_number = lower.change.number;
+        branch = &lower.change.target_branch;
+    }
+    let membership = s.stack.as_ref()?.membership.as_ref()?;
+    let current = membership
+        .members
+        .iter()
+        .position(|n| *n == s.change.number)?;
+    membership.members[..current]
+        .iter()
+        .rev()
+        .find_map(|number| {
+            ctx.stack_members
+                .iter()
+                .find(|member| {
+                    member.change.number == *number
+                        && same_repo(&member.repo, &s.repo)
+                        && failed(member)
+                })
+                .map(|_| *number)
+        })
 }
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Decision {
@@ -67,16 +155,42 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
         ));
     }
     let words = reason_words(removed.reason.as_deref());
+    let failed_lower_pr = failed_lower_pr(s, ctx, removed);
+    let failed_jobs = removed.failed_jobs.clone();
+    let failed_test = removed
+        .failed_test
+        .as_deref()
+        .map(|line| defuse(&cap_chars(line, 200)));
+    let jobs = failed_jobs
+        .iter()
+        .map(|job| defuse(&cap_chars(job, 120)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let job_detail = if jobs.is_empty() {
+        String::new()
+    } else {
+        format!("; failed merge-group jobs: {jobs}")
+    };
+    let test_detail = failed_test
+        .as_deref()
+        .map(|line| format!("; first failed test/panic: {line}"))
+        .unwrap_or_default();
+    let attribution = failed_lower_pr
+        .map(|number| format!("; lower PR #{number} failed merge-group checks"))
+        .unwrap_or_default();
     Decision::Act(Action {
         rule: RuleId::DEQUEUE_NOTE,
         idempotency_key: format!("dequeue_note:{}@{}", pr_label(s), removed.id),
         reason: format!(
-            "removed from the merge queue at head {}: {words}",
+            "removed from the merge queue at head {}: {words}{job_detail}{test_detail}{attribution}",
             short(head)
         ),
         kind: ActionKind::NoteDequeued {
             reason: removed.reason.clone(),
             at: removed.at,
+            failed_lower_pr,
+            failed_jobs,
+            failed_test,
         },
     })
 }
@@ -142,6 +256,8 @@ mod tests {
             at: datetime!(2026-12-09 11:30 UTC),
             reason: Some("MERGE_CONFLICT".into()),
             head_sha: Some("aaaaaaaa1".into()),
+            failed_jobs: vec![],
+            failed_test: None,
         }
     }
 
@@ -246,6 +362,9 @@ mod tests {
             ActionKind::NoteDequeued {
                 reason: Some("MERGE_CONFLICT".into()),
                 at: datetime!(2026-12-09 11:30 UTC),
+                failed_lower_pr: None,
+                failed_jobs: vec![],
+                failed_test: None,
             }
         );
         assert!(a.reason.contains("merge conflict"), "{}", a.reason);
@@ -329,5 +448,283 @@ mod tests {
         );
         assert_eq!(reason_words(Some("  ")), "no reason given");
         assert_eq!(reason_words(None), "no reason given");
+    }
+
+    #[test]
+    fn stack_invalidated_names_the_nearest_lower_pr_with_failed_checks() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("lower-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "feat/thing".into();
+        lower.change.source_branch = "feat/thing".into();
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: 6,
+                snapshot: Some(lower),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let a = act(rule(&current, &c, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteDequeued {
+                reason: Some("STACK_INVALIDATED".into()),
+                at: datetime!(2026-12-09 11:30 UTC),
+                failed_lower_pr: Some(6),
+                failed_jobs: vec![],
+                failed_test: None,
+            }
+        );
+        assert!(a.reason.contains("lower PR #6 failed merge-group checks"));
+
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("BASE_BRANCH_UPDATED".into());
+        let unrelated = act(rule(&current, &c, NOW));
+        assert!(!unrelated.reason.contains("lower PR #6"));
+        let ActionKind::NoteDequeued {
+            failed_lower_pr, ..
+        } = unrelated.kind
+        else {
+            panic!("{:?}", unrelated.kind);
+        };
+        assert_eq!(failed_lower_pr, None);
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_an_independent_same_repo_pr() {
+        let mut unrelated = snapshot("bbbbbbbb2");
+        unrelated.change.number = 6;
+        unrelated.change.source_branch = "feat/unrelated".into();
+        unrelated.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("independent-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "main".into();
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: current.change.number,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: "acme/web".into(),
+                number: unrelated.change.number,
+                snapshot: Some(unrelated),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        assert_eq!(
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_a_later_or_stale_lower_failure() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.change.source_branch = "feat/thing".into();
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("lower-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "feat/thing".into();
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let follower_removal = current.dequeued().unwrap().at;
+        for lower_removal_at in [
+            // This failure happened after the follower was already invalidated.
+            follower_removal + time::Duration::hours(2),
+            // A failure from a previous queue attempt is too old to establish causality.
+            follower_removal - STACK_FAILURE_CORRELATION_WINDOW - time::Duration::seconds(1),
+        ] {
+            lower
+                .merge_queue
+                .as_mut()
+                .unwrap()
+                .removed
+                .as_mut()
+                .unwrap()
+                .at = lower_removal_at;
+            let stack = [
+                crate::delivery::engine::decide::StackMember {
+                    repo: "acme/web".into(),
+                    number: current.change.number,
+                    snapshot: Some(current.clone()),
+                    marks: vec![],
+                    parents: vec![],
+                },
+                crate::delivery::engine::decide::StackMember {
+                    repo: "acme/web".into(),
+                    number: lower.change.number,
+                    snapshot: Some(lower.clone()),
+                    marks: vec![],
+                    parents: vec![],
+                },
+            ];
+            let mut c = ctx(TaskStatus::Delivering);
+            c.stack = &stack;
+            assert_eq!(
+                failed_lower_pr(&current, &c, current.dequeued().unwrap()),
+                None,
+                "lower removal at {lower_removal_at} cannot explain follower removal at {follower_removal}"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_a_failure_from_another_forge_host() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.repo.host = "github.example".into();
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("other-repo-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let stack = [
+            crate::delivery::engine::decide::StackMember {
+                repo: lower.repo.path.clone(),
+                number: lower.change.number,
+                snapshot: Some(lower.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            crate::delivery::engine::decide::StackMember {
+                repo: current.repo.path.clone(),
+                number: current.change.number,
+                snapshot: Some(current.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let mut c = ctx(TaskStatus::Delivering);
+        c.stack = &stack;
+        assert_eq!(
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
+            None
+        );
+
+        current.stack = Some(crate::delivery::engine::model::StackView {
+            membership: Some(crate::delivery::engine::model::StackMembership {
+                number: 6,
+                position: 2,
+                size: 2,
+                open: true,
+                members: vec![6, current.change.number],
+            }),
+            read_at: NOW,
+            since: None,
+        });
+        c.stack = &[];
+        let stack_members = [lower];
+        c.stack_members = &stack_members;
+        assert_eq!(
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_merge_group_job_is_in_activity_reason() {
+        let mut s = dequeued("failed-job");
+        s.merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .failed_jobs = vec!["test (1/4)".into(), "sqlite_scope_lint".into()];
+        s.merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .failed_test = Some("test example::fails ... FAILED".into());
+        let a = act(rule(&s, &ctx(TaskStatus::Delivering), NOW));
+        assert!(
+            a.reason
+                .contains("failed merge-group jobs: test (1/4), sqlite_scope_lint")
+        );
+        assert!(
+            a.reason
+                .contains("first failed test/panic: test example::fails ... FAILED")
+        );
+        let ActionKind::NoteDequeued {
+            failed_jobs,
+            failed_test,
+            ..
+        } = a.kind
+        else {
+            panic!("{:?}", a.kind);
+        };
+        assert_eq!(failed_jobs, ["test (1/4)", "sqlite_scope_lint"]);
+        assert_eq!(
+            failed_test.as_deref(),
+            Some("test example::fails ... FAILED")
+        );
     }
 }

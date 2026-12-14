@@ -16,7 +16,9 @@ use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
-use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
+use crate::service::delivery::engine_effects::{
+    Effect, Feedback, MainFixed, QueueRemovalNote, StackOp,
+};
 use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderLocked, OrderRebase};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
@@ -454,9 +456,27 @@ impl ServicePerformer {
                 };
                 d.engine_deploy(task, deployment, environment, &sha).await?
             }
-            ActionKind::NoteDequeued { reason, at } => {
-                d.engine_dequeue_note(task, pr, head, reason.as_deref(), *at, since)
-                    .await?
+            ActionKind::NoteDequeued {
+                reason,
+                at,
+                failed_lower_pr,
+                failed_jobs,
+                failed_test,
+            } => {
+                d.engine_dequeue_note(
+                    task,
+                    pr,
+                    head,
+                    QueueRemovalNote {
+                        reason: reason.as_deref(),
+                        at: *at,
+                        failed_lower_pr: *failed_lower_pr,
+                        failed_jobs,
+                        failed_test: failed_test.as_deref(),
+                        since,
+                    },
+                )
+                .await?
             }
             ActionKind::HoldCiMainRed {
                 branch,

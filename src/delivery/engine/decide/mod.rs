@@ -161,6 +161,13 @@ pub enum ActionKind {
     NoteDequeued {
         reason: Option<String>,
         at: time::OffsetDateTime,
+        /// The nearest lower PR whose merge-group checks failed, when this removal only
+        /// invalidated the rest of its stack.
+        failed_lower_pr: Option<i64>,
+        /// Failing Actions job names from the merge-group run, when available.
+        failed_jobs: Vec<String>,
+        /// A failed test/panic line from the check-run summary, when available.
+        failed_test: Option<String>,
     },
     /// No note and no wake: every check failing on the PR's head also fails on `branch`'s
     /// head `main_sha` ("main is red"). Leaves a hold mark on the PR's head.
@@ -302,6 +309,21 @@ pub enum ActionKind {
         kind: String,
         payload: serde_json::Value,
     },
+}
+
+/// Persisted detail for `NoteDequeued`. New fields default when replaying ledger rows
+/// written before merge-queue diagnostics were stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct NoteDequeuedDetail {
+    reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    at: time::OffsetDateTime,
+    #[serde(default)]
+    failed_lower_pr: Option<i64>,
+    #[serde(default)]
+    failed_jobs: Vec<String>,
+    #[serde(default)]
+    failed_test: Option<String>,
 }
 
 /// The built-in action-kind words; a custom kind may not reuse one.
@@ -496,10 +518,20 @@ impl ActionKind {
                 environment,
                 deployment,
             } => json!({ "environment": environment, "deployment": deployment }),
-            Self::NoteDequeued { reason, at } => json!({
-                "reason": reason,
-                "at": at.format(&time::format_description::well_known::Rfc3339).ok(),
-            }),
+            Self::NoteDequeued {
+                reason,
+                at,
+                failed_lower_pr,
+                failed_jobs,
+                failed_test,
+            } => serde_json::to_value(NoteDequeuedDetail {
+                reason: reason.clone(),
+                at: *at,
+                failed_lower_pr: *failed_lower_pr,
+                failed_jobs: failed_jobs.clone(),
+                failed_test: failed_test.clone(),
+            })
+            .expect("the dequeue action detail serializes"),
             Self::HoldCiMainRed {
                 branch,
                 main_sha,
@@ -1373,6 +1405,20 @@ pub(crate) mod tests {
         b.repo.host = "ghe.example.com".into();
         assert_eq!(pr_label(&a), "github.com/acme/web#7");
         assert_ne!(pr_label(&a), pr_label(&b));
+    }
+
+    #[test]
+    fn old_dequeue_action_detail_defaults_new_diagnostic_fields() {
+        let old = json!({
+            "reason": "CI_FAILURE",
+            "at": "2026-12-09T11:30:00Z"
+        });
+        let detail: NoteDequeuedDetail = serde_json::from_value(old).unwrap();
+        assert_eq!(detail.reason.as_deref(), Some("CI_FAILURE"));
+        assert_eq!(detail.at, datetime!(2026-12-09 11:30 UTC));
+        assert_eq!(detail.failed_lower_pr, None);
+        assert!(detail.failed_jobs.is_empty());
+        assert_eq!(detail.failed_test, None);
     }
 
     #[test]

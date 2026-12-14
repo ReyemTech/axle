@@ -451,6 +451,8 @@ pub(crate) fn queue_view(pr: &GqlPr) -> Option<MergeQueueView> {
                     .as_ref()
                     .map(|c| c.oid.clone())
                     .filter(|o| !o.is_empty()),
+                failed_jobs: vec![],
+                failed_test: None,
             })
         });
     Some(MergeQueueView { entry, removed })
