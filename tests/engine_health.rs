@@ -325,7 +325,7 @@ store_matrix!(
             &store,
             7,
             Some("FAILED_CHECKS"),
-            T0 - Duration::hours(2),
+            T0 - Duration::hours(25),
             "removed from merge queue",
             ActionOutcome::Done,
         )
@@ -341,6 +341,27 @@ store_matrix!(
             Some("FAILED_CHECKS"),
             T0 - Duration::hours(2),
             &format!("already done ({repeated_key})"),
+            ActionOutcome::Skipped,
+        )
+        .await;
+        // The key's earliest record is outside the window, so its later skipped retry must
+        // not pull that old removal back into the 24-hour count.
+        let recent_key = "dequeue_note:acme/web#12@removal-12";
+        dequeue_action_row(
+            &store,
+            12,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(2),
+            "removed from merge queue",
+            ActionOutcome::Done,
+        )
+        .await;
+        dequeue_action_row(
+            &store,
+            12,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(1),
+            &format!("already done ({recent_key})"),
             ActionOutcome::Skipped,
         )
         .await;

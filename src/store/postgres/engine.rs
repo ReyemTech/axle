@@ -686,13 +686,20 @@ impl PostgresStore {
         since: OffsetDateTime,
     ) -> StoreResult<Vec<crate::store::EngineDequeueReasonCount>> {
         let rows = sqlx::query_as::<_, (Option<String>, i64)>(
-            "SELECT CASE WHEN jsonb_typeof(detail->'reason') = 'string'
-                         THEN detail->>'reason' END AS structured_reason,
-                    COUNT(DISTINCT idempotency_key) AS count
-               FROM engine_actions
-              WHERE scope_id = axl_current_scope() AND rule = 'dequeue_note'
-                AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
-                AND first_seen_at >= $1
+            "WITH ranked_removals AS (
+                 SELECT CASE WHEN jsonb_typeof(detail->'reason') = 'string'
+                             THEN detail->>'reason' END AS structured_reason,
+                        first_seen_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY idempotency_key ORDER BY first_seen_at ASC, id ASC
+                        ) AS observation
+                   FROM engine_actions
+                  WHERE scope_id = axl_current_scope() AND rule = 'dequeue_note'
+                    AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
+             )
+             SELECT structured_reason, COUNT(*) AS count
+               FROM ranked_removals
+              WHERE observation = 1 AND first_seen_at >= $1
               GROUP BY structured_reason",
         )
         .bind(since)

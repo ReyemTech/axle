@@ -713,13 +713,20 @@ impl SqliteStore {
     ) -> StoreResult<Vec<crate::store::EngineDequeueReasonCount>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query_as::<_, (Option<String>, i64)>(
-            "SELECT CASE WHEN json_type(detail, '$.reason') = 'text'
-                         THEN json_extract(detail, '$.reason') END AS structured_reason,
-                    COUNT(DISTINCT idempotency_key) AS count
-               FROM engine_actions
-              WHERE scope_id = ?1 AND rule = 'dequeue_note'
-                AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
-                AND first_seen_at >= ?2
+            "WITH ranked_removals AS (
+                 SELECT CASE WHEN json_type(detail, '$.reason') = 'text'
+                             THEN json_extract(detail, '$.reason') END AS structured_reason,
+                        first_seen_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY idempotency_key ORDER BY first_seen_at ASC, id ASC
+                        ) AS observation
+                   FROM engine_actions
+                  WHERE scope_id = ?1 AND rule = 'dequeue_note'
+                    AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
+             )
+             SELECT structured_reason, COUNT(*) AS count
+               FROM ranked_removals
+              WHERE observation = 1 AND first_seen_at >= ?2
               GROUP BY structured_reason",
         )
         .bind(in_scope)
