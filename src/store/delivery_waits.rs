@@ -117,6 +117,9 @@ pub enum ReadyStep {
     Nothing,
     /// Open an episode at the reading's time.
     Open,
+    /// The open episode is still Ready: note the reading's time (`seen_at`), so an older
+    /// reading that arrives later cannot end it.
+    Seen,
     /// End the open episode at this time; `merged`: by a merge (the backend decides between
     /// `Answered` and `AutoMerged`), else with `outcome`.
     Close {
@@ -126,22 +129,31 @@ pub enum ReadyStep {
     },
 }
 
-/// The step for `w`, given the open episode's start (`open`) and the latest time any of the
-/// task's ready episodes started or ended (`last`). A reading older than either is stale
-/// and changes nothing, as an older snapshot is ignored.
+/// The open ready-to-merge episode: when it started and its latest Ready reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenReady {
+    pub started_at: OffsetDateTime,
+    pub seen_at: OffsetDateTime,
+}
+
+/// The step for `w`, given the open episode (`open`) and the latest time any of the task's
+/// ready episodes was read or ended (`last`). A reading older than the latest one is stale
+/// and changes nothing, as an older snapshot is ignored; a merge is compared with the
+/// stretch's start, since it ends the stretch at its own time however late it is read.
 pub fn ready_step(
-    open: Option<OffsetDateTime>,
+    open: Option<OpenReady>,
     last: Option<OffsetDateTime>,
     w: &ReadyWaitWrite<'_>,
 ) -> ReadyStep {
     match (w.seen, open) {
         (ReadySeen::Ready, None) if last.is_none_or(|l| w.at >= l) => ReadyStep::Open,
-        (ReadySeen::NotReady, Some(s)) if w.at >= s => ReadyStep::Close {
+        (ReadySeen::Ready, Some(o)) if w.at > o.seen_at => ReadyStep::Seen,
+        (ReadySeen::NotReady, Some(o)) if w.at >= o.seen_at => ReadyStep::Close {
             at: w.at,
             outcome: WaitOutcome::Broken,
             merged: false,
         },
-        (ReadySeen::Closed, Some(s)) if w.at >= s => ReadyStep::Close {
+        (ReadySeen::Closed, Some(o)) if w.at >= o.seen_at => ReadyStep::Close {
             at: w.at,
             outcome: WaitOutcome::Dropped,
             merged: false,
@@ -149,7 +161,7 @@ pub fn ready_step(
         // A merge ends the stretch at its merge time, however late it is read. A merge from
         // before the stretch began (another PR of the stack, projected again) is not this
         // stretch's end.
-        (ReadySeen::Merged { .. }, Some(s)) if w.at >= s => ReadyStep::Close {
+        (ReadySeen::Merged { .. }, Some(o)) if w.at >= o.started_at => ReadyStep::Close {
             at: w.at,
             outcome: WaitOutcome::Answered,
             merged: true,
@@ -302,59 +314,63 @@ mod tests {
             repo: "acme/web",
             number: 1,
         };
+        let at = |min: i64| T0 + time::Duration::minutes(min);
+        let open = |started: i64, seen: i64| {
+            Some(OpenReady {
+                started_at: at(started),
+                seen_at: at(seen),
+            })
+        };
+        let close = |min: i64, outcome, merged| ReadyStep::Close {
+            at: at(min),
+            outcome,
+            merged,
+        };
         assert_eq!(
             ready_step(None, None, &w(ReadySeen::Ready, 0)),
             ReadyStep::Open
         );
-        // Already open: nothing.
+        // Still Ready: the newer reading is noted; an older or equal one is not.
         assert_eq!(
-            ready_step(Some(T0), Some(T0), &w(ReadySeen::Ready, 5)),
+            ready_step(open(0, 0), Some(T0), &w(ReadySeen::Ready, 5)),
+            ReadyStep::Seen
+        );
+        assert_eq!(
+            ready_step(open(0, 10), Some(at(10)), &w(ReadySeen::Ready, 5)),
             ReadyStep::Nothing
         );
         // A stale Ready behind the last episode: nothing.
-        let later = T0 + time::Duration::minutes(10);
         assert_eq!(
-            ready_step(None, Some(later), &w(ReadySeen::Ready, 5)),
+            ready_step(None, Some(at(10)), &w(ReadySeen::Ready, 5)),
             ReadyStep::Nothing
         );
         assert_eq!(
-            ready_step(Some(T0), Some(T0), &w(ReadySeen::NotReady, 5)),
-            ReadyStep::Close {
-                at: T0 + time::Duration::minutes(5),
-                outcome: WaitOutcome::Broken,
-                merged: false
-            }
+            ready_step(open(0, 0), Some(T0), &w(ReadySeen::NotReady, 5)),
+            close(5, WaitOutcome::Broken, false)
         );
-        // Not ready read before the stretch began: stale.
+        // Not ready read before the latest Ready reading: stale.
         assert_eq!(
-            ready_step(Some(later), Some(later), &w(ReadySeen::NotReady, 5)),
+            ready_step(open(0, 10), Some(at(10)), &w(ReadySeen::NotReady, 5)),
             ReadyStep::Nothing
         );
         assert_eq!(
             ready_step(None, None, &w(ReadySeen::NotReady, 5)),
             ReadyStep::Nothing
         );
-        // A merge ends at its time; one from before the stretch began is not its end.
+        // A merge ends at its time, even before the latest Ready reading; one from before
+        // the stretch began is not its end.
         assert_eq!(
-            ready_step(Some(T0), Some(T0), &w(m, 5)),
-            ReadyStep::Close {
-                at: T0 + time::Duration::minutes(5),
-                outcome: WaitOutcome::Answered,
-                merged: true
-            }
+            ready_step(open(0, 10), Some(at(10)), &w(m, 5)),
+            close(5, WaitOutcome::Answered, true)
         );
         assert_eq!(
-            ready_step(Some(later), Some(later), &w(m, 5)),
+            ready_step(open(10, 10), Some(at(10)), &w(m, 5)),
             ReadyStep::Nothing
         );
         assert_eq!(ready_step(None, None, &w(m, 5)), ReadyStep::Nothing);
         assert_eq!(
-            ready_step(Some(T0), Some(T0), &w(ReadySeen::Closed, 1)),
-            ReadyStep::Close {
-                at: T0 + time::Duration::minutes(1),
-                outcome: WaitOutcome::Dropped,
-                merged: false
-            }
+            ready_step(open(0, 0), Some(T0), &w(ReadySeen::Closed, 1)),
+            close(1, WaitOutcome::Dropped, false)
         );
     }
 

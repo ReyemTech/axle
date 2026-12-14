@@ -136,10 +136,13 @@ store_matrix!(ready_counts_the_last_unbroken_stretch, |store: Arc<
     let f = fixture(&store).await;
     let task = f.task(false).await;
     assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+    // Still Ready: the reading is noted, and a Not ready from before it is stale.
+    assert!(f.ready(task, min(5), ReadySeen::Ready).await);
     assert!(
         !f.ready(task, min(5), ReadySeen::Ready).await,
-        "already open"
+        "nothing newer"
     );
+    assert!(!f.ready(task, min(3), ReadySeen::NotReady).await, "stale");
     // A push: review pending, the stretch breaks with no sample.
     assert!(f.ready(task, min(10), ReadySeen::NotReady).await);
     assert!(

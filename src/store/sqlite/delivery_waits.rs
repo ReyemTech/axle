@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use crate::delivery::followups::MergedByKind;
 use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
-    DeliveryWait, DeliveryWaitFilter, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
+    DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, follows_event,
     merge_outcome, ready_step, task_wait_changes,
 };
@@ -52,8 +52,8 @@ async fn open(
     at: OffsetDateTime,
 ) -> StoreResult<()> {
     sqlx::query(
-        "INSERT INTO delivery_waits (scope_id, id, task_id, kind, started_at)
-         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+        "INSERT INTO delivery_waits (scope_id, id, task_id, kind, started_at, seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO NOTHING",
     )
     .bind(in_scope)
     .bind(uuid::Uuid::now_v7().to_string())
@@ -141,27 +141,32 @@ pub(super) async fn follow_task_event(
     Ok(())
 }
 
-/// The start of `task`'s open ready-to-merge episode, and the latest time any of its
-/// ready-to-merge episodes started or ended.
+/// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
+/// episodes was read or ended.
 async fn ready_marks(
     c: &mut SqliteConnection,
     in_scope: &str,
     task: TaskId,
-) -> StoreResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
-    let (open_at, last): (Option<String>, Option<String>) = sqlx::query_as(
+) -> StoreResult<(Option<OpenReady>, Option<OffsetDateTime>)> {
+    let (started, seen, last): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT MAX(CASE WHEN ended_at IS NULL THEN started_at END),
-                MAX(COALESCE(ended_at, started_at))
-           FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
+                    MAX(CASE WHEN ended_at IS NULL THEN COALESCE(seen_at, started_at) END),
+                    MAX(COALESCE(ended_at, seen_at, started_at))
+               FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
     )
     .bind(in_scope)
     .bind(task.to_string())
     .bind(WaitKind::ReadyToMerge.as_str())
     .fetch_one(&mut *c)
     .await?;
-    Ok((
-        open_at.as_deref().map(ts::dec).transpose()?,
-        last.as_deref().map(ts::dec).transpose()?,
-    ))
+    let open = match (started, seen) {
+        (Some(s), Some(n)) => Some(OpenReady {
+            started_at: ts::dec(&s)?,
+            seen_at: ts::dec(&n)?,
+        }),
+        _ => None,
+    };
+    Ok((open, last.as_deref().map(ts::dec).transpose()?))
 }
 
 impl SqliteStore {
@@ -179,6 +184,18 @@ impl SqliteStore {
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, in_scope, w.task, kind, w.at).await?,
+            ReadyStep::Seen => {
+                sqlx::query(
+                    "UPDATE delivery_waits SET seen_at = ?4
+                      WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3 AND ended_at IS NULL",
+                )
+                .bind(in_scope)
+                .bind(w.task.to_string())
+                .bind(kind.as_str())
+                .bind(ts::enc(w.at))
+                .execute(&mut *tx)
+                .await?;
+            }
             ReadyStep::Close {
                 at,
                 outcome,

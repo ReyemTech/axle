@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::delivery::followups::MergedByKind;
 use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
-    DeliveryWait, DeliveryWaitFilter, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
+    DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, follows_event,
     merge_outcome, ready_step, task_wait_changes,
 };
@@ -48,8 +48,8 @@ async fn open(
     at: OffsetDateTime,
 ) -> StoreResult<()> {
     sqlx::query(
-        "INSERT INTO delivery_waits (id, task_id, kind, started_at)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        "INSERT INTO delivery_waits (id, task_id, kind, started_at, seen_at)
+         VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
     )
     .bind(Uuid::now_v7())
     .bind(task.as_uuid())
@@ -129,22 +129,32 @@ pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -
     Ok(())
 }
 
-/// The start of `task`'s open ready-to-merge episode, and the latest time any of its
-/// ready-to-merge episodes started or ended.
+/// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
+/// episodes was read or ended.
 async fn ready_marks(
     c: &mut PgConnection,
     task: TaskId,
-) -> StoreResult<(Option<OffsetDateTime>, Option<OffsetDateTime>)> {
-    Ok(sqlx::query_as(
+) -> StoreResult<(Option<OpenReady>, Option<OffsetDateTime>)> {
+    let (started, seen, last): (
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+        Option<OffsetDateTime>,
+    ) = sqlx::query_as(
         "SELECT MAX(started_at) FILTER (WHERE ended_at IS NULL),
-                MAX(COALESCE(ended_at, started_at))
+                MAX(COALESCE(seen_at, started_at)) FILTER (WHERE ended_at IS NULL),
+                MAX(COALESCE(ended_at, seen_at, started_at))
            FROM delivery_waits
           WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2",
     )
     .bind(task.as_uuid())
     .bind(WaitKind::ReadyToMerge.as_str())
     .fetch_one(&mut *c)
-    .await?)
+    .await?;
+    let open = started.zip(seen).map(|(started_at, seen_at)| OpenReady {
+        started_at,
+        seen_at,
+    });
+    Ok((open, last))
 }
 
 impl PostgresStore {
@@ -169,6 +179,18 @@ impl PostgresStore {
         match ready_step(open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, w.task, kind, w.at).await?,
+            ReadyStep::Seen => {
+                sqlx::query(
+                    "UPDATE delivery_waits SET seen_at = $3
+                      WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2
+                        AND ended_at IS NULL",
+                )
+                .bind(w.task.as_uuid())
+                .bind(kind.as_str())
+                .bind(w.at)
+                .execute(&mut *tx)
+                .await?;
+            }
             ReadyStep::Close {
                 at,
                 outcome,

@@ -401,7 +401,7 @@ pub const TABLES: &[TableSpec] = &[
     export!("delivery_waits", key: ["id"], order: "started_at, id", deferred: [],
         identity: None, columns: [
         "id" => Uuid, "task_id" => Uuid, "kind" => Text, "started_at" => Ts, "ended_at" => Ts,
-        "outcome" => Text, "repo" => Text, "number" => Int,
+        "seen_at" => Ts, "outcome" => Text, "repo" => Text, "number" => Int,
     ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [

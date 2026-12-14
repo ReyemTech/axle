@@ -8,6 +8,8 @@
 --   - `plan_approval`: a plan submitted, until approved or changes requested.
 --   - `blocked_on_you`: blocked waiting on the human, until unblocked or the wait changed.
 -- `ended_at` is NULL while the episode is open (at most one open per task and kind).
+-- `seen_at`: a ready-to-merge episode's latest Ready reading; an older reading that
+-- arrives later is stale and cannot end it.
 -- `outcome` says whether the episode is a sample: `answered` (the owner merged, approved,
 -- asked for changes or unblocked) is; `broken` (a push or red CI ended the Ready stretch),
 -- `auto_merged` (Axle merged it) and `dropped` (the PR closed, the task or plan went away)
@@ -30,6 +32,7 @@ CREATE TABLE delivery_waits (
                CHECK (kind IN ('ready_to_merge', 'plan_approval', 'blocked_on_you')),
     started_at timestamptz NOT NULL,
     ended_at   timestamptz,
+    seen_at    timestamptz,
     outcome    text CHECK (outcome IN ('answered', 'broken', 'auto_merged', 'dropped')),
     repo       text,
     number     bigint,
