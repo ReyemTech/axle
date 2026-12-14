@@ -281,11 +281,13 @@ impl Api {
 
     /// Effective settings for the selected scope or project.
     pub async fn settings(&self, token: &str, project: Option<&str>) -> Result<Value, ClientError> {
-        let mut req = self.client.get(self.url("/v1/settings")).bearer_auth(token);
+        let mut url = self.url("/v1/settings");
         if let Some(project) = project {
-            req = req.query(&[("project", project)]);
+            url = url::form_urlencoded::Serializer::new(format!("{url}?"))
+                .append_pair("project", project)
+                .finish();
         }
-        let res = self.send(req).await?;
+        let res = self.send(self.client.get(url).bearer_auth(token)).await?;
         ok_body(res).await
     }
 

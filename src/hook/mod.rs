@@ -1586,6 +1586,7 @@ async fn session_start_extra(
                 .as_ref()
                 .ok()
                 .and_then(|p| p.as_ref())
+                .and_then(|p| p.as_ref())
                 .map(|p| p.key.clone());
             Some(if let Some(key) = project_key {
                 let query = url::form_urlencoded::Serializer::new(String::from("settings?"))

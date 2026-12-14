@@ -551,7 +551,6 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             label_of("ui.usage_display.show", str_at(v, "show").unwrap_or("both")),
             str_at(v, "currency").unwrap_or("USD")
         ),
-        Kind::Text { .. } => v.as_str().unwrap_or_default().to_string(),
         Kind::QuietHours => {
             let ranges = ranges_text(v);
             if ranges.is_empty() {
@@ -688,17 +687,6 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 ),
             ),
         ],
-        Kind::Text { .. } => vec![Field {
-            name: "value",
-            label: "Value",
-            control: "textarea",
-            options: vec![],
-            value: v.as_str().unwrap_or_default().to_string(),
-            min: 0,
-            max: 0,
-            checked: false,
-            placeholder: "",
-        }],
         Kind::QuietHours => vec![
             Field {
                 name: "ranges",
