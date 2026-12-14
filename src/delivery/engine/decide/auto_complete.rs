@@ -12,8 +12,8 @@
 //!   still on the diff, or a thread list not read in full → back to `claimed`. Threads
 //!   opened before the completion count too: an agent's own `task_complete` moves the task
 //!   to `delivering` without `unclean` running, and the board's "Ready to merge" badge
-//!   relies on no delivering task's PR having an open thread. Once per head and set of
-//!   threads (the idempotency key), so the same state does not reopen the task twice.
+//!   relies on no delivering task's PR having an open thread. Once per completion, head and
+//!   set of threads (the idempotency key), so the same state does not reopen the task twice.
 //!
 //! A parent with live subtasks (any child not `done` or `cancelled`) is skipped by both
 //! completing branches: its PR stays on its stack, and it completes once its children have.
@@ -533,8 +533,10 @@ fn thread_id(t: &Thread) -> String {
 
 /// The Reopen branch: a delivering task (before Merged) whose open PR `s` has unresolved
 /// threads still on the diff, whenever they were opened, or a thread list not read in full.
-/// Keyed by the PR, its head and the set of threads, so a completion with the same threads open on
-/// the same head is not reopened again, and threads opened after a completion still are.
+/// Keyed by the PR, the completion, its head and the set of threads: the same state is
+/// reopened once. Each completion is its own episode, so a thread resolved and later
+/// unresolved on the same head (which a snapshot cannot tell from one never resolved), or a
+/// completion with threads still open, sends the task back again.
 fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
     let open: Vec<&Thread> = s
         .threads
@@ -588,9 +590,10 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
     Some(Action {
         rule: RuleId::AUTO_COMPLETE,
         idempotency_key: format!(
-            "auto_complete:{}:reopen:{}@{head}:{}",
+            "auto_complete:{}:reopen:{}@{head}:{}:{}",
             task.task_id,
             pr_label(s),
+            task.completed_at.map_or(0, OffsetDateTime::unix_timestamp),
             fingerprint(ids.iter().map(String::as_str))
         ),
         reason: format!("{}: back to claimed", parts.join("; ")),
@@ -1547,37 +1550,39 @@ mod tests {
         );
     }
 
-    /// The same head and the same open threads key the same reopen, whenever the task was
-    /// completed, so a completion with the threads it was sent back for does not reopen it
-    /// twice. A new thread, a new head or another PR is a new reopen.
+    /// One completion, head and set of open threads key one reopen, so the same state does
+    /// not reopen twice. A new completion, thread, head or PR is a new reopen.
     #[test]
-    fn reopen_is_keyed_by_head_and_thread_set() {
+    fn reopen_is_keyed_by_completion_head_and_thread_set() {
         let mut s = clean();
         s.threads
             .items
             .push(open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC)));
-        let first = act(rule(
-            &s,
-            &[],
-            &delivering_at(datetime!(2026-12-09 10:30 UTC)),
-            NOW,
-        ));
-        // Completed again later, the same thread still open on the same head.
+        let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
+        let first = act(rule(&s, &[], &c, NOW));
+        // Read again in the same completion, the same state: the same reopen.
+        assert_eq!(
+            first.idempotency_key,
+            act(rule(&s, &[], &c, NOW)).idempotency_key
+        );
+        assert_eq!(
+            first.idempotency_key,
+            format!(
+                "auto_complete:{}:reopen:github.com/acme/web#7@aaaaaaaa1:{}:{}",
+                Uuid::nil(),
+                datetime!(2026-12-09 10:30 UTC).unix_timestamp(),
+                fingerprint(["t1"])
+            )
+        );
+        // Completed again later with the thread still open (or resolved, then unresolved,
+        // which the snapshot cannot tell apart): a new episode, so it reopens again.
         let again = act(rule(
             &s,
             &[],
             &delivering_at(datetime!(2026-12-09 11:30 UTC)),
             NOW,
         ));
-        assert_eq!(first.idempotency_key, again.idempotency_key);
-        assert!(
-            first.idempotency_key.starts_with(&format!(
-                "auto_complete:{}:reopen:github.com/acme/web#7@aaaaaaaa1:",
-                Uuid::nil()
-            )),
-            "{}",
-            first.idempotency_key
-        );
+        assert_ne!(first.idempotency_key, again.idempotency_key);
         // Thread order does not matter.
         let mut two = s.clone();
         two.threads
@@ -1585,7 +1590,6 @@ mod tests {
             .insert(0, open_thread("t0", 3, datetime!(2026-12-09 10:00 UTC)));
         let mut swapped = two.clone();
         swapped.threads.items.reverse();
-        let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
         let k2 = act(rule(&two, &[], &c, NOW)).idempotency_key;
         assert_eq!(k2, act(rule(&swapped, &[], &c, NOW)).idempotency_key);
         // Another thread: a new set.

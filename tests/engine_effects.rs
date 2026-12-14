@@ -1694,7 +1694,7 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         // axl-02087c0b: the agent completed the task itself while PR #9 still had an
         // unresolved thread (its own `task_complete` never ran the clean check). The live
-        // pass sends it back to claimed, naming the thread, once for that head and thread.
+        // pass sends it back to claimed, naming the thread, once per completion and state.
         let f = fx(store).await;
         let pass = live_pass(&f);
         let open = with_thread(clean_at("aaaaaaaa1"), "t1", 12, T0 - Duration::minutes(10));
@@ -1720,7 +1720,8 @@ store_matrix!(
             notes[0]
         );
 
-        // Completed again with the same thread open on the same head: not reopened twice.
+        // Passes over the same state do not reopen twice: the agent completes again with
+        // the thread still open; one more reopen for this completion, and only one.
         f.clock.advance(Duration::minutes(1));
         let t = f.task().await;
         let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
@@ -1728,13 +1729,31 @@ store_matrix!(
         f.clock.advance(Duration::minutes(1));
         store_snapshot(&f, &open).await;
         pass.run().await;
-        assert_eq!(f.task().await.status, TaskStatus::Delivering, "same state");
+        assert_eq!(
+            f.task().await.status,
+            TaskStatus::Claimed,
+            "a new completion"
+        );
+        f.clock.advance(Duration::minutes(1));
+        pass.run().await;
         assert_eq!(
             note_bodies(&f, "Back to claimed: unresolved review threads on PR #9")
                 .await
                 .len(),
-            1
+            2
         );
+
+        // The thread resolved, the task completed and Delivering stays put.
+        f.clock.advance(Duration::minutes(1));
+        let t = f.task().await;
+        f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let mut resolved = open.clone();
+        resolved.threads.items[0].resolved = true;
+        f.clock.advance(Duration::minutes(1));
+        store_snapshot(&f, &resolved).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Delivering, "clean");
+        let open = resolved;
 
         // A thread opened after this completion is a new state: back to claimed again.
         f.clock.advance(Duration::minutes(1));

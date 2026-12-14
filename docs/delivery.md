@@ -785,9 +785,10 @@ the engine finishes work its agent left `claimed`:
   #12") or was already open when the agent completed the task itself with `task_complete`,
   which does not run the clean check ("Back to claimed: unresolved review threads on PR
   #12"). The note names each thread (`path:line` and its link, up to 10). It happens once
-  per head and set of open threads: completing the task again on the same head with the
-  same threads open does not send it back a second time, while a new thread or a new push
-  does. A merge never sends a task back.
+  per completion, head and set of open threads, so passes over the same state do not send
+  it back twice; completing the task again while threads are still open sends it back
+  again, so a task never sits in `delivering` (or shows "Ready to merge") with an open
+  thread. A merge never sends a task back.
 
 **Parents with live subtasks are skipped.** A task with any subtask that is not `done` or
 `cancelled` (a `delivering` subtask counts as live) is completed by neither a clean PR nor a
