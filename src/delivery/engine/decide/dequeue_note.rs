@@ -14,6 +14,10 @@ use crate::store::{EngineMark, cap_chars};
 /// How old a removal may be and still be noted.
 pub const DEQUEUE_NOTE_WINDOW: time::Duration = time::Duration::hours(24);
 
+/// Queue-removal events from a single failed merge group should be close together. A lower
+/// PR's stale failure cannot explain a later follower invalidation after it was re-enqueued.
+const STACK_FAILURE_CORRELATION_WINDOW: time::Duration = time::Duration::minutes(5);
+
 pub struct DequeueNote;
 
 fn same_repo(
@@ -43,21 +47,27 @@ pub fn reason_words(reason: Option<&str>) -> String {
 /// The lower PR whose failed merge-group run made GitHub invalidate a stacked follower.
 /// Only attribute a known stack-invalidation reason, and only to a lower member whose latest
 /// removal explicitly says checks failed.
-fn failed_lower_pr(s: &PrSnapshot, ctx: &RuleContext, reason: Option<&str>) -> Option<i64> {
-    let reason = reason?.trim().to_ascii_uppercase();
+fn failed_lower_pr(
+    s: &PrSnapshot,
+    ctx: &RuleContext,
+    removal: &crate::delivery::engine::merge_queue::QueueRemoval,
+) -> Option<i64> {
+    let reason = removal.reason.as_deref()?.trim().to_ascii_uppercase();
     if reason != "STACK_INVALIDATED" {
         return None;
     }
     let failed = |snapshot: &PrSnapshot| {
-        snapshot
-            .dequeued()
-            .and_then(|removal| removal.reason.as_deref())
-            .is_some_and(|reason| {
-                matches!(
-                    reason.trim().to_ascii_uppercase().as_str(),
-                    "FAILED_CHECKS" | "CI_FAILURE"
-                )
-            })
+        snapshot.dequeued().is_some_and(|lower_removal| {
+            let same_episode = lower_removal.at <= removal.at
+                && removal.at - lower_removal.at <= STACK_FAILURE_CORRELATION_WINDOW;
+            same_episode
+                && lower_removal.reason.as_deref().is_some_and(|reason| {
+                    matches!(
+                        reason.trim().to_ascii_uppercase().as_str(),
+                        "FAILED_CHECKS" | "CI_FAILURE"
+                    )
+                })
+        })
     };
     // `ctx.stack` is the task's linked PRs, not necessarily a topological ordering: a task
     // can contain independent roots and forks. Walk actual branch ancestry instead of
@@ -145,7 +155,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
         ));
     }
     let words = reason_words(removed.reason.as_deref());
-    let failed_lower_pr = failed_lower_pr(s, ctx, removed.reason.as_deref());
+    let failed_lower_pr = failed_lower_pr(s, ctx, removed);
     let failed_jobs = removed.failed_jobs.clone();
     let failed_test = removed
         .failed_test
@@ -545,9 +555,72 @@ mod tests {
         let mut c = ctx(TaskStatus::Delivering);
         c.stack = &stack;
         assert_eq!(
-            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn stack_invalidated_does_not_attribute_a_later_or_stale_lower_failure() {
+        let mut lower = snapshot("bbbbbbbb2");
+        lower.change.number = 6;
+        lower.change.source_branch = "feat/thing".into();
+        lower.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                reason: Some("FAILED_CHECKS".into()),
+                ..removal("lower-failure")
+            }),
+        });
+        let mut current = dequeued("follower-invalidated");
+        current.change.target_branch = "feat/thing".into();
+        current
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .reason = Some("STACK_INVALIDATED".into());
+        let follower_removal = current.dequeued().unwrap().at;
+        for lower_removal_at in [
+            // This failure happened after the follower was already invalidated.
+            follower_removal + time::Duration::hours(2),
+            // A failure from a previous queue attempt is too old to establish causality.
+            follower_removal - STACK_FAILURE_CORRELATION_WINDOW - time::Duration::seconds(1),
+        ] {
+            lower
+                .merge_queue
+                .as_mut()
+                .unwrap()
+                .removed
+                .as_mut()
+                .unwrap()
+                .at = lower_removal_at;
+            let stack = [
+                crate::delivery::engine::decide::StackMember {
+                    repo: "acme/web".into(),
+                    number: current.change.number,
+                    snapshot: Some(current.clone()),
+                    marks: vec![],
+                    parents: vec![],
+                },
+                crate::delivery::engine::decide::StackMember {
+                    repo: "acme/web".into(),
+                    number: lower.change.number,
+                    snapshot: Some(lower.clone()),
+                    marks: vec![],
+                    parents: vec![],
+                },
+            ];
+            let mut c = ctx(TaskStatus::Delivering);
+            c.stack = &stack;
+            assert_eq!(
+                failed_lower_pr(&current, &c, current.dequeued().unwrap()),
+                None,
+                "lower removal at {lower_removal_at} cannot explain follower removal at {follower_removal}"
+            );
+        }
     }
 
     #[test]
@@ -590,7 +663,7 @@ mod tests {
         let mut c = ctx(TaskStatus::Delivering);
         c.stack = &stack;
         assert_eq!(
-            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
             None
         );
 
@@ -609,7 +682,7 @@ mod tests {
         let stack_members = [lower];
         c.stack_members = &stack_members;
         assert_eq!(
-            failed_lower_pr(&current, &c, Some("STACK_INVALIDATED")),
+            failed_lower_pr(&current, &c, current.dequeued().unwrap()),
             None
         );
     }
