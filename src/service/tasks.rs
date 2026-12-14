@@ -2062,6 +2062,15 @@ impl TaskService {
         id: TaskId,
         note: Option<String>,
     ) -> Result<Task, TaskError> {
+        // Asked before a lapsed owner's sibling session takes the task over (a refused
+        // release must change nothing), and again on the task as it then is.
+        let before = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if !self
+            .lifecycle
+            .may_release(&before, crate::service::lifecycle::ReleaseBy::Owner)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
         self.recover_lapsed_owner(
             caller,
             id,
@@ -2074,9 +2083,10 @@ impl TaskService {
         )
         .await?;
         let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        if !self
-            .lifecycle
-            .may_release(&current, crate::service::lifecycle::ReleaseBy::Owner)
+        if current.version != before.version
+            && !self
+                .lifecycle
+                .may_release(&current, crate::service::lifecycle::ReleaseBy::Owner)
         {
             return Err(TaskError::ReleaseRefused);
         }
