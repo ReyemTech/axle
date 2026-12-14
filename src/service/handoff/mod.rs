@@ -982,7 +982,8 @@ impl HandoffService {
 
     /// Asks again for the handoff `cancelled` replaced, once (not when the one before it
     /// was outdated too), and only while its trigger still holds: a human request always,
-    /// the context while the latest reading is at or over the threshold, a finished task
+    /// the context while the lifecycle policy still asks at the latest reading (by default
+    /// at or over `handoff.context_percent`), a finished task
     /// while the task-done rule still asks.
     async fn reask(&self, cancelled: &Handoff, s: &Session) -> StoreResult<()> {
         let mut history = self
@@ -1007,10 +1008,23 @@ impl HandoffService {
         let due = match cancelled.trigger {
             HandoffTrigger::Human => true,
             HandoffTrigger::Context => {
-                let reading = self.runtime(s.id).await?.and_then(|r| r.context);
-                settings.enabled
-                    && settings.on_context
-                    && reading.is_some_and(|r| r.percent >= f64::from(settings.context_percent))
+                // The same policy decision as the context trigger, so a policy's own
+                // threshold holds here too. Asked as of the reading (`now` its time), so its
+                // age does not count, and outside any episode: this replaces the cancelled one.
+                match self.runtime(s.id).await?.and_then(|r| r.context) {
+                    Some(r) => self.lifecycle.handoff(
+                        Some(cancelled.project_id),
+                        &crate::service::lifecycle::HandoffInput::Context(&rules::ContextInput {
+                            enabled: settings.enabled,
+                            on_context: settings.on_context,
+                            threshold: settings.context_percent,
+                            reading: Some((r.percent, r.at)),
+                            now: r.at,
+                            episode_done: false,
+                        }),
+                    ),
+                    None => false,
+                }
             }
             HandoffTrigger::TaskDone => {
                 let mode = self.reset_mode(s.id).await?;
