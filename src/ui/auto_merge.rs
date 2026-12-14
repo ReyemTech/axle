@@ -221,7 +221,10 @@ pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
         return None;
     }
     let (state, _, text) = row_of(Some(a));
-    if text.contains(" is high risk: ") {
+    // A merge run's decision may add why it stops below a PR above this one ("; stops below
+    // PR #9: PR #9 is high risk: …"): that is the higher PR's tier, not this one's.
+    let own = text.split("; stops below PR #").next().unwrap_or_default();
+    if own.contains(" is high risk: ") {
         return Some(MergeRisk::High);
     }
     matches!(state, "merged" | "queued" | "ready" | "would-merge").then_some(MergeRisk::Low)
@@ -413,6 +416,20 @@ mod tests {
             none.clone(),
         );
         assert_eq!(risk_of(&below, "aaaaaaaa1"), Some(MergeRisk::High));
+        // A run that stops below a high-risk PR above this one: this one is low risk.
+        let above = decision(
+            None,
+            "shadow: would merge #9 (up to #9); nothing is sent in shadow; stops below PR \
+             #10: PR #10 is high risk: `Cargo.toml` matches `Cargo.toml`",
+            none.clone(),
+        );
+        assert_eq!(risk_of(&above, "aaaaaaaa1"), Some(MergeRisk::Low));
+        let merge = decision(
+            Some("merge_pr"),
+            "merge PR #9; stops below PR #10: PR #10 is high risk: `a` matches `a`",
+            none.clone(),
+        );
+        assert_eq!(risk_of(&merge, "aaaaaaaa1"), Some(MergeRisk::Low));
         for low in [
             decision(Some("merge_pr"), "merge PR #9", none.clone()),
             decision(
