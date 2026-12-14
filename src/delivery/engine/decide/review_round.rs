@@ -432,10 +432,13 @@ fn first_round(
             kind,
         })
     };
+    // Only a reply since the PR was last marked ready: marking it ready again gives the
+    // reviewer a new chance to review by itself.
     let reply = s
         .conversation
         .comments
         .iter()
+        .filter(|c| s.change.ready_at.is_none_or(|r| c.created_at >= r))
         .filter_map(|c| ctx.reviewer.non_review_reply(c).map(|l| (c.created_at, l)))
         .max_by_key(|(t, _)| *t);
     // Axle's request for an earlier head with the same patch (a pure rebase since) still
@@ -1016,6 +1019,13 @@ pub(crate) mod tests {
         assert_eq!(
             rule(&red, &[], &c, NOW).reason(),
             "CI is failing on head bbbbbbb; no round while it fails"
+        );
+        // A reply from before the PR was marked ready again is stale: the wait counts.
+        let mut again = s.clone();
+        again.change.ready_at = Some(datetime!(2026-12-09 11:55 UTC));
+        assert_eq!(
+            rule(&again, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (10 min left)"
         );
         // Pending CI is not failing.
         let mut pending = s;
