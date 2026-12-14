@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use axle::client::AxlDir;
-use axle::install::codex::{delegation_hooks, multi_agent_status, plan_install, plan_uninstall};
+use axle::install::codex::{
+    delegation_hooks, multi_agent_status, plan_install, plan_launcher, plan_uninstall,
+};
 use axle::install::{EditError, Manifest, Plan, apply, render_diff};
 use time::macros::datetime;
 
