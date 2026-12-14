@@ -52,3 +52,8 @@ history and PR relinking. Keep observations tied to the task and repository
 identity captured at the time. Apply normal scope isolation and purge
 ordering. Keep route access identical to corresponding signed-in UI and v1
 views. Reuse Axle's existing UI components in both themes.
+
+## Delivery health
+
+The follow-up rate (merges reverted or fixed forward within 7 days, per 1,000
+merges) is designed in [Delivery follow-up rate](2026-12-14-delivery-followup-rate-design.md).
