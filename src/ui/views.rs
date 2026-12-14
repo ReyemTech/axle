@@ -22,7 +22,7 @@ use crate::domain::{
 };
 use crate::events::Event;
 use crate::http::AppState;
-use crate::service::delivery::readiness::{MergeReason, Readiness, merge_readiness};
+use crate::service::delivery::readiness::{Blocker, MergeReason, Readiness};
 use crate::service::settings;
 use crate::service::tasks::Progress;
 use crate::store::{Store, StoreError, StoreResult, TaskFilter, TaskOrder};
@@ -554,6 +554,8 @@ pub enum ShipTag {
     /// In PR (or not yet there): waiting for the owner's merge, with what still stands in
     /// the way when GitHub has read the stack (`None`: nothing to judge by).
     NeedsMerge(Option<MergeReason>),
+    /// The latest queue removal still stands at an open PR's current head.
+    RemovedFromQueue(MergeReason),
     /// Still claimed, with an open linked PR: the agent is working through its review.
     AgentWorking,
     WaitingRelease,
@@ -584,11 +586,25 @@ impl ShipTag {
     /// included, and the Reopen rule sends it back to claimed on new unresolved threads (see
     /// `service::delivery::readiness`). A claimed task with an open PR is never Ready.
     pub fn with_readiness(self, stack: &[TaskPr], github: bool, status: TaskStatus) -> Self {
+        self.with_queue_removals(stack, &HashMap::new(), github, status)
+    }
+
+    /// A merge tag judged by GitHub's rows and queue removals still at their current head.
+    pub fn with_queue_removals(
+        self,
+        stack: &[TaskPr],
+        removals: &HashMap<String, crate::service::delivery::readiness::RemovedFromQueue>,
+        github: bool,
+        status: TaskStatus,
+    ) -> Self {
         if !matches!(self, Self::NeedsMerge(_)) || !github || status != TaskStatus::Delivering {
             return self;
         }
-        match merge_readiness(stack) {
+        match crate::service::delivery::readiness::merge_readiness_with_removals(stack, removals) {
             Readiness::Ready => Self::ReadyToMerge,
+            Readiness::NotReady(r) if matches!(r.blocker, Blocker::RemovedFromQueue(_)) => {
+                Self::RemovedFromQueue(r)
+            }
             Readiness::NotReady(r) => Self::NeedsMerge(Some(r)),
             Readiness::Unknown => Self::NeedsMerge(None),
         }
@@ -596,7 +612,10 @@ impl ShipTag {
 
     /// Whether the card waits on the human (its merge).
     pub fn needs_you(&self) -> bool {
-        matches!(self, Self::ReadyToMerge | Self::NeedsMerge(_))
+        matches!(
+            self,
+            Self::ReadyToMerge | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
+        )
     }
 
     /// The column's order: ready first, then a merge with a reason, a plain merge, then by
@@ -605,6 +624,7 @@ impl ShipTag {
         match self {
             Self::ReadyToMerge => 0,
             Self::NeedsMerge(Some(_)) => 1,
+            Self::RemovedFromQueue(_) => 1,
             Self::NeedsMerge(None) => 2,
             Self::AgentWorking => 3,
             Self::WaitingRelease => 4,
@@ -619,6 +639,18 @@ impl ShipTag {
             Self::ReadyToMerge => "Ready to merge".into(),
             Self::NeedsMerge(None) => "needs your merge".into(),
             Self::NeedsMerge(Some(r)) => format!("needs your merge · {}", r.text()),
+            Self::RemovedFromQueue(r) => {
+                let text = r.blocker.text();
+                let suffix = text
+                    .strip_prefix("removed from queue")
+                    .unwrap_or_default()
+                    .trim_start_matches(|c| matches!(c, ':' | ' ' | '·'));
+                if suffix.is_empty() {
+                    "Removed from queue".into()
+                } else {
+                    format!("Removed from queue · {suffix}")
+                }
+            }
             Self::AgentWorking => "PR open · agent working".into(),
             Self::WaitingRelease => "merged · waiting for release".into(),
             Self::WaitingDeploy => "released · waiting for deploy".into(),
@@ -632,6 +664,7 @@ impl ShipTag {
         match self {
             Self::ReadyToMerge => "ready",
             Self::NeedsMerge(_) => "merge",
+            Self::RemovedFromQueue(_) => "removed",
             Self::AgentWorking => "working",
             Self::WaitingRelease => "release",
             Self::WaitingDeploy => "deploy",
@@ -641,24 +674,46 @@ impl ShipTag {
     }
 
     /// The tag's tooltip.
-    pub fn tip(&self) -> &'static str {
+    pub fn tip(&self) -> String {
         match self {
             Self::ReadyToMerge => {
                 "Ready to merge: every open pull request of its stack has CI passing, merges \
                  cleanly, has no change request and is not in the merge queue"
+                    .into()
             }
-            Self::NeedsMerge(None) => "In PR: waiting for you to merge the pull request",
+            Self::NeedsMerge(None) => "In PR: waiting for you to merge the pull request".into(),
             Self::NeedsMerge(Some(_)) => {
                 "In PR: waiting for you to merge the pull request, once what the tag names is \
                  resolved"
+                    .into()
             }
+            Self::RemovedFromQueue(r) => match &r.blocker {
+                Blocker::RemovedFromQueue(removed) => {
+                    let mut details =
+                        vec![format!("Removed from the merge queue at {}", removed.at)];
+                    if let Some(reason) = &removed.reason {
+                        details.push(format!("GitHub reason: {reason}"));
+                    }
+                    if !removed.failed_jobs.is_empty() {
+                        details.push(format!("Failed jobs: {}", removed.failed_jobs.join(", ")));
+                    }
+                    if let Some(test) = &removed.failed_test {
+                        details.push(format!("First failed test/panic: {test}"));
+                    }
+                    if let Some(lower) = removed.failed_lower_pr {
+                        details.push(format!("Lower PR #{lower} failed its merge-group checks"));
+                    }
+                    details.join(". ")
+                }
+                _ => unreachable!(),
+            },
             Self::AgentWorking => {
-                "Its pull request is open and the agent still holds the task (review rounds)"
+                "Its pull request is open and the agent still holds the task (review rounds)".into()
             }
-            Self::WaitingRelease => "Merged: waiting for a release",
-            Self::WaitingDeploy => "Released: waiting for a deploy",
-            Self::Deployed => "Deployed: waiting for the rest of its delivery",
-            Self::Shipping => "In delivery; its project has no delivery stages",
+            Self::WaitingRelease => "Merged: waiting for a release".into(),
+            Self::WaitingDeploy => "Released: waiting for a deploy".into(),
+            Self::Deployed => "Deployed: waiting for the rest of its delivery".into(),
+            Self::Shipping => "In delivery; its project has no delivery stages".into(),
         }
     }
 }
@@ -2069,7 +2124,22 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
         }
     }
     // The frame does not know the viewer's layout: the tag shows only in Shipping.
-    card.ship = ship_tag_one(task, delivery.as_ref(), &stack);
+    let removals = if task.status == TaskStatus::Delivering
+        && delivery.as_ref().is_some_and(|d| d.github_enabled)
+    {
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        super::delivery::queue_removals(&*state.store, &host, &stack).await?
+    } else {
+        HashMap::new()
+    };
+    card.ship = ship_tag_one(task, delivery.as_ref(), &stack).map(|tag| {
+        tag.with_queue_removals(
+            &stack,
+            &removals,
+            delivery.as_ref().is_some_and(|d| d.github_enabled),
+            task.status,
+        )
+    });
     Ok(())
 }
 
@@ -2083,13 +2153,8 @@ fn ship_tag_one(
     stack: &[TaskPr],
 ) -> Option<ShipTag> {
     let enabled = delivery.map_or(&[][..], |d| d.stages.as_slice());
-    let github = delivery.is_some_and(|d| d.github_enabled);
     if task.status == TaskStatus::Delivering {
-        return Some(ShipTag::of(enabled, task.delivery_stage).with_readiness(
-            stack,
-            github,
-            task.status,
-        ));
+        return Some(ShipTag::of(enabled, task.delivery_stage));
     }
     let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
     let open = crate::store::current_pr(stack)
@@ -2131,6 +2196,7 @@ struct StageBoard {
     in_pr_claimed: HashSet<TaskId>,
     /// The projects whose delivery reads GitHub: their merge tags are judged by the PR rows.
     github: HashSet<ProjectId>,
+    engine_host: String,
 }
 
 impl StageBoard {
@@ -2238,6 +2304,7 @@ impl StageBoard {
             tagged,
             in_pr_claimed,
             github,
+            engine_host: crate::delivery::engine::github::github_host(&state.config.github.api_url),
         })
     }
 
@@ -2269,13 +2336,32 @@ impl StageBoard {
         for p in &rows {
             stacks.entry(p.task_id).or_default().push(p.clone());
         }
+        let github_tasks: HashSet<TaskId> = self
+            .tagged
+            .iter()
+            .filter(|(task, _)| self.github.contains(&task.project_id))
+            .map(|(task, _)| task.id)
+            .collect();
+        let removal_rows: Vec<TaskPr> = rows
+            .iter()
+            .filter(|pr| github_tasks.contains(&pr.task_id))
+            .cloned()
+            .collect();
+        let removals = if removal_rows.is_empty() {
+            HashMap::new()
+        } else {
+            super::delivery::queue_removals(&*self.store, &self.engine_host, &removal_rows).await?
+        };
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
-            let tag =
-                tag.clone()
-                    .with_readiness(stack, self.github.contains(&t.project_id), t.status);
+            let tag = tag.clone().with_queue_removals(
+                stack,
+                &removals,
+                self.github.contains(&t.project_id),
+                t.status,
+            );
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
@@ -2929,7 +3015,8 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
 
 #[cfg(test)]
 mod tests {
-    use super::ago;
+    use super::{ShipTag, ago};
+    use crate::service::delivery::readiness::{Blocker, MergeReason, RemovedFromQueue};
     use time::Duration;
     use time::macros::datetime;
 
@@ -2942,5 +3029,20 @@ mod tests {
         assert_eq!(ago(now, now - Duration::hours(3)), "3h ago");
         assert_eq!(ago(now, now - Duration::days(2)), "2d ago");
         assert_eq!(ago(now, now + Duration::seconds(5)), "0s ago");
+    }
+
+    #[test]
+    fn a_queue_removal_without_details_has_no_trailing_separator() {
+        let tag = ShipTag::RemovedFromQueue(MergeReason {
+            blocker: Blocker::RemovedFromQueue(RemovedFromQueue {
+                reason: None,
+                at: datetime!(2026-11-27 9:00 UTC),
+                failed_jobs: Vec::new(),
+                failed_test: None,
+                failed_lower_pr: None,
+            }),
+            other_pr: None,
+        });
+        assert_eq!(tag.text(), "Removed from queue");
     }
 }

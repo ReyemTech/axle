@@ -1661,6 +1661,7 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
    (the stage columns say the stage in their head). */
 :is(.chip, .key-tag):is([data-chip="ship-working"], [data-chip="ship-release"], [data-chip="ship-deploy"], [data-chip="ship-deployed"], [data-chip="ship-shipping"]) { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
 :is(.chip, .key-tag)[data-chip="ship-ready"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+:is(.chip, .key-tag)[data-chip="ship-removed"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .ship-tag { display: none; }
 .column[data-shipping] .ship-tag { display: revert; }
 .column[data-shipping] .waiting-for { display: none; }
