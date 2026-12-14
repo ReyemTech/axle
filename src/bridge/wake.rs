@@ -331,7 +331,8 @@ pub(crate) enum PendingMail {
 /// Asks the server whether mail since `r` would wake `session` and, if so, queues one mail
 /// wake. With `covering` (the mail wakes the stream handed over before its first position)
 /// it first waits for them: once one reached the harness the session reads its whole inbox,
-/// so only mail since that delivery is asked about; failed or cancelled ones leave the
+/// so only mail since the server made that wake is asked about; failed or cancelled ones
+/// leave the
 /// whole question to the server. Held
 /// mail and failed requests are asked about again every heartbeat interval, until an answer settles it, a newer reconcile for the session takes over, or a switch
 /// starts (the next process reconciles itself). A missing endpoint (an older server) is
@@ -373,13 +374,23 @@ fn spawn_reconcile(
                     busy.reconcile_settled(session, generation);
                     return;
                 }
-                if let Some(at) = covering
+                // Asked from when the server made the earliest delivered wake (its id's
+                // UUIDv7 time, by the server's clock), never from this machine's clock or
+                // from when its result was reported: both can be later than the delivery,
+                // and mail between the two would go unannounced. The wake was made before it
+                // was delivered, so this never skips mail sent after the delivery; mail in
+                // between is asked about again, and is not counted once read.
+                let made: Option<Vec<u64>> = covering
                     .iter()
                     .flatten()
-                    .filter_map(|id| lanes.pending.sent_at(id))
-                    .min()
-                {
-                    after = super::reexec::id_at(at);
+                    .filter(|id| lanes.pending.delivered(id) == Some(true))
+                    .map(|id| wake_made_ms(id))
+                    .collect();
+                if let Some(at) = made.and_then(|made| made.into_iter().min()) {
+                    let at = super::reexec::id_at(at);
+                    if at > after {
+                        after = at;
+                    }
                 }
             }
         }
@@ -442,6 +453,15 @@ fn spawn_reconcile(
             tokio::time::sleep(bridge.inner.config.heartbeat).await;
         }
     });
+}
+
+/// When the server made wake `id` (Unix ms, the server's clock): the UUIDv7 time of a
+/// `wake-<uuid>` id. `None` for an id of another shape, which then narrows nothing.
+fn wake_made_ms(id: &str) -> Option<u64> {
+    let uuid: uuid::Uuid = id.strip_prefix("wake-")?.parse().ok()?;
+    let (secs, nanos) = uuid.get_timestamp()?.to_unix();
+    secs.checked_mul(1000)?
+        .checked_add(u64::from(nanos / 1_000_000))
 }
 
 fn default_wake_trigger() -> WakeTrigger {
@@ -750,8 +770,6 @@ struct PendingState {
     settled_cleanup: CancelledIds,
     /// Recent wakes whose delivery reached the harness (`sent`).
     sent: CancelledIds,
-    /// When each wake in `sent` reached the harness (Unix ms, this machine's clock).
-    sent_ms: std::collections::HashMap<String, u64>,
     /// The last reconcile notice queued: while it waits, a later reconcile adopts it
     /// instead of queuing another, so a session has at most one outstanding.
     notice: Option<String>,
@@ -875,24 +893,11 @@ impl Pending {
 
     /// Records that wake `id` reached the harness; before [`Pending::finish`].
     fn mark_sent(&self, id: &str) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let mut state = self.state.lock().expect("pending lock");
-        state.sent.insert(id.to_string());
-        state.sent_ms.insert(id.to_string(), now);
-        let PendingState { sent, sent_ms, .. } = &mut *state;
-        sent_ms.retain(|id, _| sent.ids.contains(id));
-    }
-
-    /// When wake `id` reached the harness, if it did recently.
-    fn sent_at(&self, id: &str) -> Option<u64> {
         self.state
             .lock()
             .expect("pending lock")
-            .sent_ms
-            .get(id)
-            .copied()
+            .sent
+            .insert(id.to_string());
     }
 
     /// The reconcile notice still queued or being delivered, if any.

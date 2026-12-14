@@ -1729,7 +1729,8 @@ store_matrix!(
                 trigger: WakeTrigger::DirectMessage,
                 text: "mail wake".into(),
                 steer_ok: false,
-                id: Some("wake-mail".into()),
+                // A server-made id, whose UUIDv7 time (after the mail) the reconcile asks from.
+                id: Some(format!("wake-{}", uuid::Uuid::now_v7())),
             })
             .await
             .unwrap();
@@ -2217,21 +2218,44 @@ async fn reconnects_while_the_harness_is_busy_give_one_notice() {
     assert_eq!(pokes.len(), 1, "one notice for the same mail: {pokes:?}");
 }
 
-// A mail wake that reached the harness before the first `Cursor` covers the mail sent
-// until then, not what comes after: the reconcile still asks, from when it was delivered
-// (not from 10 minutes before the old position).
-#[tokio::test]
-async fn a_delivered_mail_wake_narrows_the_reconcile_to_after_its_delivery() {
+/// The UUIDv7 time of `id` (Unix ms).
+fn uuid_ms(id: &uuid::Uuid) -> u64 {
+    let (secs, nanos) = id.get_timestamp().unwrap().to_unix();
+    secs * 1000 + u64::from(nanos / 1_000_000)
+}
+
+/// A server whose stream hands over one mail wake (id `wake-<UUIDv7 at made_ms>`, the
+/// server's clock) before its first `Cursor` (at `cursor_ms`). `/v1/wake/result` takes
+/// `result_delay`; `/v1/wake/pending` records each `after` and answers one waking message
+/// when `after` is older than the mail (at `mail_ms`, server Unix ms; with
+/// `mail_during_result`, set to just after the result request arrives instead).
+struct CoveringWake {
+    server: String,
+    afters: Arc<Mutex<Vec<String>>>,
+}
+
+async fn covering_wake_server(
+    session: axle::domain::SessionId,
+    made_ms: u64,
+    cursor_ms: u64,
+    result_delay: Duration,
+    mail_ms: Option<u64>,
+    mail_during_result: bool,
+) -> CoveringWake {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     let afters: Arc<Mutex<Vec<String>>> = Arc::default();
-    let seen = afters.clone();
-    let session = axle::domain::SessionId::new();
+    let mail = Arc::new(Mutex::new(mail_ms));
+    let wake_id = format!(
+        "wake-{}",
+        uuid::Builder::from_unix_timestamp_millis(made_ms, &[7; 10]).into_uuid()
+    );
     let wake = serde_json::json!({
         "session": session, "task": null, "trigger": "direct_message",
-        "text": "mail wake", "steer_ok": false, "id": "wake-mail",
+        "text": "mail wake", "steer_ok": false, "id": wake_id,
     })
     .to_string();
+    let (seen, asked_mail, result_mail) = (afters.clone(), mail.clone(), mail.clone());
     let app = axum::Router::new()
         .route(
             "/v1/events",
@@ -2243,10 +2267,10 @@ async fn a_delivered_mail_wake_narrows_the_reconcile_to_after_its_delivery() {
                             "event: WakeRequested\ndata: {wake}\n\n"
                         ))
                     });
-                    let rest = futures_util::stream::unfold(0u32, |n| async move {
+                    let rest = futures_util::stream::unfold(0u32, move |n| async move {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         let line = if n == 0 {
-                            "event: Cursor\ndata: {\"at\": 1700000000000}\n\n".to_string()
+                            format!("event: Cursor\ndata: {{\"at\": {cursor_ms}}}\n\n")
                         } else {
                             ": keep-alive\n\n".to_string()
                         };
@@ -2262,41 +2286,148 @@ async fn a_delivered_mail_wake_narrows_the_reconcile_to_after_its_delivery() {
         .route(
             "/v1/wake/pending",
             post(move |axum::Json(body): axum::Json<Value>| {
-                let seen = seen.clone();
+                let (seen, mail) = (seen.clone(), asked_mail.clone());
                 async move {
-                    seen.lock()
-                        .unwrap()
-                        .push(body["after"].as_str().unwrap_or_default().to_string());
+                    let after = body["after"].as_str().unwrap_or_default().to_string();
+                    let after_ms = after.parse::<uuid::Uuid>().map(|u| uuid_ms(&u)).ok();
+                    seen.lock().unwrap().push(after);
+                    let newer = matches!(
+                        (after_ms, *mail.lock().unwrap()),
+                        (Some(a), Some(m)) if a < m
+                    );
                     (
                         [("content-type", "application/json")],
-                        r#"{"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": null}"#,
+                        if newer {
+                            r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#
+                        } else {
+                            r#"{"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": null}"#
+                        },
                     )
                 }
             }),
         )
-        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+        .route(
+            "/v1/wake/result",
+            post(move || {
+                let mail = result_mail.clone();
+                async move {
+                    if mail_during_result {
+                        // Mail sent after the harness had the wake, while its result is
+                        // still being reported.
+                        *mail.lock().unwrap() = Some(unix_ms_now() + 20);
+                    }
+                    tokio::time::sleep(result_delay).await;
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(axum::serve(listener, app).into_future());
-    let mut cfg = wake_config(&server, "tok-1");
+    CoveringWake { server, afters }
+}
+
+// A mail wake that reached the harness before the first `Cursor` covers the mail sent
+// until then, not what comes after: the reconcile still asks, from when the server made
+// that wake (not from 10 minutes before the old position).
+#[tokio::test]
+async fn a_delivered_mail_wake_narrows_the_reconcile_to_after_its_delivery() {
+    let session = axle::domain::SessionId::new();
+    let started = unix_ms_now();
+    let made = started + 1_000;
+    let fake = covering_wake_server(session, made, started, Duration::ZERO, None, false).await;
+    let mut cfg = wake_config(&fake.server, "tok-1");
     cfg.heartbeat = Duration::from_millis(20);
     cfg.session_id = session;
-    let started = unix_ms_now();
     let bridge = resumed_at(cfg, started);
     let adapter = recording();
     let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
     wait_for("the reconcile's question", || {
-        !afters.lock().unwrap().is_empty()
+        !fake.afters.lock().unwrap().is_empty()
     })
     .await;
     looped.abort();
     assert_eq!(*adapter.pokes.lock().unwrap(), ["mail wake".to_string()]);
-    let after: uuid::Uuid = afters.lock().unwrap()[0].parse().unwrap();
-    let (secs, nanos) = after.get_timestamp().unwrap().to_unix();
-    let ms = secs * 1000 + u64::from(nanos / 1_000_000);
+    let after: uuid::Uuid = fake.afters.lock().unwrap()[0].parse().unwrap();
+    assert_eq!(
+        uuid_ms(&after),
+        made,
+        "asked from when the server made the wake"
+    );
+}
+
+// A bridge whose clock runs an hour ahead of the server's: the reconcile after a covering
+// wake still asks from the server's time, so mail sent after the delivery is announced.
+#[tokio::test]
+async fn a_bridge_clock_ahead_of_the_server_still_recovers_mail_after_the_delivery() {
+    let session = axle::domain::SessionId::new();
+    let server_now = unix_ms_now() - 3_600_000;
+    let fake = covering_wake_server(
+        session,
+        server_now,
+        server_now,
+        Duration::ZERO,
+        Some(server_now + 1_000),
+        false,
+    )
+    .await;
+    let mut cfg = wake_config(&fake.server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    cfg.session_id = session;
+    let bridge = resumed_at(cfg, server_now);
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the reconcile notice", || {
+        adapter.pokes.lock().unwrap().len() >= 2
+    })
+    .await;
+    looped.abort();
+    let after: uuid::Uuid = fake.afters.lock().unwrap()[0].parse().unwrap();
     assert!(
-        (started..=unix_ms_now()).contains(&ms),
-        "asked from the delivery ({ms}), not before the session started ({started})"
+        uuid_ms(&after) <= server_now,
+        "asked from the server's clock ({}), not the bridge's",
+        uuid_ms(&after)
+    );
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes[0], "mail wake");
+    assert!(
+        pokes[1].contains("unread"),
+        "the mail is announced: {pokes:?}"
+    );
+}
+
+// A result report that takes a while: mail sent after the harness had the wake but before
+// the report finished is still announced, as the reconcile does not ask from the end of
+// the report.
+#[tokio::test]
+async fn a_slow_wake_result_does_not_hide_mail_sent_during_it() {
+    let session = axle::domain::SessionId::new();
+    let started = unix_ms_now();
+    let fake = covering_wake_server(
+        session,
+        started,
+        started,
+        Duration::from_millis(600),
+        None,
+        true,
+    )
+    .await;
+    let mut cfg = wake_config(&fake.server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    cfg.session_id = session;
+    let bridge = resumed_at(cfg, started);
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the reconcile notice", || {
+        adapter.pokes.lock().unwrap().len() >= 2
+    })
+    .await;
+    looped.abort();
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes[0], "mail wake");
+    assert!(
+        pokes[1].contains("unread"),
+        "the mail is announced: {pokes:?}"
     );
 }
 
