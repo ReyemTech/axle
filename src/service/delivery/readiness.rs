@@ -17,10 +17,48 @@
 
 use crate::domain::{CiState, PrState, ReviewState, TaskPr};
 
+/// A current-head queue removal, with the diagnostics the observer read for its failure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RemovedFromQueue {
+    pub reason: Option<String>,
+    pub at: time::OffsetDateTime,
+    pub failed_jobs: Vec<String>,
+    pub failed_test: Option<String>,
+    pub failed_lower_pr: Option<i64>,
+}
+
+/// Whether the snapshot's latest queue removal still describes the PR's current head. The
+/// observer clears `removed` when a PR rejoins the queue; the head check clears it on push.
+pub fn current_queue_removal(
+    pr_head: &str,
+    snapshot_head: &str,
+    queued: bool,
+    removed: Option<&crate::delivery::engine::merge_queue::QueueRemoval>,
+    failed_lower_pr: Option<i64>,
+) -> Option<RemovedFromQueue> {
+    if queued || !pr_head.eq_ignore_ascii_case(snapshot_head) {
+        return None;
+    }
+    let removed = removed?;
+    let removed_head = removed.head_sha.as_deref()?;
+    if !removed_head.eq_ignore_ascii_case(pr_head) {
+        return None;
+    }
+    Some(RemovedFromQueue {
+        reason: removed.reason.clone(),
+        at: removed.at,
+        failed_jobs: removed.failed_jobs.clone(),
+        failed_test: removed.failed_test.clone(),
+        failed_lower_pr,
+    })
+}
+
 /// Why an open PR is not ready to merge. The order is importance: the most important reason
 /// across a stack's PRs is the one the card names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Blocker {
+    /// The latest queue event removed this PR at its current head, and it has not rejoined.
+    RemovedFromQueue(RemovedFromQueue),
     /// In its base branch's merge queue, at this position (1 is next).
     InMergeQueue(i64),
     /// A draft cannot merge.
@@ -45,6 +83,20 @@ pub enum Blocker {
 impl Blocker {
     pub fn text(&self) -> String {
         match self {
+            Self::RemovedFromQueue(removed) => {
+                if let Some(lower) = removed.failed_lower_pr {
+                    format!("removed from queue · below it, #{lower} failed")
+                } else if !removed.failed_jobs.is_empty() {
+                    format!(
+                        "removed from queue · failed checks: {}",
+                        removed.failed_jobs.join(", ")
+                    )
+                } else if let Some(reason) = &removed.reason {
+                    format!("removed from queue: {reason}")
+                } else {
+                    "removed from queue".into()
+                }
+            }
             Self::InMergeQueue(n) => format!("in merge queue #{n}"),
             Self::Draft => "draft".into(),
             Self::Conflicts => "conflicts".into(),
@@ -117,9 +169,11 @@ fn review_on_head(pr: &TaskPr) -> bool {
 
 /// The most important reason open PR `pr` cannot merge yet; `Err(())` when its merge state
 /// is not known (not read, or GitHub still computing it) and nothing else stands.
-fn blocker(pr: &TaskPr) -> Result<Option<Blocker>, ()> {
+fn blocker(pr: &TaskPr, removed: Option<&RemovedFromQueue>) -> Result<Option<Blocker>, ()> {
     let word = pr.mergeable.as_deref();
-    let found = if let Some(q) = &pr.merge_queue {
+    let found = if let Some(removed) = removed {
+        Some(Blocker::RemovedFromQueue(removed.clone()))
+    } else if let Some(q) = &pr.merge_queue {
         Some(Blocker::InMergeQueue(q.position))
     } else if word == Some("draft") {
         Some(Blocker::Draft)
@@ -159,6 +213,16 @@ fn blocker(pr: &TaskPr) -> Result<Option<Blocker>, ()> {
 /// Whether the PR stack `stack` (a task's `task_prs` rows, in stack order) is ready for the
 /// owner's merge (see `Readiness`).
 pub fn merge_readiness(stack: &[TaskPr]) -> Readiness {
+    merge_readiness_with_removals(stack, &std::collections::HashMap::new())
+}
+
+/// As `merge_readiness`, with queue removals that still match each PR's current head. A
+/// removal is supplied by the UI only when the stored observer snapshot says it is the
+/// latest queue event and the PR is not queued again.
+pub fn merge_readiness_with_removals(
+    stack: &[TaskPr],
+    removals: &std::collections::HashMap<String, RemovedFromQueue>,
+) -> Readiness {
     let open = |p: &&TaskPr| p.state == PrState::Open && p.merged_at.is_none();
     let current = crate::store::current_pr(stack).map(|p| p.url.as_str());
     let mut unknown = false;
@@ -166,11 +230,22 @@ pub fn merge_readiness(stack: &[TaskPr]) -> Readiness {
     let mut any = false;
     for pr in stack.iter().filter(open) {
         any = true;
+        let removal = removals.get(&pr.url);
+        if let Some(removed) = removal {
+            let reason = MergeReason {
+                blocker: Blocker::RemovedFromQueue(removed.clone()),
+                other_pr: pr.number.filter(|_| Some(pr.url.as_str()) != current),
+            };
+            if worst.as_ref().is_none_or(|w| reason.blocker < w.blocker) {
+                worst = Some(reason);
+            }
+            continue;
+        }
         if pr.checked_at.is_none() {
             unknown = true;
             continue;
         }
-        match blocker(pr) {
+        match blocker(pr, None) {
             Ok(Some(b)) => {
                 if worst.as_ref().is_none_or(|w| b < w.blocker) {
                     worst = Some(MergeReason {
@@ -379,5 +454,63 @@ pub(crate) mod tests {
         merged.state = PrState::Merged;
         merged.mergeable = Some("dirty".into());
         assert_eq!(merge_readiness(&[merged, ready_pr(8)]), Readiness::Ready);
+    }
+
+    #[test]
+    fn a_current_queue_removal_outranks_ready_and_queued() {
+        let removed = RemovedFromQueue {
+            reason: Some("failing checks".into()),
+            at: datetime!(2026-12-09 12:30 UTC),
+            failed_jobs: vec!["lint".into()],
+            failed_test: Some("tests::broken".into()),
+            failed_lower_pr: Some(8),
+        };
+        let removals = std::collections::HashMap::from([(ready_pr(7).url.clone(), removed)]);
+        assert!(matches!(
+            merge_readiness_with_removals(&[ready_pr(7)], &removals),
+            Readiness::NotReady(MergeReason {
+                blocker: Blocker::RemovedFromQueue(_),
+                other_pr: None,
+            })
+        ));
+
+        let mut queued = ready_pr(7);
+        queued.merge_queue = Some(crate::domain::PrQueue {
+            state: "queued".into(),
+            position: 1,
+        });
+        assert_eq!(
+            reason(merge_readiness_with_removals(&[queued], &removals)),
+            "removed from queue · below it, #8 failed"
+        );
+    }
+
+    #[test]
+    fn a_push_or_requeue_clears_the_removed_queue_blocker() {
+        use crate::delivery::engine::merge_queue::QueueRemoval;
+
+        let removal = QueueRemoval {
+            id: "RFMQ_1".into(),
+            at: datetime!(2026-12-09 12:30 UTC),
+            reason: Some("failing checks".into()),
+            head_sha: Some("aaaaaaaa1".into()),
+            failed_jobs: vec!["lint".into()],
+            failed_test: Some("tests::broken".into()),
+        };
+        assert!(
+            current_queue_removal("aaaaaaaa1", "aaaaaaaa1", false, Some(&removal), None).is_some()
+        );
+        assert!(
+            current_queue_removal("bbbbbbbb2", "bbbbbbbb2", false, Some(&removal), None).is_none()
+        );
+        assert!(
+            current_queue_removal("aaaaaaaa1", "aaaaaaaa1", true, Some(&removal), None).is_none()
+        );
+        let mut missing_head = removal;
+        missing_head.head_sha = None;
+        assert!(
+            current_queue_removal("aaaaaaaa1", "aaaaaaaa1", false, Some(&missing_head), None,)
+                .is_none()
+        );
     }
 }

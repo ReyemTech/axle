@@ -823,6 +823,7 @@ mod shipping {
         for tag in [
             "Ready to merge",
             "needs your merge",
+            "Removed from queue",
             "PR open · agent working",
             "merged · waiting for release",
             "released · waiting for deploy",
@@ -924,6 +925,154 @@ mod shipping {
         assert_eq!(
             select_texts(&card, "[data-chip=ship-ready]"),
             ["Ready to merge"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_current_queue_removal_shows_diagnostics_and_stacked_attribution() {
+        use axle::delivery::engine::model::PrSnapshot as EngineSnapshot;
+        use axle::domain::{CiState, ReviewState};
+        use axle::store::{
+            ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey, SnapshotWrite,
+        };
+
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = app.task(&web, "removed from queue", None).await;
+        app.claim(&web, task.id).await;
+        for n in [80, 81] {
+            app.state
+                .delivery
+                .link_pr(Caller::Agent(&web), task.id, &pr(n))
+                .await
+                .unwrap();
+            app.clock.advance(time::Duration::minutes(1));
+        }
+        app.state
+            .tasks
+            .complete(
+                &web,
+                task.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        for n in [80, 81] {
+            read_pr(
+                &app,
+                task.id,
+                n,
+                "clean",
+                CiState::Passing,
+                ReviewState::Approved,
+            )
+            .await;
+        }
+
+        let at = axle::clock::Clock::now(&*app.clock);
+        let at_text = at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let snapshot: EngineSnapshot = serde_json::from_value(serde_json::json!({
+            "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+            "change": {
+                "number": 81, "state": "open", "draft": false, "title": "t",
+                "author": {"login": "octo", "bot": false},
+                "source_branch": "feat/81", "target_branch": "main", "default_branch": "main",
+                "head_sha": "0000081", "base_sha": "base", "mergeable": true,
+                "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+                "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+                "merged_at": null, "merge_method": null
+            },
+            "checks": {"rollup": "passing", "complete": true, "items": []},
+            "reviews": {"items": []},
+            "threads": {"items": [], "complete": true},
+            "conversation": {"comments": [], "complete": true},
+            "taken_at": at_text,
+            "observed_with": "env:AXL_GITHUB_TOKEN",
+            "merge_queue": {
+                "entry": null,
+                "removed": {
+                    "id": "RFMQ_81", "at": at_text, "reason": "merge group checks failed",
+                    "head_sha": "0000081", "failed_jobs": ["lint", "build-tests"],
+                    "failed_test": "tests::queue_failure"
+                }
+            }
+        }))
+        .unwrap();
+        let key = snapshot.key();
+        let snapshot_json = snapshot.to_json();
+        app.state
+            .store
+            .upsert_pr_snapshot(&SnapshotWrite {
+                key: &key,
+                head_sha: "0000081",
+                base_sha: "base",
+                state: "open",
+                draft: false,
+                ci: "passing",
+                merge_state: "clean",
+                patch_hash: None,
+                snapshot: &snapshot_json,
+                credential: "env:AXL_GITHUB_TOKEN",
+                taken_at: at,
+            })
+            .await
+            .unwrap();
+        let detail = serde_json::json!({
+            "reason": "merge group checks failed", "at": at_text,
+            "failed_lower_pr": 80, "failed_jobs": ["lint", "build-tests"],
+            "failed_test": "tests::queue_failure"
+        });
+        let action_key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 81,
+        };
+        app.state
+            .store
+            .record_engine_action(&EngineActionWrite {
+                key: &action_key,
+                head_sha: "0000081",
+                rule: "dequeue_note",
+                task_id: Some(task.id.as_uuid()),
+                decision: DecisionKind::Action,
+                action_kind: Some("note_dequeued"),
+                idempotency_key: Some("dequeue_note:github.com/acme/web#81@RFMQ_81"),
+                reason: "PR was removed from merge queue",
+                mode: ActionMode::Live,
+                outcome: ActionOutcome::Done,
+                error_class: None,
+                credential: None,
+                detail: &detail,
+                now: at,
+            })
+            .await
+            .unwrap();
+
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} [data-chip=ship-removed]")),
+            ["Removed from queue · below it, #80 failed"]
+        );
+        let tip = page.attrs(&format!("{SHIPPING} [data-chip=ship-removed]"), "title");
+        assert_eq!(tip.len(), 1);
+        assert!(tip[0].contains("GitHub reason: merge group checks failed"));
+        assert!(tip[0].contains("Failed jobs: lint, build-tests"));
+        assert!(tip[0].contains("First failed test/panic: tests::queue_failure"));
+
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert_eq!(
+            select_texts(&card, "[data-chip=ship-removed]"),
+            ["Removed from queue · below it, #80 failed"]
         );
     }
 
