@@ -7,6 +7,35 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/ReyemTech/axle/compare/v0.2.3...v0.2.4) - 2026-12-13
+
+### Added
+
+- HivePipe palette tokens, Manrope headings, DESIGN.md and PRODUCT.md
+- brand assets, favicon, web app manifest and the Axle logo
+
+### Other
+
+- Merge pull request #380 from ReyemTech/feat/axl-ab21432c-brand-palette
+- Merge pull request #379 from ReyemTech/feat/axl-94107d9a-brand-assets
+- Merge pull request #382 from ReyemTech/perf/axl-a1e6b24a-autonomy-snapshot
+- retake the screenshots and social preview with the HivePipe UI
+- HivePipe Axle logo and Reyem Tech endorsement in the README
+- serve the newer stored autonomy snapshot when a publish is rejected
+- announce a worker's first autonomy publish when it differs from the stored one
+- reread the stored autonomy snapshot when another process announces one
+- announce a changed autonomy snapshot so open pages re-read it
+- recheck owner actions after reading the stored autonomy snapshot
+- serve autonomy status from a published snapshot
+- scope a single project's autonomy evaluation to its own reads
+- explain why a skipped busy beat cannot miss a reservation
+- batch autonomy status across projects; single-flight UI snapshot
+- forget a heartbeat's cached report when a step fails
+- mark a wake delivered when a heartbeat's turn time clears it
+- retry a heartbeat's report after a failed handoff step
+- keep a heartbeat's newer turn time on Postgres
+- trim per-heartbeat store calls on Postgres
+
 ## [0.2.3](https://github.com/ReyemTech/axle/compare/v0.2.2...v0.2.3) - 2026-12-13
 
 ### Added
