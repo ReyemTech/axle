@@ -537,18 +537,18 @@ The lock alone cannot tell a first attempt's clean start from a takeover: Postgr
 just ended a live leader's session (a terminated backend, a server restart) while that
 leader still runs its loops for the rest of its window. So the leader also keeps a durable
 heartbeat, one unscoped row for the whole database (`leader_heartbeat`: the holder's random
-id and a time from its `Clock`). It stamps the row when it wins the lock, before work can
-start (`Store::write_leader_heartbeat`), and every session probe is that row's upsert on the
-lock session itself, stamped with the instant the term's window is measured from. So a term
-renews only when its stamp is stored, the stored time is never older than the term it could
+id and a time from its `Clock`). It stamps the row on the lock session itself: once when it
+wins the lock, before work can start, and as every session probe, each time with the instant
+the term's window is measured from. So a term starts or renews only when its stamp is stored
+(a lost session fails the stamp), the stored time is never older than the term it could
 still be running, and the probe stays one query per poll. A replica that wins the lock on
 its first attempt reads the row (`Store::leader_heartbeat`) before stamping its own: younger
 than 12 seconds, it waits until that window has passed, never less than 5 seconds
 (`service::leader::startup_grace`); missing or older, it starts after 5 seconds. A failed
-read waits the full takeover grace; a failed stamp ends the term like a failed probe. The
-age compares two replicas' clocks, so it assumes they are synchronised; a stamp ahead of the
-reader's clock waits the whole window. A network partition keeps the lock held until Postgres notices the dead connection, longer
-than that window.
+read waits the full takeover grace. The age compares two replicas' clocks, so it assumes
+they are synchronised; a stamp ahead of the reader's clock waits the whole window. A network
+partition keeps the lock held until Postgres notices the dead connection, longer than that
+window.
 
 Bridge heartbeats are the busiest request on a Postgres server (every live session, every
 30 seconds), so on Postgres the heartbeat path is trimmed (`ServerConfig::trims_heartbeats`);

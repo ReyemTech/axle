@@ -196,9 +196,13 @@ impl LeaderLease {
         } else {
             TAKEOVER_GRACE
         };
-        // Stamped before work can start, so a replica booting after this one's session ends
-        // waits out this term's window too.
-        self.beat(beat_at, Instant::now() + IO_TIMEOUT).await?;
+        // Stamped on the lock session before work can start: if the session is lost first,
+        // the stamp fails and the term never starts; once stored, a replica booting after
+        // this session ends waits out this term's window too.
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        connection
+            .beat_before(Instant::now() + IO_TIMEOUT, &self.holder, beat_at)
+            .await?;
         tokio::select! {
             biased;
             result = monitor(&mut connection, acquired_at, self) => result,
@@ -208,29 +212,6 @@ impl LeaderLease {
                 eprintln!("axl: acquired background leadership");
                 work().await;
             } => Ok(()),
-        }
-    }
-
-    /// Records, once per term before work can start, that this replica holds the lock and
-    /// may lead until one [`LEADER_WINDOW`] after `beat_at`, giving up at `deadline`. (Each
-    /// later probe stamps it on the lock session, see [`monitor`].) A failed or late write
-    /// ends the session: a term never starts unless its heartbeat is stored, or a replica
-    /// booting after this session ends could read an older stamp and start early.
-    async fn beat(&self, beat_at: OffsetDateTime, deadline: Instant) -> sqlx::Result<()> {
-        let failed = |why: String| {
-            sqlx::Error::Io(std::io::Error::other(format!(
-                "writing the leader heartbeat: {why}"
-            )))
-        };
-        match tokio::time::timeout_at(
-            deadline,
-            self.store.write_leader_heartbeat(&self.holder, beat_at),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(failed(e.to_string())),
-            Err(_) => Err(failed("timed out".into())),
         }
     }
 

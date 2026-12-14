@@ -362,24 +362,33 @@ mod postgres {
     #[tokio::test]
     async fn a_term_never_starts_without_its_heartbeat_stored() {
         let (store, schema) = common::pg_store().await;
-        let url = url_of(&schema);
+        let Backend::Postgres(urls) = schema.backend_as(common::APP_ROLE) else {
+            unreachable!();
+        };
+        let admin = schema.admin_pool().await;
+        // The replica can read the heartbeat but not stamp it on its lock session.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "REVOKE INSERT, UPDATE ON leader_heartbeat FROM {}",
+            common::APP_ROLE
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         let outcome = common::catch_body(async move {
-            let store = common::pausing_store::PausingStore::new(store);
             let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
-            // The stamp written on winning the lock fails: the session ends before work
-            // starts, and the next attempt is a takeover, not a fresh start.
-            store.fail_once("write_leader_heartbeat");
-            let replica = state_with_clock(store.clone(), &url, None, clock);
+            let replica = state_with_clock(store.clone(), &urls.url, None, clock);
             let task = replica.spawn_leader_tasks();
             tokio::time::sleep(STARTUP_GRACE + Duration::from_secs(3)).await;
-            assert!(store.calls("write_leader_heartbeat") >= 1);
+            assert!(replica.leader.queries() >= 1, "the replica tried the lock");
             assert!(
                 !replica.leader.is_leader(),
                 "led without a stored heartbeat"
             );
+            assert_eq!(store.leader_heartbeat().await.unwrap(), None);
             stop(&replica, task).await;
         })
         .await;
+        admin.close().await;
         schema.drop().await;
         common::resume(outcome);
     }
