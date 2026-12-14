@@ -68,7 +68,7 @@ pub enum BuildError {
     /// An MCP tool named like a core tool or another extension tool.
     #[error("MCP tool {name:?} is already served")]
     ToolConflict { name: String },
-    /// An MCP tool whose input schema is not a JSON object.
+    /// An MCP tool whose input schema does not describe an object (`"type": "object"`).
     #[error("MCP tool {name:?}: the input schema must be a JSON object")]
     InvalidToolSchema { name: String },
     /// A delivery engine registration the registry refused: a duplicate rule id, a
@@ -408,7 +408,7 @@ impl ServerBuilder {
                     name: tool.name.clone(),
                 });
             }
-            if !tool.input_schema.is_object() {
+            if tool.input_schema.get("type").and_then(|t| t.as_str()) != Some("object") {
                 return Err(BuildError::InvalidToolSchema {
                     name: tool.name.clone(),
                 });

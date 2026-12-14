@@ -26,7 +26,7 @@ pub struct ExtTool {
     /// Prefix it with your product (`acme_report`); the prefix is advice, not enforced.
     pub name: String,
     pub description: String,
-    /// The JSON Schema of the arguments object (`{"type": "object", ...}`). The server
+    /// The JSON Schema of the arguments object: a JSON object with `"type": "object"`. The server
     /// does not validate arguments against it: the handler does.
     pub input_schema: Value,
     pub handler: Arc<dyn ToolHandler>,

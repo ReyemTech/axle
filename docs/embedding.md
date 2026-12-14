@@ -288,7 +288,7 @@ let server = builder.with_mcp_tools(tools).build()?;
 - **Names.** Lowercase letters, digits, `-` or `_`. A name a core tool or another extension
   tool already has fails `build()` (`BuildError::ToolConflict`). Prefix yours with your
   product (`acme_…`); the prefix is advice, not enforced.
-- **Arguments.** `input_schema` must be a JSON object schema
+- **Arguments.** `input_schema` must be a JSON object with `"type": "object"`
   (`BuildError::InvalidToolSchema` otherwise). The server passes the arguments object as
   sent; validate it in the handler.
 - **Output.** `ToolOutput::json` (one text block of JSON, as the core tools answer),

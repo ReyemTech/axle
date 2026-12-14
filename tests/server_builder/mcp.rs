@@ -375,6 +375,28 @@ async fn conflicting_or_malformed_tools_fail_build() {
                 name: "acme_list".into(),
             },
         ),
+        (
+            ToolSet::new().with(ExtTool::new(
+                "acme_array",
+                "an array",
+                json!({"type": "array"}),
+                Arc::new(Whoami),
+            )),
+            BuildError::InvalidToolSchema {
+                name: "acme_array".into(),
+            },
+        ),
+        (
+            ToolSet::new().with(ExtTool::new(
+                "acme_any",
+                "anything",
+                json!({}),
+                Arc::new(Whoami),
+            )),
+            BuildError::InvalidToolSchema {
+                name: "acme_any".into(),
+            },
+        ),
     ];
     for (set, want) in cases {
         let got = builder().await.with_mcp_tools(set).build().err();
