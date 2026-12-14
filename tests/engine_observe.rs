@@ -1139,14 +1139,14 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     let delivery = DeliveryService::new(store.clone(), Arc::new(TestClock::new(T0)));
     let clock = Arc::new(TestClock::new(T0));
     let owner = IdentityService::resolve(
-        &**store,
+        &*store,
         &*clock,
         IdentityInput {
             project_key: Some("github.com/Acme/Web".into()),
             host: "mac".into(),
             harness: "claude-code".into(),
             session: SessionId::new(),
-            token: common::token(&**store).await,
+            token: common::token(&*store).await,
             folder: None,
         },
     )
