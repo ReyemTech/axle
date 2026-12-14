@@ -184,6 +184,43 @@ pub fn ready_step(
     }
 }
 
+/// `ready_step` for a task whose status is `status` (`None`: the task is gone). Only a
+/// `delivering` task waits on the owner's merge: for any other, a Ready reading opens or
+/// extends nothing, and whatever would end the open stretch (a merge, a later Ready reading
+/// included) ends it as broken, never a sample. Task events end it first
+/// (`ready_left`); this guards a stretch they could not see.
+pub fn ready_step_for(
+    status: Option<&str>,
+    open: Option<OpenReady>,
+    last: Option<OffsetDateTime>,
+    w: &ReadyWaitWrite<'_>,
+) -> ReadyStep {
+    let step = ready_step(open, last, w);
+    if status == Some("delivering") {
+        return step;
+    }
+    match (step, open) {
+        (ReadyStep::Close { at, .. }, _) => ReadyStep::Close {
+            at,
+            outcome: WaitOutcome::Broken,
+            merged: false,
+        },
+        (ReadyStep::Seen, Some(_)) => ReadyStep::Close {
+            at: w.at,
+            outcome: WaitOutcome::Broken,
+            merged: false,
+        },
+        _ => ReadyStep::Nothing,
+    }
+}
+
+/// Whether a task row with `status` (`None`: gone) as an event leaves it ends its open
+/// ready-to-merge stretch: the task left `delivering` (cancelled, reopened to `claimed`,
+/// done without a merge), so the owner is no longer waited on; the stretch ends broken.
+pub fn ready_left(status: Option<&str>) -> bool {
+    status != Some("delivering")
+}
+
 /// The merge outcome: `AutoMerged` when Axle's own records say its auto-merge merged it
 /// (`store::delivery_merges::axle_merged_by`), else `Answered`.
 pub fn merge_outcome(auto: bool) -> WaitOutcome {
@@ -329,6 +366,50 @@ mod tests {
             at: T0 + time::Duration::minutes(min),
             seen,
         }
+    }
+
+    #[test]
+    fn a_task_not_delivering_waits_for_nothing() {
+        let m = ReadySeen::Merged {
+            repo: "acme/web",
+            number: 1,
+        };
+        let at = |min: i64| T0 + time::Duration::minutes(min);
+        let open = Some(OpenReady {
+            started_at: T0,
+            seen_at: T0,
+        });
+        let broken = |min: i64| ReadyStep::Close {
+            at: at(min),
+            outcome: WaitOutcome::Broken,
+            merged: false,
+        };
+        let delivering = Some("delivering");
+        assert_eq!(
+            ready_step_for(delivering, open, Some(T0), &w(m, 5)),
+            ReadyStep::Close {
+                at: at(5),
+                outcome: WaitOutcome::Answered,
+                merged: true,
+            }
+        );
+        for status in [Some("claimed"), Some("cancelled"), Some("done"), None] {
+            assert_eq!(
+                ready_step_for(status, None, None, &w(ReadySeen::Ready, 0)),
+                ReadyStep::Nothing
+            );
+            assert_eq!(
+                ready_step_for(status, open, Some(T0), &w(ReadySeen::Ready, 5)),
+                broken(5)
+            );
+            assert_eq!(ready_step_for(status, open, Some(T0), &w(m, 5)), broken(5));
+            assert_eq!(
+                ready_step_for(status, None, None, &w(m, 5)),
+                ReadyStep::Nothing
+            );
+        }
+        assert!(ready_left(Some("claimed")) && ready_left(None));
+        assert!(!ready_left(Some("delivering")));
     }
 
     #[test]

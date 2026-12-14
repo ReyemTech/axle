@@ -9,11 +9,15 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
-use axle::domain::{Actor, ProjectId, SessionId, TaskEvent, TaskEventKind, TaskId, WaitingOn};
+use axle::domain::{
+    Actor, DeliveryStage, ProjectId, SessionId, TaskEvent, TaskEventKind, TaskId, TaskStatus,
+    WaitingOn,
+};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
-use axle::service::tasks::{BlockInput, Caller, NewTask, TaskService};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
 use axle::store::{
-    DeliveryWait, DeliveryWaitFilter, ReadySeen, ReadyWaitWrite, Store, WaitKind, WaitOutcome,
+    DeliveryWait, DeliveryWaitFilter, LeaseUpdate, ReadySeen, ReadyWaitWrite, Store,
+    TransitionRequest, WaitKind, WaitOutcome,
 };
 use time::{Duration, OffsetDateTime, macros::datetime};
 
@@ -48,6 +52,13 @@ async fn fixture(store: &Arc<dyn Store>) -> Fixture {
     .await
     .unwrap();
     let project = owner.project.as_ref().unwrap().id;
+    axle::service::delivery::DeliveryService::new(store.clone(), clock.clone())
+        .set_stages(
+            owner.project.as_ref().unwrap(),
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        )
+        .await
+        .unwrap();
     let service = TaskService::new(
         store.clone(),
         clock.clone(),
@@ -81,7 +92,7 @@ impl Fixture {
             .id
     }
 
-    /// A task holding `o/r` PR `number`.
+    /// A `delivering` task holding `o/r` PR `number`: claimed, linked and completed.
     async fn task_with_pr(&self, number: i64) -> TaskId {
         let task = self.task(false).await;
         axle::service::delivery::DeliveryService::new(self.store.clone(), self.clock.clone())
@@ -92,6 +103,20 @@ impl Fixture {
             )
             .await
             .unwrap();
+        self.claim(task).await;
+        let done = self
+            .service
+            .complete(
+                &self.owner,
+                task,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Delivering);
         task
     }
 
@@ -232,11 +257,7 @@ store_matrix!(
     auto_merged_ready_is_no_sample,
     |store: Arc<dyn Store>| async move {
         let f = fixture(&store).await;
-        let task = f.task(false).await;
-        axle::service::delivery::DeliveryService::new(store.clone(), f.clock.clone())
-            .link_pr(Caller::Human, task, "https://github.com/o/r/pull/7")
-            .await
-            .unwrap();
+        let task = f.task_with_pr(7).await;
         assert!(f.ready(task, min(0), ReadySeen::Ready).await);
         store
             .append_task_event(&TaskEvent {
@@ -675,9 +696,18 @@ store_matrix!(unlinking_a_pr_drops_the_ready_stretch, |store: Arc<
     let f = fixture(&store).await;
     let task = f.task_with_pr(7).await;
     assert!(f.ready(task, min(0), ReadySeen::Ready).await);
-    f.clock.advance(Duration::minutes(15));
-    axle::service::delivery::DeliveryService::new(store.clone(), f.clock.clone())
-        .unlink_pr(task, None, Actor::Human, None)
+    // The store refuses an unlink on a delivering task (a stretch is open only while it
+    // delivers), so the unlink's event is written alone: the event is what drops it.
+    store
+        .append_task_event(&TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: min(15),
+            actor: Actor::Human,
+            kind: TaskEventKind::PrUnlinked,
+            note: None,
+            payload: Some(serde_json::json!({ "number": 7 })),
+        })
         .await
         .unwrap();
     assert_eq!(
@@ -691,3 +721,107 @@ store_matrix!(unlinking_a_pr_drops_the_ready_stretch, |store: Arc<
     );
     assert!(f.samples(None).await.is_empty());
 });
+
+store_matrix!(cancelling_a_ready_task_breaks_its_stretch, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fixture(&store).await;
+    let task = f.task_with_pr(7).await;
+    assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+    f.clock.advance(Duration::minutes(20));
+    f.service.cancel(Caller::Human, task).await.unwrap();
+    // The cancel ends the stretch with no sample, so a merge read later answers nothing.
+    assert!(!f.ready(task, min(30), MERGED).await);
+    assert!(
+        !f.ready(task, min(31), ReadySeen::Ready).await,
+        "not delivering"
+    );
+    assert_eq!(
+        f.waits(task).await.iter().map(shape).collect::<Vec<_>>(),
+        [(
+            WaitKind::ReadyToMerge,
+            T0,
+            Some(min(20)),
+            Some(WaitOutcome::Broken)
+        )]
+    );
+    assert!(f.samples(None).await.is_empty());
+});
+
+store_matrix!(reopening_a_ready_task_breaks_its_stretch, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fixture(&store).await;
+    let task = f.task_with_pr(7).await;
+    assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+    // The engine sends the task back to claimed (new review findings).
+    let t = store.get_task(task).await.unwrap().unwrap();
+    let back = store
+        .transition_task(&TransitionRequest {
+            task,
+            from: vec![TaskStatus::Delivering],
+            to: Some(TaskStatus::Claimed),
+            owner: t.owner_session_id,
+            lease: LeaseUpdate::Set(min(25)),
+            clear_owner: false,
+            now: min(10),
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: min(10),
+                actor: Actor::Human,
+                kind: TaskEventKind::Reopened,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: Some(t.version),
+            sanctioned: None,
+        })
+        .await
+        .unwrap();
+    assert!(back.is_some(), "reopened");
+    assert!(
+        !f.ready(task, min(12), ReadySeen::Ready).await,
+        "not delivering"
+    );
+    // Merged while claimed: no sample.
+    assert!(!f.ready(task, min(30), MERGED).await);
+    assert_eq!(
+        f.waits(task).await.iter().map(shape).collect::<Vec<_>>(),
+        [(
+            WaitKind::ReadyToMerge,
+            T0,
+            Some(min(10)),
+            Some(WaitOutcome::Broken)
+        )]
+    );
+    assert!(f.samples(None).await.is_empty());
+});
+
+store_matrix!(
+    a_merge_on_a_task_not_delivering_is_no_sample,
+    |store: Arc<dyn Store>| async move {
+        // A Ready reading of a task that is not delivering opens nothing, so its merge answers
+        // nothing either.
+        let f = fixture(&store).await;
+        let task = f.task(false).await;
+        axle::service::delivery::DeliveryService::new(store.clone(), f.clock.clone())
+            .link_pr(Caller::Human, task, "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        assert!(
+            !f.ready(task, min(0), ReadySeen::Ready).await,
+            "not delivering"
+        );
+        assert!(!f.ready(task, min(5), MERGED).await);
+        assert!(f.waits(task).await.is_empty());
+    }
+);

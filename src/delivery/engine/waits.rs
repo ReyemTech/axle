@@ -1,7 +1,8 @@
 //! Ready-to-merge waits (see `store::delivery_waits`). After the projector writes an open
 //! PR's rows, the task's stack is judged with the board badge's own rule
-//! (`service::delivery::readiness::merge_readiness`, only for a `delivering` task, as
-//! `ui::views::ShipTag::with_readiness` does), at the time it is judged; a merged or closed
+//! (`service::delivery::readiness::merge_readiness_with_removals`, with the current-head
+//! merge-queue removals the board loads, only for a `delivering` task, as
+//! `ui::views::ShipTag::with_queue_removals` does), at the time it is judged; a merged or closed
 //! PR ends the stretch from `DeliveryService::apply_change`, whichever path (the engine, a
 //! merge from the task page) moves its row.
 
@@ -11,7 +12,9 @@ use tokio::sync::Mutex;
 
 use crate::clock::Clock;
 use crate::domain::{PrState, TaskId, TaskStatus};
-use crate::service::delivery::readiness::{Readiness, merge_readiness};
+use crate::service::delivery::readiness::{
+    Readiness, merge_readiness, merge_readiness_with_removals, queue_removals,
+};
 use crate::store::{PrSnapshot, ReadySeen, ReadyWaitWrite, Store, StoreResult};
 
 /// Serialises ready-to-merge steps: a reading's rows are read, judged, and the reading
@@ -28,8 +31,15 @@ pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Records the reading of `task`'s stack as its rows stand now, dated by the clock: Ready
 /// opens the stretch, anything in the way (or no open PR left) ends it. A stack the badge
-/// cannot judge yet (Unknown: a PR not read yet) changes nothing. Whether a step was written.
-pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> StoreResult<bool> {
+/// cannot judge yet (Unknown: a PR not read yet) changes nothing. `github_host`: the GitHub
+/// host the stack's PRs are on, whose current-head merge-queue removals stand in the way as
+/// they do on the board (`None`: another forge, which has none). Whether a step was written.
+pub async fn reading(
+    store: &dyn Store,
+    task: TaskId,
+    clock: &dyn Clock,
+    github_host: Option<&str>,
+) -> StoreResult<bool> {
     let _held = lock().await;
     let status = store.get_task(task).await?.map(|t| t.status);
     let stack = store.task_prs(&[task]).await?;
@@ -39,7 +49,17 @@ pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> Stor
     let seen = if status != Some(TaskStatus::Delivering) || !any_open {
         ReadySeen::NotReady
     } else {
-        match merge_readiness(&stack) {
+        // A removal only adds a blocker, so a stack already Not ready needs no removals read.
+        let mut readiness = merge_readiness(&stack);
+        if !matches!(readiness, Readiness::NotReady(_))
+            && let Some(host) = github_host
+        {
+            let removals = queue_removals(store, host, &stack).await?;
+            if !removals.is_empty() {
+                readiness = merge_readiness_with_removals(&stack, &removals);
+            }
+        }
+        match readiness {
             Readiness::Ready => ReadySeen::Ready,
             Readiness::NotReady(_) => ReadySeen::NotReady,
             Readiness::Unknown => return Ok(false),
@@ -55,9 +75,11 @@ pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> Stor
 }
 
 /// Ends the ready-to-merge stretch of the task holding `s` (a merged or closed PR, read
-/// before its row moves; the caller holds `lock` through the row update): a merge at its merge time, a close at `now`. The store finds the
-/// task by the PR's repo and number while its row is still open, so a PR read merged or
-/// closed again changes nothing; so does anything else, or a PR no task holds. Whether a
+/// before its row moves; the caller holds `lock` through the row update): a merge at its
+/// merge time, a close at `now`. The store finds the task by the PR's repo and number while
+/// its row is still open, so a PR read merged or closed again changes nothing; so does
+/// anything else, or a PR no task holds. A task that is not `delivering` records no sample:
+/// the store ends a stretch it still has open as broken (`store::ready_step_for`). Whether a
 /// step was written.
 pub async fn terminal(
     store: &dyn Store,

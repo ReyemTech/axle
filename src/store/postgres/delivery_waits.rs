@@ -12,7 +12,7 @@ use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
     DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, drops_ready,
-    follows_event, merge_outcome, ready_step, task_wait_changes,
+    follows_event, merge_outcome, ready_left, ready_step_for, task_wait_changes,
 };
 
 use super::PostgresStore;
@@ -87,8 +87,9 @@ async fn close(
 }
 
 /// Opens or closes `event`'s task's plan and blocked episodes from the task row as the
-/// event leaves it (`store::delivery_waits::task_wait_changes`). Runs in the event's
-/// transaction, after the row was written.
+/// event leaves it (`store::delivery_waits::task_wait_changes`), and ends its open
+/// ready-to-merge stretch as broken when the task is no longer `delivering` (`ready_left`).
+/// Runs in the event's transaction, after the row was written.
 pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -> StoreResult<()> {
     if !follows_event(event.kind) {
         return Ok(());
@@ -112,6 +113,17 @@ pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -
     .bind(task.as_uuid())
     .fetch_optional(&mut *c)
     .await?;
+    if ready_left(row.as_ref().map(|r| r.0.as_str())) {
+        close(
+            c,
+            task,
+            WaitKind::ReadyToMerge,
+            event.at,
+            WaitOutcome::Broken,
+            None,
+        )
+        .await?;
+    }
     let open_kinds: Vec<String> = sqlx::query_scalar(
         "SELECT kind FROM delivery_waits
           WHERE scope_id = axl_current_scope() AND task_id = $1 AND ended_at IS NULL
@@ -158,18 +170,22 @@ async fn ready_task(c: &mut PgConnection, w: &ReadyWaitWrite<'_>) -> StoreResult
     Ok(id.map(TaskId::from))
 }
 
-/// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
-/// episodes was read or ended.
+/// `task`'s status (`None`: gone), its open ready-to-merge episode, and the latest time any
+/// of its ready-to-merge episodes was read or ended.
 async fn ready_marks(
     c: &mut PgConnection,
     task: TaskId,
-) -> StoreResult<(Option<OpenReady>, Option<OffsetDateTime>)> {
-    let (started, seen, last): (
+) -> StoreResult<(Option<String>, Option<OpenReady>, Option<OffsetDateTime>)> {
+    #[allow(clippy::type_complexity)]
+    let (status, started, seen, last): (
+        Option<String>,
         Option<OffsetDateTime>,
         Option<OffsetDateTime>,
         Option<OffsetDateTime>,
     ) = sqlx::query_as(
-        "SELECT MAX(started_at) FILTER (WHERE ended_at IS NULL),
+        "SELECT (SELECT status FROM tasks
+                  WHERE scope_id = axl_current_scope() AND id = $1),
+                MAX(started_at) FILTER (WHERE ended_at IS NULL),
                 MAX(COALESCE(seen_at, started_at)) FILTER (WHERE ended_at IS NULL),
                 MAX(COALESCE(ended_at, seen_at, started_at))
            FROM delivery_waits
@@ -183,7 +199,7 @@ async fn ready_marks(
         started_at,
         seen_at,
     });
-    Ok((open, last))
+    Ok((status, open, last))
 }
 
 impl PostgresStore {
@@ -196,8 +212,8 @@ impl PostgresStore {
             let Some(task) = ready_task(&mut c, w).await? else {
                 return Ok(false);
             };
-            let (open_at, last) = ready_marks(&mut c, task).await?;
-            if ready_step(open_at, last, w) == ReadyStep::Nothing {
+            let (status, open_at, last) = ready_marks(&mut c, task).await?;
+            if ready_step_for(status.as_deref(), open_at, last, w) == ReadyStep::Nothing {
                 return Ok(false);
             }
         }
@@ -213,8 +229,8 @@ impl PostgresStore {
         .bind(task.as_uuid())
         .execute(&mut *tx)
         .await?;
-        let (open_at, last) = ready_marks(&mut tx, task).await?;
-        match ready_step(open_at, last, w) {
+        let (status, open_at, last) = ready_marks(&mut tx, task).await?;
+        match ready_step_for(status.as_deref(), open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, task, kind, w.at).await?,
             ReadyStep::Seen => {

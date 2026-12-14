@@ -10,7 +10,7 @@ use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
     DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
     StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, drops_ready,
-    follows_event, merge_outcome, ready_step, task_wait_changes,
+    follows_event, merge_outcome, ready_left, ready_step_for, task_wait_changes,
 };
 
 use super::SqliteStore;
@@ -94,8 +94,9 @@ async fn close(
 }
 
 /// Opens or closes `event`'s task's plan and blocked episodes from the task row as the
-/// event leaves it (`store::delivery_waits::task_wait_changes`). Runs in the event's
-/// transaction, after the row was written.
+/// event leaves it (`store::delivery_waits::task_wait_changes`), and ends its open
+/// ready-to-merge stretch as broken when the task is no longer `delivering` (`ready_left`).
+/// Runs in the event's transaction, after the row was written.
 pub(super) async fn follow_task_event(
     c: &mut SqliteConnection,
     in_scope: &str,
@@ -124,6 +125,18 @@ pub(super) async fn follow_task_event(
     .bind(task.to_string())
     .fetch_optional(&mut *c)
     .await?;
+    if ready_left(row.as_ref().map(|r| r.0.as_str())) {
+        close(
+            c,
+            in_scope,
+            task,
+            WaitKind::ReadyToMerge,
+            event.at,
+            WaitOutcome::Broken,
+            None,
+        )
+        .await?;
+    }
     let open_kinds: Vec<String> = sqlx::query_scalar(
         "SELECT kind FROM delivery_waits
           WHERE scope_id = ?1 AND task_id = ?2 AND ended_at IS NULL
@@ -176,18 +189,25 @@ async fn ready_task(
     id.as_deref().map(uuid_of).transpose()
 }
 
-/// `task`'s open ready-to-merge episode, and the latest time any of its ready-to-merge
-/// episodes was read or ended.
+/// `task`'s status (`None`: gone), its open ready-to-merge episode, and the latest time any
+/// of its ready-to-merge episodes was read or ended.
 async fn ready_marks(
     c: &mut SqliteConnection,
     in_scope: &str,
     task: TaskId,
-) -> StoreResult<(Option<OpenReady>, Option<OffsetDateTime>)> {
-    let (started, seen, last): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT MAX(CASE WHEN ended_at IS NULL THEN started_at END),
-                    MAX(CASE WHEN ended_at IS NULL THEN COALESCE(seen_at, started_at) END),
-                    MAX(COALESCE(ended_at, seen_at, started_at))
-               FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
+) -> StoreResult<(Option<String>, Option<OpenReady>, Option<OffsetDateTime>)> {
+    #[allow(clippy::type_complexity)]
+    let (status, started, seen, last): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT (SELECT status FROM tasks WHERE scope_id = ?1 AND id = ?2),
+                MAX(CASE WHEN ended_at IS NULL THEN started_at END),
+                MAX(CASE WHEN ended_at IS NULL THEN COALESCE(seen_at, started_at) END),
+                MAX(COALESCE(ended_at, seen_at, started_at))
+           FROM delivery_waits WHERE scope_id = ?1 AND task_id = ?2 AND kind = ?3",
     )
     .bind(in_scope)
     .bind(task.to_string())
@@ -201,7 +221,7 @@ async fn ready_marks(
         }),
         _ => None,
     };
-    Ok((open, last.as_deref().map(ts::dec).transpose()?))
+    Ok((status, open, last.as_deref().map(ts::dec).transpose()?))
 }
 
 impl SqliteStore {
@@ -215,8 +235,8 @@ impl SqliteStore {
             let Some(task) = ready_task(&mut c, in_scope, w).await? else {
                 return Ok(false);
             };
-            let (open_at, last) = ready_marks(&mut c, in_scope, task).await?;
-            if ready_step(open_at, last, w) == ReadyStep::Nothing {
+            let (status, open_at, last) = ready_marks(&mut c, in_scope, task).await?;
+            if ready_step_for(status.as_deref(), open_at, last, w) == ReadyStep::Nothing {
                 return Ok(false);
             }
         }
@@ -224,8 +244,8 @@ impl SqliteStore {
         let Some(task) = ready_task(&mut tx, in_scope, w).await? else {
             return Ok(false);
         };
-        let (open_at, last) = ready_marks(&mut tx, in_scope, task).await?;
-        match ready_step(open_at, last, w) {
+        let (status, open_at, last) = ready_marks(&mut tx, in_scope, task).await?;
+        match ready_step_for(status.as_deref(), open_at, last, w) {
             ReadyStep::Nothing => return Ok(false),
             ReadyStep::Open => open(&mut tx, in_scope, task, kind, w.at).await?,
             ReadyStep::Seen => {
@@ -285,7 +305,7 @@ impl SqliteStore {
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT w.kind, w.started_at, w.ended_at
                FROM delivery_waits w
-               JOIN tasks t ON t.scope_id = w.scope_id AND t.id = w.task_id
+               JOIN tasks t ON t.scope_id = ?1 AND t.id = w.task_id
               WHERE w.scope_id = ?1 AND w.outcome = 'answered'
                 AND w.ended_at >= ?2 AND w.ended_at < ?3
                 AND (?4 IS NULL OR EXISTS (

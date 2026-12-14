@@ -1324,3 +1324,124 @@ store_matrix!(ready_to_merge_wait_follows_projection, |store| async move {
         ]
     );
 });
+
+// A PR removed from its merge queue at its current head is not Ready, as the board's badge
+// says (`merge_readiness_with_removals`): the removal ends the open stretch with no sample,
+// and a push (a new head the removal does not describe) lets the stack read Ready again.
+store_matrix!(
+    queue_removal_at_the_head_ends_the_ready_wait,
+    |store| async move {
+        use axle::delivery::engine::merge_queue::{MergeQueueView, QueueRemoval};
+        use axle::delivery::engine::model::{Access, Person, Review, Verdict};
+        use axle::store::{SnapshotWrite, WaitKind, WaitOutcome};
+        let f = fx(store).await;
+        f.tasks
+            .complete(
+                &f.owner,
+                f.task,
+                axle::service::tasks::Completion {
+                    summary: "done".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let ready = |head: &str, at: OffsetDateTime| {
+            let mut s = snap(9, head);
+            s.taken_at = at;
+            s.checks.rollup = CheckRollup::Passing;
+            s.checks.items = vec![check("test", CheckState::Passing)];
+            s.reviews.items = vec![Review {
+                reviewer: Person {
+                    login: "owner".into(),
+                    bot: false,
+                },
+                access: Access::Owner,
+                verdict: Verdict::Approved,
+                head_sha: Some(head.into()),
+                submitted_at: Some(at),
+                comments: Some(0),
+            }];
+            s
+        };
+        let stored = |s: PrSnapshot| {
+            let store = f.store.clone();
+            async move {
+                let k = s.key();
+                let json = s.to_json();
+                store
+                    .upsert_pr_snapshot(&SnapshotWrite {
+                        key: &k,
+                        head_sha: &s.change.head_sha,
+                        base_sha: &s.change.base_sha,
+                        state: s.change.state.as_str(),
+                        draft: s.change.draft,
+                        ci: s.checks.rollup.as_str(),
+                        merge_state: s.change.merge_state.as_str(),
+                        patch_hash: None,
+                        snapshot: &json,
+                        credential: &s.observed_with,
+                        taken_at: s.taken_at,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let waits = || async {
+            f.store
+                .task_delivery_waits(f.task)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|w| (w.kind, w.started_at, w.ended_at, w.outcome))
+                .collect::<Vec<_>>()
+        };
+        let p = f.projector();
+        let first = ready("aaaa1111", T0);
+        stored(first.clone()).await;
+        p.project(&first, None).await.unwrap();
+        assert_eq!(waits().await, [(WaitKind::ReadyToMerge, T0, None, None)]);
+        // Removed from the queue at this head: everything else on the rows still reads Ready.
+        f.clock.advance(Duration::minutes(10));
+        let t1 = f.clock.now();
+        let mut removed = ready("aaaa1111", t1);
+        removed.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "RFMQE_1".into(),
+                at: t1,
+                reason: Some("CI_FAILURE".into()),
+                head_sha: Some("aaaa1111".into()),
+                failed_jobs: vec![],
+                failed_test: None,
+            }),
+        });
+        stored(removed.clone()).await;
+        p.project(&removed, Some(&first)).await.unwrap();
+        let broken = (
+            WaitKind::ReadyToMerge,
+            T0,
+            Some(t1),
+            Some(WaitOutcome::Broken),
+        );
+        assert_eq!(waits().await, [broken]);
+        // Read again at the same head: still removed, nothing opens.
+        f.clock.advance(Duration::minutes(5));
+        let mut again = removed.clone();
+        again.taken_at = f.clock.now();
+        stored(again.clone()).await;
+        p.project(&again, Some(&removed)).await.unwrap();
+        assert_eq!(waits().await, [broken]);
+        // A push: the removal no longer describes the head, so the new head reads Ready.
+        f.clock.advance(Duration::minutes(5));
+        let t2 = f.clock.now();
+        let mut pushed = ready("bbbb2222", t2);
+        pushed.merge_queue = again.merge_queue.clone();
+        stored(pushed.clone()).await;
+        p.project(&pushed, Some(&again)).await.unwrap();
+        assert_eq!(
+            waits().await,
+            [broken, (WaitKind::ReadyToMerge, t2, None, None)]
+        );
+    }
+);

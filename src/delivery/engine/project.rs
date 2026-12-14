@@ -582,8 +582,15 @@ impl Projector {
         if snap.change.state == CrState::Open
             && let Some(task) = &task
         {
-            super::waits::reading(&**self.delivery.store(), task.id, &**self.delivery.clock())
-                .await?;
+            let github_host = (snap.repo.forge == super::model::ForgeKind::Github)
+                .then_some(snap.repo.host.as_str());
+            super::waits::reading(
+                &**self.delivery.store(),
+                task.id,
+                &**self.delivery.clock(),
+                github_host,
+            )
+            .await?;
         }
         Ok(task)
     }
