@@ -6,8 +6,8 @@ use crate::delivery::stages::{
     ChildState, CompletionTarget, completion_target, last_enabled, parent_stage,
 };
 use crate::domain::{
-    Actor, DeliveryStage, PrLinkedBy, ProjectDelivery, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskPr, TaskStatus, TokenId,
+    Actor, DeliveryStage, PrLinkedBy, ProjectDelivery, ProjectId, Task, TaskEvent, TaskEventKind,
+    TaskId, TaskPr, TaskStatus, TokenId,
 };
 
 use super::{StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked};
@@ -21,6 +21,9 @@ pub struct NewTaskPr {
     pub number: Option<i64>,
     pub url: String,
     pub linked_by: PrLinkedBy,
+    /// The project whose repository holds the PR, stored on its row: `None` for the task's
+    /// own project. A PR in a participating project's repository names that project.
+    pub project_id: Option<ProjectId>,
 }
 
 /// A request to link a PR (see `Store::link_pr`).
@@ -314,7 +317,9 @@ pub(crate) fn link_refusal(
     own: Option<DeliveryStage>,
     req: &LinkPrRequest,
 ) -> Option<LinkOutcome> {
-    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    // A done task still takes a late link while its own PR has not merged; a cancelled one
+    // takes none.
+    if task.status == TaskStatus::Cancelled {
         return Some(LinkOutcome::Closed(task.status));
     }
     if stack.iter().any(|e| same_pr(e, &req.pr)) {

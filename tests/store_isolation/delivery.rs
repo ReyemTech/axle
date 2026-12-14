@@ -14,6 +14,7 @@ pub async fn link(w: &World) {
                 number: Some(7),
                 url: PR_URL.into(),
                 linked_by: PrLinkedBy::Agent,
+                project_id: None,
             },
             actor: actor(&w.me),
             token: Some(w.token),

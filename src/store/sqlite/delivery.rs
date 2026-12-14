@@ -44,7 +44,7 @@ const DELIVERING_LEAF_FIRST_SQL: &str = "WITH RECURSIVE chain(id, up, depth) AS 
 const UNLINK_SQL: &str = concat!(
     "UPDATE tasks SET delivery_stage = CASE WHEN ?4 THEN NULL ELSE delivery_stage END,
             version = version + 1, updated_at = ?2
-      WHERE scope_id = ?1 AND id = ?3 AND status NOT IN ('done', 'cancelled', 'delivering')
+      WHERE scope_id = ?1 AND id = ?3 AND status NOT IN ('cancelled', 'delivering')
         AND NOT EXISTS (SELECT 1 FROM task_stages s
                          WHERE s.scope_id = ?1 AND s.task_id = tasks.id
                            AND s.stage IN ('merged', 'released', 'deployed'))
@@ -92,7 +92,7 @@ async fn insert_pr(
     )
     .bind(in_scope)
     .bind(task.id.to_string())
-    .bind(task.project_id.to_string())
+    .bind(pr.project_id.unwrap_or(task.project_id).to_string())
     .bind(&pr.repo)
     .bind(pr.number)
     .bind(&pr.url)

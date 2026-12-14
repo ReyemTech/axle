@@ -48,10 +48,21 @@ source is on. Axle does not call GitHub for any of the three.
 | Link PR | You | The **Link PR** form in the task page's Delivery panel. |
 
 The URL must be a pull request in the project's repository, for example
-`https://github.com/acme/web-app/pull/42` for the project `github.com/acme/web-app`. A project
-key with more path (`github.com/acme/mono/web`) maps to its repository `acme/mono`; several
-projects may share one. The owner or creator may report a PR in any status except `done` and
-`cancelled`. A task holds a stack of PRs: each PR reported is added to it, never replacing
+`https://github.com/acme/web-app/pull/42` for the project `github.com/acme/web-app`, or in
+the repository of a project taking part in the task (its `add_projects`; a subtask uses its
+top-level task's). A project key with more path (`github.com/acme/mono/web`) maps to its
+repository `acme/mono`; several projects may share one. A PR in the repository of another
+registered Axle project is linked too, and that project is added to the task (to the
+top-level task, for a subtask) as taking part, with a `projects_added` event and a note in
+the thread; the PR is listed under that project, while the task's own project keeps
+deciding its delivery settings. The delivery engine also reads the repository of every
+in-flight task's linked PR, so such a PR is followed even when its project has no stages of
+its own. A repository no project has is refused: register it first (Projects in the UI,
+or the GitHub App sync).
+
+The owner or creator may report a PR in any status except `cancelled`. A `done` task takes a
+late link while its own PR has not merged: the link is recorded (stage In PR) and the task
+stays done. A task holds a stack of PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
 PR sits last. The delivery engine follows every PR of the stack
@@ -60,11 +71,12 @@ rules), it is the last open PR of the stack, else the last merged one; **Merge P
 the first open one. `task_update`'s response says where a reported PR landed
 (`pr_stack`: `PR #13 is 2 of 2 of this task`). The owner or creator removes one PR with
 `task_update { unlink_pr: "<url>" }`; you remove the task's current PR with **Unlink PR**.
-Neither works once the task has merged.
+Neither works once the task has merged, nor on a cancelled task.
 
 Errors an agent can see:
 
-- `pr must be a pull request in github.com/acme/web-app`
+- `pr must be a pull request in github.com/acme/web-app` (not a pull request URL)
+- `github.com/hivepipe/saas isn't an Axle project yet: register it (Projects in the UI, or the GitHub App sync), then link again`
 - `PR #42 is already linked to task <id>`
 - `this task was already merged via #42; open a new task for follow-up work`
 - `https://github.com/acme/web-app/pull/42 is not linked to this task` (`unlink_pr`)

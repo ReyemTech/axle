@@ -64,7 +64,9 @@ pub fn work_target(work: &EngineWork) -> Option<(ForgeRepo, Option<i64>)> {
 /// The repos to read: projects with enabled stages, `github_enabled` and a repo that parses
 /// (the old poller's filter), deduped. A project whose repository no GitHub App
 /// installation can see any more (every link gone, `Project::no_longer_visible`) is skipped;
-/// the projects are read only when some delivery qualifies.
+/// the projects are read only when some delivery qualifies. Also the repository of every
+/// in-flight task's linked PR (its project qualifies), so a PR linked from another
+/// project's repository is read even when that project has no stages of its own.
 pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<ForgeRepo>> {
     let mut candidates = Vec::new();
     for d in store.list_project_delivery().await? {
@@ -76,6 +78,21 @@ pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<
         }
     }
     let mut paths = BTreeSet::new();
+    let mut linked = Vec::new();
+    if !candidates.is_empty() {
+        let own: HashSet<String> = candidates.iter().map(|(_, r)| r.clone()).collect();
+        for f in store.delivery_in_flight().await? {
+            if f.pr.number.is_none() {
+                continue;
+            }
+            if let Some(repo) = RepoRef::parse(&f.pr.repo)
+                && !own.contains(&repo.to_string())
+            {
+                linked.push((f.pr.project_id, repo.to_string()));
+            }
+        }
+    }
+    candidates.extend(linked);
     if !candidates.is_empty() {
         let gone: HashSet<ProjectId> = store
             .list_projects()

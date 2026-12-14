@@ -69,18 +69,38 @@ pub enum PrUrl {
     Link { url: String },
 }
 
+/// The refusal for a URL that is not a pull request of the project's repo.
+fn refusal(project_key: &str) -> String {
+    let target = match repo_of_key(project_key) {
+        Some(repo) => format!("{}/{repo}", key_host(project_key)),
+        None => project_key.to_string(),
+    };
+    format!("pr must be a pull request in {target}")
+}
+
 /// Validates a reported PR URL against the project's key. A GitHub key takes only
 /// `https://github.com/<owner>/<repo>/pull/<n>` (anything after `<n>` dropped) in the
 /// project's repo, `n` in `1..2^31`; any other key takes an https URL on the key's host.
 /// Userinfo and ports are refused everywhere. The error is the message shown to the agent.
 pub fn parse_pr_url(raw: &str, project_key: &str) -> Result<PrUrl, String> {
+    let pr = parse_any_pr_url(raw, project_key)?;
+    match &pr {
+        PrUrl::Github { repo, .. }
+            if !is_github_key(project_key) || repo_of_key(project_key).as_ref() != Some(repo) =>
+        {
+            Err(refusal(project_key))
+        }
+        _ => Ok(pr),
+    }
+}
+
+/// As [`parse_pr_url`], but a GitHub pull request URL is accepted in any repository: the
+/// caller decides which repositories the task may link (`PrUrl::Github::repo`). Any other
+/// URL is a link only on a non-GitHub key's host. A malformed URL is refused with the
+/// project's repo in the message.
+pub fn parse_any_pr_url(raw: &str, project_key: &str) -> Result<PrUrl, String> {
     let host = key_host(project_key);
-    let expected = repo_of_key(project_key);
-    let target = match &expected {
-        Some(repo) => format!("{host}/{repo}"),
-        None => project_key.to_string(),
-    };
-    let refuse = || format!("pr must be a pull request in {target}");
+    let refuse = || refusal(project_key);
 
     let raw = raw.trim();
     if raw.is_empty()
@@ -95,16 +115,18 @@ pub fn parse_pr_url(raw: &str, project_key: &str) -> Result<PrUrl, String> {
         .map(|_| &raw[8..])
         .ok_or_else(refuse)?;
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if host.is_empty() || authority.contains(['@', ':']) || !authority.eq_ignore_ascii_case(host) {
+    if authority.contains(['@', ':']) {
         return Err(refuse());
     }
-    if !is_github_key(project_key) {
+    if !authority.eq_ignore_ascii_case("github.com") {
+        if host.is_empty() || is_github_key(project_key) || !authority.eq_ignore_ascii_case(host) {
+            return Err(refuse());
+        }
         return Ok(PrUrl::Link {
             url: raw.to_string(),
         });
     }
 
-    let expected = expected.ok_or_else(refuse)?;
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let mut segments = path.split('/');
     let (Some(owner), Some(name), Some("pull"), Some(number)) = (
@@ -115,13 +137,13 @@ pub fn parse_pr_url(raw: &str, project_key: &str) -> Result<PrUrl, String> {
     ) else {
         return Err(refuse());
     };
+    if owner.is_empty() || name.is_empty() {
+        return Err(refuse());
+    }
     let repo = RepoRef {
         owner: owner.to_ascii_lowercase(),
         name: name.to_ascii_lowercase(),
     };
-    if repo != expected {
-        return Err(refuse());
-    }
     let number = Some(number)
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u32>().ok())
@@ -251,6 +273,40 @@ mod tests {
         );
         assert!(parse_pr_url("http://gitlab.example.com/a/b/-/merge_requests/4", other).is_err());
         assert!(parse_pr_url("https://u@gitlab.example.com/a/b", other).is_err());
+    }
+
+    #[test]
+    fn any_repo_pr_url() {
+        let key = "github.com/acme/web-app";
+        // Another repository's PR parses; the caller decides whether the task may link it.
+        assert_eq!(
+            parse_any_pr_url("https://github.com/HivePipe/saas/pull/1", key),
+            Ok(PrUrl::Github {
+                repo: repo("hivepipe", "saas"),
+                number: 1,
+                url: "https://github.com/hivepipe/saas/pull/1".into(),
+            })
+        );
+        // Malformed URLs keep the project's message.
+        let refused = Err("pr must be a pull request in github.com/acme/web-app".to_string());
+        for bad in [
+            "https://github.com/acme/web-app/issues/12",
+            "https://github.com//saas/pull/1",
+            "https://gitlab.com/acme/web-app/pull/12",
+            "https://github.com:443/a/b/pull/1",
+        ] {
+            assert_eq!(parse_any_pr_url(bad, key), refused, "{bad}");
+        }
+        // A project on another host: a GitHub PR parses, its own host stays a link.
+        let other = "gitlab.example.com/a/b";
+        assert!(matches!(
+            parse_any_pr_url("https://github.com/acme/web-app/pull/2", other),
+            Ok(PrUrl::Github { number: 2, .. })
+        ));
+        assert!(matches!(
+            parse_any_pr_url("https://gitlab.example.com/a/b/-/merge_requests/4", other),
+            Ok(PrUrl::Link { .. })
+        ));
     }
 
     #[test]

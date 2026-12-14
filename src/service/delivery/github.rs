@@ -885,6 +885,7 @@ impl DeliveryService {
                     number: Some(number),
                     url: format!("https://github.com/{repo}/pull/{number}"),
                     linked_by: how,
+                    project_id: None,
                 },
                 actor: Actor::Human,
                 token: None,

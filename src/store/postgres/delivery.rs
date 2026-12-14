@@ -34,7 +34,7 @@ use super::common::{
 const UNLINK_SQL: &str = concat!(
     "UPDATE tasks SET delivery_stage = CASE WHEN $3::boolean THEN NULL ELSE delivery_stage END,
             version = version + 1, updated_at = $1
-      WHERE id = $2 AND status NOT IN ('done', 'cancelled', 'delivering')
+      WHERE id = $2 AND status NOT IN ('cancelled', 'delivering')
         AND NOT EXISTS (SELECT 1 FROM task_stages s
                          WHERE s.task_id = tasks.id
                            AND s.stage IN ('merged', 'released', 'deployed'))
@@ -89,7 +89,7 @@ async fn insert_pr(
          ON CONFLICT DO NOTHING",
     )
     .bind(task.id.as_uuid())
-    .bind(task.project_id.as_uuid())
+    .bind(pr.project_id.unwrap_or(task.project_id).as_uuid())
     .bind(&pr.repo)
     .bind(pr.number)
     .bind(&pr.url)

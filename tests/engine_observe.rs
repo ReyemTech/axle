@@ -1966,3 +1966,98 @@ store_matrix!(stack_view_since_follows_membership_changes, |store: Arc<
         f.clock_now()
     );
 });
+
+// A PR linked from another project's repository (a registered project without stages of
+// its own) is read: the reconcile reads its repository, and the repository pass reads the
+// linked PR by its stored repo.
+store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    store
+        .upsert_project("github.com/hivepipe/saas", "saas", T0)
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(
+            Caller::Human,
+            t.id,
+            "https://github.com/HivePipe/saas/pull/1",
+        )
+        .await
+        .unwrap();
+
+    let paths: Vec<String> = axle::delivery::engine::queue::qualifying_repos(&*store, "github.com")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["acme/web".to_string(), "hivepipe/saas".to_string()]
+    );
+
+    let f = fx(store.clone());
+    f.forge
+        .repos
+        .lock()
+        .unwrap()
+        .insert("hivepipe/saas".into(), Ok(vec![]));
+    f.forge
+        .ones
+        .lock()
+        .unwrap()
+        .insert(1, snap("hivepipe/saas", 1, "s1", CrState::Open));
+    enqueue_nudge(&*store, &repo("hivepipe/saas"), T0)
+        .await
+        .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![1]);
+    assert!(
+        store
+            .pr_snapshot(&repo("hivepipe/saas").key(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+});

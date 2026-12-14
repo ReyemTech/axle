@@ -1999,7 +1999,7 @@ impl AxleMcp {
                         link: outcome,
                     } => {
                         if let (Some(outcome), Some(link)) = (outcome, link) {
-                            self.state.delivery.linked(outcome, link.pr.number).await?;
+                            self.state.delivery.linked(outcome, link).await?;
                         }
                         Some(task)
                     }

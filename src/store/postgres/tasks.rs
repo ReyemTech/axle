@@ -475,7 +475,8 @@ impl PostgresStore {
             "SELECT ",
             task_cols!(),
             " FROM tasks
-             WHERE id = $1 AND parent_id IS NULL AND status NOT IN ('done', 'cancelled')
+             WHERE id = $1 AND parent_id IS NULL AND status <> 'cancelled'
+               AND (status <> 'done' OR $4::boolean)
                AND ($2::uuid IS NULL OR created_by_agent_id = $2
                     OR (owner_session_id = $3::uuid
                         AND status IN ('planning', 'claimed', 'blocked', 'review')))
@@ -484,6 +485,7 @@ impl PostgresStore {
         .bind(req.task.as_uuid())
         .bind(agent)
         .bind(session)
+        .bind(req.allow_done)
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
