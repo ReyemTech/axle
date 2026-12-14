@@ -86,18 +86,19 @@ pub async fn qualifying_repos(
     let mut paths = BTreeSet::new();
     let mut linked = Vec::new();
     if !candidates.is_empty() {
-        let own: HashSet<String> = candidates.iter().map(|(_, r)| r.clone()).collect();
+        // Every (project, repo) pair is kept: the visibility filter below runs per project,
+        // and `paths` dedupes what is left.
         let mut followed = store.delivery_in_flight().await?;
         followed.extend(store.delivery_settled(now - SETTLED_FOLLOW).await?);
         for f in followed {
             if f.pr.number.is_none() {
                 continue;
             }
-            if let Some(repo) = RepoRef::parse(&f.pr.repo)
-                && !own.contains(&repo.to_string())
-                && !linked.iter().any(|(_, r)| *r == repo.to_string())
-            {
-                linked.push((f.pr.project_id, repo.to_string()));
+            if let Some(repo) = RepoRef::parse(&f.pr.repo) {
+                let pair = (f.pr.project_id, repo.to_string());
+                if !linked.contains(&pair) {
+                    linked.push(pair);
+                }
             }
         }
     }
