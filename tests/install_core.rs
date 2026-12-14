@@ -380,6 +380,10 @@ fn instructions_text_is_shared_source() {
     assert!(INSTRUCTIONS.contains("`review_local.allowed`"));
     assert!(INSTRUCTIONS.contains("`review.local_rounds`"));
     assert!(INSTRUCTIONS.contains("Local rounds do not count toward `review.max_rounds`"));
+    // The incremental review rules: later rounds cover new changes only, no nits, and
+    // resolved threads stay resolved.
+    assert!(INSTRUCTIONS.contains("skip nits and pre-existing issues"));
+    assert!(INSTRUCTIONS.contains("only new changes; never reopen resolved threads"));
 }
 
 #[test]

@@ -458,6 +458,38 @@ pub struct FindingRow {
     /// `src/a.rs:12`, when known.
     pub place: Option<String>,
     pub url: Option<String>,
+    /// It raises a resolved thread's finding again on unchanged lines
+    /// (`Threads::re_raised`): listed under Not blocking, whatever its severity.
+    pub re_raised: bool,
+}
+
+/// The review comment ids of `pr`'s threads that re-raise a resolved finding on unchanged
+/// lines (`Threads::re_raised`), from the engine's stored snapshot of it. Empty when there
+/// is none or it cannot be read: the mark is a label, and the engine decides what blocks.
+/// `host` is the engine's GitHub host (`github::github_host`).
+pub async fn re_raised_comments(store: &dyn Store, host: &str, pr: &TaskPr) -> HashSet<i64> {
+    use crate::delivery::engine::model::PrSnapshot;
+    let Some(number) = pr.number else {
+        return HashSet::new();
+    };
+    let key = crate::store::PrKey {
+        forge: "github".into(),
+        host: host.to_string(),
+        repo_path: pr.repo.clone(),
+        number,
+    };
+    let Ok(Some(stored)) = store.pr_snapshot(&key).await else {
+        return HashSet::new();
+    };
+    let Ok(snap) = PrSnapshot::from_stored(&stored) else {
+        return HashSet::new();
+    };
+    snap.threads
+        .items
+        .iter()
+        .filter(|t| snap.threads.re_raised(t))
+        .filter_map(|t| t.number)
+        .collect()
 }
 
 /// The open review findings of a task's PR, split by `review.blocking_severity`.
@@ -472,7 +504,13 @@ pub struct Findings {
 }
 
 /// `None` when the PR has no findings at all.
-pub fn findings(found: &[ReviewFinding], cutoff: Severity) -> Option<Findings> {
+/// `re_raised`: the comment ids of re-raised findings (`re_raised_comments`), which do not
+/// block on their own.
+pub fn findings(
+    found: &[ReviewFinding],
+    cutoff: Severity,
+    re_raised: &HashSet<i64>,
+) -> Option<Findings> {
     if found.is_empty() {
         return None;
     }
@@ -493,9 +531,11 @@ pub fn findings(found: &[ReviewFinding], cutoff: Severity) -> Option<Findings> {
             .url
             .clone()
             .filter(|u| u.starts_with("https://github.com/")),
+        re_raised: re_raised.contains(&f.comment_id),
     };
-    let (blocking, other): (Vec<_>, Vec<_>) =
-        open.into_iter().partition(|f| f.severity.blocks(cutoff));
+    let (blocking, other): (Vec<_>, Vec<_>) = open
+        .into_iter()
+        .partition(|f| f.severity.blocks(cutoff) && !re_raised.contains(&f.comment_id));
     Some(Findings {
         cutoff: cutoff.as_str(),
         blocking: blocking.into_iter().map(row).collect(),
@@ -517,4 +557,39 @@ struct BannerFragment {
 pub async fn banner(State(state): State<AppState>) -> UiResult<Response> {
     let lines = SourceHealth::of(&state).await?.banner();
     html(&BannerFragment { lines })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(id: i64, severity: Severity) -> ReviewFinding {
+        let at = time::macros::datetime!(2026-12-09 10:00 UTC);
+        ReviewFinding {
+            task_id: crate::domain::TaskId::new(),
+            repo: "acme/web".into(),
+            number: 7,
+            comment_id: id,
+            severity,
+            state: FindingState::Open,
+            author: "codex".into(),
+            title: format!("Finding {id}"),
+            path: Some("src/a.rs".into()),
+            line: Some(3),
+            url: None,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    #[test]
+    fn a_re_raised_finding_is_listed_as_not_blocking() {
+        let found = [finding(1, Severity::P1), finding(2, Severity::P1)];
+        let f = findings(&found, Severity::P2, &HashSet::from([2])).unwrap();
+        assert_eq!(f.blocking.len(), 1);
+        assert!(!f.blocking[0].re_raised);
+        assert_eq!(f.other.len(), 1);
+        assert!(f.other[0].re_raised);
+        assert_eq!(f.other[0].title, "Finding 2");
+    }
 }

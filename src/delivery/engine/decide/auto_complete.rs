@@ -80,9 +80,18 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     if !s.threads.complete {
         return Some(format!("not every review thread on PR #{n} was read"));
     }
-    let open = s.threads.items.iter().filter(|t| !t.resolved).count();
+    // A re-raised thread (a resolved finding raised again on unchanged lines) does not
+    // block on its own.
+    let (open, re_raised) = s.threads.open_counts();
     if open > 0 {
-        return Some(format!("PR #{n} has {open} unresolved review thread(s)"));
+        let also = if re_raised > 0 {
+            format!(" (and {re_raised} re-raised)")
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "PR #{n} has {open} unresolved review thread(s){also}"
+        ));
     }
     // The cap comment, or the cap recorded without one (no write credential, or its post
     // failed): either stops the PR from counting as clean.
@@ -576,7 +585,7 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
         .threads
         .items
         .iter()
-        .filter(|t| !t.resolved && !t.outdated)
+        .filter(|t| !t.resolved && !t.outdated && !s.threads.re_raised(t))
         .filter(|t| read_after || !before(t))
         .collect();
     if open.is_empty() {
@@ -1622,6 +1631,32 @@ mod tests {
             line: Some(line),
             first: Some(c),
         }
+    }
+
+    /// axl-ebedff7f: a finding raised again on a resolved thread's unchanged line (same
+    /// path, line and author, neither outdated) is re-raised: it does not block completion
+    /// or reopen a delivering task, and a new finding next to it still blocks.
+    #[test]
+    fn a_re_raised_thread_does_not_block() {
+        let mut s = clean();
+        let mut settled = open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC));
+        settled.resolved = true;
+        s.threads.items.extend([
+            settled,
+            open_thread("t2", 12, datetime!(2026-12-09 10:20 UTC)),
+        ]);
+        assert_eq!(unclean(&s, &[], &ctx(TaskStatus::Claimed)), None);
+        let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
+        assert!(!matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
+        let mut fresh = s.clone();
+        fresh
+            .threads
+            .items
+            .push(open_thread("t3", 40, datetime!(2026-12-09 10:20 UTC)));
+        assert_eq!(
+            unclean(&fresh, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("PR #7 has 1 unresolved review thread(s) (and 1 re-raised)")
+        );
     }
 
     /// A delivering task (In PR) completed at `done_at`.

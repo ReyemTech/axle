@@ -383,8 +383,8 @@ its parts, the previous period and a 12-week strip, then **Time waiting for
 you**: the p50, p90 and sample count of waits for your merge (Ready to merge),
 your plan approval and your answer to a block, against the previous period and
 over 12 weeks. Below it, it shows completed cycle times, in-progress ages,
-review rounds by pull request, failing checks, observed same-head CI recovery
-and current stalled work. Select a project or all projects and a 7-, 30- or
+review rounds by pull request (with their 95th percentile), failing checks,
+observed same-head CI recovery and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
 
@@ -854,7 +854,9 @@ conversation.
   badge) in two lists: **Blocking** (at or above the project's
   [`review.blocking_severity`](#settings), most severe first) and **Not blocking**, each with
   its severity, title, file and line, linking to the comment; findings answered in their
-  thread or outdated are counted below.
+  thread or outdated are counted below. A finding that
+  [re-raises](delivery.md#review-rounds-and-findings) a resolved thread on unchanged lines
+  is listed under Not blocking with "re-raised" next to it.
   The In PR row links to the checks and the Merged row to the merge commit; a stalled PR
   says why. With [`delivery.allow_ui_merge`](#settings) on and a merge token set, **Merge
   PR** sits under the status line: pressable only when the PR is ready, otherwise disabled

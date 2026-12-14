@@ -599,9 +599,15 @@ async fn delivery_panel(
     let tracked = !enabled.is_empty();
     let effective = settings::effective_or_defaults(&*state.store, Some(task.project_id)).await;
     let findings = match github.filter(|p| open && p.state == crate::domain::PrState::Open) {
-        Some(_) => super::delivery::findings(
+        Some(p) => super::delivery::findings(
             &state.store.review_findings(task.id).await?,
             effective.blocking_severity(),
+            &super::delivery::re_raised_comments(
+                &*state.store,
+                &crate::delivery::engine::github::github_host(&state.config.github.api_url),
+                p,
+            )
+            .await,
         ),
         None => None,
     };

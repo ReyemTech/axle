@@ -106,7 +106,8 @@ task's earlier completion leaves the created-to-done row until it is done again.
 within the period. A poll can discover more than one review round, and a pending
 review request does not count. Review totals and the report window use Axle's
 observation times. Relinking a pull request keeps earlier observations and
-counts each reviewed head once.
+counts each reviewed head once. Under the table, the **95th percentile** of those per-PR
+counts (nearest rank) says how many rounds most pull requests needed in the period.
 
 **CI failures by check** counts observations of each reported failing check
 name. Axle retains up to five check names per observation. Repeating the same

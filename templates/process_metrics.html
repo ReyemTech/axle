@@ -181,6 +181,7 @@
         {% endfor %}
       </tbody>
   {% endcall %}
+  {% if let Some(p) = report.review_rounds_p95 %}<p class="muted" data-review-rounds-p95>95th percentile: {{ p }} round(s) per pull request.</p>{% endif %}
   {% endif %}
 </section>
 <section aria-labelledby="metrics-ci">

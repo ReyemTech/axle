@@ -339,6 +339,45 @@ pub struct Threads {
     pub complete: bool,
 }
 
+impl Threads {
+    /// Whether unresolved thread `t` re-raises a settled finding: a resolved thread its
+    /// first comment's author opened earlier sits on the same path and line, and neither
+    /// thread is outdated. GitHub marks a thread outdated once the lines under it change,
+    /// so the lines are unchanged since the resolved thread was opened. A re-raised thread
+    /// is still shown, but it does not block on its own.
+    pub fn re_raised(&self, t: &Thread) -> bool {
+        if t.resolved || t.outdated {
+            return false;
+        }
+        let (Some(path), Some(line), Some(first)) = (&t.path, t.line, &t.first) else {
+            return false;
+        };
+        let Some(who) = &first.author else {
+            return false;
+        };
+        self.items.iter().any(|o| {
+            o.resolved
+                && !o.outdated
+                && o.path.as_ref() == Some(path)
+                && o.line == Some(line)
+                && o.first.as_ref().is_some_and(|c| {
+                    c.created_at < first.created_at
+                        && c.author
+                            .as_ref()
+                            .is_some_and(|a| a.login.eq_ignore_ascii_case(&who.login))
+                })
+        })
+    }
+
+    /// The unresolved threads that block (outdated ones included), and how many unresolved
+    /// threads are re-raised (`re_raised`) and so do not.
+    pub fn open_counts(&self) -> (usize, usize) {
+        let open = self.items.iter().filter(|t| !t.resolved);
+        let re_raised = open.clone().filter(|t| self.re_raised(t)).count();
+        (open.count() - re_raised, re_raised)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversation {
     pub comments: Vec<Comment>,
@@ -1092,5 +1131,52 @@ mod tests {
                 number: 7,
             }
         );
+    }
+
+    fn thread(who: &str, minute: u8, line: i64, resolved: bool, outdated: bool) -> Thread {
+        Thread {
+            resolved,
+            outdated,
+            path: Some("src/a.rs".into()),
+            line: Some(line),
+            first: Some(Comment {
+                id: format!("c{minute}"),
+                author: Some(person(who, true)),
+                body: "finding".into(),
+                created_at: datetime!(2026-12-09 10:00 UTC)
+                    + time::Duration::minutes(minute.into()),
+                url: None,
+            }),
+            number: None,
+            repliers: Vec::new(),
+            last: None,
+        }
+    }
+
+    #[test]
+    fn a_finding_on_a_resolved_threads_unchanged_line_is_re_raised() {
+        let threads = |items: Vec<Thread>| Threads {
+            items,
+            complete: true,
+        };
+        let settled = thread("codex[bot]", 0, 10, true, false);
+        let again = thread("Codex[bot]", 5, 10, false, false);
+        let t = threads(vec![settled.clone(), again.clone()]);
+        assert!(t.re_raised(&again));
+        assert!(!t.re_raised(&settled));
+        assert_eq!(t.open_counts(), (0, 1));
+        // Another line, an outdated resolved thread (its lines changed), another author,
+        // or a resolved thread opened later: not re-raised, so it blocks.
+        let other_line = thread("codex[bot]", 5, 11, false, false);
+        assert!(!threads(vec![settled.clone(), other_line.clone()]).re_raised(&other_line));
+        let changed = thread("codex[bot]", 0, 10, true, true);
+        assert!(!threads(vec![changed, again.clone()]).re_raised(&again));
+        let human = thread("mario", 5, 10, false, false);
+        assert!(!threads(vec![settled.clone(), human.clone()]).re_raised(&human));
+        let later = thread("codex[bot]", 9, 10, true, false);
+        assert!(!threads(vec![later, again.clone()]).re_raised(&again));
+        // An outdated unresolved thread still counts as blocking.
+        let stale = thread("codex[bot]", 6, 10, false, true);
+        assert_eq!(threads(vec![settled, again, stale]).open_counts(), (1, 1));
     }
 }

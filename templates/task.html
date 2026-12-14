@@ -307,7 +307,7 @@
       {% if f.other.is_empty() %}{% call ui::empty("No open findings below the cutoff.") %}{% endcall %}{% else %}
       <ul class="findings" data-findings="other">
       {% for r in f.other %}
-        <li>{% call ui::chip("severity-" ~ r.severity, r.severity) %}{% endcall %} {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
+        <li>{% call ui::chip("severity-" ~ r.severity, r.severity) %}{% endcall %} {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span>{% if r.re_raised %} <span class="muted" data-re-raised>re-raised: a resolved thread's finding on unchanged lines</span>{% endif %}</li>
       {% endfor %}
       </ul>
       {% endif %}

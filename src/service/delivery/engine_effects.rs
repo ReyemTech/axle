@@ -133,6 +133,9 @@ pub struct Feedback {
     pub place: Option<String>,
     /// The comment's text, or `None` for a change request.
     pub body: Option<String>,
+    /// The thread raises a resolved thread's finding again on unchanged lines: listed as
+    /// "re-raised", and it does not block on its own.
+    pub re_raised: bool,
 }
 
 impl DeliveryService {
@@ -401,7 +404,13 @@ impl DeliveryService {
                             .as_deref()
                             .map(|p| format!(" on `{}`", p.replace('`', "")))
                             .unwrap_or_default();
-                        format!("- **{who}**{place}: {}", quote(body))
+                        let again = if i.re_raised {
+                            " (re-raised: a resolved thread's finding on unchanged lines; \
+                             it does not block, reply why and resolve it)"
+                        } else {
+                            ""
+                        };
+                        format!("- **{who}**{place}{again}: {}", quote(body))
                     }
                 }
             })

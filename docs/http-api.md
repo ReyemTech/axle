@@ -1195,8 +1195,9 @@ projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
 
 - `stages` with separate `completed` and `in_progress` measurements. Each has
   a sample count and a whole-second average, or `null` when no samples exist.
-- `review_rounds` by repository and pull request number, and `ci_causes` by
-  reported failing check name.
+- `review_rounds` by repository and pull request number, `review_rounds_p95` (the
+  95th percentile of those counts, nearest rank, or `null` without rounds), and
+  `ci_causes` by reported failing check name.
 - `flakes` with the number of observed failure episodes and how many passed
   on the same pull request head SHA. `flake_rate` is a fraction from 0 to 1,
   or `null` when there are no episodes in the period.

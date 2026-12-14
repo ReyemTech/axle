@@ -43,6 +43,11 @@ pub const REQUEST_MARKER: &str = "<!-- axl:review-request -->";
 /// comment is not posted again.
 pub const CAP_MARKER: &str = "<!-- axl:review-cap -->";
 
+/// What Axle asks of every requested round (always round 2 or later), under its attribution
+/// line, whatever `review.request_message` says.
+pub const INCREMENTAL_GUIDANCE: &str = "Review only the changes since your last reviewed \
+     head. Skip nits and pre-existing issues, and do not reopen resolved threads.";
+
 /// One changed file's part of a head's patch hash; see `crate::delivery::patch`.
 pub fn file_digest(f: &PrFile) -> String {
     patch::file_digest(&patch::FilePatch {
@@ -56,8 +61,8 @@ pub fn file_digest(f: &PrFile) -> String {
 pub use crate::delivery::patch::patch_hash;
 
 /// The comment asking for review round `round` of `max` on `head`: the owner's `message`,
-/// then Axle's attribution line naming `owner`, `note` (why it was not posted as asked) when
-/// there is one, and `REQUEST_MARKER`.
+/// then Axle's attribution line naming `owner`, `INCREMENTAL_GUIDANCE`, `note` (why it was
+/// not posted as asked) when there is one, and `REQUEST_MARKER`.
 pub fn request_body(
     message: &str,
     owner: &str,
@@ -71,6 +76,7 @@ pub fn request_body(
         "{}\n\n_Requested by Axle on behalf of {owner}, round {round} of {max}, head `{short}`_",
         message.trim()
     );
+    body.push_str(&format!("\n_{INCREMENTAL_GUIDANCE}_"));
     if let Some(note) = note {
         body.push_str(&format!("\n_{note}_"));
     }
@@ -441,7 +447,8 @@ impl DeliveryService {
                 "Review round needed on PR #{number}{at} ({}): the reviewer's last round had \
                  findings, they are resolved, and the head `{short}` has not been reviewed \
                  (round {rounds} of {max}). {why} comment `{message}` on the PR yourself (as \
-                 the owner, not as a bot), once.",
+                 the owner, not as a bot), once, with this line under it: \
+                 {INCREMENTAL_GUIDANCE}",
                 pr.url
             ),
             true,
@@ -476,6 +483,9 @@ mod tests {
         let head = "9E3D72Dabcdef0123456789abcdef0123456789";
         let body = request_body("@codex review", "mario", 3, 5, head, None);
         assert_eq!(request_head(&body).as_deref(), Some("9e3d72d"));
+        // Every request asks for an incremental round, whatever the owner's message says.
+        assert!(body.starts_with("@codex review\n\n_Requested by Axle"));
+        assert!(body.contains(&format!("\n_{INCREMENTAL_GUIDANCE}_\n")));
         let noted = request_body(
             "@codex review",
             "mario",

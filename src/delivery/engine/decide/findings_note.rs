@@ -20,6 +20,9 @@ pub struct Item {
     pub body: Option<String>,
     /// When it was left.
     pub at: Option<time::OffsetDateTime>,
+    /// A thread that raises a resolved thread's finding again on unchanged lines
+    /// (`Threads::re_raised`): listed, but it does not block on its own.
+    pub re_raised: bool,
 }
 
 /// The open review feedback on `s`: unresolved threads still on the diff that the PR's
@@ -53,6 +56,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 }),
                 body: Some(c.body.clone()),
                 at: Some(c.created_at),
+                re_raised: s.threads.re_raised(t),
             })
         })
         .collect();
@@ -95,6 +99,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 place: None,
                 body: None,
                 at: r.submitted_at,
+                re_raised: false,
             }),
     );
     out
@@ -244,6 +249,19 @@ mod tests {
             a.reason,
             "open review feedback on PR #7: 1 open thread(s), 0 change request(s)"
         );
+    }
+
+    #[test]
+    fn findings_note_marks_a_re_raised_thread() {
+        let mut s = snapshot("aaaaaaaa1");
+        let mut again = thread("t2", "rev", false, false);
+        if let Some(c) = again.first.as_mut() {
+            c.created_at = datetime!(2026-12-09 11:00 UTC);
+        }
+        s.threads.items = vec![thread("t1", "rev", true, false), again];
+        let found = items(&s);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].re_raised);
     }
 
     #[test]

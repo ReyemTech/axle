@@ -362,6 +362,7 @@ impl ServicePerformer {
                         who: i.who,
                         place: i.place,
                         body: i.body,
+                        re_raised: i.re_raised,
                     })
                     .collect();
                 d.engine_findings_note(task, pr, &items, since).await?
