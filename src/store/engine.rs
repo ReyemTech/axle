@@ -341,7 +341,8 @@ pub struct EngineActionWrite<'a> {
 }
 
 /// A row of the engine's decision log: one per (PR, head, rule, decision, task). A repeat of
-/// the same decision for the same task bumps `last_seen_at` and `seen_count`.
+/// the same decision for the same task bumps `last_seen_at` and `seen_count`. The executor
+/// coalesces identical skips for one hour before it calls the store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineAction {
     pub id: Uuid,
@@ -375,6 +376,9 @@ pub struct EngineActionFilter {
     pub outcome: Option<ActionOutcome>,
     pub credential: Option<String>,
     pub task_id: Option<Uuid>,
+    /// Include skipped decisions whose reason is that the PR is already merged or closed.
+    /// The Engine page hides these by default; other callers opt in when needed.
+    pub include_terminal_skips: bool,
     pub limit: u32,
 }
 

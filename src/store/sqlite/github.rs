@@ -164,8 +164,8 @@ impl SqliteStore {
         self.delivery_rows(Some(since)).await
     }
 
-    /// In flight (`settled: None`), or settled since a time: `done`, or at the project's
-    /// last stage, and updated at or after it.
+    /// In-flight tasks (`settled: None`), or recently done with an unfinished stage
+    /// (`settled`). Completed tasks at their final stage are no longer linked.
     async fn delivery_rows(&self, settled: Option<OffsetDateTime>) -> StoreResult<Vec<InFlight>> {
         let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
@@ -180,9 +180,40 @@ impl SqliteStore {
                FROM tasks t
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
-              WHERE t.scope_id = ?1
-                AND (CASE WHEN ?2 IS NULL THEN t.status NOT IN ('done', 'cancelled')
-                          ELSE t.status <> 'cancelled' AND t.updated_at >= ?2 END)
+               WHERE t.scope_id = ?1
+                AND ((CASE WHEN ?2 IS NULL THEN t.status NOT IN ('done', 'cancelled')
+                           ELSE t.status <> 'cancelled' AND t.updated_at >= ?2 END)
+                     OR EXISTS (
+                         SELECT 1 FROM engine_sends e
+                          WHERE e.scope_id = ?1 AND e.task_id = t.id
+                            AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                            AND e.state IN ('sending', 'failed'))
+                     OR EXISTS (
+                         SELECT 1 FROM engine_marks am
+                          WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(p.repo)
+                            AND am.number = p.number AND am.rule = 'auto_merge_request'
+                            AND p.state = 'merged'
+                            AND lower(am.head_sha) = lower(p.head_sha)
+                            AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)
+                     OR EXISTS (
+                         SELECT 1 FROM engine_marks m
+                         JOIN engine_marks o ON o.scope_id = ?1
+                           AND o.forge = m.forge AND o.host = m.host
+                           AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                           AND o.head_sha = 'stack_order'
+                         JOIN tasks ot ON ot.scope_id = ?1
+                           AND ot.id = json_extract(o.detail, '$.task')
+                          WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(p.repo)
+                            AND m.number = p.number
+                            AND m.head_sha IN ('stack_order', 'stack_order_member')
+                            AND m.rule LIKE 'stack_order:%'
+                            AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                              OR (m.head_sha = 'stack_order_member'
+                                  AND CAST(o.number AS TEXT) = CAST(
+                                      json_extract(m.detail, '$.parent') AS TEXT)))
+                            AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                            AND (ot.status NOT IN ('done', 'cancelled')
+                              OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1)))
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
@@ -209,11 +240,78 @@ impl SqliteStore {
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            let at_last = task.delivery_stage.is_some_and(|s| s >= last);
-            let keep = match settled {
-                None => !at_last,
-                Some(_) => at_last || task.status == crate::domain::TaskStatus::Done,
+            let unfinished_stage_send: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM engine_sends e
+                     WHERE e.scope_id = ?1 AND e.task_id = ?2
+                       AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                       AND e.state IN ('sending', 'failed'))",
+            )
+            .bind(in_scope)
+            .bind(task.id.to_string())
+            .fetch_one(&mut *conn)
+            .await?;
+            let pending_stack_order: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM engine_marks m
+                    JOIN engine_marks o ON o.scope_id = ?1
+                      AND o.forge = m.forge AND o.host = m.host
+                      AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                      AND o.head_sha = 'stack_order'
+                    JOIN tasks ot ON ot.scope_id = ?1
+                      AND ot.id = json_extract(o.detail, '$.task')
+                     WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(?2)
+                       AND m.number = ?3
+                       AND m.head_sha IN ('stack_order', 'stack_order_member')
+                       AND m.rule LIKE 'stack_order:%'
+                       AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                         OR (m.head_sha = 'stack_order_member'
+                             AND CAST(o.number AS TEXT) = CAST(
+                                 json_extract(m.detail, '$.parent') AS TEXT)))
+                       AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                       AND (ot.status NOT IN ('done', 'cancelled')
+                         OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1))",
+            )
+            .bind(in_scope)
+            .bind(&pr.repo)
+            .bind(pr.number)
+            .fetch_one(&mut *conn)
+            .await?;
+            let pending_auto_merge_audit = if pr.merged_at.is_some() {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM engine_marks am
+                         WHERE am.scope_id = ?1 AND lower(am.repo_path) = lower(?2)
+                           AND am.number = ?3 AND am.rule = 'auto_merge_request'
+                           AND lower(am.head_sha) = lower(?4)
+                           AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)",
+                )
+                .bind(in_scope)
+                .bind(&pr.repo)
+                .bind(pr.number)
+                .bind(pr.head_sha.as_deref().unwrap_or_default())
+                .fetch_one(&mut *conn)
+                .await?
+            } else {
+                false
             };
+            if pr.state == crate::domain::PrState::Closed
+                && pr.merged_at.is_none()
+                && !pending_stack_order
+            {
+                continue;
+            }
+            let at_last = task.delivery_stage.is_some_and(|s| s >= last);
+            let active_task = !matches!(
+                task.status,
+                crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+            );
+            let keep = unfinished_stage_send
+                || pending_stack_order
+                || pending_auto_merge_audit
+                || (settled.is_none() && active_task)
+                || (!at_last
+                    && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {
                 continue;
             }

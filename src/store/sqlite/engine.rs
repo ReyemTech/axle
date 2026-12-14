@@ -375,7 +375,14 @@ impl SqliteStore {
         let actions = sqlx::query(
             "DELETE FROM engine_actions WHERE scope_id = ?1 AND rowid IN (
                  SELECT rowid FROM engine_actions
-                  WHERE scope_id = ?1 AND last_seen_at < ?2 LIMIT ?3)",
+                  WHERE scope_id = ?1 AND last_seen_at < ?2
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_sends e
+                         WHERE e.scope_id = ?1 AND e.scope_id = engine_actions.scope_id
+                           AND e.send_key = engine_actions.idempotency_key
+                           AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                           AND e.state IN ('sending', 'failed'))
+                  LIMIT ?3)",
         )
         .bind(in_scope)
         .bind(ts::enc(before))
@@ -385,8 +392,70 @@ impl SqliteStore {
         .rows_affected();
         let snapshots = sqlx::query(
             "DELETE FROM pr_snapshots WHERE scope_id = ?1 AND rowid IN (
-                 SELECT rowid FROM pr_snapshots
-                  WHERE scope_id = ?1 AND taken_at < ?2 LIMIT ?3)",
+                 SELECT s.rowid FROM pr_snapshots s
+                  WHERE s.scope_id = ?1 AND s.taken_at < ?2
+                    AND NOT (s.state = 'merged' AND EXISTS (
+                        SELECT 1 FROM task_prs p
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = ?1
+                          AND t.scope_id = p.scope_id
+                        JOIN project_delivery d
+                          ON d.project_id = t.project_id AND d.scope_id = ?1
+                          AND d.scope_id = t.scope_id
+                        WHERE p.scope_id = ?1 AND p.scope_id = s.scope_id AND p.number = s.number
+                          AND lower(p.repo) = lower(s.repo_path)
+                          AND t.status <> 'cancelled'
+                          AND ((t.status <> 'done' OR t.updated_at >= ?2) OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = ?1 AND e.scope_id = s.scope_id AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed')))
+                          AND d.github_enabled = 1 AND d.repo IS NOT NULL
+                          AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'
+                          AND (
+                              COALESCE(CASE t.delivery_stage
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                                < CASE (
+                                    SELECT stage.value FROM json_each(d.stages) AS stage
+                                     ORDER BY CAST(stage.key AS INTEGER) DESC LIMIT 1)
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_sends e
+                                   WHERE e.scope_id = ?1 AND e.scope_id = s.scope_id
+                                     AND e.task_id = t.id
+                                     AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                     AND e.state IN ('sending', 'failed'))
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_marks am
+                                   WHERE am.scope_id = ?1 AND am.scope_id = s.scope_id
+                                     AND lower(am.repo_path) = lower(p.repo)
+                                     AND am.number = p.number
+                                     AND lower(am.head_sha) = lower(s.head_sha)
+                                     AND am.rule = 'auto_merge_request'
+                                     AND COALESCE(json_extract(am.detail, '$.audited'), 0) <> 1)
+                          )
+                    ))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_marks m
+                        JOIN engine_marks o ON o.scope_id = ?1 AND o.scope_id = m.scope_id
+                          AND o.forge = m.forge AND o.host = m.host
+                          AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                          AND o.head_sha = 'stack_order'
+                        JOIN tasks ot ON ot.scope_id = ?1 AND ot.scope_id = o.scope_id
+                          AND ot.id = json_extract(o.detail, '$.task')
+                         WHERE m.scope_id = ?1 AND m.scope_id = s.scope_id AND m.number = s.number
+                           AND lower(m.repo_path) = lower(s.repo_path)
+                           AND m.head_sha IN ('stack_order', 'stack_order_member')
+                           AND m.rule LIKE 'stack_order:%'
+                           AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                             OR (m.head_sha = 'stack_order_member'
+                                 AND CAST(o.number AS TEXT) = CAST(
+                                     json_extract(m.detail, '$.parent') AS TEXT)))
+                           AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                           AND (ot.status NOT IN ('done', 'cancelled')
+                             OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1))
+                  LIMIT ?3)",
         )
         .bind(in_scope)
         .bind(ts::enc(before))
@@ -617,8 +686,11 @@ impl SqliteStore {
                 AND (?4 IS NULL OR head_sha = ?4) AND (?5 IS NULL OR rule = ?5)
                 AND (?6 IS NULL OR outcome = ?6) AND (?7 IS NULL OR credential = ?7)
                 AND (?8 IS NULL OR task_id = ?8)
-              ORDER BY last_seen_at DESC, id DESC
-              LIMIT ?9"
+                AND (?9 OR NOT (decision = 'skip' AND
+                     (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
+                      reason LIKE 'PR was closed without merging%')))
+              ORDER BY first_seen_at DESC, id DESC
+              LIMIT ?10"
         ))
         .bind(in_scope)
         .bind(f.repo_path.as_deref())
@@ -628,6 +700,7 @@ impl SqliteStore {
         .bind(f.outcome.map(ActionOutcome::as_str))
         .bind(f.credential.as_deref())
         .bind(f.task_id.map(|t| t.to_string()))
+        .bind(f.include_terminal_skips)
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;

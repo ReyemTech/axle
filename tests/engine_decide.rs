@@ -18,9 +18,11 @@ use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
 };
+use axle::metrics::Metrics;
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::store::metered::{MeteredStore, StoreTally};
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey,
     ShadowDiffFilter, ShadowVerdict, SnapshotWrite, Store,
@@ -82,7 +84,20 @@ store_matrix!(executor_records_each_decision_once, |store: Arc<
         .await
         .unwrap();
     assert_eq!(rows.len(), 3);
-    assert!(rows.iter().all(|r| r.seen_count == 3), "{rows:?}");
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.decision == DecisionKind::Action)
+            .unwrap()
+            .seen_count,
+        3,
+        "actions still record each repeat: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .filter(|r| r.decision == DecisionKind::Skip)
+            .all(|r| r.seen_count == 1),
+        "identical skips are throttled for an hour: {rows:?}"
+    );
     assert!(rows.iter().all(|r| r.mode == ActionMode::Shadow));
     let ci = rows.iter().find(|r| r.rule == "ci_note").unwrap();
     assert_eq!(ci.outcome, ActionOutcome::Pending);
@@ -118,6 +133,46 @@ store_matrix!(executor_records_each_decision_once, |store: Arc<
         4
     );
 });
+
+store_matrix!(
+    engine_listing_hides_terminal_skips_by_default,
+    |store: Arc<dyn Store>| async move {
+        let k = key();
+        let ds = vec![
+            Decision::skip(RuleId::CI_NOTE, "PR is merged"),
+            Decision::skip(RuleId::FINDINGS_NOTE, "PR is closed"),
+            Decision::skip(RuleId::REVIEW_ROUND, "no open review feedback"),
+        ];
+        let decisions = PrDecisions {
+            key: &k,
+            head_sha: "aaa",
+            task_id: None,
+            credential: None,
+            decisions: &ds,
+            snapshot_taken_at: None,
+        };
+        Executor::shadow(store.clone())
+            .record(&decisions, T0)
+            .await
+            .unwrap();
+
+        let visible = store
+            .list_engine_actions(&EngineActionFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].reason, "no open review feedback");
+
+        let all = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 3);
+    }
+);
 
 store_matrix!(
     executor_skips_done_keys,
@@ -529,57 +584,226 @@ store_matrix!(
     }
 );
 
-store_matrix!(pass_compares_recently_settled_task, |store: Arc<
-    dyn Store,
->| async move {
-    let clock = Arc::new(TestClock::new(T0));
-    let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
-    // The old poller saw the merge first: Merged is the last stage, so the task is done
-    // and has left the in-flight set before the engine looks.
-    tasks
-        .complete(&owner, task, Completion::default())
-        .await
-        .unwrap();
-    delivery.advance(task).await.unwrap();
-    assert!(
-        store
-            .delivery_in_flight()
+store_matrix!(
+    terminal_merged_pr_only_runs_pending_release_stage,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        let project = owner.project.as_ref().unwrap();
+        delivery
+            .set_stages(
+                project,
+                vec![
+                    DeliveryStage::InPr,
+                    DeliveryStage::Merged,
+                    DeliveryStage::Released,
+                ],
+            )
             .await
-            .unwrap()
-            .iter()
-            .all(|f| f.task.id != task)
-    );
-    let mut s = snapshot("passing");
-    s.change.state = axle::delivery::engine::model::CrState::Merged;
-    s.change.merge_commit_sha = Some("mmmmmmmm1".into());
-    store_snapshot(&store, &s).await;
-    let r = pass(&store, &clock).run().await;
-    assert_eq!(r.prs, 1, "the settled task is still decided");
-    let diffs = store
-        .list_shadow_diffs(&ShadowDiffFilter {
-            rule: Some("stage_merged".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(diffs.len(), 1);
-    assert_eq!(diffs[0].verdict, ShadowVerdict::Match);
-    assert!(
-        diffs[0]
-            .engine_reason
-            .starts_with("task is already at merged"),
-        "{}",
-        diffs[0].engine_reason
-    );
-    assert!(
-        diffs[0].old_reason.starts_with("recorded merged"),
-        "{}",
-        diffs[0].old_reason
-    );
-    // Past the follow window it is left alone.
-    clock.advance(Duration::hours(2));
-    assert_eq!(pass(&store, &clock).run().await.prs, 0);
-});
+            .unwrap();
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery.advance(task).await.unwrap();
+
+        let mut merged = snapshot("passing");
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.change.merge_commit_sha = Some("merge12345".into());
+        store_snapshot(&store, &merged).await;
+
+        let metered: Arc<dyn Store> =
+            Arc::new(MeteredStore::new(store.clone(), Arc::new(Metrics::new())));
+        let tally = Arc::new(StoreTally::default());
+        let report = StoreTally::scope(tally.clone(), pass(&metered, &clock).run()).await;
+        assert_eq!(report.prs, 1);
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].rule, "release_stage");
+        assert_eq!(rows[0].seen_count, 1);
+        assert_eq!(
+            tally
+                .top(100)
+                .iter()
+                .find(|m| m.method == "record_engine_action")
+                .map(|m| m.calls),
+            Some(1)
+        );
+
+        // The repeated identical Skip is still observed but does not rewrite the row.
+        let second = StoreTally::scope(
+            Arc::new(StoreTally::default()),
+            pass(&metered, &clock).run(),
+        )
+        .await;
+        assert_eq!(second.prs, 1);
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seen_count, 1);
+
+        // Once an hour has elapsed, the unchanged Skip is refreshed once.
+        clock.advance(Duration::hours(1));
+        pass(&metered, &clock).run().await;
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows[0].seen_count, 2);
+
+        delivery.advance(task).await.unwrap();
+        let settled_tally = Arc::new(StoreTally::default());
+        let settled = StoreTally::scope(settled_tally.clone(), pass(&metered, &clock).run()).await;
+        assert_eq!(settled.prs, 0, "final-stage PRs leave the linked set");
+        assert!(
+            settled_tally
+                .top(100)
+                .iter()
+                .all(|m| m.method != "record_engine_action")
+        );
+    }
+);
+
+store_matrix!(
+    terminal_merged_pr_at_last_stage_writes_no_rules,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery.advance(task).await.unwrap();
+
+        let mut merged = snapshot("passing");
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.change.merge_commit_sha = Some("merge12345".into());
+        store_snapshot(&store, &merged).await;
+        let metered: Arc<dyn Store> =
+            Arc::new(MeteredStore::new(store.clone(), Arc::new(Metrics::new())));
+        let tally = Arc::new(StoreTally::default());
+        let report = StoreTally::scope(tally.clone(), pass(&metered, &clock).run()).await;
+        assert_eq!(report.prs, 0);
+        assert!(
+            tally
+                .top(100)
+                .iter()
+                .all(|m| m.method != "record_engine_action")
+        );
+        assert!(
+            store
+                .list_engine_actions(&EngineActionFilter {
+                    include_terminal_skips: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    terminal_merged_pr_without_release_only_runs_deploy_stage,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        delivery
+            .set_stages(
+                owner.project.as_ref().unwrap(),
+                vec![
+                    DeliveryStage::InPr,
+                    DeliveryStage::Merged,
+                    DeliveryStage::Deployed,
+                ],
+            )
+            .await
+            .unwrap();
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery.advance(task).await.unwrap();
+
+        let mut merged = snapshot("passing");
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.change.merge_commit_sha = Some("merge12345".into());
+        store_snapshot(&store, &merged).await;
+
+        let report = pass(&store, &clock).run().await;
+        assert_eq!(report.prs, 1);
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].rule, "deploy_stage");
+    }
+);
+
+store_matrix!(
+    pass_drops_recently_settled_task_at_final_stage,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        // Merged is the project's last stage, so a task that reaches it is no longer linked
+        // for rule evaluation, even during the settled-follow window.
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery.advance(task).await.unwrap();
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .all(|f| f.task.id != task)
+        );
+        let mut s = snapshot("passing");
+        s.change.state = axle::delivery::engine::model::CrState::Merged;
+        s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        store_snapshot(&store, &s).await;
+        let r = pass(&store, &clock).run().await;
+        assert_eq!(r.prs, 0, "the final-stage task is not decided");
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("stage_merged".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(diffs.is_empty());
+        assert!(
+            store
+                .list_engine_actions(&EngineActionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // It remains unlinked after the follow window too.
+        clock.advance(Duration::hours(2));
+        assert_eq!(pass(&store, &clock).run().await.prs, 0);
+    }
+);
 
 store_matrix!(
     pass_old_only_auto_complete,

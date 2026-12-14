@@ -356,7 +356,15 @@ impl PostgresStore {
         let actions = sqlx::query(
             "DELETE FROM engine_actions WHERE ctid IN (
                  SELECT ctid FROM engine_actions
-                  WHERE scope_id = axl_current_scope() AND last_seen_at < $1 LIMIT $2)",
+                  WHERE scope_id = axl_current_scope() AND last_seen_at < $1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_sends e
+                         WHERE e.scope_id = axl_current_scope()
+                           AND e.scope_id = engine_actions.scope_id
+                           AND e.send_key = engine_actions.idempotency_key
+                           AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                           AND e.state IN ('sending', 'failed'))
+                  LIMIT $2)",
         )
         .bind(before)
         .bind(batch)
@@ -364,9 +372,76 @@ impl PostgresStore {
         .await?
         .rows_affected();
         let snapshots = sqlx::query(
-            "DELETE FROM pr_snapshots WHERE ctid IN (
-                 SELECT ctid FROM pr_snapshots
-                  WHERE scope_id = axl_current_scope() AND taken_at < $1 LIMIT $2)",
+            "DELETE FROM pr_snapshots AS target WHERE target.ctid IN (
+                 SELECT snap.ctid FROM pr_snapshots snap
+                  WHERE snap.scope_id = axl_current_scope() AND snap.taken_at < $1
+                    AND NOT (snap.state = 'merged' AND EXISTS (
+                        SELECT 1 FROM task_prs p
+                        JOIN tasks t ON t.id = p.task_id AND t.scope_id = axl_current_scope()
+                          AND t.scope_id = p.scope_id
+                        JOIN project_delivery d
+                          ON d.project_id = t.project_id AND d.scope_id = axl_current_scope()
+                          AND d.scope_id = t.scope_id
+                        WHERE p.scope_id = snap.scope_id AND p.number = snap.number
+                          AND lower(p.repo) = lower(snap.repo_path)
+                          AND t.status <> 'cancelled'
+                          AND ((t.status <> 'done' OR t.updated_at >= $1) OR EXISTS (
+                              SELECT 1 FROM engine_sends e
+                               WHERE e.scope_id = axl_current_scope()
+                                 AND e.scope_id = snap.scope_id AND e.task_id = t.id
+                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                 AND e.state IN ('sending', 'failed')))
+                          AND d.github_enabled AND d.repo IS NOT NULL
+                          AND lower(d.repo) = lower(p.repo) AND d.stages <> '[]'::jsonb
+                          AND (
+                              COALESCE(CASE t.delivery_stage
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END, 0)
+                                < CASE (
+                                    SELECT stage.value FROM jsonb_array_elements_text(d.stages)
+                                      WITH ORDINALITY AS stage(value, ord)
+                                     ORDER BY stage.ord DESC LIMIT 1)
+                                  WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2
+                                  WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_sends e
+                                   WHERE e.scope_id = axl_current_scope()
+                                     AND e.scope_id = snap.scope_id AND e.task_id = t.id
+                                     AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                                     AND e.state IN ('sending', 'failed'))
+                              OR EXISTS (
+                                  SELECT 1 FROM engine_marks am
+                                   WHERE am.scope_id = axl_current_scope()
+                                     AND am.scope_id = snap.scope_id
+                                     AND lower(am.repo_path) = lower(p.repo)
+                                     AND am.number = p.number
+                                     AND lower(am.head_sha) = lower(snap.head_sha)
+                                     AND am.rule = 'auto_merge_request'
+                                     AND am.detail->>'audited' IS DISTINCT FROM 'true')
+                          )
+                    ))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_marks m
+                        JOIN engine_marks o ON o.scope_id = axl_current_scope()
+                          AND o.scope_id = m.scope_id
+                          AND o.forge = m.forge AND o.host = m.host
+                          AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                          AND o.head_sha = 'stack_order'
+                        JOIN tasks ot ON ot.scope_id = axl_current_scope()
+                          AND ot.scope_id = o.scope_id
+                          AND ot.id = (o.detail->>'task')::uuid
+                         WHERE m.scope_id = axl_current_scope()
+                           AND m.scope_id = snap.scope_id AND m.number = snap.number
+                           AND lower(m.repo_path) = lower(snap.repo_path)
+                           AND m.head_sha IN ('stack_order', 'stack_order_member')
+                           AND m.rule LIKE 'stack_order:%'
+                           AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                             OR (m.head_sha = 'stack_order_member'
+                                 AND o.number::text = m.detail->>'parent'))
+                           AND o.detail->>'closed' IS DISTINCT FROM 'true'
+                           AND (ot.status NOT IN ('done', 'cancelled')
+                             OR o.detail->>'closing' = 'true'))
+                  LIMIT $2)",
         )
         .bind(before)
         .bind(batch)
@@ -586,8 +661,11 @@ impl PostgresStore {
                 AND ($3::text IS NULL OR head_sha = $3) AND ($4::text IS NULL OR rule = $4)
                 AND ($5::text IS NULL OR outcome = $5) AND ($6::text IS NULL OR credential = $6)
                 AND ($7::uuid IS NULL OR task_id = $7)
-              ORDER BY last_seen_at DESC, id DESC
-              LIMIT $8"
+                AND ($8::boolean OR NOT (decision = 'skip' AND
+                     (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
+                      reason LIKE 'PR was closed without merging%')))
+              ORDER BY first_seen_at DESC, id DESC
+              LIMIT $9"
         ))
         .bind(f.repo_path.as_deref())
         .bind(f.number)
@@ -596,6 +674,7 @@ impl PostgresStore {
         .bind(f.outcome.map(ActionOutcome::as_str))
         .bind(f.credential.as_deref())
         .bind(f.task_id)
+        .bind(f.include_terminal_skips)
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;

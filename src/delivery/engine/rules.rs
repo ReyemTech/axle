@@ -43,7 +43,8 @@ use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
-    InFlight, PrKey, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store, StoreResult,
+    InFlight, PrKey, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
+    StoreResult,
 };
 
 /// The most stacked PRs above a bottom PR that `auto_merge` reads.
@@ -689,6 +690,40 @@ impl RulePass {
         Ok(found)
     }
 
+    /// Open ordering rounds this PR can close after its live chain stops reaching them.
+    async fn orphaned_order_tasks_for_pr(
+        &self,
+        key: &PrKey,
+        number: i64,
+    ) -> StoreResult<Vec<stack_order::Orphan>> {
+        let mut out = Vec::new();
+        for mark in self.store.engine_marks(key).await? {
+            if mark.head_sha != stack_order::MARK_HEAD && mark.head_sha != stack_order::MEMBER_HEAD
+            {
+                continue;
+            }
+            let Some((_, parent, prs)) = stack_order::parse_mark_rule(&mark.rule) else {
+                continue;
+            };
+            let ours = if mark.head_sha == stack_order::MARK_HEAD {
+                parent == number
+            } else {
+                prs.contains(&number)
+            };
+            if !ours {
+                continue;
+            }
+            if let Some(orphan) = self.order_orphan(key, parent, prs).await?
+                && !out
+                    .iter()
+                    .any(|existing: &stack_order::Orphan| existing.task == orphan.task)
+            {
+                out.push(orphan);
+            }
+        }
+        Ok(out)
+    }
+
     /// What `stack_order` reads for `snap`: the sibling set on its own target branch (it and
     /// `siblings` targeting it, below an open parent), and every set an ordering mark on its
     /// parent or grandparent records with it in it (a lower PR left alone on the parent's
@@ -708,35 +743,16 @@ impl RulePass {
             orphans: Vec::new(),
             escalate_after: time::Duration::hours(settings.escalate_after_hours()),
         };
-        if !settings.register_stacks() {
-            return Ok(out);
-        }
         let key = snap.key();
         let number = snap.change.number;
-        // Rounds the live chain no longer reaches, found through this PR's own marks: as the
-        // parent (the ordering mark), or as a sibling (the pointer the ask left). Read on
-        // every pass, the PR's open or not: once the parent merges or closes, GitHub retargets
-        // the siblings, and nothing else leads back to the round.
-        for m in self.store.engine_marks(&key).await? {
-            if m.head_sha != stack_order::MARK_HEAD && m.head_sha != stack_order::MEMBER_HEAD {
-                continue;
-            }
-            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
-                continue;
-            };
-            let mine = if m.head_sha == stack_order::MARK_HEAD {
-                p == number
-            } else {
-                prs.contains(&number)
-            };
-            if !mine {
-                continue;
-            }
-            if let Some(o) = self.order_orphan(&key, p, prs).await?
-                && !out.orphans.iter().any(|x| x.task == o.task)
-            {
-                out.orphans.push(o);
-            }
+        // Rounds the live chain no longer reaches, found through this PR's own marks.
+        // Read on every pass, the PR's open or not: once the parent merges or closes,
+        // GitHub retargets the siblings, and nothing else leads back to the round.
+        if settings.register_stacks() || snap.change.state != CrState::Open {
+            out.orphans = self.orphaned_order_tasks_for_pr(&key, number).await?;
+        }
+        if !settings.register_stacks() {
+            return Ok(out);
         }
         if snap.change.state != CrState::Open {
             return Ok(out);
@@ -1461,6 +1477,147 @@ impl RulePass {
             .map(|r| r.stage)
             .max()
             .max(f.task.delivery_stage);
+        let delivery = DeliveryContext::of(&f.delivery);
+        let terminal = snap.change.state != CrState::Open;
+        let mut marks = if terminal && snap.change.state == CrState::Merged {
+            self.store.engine_marks(&key).await?
+        } else {
+            Vec::new()
+        };
+        let pending_auto_merge_audit = terminal
+            && snap.change.state == CrState::Merged
+            && marks.iter().rev().any(|mark| {
+                mark.rule == super::decide::auto_merge::REQUEST_MARK_RULE
+                    && mark.head_sha.eq_ignore_ascii_case(&snap.change.head_sha)
+                    && mark
+                        .detail
+                        .get(super::decide::auto_merge::AUDITED)
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+            });
+        // A terminal PR must stay linked until it closes its orphaned ordering round. A live
+        // sibling may no longer reach a closed parent after GitHub retargets the chain.
+        let terminal_stack_order = terminal
+            && !self
+                .orphaned_order_tasks_for_pr(&key, snap.change.number)
+                .await?
+                .is_empty();
+        let stage = stage.or(f.task.delivery_stage);
+        let next_stage = if snap.change.state == CrState::Merged {
+            if stage.is_none_or(|s| s < crate::domain::DeliveryStage::Merged)
+                && delivery.has(crate::domain::DeliveryStage::Merged)
+            {
+                Some("stage_merged")
+            } else if delivery.has(crate::domain::DeliveryStage::Released)
+                && stage.is_none_or(|s| s < crate::domain::DeliveryStage::Released)
+            {
+                Some("release_stage")
+            } else if delivery.has(crate::domain::DeliveryStage::Deployed)
+                && stage.is_none_or(|s| s < crate::domain::DeliveryStage::Deployed)
+                && (!delivery.has(crate::domain::DeliveryStage::Released)
+                    || stage.is_some_and(|s| s >= crate::domain::DeliveryStage::Released))
+            {
+                Some("deploy_stage")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_terminal_rule = self
+            .registry
+            .rules()
+            .iter()
+            .any(|rule| rule.acts_on_terminal());
+        // A stage action can write the task stage and fail before writing its signal. Keep
+        // that stage rule active until its send ledger is finished, even after the task
+        // reached its final stage and would normally leave the linked set.
+        let mut stage_replays = HashSet::new();
+        if terminal && self.live {
+            for action in self
+                .store
+                .latest_engine_actions_for_task(f.task.id.as_uuid())
+                .await?
+            {
+                if !matches!(
+                    action.rule.as_str(),
+                    "stage_merged" | "release_stage" | "deploy_stage"
+                ) {
+                    continue;
+                }
+                let Some(idempotency_key) = action.idempotency_key.as_deref() else {
+                    continue;
+                };
+                let Some(send) = self.store.engine_send(idempotency_key).await? else {
+                    continue;
+                };
+                if matches!(send.state, SendState::Sending | SendState::Failed) {
+                    stage_replays.insert(action.rule);
+                }
+            }
+        }
+        // A parent with live children is neither auto-completed nor retargeted. Open PRs
+        // also need this read for both rules; terminal PRs need it when either can run.
+        let terminal_auto_complete = settings.auto_complete()
+            && matches!(
+                f.task.status,
+                crate::domain::TaskStatus::Claimed | crate::domain::TaskStatus::Blocked
+            );
+        let record_later_releases = snap.change.state == CrState::Merged
+            && delivery.has(crate::domain::DeliveryStage::Released)
+            && delivery.has(crate::domain::DeliveryStage::Deployed)
+            && stage.is_some_and(|s| {
+                s >= crate::domain::DeliveryStage::Released
+                    && s < crate::domain::DeliveryStage::Deployed
+            })
+            && matches!(
+                delivery.release_source,
+                crate::domain::ReleaseSource::GithubReleases
+                    | crate::domain::ReleaseSource::GithubTags
+            );
+        let live_children = if !terminal || settings.retarget_stacked() || terminal_auto_complete {
+            self.store
+                .children_of(&[f.task.id])
+                .await?
+                .iter()
+                .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
+                .count()
+        } else {
+            0
+        };
+        if terminal
+            && next_stage.is_none()
+            && stage_replays.is_empty()
+            && !terminal_stack_order
+            && !pending_auto_merge_audit
+            && !has_terminal_rule
+            && !terminal_auto_complete
+            && !(settings.retarget_stacked() && live_children > 0)
+        {
+            return Ok(());
+        }
+        let registry = if terminal {
+            let mut selected = RuleRegistry::new();
+            for rule in self.registry.rules() {
+                let id = rule.id();
+                let active = has_terminal_rule && rule.acts_on_terminal()
+                    || Some(id) == next_stage
+                    || stage_replays.contains(id)
+                    || (id == "release_stage" && record_later_releases)
+                    || (id == "auto_merge" && pending_auto_merge_audit)
+                    || (id == "stack_order" && terminal_stack_order)
+                    || (id == "auto_complete" && terminal_auto_complete)
+                    || (id == "stack_retarget" && settings.retarget_stacked() && live_children > 0);
+                if active {
+                    selected
+                        .register(rule.clone())
+                        .expect("registered rule ids are unique");
+                }
+            }
+            Arc::new(selected)
+        } else {
+            self.registry.clone()
+        };
         let completed_at = events
             .iter()
             .rev()
@@ -1480,9 +1637,10 @@ impl RulePass {
         let stack_order = self
             .stack_order(&repo, &snap, &parents, &siblings, &settings)
             .await?;
-        let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
-        let mut marks = self.store.engine_marks(&key).await?;
+        if !terminal || snap.change.state != CrState::Merged {
+            marks = self.store.engine_marks(&key).await?;
+        }
         marks.extend(virtual_marks(&key, &f.pr, now));
         record_review_carry(
             &*self.store,
@@ -1494,14 +1652,6 @@ impl RulePass {
             &self.log,
         )
         .await;
-        // A parent with live children is not auto-completed: one read of its children.
-        let live_children = self
-            .store
-            .children_of(&[f.task.id])
-            .await?
-            .iter()
-            .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
-            .count();
         let task_id: Uuid = f.task.id.as_uuid();
         let mode = Mode::from_word(settings.auto_merge());
         let auto_merge_ctx = if mode == Mode::Off {
@@ -1537,13 +1687,12 @@ impl RulePass {
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
             stack_order: &stack_order,
         };
-        let decisions =
-            narrow_auto_complete(decide(&self.registry, &snap, &marks, &ctx, now), || {
-                self.lifecycle.may_auto_complete(&f.task, &snap)
-            });
+        let decisions = narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
+            self.lifecycle.may_auto_complete(&f.task, &snap)
+        });
         let head = snap.change.head_sha.as_str();
         let owners: HashMap<String, Owner> = if self.live {
-            self.registry
+            registry
                 .rules()
                 .iter()
                 .map(|r| (r.id().to_string(), owner(&settings, r.id())))

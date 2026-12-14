@@ -696,6 +696,13 @@ impl Observer {
         // any), so PRs that keep failing cannot hold the allowance from the rest.
         let mut due = Vec::new();
         for f in linked {
+            if !f.delivery.stages.contains(&DeliveryStage::Merged)
+                || f.task
+                    .delivery_stage
+                    .is_some_and(|stage| stage >= DeliveryStage::Merged)
+            {
+                continue;
+            }
             let Some(n) = f.pr.number else { continue };
             if !seen.insert(n) {
                 continue;
@@ -832,17 +839,34 @@ impl Observer {
                 continue;
             }
             let d = &f.delivery;
+            let deploy_pending = d.stages.contains(&DeliveryStage::Deployed)
+                && f.task
+                    .delivery_stage
+                    .is_none_or(|stage| stage < DeliveryStage::Deployed)
+                && (!d.stages.contains(&DeliveryStage::Released)
+                    || f.task
+                        .delivery_stage
+                        .is_some_and(|stage| stage >= DeliveryStage::Released));
+            // While waiting for Deployed, keep comparing later releases too: the action
+            // records each containing release on the task, so a deployment naming a later
+            // version can still match it.
+            let record_later_releases = deploy_pending
+                && d.stages.contains(&DeliveryStage::Released)
+                && f.task
+                    .delivery_stage
+                    .is_some_and(|stage| stage >= DeliveryStage::Released);
+            let release_pending = d.stages.contains(&DeliveryStage::Released)
+                && (f
+                    .task
+                    .delivery_stage
+                    .is_none_or(|stage| stage < DeliveryStage::Released)
+                    || record_later_releases);
             let releases_from = match d.release_source {
-                ReleaseSource::GithubReleases if d.stages.contains(&DeliveryStage::Released) => {
-                    Some(ReleaseList::Releases)
-                }
-                ReleaseSource::GithubTags if d.stages.contains(&DeliveryStage::Released) => {
-                    Some(ReleaseList::Tags)
-                }
+                ReleaseSource::GithubReleases if release_pending => Some(ReleaseList::Releases),
+                ReleaseSource::GithubTags if release_pending => Some(ReleaseList::Tags),
                 _ => None,
             };
-            let deploys_on = d.deploy_source == DeploySource::GithubDeployments
-                && d.stages.contains(&DeliveryStage::Deployed);
+            let deploys_on = d.deploy_source == DeploySource::GithubDeployments && deploy_pending;
             if releases_from.is_none() && !deploys_on {
                 continue;
             }
@@ -881,8 +905,6 @@ impl Observer {
             else {
                 continue;
             };
-            let carry = f.task.delivery_stage == Some(DeliveryStage::Released)
-                && d.stages.contains(&DeliveryStage::Deployed);
             let previous = stored
                 .iter()
                 .find(|s| s.key.number == n)
@@ -944,9 +966,10 @@ impl Observer {
                                     (Some(p), Some(m)) => p >= m,
                                     _ => true,
                                 };
-                            // A task at Released that waits for Deployed is checked against every
-                            // eligible release, so later versions record it too.
-                            if !eligible || (found && !carry) || view.releases_error.is_some() {
+                            if !eligible
+                                || (found && !record_later_releases)
+                                || view.releases_error.is_some()
+                            {
                                 continue;
                             }
                             r.contains = known(&r.id);

@@ -45,6 +45,8 @@ pub(super) struct ActivityQuery {
     rule: Option<String>,
     outcome: Option<String>,
     credential: Option<String>,
+    #[serde(default)]
+    include_terminal_skips: bool,
 }
 
 /// A query value, `None` when absent or blank.
@@ -63,6 +65,7 @@ pub(super) struct ActivityFilters {
     rule: String,
     outcome: String,
     credential: String,
+    include_terminal_skips: bool,
 }
 
 pub(super) struct ActivityView {
@@ -316,6 +319,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         rule: rule.clone(),
         outcome,
         credential: given(&q.credential),
+        include_terminal_skips: q.include_terminal_skips,
         limit: ENGINE_ACTIONS_LIMIT,
         ..EngineActionFilter::default()
     };
@@ -336,6 +340,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
             rule: rule.unwrap_or_default(),
             outcome: outcome.map(|o| o.as_str().to_string()).unwrap_or_default(),
             credential: given(&q.credential).unwrap_or_default(),
+            include_terminal_skips: q.include_terminal_skips,
         },
         rows,
     })

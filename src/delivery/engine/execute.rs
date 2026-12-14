@@ -37,8 +37,8 @@ use super::perform::{PerformTarget, Performed, Performer};
 use super::registry::ActionHandlers;
 use crate::domain::{PrState, ProjectId, Task, TaskPr};
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionWrite, EngineSendClaim,
-    EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
+    ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionFilter, EngineActionWrite,
+    EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
 };
 
 /// How long a send claim holds before another attempt may take it over.
@@ -190,6 +190,33 @@ impl Executor {
         let _held = lock.lock().await;
         let mut out = Vec::with_capacity(d.decisions.len());
         let mut first_err: Option<StoreError> = None;
+        // Direct store writes always bump their count. The executor coalesces identical skips
+        // for one hour with one read per PR pass, avoiding a write transaction per skipped rule.
+        let needs_skip_throttle = d
+            .decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::Skip { .. } | Decision::Satisfied { .. }));
+        let recent_actions = if needs_skip_throttle {
+            match self
+                .store
+                .list_engine_actions(&EngineActionFilter {
+                    repo_path: Some(d.key.repo_path.clone()),
+                    number: Some(d.key.number),
+                    head_sha: Some(d.head_sha.to_string()),
+                    include_terminal_skips: true,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    first_err = Some(e);
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         for decision in d.decisions {
             let rule = decision.rule().as_str();
             let owner = live.and_then(|l| l.owners.get(rule).copied());
@@ -234,6 +261,13 @@ impl Executor {
             }
             let row = match decision {
                 Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => {
+                    if needs_skip_throttle
+                        && let Some(previous) =
+                            recent_identical_skip(&recent_actions, d, rule, reason, now)
+                    {
+                        out.push(previous.clone());
+                        continue;
+                    }
                     let detail = with_snapshot(
                         if matches!(decision, Decision::Satisfied { .. }) {
                             serde_json::json!({ "satisfied": true })
@@ -587,6 +621,31 @@ impl Executor {
         };
         write(ActionMode::Live, outcome, class, reason).await
     }
+}
+
+fn recent_identical_skip<'a>(
+    actions: &'a [EngineAction],
+    d: &PrDecisions<'_>,
+    rule: &str,
+    reason: &str,
+    now: OffsetDateTime,
+) -> Option<&'a EngineAction> {
+    let latest = actions
+        .iter()
+        .filter(|row| row.key == *d.key)
+        .filter(|row| row.head_sha == d.head_sha)
+        .filter(|row| row.rule == rule && row.task_id == d.task_id)
+        .max_by_key(|row| (row.first_seen_at, row.id))?;
+    (latest.decision == DecisionKind::Skip
+        && latest.action_kind.is_none()
+        && latest.idempotency_key.is_none()
+        && latest.reason == reason
+        && latest.mode == ActionMode::Shadow
+        && latest.outcome == ActionOutcome::Skipped
+        && latest.error_class.is_none()
+        && latest.credential.as_deref() == d.credential
+        && latest.last_seen_at > now - time::Duration::hours(1))
+    .then_some(latest)
 }
 
 /// `t` in RFC 3339.
