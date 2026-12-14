@@ -597,6 +597,101 @@ store_matrix!(full_flow_answered_by_an_agent_post, |store: Arc<
     full_flow(store, true).await;
 });
 
+// 3c. #6 is a draft and #7 is ready (the #394 / #396 case): a draft cannot merge first, so
+// Axle puts #7 at the bottom without asking. The ordering task holds the decision as its
+// answer, #6's owner is asked to rebase onto #7, the push shows, #6 is retargeted, and the
+// round is done (stack_register stacks the draft once it is ready).
+store_matrix!(
+    a_draft_and_one_ready_sibling_are_ordered_without_asking,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let other = session(&f.store, &f.clock, "linux").await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&other)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.observed(&snap(5, "main", json!({}))).await;
+        let draft = json!({"change": {"draft": true}});
+        f.observed(&snap(6, "feat/5", draft.clone())).await;
+        f.observed(&snap(7, "feat/5", json!({}))).await;
+        f.stub.on(
+            "PATCH",
+            "/repos/acme/web/pulls/6",
+            vec![StubResponse::ok(json!({}))],
+        );
+        f.run(true).await;
+
+        let order = f.order(tp).await;
+        assert_eq!(order.title, "Order stack: #6 and #7 on feat/5");
+        assert!(
+            order.body.contains("Decided by Axle: #7 at the bottom"),
+            "{}",
+            order.body
+        );
+        assert!(f.questions(order.id).await.is_empty(), "nothing is asked");
+        let decided: Vec<Message> = f
+            .store
+            .task_thread(order.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter(|m| {
+                m.body
+                    .starts_with("#7 at the bottom (decided by Axle: the others are drafts)")
+            })
+            .collect();
+        assert_eq!(decided.len(), 1, "the decision is posted once");
+        assert!(decided[0].options.is_empty());
+
+        // The draft is the upper PR: its owner gets the rebase commands.
+        f.run(true).await;
+        let wake = f.notes(t6, "Rebase PR #6 onto PR #7").await;
+        assert_eq!(wake.len(), 1, "{wake:?}");
+        assert!(
+            wake[0].contains(
+                "git fetch origin && git rebase --onto origin/feat/7 origin/feat/5 feat/6"
+            ),
+            "{}",
+            wake[0]
+        );
+        assert!(
+            f.notes(t7, "Rebase PR").await.is_empty(),
+            "the bottom stays"
+        );
+        assert!(f.patches().is_empty(), "no retarget before the push shows");
+
+        // The push: #6's commits now hold #7's head; it is retargeted onto feat/7.
+        let mut pushed = draft.clone();
+        merge(
+            &mut pushed,
+            json!({"change": {"head_sha": "head6b", "commits": [
+                {"sha": "head7", "authors": ["octo"]}, {"sha": "head6b", "authors": ["octo"]}
+            ]}}),
+        );
+        f.observed(&snap(6, "feat/5", pushed.clone())).await;
+        f.run(true).await;
+        let patches = f.patches();
+        assert_eq!(patches.len(), 1, "{patches:?}");
+        assert_eq!(patches[0].0, "/repos/acme/web/pulls/6");
+        assert!(
+            patches[0].1.contains("\"base\":\"feat/7\""),
+            "{}",
+            patches[0].1
+        );
+
+        // GitHub shows the draft on feat/7: the round is done, though a draft is not
+        // stacked yet.
+        f.observed(&snap(6, "feat/7", pushed)).await;
+        f.run(true).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Done);
+        f.run(true).await;
+        assert_eq!(f.done("ask_stack_order").await.len(), 1);
+        assert_eq!(f.done("wake_stack_order").await.len(), 1);
+        assert_eq!(f.done("close_stack_order").await.len(), 1);
+        assert!(f.done("escalate_stack_order").await.is_empty());
+    }
+);
+
 // 4b. No write credential: the owner gets the `gh pr edit` command instead of a retarget.
 store_matrix!(retarget_without_credential_is_a_note, |store: Arc<
     dyn Store,

@@ -1135,7 +1135,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 | `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | `shadow`: records "would merge #A, #B" and sends nothing. `on`: merges the bottom PR's cleared run (see [Auto-merge](#auto-merge)), and notes once per reason why a delivering PR waits |
 | `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
-| `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (without a write credential, once every other PR targets the bottom PR's branch: registering the stack is then `stack_register`'s own note) (cancels it once the set breaks, including when the parent PR merges or closes; refuses a changed bottom once part of the order is carried out) |
+| `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and (unless every other PR is a draft, when the one ready PR goes at the bottom without a question; drafts are never offered) asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (without a write credential, once every other PR targets the bottom PR's branch: registering the stack is then `stack_register`'s own note) (cancels it once the set breaks, including when the parent PR merges or closes; refuses a changed bottom once part of the order is carried out) |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
@@ -1306,6 +1306,24 @@ goes at the bottom, once per set:
 Three siblings take two rounds: once the two upper PRs sit on the bottom one's branch, they
 are siblings there and a new question follows. `delivery.register_stacks` off turns the rule
 off.
+
+**Drafts.** A draft cannot merge first, so it goes above every ready (non-draft) sibling:
+
+- **Exactly one ready sibling:** nothing is asked. Axle still creates the "Order stack" task
+  and posts its decision in the thread as the answer, "#7 at the bottom (decided by Axle: the
+  others are drafts)", then carries the order out as above: each draft's owner gets the
+  rebase commands and the draft is retargeted onto the ready PR's branch. With a draft above
+  the bottom, the round completes once it is retargeted: a draft is not stacked, and
+  `stack_register` stacks it once it is marked ready. To pick another bottom, post
+  `#N at the bottom` in the thread (refused, as above, once part of the order is carried out).
+- **Two or more ready siblings:** the question offers only the ready ones as quick replies,
+  and the recommendation is among them. The drafts move onto the chosen bottom with the
+  other upper PRs; two or more drafts there are ordered by the next round.
+- **Every sibling a draft:** nothing is asked until one is marked ready.
+
+A draft's own pass is skipped ("PR is a draft") until a round that holds it is open; then it
+gets its rebase and retarget like any other upper PR. A draft marked ready mid-round stays an
+upper PR of the order already decided.
 
 ## Released and Deployed from GitHub
 

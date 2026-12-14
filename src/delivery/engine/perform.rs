@@ -531,6 +531,8 @@ impl ServicePerformer {
                 parent_task,
                 coordinator,
                 recommended,
+                choices,
+                decided,
                 body,
             } => {
                 let tasks = match self.tasks() {
@@ -544,6 +546,8 @@ impl ServicePerformer {
                     parent_task: *parent_task,
                     coordinator: *coordinator,
                     recommended: *recommended,
+                    choices,
+                    decided: *decided,
                     body,
                 };
                 d.engine_stack_order_ask(tasks, t.key, ask).await?
