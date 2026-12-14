@@ -1137,8 +1137,19 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     store.set_project_delivery(&d, None, None).await.unwrap();
     let task = store.delivery_in_flight().await.unwrap()[0].task.id;
     let delivery = DeliveryService::new(store.clone(), Arc::new(TestClock::new(T0)));
-    delivery.advance(task).await.unwrap(); // Merged
-    delivery.advance(task).await.unwrap(); // Released, so deployment observation is eligible
+    let mut reached: Vec<_> = store
+        .task_stages(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|stage| stage.stage)
+        .collect();
+    for stage in [DeliveryStage::Merged, DeliveryStage::Released] {
+        if !reached.contains(&stage) {
+            delivery.advance(task).await.unwrap();
+            reached.push(stage);
+        }
+    }
 
     let f = fx(store.clone());
     let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
