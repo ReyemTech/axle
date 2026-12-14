@@ -97,6 +97,7 @@ impl SqliteStore {
     pub(super) async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
         // The pool first, before this call checks a connection out itself.
         let (pool_size, pool_idle) = self.db.pool_counts();
+        let pool_max = self.db.pool_max();
         let sqlite_wal_bytes = self
             .db
             .wal_path()
@@ -131,6 +132,7 @@ impl SqliteStore {
         Ok(DbStats {
             pool_size,
             pool_idle,
+            pool_max,
             table_rows,
             sqlite_wal_bytes,
         })

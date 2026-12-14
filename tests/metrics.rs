@@ -821,3 +821,157 @@ async fn http_requests_are_timed_by_route_pattern_and_ui_pages_carry_server_timi
             .any(|(f, ty)| f == "axl_http_request_seconds" && ty == "histogram")
     );
 }
+
+#[tokio::test]
+async fn store_calls_per_request_are_counted_by_route_pattern() {
+    let app = app(&[]).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: app
+                    .state
+                    .store
+                    .upsert_project("github.com/acme/web", "web", app.clock.now())
+                    .await
+                    .unwrap()
+                    .id,
+                title: "counted".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let get = |path: String| {
+        Request::get(path)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let page = app.call(get(format!("/ui/tasks/{}", task.id))).await;
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let _ = app.call(get(format!("/no-such-page/{}", task.id))).await;
+
+    let body = app.body().await;
+    let route = "route=\"/ui/tasks/{id}\"";
+    assert_eq!(
+        sample(
+            &body,
+            &format!("axl_store_calls_per_request_count{{{route}}}")
+        ),
+        Some(2.0)
+    );
+    assert!(
+        sample(
+            &body,
+            &format!("axl_store_calls_per_request_sum{{{route}}}")
+        )
+        .unwrap()
+            >= 2.0,
+        "a task page reads the store:\n{body}"
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "axl_store_calls_per_request_count{route=\"unmatched\"}"
+        ),
+        Some(1.0)
+    );
+    // The request latency histogram has the 1.5 s and 5 s buckets alert rules use.
+    for le in ["1.5", "5.0"] {
+        assert!(
+            body.lines()
+                .any(|l| l.starts_with("axl_http_request_seconds_bucket{")
+                    && l.contains(route)
+                    && l.contains(&format!("le=\"{le}\""))),
+            "le={le}:\n{body}"
+        );
+    }
+    // No raw id or path in any label.
+    assert!(!body.contains(&task.id.to_string()), "{body}");
+    assert!(!body.contains("no-such-page"), "{body}");
+    assert!(
+        parse_openmetrics(&body)
+            .iter()
+            .any(|(f, ty)| f == "axl_store_calls_per_request" && ty == "histogram")
+    );
+}
+
+#[tokio::test]
+async fn pool_size_reports_the_pools_maximum() {
+    let app = app(&[]).await;
+    let body = app.body().await;
+    let size = sample(&body, "axl_db_pool_size").expect("axl_db_pool_size");
+    let idle = sample(&body, "axl_db_pool_connections{state=\"idle\"}").unwrap();
+    let in_use = sample(&body, "axl_db_pool_connections{state=\"in_use\"}").unwrap();
+    assert!(size >= 1.0 && idle + in_use <= size, "{body}");
+}
+
+#[tokio::test]
+async fn background_jobs_are_timed_and_their_failures_counted() {
+    let (inner, db) = common::sqlite_store().await;
+    let store = common::pausing_store::PausingStore::new(inner);
+    let app = app_over(store.clone(), db, &[]);
+    let errors =
+        |body: &str, l: &str| sample(body, &format!("axl_tick_errors_total{{loop=\"{l}\"}}"));
+    let count =
+        |body: &str, l: &str| sample(body, &format!("axl_tick_seconds_count{{loop=\"{l}\"}}"));
+
+    // Every loop is listed at 0 before anything failed.
+    let body = app.body().await;
+    for l in [
+        "wake",
+        "autonomy",
+        "handoff",
+        "delivery_engine",
+        "outbox_relay",
+        "autonomy_snapshot",
+        "outbox_prune",
+    ] {
+        assert_eq!(errors(&body, l), Some(0.0), "{l}:\n{body}");
+    }
+
+    // An autonomy pass publishes its snapshot; a prune runs with retention on (the default).
+    app.state.autonomy.tick().await.unwrap();
+    app.state.wake.prune_outbox().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(count(&body, "autonomy"), Some(1.0), "{body}");
+    assert_eq!(count(&body, "autonomy_snapshot"), Some(1.0), "{body}");
+    assert_eq!(count(&body, "outbox_prune"), Some(1.0), "{body}");
+
+    // The relay reads the outbox on its own task, at once and then every 1.5 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if count(&app.body().await, "outbox_relay").is_some_and(|n| n >= 1.0) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the relay never ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A failing pass is timed and counted, by loop.
+    store.fail_once("expire_receivers");
+    assert!(app.state.wake.tick().await.is_err());
+    store.fail_once("prune_outbox");
+    assert!(app.state.wake.prune_outbox().await.is_err());
+    let body = app.body().await;
+    assert_eq!(errors(&body, "wake"), Some(1.0), "{body}");
+    assert_eq!(count(&body, "wake"), Some(1.0), "{body}");
+    assert_eq!(errors(&body, "outbox_prune"), Some(1.0), "{body}");
+    assert_eq!(count(&body, "outbox_prune"), Some(2.0), "{body}");
+    assert_eq!(errors(&body, "autonomy"), Some(0.0), "{body}");
+    app.state.wake.tick().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(errors(&body, "wake"), Some(1.0), "{body}");
+    assert_eq!(count(&body, "wake"), Some(2.0), "{body}");
+
+    // A snapshot that could not be stored still serves here, but counts as a failure.
+    store.fail_once("put_autonomy_snapshot");
+    app.state.autonomy.publish().await.unwrap();
+    let body = app.body().await;
+    assert_eq!(errors(&body, "autonomy_snapshot"), Some(1.0), "{body}");
+}

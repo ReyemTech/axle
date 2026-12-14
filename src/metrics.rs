@@ -231,12 +231,29 @@ struct HttpLabels {
     status: u16,
 }
 
-/// The buckets of `axl_http_request_seconds`, in seconds: 5 ms to 10 s.
-pub const HTTP_REQUEST_BUCKETS: [f64; 10] =
-    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+/// The buckets of `axl_http_request_seconds`, in seconds: 5 ms to 10 s. 1.5 s and 5 s are
+/// there so a latency alert can name either threshold exactly.
+pub const HTTP_REQUEST_BUCKETS: [f64; 12] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 5.0, 10.0,
+];
 
 fn http_request_histogram() -> Histogram {
     Histogram::new(HTTP_REQUEST_BUCKETS)
+}
+
+/// Labels of `axl_store_calls_per_request`: the matched route pattern, as in
+/// `axl_http_request_seconds`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct RouteLabels {
+    route: String,
+}
+
+/// The buckets of `axl_store_calls_per_request`: how many store calls one request made.
+pub const STORE_CALLS_BUCKETS: [f64; 10] =
+    [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
+
+fn store_calls_histogram() -> Histogram {
+    Histogram::new(STORE_CALLS_BUCKETS)
 }
 
 /// The buckets of `axl_tick_seconds`, in seconds: 1 ms to 30 s (a delivery engine tick
@@ -259,14 +276,25 @@ pub enum TickLoop {
     Handoff,
     /// `Engine::tick_once`: one delivery engine tick (drain, project, rule pass).
     DeliveryEngine,
+    /// One read of the event outbox by the relay (`events::relay_outbox`), which hands
+    /// other replicas' events to this one's subscribers.
+    OutboxRelay,
+    /// `AutonomyService::publish`: one autonomy status snapshot computed and published.
+    AutonomySnapshot,
+    /// One outbox prune (`WakeService::prune_outbox`), when `AXL_OUTBOX_RETENTION_DAYS`
+    /// is on.
+    OutboxPrune,
 }
 
 impl TickLoop {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::Wake,
         Self::Autonomy,
         Self::Handoff,
         Self::DeliveryEngine,
+        Self::OutboxRelay,
+        Self::AutonomySnapshot,
+        Self::OutboxPrune,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -275,6 +303,9 @@ impl TickLoop {
             Self::Autonomy => "autonomy",
             Self::Handoff => "handoff",
             Self::DeliveryEngine => "delivery_engine",
+            Self::OutboxRelay => "outbox_relay",
+            Self::AutonomySnapshot => "autonomy_snapshot",
+            Self::OutboxPrune => "outbox_prune",
         }
     }
 }
@@ -336,8 +367,11 @@ pub struct Metrics {
     github_rate_remaining: Family<Unlabelled, Gauge>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
     http_requests: Family<HttpLabels, Histogram, fn() -> Histogram>,
+    store_calls: Family<RouteLabels, Histogram, fn() -> Histogram>,
     ticks: Family<TickLabels, Histogram, fn() -> Histogram>,
+    tick_errors: Family<TickLabels, Counter>,
     db_pool_connections: Family<PoolLabels, Gauge>,
+    db_pool_size: Family<Unlabelled, Gauge>,
     db_pool_acquire: Histogram,
     table_rows: Family<TableLabels, Gauge>,
     sqlite_wal_bytes: Family<Unlabelled, Gauge>,
@@ -519,6 +553,14 @@ impl Metrics {
             "Time each HTTP request took until its response headers, by route, method and status",
             http_requests.clone(),
         );
+        let store_calls = Family::<RouteLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+            store_calls_histogram,
+        );
+        registry.register(
+            "store_calls_per_request",
+            "Store calls each HTTP request made, by route",
+            store_calls.clone(),
+        );
         let ticks = Family::<TickLabels, Histogram, fn() -> Histogram>::new_with_constructor(
             tick_histogram,
         );
@@ -527,11 +569,27 @@ impl Metrics {
             "Time each background loop's pass took, by loop",
             ticks.clone(),
         );
+        let tick_errors = Family::<TickLabels, Counter>::default();
+        registry.register(
+            "tick_errors",
+            "Background loop passes that failed, by loop",
+            tick_errors.clone(),
+        );
+        // Every loop is listed from the start, so an alert on an increase sees 0, not no data.
+        for r#loop in TickLoop::ALL {
+            let _ = tick_errors.get_or_create(&TickLabels { r#loop });
+        }
         let db_pool_connections = Family::<PoolLabels, Gauge>::default();
         registry.register(
             "db_pool_connections",
             "Connections of the database pool, checked out (in_use) or idle, at the scrape",
             db_pool_connections.clone(),
+        );
+        let db_pool_size = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "db_pool_size",
+            "The most connections the database pool opens (AXL_DB_POOL_SIZE)",
+            db_pool_size.clone(),
         );
         let db_pool_acquire = Histogram::new(POOL_ACQUIRE_BUCKETS);
         registry.register(
@@ -573,8 +631,11 @@ impl Metrics {
             github_rate_remaining,
             store_queries,
             http_requests,
+            store_calls,
             ticks,
+            tick_errors,
             db_pool_connections,
+            db_pool_size,
             db_pool_acquire,
             table_rows,
             sqlite_wal_bytes,
@@ -668,6 +729,9 @@ impl Metrics {
         self.db_pool_connections
             .get_or_create(&PoolLabels { state: "idle" })
             .set(i64::from(s.pool_idle));
+        self.db_pool_size
+            .get_or_create(&[])
+            .set(i64::from(s.pool_max));
         if let Some(rows) = &s.table_rows {
             for (table, n) in rows {
                 self.table_rows
@@ -825,6 +889,35 @@ impl Metrics {
                 status,
             })
             .observe(took.as_secs_f64());
+    }
+
+    /// Records how many store calls one HTTP request made: `route` as in [`Self::http_request`].
+    pub fn store_calls(&self, route: &str, calls: u64) {
+        self.store_calls
+            .get_or_create(&RouteLabels {
+                route: route.to_string(),
+            })
+            .observe(calls as f64);
+    }
+
+    /// Counts one failed pass of a background loop.
+    pub fn tick_error(&self, r#loop: TickLoop) {
+        self.tick_errors.get_or_create(&TickLabels { r#loop }).inc();
+    }
+
+    /// Runs one pass of `r#loop`: times it (an early return or a cancelled pass too) and
+    /// counts it in `axl_tick_errors_total` when it fails.
+    pub async fn timed_tick<T, E>(
+        &self,
+        r#loop: TickLoop,
+        pass: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let _timer = self.tick_timer(r#loop);
+        let out = pass.await;
+        if out.is_err() {
+            self.tick_error(r#loop);
+        }
+        out
     }
 
     /// Records one pass of a background loop.

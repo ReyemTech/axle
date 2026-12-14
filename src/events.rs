@@ -344,6 +344,25 @@ impl Drop for InFlight {
 
 impl EventBus {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
+        Self::build(store, clock, None)
+    }
+
+    /// [`Self::new`], with the outbox relay's reads timed in
+    /// `axl_tick_seconds{loop="outbox_relay"}` and its failures counted in
+    /// `axl_tick_errors_total`.
+    pub fn with_metrics(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Self {
+        Self::build(store, clock, Some(metrics))
+    }
+
+    fn build(
+        store: Arc<dyn Store>,
+        clock: Arc<dyn Clock>,
+        metrics: Option<Arc<crate::metrics::Metrics>>,
+    ) -> Self {
         let (tx, _) = broadcast::channel(CAPACITY);
         let (local_tx, _) = broadcast::channel(CAPACITY);
         let (ready_tx, relay_ready) = watch::channel(false);
@@ -356,6 +375,7 @@ impl EventBus {
                 origin,
                 ready_tx,
                 published.clone(),
+                metrics,
             ));
         } else {
             ready_tx.send_replace(true);
@@ -465,7 +485,14 @@ async fn relay_outbox(
     origin: uuid::Uuid,
     ready: watch::Sender<bool>,
     published: Arc<std::sync::atomic::AtomicU64>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 ) {
+    use crate::metrics::TickLoop::OutboxRelay;
+    let failed = || {
+        if let Some(m) = &metrics {
+            m.tick_error(OutboxRelay);
+        }
+    };
     let mut cursor = None;
     let mut seen = HashSet::new();
     let mut connected_once = false;
@@ -487,6 +514,7 @@ async fn relay_outbox(
                     ready.send_replace(true);
                 }
                 Err(error) => {
+                    failed();
                     eprintln!("axl: event cursor read failed: {error}");
                     tokio::time::sleep(RELAY_POLL).await;
                     continue;
@@ -497,6 +525,7 @@ async fn relay_outbox(
         let mut listener = match store.outbox_listener().await {
             Ok(listener) => listener,
             Err(error) => {
+                failed();
                 eprintln!("axl: event listener connect failed: {error}");
                 announce_lag |= connected_once;
                 None
@@ -531,12 +560,17 @@ async fn relay_outbox(
                 announce_lag = connected_once;
                 break;
             }
-            match poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await {
+            let polled = {
+                let _timer = metrics.as_ref().map(|m| m.tick_timer(OutboxRelay));
+                poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await
+            };
+            match polled {
                 // A full batch may leave a backlog that no NOTIFY will announce again
                 // (after a reconnect): read on now rather than wait out the safety net.
                 Ok(true) if listener.is_some() => poll.reset_immediately(),
                 Ok(_) => {}
                 Err(error) => {
+                    failed();
                     eprintln!("axl: event outbox poll failed: {error}");
                     // Retry at the fast pace rather than wait out the LISTEN safety net.
                     poll.reset_after(RELAY_POLL);

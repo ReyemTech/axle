@@ -47,6 +47,8 @@ pub struct DbStats {
     pub pool_size: u32,
     /// Of `pool_size`, the idle ones.
     pub pool_idle: u32,
+    /// The most connections the pool opens (`AXL_DB_POOL_SIZE`, or sqlx's default).
+    pub pool_max: u32,
     /// Rows per [`GROWING_TABLES`] entry, in that order, when asked for. SQLite counts the
     /// handle's scope exactly; Postgres reports the statistics collector's estimate of live
     /// rows (`pg_stat_user_tables.n_live_tup`) over every scope, without a scan.

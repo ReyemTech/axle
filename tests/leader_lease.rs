@@ -294,7 +294,16 @@ mod postgres {
             assert_ne!(first_pid, standby_pid);
             let samples = scrape(&second).await;
             assert_follower(&samples);
-            assert!(!has_sample(&samples, "axl_tick_seconds_count{"));
+            // The outbox relay runs on every replica; every other loop only on the leader.
+            for kind in TickLoop::ALL
+                .into_iter()
+                .filter(|k| *k != TickLoop::OutboxRelay)
+            {
+                assert!(!has_sample(
+                    &samples,
+                    &format!("axl_tick_seconds_count{{loop=\"{}\"}}", kind.as_str())
+                ));
+            }
             assert!(!has_sample(
                 &samples,
                 "axl_store_query_seconds_count{method=\"metrics_counts\"}"

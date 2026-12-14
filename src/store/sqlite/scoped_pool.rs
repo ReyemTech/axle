@@ -57,6 +57,11 @@ impl ScopedPool {
         (self.pool.size(), idle)
     }
 
+    /// The most connections the pool opens.
+    pub(super) fn pool_max(&self) -> u32 {
+        self.pool.options().get_max_connections()
+    }
+
     /// The write-ahead log file of a file database (`None` in memory).
     pub(super) fn wal_path(&self) -> Option<PathBuf> {
         let opts = self.pool.connect_options();

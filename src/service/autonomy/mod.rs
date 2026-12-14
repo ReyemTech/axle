@@ -270,7 +270,13 @@ impl AutonomyService {
         let Ok(_pass) = self.pass.try_lock() else {
             return Ok(TickReport::default());
         };
-        let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Autonomy);
+        self.metrics
+            .timed_tick(crate::metrics::TickLoop::Autonomy, self.tick_locked())
+            .await
+    }
+
+    /// The body of [`Self::tick`], under its pass lock.
+    async fn tick_locked(&self) -> StoreResult<TickReport> {
         let (Some(wake), Some(tasks)) = (self.wake.clone(), self.tasks.clone()) else {
             return Ok(TickReport::default());
         };
