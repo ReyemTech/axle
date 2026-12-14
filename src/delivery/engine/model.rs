@@ -341,10 +341,12 @@ pub struct Threads {
 
 impl Threads {
     /// Whether unresolved thread `t` re-raises a settled finding: a resolved thread its
-    /// first comment's author opened earlier sits on the same path and line, and neither
-    /// thread is outdated. GitHub marks a thread outdated once the lines under it change,
-    /// so the lines are unchanged since the resolved thread was opened. A re-raised thread
-    /// is still shown, but it does not block on its own.
+    /// first comment's author opened earlier, with the same finding title (the first line
+    /// with text, badge and markup left out; any case), sits on the same path and line, and
+    /// neither thread is outdated. GitHub marks a thread outdated once the lines under it
+    /// change, so the lines are unchanged since the resolved thread was opened. Another
+    /// finding on the same line, or the same one worded differently, is not re-raised and
+    /// blocks as usual. A re-raised thread is still shown, but it does not block on its own.
     pub fn re_raised(&self, t: &Thread) -> bool {
         if t.resolved || t.outdated {
             return false;
@@ -355,6 +357,10 @@ impl Threads {
         let Some(who) = &first.author else {
             return false;
         };
+        let title = crate::delivery::github::findings::finding_title(&first.body);
+        if title.is_empty() {
+            return false;
+        }
         self.items.iter().any(|o| {
             o.resolved
                 && !o.outdated
@@ -362,6 +368,8 @@ impl Threads {
                 && o.line == Some(line)
                 && o.first.as_ref().is_some_and(|c| {
                     c.created_at < first.created_at
+                        && crate::delivery::github::findings::finding_title(&c.body)
+                            .eq_ignore_ascii_case(&title)
                         && c.author
                             .as_ref()
                             .is_some_and(|a| a.login.eq_ignore_ascii_case(&who.login))
@@ -1166,13 +1174,19 @@ mod tests {
         assert!(!t.re_raised(&settled));
         assert_eq!(t.open_counts(), (0, 1));
         // Another line, an outdated resolved thread (its lines changed), another author,
-        // or a resolved thread opened later: not re-raised, so it blocks.
+        // another finding title, or a resolved thread opened later: not re-raised, so it
+        // blocks.
         let other_line = thread("codex[bot]", 5, 11, false, false);
         assert!(!threads(vec![settled.clone(), other_line.clone()]).re_raised(&other_line));
         let changed = thread("codex[bot]", 0, 10, true, true);
         assert!(!threads(vec![changed, again.clone()]).re_raised(&again));
         let human = thread("mario", 5, 10, false, false);
         assert!(!threads(vec![settled.clone(), human.clone()]).re_raised(&human));
+        let mut reworded = again.clone();
+        if let Some(c) = reworded.first.as_mut() {
+            c.body = "**Another problem**".into();
+        }
+        assert!(!threads(vec![settled.clone(), reworded.clone()]).re_raised(&reworded));
         let later = thread("codex[bot]", 9, 10, true, false);
         assert!(!threads(vec![later, again.clone()]).re_raised(&again));
         // An outdated unresolved thread still counts as blocking.

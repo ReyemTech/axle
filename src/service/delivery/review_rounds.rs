@@ -43,8 +43,8 @@ pub const REQUEST_MARKER: &str = "<!-- axl:review-request -->";
 /// comment is not posted again.
 pub const CAP_MARKER: &str = "<!-- axl:review-cap -->";
 
-/// What Axle asks of every requested round (always round 2 or later), under its attribution
-/// line, whatever `review.request_message` says.
+/// What Axle asks of every requested round after the first, under its attribution line,
+/// whatever `review.request_message` says.
 pub const INCREMENTAL_GUIDANCE: &str = "Review only the changes since your last reviewed \
      head. Skip nits and pre-existing issues, and do not reopen resolved threads.";
 
@@ -61,8 +61,8 @@ pub fn file_digest(f: &PrFile) -> String {
 pub use crate::delivery::patch::patch_hash;
 
 /// The comment asking for review round `round` of `max` on `head`: the owner's `message`,
-/// then Axle's attribution line naming `owner`, `INCREMENTAL_GUIDANCE`, `note` (why it was
-/// not posted as asked) when there is one, and `REQUEST_MARKER`.
+/// then Axle's attribution line naming `owner`, `INCREMENTAL_GUIDANCE` (after round 1),
+/// `note` (why it was not posted as asked) when there is one, and `REQUEST_MARKER`.
 pub fn request_body(
     message: &str,
     owner: &str,
@@ -76,7 +76,10 @@ pub fn request_body(
         "{}\n\n_Requested by Axle on behalf of {owner}, round {round} of {max}, head `{short}`_",
         message.trim()
     );
-    body.push_str(&format!("\n_{INCREMENTAL_GUIDANCE}_"));
+    // Round 1 has no earlier round to build on: it reviews the whole PR.
+    if round > 1 {
+        body.push_str(&format!("\n_{INCREMENTAL_GUIDANCE}_"));
+    }
     if let Some(note) = note {
         body.push_str(&format!("\n_{note}_"));
     }
@@ -427,6 +430,12 @@ impl DeliveryService {
         }
         let message = settings.review_request_message();
         let at = super::auto_complete::place(pr);
+        // Round 1 reviews the whole PR (`request_body`).
+        let incremental = if rounds > 1 {
+            format!(", with this line under it: {INCREMENTAL_GUIDANCE}")
+        } else {
+            String::new()
+        };
         let why = match ignored_at {
             Some(t) => format!(
                 "Axle asked the reviewer for it at {}, and it did not answer: some review bots, \
@@ -447,8 +456,7 @@ impl DeliveryService {
                 "Review round needed on PR #{number}{at} ({}): the reviewer's last round had \
                  findings, they are resolved, and the head `{short}` has not been reviewed \
                  (round {rounds} of {max}). {why} comment `{message}` on the PR yourself (as \
-                 the owner, not as a bot), once, with this line under it: \
-                 {INCREMENTAL_GUIDANCE}",
+                 the owner, not as a bot), once{incremental}.",
                 pr.url
             ),
             true,
@@ -486,6 +494,9 @@ mod tests {
         // Every request asks for an incremental round, whatever the owner's message says.
         assert!(body.starts_with("@codex review\n\n_Requested by Axle"));
         assert!(body.contains(&format!("\n_{INCREMENTAL_GUIDANCE}_\n")));
+        // Round 1 reviews the whole PR: no incremental line.
+        let first = request_body("@codex review", "mario", 1, 5, head, None);
+        assert!(!first.contains(INCREMENTAL_GUIDANCE));
         let noted = request_body(
             "@codex review",
             "mario",
