@@ -1073,8 +1073,23 @@ impl Busy {
     }
 
     /// Ends a switch that did not happen: listeners read again and take the deferred work.
+    /// The switch was abandoned (or never got going): this process listens again. A
+    /// reconcile that stopped for the switch left its boundary unsettled, expecting the next
+    /// process to take it over; that is now this process's next stream, so each such
+    /// session owes a reconcile again, as after a reconnect.
     pub fn end_switch(&self) {
-        lock(&self.0.state).switching = false;
+        let mut state = lock(&self.0.state);
+        let was = std::mem::replace(&mut state.switching, false);
+        let owed: Vec<(SessionId, u64)> = if was {
+            state.unsettled.iter().map(|(s, u)| (*s, *u)).collect()
+        } else {
+            Vec::new()
+        };
+        for (session, from) in owed {
+            let opened = state.reconnected.entry(session).or_insert(from);
+            *opened = (*opened).min(from);
+        }
+        drop(state);
         self.0.switching.send_replace(false);
     }
 
@@ -1815,6 +1830,32 @@ mod tests {
         busy.reconnected(a, 0);
         let settled = busy.reconcile_for(a).expect("owed after a reconnect");
         assert!(!settled.carried, "settled: nothing carried");
+    }
+
+    // A reconcile that stopped for a switch the process then abandoned is owed again by
+    // this process's next stream, from its unsettled boundary and carried.
+    #[test]
+    fn an_abandoned_switch_re_arms_an_unsettled_reconcile() {
+        let busy = Busy::default();
+        let (a, idle) = (SessionId::new(), SessionId::new());
+        busy.cursor(a, 1_700_000_000_000);
+        busy.cursor(idle, 1_700_000_000_000);
+        busy.reconnected(a, 0);
+        let held = busy.reconcile_for(a).expect("owed after a reconnect");
+        busy.reconciled(a);
+        busy.reconcile_unsettled(a, held.from_ms);
+        assert!(busy.begin_switch());
+        busy.end_switch();
+        let again = busy
+            .reconcile_for(a)
+            .expect("owed again after the abandoned switch");
+        assert_eq!(again.from_ms, held.from_ms);
+        assert!(again.carried);
+        assert_eq!(
+            busy.reconcile_for(idle),
+            None,
+            "nothing unsettled: nothing owed"
+        );
     }
 
     #[test]
