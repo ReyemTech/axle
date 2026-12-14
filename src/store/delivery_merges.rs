@@ -90,8 +90,10 @@ pub fn counted_files(files: &[String]) -> Vec<String> {
 
 /// The row a write leaves: `existing` updated with `w`. A known merger (`ui`, `auto`) is
 /// kept over `forge`; revert marks a later write does not carry are kept; an empty file
-/// list keeps the stored files. `project` and `axle_kind` are what the backend looked up
-/// (used only when the stored row has none, or says `forge`).
+/// list keeps the stored files. `project` is what the backend looked up now (the task
+/// holding the PR, else the repo's project) and replaces the stored one, so a merge first
+/// attributed by its repo moves to the task's project once a task links it; `None` keeps
+/// the stored project. `axle_kind` is used only when the stored row says `forge`.
 pub fn merged_row(
     existing: Option<&DeliveryMerge>,
     w: &DeliveryMergeWrite<'_>,
@@ -101,7 +103,7 @@ pub fn merged_row(
     let files = counted_files(w.files);
     let kind = w.merged_by.unwrap_or(axle_kind);
     DeliveryMerge {
-        project_id: existing.and_then(|e| e.project_id).or(project),
+        project_id: project.or(existing.and_then(|e| e.project_id)),
         repo: w.repo.to_string(),
         number: w.number,
         title: w.title.to_string(),

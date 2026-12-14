@@ -417,6 +417,33 @@ store_matrix!(project_and_axle_merger_from_task, |store: Arc<
     assert_eq!(out.iter().map(|o| o.number).collect::<Vec<_>>(), [7]);
 });
 
+store_matrix!(task_link_replaces_stored_project, |store: Arc<
+    dyn Store,
+>| async move {
+    record(&*store, Pr::new(9, T0, "feat: later linked", &["src/a.rs"])).await;
+    assert_eq!(
+        store
+            .delivery_merge(REPO, 9)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id,
+        None
+    );
+    let (project, _) = tracked(&store, 9).await;
+    record(&*store, Pr::new(9, T0, "feat: later linked", &["src/a.rs"])).await;
+    assert_eq!(
+        store
+            .delivery_merge(REPO, 9)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id,
+        Some(project),
+        "the task's project once a task links the merge"
+    );
+});
+
 /// The migration's backfill: merged PR snapshots into the default branch (with their
 /// counted files) and merged PR rows no snapshot covers, fix-forwards linked as the writer
 /// links them, release PRs flagged, reverts known by title. The database is migrated to

@@ -204,10 +204,7 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let existing = merge_of(&mut tx, in_scope, w.repo, w.number).await?;
-        let project = match existing.as_ref().and_then(|e| e.project_id) {
-            Some(p) => Some(p),
-            None => project_of(&mut tx, in_scope, w.repo, w.number).await?,
-        };
+        let project = project_of(&mut tx, in_scope, w.repo, w.number).await?;
         let kind = match existing.as_ref().map(|e| e.merged_by_kind) {
             Some(k) if k != MergedByKind::Forge => k,
             _ if w.merged_by.is_some() => MergedByKind::Forge,

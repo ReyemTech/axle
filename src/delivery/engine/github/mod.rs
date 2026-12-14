@@ -315,6 +315,10 @@ impl GithubForge {
                 && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
         });
         let open = pr.state == "OPEN";
+        // A merge whose files run past the query's first page has them listed once, so its
+        // merge record (`delivery_merges`) links fix-forwards on every file; the patch hash
+        // is left unread, since no decision reads a merged change's patch.
+        let merged_cut = pr.state == "MERGED" && !pr.files.is_complete();
         let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
             (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
             _ => !open || k.files.is_some(),
@@ -344,6 +348,28 @@ impl GithubForge {
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
                 ) => (None, Some(now), None),
+                Err(e) => return Err(e),
+            },
+            None if merged_cut => match self
+                .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
+                .await
+            {
+                Ok(Some(read)) => (
+                    None,
+                    None,
+                    Some(ListedFiles {
+                        files: read.files,
+                        complete: read.complete,
+                    }),
+                ),
+                // The query's first page stays (`files_complete` false); never retried.
+                Ok(None)
+                | Err(
+                    ObserveError::NotFound
+                    | ObserveError::Transient(_)
+                    | ObserveError::Query { .. }
+                    | ObserveError::Decode,
+                ) => (None, None, None),
                 Err(e) => return Err(e),
             },
             None => (None, None, None),
