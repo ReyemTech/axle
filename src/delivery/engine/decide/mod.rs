@@ -251,11 +251,13 @@ pub enum ActionKind {
         moved: Vec<i64>,
         coordinator: Option<Uuid>,
     },
-    /// The unanswered ordering question of `order_task` goes to the human (Needs you).
+    /// The unanswered ordering question of `order_task` goes to the human (Needs you), with
+    /// one quick reply per sibling in `choices` (those that are not drafts).
     EscalateStackOrder {
         order_task: Uuid,
         parent: i64,
         prs: Vec<i64>,
+        choices: Vec<i64>,
     },
     /// Close the ordering task `order_task`: done (the order is in place) or cancelled (the
     /// sibling set broke). A task change, not about an open PR: it is sent from a merged or
@@ -592,7 +594,13 @@ impl ActionKind {
                 order_task,
                 parent,
                 prs,
-            } => json!({ "order_task": order_task, "parent": parent, "prs": prs }),
+                choices,
+            } => json!({
+                "order_task": order_task,
+                "parent": parent,
+                "prs": prs,
+                "choices": choices,
+            }),
             Self::CloseStackOrder {
                 order_task,
                 parent,

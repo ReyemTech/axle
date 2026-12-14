@@ -660,14 +660,16 @@ impl DeliveryService {
         Ok(Effect::Done(format!("posted \"{subject}\"")))
     }
 
-    /// Escalates the unanswered ordering question to the human (a Needs you card with the
-    /// same quick replies), once: `escalated_at` on the mark.
+    /// Escalates the unanswered ordering question to the human (a Needs you card with one
+    /// quick reply per sibling in `choices`, those that are not drafts), once:
+    /// `escalated_at` on the mark.
     pub async fn engine_stack_order_escalate(
         &self,
         key: &PrKey,
         order_task: Uuid,
         parent: i64,
         prs: &[i64],
+        choices: &[i64],
     ) -> Result<Effect, DeliveryError> {
         let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
         let Some(mark) = mark else {
@@ -689,9 +691,9 @@ impl DeliveryService {
             .map_or(String::new(), |(_, b)| b.to_string());
         let body = format!(
             "The coordinator has not answered within `needs_you.escalate_after_hours`. {}",
-            question(prs, &branch, None)
+            question(choices, &branch, None)
         );
-        self.order_question(&order, Address::Human, order.title.clone(), body, prs)
+        self.order_question(&order, Address::Human, order.title.clone(), body, choices)
             .await?;
         let now = self.clock.now();
         let mut detail = mark.detail.clone();

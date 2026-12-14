@@ -874,6 +874,12 @@ fn decide_set(
                     order_task: ask.task,
                     parent: p,
                     prs: prs.clone(),
+                    // The ready siblings as they are now (a draft marked ready since the
+                    // ask is offered too); every one a draft again: all of them.
+                    choices: match choices(&set.members) {
+                        c if c.is_empty() => prs.clone(),
+                        c => c,
+                    },
                 },
             );
         }
@@ -1279,7 +1285,8 @@ mod tests {
             ActionKind::EscalateStackOrder {
                 order_task: ORDER,
                 parent: 5,
-                prs: vec![8, 9]
+                prs: vec![8, 9],
+                choices: vec![8, 9],
             }
         );
         assert_eq!(
@@ -1635,6 +1642,16 @@ mod tests {
         assert!(body.contains("#7 is a draft"), "{body}");
         assert!(body.contains("Recommendation: #8 at the bottom"), "{body}");
         assert!(a.reason.contains("ask coordinator agent"), "{}", a.reason);
+        // Unanswered past the stall: the human is offered the same two, not the draft.
+        let mut late = asked(Some(COORD), &[]);
+        late.asked_at = NOW - time::Duration::hours(7);
+        let c = with_drafts(&[7, 8, 9], &[7], Some(late));
+        match acted(decide_with(&member(&c, 8), &c, true)).kind {
+            ActionKind::EscalateStackOrder { prs, choices, .. } => {
+                assert_eq!((prs, choices), (vec![7, 8, 9], vec![8, 9]));
+            }
+            k => panic!("{k:?}"),
+        }
         // A draft that becomes ready mid-round stays an upper PR of the order in effect.
         let ask = asked(Some(COORD), &[(false, "#9 at the bottom")]);
         let c = with_drafts(&[7, 8, 9], &[], Some(ask));

@@ -611,8 +611,9 @@ impl ServicePerformer {
                 order_task,
                 parent,
                 prs,
+                choices,
             } => {
-                d.engine_stack_order_escalate(t.key, *order_task, *parent, prs)
+                d.engine_stack_order_escalate(t.key, *order_task, *parent, prs, choices)
                     .await?
             }
             ActionKind::CloseStackOrder {
