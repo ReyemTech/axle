@@ -406,6 +406,24 @@ impl PostgresStore {
                                      AND e.state IN ('sending', 'failed'))
                           )
                     ))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM engine_marks m
+                        JOIN engine_marks o ON o.scope_id = m.scope_id
+                          AND o.forge = m.forge AND o.host = m.host
+                          AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                          AND o.head_sha = 'stack_order'
+                        JOIN tasks ot ON ot.scope_id = o.scope_id
+                          AND ot.id = (o.detail->>'task')::uuid
+                         WHERE m.scope_id = snap.scope_id AND m.number = snap.number
+                           AND lower(m.repo_path) = lower(snap.repo_path)
+                           AND m.head_sha IN ('stack_order', 'stack_order_member')
+                           AND m.rule LIKE 'stack_order:%'
+                           AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                             OR (m.head_sha = 'stack_order_member'
+                                 AND o.number::text = m.detail->>'parent'))
+                           AND o.detail->>'closed' IS DISTINCT FROM 'true'
+                           AND (ot.status NOT IN ('done', 'cancelled')
+                             OR o.detail->>'closing' = 'true'))
                   LIMIT $2)",
         )
         .bind(before)

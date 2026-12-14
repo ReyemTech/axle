@@ -181,18 +181,32 @@ impl SqliteStore {
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
                WHERE t.scope_id = ?1
-                AND (CASE WHEN ?2 IS NULL
-                          THEN t.status NOT IN ('done', 'cancelled') OR EXISTS (
-                              SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = ?1 AND e.task_id = t.id
-                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                                 AND e.state IN ('sending', 'failed'))
-                          ELSE t.status <> 'cancelled' AND (t.updated_at >= ?2 OR EXISTS (
-                              SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = ?1 AND e.task_id = t.id
-                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                                 AND e.state IN ('sending', 'failed')))
-                          END)
+                AND ((CASE WHEN ?2 IS NULL THEN t.status NOT IN ('done', 'cancelled')
+                           ELSE t.status <> 'cancelled' AND t.updated_at >= ?2 END)
+                     OR EXISTS (
+                         SELECT 1 FROM engine_sends e
+                          WHERE e.scope_id = ?1 AND e.task_id = t.id
+                            AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                            AND e.state IN ('sending', 'failed'))
+                     OR EXISTS (
+                         SELECT 1 FROM engine_marks m
+                         JOIN engine_marks o ON o.scope_id = m.scope_id
+                           AND o.forge = m.forge AND o.host = m.host
+                           AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                           AND o.head_sha = 'stack_order'
+                         JOIN tasks ot ON ot.scope_id = o.scope_id
+                           AND ot.id = json_extract(o.detail, '$.task')
+                          WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(p.repo)
+                            AND m.number = p.number
+                            AND m.head_sha IN ('stack_order', 'stack_order_member')
+                            AND m.rule LIKE 'stack_order:%'
+                            AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                              OR (m.head_sha = 'stack_order_member'
+                                  AND CAST(o.number AS TEXT) = CAST(
+                                      json_extract(m.detail, '$.parent') AS TEXT)))
+                            AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                            AND (ot.status NOT IN ('done', 'cancelled')
+                              OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1)))
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
@@ -213,9 +227,6 @@ impl SqliteStore {
             let (Some(task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr) else {
                 continue;
             };
-            if pr.state == crate::domain::PrState::Closed && pr.merged_at.is_none() {
-                continue;
-            }
             let Some(delivery) = delivery_of(&mut conn, in_scope, task.project_id).await? else {
                 continue;
             };
@@ -233,8 +244,41 @@ impl SqliteStore {
             .bind(task.id.to_string())
             .fetch_one(&mut *conn)
             .await?;
+            let pending_stack_order: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM engine_marks m
+                    JOIN engine_marks o ON o.scope_id = m.scope_id
+                      AND o.forge = m.forge AND o.host = m.host
+                      AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                      AND o.head_sha = 'stack_order'
+                    JOIN tasks ot ON ot.scope_id = o.scope_id
+                      AND ot.id = json_extract(o.detail, '$.task')
+                     WHERE m.scope_id = ?1 AND lower(m.repo_path) = lower(?2)
+                       AND m.number = ?3
+                       AND m.head_sha IN ('stack_order', 'stack_order_member')
+                       AND m.rule LIKE 'stack_order:%'
+                       AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                         OR (m.head_sha = 'stack_order_member'
+                             AND CAST(o.number AS TEXT) = CAST(
+                                 json_extract(m.detail, '$.parent') AS TEXT)))
+                       AND COALESCE(json_extract(o.detail, '$.closed'), 0) <> 1
+                       AND (ot.status NOT IN ('done', 'cancelled')
+                         OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1))",
+            )
+            .bind(in_scope)
+            .bind(&pr.repo)
+            .bind(pr.number)
+            .fetch_one(&mut *conn)
+            .await?;
+            if pr.state == crate::domain::PrState::Closed
+                && pr.merged_at.is_none()
+                && !pending_stack_order
+            {
+                continue;
+            }
             let at_last = task.delivery_stage.is_some_and(|s| s >= last);
             let keep = unfinished_stage_send
+                || pending_stack_order
                 || (!at_last
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {

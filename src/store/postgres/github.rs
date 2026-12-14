@@ -165,18 +165,32 @@ impl PostgresStore {
                FROM tasks t
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
-              WHERE (CASE WHEN $1::timestamptz IS NULL
-                          THEN t.status NOT IN ('done', 'cancelled') OR EXISTS (
-                              SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = t.scope_id AND e.task_id = t.id
-                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                                 AND e.state IN ('sending', 'failed'))
-                          ELSE t.status <> 'cancelled' AND (t.updated_at >= $1 OR EXISTS (
-                              SELECT 1 FROM engine_sends e
-                               WHERE e.scope_id = t.scope_id AND e.task_id = t.id
-                                 AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
-                                 AND e.state IN ('sending', 'failed')))
-                          END)
+              WHERE ((CASE WHEN $1::timestamptz IS NULL
+                           THEN t.status NOT IN ('done', 'cancelled')
+                           ELSE t.status <> 'cancelled' AND t.updated_at >= $1 END)
+                     OR EXISTS (
+                         SELECT 1 FROM engine_sends e
+                          WHERE e.scope_id = t.scope_id AND e.task_id = t.id
+                            AND e.rule IN ('stage_merged', 'release_stage', 'deploy_stage')
+                            AND e.state IN ('sending', 'failed'))
+                     OR EXISTS (
+                         SELECT 1 FROM engine_marks m
+                         JOIN engine_marks o ON o.scope_id = m.scope_id
+                           AND o.forge = m.forge AND o.host = m.host
+                           AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                           AND o.head_sha = 'stack_order'
+                         JOIN tasks ot ON ot.scope_id = o.scope_id
+                           AND ot.id = (o.detail->>'task')::uuid
+                          WHERE m.scope_id = t.scope_id AND lower(m.repo_path) = lower(p.repo)
+                            AND m.number = p.number
+                            AND m.head_sha IN ('stack_order', 'stack_order_member')
+                            AND m.rule LIKE 'stack_order:%'
+                            AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                              OR (m.head_sha = 'stack_order_member'
+                                  AND o.number::text = m.detail->>'parent'))
+                            AND o.detail->>'closed' IS DISTINCT FROM 'true'
+                            AND (ot.status NOT IN ('done', 'cancelled')
+                              OR o.detail->>'closing' = 'true')))
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL",
         )
@@ -207,9 +221,6 @@ impl PostgresStore {
             let (Some(task), Some(pr)) = (task, pr) else {
                 continue;
             };
-            if pr.state == crate::domain::PrState::Closed && pr.merged_at.is_none() {
-                continue;
-            }
             let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
                 continue;
             };
@@ -226,8 +237,39 @@ impl PostgresStore {
             .bind(id.as_uuid())
             .fetch_one(&mut *conn)
             .await?;
+            let pending_stack_order: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM engine_marks m
+                    JOIN engine_marks o ON o.scope_id = m.scope_id
+                      AND o.forge = m.forge AND o.host = m.host
+                      AND lower(o.repo_path) = lower(m.repo_path) AND o.rule = m.rule
+                      AND o.head_sha = 'stack_order'
+                    JOIN tasks ot ON ot.scope_id = o.scope_id
+                      AND ot.id = (o.detail->>'task')::uuid
+                     WHERE m.scope_id = axl_current_scope() AND lower(m.repo_path) = lower($1)
+                       AND m.number = $2
+                       AND m.head_sha IN ('stack_order', 'stack_order_member')
+                       AND m.rule LIKE 'stack_order:%'
+                       AND ((m.head_sha = 'stack_order' AND o.number = m.number)
+                         OR (m.head_sha = 'stack_order_member'
+                             AND o.number::text = m.detail->>'parent'))
+                       AND o.detail->>'closed' IS DISTINCT FROM 'true'
+                       AND (ot.status NOT IN ('done', 'cancelled')
+                         OR o.detail->>'closing' = 'true'))",
+            )
+            .bind(&pr.repo)
+            .bind(pr.number)
+            .fetch_one(&mut *conn)
+            .await?;
+            if pr.state == crate::domain::PrState::Closed
+                && pr.merged_at.is_none()
+                && !pending_stack_order
+            {
+                continue;
+            }
             let at_last = task.delivery_stage.is_some_and(|s| s >= last);
             let keep = unfinished_stage_send
+                || pending_stack_order
                 || (!at_last
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {

@@ -690,6 +690,40 @@ impl RulePass {
         Ok(found)
     }
 
+    /// Open ordering rounds this PR can close after its live chain stops reaching them.
+    async fn orphaned_order_tasks_for_pr(
+        &self,
+        key: &PrKey,
+        number: i64,
+    ) -> StoreResult<Vec<stack_order::Orphan>> {
+        let mut out = Vec::new();
+        for mark in self.store.engine_marks(key).await? {
+            if mark.head_sha != stack_order::MARK_HEAD && mark.head_sha != stack_order::MEMBER_HEAD
+            {
+                continue;
+            }
+            let Some((_, parent, prs)) = stack_order::parse_mark_rule(&mark.rule) else {
+                continue;
+            };
+            let ours = if mark.head_sha == stack_order::MARK_HEAD {
+                parent == number
+            } else {
+                prs.contains(&number)
+            };
+            if !ours {
+                continue;
+            }
+            if let Some(orphan) = self.order_orphan(key, parent, prs).await?
+                && !out
+                    .iter()
+                    .any(|existing: &stack_order::Orphan| existing.task == orphan.task)
+            {
+                out.push(orphan);
+            }
+        }
+        Ok(out)
+    }
+
     /// What `stack_order` reads for `snap`: the sibling set on its own target branch (it and
     /// `siblings` targeting it, below an open parent), and every set an ordering mark on its
     /// parent or grandparent records with it in it (a lower PR left alone on the parent's
@@ -709,35 +743,16 @@ impl RulePass {
             orphans: Vec::new(),
             escalate_after: time::Duration::hours(settings.escalate_after_hours()),
         };
-        if !settings.register_stacks() {
-            return Ok(out);
-        }
         let key = snap.key();
         let number = snap.change.number;
-        // Rounds the live chain no longer reaches, found through this PR's own marks: as the
-        // parent (the ordering mark), or as a sibling (the pointer the ask left). Read on
-        // every pass, the PR's open or not: once the parent merges or closes, GitHub retargets
-        // the siblings, and nothing else leads back to the round.
-        for m in self.store.engine_marks(&key).await? {
-            if m.head_sha != stack_order::MARK_HEAD && m.head_sha != stack_order::MEMBER_HEAD {
-                continue;
-            }
-            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
-                continue;
-            };
-            let mine = if m.head_sha == stack_order::MARK_HEAD {
-                p == number
-            } else {
-                prs.contains(&number)
-            };
-            if !mine {
-                continue;
-            }
-            if let Some(o) = self.order_orphan(&key, p, prs).await?
-                && !out.orphans.iter().any(|x| x.task == o.task)
-            {
-                out.orphans.push(o);
-            }
+        // Rounds the live chain no longer reaches, found through this PR's own marks.
+        // Read on every pass, the PR's open or not: once the parent merges or closes,
+        // GitHub retargets the siblings, and nothing else leads back to the round.
+        if settings.register_stacks() || snap.change.state != CrState::Open {
+            out.orphans = self.orphaned_order_tasks_for_pr(&key, number).await?;
+        }
+        if !settings.register_stacks() {
+            return Ok(out);
         }
         if snap.change.state != CrState::Open {
             return Ok(out);
@@ -1464,6 +1479,13 @@ impl RulePass {
             .max(f.task.delivery_stage);
         let delivery = DeliveryContext::of(&f.delivery);
         let terminal = snap.change.state != CrState::Open;
+        // A terminal PR must stay linked until it closes its orphaned ordering round. A live
+        // sibling may no longer reach a closed parent after GitHub retargets the chain.
+        let terminal_stack_order = terminal
+            && !self
+                .orphaned_order_tasks_for_pr(&key, snap.change.number)
+                .await?
+                .is_empty();
         let stage = stage.or(f.task.delivery_stage);
         let next_stage = if snap.change.state == CrState::Merged {
             if stage.is_none_or(|s| s < crate::domain::DeliveryStage::Merged)
@@ -1550,6 +1572,7 @@ impl RulePass {
         if terminal
             && next_stage.is_none()
             && stage_replays.is_empty()
+            && !terminal_stack_order
             && !has_terminal_rule
             && !terminal_auto_complete
             && !(settings.retarget_stacked() && live_children > 0)
@@ -1564,6 +1587,7 @@ impl RulePass {
                     || Some(id) == next_stage
                     || stage_replays.contains(id)
                     || (id == "release_stage" && record_later_releases)
+                    || (id == "stack_order" && terminal_stack_order)
                     || (id == "auto_complete" && terminal_auto_complete)
                     || (id == "stack_retarget" && settings.retarget_stacked() && live_children > 0);
                 if active {
