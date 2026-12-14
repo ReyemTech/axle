@@ -16,6 +16,7 @@ use super::auto_complete::{AutoOutcome, place};
 use super::github::{MAX_REVIEW_ITEMS, quote};
 use super::review_rounds::{CapNote, Requested};
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::ReopenFindings;
 use crate::delivery::github::client::{GhError, GithubClient, StackError};
 use crate::delivery::github::stacks::RemoteStack;
 use crate::delivery::links::RepoRef;
@@ -904,13 +905,14 @@ impl DeliveryService {
         )
     }
 
-    /// Back to claimed: `threads` review threads opened after the completion on `head`.
+    /// Back to claimed: `found`, the unresolved review threads on `head` (opened before or
+    /// after the completion) or a thread list not read in full.
     pub async fn engine_reopen(
         &self,
         task: &Task,
         pr: &TaskPr,
         head: &str,
-        threads: usize,
+        found: &ReopenFindings,
     ) -> Result<Effect, DeliveryError> {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
@@ -920,10 +922,7 @@ impl DeliveryService {
         }
         let number = pr.number.unwrap_or_default();
         Ok(
-            match self
-                .reopen_counted(&task, pr, number, head, threads)
-                .await?
-            {
+            match self.reopen_counted(&task, pr, number, head, found).await? {
                 AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
                 AutoOutcome::Nothing => Effect::Already("no new findings to reopen for".into()),
                 _ => Effect::Done("sent the task back to its owner".into()),

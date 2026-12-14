@@ -414,7 +414,7 @@ impl ServicePerformer {
                 d.engine_complete_merged(task, pr, *number, merge_sha.as_deref())
                     .await?
             }
-            ActionKind::ReopenTask { threads } => d.engine_reopen(task, pr, head, *threads).await?,
+            ActionKind::ReopenTask(found) => d.engine_reopen(task, pr, head, found).await?,
             ActionKind::AdvanceMerged { sha } => {
                 d.engine_advance_merged(task, pr, sha.as_deref()).await?
             }

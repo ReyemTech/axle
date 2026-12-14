@@ -8,8 +8,12 @@
 //! - **Merged stack:** a `claimed` or `blocked` task with no open PR whose PR merged into the
 //!   default branch (directly or through merged stacked parents) → complete, from the PR
 //!   that merged last.
-//! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads,
-//!   still on the diff, opened after its completion → back to `claimed`.
+//! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads
+//!   still on the diff, or a thread list not read in full → back to `claimed`. Threads
+//!   opened before the completion count too: an agent's own `task_complete` moves the task
+//!   to `delivering` without `unclean` running, and the board's "Ready to merge" badge
+//!   relies on no delivering task's PR having an open thread. Once per head and set of
+//!   threads (the idempotency key), so the same state does not reopen the task twice.
 //!
 //! A parent with live subtasks (any child not `done` or `cancelled`) is skipped by both
 //! completing branches: its PR stays on its stack, and it completes once its children have.
@@ -22,9 +26,12 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
-use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
+use super::{
+    Action, ActionKind, Decision, MAX_REOPEN_NAMES, ReopenFindings, RuleContext, RuleId,
+    StackMember, TaskLink, fingerprint, short,
+};
 use crate::delivery::engine::model::{
-    CheckRollup, CrState, LandedVia, LandingView, MergeState, PrSnapshot, Verdict,
+    CheckRollup, CrState, LandedVia, LandingView, MergeState, PrSnapshot, Thread, Verdict,
 };
 use crate::domain::{DeliveryStage, TaskStatus};
 use crate::store::EngineMark;
@@ -491,6 +498,105 @@ fn live_children(n: usize) -> String {
     )
 }
 
+/// The label of an unresolved thread in a reopen note: `path:line` and its link.
+fn thread_name(t: &Thread) -> String {
+    let path = t
+        .path
+        .as_deref()
+        .map(|p| p.replace(|c: char| c == '`' || c.is_control(), ""));
+    let place = match (path, t.line) {
+        (Some(p), Some(l)) => format!("`{p}:{l}`"),
+        (Some(p), None) => format!("`{p}`"),
+        (None, _) => "a review thread".to_string(),
+    };
+    match t.first.as_ref().and_then(|c| c.url.as_deref()) {
+        Some(u) if !u.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+            format!("{place} ({u})")
+        }
+        _ => place,
+    }
+}
+
+/// A thread's identity for the reopen key: its first comment's id, else its REST number,
+/// else where it sits.
+fn thread_id(t: &Thread) -> String {
+    match (t.first.as_ref(), t.number) {
+        (Some(c), _) if !c.id.is_empty() => c.id.clone(),
+        (_, Some(n)) => n.to_string(),
+        _ => format!(
+            "{}:{}",
+            t.path.as_deref().unwrap_or(""),
+            t.line.unwrap_or(0)
+        ),
+    }
+}
+
+/// The Reopen branch: a delivering task (before Merged) whose open PR `s` has unresolved
+/// threads still on the diff, whenever they were opened, or a thread list not read in full.
+/// Keyed by the head and the set of threads, so a completion with the same threads open on
+/// the same head is not reopened again, and threads opened after a completion still are.
+fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
+    let open: Vec<&Thread> = s
+        .threads
+        .items
+        .iter()
+        .filter(|t| !t.resolved && !t.outdated)
+        .collect();
+    let unread = !s.threads.complete;
+    if open.is_empty() && !unread {
+        return None;
+    }
+    let preexisting = task.completed_at.map_or(0, |done_at| {
+        open.iter()
+            .filter(|t| t.first.as_ref().is_none_or(|c| c.created_at <= done_at))
+            .count()
+    });
+    let mut ids: Vec<String> = open.iter().map(|t| thread_id(t)).collect();
+    ids.sort_unstable();
+    if unread {
+        ids.push("unread".into());
+    }
+    let found = ReopenFindings {
+        threads: open.len(),
+        preexisting,
+        unread,
+        names: open
+            .iter()
+            .take(MAX_REOPEN_NAMES)
+            .map(|t| thread_name(t))
+            .collect(),
+    };
+    let fresh = found.threads - preexisting;
+    let mut parts = Vec::new();
+    if preexisting > 0 {
+        parts.push(format!(
+            "{preexisting} unresolved review thread(s) on PR #{n} already open at the completion"
+        ));
+    }
+    if fresh > 0 {
+        parts.push(match task.completed_at {
+            Some(done_at) => format!(
+                "{fresh} unresolved review thread(s) on PR #{n} opened after the completion at {}",
+                when(done_at)
+            ),
+            None => format!("{fresh} unresolved review thread(s) on PR #{n}"),
+        });
+    }
+    if unread {
+        parts.push(format!("not every review thread on PR #{n} was read"));
+    }
+    Some(Action {
+        rule: RuleId::AUTO_COMPLETE,
+        idempotency_key: format!(
+            "auto_complete:{}:reopen@{head}:{}",
+            task.task_id,
+            fingerprint(ids.iter().map(String::as_str))
+        ),
+        reason: format!("{}: back to claimed", parts.join("; ")),
+        kind: ActionKind::ReopenTask(found),
+    })
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -619,31 +725,8 @@ pub fn rule(
                                 "task is past Merged; review findings no longer reopen it".into(),
                             );
                         }
-                        if let Some(done_at) = task.completed_at {
-                            let found = s
-                                .threads
-                                .items
-                                .iter()
-                                .filter(|t| !t.resolved && !t.outdated)
-                                .filter(|t| {
-                                    t.first.as_ref().is_some_and(|c| c.created_at > done_at)
-                                })
-                                .count();
-                            if found > 0 {
-                                return Decision::Act(Action {
-                                    rule: id,
-                                    idempotency_key: format!(
-                                        "auto_complete:{task_key}:reopen@{head}:{}",
-                                        done_at.unix_timestamp()
-                                    ),
-                                    reason: format!(
-                                        "{found} unresolved review thread(s) on PR #{n} opened \
-                                         after the completion at {}: back to claimed",
-                                        when(done_at)
-                                    ),
-                                    kind: ActionKind::ReopenTask { threads: found },
-                                });
-                            }
+                        if let Some(a) = reopen(s, &task, n, head) {
+                            return Decision::Act(a);
                         }
                     }
                     if top.is_some() {
@@ -700,6 +783,7 @@ impl crate::delivery::engine::registry::Rule for AutoComplete {
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
+    use uuid::Uuid;
 
     use super::*;
     use crate::delivery::engine::decide::tests::{NOW, ctx};
@@ -1361,7 +1445,13 @@ mod tests {
             ..ctx.task.unwrap()
         });
         let a = act(rule(&s, &[], &ctx, NOW));
-        assert_eq!(a.kind, ActionKind::ReopenTask { threads: 1 });
+        assert_eq!(
+            a.kind,
+            ActionKind::ReopenTask(ReopenFindings {
+                names: vec!["a review thread".into()],
+                ..ReopenFindings::after_completion(1)
+            })
+        );
         // Past Merged nothing reopens.
         ctx.task = Some(TaskLink {
             stage: Some(DeliveryStage::Merged),
@@ -1371,6 +1461,174 @@ mod tests {
             rule(&s, &[], &ctx, NOW).reason(),
             "task is past Merged; review findings no longer reopen it"
         );
+    }
+
+    /// An unresolved thread `id` on `src/app.rs:line`, opened at `at`, with a link.
+    fn open_thread(id: &str, line: i64, at: OffsetDateTime) -> Thread {
+        let mut c = comment(id, person("rev", false), "fix this", at);
+        c.created_at = at;
+        c.url = Some(format!(
+            "https://github.com/acme/web/pull/7#discussion_{id}"
+        ));
+        Thread {
+            last: None,
+            number: None,
+            repliers: Vec::new(),
+            resolved: false,
+            outdated: false,
+            path: Some("src/app.rs".into()),
+            line: Some(line),
+            first: Some(c),
+        }
+    }
+
+    /// A delivering task (In PR) completed at `done_at`.
+    fn delivering_at(done_at: OffsetDateTime) -> RuleContext<'static> {
+        let mut c = ctx(TaskStatus::Delivering);
+        c.task = Some(TaskLink {
+            completed_at: Some(done_at),
+            stage: Some(DeliveryStage::InPr),
+            ..c.task.unwrap()
+        });
+        c
+    }
+
+    /// axl-02087c0b: the agent completed the task itself (`task_complete`, so `unclean`
+    /// never ran) while a thread was already open. The thread predates the completion, and
+    /// the task still goes back to claimed, the note naming the thread.
+    #[test]
+    fn reopen_on_threads_open_before_the_completion() {
+        let mut s = clean();
+        s.threads
+            .items
+            .push(open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC)));
+        let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
+        let a = act(rule(&s, &[], &c, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::ReopenTask(ReopenFindings {
+                threads: 1,
+                preexisting: 1,
+                unread: false,
+                names: vec![
+                    "`src/app.rs:12` (https://github.com/acme/web/pull/7#discussion_t1)".into()
+                ],
+            })
+        );
+        assert_eq!(
+            a.reason,
+            "1 unresolved review thread(s) on PR #7 already open at the completion: back to \
+             claimed"
+        );
+        // A resolved or outdated thread does not reopen (as for threads opened after the
+        // completion); the outdated one still keeps the stack from counting as clean.
+        let mut settled = clean();
+        let mut done = open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC));
+        done.resolved = true;
+        let mut moved = open_thread("t2", 14, datetime!(2026-12-09 10:00 UTC));
+        moved.outdated = true;
+        settled.threads.items.extend([done, moved]);
+        assert_eq!(
+            rule(&settled, &[], &c, NOW).reason(),
+            "task is delivering with no new findings; the stack is not clean: PR #7 has 1 \
+             unresolved review thread(s)"
+        );
+        // A thread list not read in full reopens too: threads past the read may be open.
+        let mut partial = clean();
+        partial.threads.complete = false;
+        let a = act(rule(&partial, &[], &c, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::ReopenTask(ReopenFindings {
+                unread: true,
+                ..ReopenFindings::default()
+            })
+        );
+    }
+
+    /// The same head and the same open threads key the same reopen, whenever the task was
+    /// completed, so a completion with the threads it was sent back for does not reopen it
+    /// twice. A new thread or a new head is a new reopen.
+    #[test]
+    fn reopen_is_keyed_by_head_and_thread_set() {
+        let mut s = clean();
+        s.threads
+            .items
+            .push(open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC)));
+        let first = act(rule(
+            &s,
+            &[],
+            &delivering_at(datetime!(2026-12-09 10:30 UTC)),
+            NOW,
+        ));
+        // Completed again later, the same thread still open on the same head.
+        let again = act(rule(
+            &s,
+            &[],
+            &delivering_at(datetime!(2026-12-09 11:30 UTC)),
+            NOW,
+        ));
+        assert_eq!(first.idempotency_key, again.idempotency_key);
+        assert!(
+            first
+                .idempotency_key
+                .starts_with(&format!("auto_complete:{}:reopen@aaaaaaaa1:", Uuid::nil())),
+            "{}",
+            first.idempotency_key
+        );
+        // Thread order does not matter.
+        let mut two = s.clone();
+        two.threads
+            .items
+            .insert(0, open_thread("t0", 3, datetime!(2026-12-09 10:00 UTC)));
+        let mut swapped = two.clone();
+        swapped.threads.items.reverse();
+        let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
+        let k2 = act(rule(&two, &[], &c, NOW)).idempotency_key;
+        assert_eq!(k2, act(rule(&swapped, &[], &c, NOW)).idempotency_key);
+        // Another thread: a new set.
+        assert_ne!(k2, first.idempotency_key);
+        // Another head: a new reopen.
+        let mut pushed = s.clone();
+        pushed.change.head_sha = "bbbbbbbb2".into();
+        assert_ne!(
+            act(rule(&pushed, &[], &c, NOW)).idempotency_key,
+            first.idempotency_key
+        );
+    }
+
+    /// Regression: threads opened after the completion reopen as before, said as new
+    /// findings; with an older thread still open, both are counted.
+    #[test]
+    fn reopen_on_threads_opened_after_the_completion_is_unchanged() {
+        let done_at = datetime!(2026-12-09 10:30 UTC);
+        let mut s = clean();
+        s.threads
+            .items
+            .push(open_thread("t2", 20, datetime!(2026-12-09 11:00 UTC)));
+        let a = act(rule(&s, &[], &delivering_at(done_at), NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::ReopenTask(ReopenFindings {
+                names: vec![
+                    "`src/app.rs:20` (https://github.com/acme/web/pull/7#discussion_t2)".into()
+                ],
+                ..ReopenFindings::after_completion(1)
+            })
+        );
+        assert_eq!(
+            a.reason,
+            "1 unresolved review thread(s) on PR #7 opened after the completion at \
+             2026-12-09T10:30:00Z: back to claimed"
+        );
+        s.threads
+            .items
+            .push(open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC)));
+        let a = act(rule(&s, &[], &delivering_at(done_at), NOW));
+        let ActionKind::ReopenTask(f) = a.kind else {
+            panic!("expected a reopen, got {:?}", a.kind);
+        };
+        assert_eq!((f.threads, f.preexisting), (2, 1));
     }
 
     #[test]

@@ -18,6 +18,7 @@
 use uuid::Uuid;
 
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::ReopenFindings;
 use crate::domain::{
     Actor, PrState, Task, TaskEvent, TaskEventKind, TaskPr, TaskStatus, WakeTrigger,
 };
@@ -96,6 +97,88 @@ pub fn place(pr: &TaskPr) -> String {
     } else {
         String::new()
     }
+}
+
+/// "1 unresolved review thread", "3 unresolved review threads".
+fn threads_text(n: usize) -> String {
+    if n == 1 {
+        "1 unresolved review thread".to_string()
+    } else {
+        format!("{n} unresolved review threads")
+    }
+}
+
+/// A reopen's note subject and body, and its task event's note. Threads opened after the
+/// completion are new findings, as before; threads already open at the completion (the
+/// agent completed the task itself, so the clean check never ran) are said as such; every
+/// thread is named, up to `MAX_REOPEN_NAMES`.
+pub fn reopen_note(pr: &TaskPr, number: i64, found: &ReopenFindings) -> (String, String, String) {
+    let fresh = found.threads.saturating_sub(found.preexisting);
+    let at = place(pr);
+    let subject = if found.preexisting > 0 || found.unread {
+        format!("Back to claimed: unresolved review threads on PR #{number}{at}")
+    } else {
+        format!("Back to claimed: new review findings on PR #{number}{at}")
+    };
+    let mut why = Vec::new();
+    if found.preexisting > 0 {
+        why.push(format!(
+            "this task was completed while PR #{number}{at} ({}) still had {}",
+            pr.url,
+            threads_text(found.preexisting)
+        ));
+    }
+    if fresh > 0 {
+        why.push(if found.preexisting > 0 {
+            format!("a review after the completion left {} more", fresh)
+        } else {
+            format!(
+                "a review after this task was completed left {} on PR #{number}{at} ({})",
+                threads_text(fresh),
+                pr.url
+            )
+        });
+    }
+    if found.unread {
+        why.push(format!(
+            "PR #{number}{at} has more review threads than Axle reads, so it cannot tell they \
+             are all resolved"
+        ));
+    }
+    let mut body = format!("Back to claimed: {}.", why.join("; "));
+    if !found.names.is_empty() {
+        let more = found.threads.saturating_sub(found.names.len());
+        let tail = if more > 0 {
+            format!("\n- and {more} more")
+        } else {
+            String::new()
+        };
+        body.push_str(&format!(
+            "\n\nUnresolved threads:\n- {}{tail}\n\n",
+            crate::mcp::defuse(&found.names.join("\n- "))
+        ));
+    } else {
+        body.push(' ');
+    }
+    body.push_str(
+        "Address them (or resolve the threads), then complete the task again; Axle completes \
+         it by itself once the head is clean.",
+    );
+    let event_note = if found.preexisting > 0 {
+        format!(
+            "{} on PR #{number} ({} open at completion); back to claimed",
+            threads_text(found.threads),
+            found.preexisting
+        )
+    } else if found.threads > 0 {
+        format!(
+            "{} on PR #{number} after completion; back to claimed",
+            threads_text(found.threads)
+        )
+    } else {
+        format!("review threads on PR #{number} not read in full; back to claimed")
+    };
+    (subject, body, event_note)
 }
 
 /// How often a merge's completion is tried again after its guard lost a race.
@@ -323,40 +406,22 @@ impl DeliveryService {
         Ok(Some(t.task.clone()))
     }
 
-    /// `reopen_on_findings` once the new findings are counted (`found`, on head `head`): the
-    /// guards on the stage and owner are the caller's.
+    /// Back to claimed on `found` (on head `head`): the guards on the stage and owner are the
+    /// caller's.
     pub(super) async fn reopen_counted(
         &self,
         task: &Task,
         pr: &TaskPr,
         number: i64,
         head: &str,
-        found: usize,
+        found: &ReopenFindings,
     ) -> Result<AutoOutcome, DeliveryError> {
-        if found == 0 {
+        if found.threads == 0 && !found.unread {
             return Ok(AutoOutcome::Nothing);
         }
         let now = self.clock.now();
-        let threads = if found == 1 {
-            "1 unresolved review thread".to_string()
-        } else {
-            format!("{found} unresolved review threads")
-        };
-        let note = self.system_note(
-            task,
-            format!(
-                "Back to claimed: new review findings on PR #{number}{}",
-                place(pr)
-            ),
-            format!(
-                "Back to claimed: a review after this task was completed left {threads} on PR \
-                 #{number}{} ({}). Address them (or resolve the threads), then complete the task \
-                 again; Axle completes it by itself once the head is clean.",
-                place(pr),
-                pr.url
-            ),
-            true,
-        );
+        let (subject, body, event_note) = reopen_note(pr, number, found);
+        let note = self.system_note(task, subject, body, true);
         let req = TransitionRequest {
             task: task.id,
             from: vec![TaskStatus::Delivering],
@@ -372,14 +437,14 @@ impl DeliveryService {
                 at: now,
                 actor: Actor::Human,
                 kind: TaskEventKind::Reopened,
-                note: Some(format!(
-                    "{threads} on PR #{number} after completion; back to claimed"
-                )),
+                note: Some(event_note),
                 payload: Some(serde_json::json!({
                     "number": number,
                     "repo": pr.repo,
                     "head_sha": head,
-                    "threads": found,
+                    "threads": found.threads,
+                    "preexisting": found.preexisting,
+                    "unread": found.unread,
                 })),
             },
             plan_from: None,

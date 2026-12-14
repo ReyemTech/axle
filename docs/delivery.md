@@ -777,11 +777,17 @@ the engine finishes work its agent left `claimed`:
   branch is completed (into `delivering` at Merged, or `done` at the last stage), with
   "Auto-completed: PR merged", whatever the review said: the merge is the owner's decision.
   A task whose PRs were all closed unmerged never reaches Merged.
-- **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) gets a review thread
-  after the completion that is unresolved and still on the diff goes back to `claimed` for
-  its owner (a fresh lease), with a high-importance note "Back to claimed: new review
-  findings on PR #12", a `reopened` event, and the usual review wake. Threads already open
-  when the task was completed never send it back, and a merge never does.
+- **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) has
+  a review thread that is unresolved and still on the diff, or whose review threads were
+  not all read, goes back to `claimed` for its owner (a fresh lease), with a
+  high-importance note, a `reopened` event, and the usual review wake. This holds whether
+  the thread was opened after the completion ("Back to claimed: new review findings on PR
+  #12") or was already open when the agent completed the task itself with `task_complete`,
+  which does not run the clean check ("Back to claimed: unresolved review threads on PR
+  #12"). The note names each thread (`path:line` and its link, up to 10). It happens once
+  per head and set of open threads: completing the task again on the same head with the
+  same threads open does not send it back a second time, while a new thread or a new push
+  does. A merge never sends a task back.
 
 **Parents with live subtasks are skipped.** A task with any subtask that is not `done` or
 `cancelled` (a `delivering` subtask counts as live) is completed by neither a clean PR nor a

@@ -9,8 +9,10 @@
 //! Review threads are not on the rows. They are covered by where the badge is shown: only a
 //! `delivering` task is judged (`ui::views::ShipTag::with_readiness`), which the engine's
 //! auto-complete reaches only once `unclean` (unresolved threads included) is clean, and the
-//! engine's Reopen rule sends a delivering task back to claimed when new unresolved threads
-//! arrive, so it leaves Ready. A claimed task with an open PR shows "PR open · agent
+//! engine's Reopen rule sends a delivering task back to claimed whenever its PR has
+//! unresolved threads, so it leaves Ready. That covers threads opened after the completion
+//! and threads already open when the agent completed the task itself (`task_complete` does
+//! not run `unclean`). A claimed task with an open PR shows "PR open · agent
 //! working", never Ready.
 
 use crate::domain::{CiState, PrState, ReviewState, TaskPr};
