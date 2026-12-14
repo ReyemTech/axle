@@ -232,64 +232,131 @@ pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     matches!(state, "merged" | "queued" | "ready").then_some(MergeRisk::Low)
 }
 
+/// The PR a stacked PR's "ready" decision leaves the merge to: `N` of "ready: covered by PR
+/// #N's decision, …" (the stack's bottom, which merges the run) or of "ready: merges once
+/// PR #N lands …" (the PR below it). `None` for any other decision.
+fn deciding_pr(reason: &str) -> Option<i64> {
+    let rest = reason
+        .strip_prefix("ready: covered by PR #")
+        .or_else(|| reason.strip_prefix("ready: merges once PR #"))?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// How many deciding PRs `merge_risks` follows down a stack before it claims no tier.
+const MAX_DECIDING_HOPS: usize = 8;
+
 /// The risk tier of each stack's current PR (`store::current_pr`), by its URL, from the
 /// newest `auto_merge` decision of every open PR of the stack (one read for every stack of a
 /// board render). A stack merges together, so its tier is the stack's: `High` when any open
 /// PR's decision is high risk (the owner merges that one), `Low` only when every open PR's
-/// decision cleared the gates (a stacked PR "covered by" the bottom's decision is not taken
-/// when the bottom's own decision says it cannot merge), `None` otherwise. Only open PRs with
-/// a number and a head are asked for.
+/// decision cleared the gates, `None` otherwise.
+///
+/// A stacked PR's "ready" decision leaves the merge to a PR below it ("covered by PR #N's
+/// decision", where #N may be another task's PR): it is `Low` only when #N's own newest
+/// decision is an actionable low-risk one (a merge sent or about to be, which needs a write
+/// credential and live auto-merge), `High` when #N's is high risk, and has no tier otherwise
+/// (no write credential, shadow, #N's decision not read). The deciding PRs are read in the
+/// same batch: each open PR's recorded parent (`stacked_on`) is asked for with it, so a
+/// stack spanning tasks resolves without another read. Only open PRs with a number and a
+/// head are asked for.
 pub async fn merge_risks<'a>(
     store: &dyn crate::store::Store,
     host: &str,
     stacks: impl IntoIterator<Item = &'a [crate::domain::TaskPr]>,
 ) -> crate::store::StoreResult<std::collections::HashMap<String, MergeRisk>> {
-    let key_of = |p: &crate::domain::TaskPr| {
-        Some(PrKey {
-            forge: "github".into(),
-            host: host.to_string(),
-            repo_path: p.repo.to_ascii_lowercase(),
-            number: p.number?,
-        })
+    let key_at = |repo: &str, number: i64| PrKey {
+        forge: "github".into(),
+        host: host.to_string(),
+        repo_path: repo.to_ascii_lowercase(),
+        number,
     };
-    // Each stack with an open current PR, and its open PRs with their keys and heads.
-    let judged: Vec<(&crate::domain::TaskPr, Vec<(PrKey, &str)>)> = stacks
+    // Each stack with an open current PR, and its open PRs with their keys, heads and the
+    // PR each is stacked on (another task's).
+    type Open<'p> = (PrKey, &'p str, Option<PrKey>);
+    let judged: Vec<(&crate::domain::TaskPr, Vec<Open<'_>>)> = stacks
         .into_iter()
         .filter_map(|stack| {
             let current = crate::store::current_pr(stack).filter(|p| p.state == PrState::Open)?;
             let open = stack
                 .iter()
                 .filter(|p| p.state == PrState::Open && p.merged_at.is_none())
-                .map(|p| Some((key_of(p)?, p.head_sha.as_deref().filter(|h| !h.is_empty())?)))
+                .map(|p| {
+                    Some((
+                        key_at(&p.repo, p.number?),
+                        p.head_sha.as_deref().filter(|h| !h.is_empty())?,
+                        p.stacked_on.map(|(_, n)| key_at(&p.repo, n)),
+                    ))
+                })
                 .collect::<Option<Vec<_>>>()?;
             Some((current, open))
         })
         .collect();
-    let keys: Vec<PrKey> = judged
+    // The heads read from the stacks, so a deciding PR among them is judged at its head.
+    let heads: std::collections::HashMap<&PrKey, &str> = judged
         .iter()
-        .flat_map(|(_, open)| open.iter().map(|(k, _)| k.clone()))
+        .flat_map(|(_, open)| open.iter().map(|(k, h, _)| (k, *h)))
         .collect();
+    let mut keys: Vec<PrKey> = Vec::new();
+    for (k, _, parent) in judged.iter().flat_map(|(_, open)| open) {
+        for k in std::iter::once(k).chain(parent) {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
     if keys.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let actions = store
         .latest_engine_actions_of_rule("auto_merge", &keys)
         .await?;
-    let risk = |k: &PrKey, head: &str| {
-        actions
-            .iter()
-            .find(|a| {
-                a.key.number == k.number
-                    && a.key.forge == k.forge
-                    && a.key.host == k.host
-                    && a.key.repo_path.eq_ignore_ascii_case(&k.repo_path)
-            })
-            .and_then(|a| risk_of(a, head))
+    let newest = |k: &PrKey| {
+        actions.iter().find(|a| {
+            a.key.number == k.number
+                && a.key.forge == k.forge
+                && a.key.host == k.host
+                && a.key.repo_path.eq_ignore_ascii_case(&k.repo_path)
+        })
+    };
+    // The tier of the PR `k` at `head`, following a stacked PR's "ready" decision down to the
+    // PR that merges it, with the deciding PRs it passed (their pause marks count too).
+    let risk = |k: &PrKey, head: &str| -> (Option<MergeRisk>, Vec<PrKey>) {
+        let mut passed = Vec::new();
+        let mut at = k.clone();
+        let mut head = Some(head);
+        for _ in 0..MAX_DECIDING_HOPS {
+            let Some(a) = newest(&at) else {
+                return (None, passed);
+            };
+            // A deciding PR is judged at its head when the board read it, else by its
+            // newest decision.
+            let head = head.take().or_else(|| heads.get(&at).copied());
+            let tier = risk_of(a, head.unwrap_or(&a.head_sha));
+            if tier != Some(MergeRisk::Low) {
+                return (tier, passed);
+            }
+            match deciding_pr(&a.reason) {
+                None => return (tier, passed),
+                Some(n) if n == at.number => return (None, passed),
+                Some(n) => {
+                    at = PrKey { number: n, ..at };
+                    passed.push(at.clone());
+                }
+            }
+        }
+        (None, passed)
     };
     let tiers: Vec<(&crate::domain::TaskPr, Vec<PrKey>, MergeRisk)> = judged
-        .into_iter()
+        .iter()
         .filter_map(|(current, open)| {
-            let tiers: Vec<Option<MergeRisk>> = open.iter().map(|(k, h)| risk(k, h)).collect();
+            let mut keys: Vec<PrKey> = open.iter().map(|(k, _, _)| k.clone()).collect();
+            let mut tiers = Vec::new();
+            for (k, h, _) in open {
+                let (tier, passed) = risk(k, h);
+                tiers.push(tier);
+                keys.extend(passed);
+            }
             let tier = if tiers.contains(&Some(MergeRisk::High)) {
                 MergeRisk::High
             } else if tiers.iter().all(|t| *t == Some(MergeRisk::Low)) {
@@ -297,7 +364,7 @@ pub async fn merge_risks<'a>(
             } else {
                 return None;
             };
-            Some((current, open.into_iter().map(|(k, _)| k).collect(), tier))
+            Some((*current, keys, tier))
         })
         .collect();
     // "Low risk" says auto-merge takes it: not while auto-merge is now off, in shadow or
@@ -476,6 +543,22 @@ mod tests {
             seen_count: 1,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn a_stacked_ready_decision_names_the_pr_that_decides_it() {
+        assert_eq!(
+            deciding_pr("ready: covered by PR #8's decision, which merges the stack up to here"),
+            Some(8)
+        );
+        assert_eq!(
+            deciding_pr(
+                "ready: merges once PR #12 lands and it is the bottom (its head and review stay)"
+            ),
+            Some(12)
+        );
+        assert_eq!(deciding_pr("merge PR #9"), None);
+        assert_eq!(deciding_pr("ready, waiting on #8 (CI is failing)"), None);
     }
 
     #[test]

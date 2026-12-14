@@ -1429,6 +1429,128 @@ mod shipping {
         );
     }
 
+    /// A PR stacked on another task's PR is "covered by" that PR's decision: its card is low
+    /// risk only while the deciding PR's own decision is an actionable low-risk one (a merge
+    /// sent, which needs a write credential), never while that PR cannot merge.
+    #[tokio::test]
+    async fn a_cross_task_stack_is_low_risk_only_when_the_deciding_pr_merges() {
+        use axle::domain::{CiState, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let lower = app.task(&web, "lower", None).await;
+        let upper = app.task(&web, "upper", None).await;
+        for (task, n) in [(&lower, 70_i64), (&upper, 71)] {
+            app.claim(&web, task.id).await;
+            app.state
+                .delivery
+                .link_pr(Caller::Agent(&web), task.id, &pr(n as usize))
+                .await
+                .unwrap();
+            app.state
+                .tasks
+                .complete(
+                    &web,
+                    task.id,
+                    Completion {
+                        summary: "done".into(),
+                        ..Completion::default()
+                    },
+                )
+                .await
+                .unwrap();
+            read_pr(
+                &app,
+                task.id,
+                n,
+                "clean",
+                CiState::Passing,
+                ReviewState::Approved,
+            )
+            .await;
+            app.clock.advance(time::Duration::minutes(1));
+        }
+        assert!(
+            app.state
+                .store
+                .set_pr_stack_parent(&pr(71), lower.id, 70)
+                .await
+                .unwrap()
+        );
+        auto_merge_mode(&app, &lower, "on").await;
+        let tag_of = |page: &Page, title: &str| {
+            let (titles, tags) = shipping(page);
+            let i = titles.iter().position(|t| t == title).expect("the card");
+            tags[i].clone()
+        };
+        let card_tag = |task: TaskId| {
+            let app = &app;
+            let cookie = &cookie;
+            async move {
+                select_texts(
+                    &app.get(&format!("/ui/tasks/{task}/card"), Some(cookie))
+                        .await,
+                    ".ship-tag",
+                )
+            }
+        };
+        // The upper PR cleared its gates and those of the PR below it: covered by #70.
+        auto_merge_decision(
+            &app,
+            upper.id,
+            71,
+            "0000071",
+            None,
+            "ready: covered by PR #70's decision, which merges the stack up to here",
+        )
+        .await;
+        // The deciding PR has no decision yet: no tier.
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge");
+        // The deciding PR cannot merge: no write credential covers the repository.
+        auto_merge_decision(
+            &app,
+            lower.id,
+            70,
+            "0000070",
+            None,
+            "would merge #70, #71, but no write credential covers this repository",
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge");
+        assert_eq!(tag_of(&page, "lower"), "Ready to merge");
+        assert_eq!(card_tag(upper.id).await, ["Ready to merge"]);
+        // The deciding PR merges the stack: low risk, on the board and the card alone.
+        auto_merge_decision(
+            &app,
+            lower.id,
+            70,
+            "0000070",
+            Some("merge_stack"),
+            "merge #70, #71 (up to #71) as one GitHub stack",
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge · low risk");
+        assert_eq!(tag_of(&page, "lower"), "Ready to merge · low risk");
+        assert_eq!(card_tag(upper.id).await, ["Ready to merge · low risk"]);
+        // The deciding PR is high risk: so is the stack above it.
+        auto_merge_decision(
+            &app,
+            lower.id,
+            70,
+            "0000070",
+            None,
+            "PR #70 is high risk: `Cargo.toml` matches `Cargo.toml`",
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge · high risk");
+        assert_eq!(card_tag(upper.id).await, ["Ready to merge · high risk"]);
+    }
+
     /// Review threads are not on the PR rows: only a delivering task (past the engine's
     /// clean check, threads included) is judged. A claimed task whose PR looks clean is still
     /// the agent's, on the board and on its card alone.
