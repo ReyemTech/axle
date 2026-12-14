@@ -109,6 +109,30 @@
   {% endmatch %}
 </section>
 
+<section aria-labelledby="engine-queue-removals">
+  <div class="section-head">
+    <h2 id="engine-queue-removals" class="section-title">Queue removals</h2>
+    {% if let Ok(r) = h.queue_removals %}<span class="muted">{{ r.total }} in the last 24 hours</span>{% endif %}
+  </div>
+  {% match h.queue_removals %}
+  {% when Err(why) %}
+  {% call ui::empty_with() %}Queue removals unavailable: {{ why }}.{% endcall %}
+  {% when Ok(r) %}
+  {% if r.reasons.is_empty() %}
+  {% call ui::empty_with() %}No merge-queue removals in the last 24 hours.{% endcall %}
+  {% else %}
+  {% call layout::table("Queue removals by reason", "engine-table") %}
+      <thead><tr><th scope="col">GitHub reason</th><th scope="col" class="num">Count</th></tr></thead>
+      <tbody>
+        {% for item in r.reasons %}
+        <tr><th scope="row">{{ item.reason }}</th><td class="num">{{ item.count }}</td></tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+  {% endmatch %}
+</section>
+
 <section aria-labelledby="engine-failures">
   <div class="section-head">
     <h2 id="engine-failures" class="section-title">Failures</h2>

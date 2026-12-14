@@ -746,10 +746,10 @@ async fn store_calls_per_route() {
     budget("needs", &needs, 21);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     budget("task page", &task, 47);
-    // Engine: the top bar and one read per panel (queue, repos, failures, budget). The repos
-    // panel also reads the repositories of the linked PRs the engine follows (a PR linked
-    // from another project's repository, a done task's late link) in one read.
-    budget("engine", &engine, 29);
+    // Engine: the top bar and one read per panel (queue, repos, failures, budget, removals).
+    // The repos panel also reads linked-PR repositories (including cross-project PRs and
+    // done tasks' late links) in one read.
+    budget("engine", &engine, 30);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);

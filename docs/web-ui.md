@@ -463,7 +463,7 @@ their own `delivery.engine_rules` are listed under it with their value.
 
 It has two tabs:
 
-- **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
+- **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then five sections.
   - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
     this process`; or `running · acts for every delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
@@ -483,6 +483,9 @@ It has two tabs:
     (no delivery stages, GitHub off or another host, with rows still stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
     default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.
+  - **Queue removals**: distinct dequeue-note actions first recorded in the last 24 hours,
+    grouped by the structured GitHub removal reason. This is the Engine action ledger count,
+    not a count of every removal GitHub reports.
   - **Budget** (only while the engine runs on this server): per credential (never the token:
     a GitHub App installation by its account, such as **ReyemTech** with "App installation 7"
     beside it, or "App installation 7" alone when Axle has no account for it; click or tap it

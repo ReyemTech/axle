@@ -2080,6 +2080,13 @@ impl Store for PostgresStore {
         PostgresStore::list_engine_actions(self, f).await
     }
 
+    async fn engine_dequeue_removal_counts_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::EngineDequeueReasonCount>> {
+        PostgresStore::engine_dequeue_removal_counts_since(self, since).await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,

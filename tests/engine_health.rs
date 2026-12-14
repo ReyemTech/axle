@@ -11,8 +11,8 @@ use axle::delivery::engine::status::{BudgetSource, CredentialBudget, EngineRunti
 use axle::domain::{DeliveryStage, ProjectDelivery};
 use axle::service::engine_health::{EngineMode, HealthWindow, QueueState, RepoNote, health};
 use axle::store::{
-    NewEngineObservation, NewEngineWork, ObserveOutcome, PrKey, SnapshotWrite, Store, WorkEnd,
-    WorkReason,
+    ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, NewEngineObservation,
+    NewEngineWork, ObserveOutcome, PrKey, SnapshotWrite, Store, WorkEnd, WorkReason,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -83,6 +83,58 @@ async fn observe(
             prs_read: 3,
             written: 3,
             truncated,
+        })
+        .await
+        .unwrap();
+}
+
+async fn dequeue_action(
+    store: &Arc<dyn Store>,
+    number: i64,
+    reason: Option<&str>,
+    first_seen_at: OffsetDateTime,
+) {
+    dequeue_action_row(
+        store,
+        number,
+        reason,
+        first_seen_at,
+        "removed from merge queue",
+        ActionOutcome::Pending,
+    )
+    .await;
+}
+
+async fn dequeue_action_row(
+    store: &Arc<dyn Store>,
+    number: i64,
+    reason: Option<&str>,
+    first_seen_at: OffsetDateTime,
+    action_reason: &str,
+    outcome: ActionOutcome,
+) {
+    let k = key("acme/web", number);
+    let detail = serde_json::json!({
+        "reason": reason,
+        "at": first_seen_at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+    });
+    let idempotency_key = format!("dequeue_note:acme/web#{number}@removal-{number}");
+    store
+        .record_engine_action(&EngineActionWrite {
+            key: &k,
+            head_sha: "aaa",
+            rule: "dequeue_note",
+            task_id: None,
+            decision: DecisionKind::Action,
+            action_kind: Some("note_dequeued"),
+            idempotency_key: Some(&idempotency_key),
+            reason: action_reason,
+            mode: ActionMode::Shadow,
+            outcome,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: first_seen_at,
         })
         .await
         .unwrap();
@@ -263,6 +315,91 @@ store_matrix!(
         );
         assert!(!q.capped);
         assert!(h.has_stored());
+    }
+);
+
+store_matrix!(
+    health_counts_queue_removal_reasons_from_recent_actions,
+    |store: Arc<dyn Store>| async move {
+        dequeue_action_row(
+            &store,
+            7,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(25),
+            "removed from merge queue",
+            ActionOutcome::Done,
+        )
+        .await;
+        dequeue_action(&store, 8, Some("FAILED_CHECKS"), T0 - Duration::hours(3)).await;
+        dequeue_action(&store, 9, Some("MERGE_CONFLICT"), T0 - Duration::hours(4)).await;
+        dequeue_action(&store, 10, None, T0 - Duration::hours(24)).await;
+        dequeue_action(&store, 11, Some("FAILED_CHECKS"), T0 - Duration::hours(25)).await;
+        let repeated_key = "dequeue_note:acme/web#7@removal-7";
+        dequeue_action_row(
+            &store,
+            7,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(2),
+            &format!("already done ({repeated_key})"),
+            ActionOutcome::Skipped,
+        )
+        .await;
+        // The key's earliest record is outside the window, so its later skipped retry must
+        // not pull that old removal back into the 24-hour count.
+        let recent_key = "dequeue_note:acme/web#12@removal-12";
+        dequeue_action_row(
+            &store,
+            12,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(2),
+            "removed from merge queue",
+            ActionOutcome::Done,
+        )
+        .await;
+        dequeue_action_row(
+            &store,
+            12,
+            Some("FAILED_CHECKS"),
+            T0 - Duration::hours(1),
+            &format!("already done ({recent_key})"),
+            ActionOutcome::Skipped,
+        )
+        .await;
+        // The grouped store query must deduplicate repeated observations and remain exact
+        // even when the number of ledger rows exceeds the Engine activity table's normal page cap.
+        for number in 100..600 {
+            dequeue_action(
+                &store,
+                number,
+                Some("FAILED_CHECKS"),
+                T0 - Duration::hours(1),
+            )
+            .await;
+        }
+
+        let h = health(
+            &*store,
+            &on(),
+            true,
+            &EngineRuntime::default(),
+            HealthWindow::Day,
+            T0,
+        )
+        .await;
+        let removals = h.queue_removals.unwrap();
+        assert_eq!(removals.total, 504);
+        assert_eq!(
+            removals
+                .reasons
+                .iter()
+                .map(|r| (r.reason.as_str(), r.count))
+                .collect::<Vec<_>>(),
+            [
+                ("failed checks", 502),
+                ("merge conflict", 1),
+                ("no reason given", 1)
+            ]
+        );
     }
 );
 

@@ -2954,6 +2954,17 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn engine_dequeue_removal_counts_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<EngineDequeueReasonCount>> {
+        self.timed(
+            "engine_dequeue_removal_counts_since",
+            self.inner.engine_dequeue_removal_counts_since(since),
+        )
+        .await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,

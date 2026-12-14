@@ -2065,6 +2065,13 @@ impl Store for SqliteStore {
         SqliteStore::list_engine_actions(self, f).await
     }
 
+    async fn engine_dequeue_removal_counts_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::EngineDequeueReasonCount>> {
+        SqliteStore::engine_dequeue_removal_counts_since(self, since).await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,

@@ -231,8 +231,10 @@ the answer.
 
 **Engine** (`/ui/engine`) is read-only ([Web UI](web-ui.md#engine)). It has two tabs:
 
-- **Health**: the status line, the work queue, the repositories, failures by class and the
-  budget per credential.
+- **Health**: the status line, the work queue, the repositories, queue-removal counts by
+  structured reason, failures by class and the budget per credential. Queue-removal counts
+  cover distinct `dequeue_note` action keys first recorded in the last 24 hours; they are not
+  a count of every removal GitHub reports.
 - **Activity**: every rule's decision per PR and head, its reason, outcome (**done**,
   **failed** with its error class and next attempt, **skipped**, **pending (retrying)** for an
   action not sent yet, **not sent (shadow)** for an embedder's rule that only records), the

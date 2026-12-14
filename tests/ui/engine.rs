@@ -70,6 +70,35 @@ async fn seed(app: &App, r: Row<'_>) {
         .unwrap();
 }
 
+async fn seed_dequeue(app: &App, number: i64, reason: Option<&str>, at: time::OffsetDateTime) {
+    let k = key("acme/web", number);
+    let detail = serde_json::json!({
+        "reason": reason,
+        "at": at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+    });
+    let idempotency_key = format!("dequeue_note:acme/web#{number}@removal-{number}");
+    app.state
+        .store
+        .record_engine_action(&EngineActionWrite {
+            key: &k,
+            head_sha: "aaaaaaaa1",
+            rule: "dequeue_note",
+            task_id: None,
+            decision: DecisionKind::Action,
+            action_kind: Some("note_dequeued"),
+            idempotency_key: Some(&idempotency_key),
+            reason: "removed from merge queue",
+            mode: ActionMode::Shadow,
+            outcome: ActionOutcome::Pending,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: at,
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn engine_page_needs_sign_in_and_sits_in_the_nav() {
     let app = app().await;
@@ -827,6 +856,58 @@ async fn health_shows_queue_repos_failures_and_budget() {
     assert!(!page.body.contains("<b>pull_requests"));
     assert!(!page.body.contains("ghp_"), "never token text");
     chips_have_words(&page);
+}
+
+#[tokio::test]
+async fn health_shows_recent_queue_removals_grouped_by_reason() {
+    let app = app().await;
+    seed_dequeue(
+        &app,
+        7,
+        Some("FAILED_CHECKS"),
+        NOW - time::Duration::hours(2),
+    )
+    .await;
+    seed_dequeue(
+        &app,
+        8,
+        Some("FAILED_CHECKS"),
+        NOW - time::Duration::hours(3),
+    )
+    .await;
+    seed_dequeue(
+        &app,
+        9,
+        Some("MERGE_CONFLICT"),
+        NOW - time::Duration::hours(4),
+    )
+    .await;
+    seed_dequeue(
+        &app,
+        10,
+        Some("FAILED_CHECKS"),
+        NOW - time::Duration::hours(25),
+    )
+    .await;
+
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.text().contains("3 in the last 24 hours"));
+    assert_eq!(
+        select_texts(
+            &page,
+            "section[aria-labelledby='engine-queue-removals'] tbody th[scope='row']"
+        ),
+        ["failed checks", "merge conflict"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            "section[aria-labelledby='engine-queue-removals'] tbody td.num"
+        ),
+        ["2", "1"]
+    );
 }
 
 #[tokio::test]
