@@ -14,6 +14,7 @@ pub mod daemon;
 pub mod delivery;
 pub mod domain;
 pub mod events;
+pub mod health;
 pub mod hook;
 pub mod http;
 pub mod install;

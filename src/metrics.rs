@@ -375,6 +375,9 @@ pub struct Metrics {
     db_pool_acquire: Histogram,
     table_rows: Family<TableLabels, Gauge>,
     sqlite_wal_bytes: Family<Unlabelled, Gauge>,
+    /// The last hour of readings for `/ui/admin/health`, fed from the same calls as the
+    /// series above (see `crate::health`).
+    health: crate::health::HealthWindow,
     /// Held across the reads and the encode so concurrent scrapes share one refresh.
     refreshed: tokio::sync::Mutex<ScrapeCache>,
 }
@@ -399,7 +402,13 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    /// Metrics whose health window reads the system clock.
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(crate::clock::SystemClock))
+    }
+
+    /// Metrics whose health window reads `clock` (the server's, so a test clock moves it).
+    pub fn with_clock(clock: Arc<dyn crate::clock::Clock>) -> Self {
         let mut registry = Registry::with_prefix("axl");
         let mut stored_state = Registry::with_prefix("axl");
         let leader = Gauge::default();
@@ -639,6 +648,7 @@ impl Metrics {
             db_pool_acquire,
             table_rows,
             sqlite_wal_bytes,
+            health: crate::health::HealthWindow::new(clock),
             refreshed: tokio::sync::Mutex::new(ScrapeCache::default()),
         }
     }
@@ -749,6 +759,19 @@ impl Metrics {
     /// Records one pool checkout's wait.
     pub fn pool_acquire(&self, waited: std::time::Duration) {
         self.db_pool_acquire.observe(waited.as_secs_f64());
+        self.health.pool_acquire(waited);
+    }
+
+    /// The in-process health window (`/ui/admin/health`).
+    pub fn health(&self) -> &crate::health::HealthWindow {
+        &self.health
+    }
+
+    /// Open SSE streams on `stream` right now.
+    pub fn sse_subscribers(&self, stream: SseStream) -> i64 {
+        self.sse_subscribers
+            .get_or_create(&SseLabels { stream })
+            .get()
     }
 
     async fn refresh(&self, store: &dyn Store, now: OffsetDateTime, presence_stale: Duration) {
@@ -903,6 +926,7 @@ impl Metrics {
     /// Counts one failed pass of a background loop.
     pub fn tick_error(&self, r#loop: TickLoop) {
         self.tick_errors.get_or_create(&TickLabels { r#loop }).inc();
+        self.health.tick_error(r#loop);
     }
 
     /// Runs one pass of `r#loop`: times it (an early return or a cancelled pass too) and
@@ -925,6 +949,7 @@ impl Metrics {
         self.ticks
             .get_or_create(&TickLabels { r#loop })
             .observe(took.as_secs_f64());
+        self.health.tick(r#loop, took);
     }
 
     /// Times one pass of `r#loop` until the returned guard is dropped, so an early return

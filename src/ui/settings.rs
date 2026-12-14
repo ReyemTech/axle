@@ -206,6 +206,8 @@ struct SettingsPage {
     /// Rows before the search.
     total: usize,
     q: String,
+    /// Whether the page links the instance admin's Server health page.
+    instance_admin: bool,
 }
 
 /// The scope named by `?scope=` / the form's `scope`: `user` or an existing project's id.
@@ -390,6 +392,7 @@ async fn page_with(
         scope_line,
         sections,
         total,
+        instance_admin: state.instance_admin,
         q: q.q.unwrap_or_default().trim().to_string(),
     })
 }
