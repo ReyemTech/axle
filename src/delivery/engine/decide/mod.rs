@@ -790,6 +790,9 @@ pub struct RuleContext<'a> {
     /// `review.max_rounds`, or 0 when `review.request_as = none`.
     pub review_max_rounds: i64,
     pub review_timeout: time::Duration,
+    /// `review.first_round_wait`: how long after a PR became ready for review the reviewer
+    /// has for its own first round before Axle requests it.
+    pub first_round_wait: time::Duration,
     /// Whether a write credential covers the repo (forge writes are possible).
     pub can_write: bool,
     pub reviewer: &'a dyn ReviewService,
@@ -1022,6 +1025,7 @@ pub(crate) mod tests {
             }),
             review_max_rounds: 3,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
+            first_round_wait: time::Duration::minutes(15),
             can_write: true,
             reviewer: &Codex,
             auto_complete: true,

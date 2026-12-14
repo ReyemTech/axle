@@ -294,6 +294,12 @@ pub(crate) fn to_snapshot(
         merge_commit_sha: pr.merge_commit.as_ref().map(|m| m.oid.clone()),
         merged_at: parse_time(pr.merged_at.as_deref()),
         merge_method,
+        opened_at: parse_time(pr.created_at.as_deref()),
+        ready_at: pr
+            .ready_events
+            .items()
+            .filter_map(|e| parse_time(e.created_at.as_deref()))
+            .max(),
     };
     let reviews = Reviews {
         items: pr
@@ -530,6 +536,26 @@ mod tests {
     /// GitHub folds a draft into `DRAFT` (a blocked merge state); the PR row still says
     /// `draft`, so the board can name it, and a draft with a conflict stays `dirty` for the
     /// conflict tracking.
+    #[test]
+    fn opened_and_ready_times_are_read() {
+        use time::macros::datetime;
+        let s = snap(&pr(json!({
+            "createdAt": "2026-12-09T09:00:00Z",
+            "readyEvents": {"nodes": [{"createdAt": "2026-12-09T11:00:00Z"}]},
+        })));
+        assert_eq!(s.change.opened_at, Some(datetime!(2026-12-09 9:00 UTC)));
+        assert_eq!(s.change.ready_at, Some(datetime!(2026-12-09 11:00 UTC)));
+        assert_eq!(
+            s.change.ready_since(),
+            Some(datetime!(2026-12-09 11:00 UTC))
+        );
+        let plain = snap(&pr(json!({})));
+        assert_eq!(
+            (plain.change.opened_at, plain.change.ready_at),
+            (None, None)
+        );
+    }
+
     #[test]
     fn a_draft_pr_reads_as_draft_on_its_row() {
         use crate::delivery::engine::project::row_snapshot;

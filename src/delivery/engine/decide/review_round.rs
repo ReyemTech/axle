@@ -9,6 +9,11 @@
 //! (Axle's GitHub App) and Axle asked for this head, the rule tells the owner to ask instead
 //! (`NoteReviewWanted`, once per head) and does not post the request again; a new head gets
 //! Axle's own request first. At `review_max_rounds` it posts the cap note once instead.
+//!
+//! Round 1 is the reviewer's own, posted when the PR opens; the rule waits for it
+//! (`first_round`) and asks for it when the reviewer replied without reviewing (a setup
+//! message, a usage limit, an error) or posted nothing within `first_round_wait` of the PR
+//! being opened or marked ready.
 
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -303,6 +308,218 @@ pub fn live_marks(s: &PrSnapshot, marks: &[EngineMark]) -> Vec<EngineMark> {
         .collect()
 }
 
+/// The newest request for `s`'s head after `after` (every one when `None`), with whether a
+/// bot made it: a comment asking the reviewer (not by the reviewer itself), or a request Axle
+/// marked for this head. Codex answers only requests from people, so a bot's request (Axle's
+/// GitHub App) that lapses is not asked again.
+fn newest_request(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+    rounds: &[Round],
+    after: Option<OffsetDateTime>,
+) -> Option<(OffsetDateTime, bool)> {
+    let head = s.change.head_sha.as_str();
+    let after_last = |t: OffsetDateTime| after.is_none_or(|l| t > l);
+    let requests: Vec<&crate::delivery::engine::model::Comment> = s
+        .conversation
+        .comments
+        .iter()
+        .filter(|c| {
+            !c.author
+                .as_ref()
+                .is_some_and(|a| ctx.reviewer.is_reviewer(a))
+        })
+        .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
+        // Axle's request for an earlier head (its attribution line names it) is not
+        // pending on this one unless that head had the same patch: Axle asks for the new
+        // head. One naming this head, or none, is.
+        .filter(|c| !request_for_another_head(&c.body, c.created_at, s, marks, rounds))
+        .collect();
+    // A timed mark is Axle's own request, made by its credential. Its author is the author
+    // of that request's own comment: the one the mark names (`request_comment`). A mark that
+    // names none (written before marks recorded it) is paired with the newest marker comment
+    // posted at or before its time, never a later one: a mark is written once its comment
+    // is posted. A person's when the merge token is a person's; a bot's when that comment is
+    // not in the snapshot. A request nearer in time that is not its own (another head's)
+    // does not decide it.
+    let marked_by_bot = |m: &EngineMark, t: OffsetDateTime| {
+        let mut marked = s
+            .conversation
+            .comments
+            .iter()
+            .filter(|c| c.body.contains(REQUEST_MARKER));
+        let own = match mark_str(m, REQUEST_COMMENT) {
+            Some(id) => marked.find(|c| c.id == id),
+            None => marked
+                .filter(|c| c.created_at <= t)
+                .max_by_key(|c| c.created_at),
+        };
+        own.is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot))
+    };
+    requests
+        .iter()
+        .map(|c| (c.created_at, c.author.as_ref().is_some_and(|a| a.bot)))
+        .chain(
+            marks
+                .iter()
+                .filter(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)))
+                .filter_map(|m| {
+                    let t = OffsetDateTime::parse(mark_str(m, AT)?, &Rfc3339).ok()?;
+                    Some((m, t))
+                })
+                .filter(|(_, t)| after_last(*t))
+                .map(|(m, t)| (t, marked_by_bot(m, t))),
+        )
+        .max_by_key(|(t, _)| *t)
+}
+
+/// Whole minutes from `now` until `due`, rounded up (at least 1).
+fn minutes_left(now: OffsetDateTime, due: OffsetDateTime) -> i64 {
+    ((due - now).whole_seconds() + 59).div_euclid(60).max(1)
+}
+
+/// Round 1, while the reviewer has no round on the PR. The reviewer reviews it by itself when
+/// the PR opens, so Axle waits for it, then asks:
+/// - a request newer than the reviewer's last non-review reply (or with none) is pending,
+///   then lapses after `review_timeout` as a later round's does;
+/// - a non-review reply (`ReviewService::non_review_reply`: a setup message, a usage limit,
+///   an error) asks for round 1 at once, or, when it answered a request, after
+///   `review_timeout`, so a reviewer that keeps failing is not asked in a loop;
+/// - with neither, round 1 is requested once `first_round_wait` passed since the PR was
+///   opened or marked ready (`ChangeRequest::ready_since`).
+///
+/// Round 1 counts toward `review_max_rounds` as any round does.
+fn first_round(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+    now: OffsetDateTime,
+) -> Decision {
+    let skip = |reason: String| Decision::skip(RuleId::REVIEW_ROUND, reason);
+    let name = ctx.reviewer.name();
+    let head = s.change.head_sha.as_str();
+    let pr = pr_label(s);
+    let max = ctx.review_max_rounds;
+    let timeout = ctx.review_timeout;
+    let request = |what: String, tail: String| {
+        let (kind, reason) = if ctx.can_write {
+            (
+                ActionKind::RequestReview {
+                    service: ctx.reviewer.id(),
+                    round: 1,
+                },
+                format!("{what}; request round 1 of {max} on head {}", short(head)),
+            )
+        } else {
+            (
+                ActionKind::NoteReviewWanted {
+                    round: 1,
+                    ignored_at: None,
+                },
+                format!(
+                    "{what}; no write credential; tell the owner to request round 1 of {max} on \
+                     head {}",
+                    short(head)
+                ),
+            )
+        };
+        Decision::Act(Action {
+            rule: RuleId::REVIEW_ROUND,
+            idempotency_key: format!("review_round:{pr}@{head}:{}{tail}", kind.word()),
+            reason,
+            kind,
+        })
+    };
+    let reply = s
+        .conversation
+        .comments
+        .iter()
+        .filter_map(|c| ctx.reviewer.non_review_reply(c).map(|l| (c.created_at, l)))
+        .max_by_key(|(t, _)| *t);
+    let asked = newest_request(s, marks, ctx, &[], None);
+    if let Some((at, bot)) = asked.filter(|(t, _)| reply.as_ref().is_none_or(|(r, _)| t > r)) {
+        if now - at < timeout {
+            return skip(format!(
+                "a review request at {} is pending; waiting for {name}'s first round",
+                when(at)
+            ));
+        }
+        let asked_here = marks
+            .iter()
+            .any(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)));
+        if bot && asked_here {
+            return Decision::Act(Action {
+                rule: RuleId::REVIEW_ROUND,
+                idempotency_key: format!("review_round:{pr}@{head}:note_review_wanted"),
+                reason: format!(
+                    "{name} did not answer Axle's request at {} in {}m (it answers only \
+                     requests from people): tell the owner to ask for round 1 of {max} on head {}",
+                    when(at),
+                    timeout.whole_minutes(),
+                    short(head)
+                ),
+                kind: ActionKind::NoteReviewWanted {
+                    round: 1,
+                    ignored_at: Some(at),
+                },
+            });
+        }
+        return request(
+            format!(
+                "the request at {} went unanswered for {}m",
+                when(at),
+                timeout.whole_minutes()
+            ),
+            format!(":after:{}", at.unix_timestamp()),
+        );
+    }
+    if let Some((at, line)) = reply {
+        // The reply answered a request: ask again after the timeout, not at once.
+        if asked.is_some() && now < at + timeout {
+            return skip(format!(
+                "{name} replied without reviewing at {}: {line}; asking again in {} min",
+                when(at),
+                minutes_left(now, at + timeout)
+            ));
+        }
+        return request(
+            format!("{name} replied without reviewing: {line}"),
+            format!(":after_reply:{}", at.unix_timestamp()),
+        );
+    }
+    let Some(since) = s.change.ready_since() else {
+        return skip(format!(
+            "waiting for {name}'s first round; round 1 is its own (when the PR became ready \
+             is unknown)"
+        ));
+    };
+    let due = since + ctx.first_round_wait;
+    if now < due {
+        return skip(format!(
+            "waiting for {name}'s first round ({} min left)",
+            minutes_left(now, due)
+        ));
+    }
+    let became = if s
+        .change
+        .ready_at
+        .is_some_and(|r| Some(r) == s.change.ready_since())
+    {
+        "was marked ready"
+    } else {
+        "opened"
+    };
+    request(
+        format!(
+            "{name} posted no round in the {}m since the PR {became} at {}",
+            ctx.first_round_wait.whole_minutes(),
+            when(since)
+        ),
+        ":first_round_wait".into(),
+    )
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -353,9 +570,7 @@ pub fn rule(
         });
     }
     if rounds.is_empty() && extra.is_empty() {
-        return skip(format!(
-            "waiting for {name}'s first round; round 1 is its own"
-        ));
+        return first_round(s, marks, ctx, now);
     }
     // The old poller's reviewed patch (`{"reviewed_head", "patch_hash"}`) carries only
     // from the reviewer's newest round, as `carry_from` does: going back to the patch of an
@@ -415,62 +630,7 @@ pub fn rule(
     if open > 0 {
         return skip(format!("{open} review thread(s) still open"));
     }
-    // The newest request after the last round: a comment asking the reviewer (not by the
-    // reviewer itself), or a request Axle marked for this head. Each with whether a bot
-    // made it: Codex answers only requests from people, so a bot's request (Axle's GitHub
-    // App) that lapses is not asked again.
-    let after_last = |t: OffsetDateTime| last.at.is_none_or(|l| t > l);
-    let requests: Vec<&crate::delivery::engine::model::Comment> = s
-        .conversation
-        .comments
-        .iter()
-        .filter(|c| {
-            !c.author
-                .as_ref()
-                .is_some_and(|a| ctx.reviewer.is_reviewer(a))
-        })
-        .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
-        // Axle's request for an earlier head (its attribution line names it) is not
-        // pending on this one unless that head had the same patch: Axle asks for the new
-        // head. One naming this head, or none, is.
-        .filter(|c| !request_for_another_head(&c.body, c.created_at, s, marks, &rounds))
-        .collect();
-    // A timed mark is Axle's own request, made by its credential. Its author is the author
-    // of that request's own comment: the one the mark names (`request_comment`). A mark that
-    // names none (written before marks recorded it) is paired with the newest marker comment
-    // posted at or before its time, never a later one: a mark is written once its comment
-    // is posted. A person's when the merge token is a person's; a bot's when that comment is
-    // not in the snapshot. A request nearer in time that is not its own (another head's)
-    // does not decide it.
-    let marked_by_bot = |m: &EngineMark, t: OffsetDateTime| {
-        let mut marked = s
-            .conversation
-            .comments
-            .iter()
-            .filter(|c| c.body.contains(REQUEST_MARKER));
-        let own = match mark_str(m, REQUEST_COMMENT) {
-            Some(id) => marked.find(|c| c.id == id),
-            None => marked
-                .filter(|c| c.created_at <= t)
-                .max_by_key(|c| c.created_at),
-        };
-        own.is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot))
-    };
-    let asked = requests
-        .iter()
-        .map(|c| (c.created_at, c.author.as_ref().is_some_and(|a| a.bot)))
-        .chain(
-            marks
-                .iter()
-                .filter(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)))
-                .filter_map(|m| {
-                    let t = OffsetDateTime::parse(mark_str(m, AT)?, &Rfc3339).ok()?;
-                    Some((m, t))
-                })
-                .filter(|(_, t)| after_last(*t))
-                .map(|(m, t)| (t, marked_by_bot(m, t))),
-        )
-        .max_by_key(|(t, _)| *t);
+    let asked = newest_request(s, marks, ctx, &rounds, last.at);
     let mut lapsed = None;
     if let Some((at, _)) = asked {
         if now - at < ctx.review_timeout {
@@ -706,7 +866,238 @@ pub(crate) mod tests {
         let s = snapshot(HEAD);
         assert_eq!(
             rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
-            "waiting for Codex's first round; round 1 is its own"
+            "waiting for Codex's first round; round 1 is its own (when the PR became ready is \
+             unknown)"
+        );
+    }
+
+    const SETUP: &str = "To use Codex here, [create an environment for this repo](https://chatgpt.com/codex/settings/environments).";
+
+    /// An open PR on `HEAD` with no round, opened at `opened`.
+    fn fresh(opened: OffsetDateTime) -> PrSnapshot {
+        let mut s = snapshot(HEAD);
+        s.change.opened_at = Some(opened);
+        s
+    }
+
+    #[test]
+    fn first_round_is_requested_at_once_after_a_setup_reply() {
+        // #404: Codex answered the new PR with its setup message 8 seconds after it opened.
+        let mut s = fresh(datetime!(2026-12-09 11:58 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            SETUP,
+            datetime!(2026-12-09 11:58:08 UTC),
+        ));
+        let a = act(rule(&s, &[], &ctx(TaskStatus::Claimed), NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 1
+            }
+        );
+        assert_eq!(
+            a.reason,
+            "Codex replied without reviewing: To use Codex here, create an environment for this \
+             repo.; request round 1 of 3 on head bbbbbbb"
+        );
+        assert_eq!(
+            a.idempotency_key,
+            format!(
+                "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:after_reply:{}",
+                datetime!(2026-12-09 11:58:08 UTC).unix_timestamp()
+            )
+        );
+        // Without a write credential the owner is told instead.
+        let mut c = ctx(TaskStatus::Claimed);
+        c.can_write = false;
+        assert_eq!(
+            act(rule(&s, &[], &c, NOW)).kind,
+            ActionKind::NoteReviewWanted {
+                round: 1,
+                ignored_at: None
+            }
+        );
+        // Round 1 counts toward the cap like any round: a cap of 1 still allows it.
+        let mut c = ctx(TaskStatus::Claimed);
+        c.review_max_rounds = 1;
+        assert!(matches!(
+            act(rule(&s, &[], &c, NOW)).kind,
+            ActionKind::RequestReview { round: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn first_round_waits_out_the_grace_then_requests() {
+        let c = ctx(TaskStatus::Claimed);
+        // Opened 10 minutes ago, wait 15: 5 minutes left.
+        let s = fresh(datetime!(2026-12-09 11:50 UTC));
+        assert_eq!(
+            rule(&s, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (5 min left)"
+        );
+        // Partial minutes round up.
+        assert_eq!(
+            rule(&s, &[], &c, NOW + time::Duration::seconds(30)).reason(),
+            "waiting for Codex's first round (5 min left)"
+        );
+        // Past the wait: request round 1.
+        let a = act(rule(&s, &[], &c, NOW + time::Duration::minutes(5)));
+        assert_eq!(
+            a.kind,
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 1
+            }
+        );
+        assert_eq!(
+            a.idempotency_key,
+            "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:first_round_wait"
+        );
+        assert!(
+            a.reason.starts_with(
+                "Codex posted no round in the 15m since the PR opened at 2026-12-09T11:50:00Z"
+            ),
+            "{}",
+            a.reason
+        );
+        // A PR marked ready later counts from then.
+        let mut ready = fresh(datetime!(2026-12-09 09:00 UTC));
+        ready.change.ready_at = Some(datetime!(2026-12-09 11:55 UTC));
+        assert_eq!(
+            rule(&ready, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (10 min left)"
+        );
+        assert!(
+            act(rule(&ready, &[], &c, NOW + time::Duration::minutes(10)))
+                .reason
+                .contains("since the PR was marked ready at 2026-12-09T11:55:00Z")
+        );
+        // The wait is the project's setting.
+        let mut longer = ctx(TaskStatus::Claimed);
+        longer.first_round_wait = time::Duration::minutes(60);
+        assert_eq!(
+            rule(&fresh(datetime!(2026-12-09 11:40 UTC)), &[], &longer, NOW).reason(),
+            "waiting for Codex's first round (40 min left)"
+        );
+    }
+
+    #[test]
+    fn first_round_skips_drafts_and_failing_ci() {
+        let c = ctx(TaskStatus::Claimed);
+        let mut s = fresh(datetime!(2026-12-09 09:00 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            SETUP,
+            datetime!(2026-12-09 09:01 UTC),
+        ));
+        let mut draft = s.clone();
+        draft.change.draft = true;
+        assert_eq!(rule(&draft, &[], &c, NOW).reason(), "PR is a draft");
+        let mut red = s.clone();
+        red.checks.rollup = CheckRollup::Failing;
+        assert_eq!(
+            rule(&red, &[], &c, NOW).reason(),
+            "CI is failing on head bbbbbbb; no round while it fails"
+        );
+        // Pending CI is not failing.
+        let mut pending = s;
+        pending.checks.rollup = CheckRollup::Pending;
+        assert!(matches!(rule(&pending, &[], &c, NOW), Decision::Act(_)));
+    }
+
+    #[test]
+    fn first_round_is_not_mistaken_for_an_error() {
+        let c = ctx(TaskStatus::Claimed);
+        // A receipt is round 1.
+        let mut s = fresh(datetime!(2026-12-09 11:55 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            "Codex Review: Didn't find any major issues.\n\nReviewed commit: `bbbbbbbb2`",
+            datetime!(2026-12-09 11:58 UTC),
+        ));
+        assert_eq!(
+            rule(&s, &[], &c, NOW).reason(),
+            "Codex reviewed head bbbbbbb"
+        );
+        // Another reply without an error phrase is no failed round: wait as usual.
+        let mut s = fresh(datetime!(2026-12-09 11:55 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            "Summary\n* Fixed the parser",
+            datetime!(2026-12-09 11:58 UTC),
+        ));
+        assert_eq!(
+            rule(&s, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (10 min left)"
+        );
+        // A person quoting the setup message is not the reviewer.
+        let mut s = fresh(datetime!(2026-12-09 11:55 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            person("octo", false),
+            SETUP,
+            datetime!(2026-12-09 11:58 UTC),
+        ));
+        assert_eq!(
+            rule(&s, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (10 min left)"
+        );
+    }
+
+    #[test]
+    fn first_round_request_after_a_reply_is_pending_then_lapses() {
+        let c = ctx(TaskStatus::Claimed);
+        let mut s = fresh(datetime!(2026-12-09 11:00 UTC));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            SETUP,
+            datetime!(2026-12-09 11:00:08 UTC),
+        ));
+        // Axle asked after the reply: pending, not asked again.
+        let asked = mark(json!({"requested_head": HEAD, "at": "2026-12-09T11:50:00Z"}));
+        assert_eq!(
+            rule(&s, std::slice::from_ref(&asked), &c, NOW).reason(),
+            "a review request at 2026-12-09T11:50:00Z is pending; waiting for Codex's first round"
+        );
+        // Unanswered past the timeout, Axle's bot request: tell the owner, once per head.
+        let a = act(rule(
+            &s,
+            std::slice::from_ref(&asked),
+            &c,
+            datetime!(2026-12-09 12:21 UTC),
+        ));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewWanted {
+                round: 1,
+                ignored_at: Some(datetime!(2026-12-09 11:50 UTC))
+            }
+        );
+        // The reviewer answered that request with an error again: ask again only after the
+        // timeout, so a failing reviewer is not asked in a loop.
+        s.conversation.comments.push(comment(
+            "c2",
+            codex(),
+            "You have reached your Codex usage limits for code reviews.",
+            datetime!(2026-12-09 11:51 UTC),
+        ));
+        assert_eq!(
+            rule(&s, std::slice::from_ref(&asked), &c, NOW).reason(),
+            "Codex replied without reviewing at 2026-12-09T11:51:00Z: You have reached your \
+             Codex usage limits for code reviews.; asking again in 21 min"
+        );
+        let a = act(rule(&s, &[asked], &c, datetime!(2026-12-09 12:21 UTC)));
+        assert!(matches!(a.kind, ActionKind::RequestReview { round: 1, .. }));
+        assert!(
+            a.reason
+                .starts_with("Codex replied without reviewing: You have reached")
         );
     }
 

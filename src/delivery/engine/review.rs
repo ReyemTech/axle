@@ -39,11 +39,93 @@ pub trait ReviewService: Send + Sync {
     fn is_cap_note(&self, body: &str) -> bool;
     /// The severity of a finding this reviewer left, if `c` is one.
     fn finding(&self, c: &Comment) -> Option<Severity>;
+    /// When `c` is this reviewer's reply that is no review (a setup message, a usage or rate
+    /// limit, an error: `non_review_line`), its first line, short enough for a reason.
+    fn non_review_reply(&self, c: &Comment) -> Option<String> {
+        c.author
+            .as_ref()
+            .filter(|a| a.bot && self.is_reviewer(a))
+            .and_then(|_| non_review_line(&c.body))
+    }
     /// This reviewer under one project's review settings (`review.reviewer_login`,
     /// `review.request_message`); `None` keeps it as it is (the default).
     fn configured(&self, _cfg: &ReviewerConfig) -> Option<Box<dyn ReviewService>> {
         None
     }
+}
+
+/// Words in a review bot's reply that say it did not review: it wants setting up, it hit a
+/// usage or rate limit, or it failed. Matched without case.
+pub const NON_REVIEW_PHRASES: &[&str] = &[
+    "create an environment",
+    "set up an environment",
+    "to use codex here",
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "reached your",
+    "something went wrong",
+    "an error occurred",
+    "encountered an error",
+    "unexpected error",
+    "try again later",
+    "unable to review",
+    "could not review",
+    "couldn't review",
+    "cannot review",
+    "can't review",
+];
+
+/// The most characters of a reply's first line a reason quotes.
+const REPLY_LINE_MAX: usize = 80;
+
+/// When a review bot's comment `body` says it did not review (`NON_REVIEW_PHRASES`) and is
+/// neither a receipt nor a summary of a round, its first non-empty line with Markdown links
+/// reduced to their text, cut at `REPLY_LINE_MAX` characters. The one place a non-review
+/// reply is recognised.
+pub fn non_review_line(body: &str) -> Option<String> {
+    if !receipts(body).is_empty()
+        || body.contains("Reviewed commit:")
+        || body.contains("codex-review-state")
+    {
+        return None;
+    }
+    let lower = body.to_lowercase();
+    if !NON_REVIEW_PHRASES.iter().any(|p| lower.contains(p)) {
+        return None;
+    }
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = link_text(line);
+    let line = line.trim();
+    Some(if line.chars().count() > REPLY_LINE_MAX {
+        let cut: String = line.chars().take(REPLY_LINE_MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line.to_string()
+    })
+}
+
+/// `line` with each Markdown link `[text](url)` reduced to `text`.
+fn link_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        match after.find("](").and_then(|close| {
+            after[close + 2..]
+                .find(')')
+                .map(|end| (close, close + 2 + end))
+        }) {
+            Some((close, end)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether `sha` is one of `rounds` (a prefix on either side matches, any case).
@@ -242,6 +324,10 @@ impl ReviewService for Codex {
         codex().finding(c)
     }
 
+    fn non_review_reply(&self, c: &Comment) -> Option<String> {
+        codex().non_review_reply(c)
+    }
+
     fn configured(&self, cfg: &ReviewerConfig) -> Option<Box<dyn ReviewService>> {
         codex().configured(cfg)
     }
@@ -318,6 +404,8 @@ pub(crate) mod tests {
                 merge_commit_sha: None,
                 merged_at: None,
                 merge_method: None,
+                opened_at: None,
+                ready_at: None,
             },
             checks: Checks {
                 rollup: CheckRollup::Passing,
@@ -515,6 +603,56 @@ pub(crate) mod tests {
         assert_eq!(rabbit.finding(&comment("t2", codex(), badge, at)), None);
         // Codex by default.
         assert_eq!(Codex.rounds(&s).len(), 2);
+    }
+
+    #[test]
+    fn non_review_replies_are_recognised() {
+        let setup = "To use Codex here, [create an environment for this repo](https://chatgpt.com/codex/settings/environments).";
+        assert_eq!(
+            non_review_line(setup).as_deref(),
+            Some("To use Codex here, create an environment for this repo.")
+        );
+        assert!(
+            non_review_line("You have reached your Codex usage limits for code reviews.").is_some()
+        );
+        assert!(non_review_line("Rate limit exceeded, please try again later").is_some());
+        assert!(non_review_line("\n\nSomething went wrong. Try again.\n\nDetails").is_some());
+        let long = format!("Something went wrong: {}", "x".repeat(200));
+        let line = non_review_line(&long).unwrap();
+        assert_eq!(line.chars().count(), 80);
+        assert!(line.ends_with('…'));
+        // A receipt or a summary is a round, never a non-review reply, even when it quotes
+        // an error phrase.
+        for body in [
+            "Codex Review: Didn't find any major issues.\n\nReviewed commit: `bbbbbbbb2`",
+            "Codex Review: Something went wrong? Not here.\n\nReviewed commit: `bbbbbbbb2`",
+            "Codex summary\n\n<!-- codex-review-state:v1 {\"code_review\": {\"status\": \"completed\", \"commit_sha\": \"aaaaaaaa1\"}} -->",
+            "Codex summary\n\n<!-- codex-review-state:v1 {\"code_review\": {\"status\": \"in_progress\"}} -->",
+            "@codex review",
+            "Summary\n* Fixed the parser",
+        ] {
+            assert_eq!(non_review_line(body), None, "{body}");
+        }
+        // Only the reviewer's own bot account replies for it.
+        let at = datetime!(2026-12-09 10:00 UTC);
+        assert!(
+            Codex
+                .non_review_reply(&comment("c1", codex(), setup, at))
+                .is_some()
+        );
+        assert_eq!(
+            Codex.non_review_reply(&comment("c2", person("octo", false), setup, at)),
+            None
+        );
+        assert_eq!(
+            Codex.non_review_reply(&comment(
+                "c3",
+                person("chatgpt-codex-connector", false),
+                setup,
+                at
+            )),
+            None
+        );
     }
 
     #[test]

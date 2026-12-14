@@ -498,7 +498,10 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(0)) => "Off (never auto-ack)".into(),
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
-            ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
+            (
+                "work.stall_minutes" | "work.autonomy_idle_minutes" | "review.first_round_wait",
+                Some(n),
+            ) => {
                 format!("{n} minutes")
             }
             ("needs_you.escalate_after_hours", Some(0)) => "At once".into(),
@@ -789,7 +792,10 @@ fn row(
     let disabled_reason = (review_requests_off
         && matches!(
             e.spec.key,
-            "review.request_message" | "review.reviewer_login" | "review.max_rounds"
+            "review.request_message"
+                | "review.reviewer_login"
+                | "review.max_rounds"
+                | "review.first_round_wait"
         ))
     .then_some("Off because Post review requests is None");
     let source = match (e.source, on_project) {

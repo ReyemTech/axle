@@ -111,13 +111,14 @@ window resets; a reading older than 15 minutes, or past its reset, counts as no 
 |---|---|---|---|
 | `review.request_message` | text, 1 to 500 characters | `@codex review` | The comment Axle posts to ask for a round: any bot's words work (`@coderabbitai review`, `/gemini review`, …). Axle always adds a line under it, `_Requested by Axle on behalf of <owner>, round N of M, head <short sha>_`, and the hidden marker `<!-- axl:review-request -->`. `<owner>` is the login of your stored GitHub token, else the repository's owner. |
 | `review.request_as` | `app`, `pat`, `none` | `app` | Who posts it. `app`: the write credential (the GitHub App where it is installed, else a token). `pat`: your own token (the stored merge token, else `AXL_GITHUB_MERGE_TOKEN`), never the App. `none`: turn off outbound review requests and prompts to post them. Some review bots, Codex among them, ignore requests posted by an app or bot account; posting with your own token makes them answer. With `pat` and no usable token Axle posts with the App, says so in the comment ("Posted with the GitHub App: review.request_as is pat, but …") and in the server log. Axle does not detect bots itself. |
+| `review.first_round_wait` | 1 to 240 minutes | `15` | How long the reviewer has for its own first round on a PR that is not a draft and whose CI is not failing, counted from when the PR was opened or marked ready for review. With no round by then, Axle requests round 1. When the reviewer replies without reviewing (a setup message, a usage limit, an error), Axle requests round 1 at once. Round 1 counts toward `review.max_rounds`. |
 | `review.reviewer_login` | a GitHub login, with or without `[bot]` | `chatgpt-codex-connector[bot]` | The account whose reviews, receipts and badged comments are review rounds and findings, and answer a request. Reviews from other accounts (Codex's, once you set another) do not. |
 
 Axle recognises a request by its marker, by a line starting with `review.request_message`'s
 first line, or by a line starting with the old `@codex review`, so requests already on a PR
 keep their round counts after you change the message.
 
-With `review.request_as = none`, the dependent request settings and `review.max_rounds` are
+With `review.request_as = none`, the dependent request settings, `review.max_rounds` and `review.first_round_wait` are
 disabled in Settings while their saved values are retained. Axle still reads external reviews
 and uses the existing clean-review and resolved-thread checks for auto-complete; turning off
 requests does not turn off those merge-safety checks. Local review and the blocking severity
