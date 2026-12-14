@@ -2217,6 +2217,89 @@ async fn reconnects_while_the_harness_is_busy_give_one_notice() {
     assert_eq!(pokes.len(), 1, "one notice for the same mail: {pokes:?}");
 }
 
+// A mail wake that reached the harness before the first `Cursor` covers the mail sent
+// until then, not what comes after: the reconcile still asks, from when it was delivered
+// (not from 10 minutes before the old position).
+#[tokio::test]
+async fn a_delivered_mail_wake_narrows_the_reconcile_to_after_its_delivery() {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    let afters: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = afters.clone();
+    let session = axle::domain::SessionId::new();
+    let wake = serde_json::json!({
+        "session": session, "task": null, "trigger": "direct_message",
+        "text": "mail wake", "steer_ok": false, "id": "wake-mail",
+    })
+    .to_string();
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                let wake = wake.clone();
+                async move {
+                    let first = futures_util::stream::once(async move {
+                        Ok::<_, std::convert::Infallible>(format!(
+                            "event: WakeRequested\ndata: {wake}\n\n"
+                        ))
+                    });
+                    let rest = futures_util::stream::unfold(0u32, |n| async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let line = if n == 0 {
+                            "event: Cursor\ndata: {\"at\": 1700000000000}\n\n".to_string()
+                        } else {
+                            ": keep-alive\n\n".to_string()
+                        };
+                        Some((Ok(line), n + 1))
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push(body["after"].as_str().unwrap_or_default().to_string());
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": null}"#,
+                    )
+                }
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    cfg.session_id = session;
+    let started = unix_ms_now();
+    let bridge = resumed_at(cfg, started);
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the reconcile's question", || {
+        !afters.lock().unwrap().is_empty()
+    })
+    .await;
+    looped.abort();
+    assert_eq!(*adapter.pokes.lock().unwrap(), ["mail wake".to_string()]);
+    let after: uuid::Uuid = afters.lock().unwrap()[0].parse().unwrap();
+    let (secs, nanos) = after.get_timestamp().unwrap().to_unix();
+    let ms = secs * 1000 + u64::from(nanos / 1_000_000);
+    assert!(
+        (started..=unix_ms_now()).contains(&ms),
+        "asked from the delivery ({ms}), not before the session started ({started})"
+    );
+}
+
 // A replayed mail wake cancelled before the first `Cursor` covers nothing: the reconcile
 // still runs and announces the mail.
 store_matrix!(

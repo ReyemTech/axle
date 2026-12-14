@@ -330,8 +330,9 @@ pub(crate) enum PendingMail {
 
 /// Asks the server whether mail since `r` would wake `session` and, if so, queues one mail
 /// wake. With `covering` (the mail wakes the stream handed over before its first position)
-/// it first waits for them: one that reached the harness settles it (the session reads its
-/// whole inbox), while failed or cancelled ones leave the question to the server. Held
+/// it first waits for them: once one reached the harness the session reads its whole inbox,
+/// so only mail since that delivery is asked about; failed or cancelled ones leave the
+/// whole question to the server. Held
 /// mail and failed requests are asked about again every heartbeat interval, until an answer settles it, a newer reconcile for the session takes over, or a switch
 /// starts (the next process reconciles itself). A missing endpoint (an older server) is
 /// given up silently, as the bridge fails open.
@@ -347,6 +348,7 @@ fn spawn_reconcile(
     let (bridge, lanes) = (bridge.clone(), lanes.clone());
     tokio::spawn(async move {
         let busy = &bridge.inner.busy;
+        let mut after = r.after();
         if !covering.is_empty() {
             let outcomes = loop {
                 if busy.switching() || !busy.reconcile_current(session, generation) {
@@ -366,8 +368,19 @@ fn spawn_reconcile(
                 tokio::time::sleep(bridge.inner.config.heartbeat).await;
             };
             if outcomes.contains(&true) {
-                busy.reconcile_settled(session, generation);
-                return;
+                // A wake from a server that gives no ids: when it arrived is unknown.
+                if covering.iter().any(Option::is_none) {
+                    busy.reconcile_settled(session, generation);
+                    return;
+                }
+                if let Some(at) = covering
+                    .iter()
+                    .flatten()
+                    .filter_map(|id| lanes.pending.sent_at(id))
+                    .min()
+                {
+                    after = super::reexec::id_at(at);
+                }
             }
         }
         let mut attempt = 0u32;
@@ -375,7 +388,7 @@ fn spawn_reconcile(
             if busy.switching() || !busy.reconcile_current(session, generation) {
                 return;
             }
-            let answer = bridge.wake_pending(&lanes.http, session, r.after()).await;
+            let answer = bridge.wake_pending(&lanes.http, session, after).await;
             // A newer reconcile took over while this one asked: it answers instead.
             if !busy.reconcile_current(session, generation) {
                 return;
@@ -737,6 +750,8 @@ struct PendingState {
     settled_cleanup: CancelledIds,
     /// Recent wakes whose delivery reached the harness (`sent`).
     sent: CancelledIds,
+    /// When each wake in `sent` reached the harness (Unix ms, this machine's clock).
+    sent_ms: std::collections::HashMap<String, u64>,
     /// The last reconcile notice queued: while it waits, a later reconcile adopts it
     /// instead of queuing another, so a session has at most one outstanding.
     notice: Option<String>,
@@ -860,11 +875,24 @@ impl Pending {
 
     /// Records that wake `id` reached the harness; before [`Pending::finish`].
     fn mark_sent(&self, id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut state = self.state.lock().expect("pending lock");
+        state.sent.insert(id.to_string());
+        state.sent_ms.insert(id.to_string(), now);
+        let PendingState { sent, sent_ms, .. } = &mut *state;
+        sent_ms.retain(|id, _| sent.ids.contains(id));
+    }
+
+    /// When wake `id` reached the harness, if it did recently.
+    fn sent_at(&self, id: &str) -> Option<u64> {
         self.state
             .lock()
             .expect("pending lock")
-            .sent
-            .insert(id.to_string());
+            .sent_ms
+            .get(id)
+            .copied()
     }
 
     /// The reconcile notice still queued or being delivered, if any.

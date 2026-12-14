@@ -820,9 +820,14 @@ impl Reconcile {
     /// millisecond and names none.
     pub fn after(&self) -> uuid::Uuid {
         let back = u64::try_from(RECONCILE_LOOKBACK.as_millis()).unwrap_or(u64::MAX);
-        uuid::Builder::from_unix_timestamp_millis(self.from_ms.saturating_sub(back), &[0; 10])
-            .into_uuid()
+        id_at(self.from_ms.saturating_sub(back))
     }
+}
+
+/// A UUIDv7 for `ms` (Unix milliseconds) with no random bits: it sorts before any message
+/// id of that millisecond and names none, so the server reads it as that time.
+pub fn id_at(ms: u64) -> uuid::Uuid {
+    uuid::Builder::from_unix_timestamp_millis(ms, &[0; 10]).into_uuid()
 }
 
 /// What a stream asks the server to replay after a switch.

@@ -530,8 +530,9 @@ stream's last `Cursor` position less 10 minutes, with no random bits. The answer
 "held", "cursor"}`.
 
 When the stream handed over mail wakes before its first `Cursor`, the bridge waits until
-they are delivered and asks only if none reached the harness (all failed or were
-cancelled). When `wake` is true, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
+they are delivered: if one reached the harness it asks only about mail since that delivery
+(`after` is a UUIDv7 for the delivery time), otherwise about the whole gap. While a notice
+waits for a busy harness, a later reconcile adopts it instead of queuing another. When `wake` is true, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
 this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
 its own for that switch or stream position, so it is delivered once and its outcome is not
 reported to `/v1/wake/result`. A notice that does not reach the harness (held, failed) is
