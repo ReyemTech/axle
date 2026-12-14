@@ -286,7 +286,7 @@ pub async fn merge_risks<'a>(
             })
             .and_then(|a| risk_of(a, head))
     };
-    let tiers: Vec<(&crate::domain::TaskPr, MergeRisk)> = judged
+    let tiers: Vec<(&crate::domain::TaskPr, Vec<PrKey>, MergeRisk)> = judged
         .into_iter()
         .filter_map(|(current, open)| {
             let tiers: Vec<Option<MergeRisk>> = open.iter().map(|(k, h)| risk(k, h)).collect();
@@ -297,17 +297,46 @@ pub async fn merge_risks<'a>(
             } else {
                 return None;
             };
-            Some((current, tier))
+            Some((current, open.into_iter().map(|(k, _)| k).collect(), tier))
         })
         .collect();
     // "Low risk" says auto-merge takes it: not while auto-merge is now off, in shadow or
-    // paused for the project (a decision recorded before the change stands until the next
-    // pass). Read once per project that has a low tier to show.
+    // paused for the project, nor while any open PR of the stack carries a pause mark (a
+    // decision recorded before the change stands until the next pass). The settings are
+    // read once per project with a low tier to show, the pause marks in one read.
+    let low_keys: Vec<PrKey> = tiers
+        .iter()
+        .filter(|(_, _, t)| *t == MergeRisk::Low)
+        .flat_map(|(_, keys, _)| keys.iter().cloned())
+        .collect();
+    let pauses = if low_keys.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .engine_marks_of_rule(PAUSE_MARK_RULE, &low_keys)
+            .await?
+    };
+    let paused = |k: &PrKey| {
+        let own: Vec<_> = pauses
+            .iter()
+            .filter(|m| {
+                m.key.number == k.number
+                    && m.key.forge == k.forge
+                    && m.key.host == k.host
+                    && m.key.repo_path.eq_ignore_ascii_case(&k.repo_path)
+            })
+            .cloned()
+            .collect();
+        pause_marked(&own)
+    };
     let mut acting: std::collections::HashMap<crate::domain::ProjectId, bool> =
         std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
-    for (current, tier) in tiers {
+    for (current, keys, tier) in tiers {
         if tier == MergeRisk::Low {
+            if keys.iter().any(paused) {
+                continue;
+            }
             let on = match acting.get(&current.project_id) {
                 Some(on) => *on,
                 None => {

@@ -1388,6 +1388,24 @@ mod shipping {
         )
         .await;
         assert_eq!(tags().await, ["Ready to merge · low risk"]);
+        // Auto-merge paused on the bottom PR since: it will not take the stack.
+        app.state
+            .store
+            .put_engine_mark(&axle::store::EngineMarkWrite {
+                key: &axle::store::PrKey {
+                    forge: "github".into(),
+                    host: "github.com".into(),
+                    repo_path: "acme/web".into(),
+                    number: 60,
+                },
+                head_sha: axle::delivery::engine::decide::auto_merge::PAUSE_MARK_HEAD,
+                rule: axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE,
+                detail: &serde_json::json!({ "paused": true }),
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tags().await, ["Ready to merge"]);
         // The bottom is high risk: the owner merges the stack.
         auto_merge_decision(
             &app,
