@@ -380,6 +380,38 @@ and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
 
+## Server health
+
+**Server health** (`/ui/admin/health`, linked from [Settings](#settings)) shows how this
+server process is doing, for the instance admin. It only shows readings; alerts come from
+Prometheus ([Monitoring](monitoring.md)). The readings are kept in memory by the server
+itself, so the page works without `AXL_METRICS_BIND` and on SQLite; they start empty at
+each restart and cover at most the last hour.
+
+- **Server:** version, uptime, database (SQLite or Postgres), live sessions, open live
+  streams (web UI pages and agent bridges) and whether the Prometheus listener is on.
+- **Database pool:** its size, open, in-use and idle connections, and the 95th percentile
+  wait for a connection over the last 15 minutes and the last hour, with the checkout count.
+- **Routes, last 15 minutes** and **Routes, last hour:** per route pattern
+  (`/ui/tasks/{id}`, never a raw path), the requests, the 50th, 95th and 99th percentile
+  time to the response headers, and store calls per request on average. Slowest p95 first.
+  The percentiles are read from fixed buckets (1 ms to 30 s), so they are estimates; a value
+  shown as `> 30.00 s` lies above the last bucket. Each minute keeps up to 128 routes;
+  further routes in that minute count under **(other routes)**.
+- **Background loops:** each loop (`wake`, `autonomy`, `handoff`, `delivery_engine`,
+  `outbox_relay`, `autonomy_snapshot`, `outbox_prune`) with when its last pass ended, how
+  long it took, its passes since the start, and its failed passes in the last hour and in
+  total. A loop that only the leader runs reads `never` on another replica.
+- **Recent slow requests:** the newest 50 web UI requests slower than
+  `AXL_SLOW_REQUEST_MS`, as the `slow ui request` log line has them: total, store time,
+  store calls, pool wait and checkouts, and the slowest store methods (`method ×calls time`).
+- **Table rows:** the tables that grow with use (as `axl_table_rows`).
+
+The page does not refresh by itself; **Refresh** reloads it. Under `axl serve` whoever can
+sign in to the web UI is the server's owner and so its instance admin. A program that embeds
+Axle and serves tenants from one process takes the page away from their sessions
+(`AppState::without_instance_admin`): it then answers 404 and Settings has no link to it.
+
 ## Searchable pickers
 
 Pickers over lists that grow (Usage's **Agents**, New message's **To**, a task's **Link a
@@ -1319,6 +1351,8 @@ A sentence under it says
 what you are editing: "Your defaults: projects inherit these unless they override them",
 with how many are overridden somewhere, or "Overrides for axle: 4 set here, the rest
 inherited from your defaults".
+
+For the instance admin, a line under it links [Server health](#server-health).
 
 Anything a project does not set is inherited: from your defaults, else from the built-in
 default. Every row says where its value comes from ("Built-in default", "Your default",

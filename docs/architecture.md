@@ -56,6 +56,7 @@ flowchart TB
 | Forge store area | `src/store/forge.rs`, `src/store/{sqlite,postgres}/forge.rs` | `forge_accounts` (App installations bound to the scope) and `forge_credentials` (sealed, write-only). |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Metrics | `src/metrics.rs`, `http::metrics_router` | One `Metrics` registry (`prometheus-client`) in `AppState`, handed to the services that count; served as OpenMetrics text on the separate `AXL_METRICS_BIND` listener. |
+| Health window | `src/health.rs`, `ui::admin_health` | The last hour of request timings by route, pool waits, background loop passes and slow UI requests, in one-minute slots with bounded routes; owned by `Metrics` and fed from the same calls, read by `/ui/admin/health` without Prometheus. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, per-request chat sessions for shared-process harnesses such as OpenCode (`natives.rs`), wake listener and per-harness wake adapters (`adapters/`). |
 | Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit guard (`axl guard pre-commit`, `POST /v1/reservations/check`), also fail-open. |

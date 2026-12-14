@@ -17,6 +17,7 @@
   </form>
 </div>
 <p class="settings-scope">{{ scope_line }}</p>
+{% if instance_admin %}<p class="settings-scope">How this server is doing (request times, the database pool, background loops, slow requests): <a class="settings-health-link" href="/ui/admin/health">Server health</a>.</p>{% endif %}
 {% if let Some((id, name)) = project %}<p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set on the project's page: <a class="settings-stages-link" href="/ui/projects/{{ id }}#delivery">Delivery stages for {{ name }}</a>.</p>{% endif %}
 <div class="settings-layout">
 <nav class="page-index" aria-label="Sections">

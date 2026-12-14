@@ -218,8 +218,12 @@ Start every investigation in the same three places:
 3. **The pool**: `axl_db_pool_connections{state="in_use"}` against `axl_db_pool_size`, and
    `axl_db_pool_acquire_seconds`.
 
-A health page in the web UI's admin area that gathers these readings is planned; until it
-lands, use the queries above.
+The web UI's [Server health](web-ui.md#server-health) page (`/ui/admin/health`, linked
+from Settings) gathers these readings for the last hour without Prometheus: per-route
+p50/p95/p99 and store calls per request, the pool and its acquire wait, each background
+loop's last pass and errors, and the recent slow requests with their slowest store methods.
+It keeps them in memory, so it works with `AXL_METRICS_BIND` unset and starts empty after a
+restart.
 
 ### AxleSlowRoute
 
@@ -238,6 +242,10 @@ see slow pages; agents see slow tool calls.
    (a missing index, a large table: see `axl_table_rows`), not at the route.
 4. `acquire_wait` in the slow line and `axl_db_pool_acquire_seconds`. A high wait means the
    pool is exhausted; see [AxleDbPoolSaturated](#axledbpoolsaturated).
+
+[Server health](web-ui.md#server-health) shows the same per-route p95 and store calls per
+request for the last 15 minutes and hour, and the recent slow requests with their `top`
+methods, for the replica that serves the page.
 
 ### AxleDbPoolSaturated
 
@@ -258,6 +266,9 @@ down by at least that much.
    does not help writes: they wait on SQLite's single write lock, which shows in
    `axl_store_query_seconds`, not here.
 
+[Server health](web-ui.md#server-health) shows the pool's size, in-use connections and
+acquire-wait p95 for the replica that serves the page.
+
 ### AxleBackgroundJobFailing
 
 **What it means.** A background loop (`wake`, `autonomy`, `handoff`, `delivery_engine`,
@@ -277,6 +288,10 @@ autonomy status, or the outbox stops being pruned.
    [Delivery engine](engine.md); a GitHub job that failed is retried by the queue and does
    not count here.
 
+[Server health](web-ui.md#server-health) lists each loop's last pass, its duration and its
+failed passes in the last hour (on the leader replica; the others read `never` for the
+loops only the leader runs).
+
 ### AxleOutboxRelayFailing
 
 **What it means.** On one replica, the relay that reads the event outbox has kept failing
@@ -294,6 +309,9 @@ late). Stored state is safe: events are hints, and inboxes and tasks are re-read
    `AXL_OUTBOX_RETENTION_DAYS` to prune it.
 4. Restarting the pod reconnects the relay; if errors come back, the cause is in the
    database.
+
+[Server health](web-ui.md#server-health) shows the `outbox_relay` loop's last pass and
+errors, and the outbox's row count.
 
 ### AxleDown
 

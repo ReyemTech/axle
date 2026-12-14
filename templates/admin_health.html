@@ -1,0 +1,40 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Server health{% endblock %}
+{% block content %}
+{% call layout::page_head("Server health") %}
+  <p class="muted">What this server process measured over the last hour: request times by route, the database pool, background loops and slow requests. Readings only, kept in memory since the last start; alerts come from Prometheus. Snapshot <time datetime="{{ snapshot_at }}">{{ snapshot_at }}</time>.</p>
+  <p class="button-row"><a class="button-like" href="/ui/admin/health">Refresh</a></p>
+{% endcall %}
+<section aria-labelledby="health-server">
+  {% call layout::section_head("health-server", "Server") %}{% endcall %}
+  <dl class="counters">
+    {% for r in server %}<div class="counter"><dt class="label">{{ r.label }}</dt><dd class="value">{{ r.value }}</dd></div>{% endfor %}
+  </dl>
+</section>
+<section aria-labelledby="health-pool">
+  {% call layout::section_head("health-pool", "Database pool") %}{% endcall %}
+  <dl class="counters">
+    {% for r in pool %}<div class="counter"><dt class="label">{{ r.label }}</dt><dd class="value">{{ r.value }}</dd></div>{% endfor %}
+  </dl>
+</section>
+{% for s in spans %}
+<section aria-labelledby="{{ s.id }}">
+  {% call layout::section_head(s.id, s.title, s.note) %}{% endcall %}
+  {{ s.table }}
+</section>
+{% endfor %}
+<section aria-labelledby="health-loops">
+  {% call layout::section_head("health-loops", "Background loops", "since the last start") %}{% endcall %}
+  {{ loops }}
+</section>
+<section aria-labelledby="health-slow">
+  {% call layout::section_head("health-slow", "Recent slow requests", "web UI requests over AXL_SLOW_REQUEST_MS") %}{% endcall %}
+  {% if slow_ms == 0 %}<p class="hint">The slow request log is off (AXL_SLOW_REQUEST_MS=0).</p>{% else %}<p class="hint">Threshold {{ slow_ms }} ms; the newest 50 are kept.</p>{% endif %}
+  {{ slow }}
+</section>
+<section aria-labelledby="health-tables">
+  {% call layout::section_head("health-tables", "Table rows", "tables that grow with use") %}{% endcall %}
+  {{ tables }}
+</section>
+{% endblock %}

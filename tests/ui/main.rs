@@ -26,6 +26,7 @@ use time::macros::datetime;
 use tower::ServiceExt;
 
 mod activity;
+mod admin_health;
 mod auth;
 mod auto_merge;
 mod autonomy;

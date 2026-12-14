@@ -98,6 +98,12 @@ pub struct AppState {
     pub scope_id: Option<crate::domain::ScopeId>,
     /// Web UI sessions and login limits.
     pub ui: Arc<UiState>,
+    /// Whether a signed-in UI session is the instance admin, who sees server-wide pages
+    /// (`/ui/admin/health`). True for `axl serve`: whoever can sign in to its UI is the
+    /// server's owner (the same rule that lets them approve an owner grant at
+    /// `/ui/move-grant`). An embedder whose UI serves tenants of a shared process turns it
+    /// off with [`AppState::without_instance_admin`], and those pages answer 404.
+    pub instance_admin: bool,
     /// This scope's GitHub credentials (see `with_github`); `None` turns the GitHub source
     /// off.
     pub github: Option<crate::delivery::github::credentials::GithubProviders>,
@@ -234,7 +240,7 @@ impl AppState {
     /// Every call to `store` is timed into `axl_store_query_seconds` (whether or not a
     /// metrics listener is configured: the cost is a clock read and an atomic add).
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, config: ServerConfig) -> Self {
-        let metrics = Arc::new(crate::metrics::Metrics::new());
+        let metrics = Arc::new(crate::metrics::Metrics::with_clock(clock.clone()));
         let cache = Arc::new(crate::store::cache::StoreCache::new(clock.clone()));
         let store: Arc<dyn Store> = Arc::new(
             crate::store::metered::MeteredStore::new(store, metrics.clone())
@@ -324,6 +330,7 @@ impl AppState {
             observer_extensions: Vec::new(),
             engine: crate::delivery::engine::status::EngineRuntime::default(),
             scope_id: None,
+            instance_admin: true,
             ui: Arc::new(UiState::new(crate::ui::cookie_name(
                 config.bind,
                 config.public_url.as_deref(),
@@ -636,6 +643,13 @@ impl AppState {
     pub fn with_scope_id(mut self, scope: crate::domain::ScopeId) -> Self {
         self.scope_id = Some(scope);
         self.engine = crate::delivery::engine::status::EngineRuntime::detached();
+        self
+    }
+
+    /// Takes the instance admin's pages away from this state's UI sessions (see
+    /// [`AppState::instance_admin`]): for an embedder whose UI users are tenants.
+    pub fn without_instance_admin(mut self) -> Self {
+        self.instance_admin = false;
         self
     }
 

@@ -16,6 +16,7 @@
 pub mod actions;
 pub mod activity;
 pub mod admin;
+pub mod admin_health;
 pub mod assets;
 pub mod auto_merge;
 pub mod components;
@@ -316,6 +317,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/search", get(nav::search_page))
         .route("/ui/search/results", get(nav::search_results))
         .route("/ui/options/{kind}", get(options::options))
+        .route("/ui/admin/health", get(admin_health::health_page))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))

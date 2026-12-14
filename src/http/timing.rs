@@ -3,7 +3,8 @@
 //! and every `/ui` response carries a `Server-Timing` header (`total`, and `store` with the
 //! number of store calls the request made and their summed time). A `/ui` request slower than
 //! `AXL_SLOW_REQUEST_MS` also logs one `slow ui request` line with its profile
-//! (`slow_line`).
+//! (`slow_line`). Each request and each slow line also go to the in-process health window
+//! (`crate::health`) that `/ui/admin/health` reads.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 use super::AppState;
+use crate::health::SlowRequest;
 use crate::store::metered::StoreTally;
 
 /// The `route` label of a request no route matched (404s, scanners), so raw paths never
@@ -52,6 +54,8 @@ pub async fn request_timing(State(state): State<AppState>, req: Request, next: N
         .metrics
         .http_request(&route, method, res.status().as_u16(), took);
     state.metrics.store_calls(&route, tally.calls());
+    let health = state.metrics.health();
+    health.request(&route, took, tally.calls());
     if ui {
         let slow = u64::from(state.config.slow_request_ms);
         if slow > 0 && took.as_millis() >= u128::from(slow) {
@@ -60,6 +64,18 @@ pub async fn request_timing(State(state): State<AppState>, req: Request, next: N
                 res.status().as_u16(),
                 slow_line(took, &tally)
             );
+            health.slow_request(SlowRequest {
+                at: health.now(),
+                method,
+                route,
+                status: res.status().as_u16(),
+                total: took,
+                store: tally.elapsed(),
+                calls: tally.calls(),
+                acquires: tally.acquires(),
+                acquire_wait: tally.acquire_wait(),
+                top: tally.top(SLOW_TOP),
+            });
         }
         let value = format!(
             "total;dur={:.1}, store;dur={:.1};desc=\"{} calls\"",
