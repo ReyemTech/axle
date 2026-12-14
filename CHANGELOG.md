@@ -7,6 +7,150 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/ReyemTech/axle/compare/v0.2.4...v0.2.5) - 2026-12-14
+
+### Added
+
+- add an Axle Codex launcher prompt
+- link a PR from another registered project's repo, and late to a done task
+- *(ui)* open board task form in drawer
+- ServerBuilder foundation with supervised jobs, event subscribers and a lifecycle policy
+- show follow-up rate per 1,000 merges in process metrics
+- record merged pull requests and their files in delivery_merges
+- *(ui)* name the GitHub App installation's account wherever a credential shows
+- *(ui)* server health page for instance admins
+- count autonomy snapshots that could not be stored as tick errors
+- metrics for store calls per request, pool size and background job errors
+- *(ui)* include cancelled tasks in activity history
+
+### Fixed
+
+- list harness settings under Work and wake-ups
+- keep Codex launches and SessionStart output intact
+- regenerate man pages and align tests with the Axle startup line
+- bind Codex launcher install option
+- build Codex startup setting lookup
+- request review on new heads after clean rounds
+- pass the clock to qualifying_repos in the engine nudge
+- keep an active task's PR repositories followed at its last stage
+- follow a done parent's late link by its own stage, not an inherited one
+- decide a done task's late links without its PRs from before it was done
+- scope a linked PR's file reservations to its repository's project
+- wait for same-repository siblings of a cross-repository task before Released or Deployed
+- move a cross-repository task only on the delivery engine's own release and deploy evidence
+- move a cross-repository task to Released or Deployed once every repository shipped
+- judge a cross-repository task's releases by each PR's own landing
+- match late links by merge SHA and keep PR stacks within one repository
+- follow a done task's late-linked PR to its last stage, scope reviews by repo
+- filter repos by project visibility before deduping linked repos
+- follow settled cross-repo links and find monorepo folder projects
+- re-arm an interrupted reconcile when an in-place switch is abandoned
+- announce held mail released after a reconnect at the same position
+- carry held mail when a reconnect lands on the same position
+- *(ui)* scope board project sync per form
+- count mail created in the same millisecond as a made-up reconcile id
+- dedupe reconcile notices on delivery and keep carried held mail in the question
+- *(store)* scope every table in the finished-activity query
+- nudge task changes after notification
+- nudge using configured forge host
+- nudge only tracked repos after PR changes
+- correlate stack dequeue failures by time
+- balance merge group diagnostics query
+- verify merge queue stack ancestry
+- correct merge queue failure attribution
+- keep asking about held mail when a reused reconcile id is already announced
+- reconcile a cursorless switch from the start and dedupe notices by newest mail
+- default legacy dequeue action details
+- report merge queue failure diagnostics
+- keep asking about held mail and open reconnects from the server's clock
+- preserve skip throttling in the engine executor
+- load marks in terminal rule pass
+- retain pending terminal merge audits
+- keep active tasks in delivery polling at last stage
+- keep terminal stack cleanup reachable
+- throttle only the latest engine skip
+- preserve pending delivery stage effects
+- import engine decision kind in store backends
+- reconcile from the covering wake's server time, not the bridge's
+- decide a draft stack order only on fresh reads and keep a human answer on retry
+- complete a stack order round with a draft bottom once the uppers are retargeted
+- keep revert lines past the cut of a long PR description
+- reconcile mail that arrives after a covering wake was delivered
+- keep one outstanding reconcile notice per session and the earliest reconnect boundary
+- resend a reconcile notice that did not reach the harness and reconcile streams that end before a cursor
+- wait for covering mail wakes to be delivered and keep reconciling after an unknown session's 404
+- keep unsettled reconcile positions across a switch and recheck the generation after asking
+- carry unsettled reconcile positions forward and drop mail wake ids after the first cursor
+- retry held or failed wake reconciles and ignore cancelled mail wakes
+- reconcile missed mail wakes after a bridge switch or reconnect
+- offer only ready siblings when escalating a stack order question
+- order a sibling set with drafts instead of skipping it
+- backfill a renamed file's old path into delivery merge files
+- nudge a running parent's repo when its last open child closes
+- nudge the delivery engine when a task with PRs changes status
+- apply the lifecycle policy when re-asking a context handoff
+- re-ask the policy on merge-completion retries and end context episodes at the policy's trigger
+- re-ask the completion policy when the task changed since the engine decided
+- ask the handoff policy with every fresh context reading, below the setting too
+- ask the release policy before a lapsed owner's sibling takes the task over
+- guard a policy-decided release on the task's version, retry a failed resync
+- apply a release only from the status the lifecycle policy saw
+- refuse to build the server outside a Tokio runtime
+- bound the job drain from cancel, wait a full period after a run, keep a lifecycle's first scope
+- list a merged rename's files and retry a failed merged file read
+- start the leader takeover grace after the lock is acquired
+- post every round 1 request as a scoped re-request
+- ignore a round 1 request from before the PR was marked ready
+- ignore a non-review reply from before the PR was marked ready
+- keep a pending round 1 request across a same-patch rebase
+- request round 1 when the reviewer replies without reviewing or never starts
+- match a renamed file's old path and clear revert marks an edited description drops
+- list a merge's files when its recorded head holds no list
+- ignore a merge observation older than the one stored
+- retry a failed merge record and count a merge in its linking task's project
+- list a large merge's files and move a merge to its task's project
+- stamp the first leader heartbeat on the lock session
+- end the leader term when its heartbeat cannot be stored
+- fence a fresh leader start with a durable leader heartbeat
+- don't count Axle's review request for an earlier head as pending
+- *(ui)* bound the health page's database reads so it renders during an outage
+- *(handoff)* don't wait for Claude Code subagents; they survive /clear
+- *(ui)* count every loop error of the last hour and render health without top bar counts
+- *(ui)* open shortened credential keys on click or tap, not only hover
+- *(ui)* wrap engine reasons and summarise long ones behind Show all
+- *(ui)* include declined requests in finished history
+- judge older threads by when the GitHub read started
+- *(ui)* use cancellation events for finished history
+- skip a reopen decided on an earlier completion
+- say why a partial thread read still reopens on a read finding
+- reopen on older threads only from a read after the completion
+- reopen once per completion so a re-unresolved thread is not hidden
+- drop checks=read from the axl github token URL and share the token form permissions with the UI
+- key a reopen by its PR as well as its head and threads
+- reopen a delivering task whose PR had unresolved threads before completion
+
+### Other
+
+- *(store)* remove unused board project query
+- Merge pull request #412 from ReyemTech/feat/axl-6b3759f2-merge-queue-diagnostics
+- Merge pull request #411 from ReyemTech/fix/axl-2e6bcaa4-draft-sibling-order
+- Merge pull request #409 from ReyemTech/feat/axl-c47af62f-followup-rate
+- Merge pull request #398 from ReyemTech/feat/axl-ec7e7cab-engine-stages
+- group dequeue note facts
+- reuse fixture task owner for completion
+- remove unused engine imports
+- avoid re-evaluating terminal PR rules
+- Merge pull request #410 from ReyemTech/fix/axl-6d8a1e24-first-round-wait
+- Merge pull request #406 from ReyemTech/fix/axl-7236d0b0-nudge-on-status
+- Merge pull request #395 from ReyemTech/feat/axl-2f650467-server-builder-foundation
+- Merge pull request #394 from ReyemTech/perf/axl-0509f7a0-lease-10s
+- build the reopen action with ReopenFindings after the rebase
+- Merge pull request #402 from ReyemTech/feat/axl-2b9705a0-admin-health
+- stamp the leader heartbeat as the session probe itself
+- state when a fresh start can overlap the old leader
+- poll the leader lease every 10 s and keep a 5 s startup grace
+- Merge pull request #400 from ReyemTech/fix/axl-b5059457-handoff-subagents
+
 ## [0.2.4](https://github.com/ReyemTech/axle/compare/v0.2.3...v0.2.4) - 2026-12-13
 
 ### Added
