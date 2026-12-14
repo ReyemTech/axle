@@ -190,7 +190,8 @@ pub struct StageBox {
 
 /// One source's line in the "GitHub webhooks" block.
 pub struct WebhookSourceRow {
-    /// "Installation 77", "Repository webhook: web", "App (no installation)", "Unverified".
+    /// "Installation 77 · acme" ("Installation 77" when its account is not known),
+    /// "Repository webhook: web", "App (no installation)", "Unverified".
     pub label: String,
     /// "last delivery 3m ago (pull_request)", or "no verified delivery".
     pub last: String,
@@ -263,6 +264,14 @@ pub(super) async fn webhook_block(
     let mut sources: Vec<String> = rows.iter().map(|r| r.source.clone()).collect();
     sources.sort();
     sources.dedup();
+    // Installation sources are their ids: name each one's account (one read for the block).
+    let labels: Vec<String> = sources
+        .iter()
+        .filter(|s| s.parse::<i64>().is_ok())
+        .map(|s| format!("app:installation/{s}"))
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let names = super::reason::InstallationNames::load(state, &labels).await;
     let label = |source: &str| -> String {
         if source.is_empty() {
             return "Unverified requests".to_string();
@@ -277,7 +286,10 @@ pub(super) async fn webhook_block(
                 .map_or("a removed project", |p| p.display_name.as_str());
             return format!("Repository webhook: {name}");
         }
-        format!("Installation {source}")
+        match names.login(source) {
+            Some(login) => format!("Installation {source} · {login}"),
+            None => format!("Installation {source}"),
+        }
     };
     let rows = sources
         .iter()

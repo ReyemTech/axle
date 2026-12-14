@@ -442,8 +442,11 @@ It has two tabs:
     (no delivery stages, GitHub off or another host, with rows still stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
     default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.
-  - **Budget** (only while the engine runs on this server): per credential (its label, such
-    as `env:AXL_GITHUB_TOKEN` or `app:installation/7`, never the token) and API, when the
+  - **Budget** (only while the engine runs on this server): per credential (never the token:
+    a GitHub App installation by its account, such as **ReyemTech** with "App installation 7"
+    beside it, or "App installation 7" alone when Axle has no account for it; click or tap it
+    for the full key `app:installation/7`; any other credential by its key, such as
+    `env:AXL_GITHUB_TOKEN`) and API, when the
     rate window resets, the engine's share (20 % of what GitHub reported at the window's
     start), spent, reserved by requests in flight, left, and any backoff after a limit.
     This server's counters, in memory.
@@ -466,8 +469,9 @@ It has two tabs:
   **failed** with its error class and next attempt, **skipped**, such as "already done";
   **pending (retrying)** for an action the engine has not sent yet: another attempt holds it,
   or it was deferred to a later look; **not sent (shadow)** for an embedder's rule that is
-  recorded only), the credential the action uses, short (**App #7** for
-  `app:installation/7`, **PAT merge** for a stored token; click or tap it for the full key; `none`
+  recorded only), the credential the action uses, short (**App · ReyemTech** for an App
+  installation whose account Axle knows, **App installation 7** for one it does not,
+  **PAT merge** for a stored token; click or tap it for the full key; `none`
   without a write credential) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token).
@@ -1099,8 +1103,8 @@ block sits above the list. It says in words whether [webhooks](delivery.md#webho
 healthy ("Webhooks healthy." or the warn chip "Webhooks not healthy" with the reason, such
 as a bad signature after the last good delivery), how often the engine reconciles because of
 it ("Reconcile every 10 min", or "every 90 s while webhooks are not healthy"), and one line
-per source (an App installation, a repository webhook by project, the App without an
-installation, unverified requests): the last delivery and its event, and the last day's
+per source (an App installation by its id and account, such as "Installation 77 · acme", a
+repository webhook by project, the App without an installation, unverified requests): the last delivery and its event, and the last day's
 counts by outcome. With no delivery yet it says where to point the webhook.
 
 ### Moving a local project to its git remote

@@ -221,7 +221,7 @@ async fn engine_activity_lists_and_filters() {
         "Action: request_review",
         "request round 2 of 3",
         "not sent (shadow)",
-        "App #7",
+        "App installation 7",
         "acme/api#9",
         "CI note",
         "Skip",
@@ -329,10 +329,86 @@ async fn engine_activity_summarises_long_reasons_and_shortens_credentials() {
         &page,
         "td.engine-credential span[title=\"app:installation/7\"]",
     );
-    assert_eq!(cred, ["App #7"]);
+    assert_eq!(cred, ["App installation 7"]);
     // The full key opens without hover (keyboard and touch): it is inside the disclosure.
     let full = select_texts(&page, "td.engine-credential details .credential-full");
     assert_eq!(full, ["app:installation/7"]);
+}
+
+/// Binds GitHub App installation `id` of the organization `login` on github.com.
+async fn install(app: &App, id: &str, login: &str) {
+    use axle::store::{AccountBinding, AccountStatus, ForgeAccountWrite, RepoSelection};
+    app.state
+        .store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: "github",
+            host: "github.com",
+            external_id: id,
+            account_login: login,
+            account_kind: "organization",
+            app_id: "123",
+            selection: RepoSelection::All,
+            repositories: &[],
+            permissions: &serde_json::json!({}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::Auto,
+            now: NOW,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn engine_activity_names_the_installation_account() {
+    let app = app().await;
+    let cookie = app.login().await;
+    install(&app, "191432113", "ReyemTech").await;
+    for (number, credential) in [
+        (1, "app:installation/191432113"),
+        (2, "app:installation/192106203"),
+        (3, "pat:stored/merge/01900000"),
+    ] {
+        seed(
+            &app,
+            Row {
+                credential: Some(credential),
+                ..Row::skip("acme/web", number, "ci_note", "CI is passing")
+            },
+        )
+        .await;
+    }
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    // A known installation: its account.
+    let known = select_texts(
+        &page,
+        "td.engine-credential span[title=\"app:installation/191432113\"]",
+    );
+    assert_eq!(known, ["App · ReyemTech"]);
+    // An unknown one: its id.
+    let unknown = select_texts(
+        &page,
+        "td.engine-credential span[title=\"app:installation/192106203\"]",
+    );
+    assert_eq!(unknown, ["App installation 192106203"]);
+    // A token keeps its label.
+    let pat = select_texts(
+        &page,
+        "td.engine-credential span[title=\"pat:stored/merge/01900000\"]",
+    );
+    assert_eq!(pat, ["PAT merge"]);
+    // Every raw key stays reachable behind its disclosure.
+    let mut full = select_texts(&page, "td.engine-credential details .credential-full");
+    full.sort();
+    assert_eq!(
+        full,
+        [
+            "app:installation/191432113",
+            "app:installation/192106203",
+            "pat:stored/merge/01900000"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -526,6 +602,49 @@ impl axle::delivery::engine::status::BudgetSource for FakeBudget {
             backoff: None,
         }]
     }
+}
+
+/// Two App installations' budgets, uncapped.
+struct AppBudgets;
+
+impl axle::delivery::engine::status::BudgetSource for AppBudgets {
+    fn budgets(&self) -> Vec<axle::delivery::engine::status::CredentialBudget> {
+        use axle::delivery::engine::status::CredentialBudget;
+        ["app:installation/191432113", "app:installation/192106203"]
+            .into_iter()
+            .map(|c| CredentialBudget {
+                credential: c.into(),
+                shares: Vec::new(),
+                backoff: None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn budget_names_the_installation_account() {
+    let app = app().await;
+    install(&app, "191432113", "ReyemTech").await;
+    app.state.engine.attach(
+        NOW - time::Duration::hours(1),
+        "github.com".into(),
+        Arc::new(AppBudgets),
+    );
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    // The known installation: its account, "App installation <id>" muted beside it.
+    let names = select_texts(&page, "th.engine-credential .credential-name");
+    assert_eq!(names, ["ReyemTech", "App installation 192106203"]);
+    let detail = select_texts(&page, "th.engine-credential .credential-detail");
+    assert_eq!(detail, ["App installation 191432113"]);
+    // The raw keys stay reachable: in `title` and behind the disclosure.
+    assert!(page.body.contains(r#"title="app:installation/191432113""#));
+    let full = select_texts(&page, "th.engine-credential details .credential-full");
+    assert_eq!(
+        full,
+        ["app:installation/191432113", "app:installation/192106203"]
+    );
 }
 
 fn chips_have_words(page: &Page) {

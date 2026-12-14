@@ -3,7 +3,8 @@
 //! gets a one-line summary with the full text behind a "Show all" `<details>`, so a table row
 //! stays readable without JavaScript. Used by the Engine page's Activity tab, the task page's
 //! "What Axle did and why" table and its "Why this did not auto-merge" panel
-//! (`components/ui.html`'s `reason` macro renders a [`ReasonView`]).
+//! (`components/ui.html`'s `reason` macro renders a [`ReasonView`]). A credential label
+//! names the GitHub App installation's account ([`InstallationNames`], read once per page).
 
 /// A reason longer than this, in characters, is summarised.
 pub const LONG_REASON: usize = 140;
@@ -92,12 +93,20 @@ fn high_risk_summary(text: &str) -> Option<String> {
     ))
 }
 
-/// A credential label as a table shows it: `app:installation/7` → `App #7`,
-/// `pat:stored/read/01900000` → `PAT read`; anything else as is. The full label goes in the
-/// cell's `title`.
+/// The prefix of an App installation's credential label (`app:installation/7`).
+const APP_PREFIX: &str = "app:installation/";
+
+/// The installation id of an App credential label, `None` for any other label.
+pub fn installation_id(label: &str) -> Option<&str> {
+    label.strip_prefix(APP_PREFIX).filter(|id| !id.is_empty())
+}
+
+/// A credential label as a table shows it when the installation's account is not known:
+/// `app:installation/7` → `App installation 7`, `pat:stored/read/01900000` → `PAT read`;
+/// anything else as is. [`InstallationNames::short`] names the account when it can.
 pub fn credential_short(label: &str) -> String {
-    if let Some(id) = label.strip_prefix("app:installation/") {
-        return format!("App #{id}");
+    if let Some(id) = installation_id(label) {
+        return format!("App installation {id}");
     }
     if let Some(rest) = label.strip_prefix("pat:") {
         let purpose = rest
@@ -110,6 +119,93 @@ pub fn credential_short(label: &str) -> String {
         };
     }
     label.to_string()
+}
+
+/// A credential as the Budget table names it: the installation's account (`ReyemTech`)
+/// with `App installation 7` beside it, or the short label alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialName {
+    pub name: String,
+    /// Muted text beside `name`, when `name` is the account.
+    pub detail: Option<String>,
+}
+
+/// The GitHub App installations' account logins (`ReyemTech`) by installation id, read once
+/// per page render so each row is a map lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallationNames(std::collections::HashMap<String, String>);
+
+impl InstallationNames {
+    /// From `(installation id, account login)` pairs.
+    pub fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(
+            pairs
+                .into_iter()
+                .filter(|(_, login)| !login.is_empty())
+                .collect(),
+        )
+    }
+
+    /// The installations bound in `state`'s scope on the server's GitHub host, read only when
+    /// one of `labels` is an App installation's. A failed read names none: every label then
+    /// falls back to `App installation <id>`, and the page still renders.
+    pub async fn load(state: &crate::http::AppState, labels: &[&str]) -> Self {
+        if !labels.iter().any(|l| installation_id(l).is_some()) {
+            return Self::default();
+        }
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        match state
+            .store
+            .list_forge_accounts(crate::delivery::github::resolver::FORGE, &host)
+            .await
+        {
+            Ok(accounts) => Self::new(
+                accounts
+                    .into_iter()
+                    .map(|a| (a.external_id, a.account_login)),
+            ),
+            Err(e) => {
+                eprintln!("axl: ui: installation names: {e}");
+                Self::default()
+            }
+        }
+    }
+
+    /// The account login of installation `id`, when known.
+    pub fn login(&self, id: &str) -> Option<&str> {
+        self.0.get(id).map(String::as_str)
+    }
+
+    /// A credential label, short: `App · ReyemTech` when the installation's account is
+    /// known, else as [`credential_short`] has it (`App installation 7`, `PAT read`).
+    pub fn short(&self, label: &str) -> String {
+        match installation_id(label).and_then(|id| self.login(id)) {
+            Some(login) => format!("App · {login}"),
+            None => credential_short(label),
+        }
+    }
+
+    /// A credential label for the Budget table: the account with `App installation 7`
+    /// beside it, or [`credential_short`]'s label for an unknown installation, or the label
+    /// itself for anything else (an environment or stored token's key).
+    pub fn name(&self, label: &str) -> CredentialName {
+        match installation_id(label) {
+            Some(id) => match self.login(id) {
+                Some(login) => CredentialName {
+                    name: login.to_string(),
+                    detail: Some(format!("App installation {id}")),
+                },
+                None => CredentialName {
+                    name: credential_short(label),
+                    detail: None,
+                },
+            },
+            None => CredentialName {
+                name: label.to_string(),
+                detail: None,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -155,9 +251,50 @@ mod tests {
 
     #[test]
     fn credentials_shorten() {
-        assert_eq!(credential_short("app:installation/7"), "App #7");
+        assert_eq!(credential_short("app:installation/7"), "App installation 7");
+        assert_eq!(credential_short("app:installation/"), "app:installation/");
         assert_eq!(credential_short("pat:stored/read/01900000"), "PAT read");
         assert_eq!(credential_short("pat:env"), "PAT");
         assert_eq!(credential_short("other"), "other");
+    }
+
+    #[test]
+    fn installations_are_named_by_their_account() {
+        let names = InstallationNames::new([
+            ("191432113".to_string(), "ReyemTech".to_string()),
+            ("5".to_string(), String::new()),
+        ]);
+        assert_eq!(names.short("app:installation/191432113"), "App · ReyemTech");
+        // Unknown (or nameless) installation: its id.
+        assert_eq!(
+            names.short("app:installation/192106203"),
+            "App installation 192106203"
+        );
+        assert_eq!(names.short("app:installation/5"), "App installation 5");
+        // Tokens keep their label.
+        assert_eq!(names.short("pat:stored/merge/0190"), "PAT merge");
+        assert_eq!(names.short("env:AXL_GITHUB_TOKEN"), "env:AXL_GITHUB_TOKEN");
+
+        assert_eq!(
+            names.name("app:installation/191432113"),
+            CredentialName {
+                name: "ReyemTech".into(),
+                detail: Some("App installation 191432113".into()),
+            }
+        );
+        assert_eq!(
+            names.name("app:installation/9"),
+            CredentialName {
+                name: "App installation 9".into(),
+                detail: None,
+            }
+        );
+        assert_eq!(
+            names.name("env:AXL_GITHUB_TOKEN"),
+            CredentialName {
+                name: "env:AXL_GITHUB_TOKEN".into(),
+                detail: None,
+            }
+        );
     }
 }
