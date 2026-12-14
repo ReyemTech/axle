@@ -13,6 +13,7 @@ pub mod config;
 pub mod daemon;
 pub mod delivery;
 pub mod domain;
+pub mod embed;
 pub mod events;
 pub mod hook;
 pub mod http;

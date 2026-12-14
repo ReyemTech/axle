@@ -145,6 +145,8 @@ pub struct HandoffService {
     /// there is nothing to look at (one query instead of three on an idle server). SQLite
     /// runs every tick in full, as it always has.
     idle_check: bool,
+    /// The lifecycle policy (whether a trigger asks for a handoff).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 impl HandoffService {
@@ -162,7 +164,29 @@ impl HandoffService {
             presence_stale: cfg.presence_stale,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             idle_check: matches!(cfg.backend, crate::config::Backend::Postgres(_)),
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Decides whether a trigger asks for a handoff through `lifecycle`; the built-in
+    /// policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// Whether the task-done trigger asks for a handoff (the policy's `handoff`).
+    fn task_done_due(
+        &self,
+        project: crate::domain::ProjectId,
+        settings: &crate::settings::HandoffSettings,
+        mode: Mode,
+        holds_other: bool,
+    ) -> bool {
+        use crate::service::lifecycle::{HandoffInput, TaskDoneInput};
+        let input = TaskDoneInput::new(settings.enabled, settings.on_task_done, mode, holds_other);
+        self.lifecycle
+            .handoff(Some(project), &HandoffInput::TaskDone(&input))
     }
 
     /// Overrides whether a tick checks `Store::handoff_tick_due` first (on by default only
@@ -660,7 +684,7 @@ impl HandoffService {
             .handoff();
         let mode = self.reset_mode(session).await?;
         let holds_other = self.holds_any(&s).await?;
-        if !rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other) {
+        if !self.task_done_due(task.project_id, &settings, mode, holds_other) {
             return Ok(());
         }
         // A refusal (not live, one already under way) leaves it be.
@@ -763,14 +787,17 @@ impl HandoffService {
                 || (low_at.is_none_or(|low| low < h.created_at)
                     && h.context_percent.is_none_or(|p| reading.percent >= p))
         });
-        let due = rules::context_due(&rules::ContextInput {
-            enabled: settings.enabled,
-            on_context: settings.on_context,
-            threshold: settings.context_percent,
-            reading: Some((reading.percent, reading.at)),
-            now,
-            episode_done,
-        });
+        let due = self.lifecycle.handoff(
+            Some(project),
+            &crate::service::lifecycle::HandoffInput::Context(&rules::ContextInput {
+                enabled: settings.enabled,
+                on_context: settings.on_context,
+                threshold: settings.context_percent,
+                reading: Some((reading.percent, reading.at)),
+                now,
+                episode_done,
+            }),
+        );
         if due {
             let _ = self
                 .request(session, HandoffTrigger::Context, HandoffBy::Axle, None)
@@ -970,7 +997,7 @@ impl HandoffService {
             HandoffTrigger::TaskDone => {
                 let mode = self.reset_mode(s.id).await?;
                 let holds_other = self.holds_any(s).await?;
-                rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other)
+                self.task_done_due(cancelled.project_id, &settings, mode, holds_other)
             }
         };
         if due {

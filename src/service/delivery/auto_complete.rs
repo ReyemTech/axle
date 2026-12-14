@@ -419,7 +419,7 @@ impl DeliveryService {
             from: vec![TaskStatus::Delivering],
             to: Some(TaskStatus::Claimed),
             owner: task.owner_session_id,
-            lease: LeaseUpdate::Set(now + task.lease_ttl.unwrap_or(self.lease_ttl)),
+            lease: LeaseUpdate::Set(now + task.lease_ttl.unwrap_or(self.lease_ttl())),
             clear_owner: false,
             now,
             token: None,

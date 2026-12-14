@@ -144,6 +144,35 @@ pub struct PassReport {
     pub stale: usize,
 }
 
+/// The lifecycle policy's AND on auto-complete: an `auto_complete` completion the built-in
+/// criteria decided is turned into a skip when `allow` refuses it. Nothing else changes, so a
+/// policy can only narrow auto-complete, never widen it.
+pub(crate) fn narrow_auto_complete(
+    decisions: Vec<super::decide::Decision>,
+    allow: impl Fn() -> bool,
+) -> Vec<super::decide::Decision> {
+    use super::decide::{ActionKind, Decision};
+    decisions
+        .into_iter()
+        .map(|d| match &d {
+            Decision::Act(a)
+                if a.rule == RuleId::AUTO_COMPLETE
+                    && matches!(
+                        a.kind,
+                        ActionKind::CompleteClean { .. } | ActionKind::CompleteMerged { .. }
+                    )
+                    && !allow() =>
+            {
+                Decision::skip(
+                    RuleId::AUTO_COMPLETE,
+                    "the lifecycle policy holds this completion back".to_string(),
+                )
+            }
+            _ => d,
+        })
+        .collect()
+}
+
 pub struct RulePass {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
@@ -167,6 +196,8 @@ pub struct RulePass {
     /// Ancestry reads for `stack_order` (`with_ancestry`); `None`: only the stored commits
     /// prove a rebase.
     ancestry: Option<Arc<dyn Ancestry>>,
+    /// The lifecycle policy: may hold an auto-complete back (`with_lifecycle`).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
     log: LogSink,
 }
 
@@ -389,6 +420,7 @@ impl RulePass {
             extensions: Arc::new(no_extensions().clone()),
             max_snapshot_age: None,
             ancestry: None,
+            lifecycle: Arc::default(),
             store,
             clock,
             host,
@@ -434,6 +466,13 @@ impl RulePass {
     /// the upper PR's head, so one pair of heads costs one read.
     pub fn with_ancestry(mut self, ancestry: Arc<dyn Ancestry>) -> Self {
         self.ancestry = Some(ancestry);
+        self
+    }
+
+    /// Asks `lifecycle`'s policy before an auto-complete completes a task (it can only hold
+    /// one back); the built-in policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
         self
     }
 
@@ -1497,7 +1536,10 @@ impl RulePass {
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
             stack_order: &stack_order,
         };
-        let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
+        let decisions =
+            narrow_auto_complete(decide(&self.registry, &snap, &marks, &ctx, now), || {
+                self.lifecycle.may_auto_complete(&f.task, &snap)
+            });
         let head = snap.change.head_sha.as_str();
         let owners: HashMap<String, Owner> = if self.live {
             self.registry
@@ -1860,6 +1902,36 @@ mod tests {
     use crate::domain::{
         CiState, PrLinkedBy, PrState, ProjectId, ReviewMarks, ReviewState, TaskId,
     };
+
+    #[test]
+    fn a_policy_only_narrows_auto_complete() {
+        use crate::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
+        let complete = Decision::Act(Action {
+            rule: RuleId::AUTO_COMPLETE,
+            idempotency_key: "auto_complete:t:clean@h".into(),
+            reason: "clean".into(),
+            kind: ActionKind::CompleteClean {
+                prs: vec![7],
+                heads: vec!["h".into()],
+                repos: vec!["acme/web".into()],
+            },
+        });
+        let reopen = Decision::Act(Action {
+            rule: RuleId::AUTO_COMPLETE,
+            idempotency_key: "auto_complete:t:reopen@h:1".into(),
+            reason: "findings".into(),
+            kind: ActionKind::ReopenTask { threads: 1 },
+        });
+        let skip = Decision::skip(RuleId::AUTO_COMPLETE, "not clean");
+        let all = vec![complete.clone(), reopen.clone(), skip.clone()];
+        assert_eq!(narrow_auto_complete(all.clone(), || true), all);
+        let held = narrow_auto_complete(all, || false);
+        assert!(
+            matches!(&held[0], Decision::Skip { reason, .. } if reason.contains("lifecycle policy"))
+        );
+        assert_eq!(held[1], reopen, "a reopen is not a completion");
+        assert_eq!(held[2], skip, "a skip is never widened");
+    }
 
     #[test]
     fn virtual_marks_carry_the_old_pollers_requested_head() {

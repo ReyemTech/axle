@@ -1,0 +1,47 @@
+//! The embedding API: build the server `axl serve` runs, with your own background jobs,
+//! event subscribers and task lifecycle policy, without copying `serve`.
+//!
+//! ```no_run
+//! # async fn demo(config: axle::config::ServerConfig, storage: std::sync::Arc<dyn axle::store::Storage>)
+//! # -> Result<(), Box<dyn std::error::Error>> {
+//! use axle::embed::ServerBuilder;
+//! let server = ServerBuilder::for_only_scope(config, storage.as_ref()).await?.build()?;
+//! let listener = tokio::net::TcpListener::bind("127.0.0.1:7420").await?;
+//! server.serve(listener, async { let _ = tokio::signal::ctrl_c().await; }).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Only what this module exports is covered by the embedding compatibility promise;
+//! `AppState`, the `Store` trait, `Event` variants and service internals are not. See
+//! `docs/embedding.md`.
+
+mod builder;
+pub(crate) mod builtin;
+mod context;
+mod job;
+mod server;
+mod subscriber;
+mod supervisor;
+
+/// The task lifecycle policy (`ServerBuilder::with_lifecycle_policy`).
+pub mod policy {
+    pub use crate::service::autonomy::rules::{ResumeAction, ResumeInput};
+    pub use crate::service::handoff::rules::{ContextInput, Mode as ResetMode};
+    pub use crate::service::lifecycle::{
+        BuiltinPolicy, HandoffInput, LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput,
+        PolicyCtx, ReleaseBy, TaskDoneInput,
+    };
+}
+
+pub use builder::{BuildError, ServerBuilder};
+pub use context::{FixedScopes, ScopeContext, ScopeDirectory, ServerContext};
+pub use job::{Job, JobContext, JobError, JobSpec, Per, Placement, Schedule};
+pub use policy::{BuiltinPolicy, LifecyclePolicy};
+pub use server::{Running, Server, StartError};
+pub use subscriber::{EventSubscriber, Source, SubscriberError, SubscriberSpec};
+pub use supervisor::{JOB_DRAIN, ShutdownReport, Supervised, TaskKind};
+
+pub use crate::config::ServerConfig;
+pub use crate::domain::{ProjectId, ScopeId, TaskId};
+pub use crate::events::Event;
+pub use crate::http::Shutdown;

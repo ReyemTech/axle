@@ -1,0 +1,146 @@
+//! `Server` (built, not started) and `Running` (its supervised work).
+
+use std::future::Future;
+use std::sync::Arc;
+
+use super::builtin;
+use super::context::{ScopeContext, ScopeDirectory, ServerContext};
+use super::job::{JobSpec, Per};
+use super::subscriber::SubscriberSpec;
+use super::supervisor::{ShutdownReport, Supervised, Supervisor};
+use crate::http::AppState;
+
+/// Why `Server::start` refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartError {
+    #[error("the server was already started")]
+    AlreadyStarted,
+}
+
+/// A built server. It serves requests through `router`; background work needs `start`.
+pub struct Server {
+    state: AppState,
+    directory: Arc<dyn ScopeDirectory>,
+    jobs: Vec<JobSpec>,
+    subscribers: Vec<SubscriberSpec>,
+    metrics_listener: Option<tokio::net::TcpListener>,
+    started: bool,
+}
+
+impl Server {
+    pub(crate) fn new(
+        state: AppState,
+        directory: Arc<dyn ScopeDirectory>,
+        jobs: Vec<JobSpec>,
+        subscribers: Vec<SubscriberSpec>,
+    ) -> Self {
+        Self {
+            state,
+            directory,
+            jobs,
+            subscribers,
+            metrics_listener: None,
+            started: false,
+        }
+    }
+
+    /// The full router, for an embedder that owns its listener. Take it after `start`: the
+    /// start adopts stored GitHub credentials, which a router taken before does not see.
+    pub fn router(&self) -> axum::Router {
+        crate::http::router(self.state.clone())
+    }
+
+    /// Serves `GET /metrics` on `listener` once started (`AXL_METRICS_BIND` in `axl serve`).
+    pub fn with_metrics_listener(mut self, listener: tokio::net::TcpListener) -> Self {
+        self.metrics_listener = Some(listener);
+        self
+    }
+
+    /// The server's context: its config, clock, metrics and scopes.
+    pub fn context(&self) -> ServerContext {
+        ServerContext::new(
+            self.directory.clone(),
+            vec![ScopeContext::new(self.state.clone())],
+        )
+    }
+
+    /// Starts everything, once: adopts stored GitHub credentials and runs the startup
+    /// steps (credential and webhook banners, the App installation sync capped at 15 s),
+    /// then starts the subscribers, the jobs, the metrics listener and the leader campaign
+    /// under one supervisor. Keep the `Running`: dropping it aborts every task.
+    pub async fn start(&mut self) -> Result<Running, StartError> {
+        if self.started {
+            return Err(StartError::AlreadyStarted);
+        }
+        self.started = true;
+        self.state = self.state.clone().adopt_stored_credentials().await;
+        let startup = builtin::startup(&self.state).await;
+        let ctx = self.context();
+        let mut supervisor =
+            Supervisor::new(self.state.shutdown.clone(), self.state.metrics.clone());
+        // Every registration is started from here, in one place: a role split (web only,
+        // jobs only) filters these lists.
+        for spec in &self.subscribers {
+            for scope in ctx.scopes() {
+                supervisor.spawn_subscriber(spec, scope.clone());
+            }
+        }
+        if let Some(projects) = startup.repositories {
+            supervisor.spawn_server_task(
+                builtin::GITHUB_REPOSITORIES,
+                builtin::reconcile_repositories(projects),
+            );
+        }
+        for spec in startup.jobs.iter().chain(&self.jobs) {
+            match spec.per {
+                Per::Server => supervisor.spawn_job(spec, ctx.clone(), None),
+                Per::Scope => {
+                    for scope in ctx.scopes() {
+                        supervisor.spawn_job(spec, ctx.clone(), Some(scope.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(listener) = self.metrics_listener.take() {
+            let state = self.state.clone();
+            supervisor.spawn_server_task(builtin::METRICS, async move {
+                if let Err(e) = crate::http::serve_metrics(listener, state).await {
+                    eprintln!("axl: metrics listener: {e}");
+                }
+            });
+        }
+        supervisor.spawn_server_task(builtin::LEADER, self.state.leader_tasks());
+        Ok(Running { supervisor })
+    }
+
+    /// `start`, then serves `listener` until `signal` resolves (in-flight requests get
+    /// `http::SHUTDOWN_DRAIN`), then shuts the background work down (`Running::shutdown`).
+    pub async fn serve(
+        mut self,
+        listener: tokio::net::TcpListener,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let running = self.start().await.map_err(std::io::Error::other)?;
+        let result = crate::http::serve(listener, self.state.clone(), signal).await;
+        running.shutdown().await;
+        result
+    }
+}
+
+/// A started server's supervised work.
+pub struct Running {
+    supervisor: Supervisor,
+}
+
+impl Running {
+    /// Every job, subscriber and server-owned task started, in start order.
+    pub fn tasks(&self) -> Vec<Supervised> {
+        self.supervisor.tasks()
+    }
+
+    /// Fires the server's shutdown, waits at most `JOB_DRAIN`, then aborts what is left.
+    pub async fn shutdown(self) -> ShutdownReport {
+        self.supervisor.shutdown().await
+    }
+}

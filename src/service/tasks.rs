@@ -545,6 +545,9 @@ pub enum TaskError {
     WaitCycle(TaskId),
     #[error("a task lease TTL must be at least one second")]
     InvalidLeaseTtl,
+    /// The lifecycle policy does not let this task be given back now.
+    #[error("this deployment's lifecycle policy does not allow releasing this task")]
+    ReleaseRefused,
     /// An eligibility harness or host outside the label charset or length.
     #[error("invalid {field}: {reason}")]
     InvalidField {
@@ -645,6 +648,8 @@ pub struct TaskService {
     wake_max_depth: u32,
     /// When the request path's lease renewal is due (`renew_if_due`); told about claims.
     throttle: Arc<SessionThrottle>,
+    /// The lifecycle policy (lease length, plan gate, release permission).
+    lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
 }
 
 /// How far back a requester's requests count toward `REQUESTS_PER_HOUR`.
@@ -870,7 +875,20 @@ impl TaskService {
             events: None,
             wake: None,
             wake_max_depth: DEFAULT_WAKE_MAX_DEPTH,
+            lifecycle: Arc::default(),
         }
+    }
+
+    /// Makes lifecycle decisions through `lifecycle` (`AppState` shares one with every
+    /// service); the built-in policy by default.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<crate::service::lifecycle::Lifecycle>) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
+    /// The lease of a task without its own TTL: the policy's, from `AXL_LEASE_TTL`.
+    fn lease_ttl(&self) -> Duration {
+        self.lifecycle.lease_ttl(self.lease_ttl)
     }
 
     /// Shares `throttle` with the request path (`AppState` holds the same one).
@@ -1194,12 +1212,16 @@ impl TaskService {
         // below, once the parent is read); this is the value it falls back to when the store
         // finds the cover gone under its lock.
         let asked_plan = new.requires_plan;
-        let uncovered_plan = match asked_plan {
+        let project_default = match asked_plan {
             Some(v) => v,
             None => crate::service::settings::effective(&*self.store, Some(new.project_id))
                 .await?
                 .require_plan_default(),
         };
+        let uncovered_plan = self.lifecycle.requires_plan(
+            new.project_id,
+            &crate::service::lifecycle::PlanGateInput::new(asked_plan, project_default),
+        );
         let lease_ttl = match new.lease_ttl {
             Some(d) if d < Duration::SECOND => return Err(TaskError::InvalidLeaseTtl),
             Some(d) => Some(Duration::seconds(d.whole_seconds())),
@@ -1660,7 +1682,7 @@ impl TaskService {
             task: running.id,
             previous_parent: running.parent_id,
             parent: &parent,
-            parent_lease_until: now + self.lease_ttl,
+            parent_lease_until: now + self.lease_ttl(),
             child: &child,
             cover: how.cover,
             token: by.token(),
@@ -1806,7 +1828,7 @@ impl TaskService {
         {
             return Ok(task);
         }
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         self.guarded(
             caller,
             id,
@@ -1905,7 +1927,7 @@ impl TaskService {
             check_body(c)?;
         }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         let mut body = format!(
             "The human approved your plan for \"{}\". The task is claimed by you now: go ahead \
              with the work as planned.",
@@ -1945,7 +1967,7 @@ impl TaskService {
         }
         check_body(note)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl);
+        let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         let task = self
             .decide_plan(
                 &task,
@@ -2048,6 +2070,13 @@ impl TaskService {
             ],
         )
         .await?;
+        let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if !self
+            .lifecycle
+            .may_release(&current, crate::service::lifecycle::ReleaseBy::Owner)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
         let task = self
             .owner_transition(
                 caller,
@@ -3280,6 +3309,13 @@ impl TaskService {
     /// Human only: takes the task away from its owner and reopens it. A sanctioned task is
     /// routed again.
     pub async fn force_release(&self, id: TaskId) -> Result<Task, TaskError> {
+        let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if !self
+            .lifecycle
+            .may_release(&current, crate::service::lifecycle::ReleaseBy::Human)
+        {
+            return Err(TaskError::ReleaseRefused);
+        }
         let task = self
             .unowned_transition(
                 id,
@@ -3414,7 +3450,7 @@ impl TaskService {
         }
         Ok(Some(
             self.store
-                .extend_session_leases(session, now, self.lease_ttl)
+                .extend_session_leases(session, now, self.lease_ttl())
                 .await?,
         ))
     }
@@ -3437,7 +3473,7 @@ impl TaskService {
             let now = self.clock.now();
             let shortest = self
                 .store
-                .shortest_live_lease(session, now, self.lease_ttl)
+                .shortest_live_lease(session, now, self.lease_ttl())
                 .await?;
             let n = match shortest {
                 Some(_) => self.renew_unless_idle(session).await?,
@@ -3738,7 +3774,7 @@ impl TaskService {
         let now = self.clock.now();
         self.throttle.leases_changed(caller.session.id);
         self.store
-            .extend_session_leases(caller.session.id, now, self.lease_ttl)
+            .extend_session_leases(caller.session.id, now, self.lease_ttl())
             .await?;
         let mut out = Vec::with_capacity(held.len());
         for t in held {
@@ -4086,7 +4122,7 @@ impl TaskService {
             },
             now,
             live_since: now - self.presence_stale,
-            default_ttl: self.lease_ttl,
+            default_ttl: self.lease_ttl(),
             event_id: Uuid::now_v7(),
         }
     }
@@ -4389,7 +4425,7 @@ impl TaskService {
     fn unblock_rule(&self) -> UnblockRule {
         UnblockRule {
             live_since: self.clock.now() - self.presence_stale,
-            default_ttl: self.lease_ttl,
+            default_ttl: self.lease_ttl(),
         }
     }
 

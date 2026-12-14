@@ -116,6 +116,7 @@ impl Engine {
             log.clone(),
         )
         .with_rules(state.engine_rules.clone())
+        .with_lifecycle(state.lifecycle.clone())
         .with_handlers(state.action_handlers.clone())
         .with_live(performer)
         .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile))
