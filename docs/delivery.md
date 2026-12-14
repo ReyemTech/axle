@@ -252,7 +252,11 @@ Without GitHub, Axle computes no containment: a signal names what it ships exact
 
 A short SHA that prefixes several merge commits moves all of their tasks (you named it). A
 version never released, or a SHA no task merged as, is logged as `unmatched` and moves
-nothing. Moving to Released marks Merged as implied when the task had not reached it; a
+nothing. A task with open or merged PRs in more than one repository is left out of every
+generic signal, even one naming it with `--task`: it is not recorded with the version and
+does not move, and the result line says so ("1 task with PRs in several repositories left to
+the delivery engine"). The [GitHub source](#released-and-deployed-from-github) moves it once
+each repository shipped; **Advance stage** on the task page still moves it by hand. Moving to Released marks Merged as implied when the task had not reached it; a
 deploy marks Released implied likewise. A task at the project's last enabled stage becomes
 `done`.
 
@@ -1392,6 +1396,15 @@ Deployed is recorded in every later eligible release that contains it (it does n
 whatever released it first (an older release, a generic report) and whatever was released in
 between (a hotfix from an older line). So a deploy report that names only the newest version
 moves every task that version contains.
+
+**A task with PRs in several repositories** (a PR linked from another project's repository)
+moves to Released, or Deployed, only once **every** one of its merged PRs, including its other
+PRs in the same repository, is in an eligible release (or a successful deployment to the
+required environment) of its own repository, each compared with that PR's own landing commit.
+Until then the engine's decision names the PR it waits for ("acme/api#9 is not in a release
+yet"). Only the engine's own evidence moves such a task: a
+[generic signal](#released-and-deployed-generic-signals) cannot say which repository it
+shipped, so it leaves the task (see below).
 
 ### What "contains" means
 
