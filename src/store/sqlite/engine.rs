@@ -557,12 +557,15 @@ impl SqliteStore {
                 "SELECT ",
                 action_cols!(),
                 " FROM engine_actions
-                  WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
-                    AND number = ?5 AND head_sha = ?6 AND rule = ?7 AND task_id IS ?8
+                  WHERE scope_id = ?1 AND id = (
+                    SELECT e.id FROM engine_actions e
+                     WHERE e.scope_id = ?1 AND e.forge = ?2 AND e.host = ?3 AND e.repo_path = ?4
+                       AND e.number = ?5 AND e.head_sha = ?6 AND e.rule = ?7 AND e.task_id IS ?8
+                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
                     AND decision = ?9 AND action_kind IS ?10 AND idempotency_key IS ?11
                     AND reason = ?12 AND mode = ?13 AND outcome = ?14
                     AND error_class IS ?15 AND credential IS ?16
-                  ORDER BY first_seen_at DESC, id DESC LIMIT 1"
+                  LIMIT 1"
             ))
             .bind(in_scope)
             .bind(&w.key.forge)

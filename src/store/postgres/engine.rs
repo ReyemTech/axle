@@ -532,13 +532,16 @@ impl PostgresStore {
                 "SELECT ",
                 action_cols!(),
                 " FROM engine_actions
-                  WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
-                    AND head_sha = $5 AND rule = $6 AND task_id IS NOT DISTINCT FROM $7
+                  WHERE id = (
+                    SELECT e.id FROM engine_actions e
+                     WHERE e.forge = $1 AND e.host = $2 AND e.repo_path = $3 AND e.number = $4
+                       AND e.head_sha = $5 AND e.rule = $6 AND e.task_id IS NOT DISTINCT FROM $7
+                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
                     AND decision = $8 AND action_kind IS NOT DISTINCT FROM $9
                     AND idempotency_key IS NOT DISTINCT FROM $10 AND reason = $11
                     AND mode = $12 AND outcome = $13 AND error_class IS NOT DISTINCT FROM $14
                     AND credential IS NOT DISTINCT FROM $15
-                  ORDER BY first_seen_at DESC, id DESC LIMIT 1"
+                  LIMIT 1"
             ))
             .bind(&w.key.forge)
             .bind(&w.key.host)
