@@ -864,14 +864,24 @@ impl DeliveryService {
     /// A push the rows saw but the decision's snapshot did not (or a PR opened, merged or
     /// closed since) defers it: the decision is stale, and `complete_clean` reads the rows,
     /// not the snapshot.
+    ///
+    /// `snapshot` is what the rule pass decided on with `task` (the engine passes it): the
+    /// lifecycle policy approved the completion of that version of the task, so a task that
+    /// changed since is asked about again (`policy_holds`). The write is guarded on the
+    /// version re-read here.
     pub async fn engine_complete_clean(
         &self,
         task: &Task,
         decided: &[(&str, i64, &str)],
+        snapshot: Option<&crate::delivery::engine::model::PrSnapshot>,
     ) -> Result<Effect, DeliveryError> {
+        let seen = task;
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
         };
+        if let Some(why) = self.policy_holds(seen, &task, snapshot) {
+            return Ok(Effect::Moved(why));
+        }
         let prs = self.store.task_prs(&[task.id]).await?;
         if let Some(why) = stale_clean(&prs, decided) {
             return Ok(Effect::Moved(why));
@@ -884,16 +894,22 @@ impl DeliveryService {
     }
 
     /// Completes `task` on the merge of PR `number` (the poller's merge completion).
+    /// `snapshot`: as for `engine_complete_clean`.
     pub async fn engine_complete_merged(
         &self,
         task: &Task,
         pr: &TaskPr,
         number: i64,
         merge_sha: Option<&str>,
+        snapshot: Option<&crate::delivery::engine::model::PrSnapshot>,
     ) -> Result<Effect, DeliveryError> {
+        let seen = task;
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
         };
+        if let Some(why) = self.policy_holds(seen, &task, snapshot) {
+            return Ok(Effect::Moved(why));
+        }
         Ok(
             match self
                 .complete_on_merge(&task, number, &pr.url, merge_sha)
@@ -901,6 +917,26 @@ impl DeliveryService {
             {
                 Some(_) => Effect::Done(format!("completed the task on the merge of PR #{number}")),
                 None => Effect::Already(format!("the task is {}", task.status.as_str())),
+            },
+        )
+    }
+
+    /// Why an engine completion approved on `seen` must not go ahead on `now`, the task as
+    /// re-read: it changed since the rule pass (another version) and the lifecycle policy,
+    /// asked again, holds the completion back. `None` without a snapshot (a direct call
+    /// carries no policy decision) or when the task is the version the policy approved.
+    fn policy_holds(
+        &self,
+        seen: &Task,
+        now: &Task,
+        snapshot: Option<&crate::delivery::engine::model::PrSnapshot>,
+    ) -> Option<String> {
+        let snapshot = snapshot?;
+        (now.version != seen.version && !self.lifecycle.may_auto_complete(now, snapshot)).then(
+            || {
+                "the task changed since the decision and the lifecycle policy holds the \
+                 completion back"
+                    .to_string()
             },
         )
     }

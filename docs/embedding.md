@@ -145,7 +145,7 @@ behaviour (`BuiltinPolicy`), so a policy overrides only what it changes:
 | `requires_plan(ctx, input)` | whether a new task needs a plan | what the creator asked, else `work.require_plan_default` |
 | `may_auto_complete(ctx, task, pr)` | extra conditions before the engine's auto-complete | always |
 | `may_release(ctx, task, by)` | whether the owner (or the human, for force release) may give a task back | always |
-| `handoff(ctx, input)` | whether the context or task-done trigger asks for a handoff | `context_due`, `task_done_due` |
+| `handoff(ctx, input)` | whether the context or task-done trigger asks for a handoff; asked with every fresh context reading, below `handoff.context_percent` too | `context_due`, `task_done_due` |
 
 ```rust
 use axle::embed::policy::{BuiltinPolicy, LifecyclePolicy, PolicyCtx, ResumeAction, ResumeInput};
@@ -169,7 +169,8 @@ also keeps these guard rails whatever a policy answers:
 
 - a policy's lease is clamped to 1 minute .. 24 hours (the configured lease itself is not);
 - `may_auto_complete` is asked only after the built-in criteria passed, so it can only hold
-  a completion back;
+  a completion back; a task that changed between the decision and the completion is asked
+  about again;
 - `may_release` can refuse (`TaskError::ReleaseRefused`) but never let a caller release a
   task it does not hold; force release stays human-only; the release applies only while the
   task is still the version the policy saw (`TaskError::TaskChanged` otherwise);
