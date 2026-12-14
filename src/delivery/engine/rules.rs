@@ -1303,11 +1303,7 @@ impl RulePass {
                 && g.pr.repo.eq_ignore_ascii_case(&snapshot.repo.path)
                 && g.task.project_id == project
         });
-        let mut marks = if terminal && snap.change.state == CrState::Merged {
-            self.store.engine_marks(&key).await?
-        } else {
-            Vec::new()
-        };
+        let mut marks = self.store.engine_marks(&key).await?;
         let task = match row {
             Some(g) => {
                 marks.extend(virtual_marks(&key, &g.pr, now));
@@ -1483,7 +1479,11 @@ impl RulePass {
             .max(f.task.delivery_stage);
         let delivery = DeliveryContext::of(&f.delivery);
         let terminal = snap.change.state != CrState::Open;
-        let mut marks = self.store.engine_marks(&key).await?;
+        let mut marks = if terminal && snap.change.state == CrState::Merged {
+            self.store.engine_marks(&key).await?
+        } else {
+            Vec::new()
+        };
         let pending_auto_merge_audit = terminal
             && snap.change.state == CrState::Merged
             && marks.iter().rev().any(|mark| {
