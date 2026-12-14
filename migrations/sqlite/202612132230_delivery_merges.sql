@@ -9,7 +9,8 @@
 -- the title and body say it reverts. `followup_of_number` / `followup_kind`: the earlier
 -- merge of the same repo this one reverted or fixed forward within seven days.
 -- `project_id`: the project of the task holding the PR, else of the repo (no foreign key:
--- a fact that outlives a project merge's remap is still a fact).
+-- a fact that outlives a project merge's remap is still a fact). `observed_at`: when the
+-- observation last written was taken (NULL for a backfilled row); an older one is ignored.
 --
 -- `delivery_merge_files`: each merge's changed files that a fix-forward's overlap counts
 -- (lockfiles and CHANGELOG.md left out), with the merge's time for the path lookup.
@@ -34,6 +35,7 @@ CREATE TABLE delivery_merges (
     reverts_number     INTEGER,
     followup_of_number INTEGER,
     followup_kind      TEXT CHECK (followup_kind IN ('revert', 'fix_forward')),
+    observed_at        TEXT,
     PRIMARY KEY (scope_id, repo, number)
 );
 CREATE INDEX delivery_merges_merged ON delivery_merges (scope_id, merged_at);

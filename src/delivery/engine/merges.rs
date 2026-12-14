@@ -40,6 +40,7 @@ pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
             is_release: is_release_branch(&c.source_branch),
             revert: &revert,
             files: &files,
+            observed_at: Some(snap.taken_at),
         })
         .await
         .map(|()| true)

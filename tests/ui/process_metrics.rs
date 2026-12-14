@@ -167,6 +167,7 @@ async fn delivery_health_followup_rate() {
                     is_release: false,
                     revert: &revert,
                     files: &files,
+                    observed_at: None,
                 })
                 .await
                 .unwrap();

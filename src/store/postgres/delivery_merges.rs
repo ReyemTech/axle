@@ -12,7 +12,7 @@ use crate::delivery::followups::{
 use crate::domain::ProjectId;
 use crate::store::{
     DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome, StoreError, StoreResult,
-    axle_merged_by, merged_row,
+    axle_merged_by, merged_row, stale_write,
 };
 
 use super::PostgresStore;
@@ -190,6 +190,18 @@ impl PostgresStore {
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
         scope_lock(&mut tx, DELIVERY_MERGES_LOCK).await?;
+        let seen: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT observed_at FROM delivery_merges
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+        )
+        .bind(w.repo)
+        .bind(w.number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stale_write(seen.flatten(), w.observed_at) {
+            tx.rollback().await?;
+            return Ok(());
+        }
         let existing = merge_of(&mut tx, w.repo, w.number).await?;
         let project = project_of(&mut tx, w.repo, w.number).await?;
         let kind = match existing.as_ref().map(|e| e.merged_by_kind) {
@@ -199,19 +211,32 @@ impl PostgresStore {
         };
         let row = merged_row(existing.as_ref(), w, project, kind);
         if existing.as_ref() == Some(&row) {
-            tx.rollback().await?;
+            if let Some(at) = w.observed_at {
+                sqlx::query(
+                    "UPDATE delivery_merges SET observed_at = $3
+                      WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+                )
+                .bind(w.repo)
+                .bind(w.number)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
             return Ok(());
         }
         sqlx::query(
             "INSERT INTO delivery_merges (project_id, repo, number, title, merge_sha,
-                 merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                 merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
+                 observed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (scope_id, repo, number) DO UPDATE SET
                  project_id = excluded.project_id, title = excluded.title,
                  merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
                  merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
                  is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
-                 reverts_number = excluded.reverts_number",
+                 reverts_number = excluded.reverts_number,
+                 observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
         )
         .bind(row.project_id.map(|p| p.as_uuid()))
         .bind(&row.repo)
@@ -224,6 +249,7 @@ impl PostgresStore {
         .bind(row.is_revert)
         .bind(&row.reverts_sha)
         .bind(row.reverts_number)
+        .bind(w.observed_at)
         .execute(&mut *tx)
         .await?;
         if existing.as_ref().map(|e| &e.files) != Some(&row.files) {

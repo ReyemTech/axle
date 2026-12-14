@@ -65,6 +65,7 @@ async fn record(store: &dyn Store, pr: Pr<'_>) {
             is_release: pr.release,
             revert: &revert,
             files: &files,
+            observed_at: None,
         })
         .await
         .unwrap();
@@ -416,6 +417,46 @@ store_matrix!(project_and_axle_merger_from_task, |store: Arc<
         .unwrap();
     assert_eq!(out.iter().map(|o| o.number).collect::<Vec<_>>(), [7]);
 });
+
+store_matrix!(
+    an_older_observation_is_ignored,
+    |store: Arc<dyn Store>| async move {
+        let write = |title: &'static str, at: OffsetDateTime| {
+            let store = store.clone();
+            async move {
+                let files = vec!["src/a.rs".to_string()];
+                let revert = RevertMarks::default();
+                store
+                    .record_delivery_merge(&DeliveryMergeWrite {
+                        repo: REPO,
+                        number: 11,
+                        title,
+                        merge_sha: None,
+                        merged_at: T0,
+                        merged_by: Some(MergedByKind::Forge),
+                        is_release: false,
+                        revert: &revert,
+                        files: &files,
+                        observed_at: Some(at),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let title = |store: Arc<dyn Store>| async move {
+            store.delivery_merge(REPO, 11).await.unwrap().unwrap().title
+        };
+        write("fix: newer", T0 + Duration::minutes(2)).await;
+        write("feat: older", T0 + Duration::minutes(1)).await;
+        assert_eq!(
+            title(store.clone()).await,
+            "fix: newer",
+            "an older read is ignored"
+        );
+        write("fix: newest", T0 + Duration::minutes(3)).await;
+        assert_eq!(title(store.clone()).await, "fix: newest");
+    }
+);
 
 store_matrix!(task_link_replaces_stored_project, |store: Arc<
     dyn Store,
