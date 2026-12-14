@@ -56,6 +56,7 @@ mod forge;
 mod github;
 mod handoffs;
 mod hosts;
+mod leader;
 mod limits;
 mod links;
 mod messages;
@@ -1774,6 +1775,18 @@ impl Store for SqliteStore {
 
     async fn autonomy_snapshot(&self) -> StoreResult<Option<crate::store::AutonomySnapshotRow>> {
         SqliteStore::autonomy_snapshot(self).await
+    }
+
+    async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::write_leader_heartbeat(self, holder, beat_at).await
+    }
+
+    async fn leader_heartbeat(&self) -> StoreResult<Option<crate::store::LeaderHeartbeat>> {
+        SqliteStore::leader_heartbeat(self).await
     }
 
     async fn session_billing(

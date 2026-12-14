@@ -1854,6 +1854,23 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "write_leader_heartbeat",
+            self.inner.write_leader_heartbeat(holder, beat_at),
+        )
+        .await
+    }
+
+    async fn leader_heartbeat(&self) -> StoreResult<Option<crate::store::LeaderHeartbeat>> {
+        self.timed("leader_heartbeat", self.inner.leader_heartbeat())
+            .await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

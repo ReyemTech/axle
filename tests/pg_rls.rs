@@ -18,11 +18,12 @@ use time::macros::datetime;
 const OWNER_ROLE: &str = "axl_test_owner";
 
 /// The tables row-level security leaves alone.
-const UNSCOPED: [&str; 5] = [
+const UNSCOPED: [&str; 6] = [
     "scopes",
     "scope_keys",
     "token_grants",
     "tokens",
+    "leader_heartbeat",
     "_sqlx_migrations",
 ];
 

@@ -60,3 +60,41 @@ async fn round_trip<T>(
         ))),
     }
 }
+
+impl super::PostgresStore {
+    /// The heartbeat row is unscoped (no row-level security), so the handle's bound scope
+    /// does not filter it.
+    pub(super) async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: time::OffsetDateTime,
+    ) -> crate::store::StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO leader_heartbeat (id, holder, beat_at) VALUES (1, $1, $2)
+             ON CONFLICT (id) DO UPDATE SET holder = excluded.holder, beat_at = excluded.beat_at",
+        )
+        .bind(holder)
+        .bind(beat_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn leader_heartbeat(
+        &self,
+    ) -> crate::store::StoreResult<Option<crate::store::LeaderHeartbeat>> {
+        use sqlx::Row;
+        let row = sqlx::query("SELECT holder, beat_at FROM leader_heartbeat WHERE id = 1")
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?;
+        row.map(|r| {
+            Ok(crate::store::LeaderHeartbeat {
+                holder: r.try_get("holder")?,
+                beat_at: r.try_get("beat_at")?,
+            })
+        })
+        .transpose()
+    }
+}

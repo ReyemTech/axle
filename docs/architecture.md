@@ -531,12 +531,23 @@ renews well inside its 12-second window (`LEADER_WINDOW`). A replica that wins t
 its first attempt after boot starts the loops after 5 seconds (`STARTUP_GRACE`); one that
 takes a lock someone else held waits 13 seconds (`TAKEOVER_GRACE`), the old leader's whole
 window plus a margin. Failover after the leader's session ends therefore takes 13 to 23
-seconds (`FAILOVER_MAX`; it was about 7 at the 2-second poll). A first attempt cannot tell
-a clean start from a takeover: the short startup grace covers a previous leader that
-stopped or crashed, but if Postgres ended a live leader's session (a terminated backend, a
-server restart) within the last 12 seconds, its loops can overlap a fresh start's by up to
-7 seconds. A network partition keeps the lock held until Postgres notices the dead
-connection, longer than that window.
+seconds (`FAILOVER_MAX`; it was about 7 at the 2-second poll).
+
+The lock alone cannot tell a first attempt's clean start from a takeover: Postgres may have
+just ended a live leader's session (a terminated backend, a server restart) while that
+leader still runs its loops for the rest of its window. So the leader also keeps a durable
+heartbeat, one unscoped row for the whole database (`leader_heartbeat`: the holder's random
+id and a time from its `Clock`, via `Store::write_leader_heartbeat`). It stamps the row when
+it wins the lock and before every session probe, with the instant its window is measured
+from, so the stored time is never older than the term it could still be running. A replica
+that wins the lock on its first attempt reads the row (`Store::leader_heartbeat`) before
+stamping its own: younger than 12 seconds, it waits until that window has passed, never
+less than 5 seconds (`service::leader::startup_grace`); missing or older, it starts after 5
+seconds. A failed read waits the full takeover grace. A failed write is logged and does not
+end the term (the lock decides who leads). The age compares two replicas' clocks, so it
+assumes they are synchronised; a stamp ahead of the reader's clock waits the whole window.
+A network partition keeps the lock held until Postgres notices the dead connection, longer
+than that window.
 
 Bridge heartbeats are the busiest request on a Postgres server (every live session, every
 30 seconds), so on Postgres the heartbeat path is trimmed (`ServerConfig::trims_heartbeats`);

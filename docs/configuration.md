@@ -481,7 +481,11 @@ session-mode pooler for `DATABASE_URL`. The session advisory lock needs the same
 session across queries. The leader probes its session and every other replica tries the
 lock every 10 seconds, six queries a minute per replica. A replica that finds the lock
 free on its first attempt after boot checks its session for five seconds before starting
-the wake, retention, autonomy, handoff and GitHub poller loops. A replica that takes over
+the wake, retention, autonomy, handoff and GitHub poller loops. If the leader heartbeat
+(the `leader_heartbeat` table, which the leader stamps before every probe) shows a leader
+was alive within the last 12 seconds, it waits until those 12 seconds have passed instead,
+so a just-ended leader has stopped first. This compares replica clocks, so keep them in
+sync (NTP). A replica that takes over
 a lock someone else held waits 13 seconds instead: a previous leader notices a lost
 connection within 12 seconds (one poll plus a 2-second timeout) and stops its loops. When
 the leader's database session ends, another replica therefore takes over within 13 to 23

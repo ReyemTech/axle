@@ -112,11 +112,12 @@ backend_matrix!(
 // ---------------------------------------------------------------- the scopes table
 
 /// The scoped tables (every data table) and the unscoped ones, as the migrations leave them.
-const UNSCOPED: [&str; 11] = [
+const UNSCOPED: [&str; 12] = [
     "scopes",
     "scope_keys",
     "token_grants",
     "tokens",
+    "leader_heartbeat",
     "_sqlx_migrations",
     "sqlite_sequence",
     "messages_fts",

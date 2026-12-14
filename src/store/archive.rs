@@ -606,6 +606,12 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "leader_heartbeat",
+        decision: Decision::Skipped(
+            "the target's own background leader liveness; one row per database, not scope data",
+        ),
+    },
+    TableSpec {
         name: "token_grants",
         decision: Decision::Skipped(
             "the target's own grants; import grants imported tokens the target scope",

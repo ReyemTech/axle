@@ -336,7 +336,7 @@ impl AppState {
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
-            leader: Arc::new(LeaderLease::new(&config)),
+            leader: Arc::new(LeaderLease::new(&config, store.clone(), clock.clone())),
             throttle,
             app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
             config: Arc::new(config),

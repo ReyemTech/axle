@@ -1410,6 +1410,21 @@ impl Store for PausingStore {
         self.inner.autonomy_snapshot().await
     }
 
+    async fn write_leader_heartbeat(
+        &self,
+        holder: &str,
+        beat_at: time::OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("write_leader_heartbeat").await;
+        self.maybe_fail("write_leader_heartbeat")?;
+        self.inner.write_leader_heartbeat(holder, beat_at).await
+    }
+
+    async fn leader_heartbeat(&self) -> StoreResult<Option<axle::store::LeaderHeartbeat>> {
+        self.before("leader_heartbeat").await;
+        self.inner.leader_heartbeat().await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],
