@@ -417,7 +417,7 @@ async fn bind_unknown_installation_refused() {
     );
 }
 
-/// `acme/web` answers every read probe; `acme/api` refuses Checks.
+/// `acme/web` answers every read probe; `acme/api` refuses Deployments.
 fn probes(stub: &GithubStub) {
     stub.on(
         "GET",
@@ -433,7 +433,6 @@ fn probes(stub: &GithubStub) {
             "pulls?per_page=1",
             "commits?per_page=1",
             "deployments?per_page=1",
-            "commits/main/check-runs?per_page=1",
             "commits/main/status",
         ] {
             stub.get(
@@ -443,10 +442,10 @@ fn probes(stub: &GithubStub) {
         }
     }
     stub.get(
-        "/repos/acme/api/commits/main/check-runs?per_page=1",
+        "/repos/acme/api/deployments?per_page=1",
         vec![
             StubResponse::json(403, json!({}))
-                .header("x-accepted-github-permissions", "checks=read"),
+                .header("x-accepted-github-permissions", "deployments=read"),
         ],
     );
 }
@@ -467,7 +466,10 @@ async fn check_pat_reports_each_repo() {
     assert_eq!(check.login, "mario");
     assert_eq!(check.repos.len(), 2);
     assert!(check.repos[0].missing.is_empty());
-    assert_eq!(check.repos[1].missing, vec!["Checks: read".to_string()]);
+    assert_eq!(
+        check.repos[1].missing,
+        vec!["Deployments: read".to_string()]
+    );
     assert!(
         f.svc.list().await.unwrap().is_empty(),
         "checking stores nothing"
@@ -512,6 +514,6 @@ async fn store_pat_keeps_verified_permissions() {
         .unwrap();
     let perms = info.permissions.unwrap();
     assert_eq!(perms["repos"][0]["repo"], "acme/api");
-    assert_eq!(perms["repos"][0]["missing"][0], "Checks: read");
+    assert_eq!(perms["repos"][0]["missing"][0], "Deployments: read");
     assert_eq!(perms["checked_at"], "2026-12-09T09:00:00Z");
 }

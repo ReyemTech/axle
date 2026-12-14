@@ -154,7 +154,6 @@ impl Server {
         for p in [
             "pulls?per_page=1",
             "commits?per_page=1",
-            "deployments?per_page=1",
             "commits/main/status",
         ] {
             self.stub.get(
@@ -163,10 +162,10 @@ impl Server {
             );
         }
         self.stub.get(
-            "/repos/acme/web/commits/main/check-runs?per_page=1",
+            "/repos/acme/web/deployments?per_page=1",
             vec![
                 StubResponse::json(403, json!({}))
-                    .header("x-accepted-github-permissions", "checks=read"),
+                    .header("x-accepted-github-permissions", "deployments=read"),
             ],
         );
     }
@@ -218,7 +217,7 @@ async fn store_token_checks_and_stores() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["check"]["login"], "mario");
     assert_eq!(body["check"]["repos"][0]["repo"], "acme/web");
-    assert_eq!(body["check"]["repos"][0]["missing"][0], "Checks: read");
+    assert_eq!(body["check"]["repos"][0]["missing"][0], "Deployments: read");
     assert_eq!(body["credential"]["last4"], "WXYZ");
     assert_eq!(body["credential"]["purpose"], "read");
     let (_, list) = s.owner("GET", "/v1/admin/github/credentials", None).await;

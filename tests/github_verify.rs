@@ -25,7 +25,6 @@ fn readable(stub: &GithubStub) {
         "/repos/acme/web/pulls?per_page=1",
         "/repos/acme/web/commits?per_page=1",
         "/repos/acme/web/deployments?per_page=1",
-        "/repos/acme/web/commits/main/check-runs?per_page=1",
         "/repos/acme/web/commits/main/status",
     ] {
         stub.get(p, vec![StubResponse::ok(json!([]))]);

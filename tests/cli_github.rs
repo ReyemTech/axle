@@ -369,7 +369,6 @@ fn github_ok(stub: &GithubStub) {
     for p in [
         "pulls?per_page=1",
         "commits?per_page=1",
-        "deployments?per_page=1",
         "commits/main/status",
     ] {
         stub.get(
@@ -378,10 +377,10 @@ fn github_ok(stub: &GithubStub) {
         );
     }
     stub.get(
-        "/repos/acme/web/commits/main/check-runs?per_page=1",
+        "/repos/acme/web/deployments?per_page=1",
         vec![
             StubResponse::json(403, json!({}))
-                .header("x-accepted-github-permissions", "checks=read"),
+                .header("x-accepted-github-permissions", "deployments=read"),
         ],
     );
 }
@@ -407,15 +406,17 @@ fn template_url_read() {
     for want in [
         "name=Axle+read",
         "expires_in=90",
-        "metadata=read",
         "pull_requests=read",
-        "checks=read",
         "statuses=read",
         "contents=read",
         "deployments=read",
     ] {
         assert!(url.contains(want), "{want} missing from {url}");
     }
+    // GitHub's form has no Checks permission for fine-grained tokens, and Metadata: read is
+    // always granted, so neither is a template parameter (the UI's create links agree).
+    assert!(!url.contains("checks"), "{url}");
+    assert!(!url.contains("metadata"), "{url}");
     assert!(!url.contains("=write"), "{url}");
     assert!(!url.contains("target_name"), "{url}");
 }
@@ -430,11 +431,11 @@ fn template_url_merge_workflows_org() {
         "contents=write",
         "pull_requests=write",
         "workflows=write",
-        "metadata=read",
         "target_name=acme",
     ] {
         assert!(url.contains(want), "{want} missing from {url}");
     }
+    assert!(!url.contains("checks"), "{url}");
     assert!(
         !axle::cli::github::token_template_url("https://github.com", true, false, None)
             .contains("workflows")
@@ -485,7 +486,7 @@ async fn token_prompt_opens_form_and_stores() {
         "Paste the read token (hidden)"
     );
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("acme/web: lacks Checks: read"), "{text}");
+    assert!(text.contains("acme/web: lacks Deployments: read"), "{text}");
     assert!(text.contains("Stored the read token …WXYZ"), "{text}");
     assert!(text.contains("restart it"), "{text}");
     assert!(

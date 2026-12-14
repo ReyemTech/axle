@@ -1270,7 +1270,7 @@ the stored **Read token** and **Write (merge) token**, then the environment toke
 environment; change it there". Each row shows the login (the App's `<slug>[bot]`; an
 environment token's login is not read), the token's **last 4 characters only**, its expiry
 if GitHub gave one, when a stored token was last checked with the result per project
-repository ("Has every permission Axle needs", "Missing Checks: read", "Cannot reach it"),
+repository ("Has every permission Axle needs", "Missing Deployments: read", "Cannot reach it"),
 and what it is used for: reading, writing and merging, and posting review requests when
 `review.request_as = pat`. An environment token that a stored token of the same role
 replaces says "Not used while a stored … token is set".
@@ -1284,8 +1284,9 @@ and the permissions: read asks for Pull requests, Contents, Commit statuses and 
 (read); write asks for Contents and Pull requests (write), which merging, retargeting and
 review requests with `review.request_as = pat` need. Choose the resource owner and the
 repositories there. GitHub's form has no Checks permission for fine-grained tokens, so
-none is asked for. Beside each, **or a classic token (repo scope)** opens the classic token
-form with the `repo` scope, for an organization that does not allow fine-grained tokens.
+none is asked for; `axl github token` fills in the same permissions. Beside each, **or a
+classic token (repo scope)** opens the classic token form with the `repo` scope, for an
+organization that does not allow fine-grained tokens.
 
 **Add or replace a token.** Choose the role (**Read** or **Write**), paste the token into the
 password field and press **Check and store**. Axle checks it against every project

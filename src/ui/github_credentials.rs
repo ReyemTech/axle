@@ -24,6 +24,7 @@ use super::SessionCtx;
 use super::task_page::Stamp;
 use super::views::{UiError, UiResult};
 use crate::delivery::github::credentials::TokenPurpose;
+use crate::delivery::github::permissions::token_form_permissions;
 use crate::delivery::github::resolver::FORGE;
 use crate::delivery::github::verify::RepoCheck;
 use crate::http::AppState;
@@ -178,9 +179,9 @@ const CREATE_EXPIRES_IN: &str = "90";
 ///
 /// The fine-grained form takes `name`, `description`, `expires_in` and one
 /// `<permission>=<level>` per permission, as GitHub documents in "Pre-filling fine-grained
-/// personal access token details using URL parameters". It has no Checks permission
-/// (fine-grained tokens cannot call the Checks API), so none is asked for. Metadata: read
-/// is always granted. The classic form's `description` and `scopes` are not documented by
+/// personal access token details using URL parameters". The permissions come from
+/// [`token_form_permissions`], which `axl github token` uses too: no Checks (fine-grained
+/// tokens cannot call the Checks API) and no Metadata (always granted). The classic form's `description` and `scopes` are not documented by
 /// GitHub, but its form reads them.
 pub fn create_links(api_url: &str) -> Vec<CreateLink> {
     let web = crate::delivery::github::verify::web_url(api_url);
@@ -191,13 +192,13 @@ pub fn create_links(api_url: &str) -> Vec<CreateLink> {
             .map(|u| u.to_string())
             .unwrap_or(base)
     };
-    let fine = |name: &str, description: &str, perms: &[(&str, &str)]| {
+    let fine = |name: &str, description: &str, merge: bool| {
         let mut params = vec![
             ("name", name),
             ("description", description),
             ("expires_in", CREATE_EXPIRES_IN),
         ];
-        params.extend_from_slice(perms);
+        params.extend(token_form_permissions(merge, false));
         url("/settings/personal-access-tokens/new", &params)
     };
     let classic = |description: &str| {
@@ -213,12 +214,7 @@ pub fn create_links(api_url: &str) -> Vec<CreateLink> {
             href: fine(
                 "Axle read",
                 "Axle reads pull requests, contents, commit statuses and deployments",
-                &[
-                    ("pull_requests", "read"),
-                    ("contents", "read"),
-                    ("statuses", "read"),
-                    ("deployments", "read"),
-                ],
+                false,
             ),
             why: "Pull requests, contents, commit statuses and deployments: read.",
             classic_href: classic("Axle read"),
@@ -229,7 +225,7 @@ pub fn create_links(api_url: &str) -> Vec<CreateLink> {
             href: fine(
                 "Axle write",
                 "Axle merges and retargets pull requests and posts review requests",
-                &[("contents", "write"), ("pull_requests", "write")],
+                true,
             ),
             why: "Contents and pull requests: write. Used to merge, retarget, and post review \
                   requests (review.request_as = pat).",
@@ -783,6 +779,44 @@ mod tests {
                 "{want} missing from {}",
                 write.href
             );
+        }
+    }
+
+    /// The `<permission>=<level>` pairs of a token template URL, without the form's own
+    /// fields (name, description, expiry, resource owner).
+    fn permission_params(href: &str) -> Vec<(String, String)> {
+        let mut perms: Vec<(String, String)> = reqwest::Url::parse(href)
+            .unwrap()
+            .query_pairs()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_ref(),
+                    "name" | "description" | "expires_in" | "target_name"
+                )
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        perms.sort();
+        perms
+    }
+
+    #[test]
+    fn create_links_match_the_cli_token_url() {
+        use crate::cli::github::token_template_url;
+        let links = create_links("https://api.github.com");
+        let cli_read = token_template_url("https://github.com", false, false, None);
+        let cli_merge = token_template_url("https://github.com", true, false, None);
+        for (ui, cli) in [(&links[0].href, &cli_read), (&links[1].href, &cli_merge)] {
+            let ui_perms = permission_params(ui);
+            assert!(!ui_perms.is_empty(), "{ui}");
+            assert_eq!(ui_perms, permission_params(cli), "{ui} vs {cli}");
+            for href in [ui, cli] {
+                assert!(
+                    permission_params(href).iter().all(|(k, _)| k != "checks"),
+                    "{href}"
+                );
+                assert!(!href.contains("checks="), "{href}");
+            }
         }
     }
 

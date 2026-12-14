@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{GithubEnv, OwnerClient, decode, notes, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
-use crate::delivery::github::permissions::{MERGE_PERMISSIONS, READ_PERMISSIONS, WORKFLOWS};
+use crate::delivery::github::permissions::token_form_permissions;
 use crate::delivery::github::verify::RepoCheck;
 use crate::service::forge_credentials::TokenCheck;
 use crate::service::forge_status::{CredentialView, GithubInfo};
@@ -39,7 +39,8 @@ pub struct TokenOutcome {
 
 /// GitHub's new fine-grained token form, pre-filled: name, description, 90 days, the
 /// resource owner with `org`, and one `<permission>=<read|write>` per permission Axle needs
-/// (`docs/delivery.md`, "The token" and "The merge token").
+/// ([`token_form_permissions`], the same set as the UI's create links; `docs/delivery.md`,
+/// "The token" and "The merge token").
 pub fn token_template_url(
     web_url: &str,
     merge: bool,
@@ -54,7 +55,7 @@ pub fn token_template_url(
     } else {
         (
             "Axle read",
-            "Axle reads pull requests, checks, statuses, releases and deployments",
+            "Axle reads pull requests, contents, commit statuses and deployments",
         )
     };
     let mut params: Vec<(&str, &str)> = vec![
@@ -65,15 +66,7 @@ pub fn token_template_url(
     if let Some(org) = org.map(str::trim).filter(|o| !o.is_empty()) {
         params.push(("target_name", org));
     }
-    let perms = if merge {
-        MERGE_PERMISSIONS
-    } else {
-        READ_PERMISSIONS
-    };
-    params.extend(perms.iter().copied());
-    if merge && workflows {
-        params.push(WORKFLOWS);
-    }
+    params.extend(token_form_permissions(merge, workflows));
     let base = format!(
         "{}/settings/personal-access-tokens/new",
         web_url.trim_end_matches('/')
@@ -266,13 +259,13 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
 }
 
 /// How long `axl github token` waits for the server's check: the server reads
-/// `CHECK_CONCURRENCY` repositories at a time, each with up to six sequential requests of up
+/// `CHECK_CONCURRENCY` repositories at a time, each with up to five sequential requests of up
 /// to `REQUEST_TIMEOUT`, plus a minute of margin; at least the client's usual minute, at most
 /// half an hour.
 pub(crate) fn token_check_wait(repos: usize) -> std::time::Duration {
     use crate::delivery::github::client::REQUEST_TIMEOUT;
     use crate::service::forge_credentials::CHECK_CONCURRENCY;
-    const PROBES_PER_REPO: u32 = 6;
+    const PROBES_PER_REPO: u32 = 5;
     const MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
     const CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
     let batches = u32::try_from(repos.div_ceil(CHECK_CONCURRENCY)).unwrap_or(u32::MAX);
@@ -290,12 +283,12 @@ mod tests {
 
     #[test]
     fn token_check_wait_grows_with_the_repos() {
-        // No repos, or one batch: the usual minute is enough (2 min 60 s at worst).
+        // No repos, or one batch: the usual minute is enough (100 s plus 60 s at worst).
         assert_eq!(token_check_wait(0), Duration::from_secs(60));
-        assert_eq!(token_check_wait(4), Duration::from_secs(6 * 20 + 60));
-        // Nine slow repos are three batches of four: 3 × 6 × 20 s, plus the margin, which
+        assert_eq!(token_check_wait(4), Duration::from_secs(5 * 20 + 60));
+        // Nine slow repos are three batches of four: 3 × 5 × 20 s, plus the margin, which
         // the old fixed minute cut short.
-        assert_eq!(token_check_wait(9), Duration::from_secs(3 * 6 * 20 + 60));
+        assert_eq!(token_check_wait(9), Duration::from_secs(3 * 5 * 20 + 60));
         // Bounded.
         assert_eq!(token_check_wait(10_000), Duration::from_secs(30 * 60));
     }
