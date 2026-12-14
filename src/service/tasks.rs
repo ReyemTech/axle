@@ -659,6 +659,18 @@ const DEFAULT_WAKE_MAX_DEPTH: u32 = 2;
 /// The thread note when the human declines a request without a note.
 const DECLINED_NOTE: &str = "The human declined this request.";
 
+/// The statuses a release decided on `observed` may start from: only the observed one when
+/// it is allowed, so a task that moved after the lifecycle policy looked at it is refused
+/// by the guarded transition (the decision lost the race); `allowed` otherwise, so the
+/// transition reports why it cannot apply.
+fn decided_from(observed: TaskStatus, allowed: &[TaskStatus]) -> Vec<TaskStatus> {
+    if allowed.contains(&observed) {
+        vec![observed]
+    } else {
+        allowed.to_vec()
+    }
+}
+
 /// A guarded write that agents retry only when a re-read says the guard should now pass.
 const MAX_GUARD_RETRIES: usize = 3;
 
@@ -2077,16 +2089,20 @@ impl TaskService {
         {
             return Err(TaskError::ReleaseRefused);
         }
+        let from = decided_from(
+            current.status,
+            &[
+                TaskStatus::Planning,
+                TaskStatus::Claimed,
+                TaskStatus::Blocked,
+                TaskStatus::Review,
+            ],
+        );
         let task = self
             .owner_transition(
                 caller,
                 id,
-                &[
-                    TaskStatus::Planning,
-                    TaskStatus::Claimed,
-                    TaskStatus::Blocked,
-                    TaskStatus::Review,
-                ],
+                &from,
                 TaskStatus::Open,
                 Some(TaskStatus::Open),
                 LeaseUpdate::Clear,
@@ -3316,18 +3332,22 @@ impl TaskService {
         {
             return Err(TaskError::ReleaseRefused);
         }
+        let from = decided_from(
+            current.status,
+            &[
+                TaskStatus::Planning,
+                TaskStatus::Claimed,
+                TaskStatus::Blocked,
+                TaskStatus::Review,
+                TaskStatus::Delivering,
+            ],
+        );
         let task = self
             .unowned_transition(
                 id,
                 Actor::Human,
                 None,
-                &[
-                    TaskStatus::Planning,
-                    TaskStatus::Claimed,
-                    TaskStatus::Blocked,
-                    TaskStatus::Review,
-                    TaskStatus::Delivering,
-                ],
+                &from,
                 TaskStatus::Open,
                 true,
                 TaskEventKind::ForceReleased,
