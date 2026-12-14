@@ -342,12 +342,13 @@ store_matrix!(reconcile_skips_repos_no_installation_sees, |store: Arc<
     project(&store, "acme/cli", true, true).await;
     app_lists(&store, &[("acme/web", 1), ("acme/api", 2)], T0).await;
     app_lists(&store, &[("acme/web", 1)], T0 + Duration::minutes(1)).await;
-    let paths: Vec<String> = axle::delivery::engine::queue::qualifying_repos(&*store, "github.com")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.path)
-        .collect();
+    let paths: Vec<String> =
+        axle::delivery::engine::queue::qualifying_repos(&*store, "github.com", T0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
     assert_eq!(paths, vec!["acme/cli".to_string(), "acme/web".to_string()]);
     // Listed again: read again.
     app_lists(
@@ -2026,15 +2027,61 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
         .await
         .unwrap();
 
-    let paths: Vec<String> = axle::delivery::engine::queue::qualifying_repos(&*store, "github.com")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.path)
-        .collect();
+    let paths: Vec<String> =
+        axle::delivery::engine::queue::qualifying_repos(&*store, "github.com", T0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
     assert_eq!(
         paths,
         vec!["acme/web".to_string(), "hivepipe/saas".to_string()]
+    );
+
+    // A done task's late link in yet another repository is followed while it settles.
+    store
+        .upsert_project("github.com/hivepipe/site", "site", T0)
+        .await
+        .unwrap();
+    let done = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "done".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, done.id).await.unwrap();
+    tasks
+        .complete(&owner, done.id, Default::default())
+        .await
+        .unwrap();
+    delivery
+        .link_pr(
+            Caller::Human,
+            done.id,
+            "https://github.com/hivepipe/site/pull/2",
+        )
+        .await
+        .unwrap();
+    let paths: Vec<String> =
+        axle::delivery::engine::queue::qualifying_repos(&*store, "github.com", T0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "acme/web".to_string(),
+            "hivepipe/saas".to_string(),
+            "hivepipe/site".to_string()
+        ]
     );
 
     let f = fx(store.clone());

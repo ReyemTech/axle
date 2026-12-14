@@ -302,9 +302,13 @@ fn queue_view(rows: Vec<EngineWork>, now: OffsetDateTime) -> QueueView {
     }
 }
 
-async fn repos_view(store: &dyn Store, host: &str) -> crate::store::StoreResult<Vec<RepoRow>> {
+async fn repos_view(
+    store: &dyn Store,
+    host: &str,
+    now: time::OffsetDateTime,
+) -> crate::store::StoreResult<Vec<RepoRow>> {
     type Key = (String, String, String);
-    let qualifying = qualifying_repos(store, host).await?;
+    let qualifying = qualifying_repos(store, host, now).await?;
     let latest = store.latest_engine_observations().await?;
     let counts = store.engine_snapshot_counts().await?;
     // Keyed by path first, so the rows come out ordered by path.
@@ -421,7 +425,10 @@ pub async fn health(
         store.list_engine_work(ENGINE_QUEUE_LIMIT).await,
     )
     .map(|rows| queue_view(rows, now));
-    let repos = logged("could not read the repos", repos_view(store, &host).await);
+    let repos = logged(
+        "could not read the repos",
+        repos_view(store, &host, now).await,
+    );
     let failures = logged(
         "could not read the observe log",
         failures_view(store, now - window.duration()).await,

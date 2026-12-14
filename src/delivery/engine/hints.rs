@@ -38,7 +38,7 @@ pub async fn enqueue_hints(
     hints: &[WebhookHint],
     now: OffsetDateTime,
 ) -> StoreResult<HintReport> {
-    let tracked = qualifying_repos(store, &repo.host)
+    let tracked = qualifying_repos(store, &repo.host, now)
         .await?
         .iter()
         .any(|r| r.forge == repo.forge && r.path.eq_ignore_ascii_case(&repo.path));

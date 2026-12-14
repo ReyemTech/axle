@@ -3582,6 +3582,27 @@ store_matrix!(
     }
 );
 
+// A repo whose only project has a key with more path (a monorepo folder) is registered.
+store_matrix!(link_adds_monorepo_folder_project, |store: Arc<
+    dyn Store,
+>| async move {
+    let dx = Dx::new(store).await;
+    let web = dx.registered("acme/mono/web").await;
+    let task = dx.fx.claimed("work", None).await;
+    dx.svc
+        .link_pr(
+            Caller::Agent(&dx.fx.owner),
+            task.id,
+            "https://github.com/acme/mono/pull/8",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dx.fx.store.task_projects(task.id).await.unwrap(),
+        vec![web.id]
+    );
+});
+
 // A repo no project has is refused with its own message, and nothing is written.
 store_matrix!(link_unregistered_repo, |store: Arc<dyn Store>| async move {
     let dx = Dx::new(store).await;

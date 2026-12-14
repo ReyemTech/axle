@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use time::OffsetDateTime;
 
+use super::compare::SETTLED_FOLLOW;
 use super::forge::ObserveError;
 use super::model::{ForgeKind, ForgeRepo};
 use crate::delivery::links::RepoRef;
@@ -65,9 +66,14 @@ pub fn work_target(work: &EngineWork) -> Option<(ForgeRepo, Option<i64>)> {
 /// (the old poller's filter), deduped. A project whose repository no GitHub App
 /// installation can see any more (every link gone, `Project::no_longer_visible`) is skipped;
 /// the projects are read only when some delivery qualifies. Also the repository of every
-/// in-flight task's linked PR (its project qualifies), so a PR linked from another
-/// project's repository is read even when that project has no stages of its own.
-pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<ForgeRepo>> {
+/// linked PR the engine follows (in flight, or settled within `SETTLED_FOLLOW` of `now`,
+/// such as a late link on a done task), so a PR linked from another project's repository is
+/// read even when that project has no stages of its own.
+pub async fn qualifying_repos(
+    store: &dyn Store,
+    host: &str,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<ForgeRepo>> {
     let mut candidates = Vec::new();
     for d in store.list_project_delivery().await? {
         if d.stages.is_empty() || !d.github_enabled {
@@ -81,12 +87,15 @@ pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<
     let mut linked = Vec::new();
     if !candidates.is_empty() {
         let own: HashSet<String> = candidates.iter().map(|(_, r)| r.clone()).collect();
-        for f in store.delivery_in_flight().await? {
+        let mut followed = store.delivery_in_flight().await?;
+        followed.extend(store.delivery_settled(now - SETTLED_FOLLOW).await?);
+        for f in followed {
             if f.pr.number.is_none() {
                 continue;
             }
             if let Some(repo) = RepoRef::parse(&f.pr.repo)
                 && !own.contains(&repo.to_string())
+                && !linked.iter().any(|(_, r)| *r == repo.to_string())
             {
                 linked.push((f.pr.project_id, repo.to_string()));
             }
@@ -124,7 +133,7 @@ pub async fn enqueue_reconcile(
     host: &str,
     now: OffsetDateTime,
 ) -> StoreResult<usize> {
-    let repos = qualifying_repos(store, host).await?;
+    let repos = qualifying_repos(store, host, now).await?;
     for repo in &repos {
         let key: PrKey = repo.key(REPO_WORK);
         store

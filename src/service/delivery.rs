@@ -436,11 +436,23 @@ impl DeliveryService {
                 return Ok(p.id);
             }
         }
-        match self
+        // The repository's own key first, else a project whose key has more path
+        // (`github.com/acme/mono/web` for `acme/mono`), the oldest of them.
+        let registered = match self
             .store
             .get_project_by_key(&format!("github.com/{repo}"))
             .await?
         {
+            Some(p) => Some(p),
+            None => self
+                .store
+                .list_projects()
+                .await?
+                .into_iter()
+                .filter(|p| holds(p))
+                .min_by_key(|p| (p.created_at, p.id)),
+        };
+        match registered {
             Some(p) => Ok(p.id),
             None => Err(DeliveryError::BadPrUrl(format!(
                 "github.com/{repo} isn't an Axle project yet: register it (Projects in the UI, \

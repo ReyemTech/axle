@@ -56,8 +56,8 @@ registered Axle project is linked too, and that project is added to the task (to
 top-level task, for a subtask) as taking part, with a `projects_added` event and a note in
 the thread; the PR is listed under that project, while the task's own project keeps
 deciding its delivery settings. The delivery engine also reads the repository of every
-in-flight task's linked PR, so such a PR is followed even when its project has no stages of
-its own. A repository no project has is refused: register it first (Projects in the UI,
+linked PR it follows (in flight, or settled in the last 30 minutes), so such a PR is
+followed even when its project has no stages of its own. A repository no project has is refused: register it first (Projects in the UI,
 or the GitHub App sync).
 
 The owner or creator may report a PR in any status except `cancelled`. A `done` task takes a
