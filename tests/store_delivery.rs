@@ -3772,6 +3772,34 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
         "its repository is read past the settled window"
     );
 
+    // A release or deploy naming the late link's merge commit finds the done task.
+    store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number: 7,
+                state: axle::domain::PrState::Merged,
+                title: "late".into(),
+                head_ref: "feat/late".into(),
+                head_sha: "h7".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(T2),
+                merge_commit_sha: Some("abcdef1234".into()),
+                mergeable: None,
+            },
+            T2,
+        )
+        .await
+        .unwrap()
+        .expect("the late link's row");
+    assert_eq!(
+        store
+            .tasks_by_merge_sha(fx.project.id, "abcdef1")
+            .await
+            .unwrap(),
+        vec![task.id]
+    );
     let merged = fx
         .advance(task.id, DeliveryStage::Merged, T2)
         .await

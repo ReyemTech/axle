@@ -512,7 +512,8 @@ pub trait Store: Send + Sync {
         limit: u32,
     ) -> StoreResult<Vec<DeliveryVersion>>;
     /// The project's tasks that are not `done` / `cancelled` whose PR's `merge_commit_sha`
-    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id.
+    /// starts with `sha_prefix` (lowercase hex, 7 to 40), by task id; also a `done` task
+    /// whose matching PR is a late link (`late_link`).
     async fn tasks_by_merge_sha(
         &self,
         project: ProjectId,
