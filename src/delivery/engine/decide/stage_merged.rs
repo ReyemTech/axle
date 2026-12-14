@@ -355,6 +355,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_later_merge_in_another_repo_is_not_the_landing() {
+        // acme/api#9 merged after acme/web#7: Merged records web#7's own commit, since a
+        // commit of acme/api is in no release of acme/web.
+        let mut web = merged(7, "feat", "main");
+        web.change.merged_at = Some(time::macros::datetime!(2026-12-08 10:00 UTC));
+        let mut api = merged(9, "feat", "main");
+        api.repo.path = "acme/api".into();
+        api.change.merged_at = Some(time::macros::datetime!(2026-12-08 11:00 UTC));
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                snapshot: Some(web.clone()),
+                marks: vec![],
+                parents: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 9,
+                snapshot: Some(api),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Delivering)
+        };
+        let Decision::Act(a) = rule(&web, &c) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::AdvanceMerged {
+                sha: Some("m00000007".into())
+            }
+        );
+    }
+
     mod landing {
         use time::OffsetDateTime;
         use time::macros::datetime;

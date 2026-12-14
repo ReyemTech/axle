@@ -568,6 +568,23 @@ impl Observer {
                             Err(e) => return Err(ItemError::Observe(e)),
                         }
                     }
+                    // Tasks whose followed PRs span repositories: their Merged stage's
+                    // commit is in one of them only.
+                    let mut repos_of: std::collections::HashMap<crate::domain::TaskId, String> =
+                        std::collections::HashMap::new();
+                    let mut multi: HashSet<crate::domain::TaskId> = HashSet::new();
+                    for f in &linked {
+                        let r = norm(&f.pr.repo);
+                        match repos_of.get(&f.task.id) {
+                            Some(seen) if *seen != r => {
+                                multi.insert(f.task.id);
+                            }
+                            Some(_) => {}
+                            None => {
+                                repos_of.insert(f.task.id, r);
+                            }
+                        }
+                    }
                     let linked: Vec<&InFlight> = linked
                         .iter()
                         .filter(|f| norm(&f.pr.repo) == repo_norm)
@@ -614,7 +631,7 @@ impl Observer {
                     let before: Vec<Option<DeliveryView>> =
                         snaps.iter().map(|s| s.delivery.clone()).collect();
                     let mut refreshed = self
-                        .refresh_delivery(&repo, &linked, &mut snaps, &stored)
+                        .refresh_delivery(&repo, &linked, &multi, &mut snaps, &stored)
                         .await;
                     self.extend(&mut refreshed).await;
                     let changed = snaps
@@ -802,10 +819,13 @@ impl Observer {
     /// logged and its error class recorded on the PR's view (`releases_error`,
     /// `deployments_error`), with whatever that source read before the failure; the other
     /// source and the other PRs carry on. A failed list read is not repeated for later PRs.
+    /// A task in `multi` (its PRs span repositories) is judged per PR, not by the commit its
+    /// Merged stage recorded.
     async fn refresh_delivery(
         &self,
         repo: &super::model::ForgeRepo,
         linked: &[&InFlight],
+        multi: &HashSet<crate::domain::TaskId>,
         snaps: &mut [PrSnapshot],
         stored: &[StoredSnapshot],
     ) -> Vec<PrSnapshot> {
@@ -905,8 +925,14 @@ impl Observer {
                     .and_then(|g| g.pr.stacked_on.map(|(_, p)| p))
             };
             let landed = landing_commit(&snap, &parent_chain(&snap, &candidates, &recorded));
+            // A task with PRs in several repositories recorded one repository's commit at
+            // Merged: each PR is judged by where its own work landed.
+            let stage_sha = f
+                .merged_sha
+                .as_deref()
+                .filter(|_| !multi.contains(&f.task.id));
             let Some((merge_sha, merged_at)) =
-                containment_commit(f.merged_sha.as_deref(), landed, snap.change.merged_at)
+                containment_commit(stage_sha, landed, snap.change.merged_at)
             else {
                 continue;
             };
