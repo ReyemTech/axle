@@ -71,7 +71,9 @@ impl LinkedRepoRow {
         let at_last = self.stage.is_some_and(|s| s >= last);
         let open = !matches!(self.status, TaskStatus::Done | TaskStatus::Cancelled);
         let own_at_last = self.own.is_some_and(|s| s >= last);
-        let in_flight = (open && !at_last) || (self.late && !own_at_last);
+        // `delivery_rows(None)` keeps an active task at any stage (a task can reach its
+        // project's last stage on linking, while its PR still needs CI and reviews read).
+        let in_flight = open || (self.late && !own_at_last);
         let settled = self.status != TaskStatus::Cancelled
             && self.updated_at >= since
             && (at_last || self.status == TaskStatus::Done);

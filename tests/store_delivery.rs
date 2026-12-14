@@ -1774,6 +1774,51 @@ store_matrix_raw!(
 
 // A done parent that inherited a stage past its project's last one from a child in another
 // project still follows a late link of its own: its own PR has not merged.
+// An active task already at its project's last stage stays followed, as
+// `delivery_in_flight` keeps it, past the settled window: its PR's repository (here another
+// project's) is still read for CI and reviews.
+store_matrix!(active_task_at_last_stage_stays_followed, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[InPr]).await;
+    let other = fx
+        .store
+        .upsert_project("github.com/reyemtech/other", "other", T0)
+        .await
+        .unwrap();
+    let task = fx.claimed("work", None).await;
+    let mut req = fx.link_req(task.id, 70);
+    req.pr.repo = "reyemtech/other".into();
+    req.pr.url = "https://github.com/reyemtech/other/pull/70".into();
+    req.pr.project_id = Some(other.id);
+    assert!(matches!(
+        store.link_pr(&req).await.unwrap(),
+        LinkOutcome::Linked { .. }
+    ));
+    let t = fx.get(task.id).await;
+    assert_eq!(t.status, TaskStatus::Claimed);
+    assert_eq!(t.delivery_stage, Some(InPr), "at its last stage at once");
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.task.id == task.id),
+        "the active task is in flight"
+    );
+    assert!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap()
+            .contains(&(other.id, "reyemtech/other".to_string())),
+        "its PR's repository stays followed past the settled window"
+    );
+});
+
 store_matrix_raw!(
     late_link_followed_past_inherited_stage,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {
