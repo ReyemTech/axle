@@ -87,6 +87,51 @@
       </tbody>
   {% endcall %}
   <p class="muted">A merge is followed up when a revert or a fix-forward (a <code>fix</code> PR that touches the same files) merged within {{ f.window_days }} days after it; each merge counts once. Merges from the last {{ f.window_days }} days are provisional: they can still be followed up.</p>
+  {% call layout::table("Time waiting for you", "owner-waits") %}
+      <thead>
+        <tr>
+          <th scope="col">Waiting for</th>
+          <th scope="col" class="num">p50, last {{ report.days }} days</th>
+          <th scope="col" class="num">p90, last {{ report.days }} days</th>
+          <th scope="col" class="num">Samples</th>
+          <th scope="col" class="num">p50, previous {{ report.days }} days</th>
+          <th scope="col" class="num">p90, previous {{ report.days }} days</th>
+          <th scope="col" class="num">Samples</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for w in report.delivery.owner_waits %}
+        <tr data-wait="{{ w.kind.as_str() }}">
+          <th scope="row">{{ w.label }}</th>
+          <td class="num">{{ self.wait(w.current.p50_seconds) }}</td>
+          <td class="num">{{ self.wait(w.current.p90_seconds) }}</td>
+          <td class="num">{{ w.current.samples }}</td>
+          <td class="num">{{ self.wait(w.previous.p50_seconds) }}</td>
+          <td class="num">{{ self.wait(w.previous.p90_seconds) }}</td>
+          <td class="num">{{ w.previous.samples }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% call layout::table("Time waiting for you (p50), last 12 weeks", "owner-wait-weeks", true) %}
+      <thead>
+        <tr>
+          <th scope="col">Week of</th>
+          {% if let Some(first) = report.delivery.owner_waits.first() %}
+          {% for wk in first.weeks %}<th scope="col" class="num">{{ wk.start_label() }}</th>{% endfor %}
+          {% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for w in report.delivery.owner_waits %}
+        <tr>
+          <th scope="row">{{ w.label }}</th>
+          {% for wk in w.weeks %}<td class="num">{{ self.wait(wk.p50_seconds) }} <span class="muted">({{ wk.samples }})</span></td>{% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  <p class="muted">Each wait is dated by when you answered it, and the number in brackets is its sample count. <strong>Ready to merge</strong> runs from the start of the last unbroken stretch in which the board showed the PR stack Ready to merge until it merged: a push, red CI or any other blocker starts the stretch again, and PRs Axle auto-merged are left out. <strong>Plan approval</strong> runs from a plan's submission until you approved it or asked for changes. <strong>Blocked on you</strong> runs from a block waiting on you until it was unblocked or its wait changed.</p>
 </section>
 <section aria-labelledby="metrics-stages">
   <div class="section-head">

@@ -116,7 +116,7 @@ async fn project_of(
 }
 
 /// Who merged the PR by Axle's records (`store::axle_merged_by`).
-async fn axle_kind(
+pub(super) async fn axle_kind(
     c: &mut SqliteConnection,
     in_scope: &str,
     repo: &str,

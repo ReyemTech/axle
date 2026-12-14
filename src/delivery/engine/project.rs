@@ -569,7 +569,23 @@ impl Projector {
     ///   list (`files_listed`) and the reservations at this head were recorded from a
     ///   stand-in (the query's first page, kept when the files read failed). A listed list
     ///   is applied once at its head, however incomplete (an oversized PR) it is.
+    ///
+    /// Once the rows are written, the task's wait on the owner's merge follows the stack
+    /// as the board badge judges it (`super::waits::track`).
     pub async fn project(
+        &self,
+        snap: &PrSnapshot,
+        previous: Option<&PrSnapshot>,
+    ) -> Result<Option<Task>, DeliveryError> {
+        let task = self.project_rows(snap, previous).await?;
+        if let Some(task) = &task {
+            super::waits::track(&**self.delivery.store(), task, snap).await?;
+        }
+        Ok(task)
+    }
+
+    /// `project` without the wait step.
+    async fn project_rows(
         &self,
         snap: &PrSnapshot,
         previous: Option<&PrSnapshot>,

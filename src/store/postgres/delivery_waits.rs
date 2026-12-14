@@ -1,0 +1,215 @@
+//! Delivery waits on Postgres (see `store::delivery_waits`). Each step is a guarded
+//! statement: an episode opens only when none is open (the partial unique index), and only
+//! the open one is ended, so two writers racing on one task leave one episode.
+
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::delivery::followups::MergedByKind;
+use crate::domain::{TaskEvent, TaskId};
+use crate::store::{
+    DeliveryWait, DeliveryWaitFilter, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
+    StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, follows_event,
+    merge_outcome, ready_step, task_wait_changes,
+};
+
+use super::PostgresStore;
+use super::common::begin;
+
+fn kind_of(s: &str) -> StoreResult<WaitKind> {
+    WaitKind::parse(s).ok_or_else(|| StoreError::Corrupt(format!("delivery wait kind {s}")))
+}
+
+fn wait_from(row: &PgRow) -> StoreResult<DeliveryWait> {
+    let outcome: Option<&str> = row.try_get("outcome")?;
+    Ok(DeliveryWait {
+        task_id: TaskId::from(row.try_get::<Uuid, _>("task_id")?),
+        kind: kind_of(row.try_get("kind")?)?,
+        started_at: row.try_get("started_at")?,
+        ended_at: row.try_get("ended_at")?,
+        outcome: outcome
+            .map(|o| {
+                WaitOutcome::parse(o)
+                    .ok_or_else(|| StoreError::Corrupt(format!("delivery wait outcome {o}")))
+            })
+            .transpose()?,
+        repo: row.try_get("repo")?,
+        number: row.try_get("number")?,
+    })
+}
+
+/// Opens a `kind` episode of `task` at `at`, unless one is open.
+async fn open(
+    c: &mut PgConnection,
+    task: TaskId,
+    kind: WaitKind,
+    at: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO delivery_waits (id, task_id, kind, started_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(task.as_uuid())
+    .bind(kind.as_str())
+    .bind(at)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Ends `task`'s open `kind` episode at `at` (never before it started).
+async fn close(
+    c: &mut PgConnection,
+    task: TaskId,
+    kind: WaitKind,
+    at: OffsetDateTime,
+    outcome: WaitOutcome,
+    pr: Option<(&str, i64)>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE delivery_waits
+            SET ended_at = GREATEST(started_at, $3), outcome = $4, repo = $5, number = $6
+          WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2
+            AND ended_at IS NULL",
+    )
+    .bind(task.as_uuid())
+    .bind(kind.as_str())
+    .bind(at)
+    .bind(outcome.as_str())
+    .bind(pr.map(|p| p.0))
+    .bind(pr.map(|p| p.1))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Opens or closes `event`'s task's plan and blocked episodes from the task row as the
+/// event leaves it (`store::delivery_waits::task_wait_changes`). Runs in the event's
+/// transaction, after the row was written.
+pub(super) async fn follow_task_event(c: &mut PgConnection, event: &TaskEvent) -> StoreResult<()> {
+    if !follows_event(event.kind) {
+        return Ok(());
+    }
+    let task = event.task_id;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT status, plan_state, waiting_kind FROM tasks
+          WHERE scope_id = axl_current_scope() AND id = $1",
+    )
+    .bind(task.as_uuid())
+    .fetch_optional(&mut *c)
+    .await?;
+    let open_kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM delivery_waits
+          WHERE scope_id = axl_current_scope() AND task_id = $1 AND ended_at IS NULL
+            AND kind IN ('plan_approval', 'blocked_on_you')",
+    )
+    .bind(task.as_uuid())
+    .fetch_all(&mut *c)
+    .await?;
+    let open_kinds = open_kinds
+        .iter()
+        .map(|k| kind_of(k))
+        .collect::<StoreResult<Vec<_>>>()?;
+    let state = row.as_ref().map(|(s, p, w)| TaskWaitState {
+        status: s,
+        plan_state: p,
+        waiting_kind: w.as_deref(),
+    });
+    for change in task_wait_changes(state, &open_kinds) {
+        match change {
+            WaitChange::Open(kind) => open(c, task, kind, event.at).await?,
+            WaitChange::Close(kind, outcome) => {
+                close(c, task, kind, event.at, outcome, None).await?
+            }
+        }
+    }
+    Ok(())
+}
+
+impl PostgresStore {
+    pub(super) async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let kind = WaitKind::ReadyToMerge;
+        let (open_at, last): (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT MAX(started_at) FILTER (WHERE ended_at IS NULL),
+                    MAX(COALESCE(ended_at, started_at))
+               FROM delivery_waits
+              WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = $2",
+        )
+        .bind(w.task.as_uuid())
+        .bind(kind.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        match ready_step(open_at, last, w) {
+            ReadyStep::Nothing => return Ok(false),
+            ReadyStep::Open => open(&mut tx, w.task, kind, w.at).await?,
+            ReadyStep::Close {
+                at,
+                outcome,
+                merged,
+            } => {
+                let (outcome, pr) = match w.seen {
+                    ReadySeen::Merged { repo, number } if merged => {
+                        let by = super::delivery_merges::axle_kind(&mut tx, repo, number).await?;
+                        (
+                            merge_outcome(by == MergedByKind::Auto),
+                            Some((repo, number)),
+                        )
+                    }
+                    _ => (outcome, None),
+                };
+                close(&mut tx, w.task, kind, at, outcome, pr).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub(super) async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
+        let rows = sqlx::query(
+            "SELECT task_id, kind, started_at, ended_at, outcome, repo, number
+               FROM delivery_waits WHERE scope_id = axl_current_scope() AND task_id = $1
+              ORDER BY started_at, kind, id",
+        )
+        .bind(task.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(wait_from).collect()
+    }
+
+    pub(super) async fn delivery_wait_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<WaitSample>> {
+        let rows: Vec<(String, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
+            "SELECT w.kind, w.started_at, w.ended_at
+               FROM delivery_waits w
+               JOIN tasks t ON t.scope_id = w.scope_id AND t.id = w.task_id
+              WHERE w.scope_id = axl_current_scope() AND w.outcome = 'answered'
+                AND w.ended_at >= $1 AND w.ended_at < $2
+                AND ($3::uuid IS NULL OR EXISTS (
+                     SELECT 1 FROM projects p
+                      WHERE p.scope_id = axl_current_scope()
+                        AND (p.id = $3::uuid OR p.merged_into = $3::uuid)
+                        AND p.id = t.project_id))
+              ORDER BY w.ended_at, w.kind",
+        )
+        .bind(filter.since)
+        .bind(filter.until)
+        .bind(filter.project.map(|p| p.as_uuid()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(k, s, e)| {
+                Ok(WaitSample {
+                    kind: kind_of(&k)?,
+                    started_at: s,
+                    ended_at: e,
+                })
+            })
+            .collect()
+    }
+}

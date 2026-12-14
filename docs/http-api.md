@@ -1208,3 +1208,9 @@ projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
   (`null` without a comparable previous rate) and `weeks` (the last 12, oldest
   first). Each period has `start`, `end`, `merges`, `followed_up`, `reverted`,
   `fixed_forward`, `rate_per_1000` (`null` without merges) and `provisional`.
+- `delivery.owner_waits`, time waiting for the owner
+  ([definitions](process-metrics.md#time-waiting-for-you)): one entry per
+  `kind` (`ready_to_merge`, `plan_approval`, `blocked_on_you`, in that order),
+  each with `current`, `previous` (the period before) and `weeks` (the last 12,
+  oldest first). Each has `start`, `end`, `samples`, and `p50_seconds` and
+  `p90_seconds` (nearest rank; `null` without samples).

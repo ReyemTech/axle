@@ -22,6 +22,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod delivery_merges;
+mod delivery_waits;
 mod engine;
 mod events;
 mod forge;
@@ -56,6 +57,7 @@ pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use delivery_merges::*;
+pub use delivery_waits::*;
 pub use engine::*;
 pub use events::*;
 pub use forge::*;
@@ -1932,6 +1934,21 @@ pub trait Store: Send + Sync {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<MergeOutcome>>;
+
+    // ---- delivery waits (see `store::delivery_waits`) ----
+
+    /// Records one ready-to-merge reading of a task's PR stack: Ready opens an episode,
+    /// Not ready or a closed PR ends the open one without a sample, a merge ends it as a
+    /// sample unless Axle's auto-merge merged it. A reading older than the task's latest
+    /// episode change is ignored. Whether anything was written.
+    async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool>;
+    /// One task's wait episodes, oldest first.
+    async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>>;
+    /// The answered episodes that ended in `filter`'s window, oldest end first.
+    async fn delivery_wait_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<WaitSample>>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 

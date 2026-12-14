@@ -112,7 +112,11 @@ async fn project_of(
 }
 
 /// Who merged the PR by Axle's records (`store::axle_merged_by`).
-async fn axle_kind(c: &mut PgConnection, repo: &str, number: i64) -> StoreResult<MergedByKind> {
+pub(super) async fn axle_kind(
+    c: &mut PgConnection,
+    repo: &str,
+    number: i64,
+) -> StoreResult<MergedByKind> {
     let (auto, ui): (bool, bool) = sqlx::query_as(
         "SELECT
              EXISTS (SELECT 1 FROM task_events e

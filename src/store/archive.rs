@@ -396,6 +396,13 @@ pub const TABLES: &[TableSpec] = &[
         order: "repo, number, path", deferred: [], identity: None, columns: [
         "repo" => Text, "number" => Int, "path" => Text, "merged_at" => Ts,
     ]),
+    // Delivery waits: episodes of a task waiting on the owner (ready-to-merge stretches are
+    // observed once and cannot be recomputed).
+    export!("delivery_waits", key: ["id"], order: "started_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "task_id" => Uuid, "kind" => Text, "started_at" => Ts, "ended_at" => Ts,
+        "outcome" => Text, "repo" => Text, "number" => Int,
+    ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [
         "task_id" => Uuid, "stage" => Text, "reached_at" => Ts, "implied" => Bool,

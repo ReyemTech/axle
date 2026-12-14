@@ -1233,3 +1233,88 @@ store_matrix!(projects_the_merge_queue_entry, |store| async move {
     f.projector().project(&later, Some(&s)).await.unwrap();
     assert_eq!(f.pr().await.merge_queue, None);
 });
+
+// The ready-to-merge wait follows the badge's rule over the projected rows: Ready (CI
+// passing, approved, merge state clean, task delivering) opens it, a push breaks it with
+// no sample, and the owner's merge ends the last stretch as a sample.
+store_matrix!(ready_to_merge_wait_follows_projection, |store| async move {
+    use axle::delivery::engine::model::{Access, Person, Review, Verdict};
+    use axle::store::{WaitKind, WaitOutcome};
+    let f = fx(store).await;
+    f.tasks
+        .complete(
+            &f.owner,
+            f.task,
+            axle::service::tasks::Completion {
+                summary: "done".into(),
+                changed_files: vec![],
+                tests: vec![],
+                links: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let status = f.store.get_task(f.task).await.unwrap().unwrap().status;
+    assert_eq!(status, TaskStatus::Delivering);
+    let ready = |head: &str, at: OffsetDateTime| {
+        let mut s = snap(9, head);
+        s.taken_at = at;
+        s.checks.rollup = CheckRollup::Passing;
+        s.checks.items = vec![check("test", CheckState::Passing)];
+        s.reviews.items = vec![Review {
+            reviewer: Person {
+                login: "owner".into(),
+                bot: false,
+            },
+            access: Access::Owner,
+            verdict: Verdict::Approved,
+            head_sha: Some(head.into()),
+            submitted_at: Some(at),
+            comments: Some(0),
+        }];
+        s
+    };
+    let waits = || async {
+        f.store
+            .task_delivery_waits(f.task)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.kind, w.started_at, w.ended_at, w.outcome))
+            .collect::<Vec<_>>()
+    };
+    let p = f.projector();
+    p.project(&ready("aaaa1111", T0), None).await.unwrap();
+    assert_eq!(waits().await, [(WaitKind::ReadyToMerge, T0, None, None)]);
+    // A push: CI starts again on the new head, so the stack is not ready.
+    let t1 = T0 + Duration::minutes(20);
+    let mut pushed = ready("bbbb2222", t1);
+    pushed.checks.rollup = CheckRollup::Pending;
+    pushed.checks.items = vec![check("test", CheckState::Pending)];
+    p.project(&pushed, None).await.unwrap();
+    let t2 = T0 + Duration::minutes(40);
+    p.project(&ready("bbbb2222", t2), None).await.unwrap();
+    let t3 = T0 + Duration::minutes(100);
+    let mut merged = ready("bbbb2222", t3);
+    merged.change.state = CrState::Merged;
+    merged.change.merge_commit_sha = Some("cccc".into());
+    merged.change.merged_at = Some(t3);
+    p.project(&merged, None).await.unwrap();
+    assert_eq!(
+        waits().await,
+        [
+            (
+                WaitKind::ReadyToMerge,
+                T0,
+                Some(t1),
+                Some(WaitOutcome::Broken)
+            ),
+            (
+                WaitKind::ReadyToMerge,
+                t2,
+                Some(t3),
+                Some(WaitOutcome::Answered)
+            ),
+        ]
+    );
+});

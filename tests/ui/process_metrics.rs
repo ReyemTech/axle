@@ -221,3 +221,85 @@ async fn delivery_health_followup_rate() {
     assert!(section.contains("(provisional)"));
     assert!(section.find("Delivery health") < section.find("Cycle time by stage"));
 }
+
+/// Delivery health: `/v1/metrics` carries `delivery.owner_waits` (p50, p90 and samples per
+/// kind, for the period, the one before and 12 weeks) and `/ui/metrics` shows the table
+/// and the weekly strip, with "No samples" where nothing was answered.
+#[tokio::test]
+async fn delivery_health_owner_waits() {
+    use axle::clock::Clock;
+    use axle::store::{ReadySeen, ReadyWaitWrite};
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let now = app.clock.now();
+    let ready = |task, minutes_ago: i64, seen: ReadySeen<'static>| {
+        let store = app.state.store.clone();
+        async move {
+            assert!(
+                store
+                    .record_ready_wait(&ReadyWaitWrite {
+                        task,
+                        at: now - time::Duration::minutes(minutes_ago),
+                        seen,
+                    })
+                    .await
+                    .unwrap()
+            );
+        }
+    };
+    let merged = ReadySeen::Merged {
+        repo: "acme/infra",
+        number: 1,
+    };
+    // This period: waits of 1h, 2h and 10h; the previous period: one of 30 minutes.
+    let days = 24 * 60;
+    for (ago, wait) in [
+        (3 * days, 60),
+        (4 * days, 120),
+        (5 * days, 600),
+        (40 * days, 30),
+    ] {
+        let task = app.task(&alice, "Ready", None).await.id;
+        ready(task, ago + wait, ReadySeen::Ready).await;
+        ready(task, ago, merged).await;
+    }
+    let (_, token) = app.state.auth.create("metrics reader").await.unwrap();
+    let api = app
+        .send(
+            Request::get("/v1/metrics?days=30")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK, "{}", api.body);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    let waits = data["delivery"]["owner_waits"].as_array().unwrap();
+    let kinds: Vec<&str> = waits.iter().map(|w| w["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["ready_to_merge", "plan_approval", "blocked_on_you"]);
+    let r = &waits[0];
+    assert_eq!(r["current"]["samples"], 3);
+    assert_eq!(r["current"]["p50_seconds"], 7200);
+    assert_eq!(r["current"]["p90_seconds"], 36000);
+    assert_eq!(r["previous"]["samples"], 1);
+    assert_eq!(r["previous"]["p50_seconds"], 1800);
+    assert_eq!(r["weeks"].as_array().unwrap().len(), 12);
+    assert_eq!(r["weeks"][11]["samples"], 3);
+    assert_eq!(waits[1]["current"]["samples"], 0);
+    assert!(waits[1]["current"]["p50_seconds"].is_null());
+
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK);
+    let section = &ui.body[ui.body.find("Delivery health").unwrap()..];
+    let table = &section[section.find("data-wait=\"ready_to_merge\"").unwrap()..];
+    let row = &table[..table.find("</tr>").unwrap()];
+    for cell in ["Ready to merge", "2h 0m", "10h 0m", ">3<", "30m 0s", ">1<"] {
+        assert!(row.contains(cell), "missing {cell} in {row}");
+    }
+    assert!(section.contains("Plan approval"));
+    assert!(section.contains("Blocked on you"));
+    assert!(section.contains("No samples"));
+    assert!(section.contains("Time waiting for you (p50), last 12 weeks"));
+    assert!(section.find("owner-waits") < section.find("Cycle time by stage"));
+}
