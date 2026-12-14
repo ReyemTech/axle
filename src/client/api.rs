@@ -279,6 +279,18 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed whoami reply".into()))
     }
 
+    /// Effective settings for the selected scope or project.
+    pub async fn settings(&self, token: &str, project: Option<&str>) -> Result<Value, ClientError> {
+        let mut url = self.url("/v1/settings");
+        if let Some(project) = project {
+            url = url::form_urlencoded::Serializer::new(format!("{url}?"))
+                .append_pair("project", project)
+                .finish();
+        }
+        let res = self.send(self.client.get(url).bearer_auth(token)).await?;
+        ok_body(res).await
+    }
+
     /// One of this token's sessions: its wake channel and turn state. The session goes in
     /// the `X-Axl-Session` header, never in the URL; a server from before the header says
     /// so ([`crate::bridge::receiver::SERVER_LACKS_SESSION_HEADER`]).

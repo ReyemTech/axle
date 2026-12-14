@@ -6,7 +6,7 @@
 .SH NAME
 axl\-install \- Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
 .SH SYNOPSIS
-\fBaxl install\fR [\fB\-\-server\fR \fIURL\fR] [\fB\-\-code\fR \fICODE\fR] [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-local\fR] [\fB\-\-dry\-run\fR] [\fB\-\-yes\fR] [\fB\-\-force\fR] [\fB\-\-port\fR \fIPORT\fR] [\fB\-\-host\fR \fINAME\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR] [\fB\-\-codex\-remote\-control\fR] [\fB\-\-refresh\fR]
+\fBaxl install\fR [\fB\-\-server\fR \fIURL\fR] [\fB\-\-code\fR \fICODE\fR] [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-local\fR] [\fB\-\-dry\-run\fR] [\fB\-\-yes\fR] [\fB\-\-force\fR] [\fB\-\-port\fR \fIPORT\fR] [\fB\-\-host\fR \fINAME\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR] [\fB\-\-codex\-remote\-control\fR] [\fB\-\-codex\-launcher\fR] [\fB\-\-refresh\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -88,6 +88,9 @@ Only set up the Claude Code statusline reader (opt\-in): Claude Code\*(Aqs statu
 .TP
 \fB\-\-codex\-remote\-control\fR
 Turn on remote control for Codex\*(Aqs app\-server daemon without asking (`codex app\-server daemon enable\-remote\-control`), so Axle can wake idle Codex sessions. `axl uninstall` turns it off again
+.TP
+\fB\-\-codex\-launcher\fR
+Add a `cx` shell function that starts Codex with Axle\*(Aqs opening prompt
 .TP
 \fB\-\-refresh\fR
 Only re\-apply this axl\*(Aqs config to the harnesses `axl install` already set up (as recorded in ~/.axl/install\-manifest.json). Never logs in, never starts a local server, never asks; does nothing when nothing is installed. `axl upgrade` runs it

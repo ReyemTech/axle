@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use axle::client::AxlDir;
-use axle::install::codex::{delegation_hooks, multi_agent_status, plan_install, plan_uninstall};
+use axle::install::codex::{
+    delegation_hooks, multi_agent_status, plan_install, plan_launcher, plan_uninstall,
+};
 use axle::install::{EditError, Manifest, Plan, apply, render_diff};
 use time::macros::datetime;
 
@@ -746,4 +748,42 @@ fn handwritten_harness_flag_hook_adopted_without_duplicate() {
         "{again}"
     );
     assert_eq!(again, after);
+}
+
+#[test]
+fn codex_launcher_profile_is_backed_up_recorded_and_restored() {
+    let home = Temp::new();
+    let manifest_dir = AxlDir::new(home.path());
+    let mut manifest = Manifest::default();
+    let (initial, _) = plan_launcher(home.path(), Path::new(AXL), &manifest).unwrap();
+    assert_eq!(initial.edits.len(), 1);
+    let profile = initial.edits[0].path.clone();
+    // Another axle block in the profile is neither replaced nor removed.
+    let original = "# my shell setup\n# >>> axle >>>\nexport KEEP=1\n# <<< axle <<<\n";
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::fs::write(&profile, original).unwrap();
+    // Re-plan with the file present, as install does when it encounters an existing profile.
+    let (plan, entries) = plan_launcher(home.path(), Path::new(AXL), &manifest).unwrap();
+    assert!(entries.iter().any(|e| e.key == "codex-launcher"));
+    let profile = &plan.edits[0].path;
+    apply(&plan, datetime!(2026-12-13 10:11:12 UTC)).unwrap();
+    let changed = std::fs::read_to_string(profile).unwrap();
+    assert!(changed.contains("axl codex"), "{changed}");
+    assert!(changed.starts_with(original), "{changed}");
+    assert!(
+        changed.contains("# >>> axle codex launcher >>>"),
+        "{changed}"
+    );
+    let backup = profile.with_file_name(format!(
+        "{}.axl-backup-20261213T101112Z",
+        profile.file_name().unwrap().to_string_lossy()
+    ));
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+    for entry in entries {
+        manifest.record(entry);
+    }
+    manifest.save(&manifest_dir).unwrap();
+    let uninstall = plan_uninstall(home.path(), &manifest).unwrap();
+    apply(&uninstall, datetime!(2026-12-13 10:11:13 UTC)).unwrap();
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), original);
 }

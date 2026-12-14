@@ -68,7 +68,9 @@ environment: the board's column cap and delivery layout (one Shipping column or 
 per stage), the default view, the theme, review and wake-up rules
 and more. Change them on the web UI's [Settings page](web-ui.md#settings); they take effect on
 the next request, with no restart, and agents read them with
-[`settings_get`](mcp-tools.md#settings_get). The Done column's auto-ack is the
+[`settings_get`](mcp-tools.md#settings_get). The owner-only `harness.codex.opening_prompt`
+setting controls the prompt used by `axl codex` and fresh Codex SessionStart hooks; reset it
+on the Settings page to restore the built-in text. The Done column's auto-ack is the
 `done.auto_ack_days` setting; the deprecated `AXL_DONE_AUTO_ACK_DAYS` only changes its built-in
 default.
 

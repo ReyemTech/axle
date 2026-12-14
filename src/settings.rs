@@ -238,7 +238,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 45] = [
+pub static KEYS: [KeySpec; 46] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -714,6 +714,15 @@ pub static KEYS: [KeySpec; 45] = [
         per_project: true,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "harness.codex.opening_prompt",
+        label: "Codex opening prompt",
+        help: "The prompt `axl codex` and fresh SessionStart hooks use to orient Codex and offer available tasks.",
+        kind: Kind::Text { max: 2000 },
+        per_project: false,
+        enforced: true,
+        default: || json!(crate::hook::CODEX_OPENING_PROMPT),
     },
     KeySpec {
         key: "handoff.driver",

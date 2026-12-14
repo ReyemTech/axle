@@ -25,6 +25,7 @@ use serde_json::Value;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 use super::claude_code::{plan_server_url, read, shell_word};
+use super::fsutil::{remove_marked_block, upsert_marked_block};
 use super::{
     BLOCK_END, BLOCK_START, EditError, EntryKind, FileEdit, Harness, INSTRUCTIONS, Manifest,
     ManifestEntry, Plan, is_axl_hook_command, remove_block, upsert_block,
@@ -569,6 +570,91 @@ fn plan_agents(cx: &mut Ctx) -> Result<(), EditError> {
     Ok(())
 }
 
+/// The `cx` launcher's own markers, so it never replaces (or, on uninstall, removes) another
+/// `# >>> axle >>>` block in the same shell profile.
+pub const LAUNCHER_START: &str = "# >>> axle codex launcher >>>";
+pub const LAUNCHER_END: &str = "# <<< axle codex launcher <<<";
+
+fn launcher_orphan(file: &Path, e: &super::BlockError) -> String {
+    format!(
+        "{}:{}: `{LAUNCHER_START}` has no matching `{LAUNCHER_END}`; add the end line or remove the start line, then re-run",
+        file.display(),
+        e.line
+    )
+}
+
+/// Adds the `cx` function that wraps `axl codex` in the active shell profile.
+pub fn plan_launcher(
+    home: &Path,
+    axl: &Path,
+    _manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>), EditError> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let name = Path::new(&shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let word = super::claude_code::shell_word(&axl.to_string_lossy());
+    let (file, body) = match name {
+        "zsh" => (
+            home.join(".zshrc"),
+            format!("cx() {{ {word} codex \"$@\"; }}"),
+        ),
+        "bash" => (
+            home.join(".bashrc"),
+            format!("cx() {{ {word} codex \"$@\"; }}"),
+        ),
+        "fish" => (
+            home.join(".config/fish/config.fish"),
+            format!("function cx\n    {word} codex $argv\nend"),
+        ),
+        _ => (
+            home.join(".profile"),
+            format!("cx() {{ {word} codex \"$@\"; }}"),
+        ),
+    };
+    let before = read(&file)?;
+    let after = upsert_marked_block(
+        before.as_deref().unwrap_or(""),
+        LAUNCHER_START,
+        LAUNCHER_END,
+        &body,
+    )
+    .map_err(|e| EditError::NeedsManual {
+        reason: launcher_orphan(&file, &e),
+        snippet: body.clone(),
+        file: file.clone(),
+    })?;
+    let mut entries = Vec::new();
+    if before.is_none() {
+        entries.push(ManifestEntry {
+            harness: Harness::Codex,
+            file: file.clone(),
+            kind: EntryKind::CreatedFile,
+            key: "codex-launcher-file".into(),
+            original: None,
+        });
+    }
+    entries.push(ManifestEntry {
+        harness: Harness::Codex,
+        file: file.clone(),
+        kind: EntryKind::Block,
+        key: "codex-launcher".into(),
+        original: None,
+    });
+    Ok((
+        Plan {
+            edits: vec![FileEdit {
+                path: file,
+                before,
+                after: Some(after),
+            }],
+            ..Plan::default()
+        },
+        entries,
+    ))
+}
+
 /// Plans the removal of what install added: the `axle` MCP table, `features.multi_agent_v2`,
 /// the hooks block and the instructions block. Adopted hand-made entries are not restored (the backups keep them).
 /// A file install created is deleted once nothing else is left in it.
@@ -645,6 +731,25 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
             before: Some(before),
             after: (!gone).then_some(after),
         });
+    }
+    for entry in mine.iter().filter(|e| e.key == "codex-launcher") {
+        let file = &entry.file;
+        if let Some(before) = read(file)? {
+            let after =
+                remove_marked_block(&before, LAUNCHER_START, LAUNCHER_END).map_err(|e| {
+                    EditError::NeedsManual {
+                        reason: launcher_orphan(file, &e),
+                        snippet: format!("remove the `{LAUNCHER_START}` block by hand"),
+                        file: file.clone(),
+                    }
+                })?;
+            let gone = created(file) && after.trim().is_empty();
+            plan.edits.push(FileEdit {
+                path: file.clone(),
+                before: Some(before),
+                after: (!gone).then_some(after),
+            });
+        }
     }
     Ok(plan)
 }
