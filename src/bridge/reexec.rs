@@ -776,6 +776,9 @@ struct BusyState {
     reconnected: HashSet<SessionId>,
     /// Each session's latest reconcile: an older one still retrying gives way to it.
     reconcile_gen: std::collections::HashMap<SessionId, u64>,
+    /// The earliest position of a session's reconcile not settled yet (held mail, a failed
+    /// request): a later reconcile asks from no later than it, so held mail stays in reach.
+    unsettled: std::collections::HashMap<SessionId, u64>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
     /// The ids in `seen`, to look them up.
@@ -925,22 +928,39 @@ impl Busy {
     pub fn reconcile_for(&self, session: SessionId) -> Option<Reconcile> {
         let state = lock(&self.0.state);
         let at = state.cursors.get(&session).copied();
+        let earliest = |from: u64| state.unsettled.get(&session).map_or(from, |u| from.min(*u));
         if let Some(stopped) = state.reconcile_switch
             && !state.reconciled.contains(&session)
         {
             return Some(Reconcile {
-                from_ms: at.unwrap_or(stopped),
+                from_ms: earliest(at.unwrap_or(stopped)),
                 id: format!("axl-reconcile-switch-{session}-{stopped}"),
             });
         }
         if state.reconnected.contains(&session) {
             let at = at?;
             return Some(Reconcile {
-                from_ms: at,
+                from_ms: earliest(at),
                 id: format!("axl-reconcile-reconnect-{session}-{at}"),
             });
         }
         None
+    }
+
+    /// A reconcile from `from_ms` is asking (until [`Busy::reconcile_settled`]).
+    pub fn reconcile_unsettled(&self, session: SessionId, from_ms: u64) {
+        let mut state = lock(&self.0.state);
+        let u = state.unsettled.entry(session).or_insert(from_ms);
+        *u = (*u).min(from_ms);
+    }
+
+    /// `session`'s reconcile `generation` got an answer that settles it; if it is still
+    /// the latest, nothing earlier is left to carry forward.
+    pub fn reconcile_settled(&self, session: SessionId, generation: u64) {
+        let mut state = lock(&self.0.state);
+        if state.reconcile_gen.get(&session) == Some(&generation) {
+            state.unsettled.remove(&session);
+        }
     }
 
     /// `session`'s reconcile is taken (being asked, or not needed): none owed until the
@@ -1743,6 +1763,22 @@ mod tests {
         assert_ne!(r.id, ra.id);
         busy.reconciled(a);
         assert_eq!(busy.reconcile_for(a), None);
+
+        // A reconcile still unsettled (held mail) keeps later ones asking from its position.
+        let generation = busy.reconciled(b);
+        busy.reconcile_unsettled(b, 1_600_000_000_000);
+        busy.cursor(b, 1_700_000_200_000);
+        busy.reconnected(b);
+        assert_eq!(
+            busy.reconcile_for(b).map(|r| r.from_ms),
+            Some(1_600_000_000_000)
+        );
+        busy.reconcile_settled(b, generation);
+        assert_eq!(
+            busy.reconcile_for(b).map(|r| r.from_ms),
+            Some(1_700_000_200_000),
+            "settled: from the position again"
+        );
 
         // The id asked about is 10 minutes before the position, with no random bits.
         let after = r.after();

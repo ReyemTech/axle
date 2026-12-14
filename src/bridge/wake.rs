@@ -335,6 +335,7 @@ pub(crate) enum PendingMail {
 /// given up silently, as the bridge fails open.
 fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconcile) {
     let generation = bridge.inner.busy.reconciled(session);
+    bridge.inner.busy.reconcile_unsettled(session, r.from_ms);
     let (bridge, lanes) = (bridge.clone(), lanes.clone());
     tokio::spawn(async move {
         let busy = &bridge.inner.busy;
@@ -344,12 +345,16 @@ fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconc
             }
             match bridge.wake_pending(&lanes.http, session, r.after()).await {
                 Ok(PendingMail::Wake(count)) => {
+                    busy.reconcile_settled(session, generation);
                     if busy.saw(&r.id) {
                         lanes.send(reconcile_wake(session, &r.id, count));
                     }
                     return;
                 }
-                Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => return,
+                Ok(PendingMail::Nothing) | Err(Rejected::NotFound) => {
+                    busy.reconcile_settled(session, generation);
+                    return;
+                }
                 Ok(PendingMail::Held) | Err(Rejected::Other(_)) => {}
             }
             tokio::time::sleep(bridge.inner.config.heartbeat).await;
@@ -578,8 +583,12 @@ async fn wake_round(
                         busy.cursor(session, at);
                     }
                     if let Some(r) = reconcile.take() {
-                        if !mail_wakes.is_empty() {
-                            busy.reconciled(session);
+                        // Consulted only here: not kept for the rest of the stream.
+                        let covered = !std::mem::take(&mut mail_wakes).is_empty();
+                        if covered {
+                            // The session reads its whole inbox, held mail included.
+                            let generation = busy.reconciled(session);
+                            busy.reconcile_settled(session, generation);
                         } else {
                             spawn_reconcile(bridge, lanes, session, r);
                         }
@@ -598,7 +607,8 @@ async fn wake_round(
                 }
                 match event.as_str() {
                     "WakeRequested" | "AutonomyWakeRequested" if usable => {
-                        if event == "WakeRequested"
+                        if reconcile.is_some()
+                            && event == "WakeRequested"
                             && let Ok(w) = serde_json::from_str::<WakeData>(&data)
                             && w.is_mail()
                         {
@@ -607,7 +617,9 @@ async fn wake_round(
                         lanes.send(data);
                     }
                     "WakeCancelled" => {
-                        if let Ok(c) = serde_json::from_str::<WakeCancelData>(&data) {
+                        if !mail_wakes.is_empty()
+                            && let Ok(c) = serde_json::from_str::<WakeCancelData>(&data)
+                        {
                             mail_wakes.retain(|id| id.as_deref() != Some(c.id.as_str()));
                         }
                         lanes.cancel(data);
