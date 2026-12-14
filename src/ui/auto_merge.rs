@@ -286,7 +286,7 @@ pub async fn merge_risks<'a>(
             })
             .and_then(|a| risk_of(a, head))
     };
-    Ok(judged
+    let tiers: Vec<(&crate::domain::TaskPr, MergeRisk)> = judged
         .into_iter()
         .filter_map(|(current, open)| {
             let tiers: Vec<Option<MergeRisk>> = open.iter().map(|(k, h)| risk(k, h)).collect();
@@ -297,9 +297,33 @@ pub async fn merge_risks<'a>(
             } else {
                 return None;
             };
-            Some((current.url.clone(), tier))
+            Some((current, tier))
         })
-        .collect())
+        .collect();
+    // "Low risk" says auto-merge takes it: not while auto-merge is now off, in shadow or
+    // paused for the project (a decision recorded before the change stands until the next
+    // pass). Read once per project that has a low tier to show.
+    let mut acting: std::collections::HashMap<crate::domain::ProjectId, bool> =
+        std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::new();
+    for (current, tier) in tiers {
+        if tier == MergeRisk::Low {
+            let on = match acting.get(&current.project_id) {
+                Some(on) => *on,
+                None => {
+                    let e = settings::effective_or_defaults(store, Some(current.project_id)).await;
+                    let on = e.auto_merge() == "on" && !e.auto_merge_paused();
+                    acting.insert(current.project_id, on);
+                    on
+                }
+            };
+            if !on {
+                continue;
+            }
+        }
+        out.insert(current.url.clone(), tier);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]

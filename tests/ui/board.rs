@@ -1216,6 +1216,7 @@ mod shipping {
         );
 
         // A newer decision at the head: it cleared every gate, auto-merge takes it.
+        auto_merge_mode(&app, &task, "on").await;
         decide(
             head,
             Some("merge_pr"),
@@ -1225,6 +1226,11 @@ mod shipping {
         .await;
         assert_eq!(tags().await, ["Ready to merge · low risk"]);
         assert_eq!(card_tags().await, ["Ready to merge · low risk"]);
+        // Auto-merge switched to shadow since: it will not take it, so no tier is claimed.
+        auto_merge_mode(&app, &task, "shadow").await;
+        assert_eq!(tags().await, ["Ready to merge"]);
+        assert_eq!(card_tags().await, ["Ready to merge"]);
+        auto_merge_mode(&app, &task, "on").await;
 
         // The newest decision is about another head: no tier is known for this one.
         decide(
@@ -1245,6 +1251,19 @@ mod shipping {
         )
         .await;
         assert_eq!(tags().await, ["Ready to merge"]);
+    }
+
+    /// Sets `delivery.auto_merge` to `mode` for the project of `task`.
+    async fn auto_merge_mode(app: &App, task: &Task, mode: &str) {
+        axle::service::settings::set(
+            &*app.state.store,
+            axle::clock::Clock::now(&*app.clock),
+            axle::settings::SettingScope::Project(task.project_id),
+            "delivery.auto_merge",
+            &serde_json::json!(mode),
+        )
+        .await
+        .unwrap();
     }
 
     /// Records auto-merge's decision on `task`'s PR `n` of acme/web at `head`, a minute on.
@@ -1358,6 +1377,7 @@ mod shipping {
         .await;
         assert_eq!(tags().await, ["Ready to merge"]);
         // The bottom merges the stack: low risk.
+        auto_merge_mode(&app, &task, "on").await;
         auto_merge_decision(
             &app,
             task.id,
