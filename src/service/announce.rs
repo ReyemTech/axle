@@ -357,6 +357,11 @@ impl Notifier {
                     .await;
             }
             let closed = children_complete.contains(&parent.id);
+            // A running parent's last open child closed: a gate waiting on its children (its
+            // own auto-complete) is decided again now, for the parent's PRs.
+            if closed && matches!(parent.status, TaskStatus::Claimed | TaskStatus::Blocked) {
+                self.nudge_engine(&parent).await;
+            }
             // The store recorded `children_complete` on a parent in review, moved or not.
             if closed && parent.status == TaskStatus::Review {
                 self.changed(&parent, TaskEventKind::ChildrenComplete).await;

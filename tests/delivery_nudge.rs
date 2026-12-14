@@ -137,6 +137,22 @@ impl Fx {
             .unwrap()
     }
 
+    /// Runs every queued item as a pass would and ends it, emptying the queue.
+    async fn drain_queue(&self) {
+        while let Some(w) = self
+            .store
+            .claim_engine_work(T0, time::Duration::minutes(5))
+            .await
+            .unwrap()
+        {
+            let token = w.lease_token.unwrap();
+            self.store
+                .finish_engine_work(w.id, token, axle::store::WorkEnd::Done, T0)
+                .await
+                .unwrap();
+        }
+    }
+
     async fn queue_len(&self) -> usize {
         self.store.list_engine_work(100).await.unwrap().len()
     }
@@ -287,5 +303,113 @@ store_matrix!(
             .unwrap();
         let work = fx.repo_work().await.expect("the row is still there");
         assert!(work.requeue, "the leased pass runs once more: {work:?}");
+    }
+);
+
+// A claimed parent with a PR whose last open child closes moves to review: its repo is
+// nudged although the child has no PR.
+store_matrix!(last_child_closing_nudges_parent_repo, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store, true).await;
+    let parent = fx
+        .tasks
+        .create(
+            Caller::Agent(&fx.owner),
+            NewTask {
+                project_id: fx.project.id,
+                title: "parent".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let child = fx
+        .tasks
+        .create(
+            Caller::Agent(&fx.owner),
+            NewTask {
+                project_id: fx.project.id,
+                parent_id: Some(parent.id),
+                title: "child".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    fx.tasks.claim(&fx.owner, parent.id).await.unwrap();
+    let parent = fx.store.get_task(parent.id).await.unwrap().unwrap();
+    fx.link_in_store(&parent, 11).await;
+    fx.tasks.claim(&fx.owner, child.id).await.unwrap();
+    // The child's claim has no PR of its own: nothing queued yet.
+    assert_eq!(fx.queue_len().await, 0);
+
+    let child = fx.store.get_task(child.id).await.unwrap().unwrap();
+    assert_eq!(fx.complete(&child).await.status, TaskStatus::Done);
+    assert_eq!(
+        fx.store.get_task(parent.id).await.unwrap().unwrap().status,
+        TaskStatus::Review,
+        "the last child closing moves the claimed parent to review"
+    );
+    let work = fx.repo_work().await.expect("the parent's repo is queued");
+    assert_eq!(work.reason, WorkReason::Nudge);
+});
+
+// A blocked parent with a PR whose last open child closes stays blocked (only a claimed
+// parent moves to review), but a gate waiting on its children is decided again: its repo is
+// nudged.
+store_matrix!(
+    last_child_closing_nudges_blocked_parent_repo,
+    |store: Arc<dyn Store>| async move {
+        let fx = Fx::new(store, true).await;
+        let parent = fx
+            .tasks
+            .create(
+                Caller::Agent(&fx.owner),
+                NewTask {
+                    project_id: fx.project.id,
+                    title: "blocked parent".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let child = fx
+            .tasks
+            .create(
+                Caller::Agent(&fx.owner),
+                NewTask {
+                    project_id: fx.project.id,
+                    parent_id: Some(parent.id),
+                    title: "child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        fx.tasks.claim(&fx.owner, parent.id).await.unwrap();
+        let parent = fx.store.get_task(parent.id).await.unwrap().unwrap();
+        fx.link_in_store(&parent, 12).await;
+        fx.tasks.claim(&fx.owner, child.id).await.unwrap();
+        fx.tasks
+            .block(&fx.owner, parent.id, "waiting on the child")
+            .await
+            .unwrap();
+        // Blocking the parent nudged its repo; a pass takes and ends that work.
+        assert_eq!(fx.queue_len().await, 1);
+        fx.drain_queue().await;
+        assert_eq!(fx.queue_len().await, 0);
+
+        let child = fx.store.get_task(child.id).await.unwrap().unwrap();
+        assert_eq!(fx.complete(&child).await.status, TaskStatus::Done);
+        assert_eq!(
+            fx.store.get_task(parent.id).await.unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+        let work = fx
+            .repo_work()
+            .await
+            .expect("the blocked parent's repo is queued");
+        assert_eq!(work.reason, WorkReason::Nudge);
     }
 );
