@@ -331,8 +331,8 @@ pub(crate) enum PendingMail {
 /// Asks the server whether mail since `r` would wake `session` and, if so, queues one mail
 /// wake. With `covering` (the mail wakes the stream handed over before its first position)
 /// it first waits for them: one that reached the harness settles it (the session reads its
-/// whole inbox), while failed or cancelled ones leave the question to the server. Held mail and failed requests are asked about again every heartbeat interval,
-/// until an answer settles it, a newer reconcile for the session takes over, or a switch
+/// whole inbox), while failed or cancelled ones leave the question to the server. Held
+/// mail and failed requests are asked about again every heartbeat interval, until an answer settles it, a newer reconcile for the session takes over, or a switch
 /// starts (the next process reconciles itself). A missing endpoint (an older server) is
 /// given up silently, as the bridge fails open.
 fn spawn_reconcile(
@@ -382,20 +382,28 @@ fn spawn_reconcile(
             }
             match answer {
                 Ok(PendingMail::Wake(count)) => {
-                    // The first notice goes under the reconcile's own id, once however many
-                    // streams owe it; a retry after a notice that did not reach the
-                    // harness goes under a new one.
-                    let id = if attempt == 0 {
-                        r.id.clone()
+                    let id = if let Some(waiting) = lanes.pending.outstanding_notice() {
+                        // An earlier reconcile's notice still waits for the harness (a
+                        // reconnect replaced that reconcile): it announces this mail too.
+                        waiting
                     } else {
-                        format!("{}-{attempt}", r.id)
+                        // The first notice goes under the reconcile's own id, once however
+                        // many streams owe it; a retry after a notice that did not reach
+                        // the harness goes under a new one.
+                        let id = if attempt == 0 {
+                            r.id.clone()
+                        } else {
+                            format!("{}-{attempt}", r.id)
+                        };
+                        attempt += 1;
+                        if attempt == 1 && !busy.saw(&id) {
+                            busy.reconcile_settled(session, generation);
+                            return;
+                        }
+                        lanes.send(reconcile_wake(session, &id, count));
+                        lanes.pending.set_notice(&id);
+                        id
                     };
-                    attempt += 1;
-                    if attempt == 1 && !busy.saw(&id) {
-                        busy.reconcile_settled(session, generation);
-                        return;
-                    }
-                    lanes.send(reconcile_wake(session, &id, count));
                     // Settled only once the notice reached the harness; held, failed or
                     // deferred, the server is asked again (the mail may be read by then).
                     let sent = loop {
@@ -729,6 +737,9 @@ struct PendingState {
     settled_cleanup: CancelledIds,
     /// Recent wakes whose delivery reached the harness (`sent`).
     sent: CancelledIds,
+    /// The last reconcile notice queued: while it waits, a later reconcile adopts it
+    /// instead of queuing another, so a session has at most one outstanding.
+    notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -854,6 +865,17 @@ impl Pending {
             .expect("pending lock")
             .sent
             .insert(id.to_string());
+    }
+
+    /// The reconcile notice still queued or being delivered, if any.
+    fn outstanding_notice(&self) -> Option<String> {
+        let state = self.state.lock().expect("pending lock");
+        state.notice.clone().filter(|id| state.ids.contains(id))
+    }
+
+    /// Records `id` as the reconcile notice just queued.
+    fn set_notice(&self, id: &str) {
+        self.state.lock().expect("pending lock").notice = Some(id.to_string());
     }
 
     /// `None` while wake `id` is queued or being delivered; then whether it reached the

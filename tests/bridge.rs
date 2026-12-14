@@ -2119,6 +2119,104 @@ async fn a_stream_that_ends_before_its_first_cursor_still_reconciles() {
     looped.abort();
 }
 
+/// Holds every delivery until `release` is set (a harness busy in a long turn), then sends;
+/// counts the deliveries started.
+struct BusyHarness {
+    release: std::sync::atomic::AtomicBool,
+    pokes: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WakeAdapter for BusyHarness {
+    fn channel(&self) -> WakeChannel {
+        WakeChannel::ClaudeSocket
+    }
+    async fn check(&self) -> bool {
+        true
+    }
+    async fn turn_state(&self) -> Option<TurnState> {
+        None
+    }
+    async fn poke(&self, text: &str) -> PokeOutcome {
+        self.pokes.lock().unwrap().push(text.to_string());
+        while !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        PokeOutcome::Sent
+    }
+}
+
+// Reconnects while a reconcile notice waits for a busy harness replace the reconcile, not
+// the notice: each later one adopts the notice still waiting, so the session gets one.
+#[tokio::test]
+async fn reconnects_while_the_harness_is_busy_give_one_notice() {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let streams = Arc::new(AtomicUsize::new(0));
+    let counted = streams.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                let counted = counted.clone();
+                async move {
+                    // Each stream reaches a newer position; the first three then end, the
+                    // fourth stays open.
+                    let n = counted.fetch_add(1, Ordering::SeqCst) as u64;
+                    let cursor = format!(
+                        "event: Cursor\ndata: {{\"at\": {}}}\n\n",
+                        1_700_000_000_000 + n * 1000
+                    );
+                    let first = futures_util::stream::once(async move {
+                        Ok::<_, std::convert::Infallible>(cursor)
+                    });
+                    let rest = futures_util::stream::unfold(n >= 3, |hold| async move {
+                        if !hold {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Some((Ok(": keep-alive\n\n".to_string()), hold))
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(|| async {
+                (
+                    [("content-type", "application/json")],
+                    r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#,
+                )
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let adapter = Arc::new(BusyHarness {
+        release: AtomicBool::new(false),
+        pokes: Mutex::default(),
+    });
+    let bridge = resumed_at(cfg, unix_ms_now());
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the open stream", || streams.load(Ordering::SeqCst) >= 4).await;
+    // Let the last stream's reconcile ask and settle on the waiting notice.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    adapter.release.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    looped.abort();
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 1, "one notice for the same mail: {pokes:?}");
+}
+
 // A replayed mail wake cancelled before the first `Cursor` covers nothing: the reconcile
 // still runs and announces the mail.
 store_matrix!(

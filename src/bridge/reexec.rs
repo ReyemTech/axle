@@ -988,9 +988,20 @@ impl Busy {
     /// `session`'s stream, opened at `opened_ms` (this machine's clock), ended (not for a
     /// switch): its next one reconciles from the last position it reached, or from when it
     /// opened if it reached none.
+    ///
+    /// Several streams in a row that end before a position keep the earliest opening, and
+    /// the boundary counts as unsettled at once: a reconcile that waits for a position
+    /// still asks from before the first gap.
     pub fn reconnected(&self, session: SessionId, opened_ms: u64) {
         let mut state = lock(&self.0.state);
-        state.reconnected.insert(session, opened_ms);
+        let opened = state
+            .reconnected
+            .get(&session)
+            .map_or(opened_ms, |o| (*o).min(opened_ms));
+        state.reconnected.insert(session, opened);
+        let boundary = state.cursors.get(&session).copied().unwrap_or(opened);
+        let u = state.unsettled.entry(session).or_insert(boundary);
+        *u = (*u).min(boundary);
     }
 
     /// `session`'s stream opened with its replay: none again until the next stop.
@@ -1758,7 +1769,8 @@ mod tests {
             Some(1_650_000_000_000),
             "no position: from when the stream opened"
         );
-        busy.reconciled(a);
+        let generation = busy.reconciled(a);
+        busy.reconcile_settled(a, generation);
         assert_eq!(busy.reconcile_for(a), None);
         assert_eq!(busy.replay_for(a), None, "a replay never uses it");
 
@@ -1805,6 +1817,25 @@ mod tests {
         assert_eq!(
             next.reconcile_for(b).map(|r| r.from_ms),
             Some(1_600_000_000_000)
+        );
+
+        // Streams that end before any position, over more than the look-back: the reconcile
+        // still asks from before the first gap, also once a later stream reaches one.
+        let fresh = Busy::default();
+        let c = SessionId::new();
+        let t0 = 1_800_000_000_000;
+        for k in 0..3 {
+            fresh.reconnected(c, t0 + k * 11 * 60_000);
+        }
+        assert_eq!(fresh.reconcile_for(c).map(|r| r.from_ms), Some(t0));
+        fresh.cursor(c, t0 + 40 * 60_000);
+        let rc = fresh.reconcile_for(c).unwrap();
+        assert_eq!(rc.from_ms, t0, "the first gap's boundary is kept");
+        let mail_ms = t0 + 1;
+        let mail = uuid::Builder::from_unix_timestamp_millis(mail_ms, &[0; 10]).into_uuid();
+        assert!(
+            rc.after() < mail,
+            "mail from the first gap is after the asked id"
         );
 
         // The id asked about is 10 minutes before the position, with no random bits.
