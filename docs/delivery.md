@@ -785,8 +785,8 @@ the engine finishes work its agent left `claimed`:
   which does not run the clean check ("Back to claimed: unresolved review threads on PR
   #12"). A thread that was already open counts once GitHub was read after the
   completion, so a thread resolved just before completing does not send the task back on
-  a stale read. A PR with more review threads than Axle reads does not go back on that
-  alone (auto-complete still refuses it). The note names each thread (`path:line` and its
+  a stale read. A PR with more review threads than Axle reads does not go back for that
+  alone, only for an unresolved thread among those read (auto-complete still refuses it). The note names each thread (`path:line` and its
   link, up to 10). It happens once per completion, head and set of open threads, so
   passes over the same state do not send it back twice; completing the task again while
   threads are still open sends it back again, so a task never sits in `delivering` (or

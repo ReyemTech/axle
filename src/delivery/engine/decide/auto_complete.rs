@@ -536,8 +536,11 @@ fn thread_id(t: &Thread) -> String {
 /// already open at the completion counts once the snapshot was taken after the completion:
 /// an older read may still show a thread the agent resolved just before completing.
 ///
-/// A thread list not read in full does not reopen on its own: for a PR with more threads
-/// than Axle reads, no completion could ever stand. Auto-complete still refuses such a PR.
+/// A thread list not read in full does not reopen on its own (with no unresolved thread
+/// among those read): for a PR with more threads than Axle reads, no completion could ever
+/// stand. An unresolved thread that was read does reopen, read in full or not (as before):
+/// it is a finding the agent can resolve, which ends the cycle. Auto-complete still refuses
+/// a PR whose threads were not all read.
 ///
 /// Keyed by the PR, the completion, its head and the set of threads: the same state is
 /// reopened once. Each completion is its own episode, so a thread resolved and later
@@ -1546,6 +1549,13 @@ mod tests {
         assert!(matches!(
             rule(&partial, &[], &c, NOW),
             Decision::Skip { .. }
+        ));
+        // An unresolved thread among those read still reopens, the list partial or not.
+        let mut partial_open = s.clone();
+        partial_open.threads.complete = false;
+        assert!(matches!(
+            rule(&partial_open, &[], &c, NOW),
+            Decision::Act(_)
         ));
         // A snapshot read before the completion may still show a thread the agent resolved
         // just before completing: an older thread reopens only on a later read.
