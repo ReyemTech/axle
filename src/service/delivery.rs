@@ -121,6 +121,7 @@ pub struct DeliveryView {
 pub struct DeliveryService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    engine_host: String,
     events: Option<EventBus>,
     wake: Option<Arc<WakeService>>,
     /// The lease an unblocked task's owner gets back (as `TaskService`).
@@ -145,6 +146,7 @@ impl DeliveryService {
         Self {
             store,
             clock,
+            engine_host: "github.com".into(),
             events: None,
             wake: None,
             throttle: None,
@@ -174,6 +176,7 @@ impl DeliveryService {
         Self {
             lease_ttl: cfg.lease_ttl,
             presence_stale: cfg.presence_stale,
+            engine_host: crate::delivery::engine::github::github_host(&cfg.github.api_url),
             secret_key: cfg.secret_key.clone(),
             base_url: cfg.advertised_url(None).ok(),
             ..Self::new(store, clock)
@@ -211,9 +214,14 @@ impl DeliveryService {
     }
 
     fn notifier(&self) -> Notifier {
-        Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
-            .with_wake(self.wake.clone())
-            .with_throttle(self.throttle.clone())
+        Notifier::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.events.clone(),
+            self.engine_host.clone(),
+        )
+        .with_wake(self.wake.clone())
+        .with_throttle(self.throttle.clone())
     }
 
     /// Shares the request path's renewal throttle (`AppState::throttle`), so a task this

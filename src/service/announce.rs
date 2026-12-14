@@ -45,6 +45,8 @@ fn nudges_engine(kind: TaskEventKind) -> bool {
 pub(crate) struct Notifier {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    /// The delivery engine's forge host, derived from its configured API URL.
+    engine_host: String,
     events: Option<EventBus>,
     /// Wakes a parent's owner after its thread gets a child note.
     wake: Option<Arc<WakeService>>,
@@ -57,10 +59,12 @@ impl Notifier {
         store: Arc<dyn Store>,
         clock: Arc<dyn Clock>,
         events: Option<EventBus>,
+        engine_host: String,
     ) -> Self {
         Self {
             store,
             clock,
+            engine_host,
             events,
             wake: None,
             throttle: None,
@@ -130,9 +134,43 @@ impl Notifier {
                 }),
             })
             .await;
+            if kind == TaskEventKind::PrUnlinked {
+                self.nudge_remaining_pr(task, bus).await;
+            }
         }
         if nudges_engine(kind) {
             self.nudge_engine(task).await;
+        }
+    }
+
+    /// Recheck the task's remaining current PR after an unlink changes its tracked PR set.
+    async fn nudge_remaining_pr(&self, task: &Task, bus: &EventBus) {
+        let prs = match self.store.task_prs(&[task.id]).await {
+            Ok(prs) => prs,
+            Err(e) => {
+                eprintln!("axl: failed to read remaining PRs of task {}: {e}", task.id);
+                return;
+            }
+        };
+        let Some(pr) = crate::store::current_pr(&prs) else {
+            return;
+        };
+        let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo) else {
+            return;
+        };
+        match self.store.get_project(task.project_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("axl: failed to read project of task {}: {e}", task.id);
+                return;
+            }
+        }
+        if let Err(e) = bus.nudge_engine(&self.engine_host, &repo).await {
+            eprintln!(
+                "axl: failed to nudge the remaining PR of task {}: {e}",
+                task.id
+            );
         }
     }
 

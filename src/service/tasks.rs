@@ -640,6 +640,7 @@ pub enum TaskError {
 pub struct TaskService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    engine_host: String,
     lease_ttl: Duration,
     idle_renew_cap: Duration,
     /// A session is stale (open to same-agent takeover) after this long without a heartbeat.
@@ -872,6 +873,7 @@ impl TaskService {
             throttle: Arc::new(SessionThrottle::new(clock.clone())),
             store,
             clock,
+            engine_host: "github.com".into(),
             lease_ttl,
             idle_renew_cap,
             presence_stale,
@@ -921,6 +923,7 @@ impl TaskService {
     pub fn from_config(store: Arc<dyn Store>, clock: Arc<dyn Clock>, cfg: &ServerConfig) -> Self {
         Self {
             wake_max_depth: cfg.wake_max_depth,
+            engine_host: crate::delivery::engine::github::github_host(&cfg.github.api_url),
             ..Self::new(
                 store,
                 clock,
@@ -4123,9 +4126,14 @@ impl TaskService {
     }
 
     fn notifier(&self) -> Notifier {
-        Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
-            .with_wake(self.wake.clone())
-            .with_throttle(Some(self.throttle.clone()))
+        Notifier::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.events.clone(),
+            self.engine_host.clone(),
+        )
+        .with_wake(self.wake.clone())
+        .with_throttle(Some(self.throttle.clone()))
     }
 
     fn claim_request(&self, caller: &Resolved) -> ClaimRequest {

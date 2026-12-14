@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::clock::Clock;
 use crate::delivery::engine::model::{ForgeKind, ForgeRepo};
-use crate::delivery::engine::queue::enqueue_nudge;
+use crate::delivery::engine::queue::{enqueue_nudge, qualifying_repos};
 use crate::delivery::links::RepoRef;
 use crate::domain::{
     Address, AgentId, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId,
@@ -460,13 +460,22 @@ impl EventBus {
 
     /// Persist a request for the elected delivery engine to re-read one repository.
     pub async fn nudge_engine(&self, host: &str, repo: &RepoRef) -> StoreResult<()> {
-        // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
-        // when the elected engine is starting or temporarily disconnected from this bus.
+        // Keep nudges within the same set of repositories the engine reconciles. This
+        // avoids creating durable work for projects that are untracked or no longer
+        // eligible for delivery.
         let target = ForgeRepo {
             forge: ForgeKind::Github,
             host: host.to_string(),
             path: repo.to_string(),
         };
+        let qualifying = qualifying_repos(&*self.store, host).await?;
+        if !qualifying.iter().any(|candidate| {
+            candidate.forge == target.forge && candidate.path.eq_ignore_ascii_case(&target.path)
+        }) {
+            return Ok(());
+        }
+        // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
+        // when the elected engine is starting or temporarily disconnected from this bus.
         enqueue_nudge(&*self.store, &target, self.clock.now()).await?;
         self.emit(Event::EngineNudge {
             repo: repo.to_string(),
