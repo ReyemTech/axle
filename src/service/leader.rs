@@ -27,9 +27,12 @@ pub const LEADER_WINDOW: Duration =
 pub const TAKEOVER_GRACE: Duration = Duration::from_secs(LEADER_WINDOW.as_secs() + 1);
 /// How long a replica that finds the lock free on its first attempt after boot checks its
 /// session before starting work. Kept short so a fresh start runs its background jobs
-/// about five seconds after boot. It covers a previous leader that stopped or crashed;
-/// one whose session died while its process kept running (a network partition within
-/// the last [`LEADER_WINDOW`]) can overlap by up to `LEADER_WINDOW - STARTUP_GRACE` (7 s).
+/// about five seconds after boot. A first attempt cannot tell a clean start from a takeover:
+/// it covers a previous leader that stopped or crashed, but if Postgres ended a live
+/// leader's session (a terminated backend, a server restart) within the last
+/// [`LEADER_WINDOW`], the two can overlap by up to `LEADER_WINDOW - STARTUP_GRACE` (7 s).
+/// A network partition does not free the lock until Postgres notices the dead connection,
+/// which takes longer than that window.
 pub const STARTUP_GRACE: Duration = Duration::from_secs(5);
 /// Worst case from the old session ending to the new leader's work starting: one
 /// follower poll to notice the free lock, then the takeover grace.
