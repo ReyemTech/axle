@@ -32,6 +32,7 @@ pub mod needs;
 pub mod options;
 mod process_metrics;
 pub mod projects;
+pub mod reason;
 pub mod settings;
 pub mod signals;
 pub mod task_page;

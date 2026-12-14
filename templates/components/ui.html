@@ -100,3 +100,9 @@
 {% macro endorsement() -%}
 <p class="endorsement">A <span class="endorsement-logo"><img class="endorsement-light" src="{{ crate::ui::assets::url("brand/reyem-tech-official-light.svg") }}" alt="Reyem Tech" width="144" height="29"><img class="endorsement-dark" src="{{ crate::ui::assets::url("brand/reyem-tech-official-dark.svg") }}" alt="Reyem Tech" width="144" height="29"></span> product</p>
 {%- endmacro %}
+
+{#- A delivery-engine decision's reason (`crate::ui::reason::ReasonView`): a short one as text;
+    a long one as its summary with the full text behind "Show all" (no JavaScript needed). -#}
+{% macro reason(r) -%}
+{% if let Some(s) = r.summary %}<details class="reason-more"><summary><span class="reason-summary">{{ s }}</span> <span class="reason-toggle reason-show">Show all</span><span class="reason-toggle reason-hide">Show less</span></summary><span class="reason-full">{{ r.full }}</span></details>{% else %}{{ r.full }}{% endif %}
+{%- endmacro %}

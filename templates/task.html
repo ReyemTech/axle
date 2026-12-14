@@ -353,7 +353,7 @@
           <a class="pr-chip" href="{{ r.url }}" rel="noopener noreferrer" target="_blank">PR #{{ r.number }}</a>
           {% call ui::chip("auto-merge-" ~ r.state, r.label) %}{% endcall %}
           {% if r.paused %}{% call ui::chip("auto-merge-paused", "Auto-merge paused") %}{% endcall %}{% endif %}
-          <span class="auto-merge-reason">{{ r.text }}</span>
+          <span class="auto-merge-reason">{% call ui::reason(r.reason) %}{% endcall %}</span>
           {% if !r.globs.is_empty() %}<ul class="auto-merge-globs" aria-label="High-risk paths and the globs they matched">{% for g in r.globs %}<li class="mono">{{ g }}</li>{% endfor %}</ul>{% endif %}
           {% if let Some(token) = shell.csrf %}
           <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/auto-merge">
@@ -373,7 +373,7 @@
         <thead><tr><th scope="col">PR</th><th scope="col">Rule</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Outcome</th><th scope="col">Last seen</th></tr></thead>
         <tbody>
         {% for e in engine %}
-          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td>{% call ui::chip("outcome-" ~ e.outcome_word, e.outcome) %}{% endcall %}</td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
+          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{% call ui::reason(e.reason) %}{% endcall %}</td><td>{% call ui::chip("outcome-" ~ e.outcome_word, e.outcome) %}{% endcall %}</td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
         {% endfor %}
         </tbody>
     {% endcall %}

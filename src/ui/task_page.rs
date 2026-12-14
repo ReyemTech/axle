@@ -771,7 +771,7 @@ pub struct EngineDecisionRow {
     pub pr: String,
     pub rule: String,
     pub decision: String,
-    pub reason: String,
+    pub reason: super::reason::ReasonView,
     /// The outcome in words, from mode and outcome together (`pending (retrying)`).
     pub outcome: &'static str,
     /// The stored outcome word, for the chip's `outcome-{word}` class.
@@ -794,7 +794,7 @@ impl EngineDecisionRow {
                 (DecisionKind::Action, None) => "Action".into(),
                 (DecisionKind::Skip, _) => "Skip".into(),
             },
-            reason: a.reason,
+            reason: super::reason::ReasonView::of(a.reason),
             outcome: super::engine::outcome_label(a.mode, a.outcome),
             outcome_word: a.outcome.as_str(),
             at: Stamp::new(now, a.last_seen_at),
