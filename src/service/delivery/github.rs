@@ -366,15 +366,22 @@ impl DeliveryService {
     /// (`delivery::engine::waits::terminal`), before its row moves: once the row says merged
     /// or closed nothing projects the PR again, so a step that failed after would be lost.
     pub async fn apply_change(&self, s: &PrSnapshot) -> Result<Option<Task>, DeliveryError> {
-        if s.state != PrState::Open {
+        // Held through the row update, so no stack reading runs on a row this moves.
+        let ready_step = if s.state != PrState::Open {
+            let held = crate::delivery::engine::waits::lock().await;
             crate::delivery::engine::waits::terminal(&*self.store, s, self.clock.now()).await?;
-        }
+            Some(held)
+        } else {
+            None
+        };
         let open_prs = if s.state == PrState::Open {
             Vec::new()
         } else {
             self.live_pr_reservations(None).await?
         };
-        let Some(previous) = self.store.update_pr_snapshot(s, self.clock.now()).await? else {
+        let previous = self.store.update_pr_snapshot(s, self.clock.now()).await?;
+        drop(ready_step);
+        let Some(previous) = previous else {
             return Ok(None);
         };
         let Some(task) = self.store.get_task(previous.task_id).await? else {

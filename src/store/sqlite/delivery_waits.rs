@@ -9,8 +9,8 @@ use crate::delivery::followups::MergedByKind;
 use crate::domain::{TaskEvent, TaskId};
 use crate::store::{
     DeliveryWait, DeliveryWaitFilter, OpenReady, ReadySeen, ReadyStep, ReadyWaitWrite, StoreError,
-    StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, follows_event,
-    merge_outcome, ready_step, task_wait_changes,
+    StoreResult, TaskWaitState, WaitChange, WaitKind, WaitOutcome, WaitSample, drops_ready,
+    follows_event, merge_outcome, ready_step, task_wait_changes,
 };
 
 use super::SqliteStore;
@@ -105,6 +105,18 @@ pub(super) async fn follow_task_event(
         return Ok(());
     }
     let task = event.task_id;
+    if drops_ready(event.kind) {
+        close(
+            c,
+            in_scope,
+            task,
+            WaitKind::ReadyToMerge,
+            event.at,
+            WaitOutcome::Dropped,
+            None,
+        )
+        .await?;
+    }
     let row: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT status, plan_state, waiting_kind FROM tasks WHERE scope_id = ?1 AND id = ?2",
     )

@@ -14,23 +14,32 @@ use crate::domain::{PrState, TaskId, TaskStatus};
 use crate::service::delivery::readiness::{Readiness, merge_readiness};
 use crate::store::{PrSnapshot, ReadySeen, ReadyWaitWrite, Store, StoreResult};
 
-/// Serialises the readings of one task (striped by task id): its rows are read, judged and
-/// the reading dated and written under the lock, so a reading written later is never older
-/// than one written before it. The server runs as a single replica, so in-process is enough.
-static READINGS: LazyLock<[Mutex<()>; 32]> =
-    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+/// Serialises ready-to-merge steps: a reading's rows are read, judged, and the reading
+/// dated and written under it, and a merged or closed PR's step and its row update
+/// (`DeliveryService::apply_change`) run under it too. So a reading written later is never
+/// older than one written before it, and none is judged on a row a merge is moving. The
+/// server runs as a single replica, so in-process is enough.
+static STEPS: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Holds the ready-to-merge step lock (see `STEPS`).
+pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
+    STEPS.lock().await
+}
 
 /// Records the reading of `task`'s stack as its rows stand now, dated by the clock: Ready
-/// opens the stretch, anything in the way ends it. A stack the badge cannot judge yet
-/// (Unknown) changes nothing. Whether a step was written.
+/// opens the stretch, anything in the way (or no open PR left) ends it. A stack the badge
+/// cannot judge yet (Unknown: a PR not read yet) changes nothing. Whether a step was written.
 pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> StoreResult<bool> {
-    let stripe = task.as_uuid().as_u128() as usize % READINGS.len();
-    let _held = READINGS[stripe].lock().await;
+    let _held = lock().await;
     let status = store.get_task(task).await?.map(|t| t.status);
-    let seen = if status != Some(TaskStatus::Delivering) {
+    let stack = store.task_prs(&[task]).await?;
+    let any_open = stack
+        .iter()
+        .any(|p| p.state == PrState::Open && p.merged_at.is_none());
+    let seen = if status != Some(TaskStatus::Delivering) || !any_open {
         ReadySeen::NotReady
     } else {
-        match merge_readiness(&store.task_prs(&[task]).await?) {
+        match merge_readiness(&stack) {
             Readiness::Ready => ReadySeen::Ready,
             Readiness::NotReady(_) => ReadySeen::NotReady,
             Readiness::Unknown => return Ok(false),
@@ -46,7 +55,7 @@ pub async fn reading(store: &dyn Store, task: TaskId, clock: &dyn Clock) -> Stor
 }
 
 /// Ends the ready-to-merge stretch of the task holding `s` (a merged or closed PR, read
-/// before its row moves): a merge at its merge time, a close at `now`. The store finds the
+/// before its row moves; the caller holds `lock` through the row update): a merge at its merge time, a close at `now`. The store finds the
 /// task by the PR's repo and number while its row is still open, so a PR read merged or
 /// closed again changes nothing; so does anything else, or a PR no task holds. Whether a
 /// step was written.

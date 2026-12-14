@@ -171,11 +171,12 @@ pub fn ready_step(
             outcome: WaitOutcome::Dropped,
             merged: false,
         },
-        // A merge ends the stretch at its merge time, however late it is read. A merge from
-        // before the stretch began (another PR of the stack, projected again) is not this
-        // stretch's end.
-        (ReadySeen::Merged { .. }, Some(o)) if w.at >= o.started_at => ReadyStep::Close {
-            at: w.at,
+        // A merge ends the stretch at its merge time, however late it is read, never
+        // before it began (a merge GitHub made just before the stretch's first reading).
+        // Only a PR whose row is still open gets here (`ReadyWaitWrite`), so a merge read
+        // again never ends a later stretch.
+        (ReadySeen::Merged { .. }, Some(o)) => ReadyStep::Close {
+            at: w.at.max(o.started_at),
             outcome: WaitOutcome::Answered,
             merged: true,
         },
@@ -194,7 +195,8 @@ pub fn merge_outcome(auto: bool) -> WaitOutcome {
 }
 
 /// Whether an event of `kind` can move a task's status, plan or wait, so the plan and
-/// blocked episodes follow it. Other events leave them alone.
+/// blocked episodes follow it, or changes its PR stack (an unlink or relink), which drops
+/// an open ready-to-merge stretch (`drops_ready`). Other events leave them alone.
 pub fn follows_event(kind: TaskEventKind) -> bool {
     use TaskEventKind as K;
     matches!(
@@ -219,7 +221,15 @@ pub fn follows_event(kind: TaskEventKind) -> bool {
             | K::RequestApproved
             | K::RequestDeclined
             | K::Delivered
+            | K::PrUnlinked
+            | K::PrRelinked
     )
+}
+
+/// Whether an event of `kind` drops the task's open ready-to-merge stretch: a PR left the
+/// stack, so the stretch the board showed is not the one a later merge ends.
+pub fn drops_ready(kind: TaskEventKind) -> bool {
+    matches!(kind, TaskEventKind::PrUnlinked | TaskEventKind::PrRelinked)
 }
 
 /// A task row as an event leaves it: `status`, `plan_state` and `waiting_kind` as stored.
@@ -370,15 +380,15 @@ mod tests {
             ready_step(None, None, &w(ReadySeen::NotReady, 5)),
             ReadyStep::Nothing
         );
-        // A merge ends at its time, even before the latest Ready reading; one from before
-        // the stretch began is not its end.
+        // A merge ends at its time, even before the latest Ready reading, never before the
+        // stretch began.
         assert_eq!(
             ready_step(open(0, 10), Some(at(10)), &w(m, 5)),
             close(5, WaitOutcome::Answered, true)
         );
         assert_eq!(
             ready_step(open(10, 10), Some(at(10)), &w(m, 5)),
-            ReadyStep::Nothing
+            close(10, WaitOutcome::Answered, true)
         );
         assert_eq!(ready_step(None, None, &w(m, 5)), ReadyStep::Nothing);
         assert_eq!(

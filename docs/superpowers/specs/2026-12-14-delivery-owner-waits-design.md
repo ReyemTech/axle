@@ -44,21 +44,24 @@ The shared rules are pure functions in `store::delivery_waits`.
   `delivery::engine::waits::reading`: the board badge's own rule
   (`service::delivery::readiness::merge_readiness` over the task's `task_prs`, only for a
   `delivering` task, as `ShipTag::with_readiness` does), dated by the clock when it is
-  judged, since it reads the rows as they stand then, not the snapshot. A task's readings
-  are read, judged, dated and written under an in-process lock striped by task id (the
-  server is a single replica), so a reading written later is never older than one before. Unknown (merge
+  judged, since it reads the rows as they stand then, not the snapshot. Readings are read,
+  judged, dated and written under one in-process lock (the server is a single replica),
+  which a merged or closed PR's step also holds through its row update: a reading written
+  later is never older than one before, and none is judged on a row a merge is moving. A
+  stack with no open PR left reads Not ready. Unknown (merge
   state not read yet) changes nothing. A merged or closed PR ends the stretch in
   `DeliveryService::apply_change` (`waits::terminal`), before the row moves, on every path
   that moves it (the engine, a merge from the task page): once the row says merged or
   closed nothing projects the PR again, so a step that failed after would be lost. The
   write names the PR, and the store finds the task holding it by repo and number while its
   row is still open, in the write's transaction, so a row already merged or closed changes
-  nothing and a re-read never ends a later stretch.
+  nothing and a re-read never ends a later stretch. Unlinking or relinking a PR
+  (`pr_unlinked`, `pr_relinked`) drops the open stretch in the event's transaction.
   `Store::record_ready_wait` applies `ready_step` in one transaction (on Postgres under the
   task's row lock): Ready opens an episode when none is open and the reading is not older
   than the task's latest episode change, or notes its time (`seen_at`) on the open one; Not
-  ready ends the open one as `broken` unless it is older than `seen_at`; a merge at or after
-  the stretch's start ends it at the merge time as `answered`, or `auto_merged` when Axle's
+  ready ends the open one as `broken` unless it is older than `seen_at`; a merge ends it at
+  the merge time (never before its start) as `answered`, or `auto_merged` when Axle's
   records say its auto-merge merged it (the same lookup as
   `delivery_merges.merged_by_kind`). A store error fails the projection, so it is retried.
 - **Plan approval and blocked on you.** `insert_event` (both backends) runs

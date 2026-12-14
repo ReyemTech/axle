@@ -212,16 +212,11 @@ store_matrix!(
         assert!(f.ready(task, min(10), ReadySeen::Ready).await);
         // A Not ready read before the stretch began is stale.
         assert!(!f.ready(task, min(5), ReadySeen::NotReady).await);
-        // A merge from before the stretch began (another PR of the stack, projected
-        // again) does not end it.
-        assert!(!f.ready(task, min(2), MERGED).await);
+        // A merge read late ends it at the merge's own time, never before it began.
+        assert!(f.ready(task, min(2), MERGED).await);
         let waits = f.waits(task).await;
         assert_eq!(waits.len(), 1);
-        assert_eq!(waits[0].ended_at, None);
-        // A merge read late ends it at the merge's own time.
-        assert!(f.ready(task, min(25), MERGED).await);
-        let waits = f.waits(task).await;
-        assert_eq!(waits[0].ended_at, Some(min(25)));
+        assert_eq!(waits[0].ended_at, Some(min(10)));
         assert_eq!(waits[0].outcome, Some(WaitOutcome::Answered));
         // A merge with nothing open writes nothing; a closed PR drops an open stretch.
         assert!(!f.ready(task, min(26), MERGED).await);
@@ -229,7 +224,7 @@ store_matrix!(
         assert!(f.ready(task, min(40), CLOSED).await);
         let waits = f.waits(task).await;
         assert_eq!(waits[1].outcome, Some(WaitOutcome::Dropped));
-        assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 15 * 60)]);
+        assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 0)]);
     }
 );
 
@@ -673,3 +668,26 @@ mod backfill {
         common::resume(outcome);
     }
 }
+
+store_matrix!(unlinking_a_pr_drops_the_ready_stretch, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fixture(&store).await;
+    let task = f.task_with_pr(7).await;
+    assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+    f.clock.advance(Duration::minutes(15));
+    axle::service::delivery::DeliveryService::new(store.clone(), f.clock.clone())
+        .unlink_pr(task, None, Actor::Human, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.waits(task).await.iter().map(shape).collect::<Vec<_>>(),
+        [(
+            WaitKind::ReadyToMerge,
+            T0,
+            Some(min(15)),
+            Some(WaitOutcome::Dropped)
+        )]
+    );
+    assert!(f.samples(None).await.is_empty());
+});
