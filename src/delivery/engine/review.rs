@@ -337,6 +337,7 @@ pub(crate) mod tests {
                 complete: true,
             },
             taken_at: datetime!(2026-12-09 12:00 UTC),
+            read_started_at: None,
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
             delivery: None,
             landing: None,

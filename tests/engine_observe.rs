@@ -84,6 +84,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             complete: true,
         },
         taken_at: T0,
+        read_started_at: None,
         observed_with: "env:AXL_GITHUB_TOKEN".into(),
         delivery: None,
         landing: None,

@@ -533,8 +533,9 @@ fn thread_id(t: &Thread) -> String {
 
 /// The Reopen branch: a delivering task (before Merged) whose open PR `s` has unresolved
 /// threads still on the diff. A thread opened after the completion always counts. One
-/// already open at the completion counts once the snapshot was taken after the completion:
-/// an older read may still show a thread the agent resolved just before completing.
+/// already open at the completion counts once the forge read started after the completion
+/// (`PrSnapshot::read_from`): an older read may still show a thread the agent resolved just
+/// before completing.
 ///
 /// A thread list not read in full does not reopen on its own (with no unresolved thread
 /// among those read): for a PR with more threads than Axle reads, no completion could ever
@@ -547,7 +548,11 @@ fn thread_id(t: &Thread) -> String {
 /// unresolved on the same head (which a snapshot cannot tell from one never resolved), or a
 /// completion with threads still open, sends the task back again.
 fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
-    let read_after = task.completed_at.is_none_or(|done_at| s.taken_at > done_at);
+    // When the read started, not when this PR's snapshot was made: a batch read is
+    // fetched once, then made into snapshots one PR at a time.
+    let read_after = task
+        .completed_at
+        .is_none_or(|done_at| s.read_from() > done_at);
     let before = |t: &Thread| {
         task.completed_at
             .is_some_and(|done_at| t.first.as_ref().is_none_or(|c| c.created_at <= done_at))
@@ -1565,6 +1570,15 @@ mod tests {
         let mut stale = s.clone();
         stale.taken_at = datetime!(2026-12-09 10:15 UTC);
         assert!(matches!(rule(&stale, &[], &c, NOW), Decision::Skip { .. }));
+        // What counts is when the forge read started, not when this PR's snapshot was made
+        // from it: a page fetched at 10:15 and processed at 10:45 may predate a resolution
+        // and a completion at 10:30.
+        let mut late = s.clone();
+        late.taken_at = datetime!(2026-12-09 10:45 UTC);
+        late.read_started_at = Some(datetime!(2026-12-09 10:15 UTC));
+        assert!(matches!(rule(&late, &[], &c, NOW), Decision::Skip { .. }));
+        late.read_started_at = Some(datetime!(2026-12-09 10:35 UTC));
+        assert!(matches!(rule(&late, &[], &c, NOW), Decision::Act(_)));
     }
 
     /// One completion, head and set of open threads key one reopen, so the same state does

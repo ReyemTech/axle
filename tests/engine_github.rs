@@ -446,6 +446,65 @@ async fn observe_repo_pages_and_maps() {
     );
 }
 
+/// axl-02087c0b: a page of PRs is fetched once, then made into snapshots one PR at a time
+/// (each may read its files first). A PR made later than the fetch carries a later
+/// `taken_at` than its data; `read_started_at` (and `read_from`) say when the read began,
+/// so a thread resolved and a task completed meanwhile is not judged on this read.
+#[tokio::test]
+async fn observe_repo_records_when_the_read_started() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(1, "a1"), gql_pr(2, "a2")], false)],
+    );
+    stub.get(
+        &files_path(1, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))])).delay(300)],
+    );
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
+    );
+    pr_head(&stub, 1, "a1");
+    pr_head(&stub, 2, "a2");
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(PurposeTokens {
+            read: Some(SecretToken::new("ghp_t".into())),
+            merge: None,
+        }),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: None,
+        },
+    );
+    // Five minutes pass while PR #1's files are read, after the page was fetched.
+    let watcher = {
+        let (stub_paths, clock) = (stub.clone(), clock.clone());
+        tokio::spawn(async move {
+            let want = files_path(1, 1);
+            while !stub_paths.paths().iter().any(|p| p == &want) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            clock.advance(Duration::minutes(5));
+        })
+    };
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    watcher.await.unwrap();
+    let second = &obs.snapshots[1];
+    assert_eq!(second.change.number, 2);
+    assert_eq!(second.taken_at, T0 + Duration::minutes(5), "made later");
+    assert_eq!(second.read_started_at, Some(T0), "from the page read at T0");
+    assert_eq!(second.read_from(), T0);
+    assert_eq!(obs.snapshots[0].read_started_at, Some(T0));
+}
+
 #[tokio::test]
 async fn observe_repo_stops_at_page_cap() {
     let stub = GithubStub::start().await;

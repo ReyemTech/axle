@@ -326,6 +326,16 @@ pub struct PrSnapshot {
     pub conversation: Conversation,
     #[serde(with = "time::serde::rfc3339")]
     pub taken_at: OffsetDateTime,
+    /// When the forge read this snapshot came from started (the page of PRs, or the one PR,
+    /// was asked for), at or before `taken_at`: a batch read is fetched once and then turned
+    /// into snapshots one PR at a time, so `taken_at` can be later than the data. `None`:
+    /// not recorded (an older snapshot); `read_from` then falls back to `taken_at`.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_started_at: Option<OffsetDateTime>,
     pub observed_with: String,
     /// Releases and deployments read for a merged PR (`None`: not read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,6 +631,14 @@ impl LandingView {
 }
 
 impl PrSnapshot {
+    /// The moment the forge data is known to be at least as new as: when its read started
+    /// (`read_started_at`), else `taken_at`. A fact that changed after it (a thread
+    /// resolved, a task completed) may not be in this snapshot.
+    pub fn read_from(&self) -> OffsetDateTime {
+        self.read_started_at
+            .map_or(self.taken_at, |r| r.min(self.taken_at))
+    }
+
     /// The landing view that describes this snapshot (`LandingView::describes`).
     pub fn current_landing(&self) -> Option<&LandingView> {
         self.landing.as_ref().filter(|v| v.describes(self))
@@ -792,6 +810,7 @@ mod tests {
                 complete: false,
             },
             taken_at: datetime!(2026-12-09 12:00 UTC),
+            read_started_at: None,
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
             delivery: None,
             landing: None,
