@@ -2060,6 +2060,8 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
         .complete(&owner, done.id, Default::default())
         .await
         .unwrap();
+    // Linked after it was done: a late link.
+    clock.advance(Duration::minutes(1));
     delivery
         .link_pr(
             Caller::Human,
@@ -2082,6 +2084,23 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
             "hivepipe/saas".to_string(),
             "hivepipe/site".to_string()
         ]
+    );
+    // Past the settled window the late link is still followed: it stays in flight until it
+    // reaches the project's last stage, and the task stays done.
+    let paths: Vec<String> = axle::delivery::engine::queue::qualifying_repos(
+        &*store,
+        "github.com",
+        T0 + Duration::hours(2),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.path)
+    .collect();
+    assert!(paths.contains(&"hivepipe/site".to_string()), "{paths:?}");
+    assert_eq!(
+        store.get_task(done.id).await.unwrap().unwrap().status,
+        axle::domain::TaskStatus::Done
     );
 
     let f = fx(store.clone());

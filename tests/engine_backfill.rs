@@ -295,6 +295,7 @@ store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
         f.store
             .mark_review(&ReviewMarkWrite {
                 task: f.task.id,
+                repo: "acme/web".into(),
                 number: 9,
                 mark: ReviewMark::Request {
                     head: HEAD.into(),
@@ -529,6 +530,7 @@ store_matrix!(backfill_at_start_for_every_in_flight_pr, |store: Arc<
     f.store
         .mark_review(&ReviewMarkWrite {
             task: f.task.id,
+            repo: "acme/web".into(),
             number: 9,
             mark: ReviewMark::Request {
                 head: HEAD.into(),
@@ -600,6 +602,7 @@ store_matrix!(
             f.store
                 .mark_review(&ReviewMarkWrite {
                     task: f.task.id,
+                    repo: "acme/web".into(),
                     number: 9,
                     mark: ReviewMark::Request {
                         head: HEAD.into(),

@@ -3,8 +3,8 @@
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Actor, CiState, FindingState, MergeMethod, Message, PrState, ProjectDelivery, ReviewState,
-    Severity, Task, TaskEvent, TaskEventKind, TaskId, TaskPr,
+    Actor, CiState, DeliveryStage, FindingState, MergeMethod, Message, PrState, ProjectDelivery,
+    ProjectId, ReviewState, Severity, Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus,
 };
 
 /// An async merge accepted by GitHub for this task's linked PR.
@@ -26,6 +26,63 @@ pub struct InFlight {
     /// The merge commit the task's Merged stage recorded (its detail's `sha`), if any: the
     /// last merge into the default branch, which Released and Deployed follow.
     pub merged_sha: Option<String>,
+}
+
+/// Whether `pr` is a late link of the `done` task `task` that delivery still follows: a PR
+/// (with a number) linked after `done_at`, and not closed unmerged. Such a task
+/// counts as in delivery while its stage is before its project's last enabled stage: its
+/// stage moves forward (Merged, Released, Deployed) and the task stays `done`. The SQL of
+/// `Store::delivery_in_flight` and `Store::advance_stage` states the same rule.
+pub fn late_link(task: &Task, pr: &TaskPr) -> bool {
+    task.status == TaskStatus::Done
+        && pr.number.is_some()
+        && pr.state != PrState::Closed
+        && task.done_at.is_some_and(|done| pr.linked_at > done)
+}
+
+/// One linked PR row, with what decides whether the delivery engine follows it (see
+/// `Store::followed_pr_repos`).
+#[derive(Debug, Clone)]
+pub struct LinkedRepoRow {
+    /// The project the PR row names (its repository's project).
+    pub project_id: ProjectId,
+    /// `owner/name`.
+    pub repo: String,
+    pub status: TaskStatus,
+    pub stage: Option<DeliveryStage>,
+    pub updated_at: OffsetDateTime,
+    /// The row is a late link of a done task (`late_link`).
+    pub late: bool,
+    /// The task's project's enabled stages.
+    pub stages: Vec<DeliveryStage>,
+}
+
+impl LinkedRepoRow {
+    /// Whether `delivery_in_flight`, or `delivery_settled(since)`, lists this row.
+    pub fn followed(&self, since: OffsetDateTime) -> bool {
+        let Some(last) = self.stages.iter().copied().max() else {
+            return false;
+        };
+        let at_last = self.stage.is_some_and(|s| s >= last);
+        let open = !matches!(self.status, TaskStatus::Done | TaskStatus::Cancelled);
+        let in_flight = !at_last && (open || self.late);
+        let settled = self.status != TaskStatus::Cancelled
+            && self.updated_at >= since
+            && (at_last || self.status == TaskStatus::Done);
+        in_flight || settled
+    }
+}
+
+/// The followed rows' `(project, repo)` pairs, deduped, in order.
+pub fn followed_pairs(rows: Vec<LinkedRepoRow>, since: OffsetDateTime) -> Vec<(ProjectId, String)> {
+    let mut out: Vec<(ProjectId, String)> = Vec::new();
+    for r in rows.into_iter().filter(|r| r.followed(since)) {
+        let pair = (r.project_id, r.repo);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 /// Which end of a PR `Store::prs_by_branch` matches a branch on.
@@ -180,6 +237,9 @@ pub enum ReviewMark {
 #[derive(Debug, Clone)]
 pub struct ReviewMarkWrite {
     pub task: TaskId,
+    /// The PR's `owner/name` and number: a task may link PRs with one number in two
+    /// repositories.
+    pub repo: String,
     pub number: i64,
     pub mark: ReviewMark,
     pub note: Option<Message>,

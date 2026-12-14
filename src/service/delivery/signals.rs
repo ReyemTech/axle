@@ -224,8 +224,9 @@ impl DeliveryService {
         // A take-over re-applying this signal: the tasks it already moved (some may be done
         // now, which the SHA lookup leaves out).
         extend_unique(&mut matched, self.store.tasks_moved_by(signal).await?);
-        // A version's tasks may since have closed; only open tasks of the project count, and
-        // those this same signal finished (a take-over re-applying it).
+        // A version's tasks may since have closed; only open tasks of the project count (a
+        // done task still delivering a late-linked PR among them), and those this same signal
+        // finished (a take-over re-applying it).
         let mut open = Vec::new();
         for id in matched {
             let Some(t) = self.store.get_task(id).await? else {
@@ -234,7 +235,17 @@ impl DeliveryService {
             if t.project_id != project.id {
                 continue;
             }
-            let closed = matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled);
+            // A done task with a late link (`store::late_link`) is still delivering its PR.
+            let closed = match t.status {
+                TaskStatus::Cancelled => true,
+                TaskStatus::Done => !self
+                    .store
+                    .task_prs(&[t.id])
+                    .await?
+                    .iter()
+                    .any(|p| crate::store::late_link(&t, p)),
+                _ => false,
+            };
             if !closed || self.moved_by(t.id, signal).await? {
                 open.push(t);
             }

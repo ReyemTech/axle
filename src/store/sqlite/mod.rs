@@ -658,6 +658,13 @@ impl Store for SqliteStore {
         SqliteStore::delivery_settled(self, since).await
     }
 
+    async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, String)>> {
+        SqliteStore::followed_pr_repos(self, since).await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         SqliteStore::fallback_candidates(self, repo).await
     }

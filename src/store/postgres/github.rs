@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::store::{
     CiWrite, CiWritten, FINDING_TEXT_MAX, InFlight, PR_TITLE_MAX, PendingPrMerge, PrSnapshot,
-    ReviewMark, ReviewMarkWrite, ReviewWrite, StoreResult, cap_chars, ci_changed_event,
+    ReviewMark, ReviewMarkWrite, ReviewWrite, StoreResult, cap_chars, ci_changed_event, late_link,
 };
 
 use super::PostgresStore;
@@ -19,6 +19,7 @@ use super::common::{
     task_lock, task_locked,
 };
 use super::process_metrics::{observe_ci, observe_reviews};
+use crate::store::{LinkedRepoRow, followed_pairs, stages_from_json};
 
 /// The project's stored delivery settings.
 async fn delivery_of(
@@ -142,7 +143,114 @@ impl PostgresStore {
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
-        self.delivery_rows(None).await
+        let mut out = self.delivery_rows(None).await?;
+        out.extend(self.late_link_rows().await?);
+        out.sort_by_key(|f| (f.waiting_since, f.task.id, f.pr.position));
+        Ok(out)
+    }
+
+    /// The in-flight rows of `done` tasks: each late link (`late_link`) of a task whose
+    /// stage is before its project's last enabled stage.
+    async fn late_link_rows(&self) -> StoreResult<Vec<InFlight>> {
+        let mut conn = self.db.read().await?;
+        let rows = sqlx::query(
+            "SELECT t.id AS id, p.url AS url,
+                    (SELECT MAX(s.reached_at) FROM task_stages s WHERE s.task_id = t.id)
+                        AS waiting_since,
+                    (SELECT s.detail->>'sha' FROM task_stages s
+                      WHERE s.task_id = t.id AND s.stage = 'merged') AS merged_sha
+               FROM tasks t
+               JOIN task_prs p ON p.task_id = t.id
+               JOIN project_delivery d ON d.project_id = t.project_id
+              WHERE t.status = 'done' AND t.done_at IS NOT NULL
+                AND p.number IS NOT NULL AND p.state <> 'closed' AND p.linked_at > t.done_at
+                AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let id: TaskId = row.try_get::<Uuid, _>("id")?.into();
+            let url: &str = row.try_get("url")?;
+            let waiting: Option<OffsetDateTime> = row.try_get("waiting_since")?;
+            let merged_sha: Option<String> = row.try_get("merged_sha")?;
+            let task = sqlx::query(concat!(
+                "SELECT ",
+                task_cols!(),
+                " FROM tasks WHERE id = $1"
+            ))
+            .bind(id.as_uuid())
+            .fetch_optional(&mut *conn)
+            .await?
+            .as_ref()
+            .map(task_from)
+            .transpose()?;
+            let pr = prs_of(&mut conn, id)
+                .await?
+                .into_iter()
+                .find(|p| p.url == url);
+            let (Some(task), Some(pr)) = (task, pr) else {
+                continue;
+            };
+            let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
+                continue;
+            };
+            let Some(last) = delivery.last_stage() else {
+                continue;
+            };
+            if !late_link(&task, &pr) || task.delivery_stage.is_some_and(|s| s >= last) {
+                continue;
+            }
+            out.push(InFlight {
+                waiting_since: waiting.unwrap_or(task.updated_at),
+                task,
+                pr,
+                delivery,
+                merged_sha,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, String)>> {
+        // `delivery_rows` and `late_link_rows` decide per row; this reads the same rows (a
+        // superset the rule then filters, `LinkedRepoRow::followed`) in one query.
+        let rows = sqlx::query(
+            "SELECT p.project_id AS project_id, p.repo AS repo, t.status AS status,
+                    t.delivery_stage AS delivery_stage, t.updated_at AS updated_at,
+                    d.stages::text AS stages,
+                    (t.status = 'done' AND t.done_at IS NOT NULL AND p.state <> 'closed'
+                     AND p.linked_at > t.done_at) AS late
+               FROM tasks t
+               JOIN task_prs p ON p.task_id = t.id
+               JOIN project_delivery d ON d.project_id = t.project_id
+              WHERE t.status <> 'cancelled' AND p.number IS NOT NULL
+                AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL
+                AND (t.status <> 'done' OR t.updated_at >= $1
+                     OR (p.state <> 'closed' AND p.linked_at > t.done_at))",
+        )
+        .bind(since)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(LinkedRepoRow {
+                project_id: row.try_get::<Uuid, _>("project_id")?.into(),
+                repo: row.try_get("repo")?,
+                status: parse_text(row.try_get("status")?)?,
+                stage: row
+                    .try_get::<Option<&str>, _>("delivery_stage")?
+                    .map(parse_text)
+                    .transpose()?,
+                updated_at: row.try_get("updated_at")?,
+                late: row.try_get::<Option<bool>, _>("late")?.unwrap_or(false),
+                stages: stages_from_json(row.try_get("stages")?)?,
+            });
+        }
+        Ok(followed_pairs(out, since))
     }
 
     pub(super) async fn delivery_settled(
@@ -472,11 +580,12 @@ impl PostgresStore {
             return Ok(false);
         }
         let linked: Option<(String, String)> = sqlx::query_as(
-            "SELECT repo, codex_commits FROM task_prs WHERE task_id = $1 AND number = $2",
+            "SELECT repo, codex_commits FROM task_prs WHERE task_id = $1 AND number = $2 AND repo = $3",
         )
         .bind(w.task.as_uuid())
         .bind(w.number)
-        .fetch_optional(&mut *tx)
+        .bind(&w.repo)
+.fetch_optional(&mut *tx)
         .await?;
         let Some((repo, codex)) = linked.filter(|(r, _)| *r == w.repo) else {
             tx.rollback().await?;
@@ -493,12 +602,13 @@ impl PostgresStore {
         if merged != known {
             moved += sqlx::query(
                 "UPDATE task_prs SET codex_commits = $1
-                  WHERE task_id = $2 AND number = $3 AND codex_commits = $4",
+                  WHERE task_id = $2 AND number = $3 AND repo = $5 AND codex_commits = $4",
             )
             .bind(merged.join(" "))
             .bind(w.task.as_uuid())
             .bind(w.number)
             .bind(&codex)
+            .bind(&w.repo)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -509,7 +619,7 @@ impl PostgresStore {
                     review_comment_cursor = GREATEST(review_comment_cursor, $2),
                     review_cursor = GREATEST(review_cursor, $3),
                     review_rounds = GREATEST(review_rounds, $6)
-              WHERE task_id = $4 AND number = $5
+              WHERE task_id = $4 AND number = $5 AND repo = $7
                 AND (review_state <> $1 OR review_comment_cursor < $2 OR review_cursor < $3
                      OR review_rounds < $6)",
         )
@@ -519,6 +629,7 @@ impl PostgresStore {
         .bind(w.task.as_uuid())
         .bind(w.number)
         .bind(w.rounds.unwrap_or(0))
+        .bind(&w.repo)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -577,87 +688,94 @@ impl PostgresStore {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = $3,
                             review_rounds = GREATEST(review_rounds, $4)
-                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                      WHERE task_id = $1 AND number = $2 AND repo = $5 AND state = 'open' AND head_sha = $3
                         AND review_requested_head IS DISTINCT FROM $3",
                 )
                 .bind(task)
                 .bind(w.number)
                 .bind(head)
                 .bind(rounds)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::Rerequest { head, rounds } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = $3,
                             review_rounds = GREATEST(review_rounds, $4)
-                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3",
+                      WHERE task_id = $1 AND number = $2 AND repo = $5 AND state = 'open' AND head_sha = $3",
                 )
                 .bind(task)
                 .bind(w.number)
                 .bind(head)
                 .bind(rounds)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::Unrequest { head, rounds } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = NULL, review_rounds = $4
-                      WHERE task_id = $1 AND number = $2 AND review_requested_head = $3",
+                      WHERE task_id = $1 AND number = $2 AND repo = $5 AND review_requested_head = $3",
                 )
                 .bind(task)
                 .bind(w.number)
                 .bind(head)
                 .bind(rounds)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::Wanted { head } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_wanted_head = $3
-                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                      WHERE task_id = $1 AND number = $2 AND repo = $4 AND state = 'open' AND head_sha = $3
                         AND review_wanted_head IS DISTINCT FROM $3",
                 )
                 .bind(task)
                 .bind(w.number)
                 .bind(head)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::CapReached => {
                 sqlx::query(
                     "UPDATE task_prs SET review_cap_reached = true
-                      WHERE task_id = $1 AND number = $2 AND NOT review_cap_reached",
+                      WHERE task_id = $1 AND number = $2 AND repo = $3 AND NOT review_cap_reached",
                 )
                 .bind(task)
                 .bind(w.number)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::CapNoted => {
                 sqlx::query(
                     "UPDATE task_prs SET review_cap_noted = true
-                      WHERE task_id = $1 AND number = $2 AND NOT review_cap_noted",
+                      WHERE task_id = $1 AND number = $2 AND repo = $3 AND NOT review_cap_noted",
                 )
                 .bind(task)
                 .bind(w.number)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::CapUnnoted => {
                 sqlx::query(
                     "UPDATE task_prs SET review_cap_noted = false
-                      WHERE task_id = $1 AND number = $2 AND review_cap_noted",
+                      WHERE task_id = $1 AND number = $2 AND repo = $3 AND review_cap_noted",
                 )
                 .bind(task)
                 .bind(w.number)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
             ReviewMark::Diff { head, hash } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_diff_head = $3, review_diff_hash = $4
-                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                      WHERE task_id = $1 AND number = $2 AND repo = $5 AND state = 'open' AND head_sha = $3
                         AND (review_diff_head IS DISTINCT FROM $3
                              OR review_diff_hash IS DISTINCT FROM $4)",
                 )
@@ -665,7 +783,8 @@ impl PostgresStore {
                 .bind(w.number)
                 .bind(head)
                 .bind(hash)
-                .execute(&mut *tx)
+                .bind(&w.repo)
+.execute(&mut *tx)
                 .await?
             }
         }

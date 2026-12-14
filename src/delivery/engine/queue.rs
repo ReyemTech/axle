@@ -66,9 +66,9 @@ pub fn work_target(work: &EngineWork) -> Option<(ForgeRepo, Option<i64>)> {
 /// (the old poller's filter), deduped. A project whose repository no GitHub App
 /// installation can see any more (every link gone, `Project::no_longer_visible`) is skipped;
 /// the projects are read only when some delivery qualifies. Also the repository of every
-/// linked PR the engine follows (in flight, or settled within `SETTLED_FOLLOW` of `now`,
-/// such as a late link on a done task), so a PR linked from another project's repository is
-/// read even when that project has no stages of its own.
+/// linked PR the engine follows (in flight, which holds a done task's late link until its
+/// last stage, or settled within `SETTLED_FOLLOW` of `now`), so a PR linked from another
+/// project's repository is read even when that project has no stages of its own.
 pub async fn qualifying_repos(
     store: &dyn Store,
     host: &str,
@@ -88,14 +88,9 @@ pub async fn qualifying_repos(
     if !candidates.is_empty() {
         // Every (project, repo) pair is kept: the visibility filter below runs per project,
         // and `paths` dedupes what is left.
-        let mut followed = store.delivery_in_flight().await?;
-        followed.extend(store.delivery_settled(now - SETTLED_FOLLOW).await?);
-        for f in followed {
-            if f.pr.number.is_none() {
-                continue;
-            }
-            if let Some(repo) = RepoRef::parse(&f.pr.repo) {
-                let pair = (f.pr.project_id, repo.to_string());
+        for (project, path) in store.followed_pr_repos(now - SETTLED_FOLLOW).await? {
+            if let Some(repo) = RepoRef::parse(&path) {
+                let pair = (project, repo.to_string());
                 if !linked.contains(&pair) {
                     linked.push(pair);
                 }

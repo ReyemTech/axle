@@ -3722,3 +3722,136 @@ store_matrix!(done_task_links_late, |store: Arc<dyn Store>| async move {
         "{err}"
     );
 });
+
+// A late link keeps the done task in delivery: its PR's stages move it forward to the last
+// enabled stage, the task stays done, and the PR stays followed (in flight) until then.
+store_matrix!(done_task_late_link_advances_stages, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+    ])
+    .await;
+    let task = fx.claimed("work", None).await;
+    let (done, target) = fx.complete(task.id, T0).await;
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(matches!(target, CompletionTarget::Done));
+    // Done without a PR: no stage moves it.
+    assert!(
+        fx.advance(task.id, DeliveryStage::Merged, T1)
+            .await
+            .is_none()
+    );
+    assert!(store.delivery_in_flight().await.unwrap().is_empty());
+
+    assert!(matches!(
+        fx.link(task.id, 7).await,
+        LinkOutcome::Linked { .. }
+    ));
+    let in_flight = |rows: Vec<axle::store::InFlight>| {
+        rows.iter()
+            .filter(|f| f.task.id == task.id)
+            .map(|f| f.pr.number)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        in_flight(store.delivery_in_flight().await.unwrap()),
+        vec![Some(7)],
+        "the late link is followed while the task is done"
+    );
+    let followed = vec![(fx.project.id, "reyemtech/axle".to_string())];
+    assert_eq!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap(),
+        followed,
+        "its repository is read past the settled window"
+    );
+
+    let merged = fx
+        .advance(task.id, DeliveryStage::Merged, T2)
+        .await
+        .expect("a late link moves the done task's stage");
+    assert!(!merged.delivered);
+    assert_eq!(merged.task.status, TaskStatus::Done);
+    assert_eq!(merged.task.delivery_stage, Some(DeliveryStage::Merged));
+    assert_eq!(merged.task.done_at, done.done_at, "done_at is kept");
+    assert_eq!(
+        in_flight(store.delivery_in_flight().await.unwrap()),
+        vec![Some(7)],
+        "still followed until the last stage"
+    );
+
+    let released = fx
+        .advance(task.id, DeliveryStage::Released, T3)
+        .await
+        .expect("released");
+    assert!(!released.delivered);
+    assert_eq!(released.task.status, TaskStatus::Done);
+    assert_eq!(released.task.delivery_stage, Some(DeliveryStage::Released));
+    assert!(
+        in_flight(store.delivery_in_flight().await.unwrap()).is_empty(),
+        "at the last stage it is no longer in flight"
+    );
+    assert_eq!(
+        store.followed_pr_repos(T3).await.unwrap(),
+        followed,
+        "settled: read a while longer"
+    );
+    assert!(
+        store
+            .followed_pr_repos(T3 + time::Duration::hours(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "then no longer"
+    );
+    let events = store.task_events(task.id).await.unwrap();
+    assert!(delivered_notes(&events).is_empty(), "no delivered event");
+    let reached = events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::StageReached)
+        .count();
+    assert_eq!(reached, 2);
+    let stored = store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, TaskStatus::Done);
+
+    // A cancelled task never moves, linked or not.
+    let dropped = fx.claimed("dropped", None).await;
+    fx.link(dropped.id, 8).await;
+    fx.svc.cancel(Caller::Human, dropped.id).await.unwrap();
+    assert!(
+        fx.advance(dropped.id, DeliveryStage::Merged, T3)
+            .await
+            .is_none()
+    );
+});
+
+// A done task whose PR was linked before it was done (Mark done skipped its stages) is not
+// moved or followed: only a late link is.
+store_matrix!(done_task_early_link_not_followed, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    fx.stages(&[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let task = fx.delivering("work", None, 9).await;
+    fx.deliver(task.id, T2).await;
+    assert!(
+        fx.advance(task.id, DeliveryStage::Merged, T3)
+            .await
+            .is_none()
+    );
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .all(|f| f.task.id != task.id)
+    );
+});

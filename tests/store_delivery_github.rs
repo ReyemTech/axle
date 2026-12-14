@@ -867,6 +867,7 @@ store_matrix!(
             .unwrap();
         let mark = |mark: ReviewMark, note: Option<Message>| ReviewMarkWrite {
             task: t.id,
+            repo: "acme/web".into(),
             number: 12,
             mark,
             note,
@@ -1050,6 +1051,7 @@ store_matrix!(
             !store
                 .mark_review(&ReviewMarkWrite {
                     task: other.id,
+                    repo: "acme/web".into(),
                     number: 12,
                     mark: ReviewMark::CapNoted,
                     note: None,
@@ -1059,3 +1061,76 @@ store_matrix!(
         );
     }
 );
+
+// A task may link PRs with the same number in two repositories: reading one PR's threads
+// settles only that PR's findings, never the other's.
+store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    store
+        .upsert_project("github.com/acme/api", "api", T0)
+        .await
+        .unwrap();
+    let t = g.linked(1).await;
+    g.delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/api/pull/1")
+        .await
+        .unwrap();
+    for (repo, id) in [("acme/web", 101), ("acme/api", 201)] {
+        assert!(
+            store
+                .record_review(&ReviewWrite {
+                    task: t.id,
+                    number: 1,
+                    review_state: ReviewState::None,
+                    comment_cursor: 0,
+                    review_cursor: 0,
+                    rounds: None,
+                    repo: repo.into(),
+                    codex_commits: vec![],
+                    findings: vec![finding(id, Severity::P1)],
+                    settled: Vec::new(),
+                    note: None,
+                    now: T1,
+                })
+                .await
+                .unwrap(),
+            "{repo}"
+        );
+    }
+    let prs = store.task_prs(&[t.id]).await.unwrap();
+    let web = prs.iter().find(|p| p.repo == "acme/web").unwrap();
+    let task = store.get_task(t.id).await.unwrap().unwrap();
+    // acme/web#1's complete thread list holds none of its findings: 101 was deleted.
+    g.delivery
+        .record_reviews(
+            &task,
+            web,
+            axle::service::delivery::github::ReviewFacts {
+                state: web.review_state,
+                codex_commits: vec![],
+                findings: Vec::new(),
+                settled: Vec::new(),
+                present: Some(Vec::new()),
+            },
+        )
+        .await
+        .unwrap();
+    let state = |findings: &[axle::domain::ReviewFinding], id: i64| {
+        findings
+            .iter()
+            .find(|f| f.comment_id == id)
+            .map(|f| (f.repo.clone(), f.state))
+    };
+    let findings = store.review_findings(t.id).await.unwrap();
+    assert_eq!(
+        state(&findings, 101),
+        Some(("acme/web".into(), FindingState::Outdated))
+    );
+    assert_eq!(
+        state(&findings, 201),
+        Some(("acme/api".into(), FindingState::Open)),
+        "acme/api#1's finding stays open"
+    );
+});

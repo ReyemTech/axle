@@ -672,6 +672,13 @@ impl Store for PostgresStore {
         PostgresStore::delivery_settled(self, since).await
     }
 
+    async fn followed_pr_repos(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, String)>> {
+        PostgresStore::followed_pr_repos(self, since).await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         PostgresStore::fallback_candidates(self, repo).await
     }

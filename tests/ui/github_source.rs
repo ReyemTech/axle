@@ -443,6 +443,7 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
             .store
             .mark_review(&ReviewMarkWrite {
                 task: task.id,
+                repo: "acme/web".into(),
                 number: 12,
                 mark: ReviewMark::Wanted { head: "aa1".into() },
                 note: None,

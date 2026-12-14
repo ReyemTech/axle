@@ -56,13 +56,16 @@ registered Axle project is linked too, and that project is added to the task (to
 top-level task, for a subtask) as taking part, with a `projects_added` event and a note in
 the thread; the PR is listed under that project, while the task's own project keeps
 deciding its delivery settings. The delivery engine also reads the repository of every
-linked PR it follows (in flight, or settled in the last 30 minutes), so such a PR is
-followed even when its project has no stages of its own. A repository no project has is refused: register it first (Projects in the UI,
+linked PR it follows (in flight, including a done task's late link, or settled in the
+last 30 minutes), so such a PR is followed even when its project has no stages of its own. A repository no project has is refused: register it first (Projects in the UI,
 or the GitHub App sync).
 
 The owner or creator may report a PR in any status except `cancelled`. A `done` task takes a
 late link while its own PR has not merged: the link is recorded (stage In PR) and the task
-stays done. A task holds a stack of PRs: each PR reported is added to it, never replacing
+stays done. Delivery then follows that PR as usual: its merge, release and deploy move the
+task's stage to Merged, Released and Deployed, up to the project's last enabled stage, while
+the task stays `done` (no `delivered` event, nothing reopened). A late-linked PR closed
+without merging is no longer followed. A task holds a stack of PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
 PR sits last. The delivery engine follows every PR of the stack

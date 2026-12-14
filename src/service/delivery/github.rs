@@ -432,10 +432,12 @@ impl DeliveryService {
             }
         }
         // Stored open findings of this PR the forge no longer has (a complete thread list):
-        // deleted, settled as outdated.
+        // deleted, settled as outdated. A PR is its repository and number together: a task
+        // may link PRs with the same number in two repositories.
         if let Some(present) = &facts.present {
             for f in stored.iter().filter(|f| {
                 f.number == number
+                    && f.repo.eq_ignore_ascii_case(&pr.repo)
                     && f.state == FindingState::Open
                     && !present.contains(&f.comment_id)
             }) {
