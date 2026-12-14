@@ -361,7 +361,14 @@ impl DeliveryService {
     /// columns, the end of a merged or closed PR's file reservations, its conflict episode,
     /// and a board refresh when anything shown changed. The stage moves, completions and
     /// notes are the engine's rules. Returns the task holding the PR, if any.
+    ///
+    /// A merged or closed PR first ends its task's ready-to-merge wait
+    /// (`delivery::engine::waits::terminal`), before its row moves: once the row says merged
+    /// or closed nothing projects the PR again, so a step that failed after would be lost.
     pub async fn apply_change(&self, s: &PrSnapshot) -> Result<Option<Task>, DeliveryError> {
+        if s.state != PrState::Open {
+            crate::delivery::engine::waits::terminal(&*self.store, s, self.clock.now()).await?;
+        }
         let open_prs = if s.state == PrState::Open {
             Vec::new()
         } else {

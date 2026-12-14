@@ -1283,22 +1283,28 @@ store_matrix!(ready_to_merge_wait_follows_projection, |store| async move {
             .map(|w| (w.kind, w.started_at, w.ended_at, w.outcome))
             .collect::<Vec<_>>()
     };
+    // Readings are dated when the stack is judged (the clock), a merge by its merge time.
     let p = f.projector();
     p.project(&ready("aaaa1111", T0), None).await.unwrap();
     assert_eq!(waits().await, [(WaitKind::ReadyToMerge, T0, None, None)]);
     // A push: CI starts again on the new head, so the stack is not ready.
-    let t1 = T0 + Duration::minutes(20);
+    f.clock.advance(Duration::minutes(20));
+    let t1 = f.clock.now();
     let mut pushed = ready("bbbb2222", t1);
     pushed.checks.rollup = CheckRollup::Pending;
     pushed.checks.items = vec![check("test", CheckState::Pending)];
     p.project(&pushed, None).await.unwrap();
-    let t2 = T0 + Duration::minutes(40);
+    f.clock.advance(Duration::minutes(20));
+    let t2 = f.clock.now();
     p.project(&ready("bbbb2222", t2), None).await.unwrap();
     let t3 = T0 + Duration::minutes(100);
+    f.clock.advance(Duration::minutes(70));
     let mut merged = ready("bbbb2222", t3);
     merged.change.state = CrState::Merged;
     merged.change.merge_commit_sha = Some("cccc".into());
     merged.change.merged_at = Some(t3);
+    p.project(&merged, None).await.unwrap();
+    // Projected again, the merged PR changes nothing.
     p.project(&merged, None).await.unwrap();
     assert_eq!(
         waits().await,

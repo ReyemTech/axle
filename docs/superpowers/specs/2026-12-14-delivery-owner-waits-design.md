@@ -40,17 +40,23 @@ deleted task's episodes are not counted.
 
 The shared rules are pure functions in `store::delivery_waits`.
 
-- **Ready to merge.** `Projector::project`, after it wrote the PR's rows, calls
-  `delivery::engine::waits::track`: an open PR's reading is the board badge's own rule
+- **Ready to merge.** `Projector::project`, after it wrote an open PR's rows, calls
+  `delivery::engine::waits::reading`: the board badge's own rule
   (`service::delivery::readiness::merge_readiness` over the task's `task_prs`, only for a
-  `delivering` task, as `ShipTag::with_readiness` does), taken at the snapshot's time; a
-  merged PR ends the stretch at its merge time; a closed PR drops it. Unknown (merge state
-  not read yet) changes nothing. `Store::record_ready_wait` applies `ready_step` in one
-  transaction: Ready opens an episode when none is open and the reading is not older than
-  the task's latest episode change; Not ready ends the open one as `broken`; a merge ends
-  it at `max(merged_at, started_at)` as `answered`, or `auto_merged` when Axle's records
-  say its auto-merge merged it (the same lookup as `delivery_merges.merged_by_kind`).
-  A store error fails the projection, so the next pass projects it again.
+  `delivering` task, as `ShipTag::with_readiness` does), dated by the clock when it is
+  judged, since it reads the rows as they stand then, not the snapshot. Unknown (merge
+  state not read yet) changes nothing. A merged or closed PR ends the stretch in
+  `DeliveryService::apply_change` (`waits::terminal`), before the row moves, on every path
+  that moves it (the engine, a merge from the task page): once the row says merged or
+  closed nothing projects the PR again, so a step that failed after would be lost, and a
+  row already merged or closed changes nothing, so a re-read never ends a later stretch.
+  `Store::record_ready_wait` applies `ready_step` in one transaction (on Postgres under the
+  task's row lock): Ready opens an episode when none is open and the reading is not older
+  than the task's latest episode change, or notes its time (`seen_at`) on the open one; Not
+  ready ends the open one as `broken` unless it is older than `seen_at`; a merge at or after
+  the stretch's start ends it at the merge time as `answered`, or `auto_merged` when Axle's
+  records say its auto-merge merged it (the same lookup as
+  `delivery_merges.merged_by_kind`). A store error fails the projection, so it is retried.
 - **Plan approval and blocked on you.** `insert_event` (both backends) runs
   `follow_task_event` in the event's transaction for every event that can move a task's
   status, plan or wait (`follows_event`). It reads the task row as the event leaves it and
@@ -80,6 +86,9 @@ shows a table (p50, p90, samples, the previous period) and a 12-week p50 strip.
 
 ## Known limits
 
+- Two projections of one task's PRs at once can read the rows in one order and write
+  their readings in the other; the window is the time between reading the rows and
+  writing the reading, and the next reading corrects it.
 - A Ready stretch starts at the first observation that reads it Ready; a blocker that
   appears and clears between two observations is not seen. Review-round marks written by
   the rules between observations are read at the next one.
