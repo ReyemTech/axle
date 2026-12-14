@@ -182,13 +182,13 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                     OR (COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                             WHERE e.scope_id = tasks.scope_id
                                               AND e.task_id = tasks.id
-                                              AND e.kind = 'cancelled'
+                                              AND e.kind IN ('cancelled', 'request_declined')
                                             ORDER BY e.created_at DESC, e.id DESC LIMIT 1)), id)
                        < (SELECT COALESCE(cursor_task.done_at,
                                           (SELECT e.created_at FROM task_events e
                                             WHERE e.scope_id = cursor_task.scope_id
                                               AND e.task_id = cursor_task.id
-                                              AND e.kind = 'cancelled'
+                                              AND e.kind IN ('cancelled', 'request_declined')
                                             ORDER BY e.created_at DESC, e.id DESC LIMIT 1)),
                                  cursor_task.id
                             FROM tasks cursor_task WHERE cursor_task.scope_id = ?1
@@ -196,7 +196,7 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                  ORDER BY COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                               WHERE e.scope_id = tasks.scope_id
                                                 AND e.task_id = tasks.id
-                                                AND e.kind = 'cancelled'
+                                                AND e.kind IN ('cancelled', 'request_declined')
                                               ORDER BY e.created_at DESC, e.id DESC LIMIT 1)) DESC,
                           id DESC
                  LIMIT ?13"

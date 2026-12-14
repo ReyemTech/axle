@@ -794,13 +794,26 @@ pub(super) async fn finished_rows(
     let cancelled_at: HashMap<TaskId, OffsetDateTime> = if cancelled_ids.is_empty() {
         HashMap::new()
     } else {
-        labels
-            .store
-            .latest_task_events(&cancelled_ids, TaskEventKind::Cancelled)
-            .await?
-            .into_iter()
-            .map(|event| (event.task_id, event.at))
-            .collect()
+        let (cancelled_events, declined_events) = tokio::try_join!(
+            labels
+                .store
+                .latest_task_events(&cancelled_ids, TaskEventKind::Cancelled),
+            labels
+                .store
+                .latest_task_events(&cancelled_ids, TaskEventKind::RequestDeclined),
+        )?;
+        let mut at_by_task = HashMap::new();
+        for event in cancelled_events.into_iter().chain(declined_events) {
+            at_by_task
+                .entry(event.task_id)
+                .and_modify(|at: &mut OffsetDateTime| {
+                    if event.at > *at {
+                        *at = event.at;
+                    }
+                })
+                .or_insert(event.at);
+        }
+        at_by_task
     };
     let prs = if ids.is_empty() {
         Vec::new()
