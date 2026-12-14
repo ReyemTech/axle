@@ -509,7 +509,11 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
     // have resolved the threads before completing again.
     f.clock.advance(Duration::minutes(5));
     let t = f.task().await;
-    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+    let e = f
+        .delivery
+        .engine_complete_clean(&t, &at, None)
+        .await
+        .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     let (t, pr) = (f.task().await, f.pr().await);
     let stale = ReopenFindings {
@@ -1787,7 +1791,11 @@ store_matrix!(
         store_read(&f, &open).await;
         let at = [("acme/web", 9, "aaaaaaaa1")];
         let t = f.task().await;
-        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let e = f
+            .delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         assert_eq!(f.task().await.status, TaskStatus::Delivering);
         f.clock.advance(Duration::minutes(1));
@@ -1815,7 +1823,11 @@ store_matrix!(
         // the thread still open; one more reopen for this completion, and only one.
         f.clock.advance(Duration::minutes(1));
         let t = f.task().await;
-        let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        let e = f
+            .delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         assert!(matches!(e, Effect::Done(_)), "{e:?}");
         f.clock.advance(Duration::minutes(1));
         store_read(&f, &open).await;
@@ -1837,7 +1849,10 @@ store_matrix!(
         // The thread resolved, the task completed and Delivering stays put.
         f.clock.advance(Duration::minutes(1));
         let t = f.task().await;
-        f.delivery.engine_complete_clean(&t, &at).await.unwrap();
+        f.delivery
+            .engine_complete_clean(&t, &at, None)
+            .await
+            .unwrap();
         let mut resolved = open.clone();
         resolved.threads.items[0].resolved = true;
         f.clock.advance(Duration::minutes(1));
