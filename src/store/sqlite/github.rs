@@ -164,8 +164,8 @@ impl SqliteStore {
         self.delivery_rows(Some(since)).await
     }
 
-    /// In flight (`settled: None`), or recently done with an unfinished stage (`settled`):
-    /// final-stage PRs are never linked again.
+    /// In-flight tasks (`settled: None`), or recently done with an unfinished stage
+    /// (`settled`). Completed tasks at their final stage are no longer linked.
     async fn delivery_rows(&self, settled: Option<OffsetDateTime>) -> StoreResult<Vec<InFlight>> {
         let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
@@ -277,8 +277,13 @@ impl SqliteStore {
                 continue;
             }
             let at_last = task.delivery_stage.is_some_and(|s| s >= last);
+            let active_task = !matches!(
+                task.status,
+                crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+            );
             let keep = unfinished_stage_send
                 || pending_stack_order
+                || (settled.is_none() && active_task)
                 || (!at_last
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {

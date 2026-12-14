@@ -217,6 +217,19 @@ store_matrix!(in_flight_selection, |store: Arc<dyn Store>| async move {
     assert!(f.iter().all(|f| f.waiting_since >= T0));
 });
 
+store_matrix!(active_task_at_last_stage_stays_in_flight, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    g.stages(&g.project, &[DeliveryStage::InPr]).await;
+    let task = g.linked(1).await;
+
+    let in_flight = store.delivery_in_flight().await.unwrap();
+    assert_eq!(in_flight.len(), 1);
+    assert_eq!(in_flight[0].task.id, task.id);
+    assert_eq!(in_flight[0].task.delivery_stage, Some(DeliveryStage::InPr));
+});
+
 store_matrix!(settled_selection, |store: Arc<dyn Store>| async move {
     let g = Gx::new(store.clone(), "github.com/acme/web").await;
     g.stages(&g.project, &[DeliveryStage::InPr, DeliveryStage::Merged])
