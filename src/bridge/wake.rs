@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::project::Env;
-use super::reexec::{BusyGuard, DeferredKind};
+use super::reexec::{BusyGuard, DeferredKind, Reconcile};
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
 use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
@@ -283,6 +283,52 @@ struct WakeData {
     /// never taken for a re-send.
     #[serde(default)]
     id: Option<String>,
+    /// Set only by the bridge, on the mail wake a reconcile queues ([`reconcile_wake`]): the
+    /// server routed no wake for it, so its outcome is not reported.
+    #[serde(default, rename = "axl_reconcile")]
+    reconcile: bool,
+}
+
+impl WakeData {
+    /// A mail wake (direct, reply or peer mail, with no task): the session reads its whole
+    /// inbox when woken for it.
+    fn is_mail(&self) -> bool {
+        self.task.is_none()
+            && matches!(
+                self.trigger,
+                WakeTrigger::DirectMessage | WakeTrigger::HumanReply | WakeTrigger::PeerMessage
+            )
+    }
+}
+
+/// The mail wake a reconcile queues on the idle lane, under the reconcile's own id so it is
+/// delivered once.
+fn reconcile_wake(session: SessionId, id: &str, count: u32) -> String {
+    json!({
+        "session": session,
+        "task": null,
+        "trigger": WakeTrigger::DirectMessage,
+        "text": crate::cli::watch::mail_notice(count as usize),
+        "steer_ok": false,
+        "id": id,
+        "axl_reconcile": true,
+    })
+    .to_string()
+}
+
+/// Asks the server once whether mail since `r` would wake `session` and, if so, queues one
+/// mail wake. Settled before it asks: a failed or missing endpoint (an older server) is
+/// given up silently, as the bridge fails open.
+fn spawn_reconcile(bridge: &Bridge, lanes: &Lanes, session: SessionId, r: Reconcile) {
+    bridge.inner.busy.reconciled(session);
+    let (bridge, lanes) = (bridge.clone(), lanes.clone());
+    tokio::spawn(async move {
+        if let Ok(Some(count)) = bridge.wake_pending(&lanes.http, session, r.after()).await
+            && bridge.inner.busy.saw(&r.id)
+        {
+            lanes.send(reconcile_wake(session, &r.id, count));
+        }
+    });
 }
 
 fn default_wake_trigger() -> WakeTrigger {
@@ -402,6 +448,12 @@ async fn wake_round(
     let config = &bridge.inner.config;
     let token = config.token()?;
     let busy = &bridge.inner.busy;
+    // The durable reconcile this stream owes (after a switch or a reconnect), read before
+    // this stream's own positions replace the last one. Only with a wake channel to use.
+    let mut reconcile = usable.then(|| busy.reconcile_for(session)).flatten();
+    // Whether this stream handed a mail wake to a lane before its first position: the
+    // session reads its whole inbox for it, so the reconcile has nothing to add.
+    let mut mail_woken = false;
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
@@ -498,6 +550,13 @@ async fn wake_round(
                     {
                         busy.cursor(session, at);
                     }
+                    if let Some(r) = reconcile.take() {
+                        if mail_woken {
+                            busy.reconciled(session);
+                        } else {
+                            spawn_reconcile(bridge, lanes, session, r);
+                        }
+                    }
                     continue;
                 }
                 // A wake or reset this process (or the one before it) already took: a
@@ -511,7 +570,14 @@ async fn wake_round(
                     continue;
                 }
                 match event.as_str() {
-                    "WakeRequested" | "AutonomyWakeRequested" if usable => lanes.send(data),
+                    "WakeRequested" | "AutonomyWakeRequested" if usable => {
+                        if event == "WakeRequested"
+                            && serde_json::from_str::<WakeData>(&data).is_ok_and(|w| w.is_mail())
+                        {
+                            mail_woken = true;
+                        }
+                        lanes.send(data);
+                    }
                     "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
                         if let Some(r) = &resets {
@@ -523,19 +589,25 @@ async fn wake_round(
             }
         }
     };
-    let ended = tokio::select! {
+    let (ended, switched) = tokio::select! {
         // An in-place switch: stop taking events, so none is cut off by the exec. Each one
         // read so far was handed to a lane (or deferred) synchronously. Looked at first, so
         // a stream that opened after the listeners were counted as stopped takes (or
         // cancels) nothing either.
         biased;
-        () = bridge.inner.busy.switch_started() => Ok(()),
-        r = read => r,
+        () = bridge.inner.busy.switch_started() => (Ok(()), true),
+        r = read => (r, false),
         () = adapter.closed() => {
             bridge.set_wake_channel(session, WakeChannel::None);
-            Ok(())
+            (Ok(()), false)
         }
     };
+    // Events published while no stream is open are not replayed after a reconnect: the next
+    // stream reconciles from this one's last position. A switch reconciles in the next
+    // process instead.
+    if !switched {
+        busy.reconnected(session);
+    }
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.
     ended
@@ -701,6 +773,7 @@ impl Pending {
 /// ends (up to 15 minutes), so wakes that may steer have their own lane and go ahead of it.
 /// One lane each means at most one steer in flight per session. The lanes live as long as
 /// the listener, so no held wake delays the stream's reconnect.
+#[derive(Clone)]
 struct Lanes {
     steer: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
     idle: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
@@ -904,6 +977,10 @@ async fn handle(
         return false;
     };
     let cleanup_possible = matches!(outcome, PokeOutcome::Sent | PokeOutcome::Failed(_));
+    // The server routed no wake for a reconcile's notice: nothing to report.
+    if wake.reconcile {
+        return cleanup_possible;
+    }
     let (name, detail) = match outcome {
         PokeOutcome::Sent => ("sent", None),
         PokeOutcome::Held(d) => ("held", Some(d)),

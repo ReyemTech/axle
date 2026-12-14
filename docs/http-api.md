@@ -18,6 +18,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
 | `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
+| `POST /v1/wake/pending` | bearer token | The same answer for a bridge after an in-place switch or a reconnect, without a receiver lease |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -492,7 +493,8 @@ falls back to `none` in the same write. `200 {"released": bool}`. Errors as for 
 What an `axl watch` asks after a gap in its event stream (a reconnect or a `Lagged` event),
 since a wake published during the gap is not sent again. Body:
 `{"session_id", "receiver_id", "after"}`, where `after` is the newest message id the watcher
-has accounted for (absent on its first call). Only the live holder of the session's receiver
+has accounted for (absent on its first call). An `after` that names no message (one since purged) counts by its UUIDv7
+time: mail created after it. Only the live holder of the session's receiver
 lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": after}`.
 
 The server looks at direct mail to the session or its agent that is neither acked nor
@@ -510,6 +512,31 @@ would wake the session, `newer` undelivered direct messages are newer than `afte
 the rules say, `held` would wake it but are held for now (wake-ups paused, quiet hours, peer
 mail while the session is busy; the watcher asks again after its next renewal), and `cursor` is the newest message considered (the caller's `after`
 when there is none), which the watcher stores once it has printed.
+
+## `POST /v1/wake/pending`
+
+What a bridge asks once after it switched binaries in place, and after its event stream
+reconnects, since events are hints and a wake whose outbox row was missed by the replay (or
+published while no stream was open) is not sent again. Body: `{"session_id", "after"}`. Only
+the token that registered the session is answered (another token's session is 403, an
+unknown one 404); no receiver lease is needed, since the bridge delivers its own wakes. It
+reads only: nothing is logged and no lease or reservation changes.
+
+`after` is a message id, as for `/v1/receiver/pending`; absent, all undelivered direct mail
+counts. An id that names no message (one since purged, or one the bridge makes up) is read
+as a time: mail created after its UUIDv7 timestamp counts. The bridge sends a UUIDv7 for its
+stream's last `Cursor` position less 10 minutes, with no random bits. The answer is the one
+`/v1/receiver/pending` gives, by the same rules: `200 {"wake": bool, "count", "newer",
+"held", "cursor"}`.
+
+When `wake` is true and the stream did not already hand over a mail wake before its first
+`Cursor`, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
+this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
+its own for that switch or stream position, so it is delivered once and its outcome is not
+reported to `/v1/wake/result`. A bridge talking to an older server without this route (404)
+stops asking for the rest of the process; any other failure is skipped silently. Task,
+autonomy and handoff-reset wakes have no durable source to reconcile from yet: only mail is
+covered.
 
 ## `GET /v1/session`
 

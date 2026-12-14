@@ -36,10 +36,20 @@ pub struct PendingMail {
     pub cursor: Option<MessageId>,
 }
 
+/// The time a UUIDv7 id was made at, or `None` for an id of another version (which then
+/// limits nothing).
+fn v7_time(id: MessageId) -> Option<OffsetDateTime> {
+    let (secs, nanos) = id.as_uuid().get_timestamp()?.to_unix();
+    let nanos = i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+    OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
+}
+
 impl WakeService {
     /// Whether direct mail to `session` (its agent or the session itself) that is neither
     /// delivered nor acked and newer than `after` would wake the session now, by the same
     /// rules the router applies when the mail is sent. It reads only; nothing is logged.
+    /// An `after` that is no message's id is read as a time (its UUIDv7 timestamp): mail
+    /// created after it counts.
     /// Project-wide and task-thread mail are never considered: project mail wakes nobody,
     /// and task wakes are not mail (they come back with the next hook or nudge).
     pub async fn receiver_pending(
@@ -52,16 +62,25 @@ impl WakeService {
         };
         let now = self.clock.now();
         let recipient = survivor(&*self.store, s.agent_id).await?;
-        let mail = self
+        // An `after` that names no message (one made up from a time, as a bridge does after
+        // an in-place switch, or one since purged) counts by its UUIDv7 time instead.
+        let since = match after {
+            Some(a) if self.store.get_message(a).await?.is_none() => Some(v7_time(a)),
+            _ => None,
+        };
+        let mut mail = self
             .store
             .undelivered_direct_mail(
                 Recipient::Agent {
                     agent: s.agent_id,
                     session,
                 },
-                after,
+                if since.is_some() { None } else { after },
             )
             .await?;
+        if let Some(since) = since {
+            mail.retain(|m| since.is_none_or(|t| m.created_at > t));
+        }
         let cursor = mail.last().map(|m| m.id).or(after);
         let newer = u32::try_from(mail.len()).unwrap_or(u32::MAX);
         let none = PendingMail {

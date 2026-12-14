@@ -766,6 +766,14 @@ struct BusyState {
     replayed: HashSet<SessionId>,
     /// Each session's last stream position (`Cursor`), by the server's clock.
     cursors: std::collections::HashMap<SessionId, u64>,
+    /// When the process before this one stopped its listeners (Unix ms), after an in-place
+    /// switch: each session's stream reconciles its mail once ([`Busy::reconcile_for`]).
+    reconcile_switch: Option<u64>,
+    /// Sessions whose switch reconcile is done.
+    reconciled: HashSet<SessionId>,
+    /// Sessions whose stream ended after it had reached a position: the next one
+    /// reconciles from it.
+    reconnected: HashSet<SessionId>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
     /// The ids in `seen`, to look them up.
@@ -780,6 +788,33 @@ const SEEN_KEEP: Duration = Duration::from_secs(11 * 60);
 /// Added to a window replay (no stream position known), which the server counts back from
 /// when it reads the request: generous, for a slow request and clocks that differ.
 const REPLAY_SLACK: Duration = Duration::from_secs(60);
+
+/// How far back of a stream's last position a reconcile asks about mail (an id made from
+/// that time): wide enough for clocks that differ and a position up to `CURSOR_EVERY` old.
+pub const RECONCILE_LOOKBACK: Duration = Duration::from_secs(10 * 60);
+
+/// A durable reconcile a stream owes once its first `Cursor` arrives: the server is asked
+/// (`POST /v1/wake/pending`) whether mail sent since `from_ms` would wake the session, since
+/// events are only hints and one may have been missed across a switch or a reconnect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconcile {
+    /// The stream position to reconcile from (server Unix ms); the request's `after` is
+    /// [`Reconcile::after`].
+    pub from_ms: u64,
+    /// The id of the mail wake it may queue: one per switch or position, so it runs once.
+    pub id: String,
+}
+
+impl Reconcile {
+    /// The message id the server counts mail after: a UUIDv7 for `from_ms` less
+    /// [`RECONCILE_LOOKBACK`], with no random bits, so it sorts before any message of that
+    /// millisecond and names none.
+    pub fn after(&self) -> uuid::Uuid {
+        let back = u64::try_from(RECONCILE_LOOKBACK.as_millis()).unwrap_or(u64::MAX);
+        uuid::Builder::from_unix_timestamp_millis(self.from_ms.saturating_sub(back), &[0; 10])
+            .into_uuid()
+    }
+}
 
 /// What a stream asks the server to replay after a switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,6 +917,49 @@ impl Busy {
         lock(&self.0.state).cursors.insert(session, at);
     }
 
+    /// The reconcile `session`'s next stream owes, if any: once after an in-place switch
+    /// (from its last position, else from when the old process stopped), and after a stream
+    /// that had reached a position ended (from that position). `None` otherwise.
+    pub fn reconcile_for(&self, session: SessionId) -> Option<Reconcile> {
+        let state = lock(&self.0.state);
+        let at = state.cursors.get(&session).copied();
+        if let Some(stopped) = state.reconcile_switch
+            && !state.reconciled.contains(&session)
+        {
+            return Some(Reconcile {
+                from_ms: at.unwrap_or(stopped),
+                id: format!("axl-reconcile-switch-{session}-{stopped}"),
+            });
+        }
+        if state.reconnected.contains(&session) {
+            let at = at?;
+            return Some(Reconcile {
+                from_ms: at,
+                id: format!("axl-reconcile-reconnect-{session}-{at}"),
+            });
+        }
+        None
+    }
+
+    /// `session`'s reconcile is settled (asked, or not needed): none until the next switch
+    /// or reconnect.
+    pub fn reconciled(&self, session: SessionId) {
+        let mut state = lock(&self.0.state);
+        if state.reconcile_switch.is_some() {
+            state.reconciled.insert(session);
+        }
+        state.reconnected.remove(&session);
+    }
+
+    /// `session`'s stream ended (not for a switch): its next one reconciles from the last
+    /// position it reached, if it reached one.
+    pub fn reconnected(&self, session: SessionId) {
+        let mut state = lock(&self.0.state);
+        if state.cursors.contains_key(&session) {
+            state.reconnected.insert(session);
+        }
+    }
+
     /// `session`'s stream opened with its replay: none again until the next stop.
     pub fn replayed(&self, session: SessionId) {
         lock(&self.0.state).replayed.insert(session);
@@ -919,6 +997,8 @@ impl Busy {
         let mut state = lock(&self.0.state);
         state.replay_from = stopped_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
         state.replayed.clear();
+        state.reconcile_switch = stopped_ms;
+        state.reconciled.clear();
         let now = SystemTime::now();
         for id in seen {
             if state.seen_set.insert(id.clone()) {
@@ -1621,6 +1701,47 @@ mod tests {
         assert_eq!(next.replay_for(a), Some(Replay::From(1_700_000_030_000)));
         next.replayed(a);
         assert_eq!(next.replay_for(a), None);
+    }
+
+    // A switch owes each session one reconcile, from its last position (else the stop
+    // time); a stream that ended after a position owes one from it; settling clears both.
+    #[test]
+    fn reconciles_are_owed_once_per_switch_and_per_reconnect() {
+        let busy = Busy::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        assert_eq!(busy.reconcile_for(a), None, "nothing happened yet");
+        busy.reconnected(a);
+        assert_eq!(
+            busy.reconcile_for(a),
+            None,
+            "no position: nothing to reconcile from"
+        );
+
+        busy.resume_from(Some(1_700_000_100_000), &[]);
+        busy.cursor(a, 1_700_000_000_000);
+        let ra = busy.reconcile_for(a).expect("owed after a switch");
+        assert_eq!(ra.from_ms, 1_700_000_000_000, "from the position");
+        let rb = busy.reconcile_for(b).expect("each session");
+        assert_eq!(rb.from_ms, 1_700_000_100_000, "else from the stop");
+        assert_ne!(ra.id, rb.id);
+        busy.reconciled(a);
+        assert_eq!(busy.reconcile_for(a), None, "once per switch");
+
+        busy.reconnected(a);
+        let r = busy.reconcile_for(a).expect("owed after a reconnect");
+        assert_eq!(r.from_ms, 1_700_000_000_000);
+        assert_ne!(r.id, ra.id);
+        busy.reconciled(a);
+        assert_eq!(busy.reconcile_for(a), None);
+
+        // The id asked about is 10 minutes before the position, with no random bits.
+        let after = r.after();
+        let (secs, nanos) = after.get_timestamp().unwrap().to_unix();
+        assert_eq!(
+            secs * 1000 + u64::from(nanos / 1_000_000),
+            1_700_000_000_000 - 600_000
+        );
+        assert_eq!(after.get_version_num(), 7);
     }
 
     #[tokio::test]

@@ -1333,6 +1333,114 @@ async fn wake_requested_reaches_only_its_session() {
     );
 }
 
+/// A UUIDv7 for `at` with no random bits, as a bridge makes for `/v1/wake/pending`.
+fn v7_at(at: time::OffsetDateTime) -> uuid::Uuid {
+    let ms = u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap();
+    uuid::Builder::from_unix_timestamp_millis(ms, &[0; 10]).into_uuid()
+}
+
+// A bridge's reconcile needs no receiver lease, only the session's own token: another
+// token (with a session of its own) cannot ask about it, and nobody can without a token.
+#[tokio::test]
+async fn wake_pending_answers_only_the_sessions_own_token() {
+    let app = app().await;
+    let token = app.token().await;
+    let other = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/pending").await;
+    let (theirs, _) = app.register(&other, "github.com/acme/pending").await;
+    let id = app.send_from_human(Address::Session(session), "hi").await;
+
+    let (status, body) = app
+        .post(&token, "/v1/wake/pending", json!({"session_id": session}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": id})
+    );
+
+    let (status, body) = app
+        .post(&other, "/v1/wake/pending", json!({"session_id": session}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.get("wake").is_none(),
+        "nothing about the session: {body}"
+    );
+    // Its own session is answered (no mail there).
+    let (status, body) = app
+        .post(&other, "/v1/wake/pending", json!({"session_id": theirs}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["wake"], false);
+
+    let (status, _) = app
+        .post(
+            &token,
+            "/v1/wake/pending",
+            json!({"session_id": SessionId::new()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let res = app
+        .call(
+            Request::post("/v1/wake/pending")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"session_id": session}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+// An `after` that names no message is read as a time: a bridge asks about the mail sent
+// since a stream position it knows only by the server's clock. A real message id still
+// counts by position.
+#[tokio::test]
+async fn wake_pending_reads_a_made_up_after_as_a_time() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/pending").await;
+    let first = app.send_from_human(Address::Session(session), "one").await;
+    let mid = axle::clock::Clock::now(&*app.clock) + time::Duration::minutes(10);
+    app.clock.advance(time::Duration::minutes(20));
+    let second = app.send_from_human(Address::Session(session), "two").await;
+
+    let ask = |after: Value| {
+        let (app, token) = (&app, &token);
+        async move {
+            let (status, body) = app
+                .post(
+                    token,
+                    "/v1/wake/pending",
+                    json!({"session_id": session, "after": after}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let body = ask(json!(v7_at(mid))).await;
+    assert_eq!(
+        body,
+        json!({"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": second})
+    );
+    let body = ask(json!(v7_at(mid - time::Duration::hours(1)))).await;
+    assert_eq!(
+        (body["count"].clone(), body["newer"].clone()),
+        (json!(2), json!(2))
+    );
+    let body = ask(json!(first)).await;
+    assert_eq!(body["count"], 1, "{body}");
+    // After everything: nothing, and the cursor stays the caller's.
+    let late = v7_at(axle::clock::Clock::now(&*app.clock) + time::Duration::minutes(1));
+    let body = ask(json!(late)).await;
+    assert_eq!(
+        body,
+        json!({"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": late})
+    );
+}
+
 #[tokio::test]
 async fn wake_validate_is_authenticated_and_fails_closed_for_unknown_ids() {
     let app = app().await;

@@ -1608,6 +1608,247 @@ store_matrix!(
     }
 );
 
+// ---------------------------------------------------------------- durable reconcile
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn recording() -> Arc<Recording> {
+    Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    })
+}
+
+async fn human_mail(state: &AppState, to: axle::domain::Address, body: &str) {
+    state
+        .messages
+        .send(
+            &axle::domain::Actor::Human,
+            axle::service::messages::NewMessage {
+                to,
+                subject: None,
+                body: body.into(),
+                importance: axle::domain::Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A resumed bridge whose stream position (from the old process's wake book) and stop
+/// time are `at`, so its replay starts there.
+fn resumed_at(cfg: axle::bridge::Config, at: u64) -> axle::bridge::Bridge {
+    let session = cfg.session_id;
+    let bridge = axle::bridge::Bridge::new(cfg);
+    bridge.resume_listeners(Some(at), &[]);
+    bridge.restore_wake_books(vec![(
+        session,
+        axle::bridge::reexec::WakeBook {
+            cursor: Some(at),
+            ..Default::default()
+        },
+    )]);
+    bridge
+}
+
+// Events are hints: mail whose wake the replay after a switch does not carry (its outbox
+// row stamped before the old process's last position, committed after it) is still
+// announced, once, by the durable reconcile the first `Cursor` starts.
+store_matrix!(a_switch_reconciles_mail_the_replay_missed, |store: Arc<
+    dyn Store,
+>| async move {
+    let state = test_state(store);
+    let token = state.auth.create("wake").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let _srv = serve(state.clone(), listener);
+
+    let cfg = wake_config(&server, &token);
+    register(&server, &token, &cfg).await;
+    let session = cfg.session_id;
+    human_mail(
+        &state,
+        axle::domain::Address::Session(session),
+        "while switching",
+    )
+    .await;
+    // The old process's position is past the message's wake, so no replay carries it.
+    let bridge = resumed_at(cfg, unix_ms_now() + 5_000);
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter.clone(), session));
+
+    wait_for("the reconcile's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    // Later streams (none here) and later positions do not repeat it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 1, "{pokes:?}");
+    assert!(
+        pokes[0].contains("1 unread Axle message is waiting"),
+        "{pokes:?}"
+    );
+    assert_eq!(*adapter.steers.lock().unwrap(), [false], "never steers");
+    looped.abort();
+});
+
+// A replay that already handed over a mail wake makes the reconcile moot: the session
+// reads its whole inbox for that wake, so no second one is queued.
+store_matrix!(
+    a_replayed_mail_wake_is_not_doubled_by_the_reconcile,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+        let before = unix_ms_now() - 1_000;
+        human_mail(
+            &state,
+            axle::domain::Address::Session(session),
+            "in the gap",
+        )
+        .await;
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::DirectMessage,
+                text: "mail wake".into(),
+                steer_ok: false,
+                id: Some("wake-mail".into()),
+            })
+            .await
+            .unwrap();
+        let bridge = resumed_at(cfg, before);
+        let adapter = recording();
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+
+        wait_for("the replayed wake", || {
+            adapter
+                .pokes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "mail wake")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let pokes = adapter.pokes.lock().unwrap().clone();
+        assert!(
+            !pokes.iter().any(|p| p.contains("unread Axle message")),
+            "no reconcile wake on top: {pokes:?}"
+        );
+        looped.abort();
+    }
+);
+
+/// A fake server whose every `/v1/events` stream sends one `Cursor` (always the same
+/// position) and ends, and whose `/v1/wake/pending` answers `status` with `body`. Counts
+/// the streams and the reconcile requests.
+async fn fake_reconcile_server(
+    status: u16,
+    body: &'static str,
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use std::sync::atomic::Ordering;
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || async move {
+                streams.fetch_add(1, Ordering::SeqCst);
+                (
+                    [("content-type", "text/event-stream")],
+                    "event: Cursor\ndata: {\"at\": 1700000000000}\n\n",
+                )
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(move || async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/json")],
+                    body,
+                )
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// An older server without `/v1/wake/pending` (404): no wake, no warning, and it is not
+// asked again, however often the stream reconnects.
+#[tokio::test]
+async fn an_older_server_without_the_reconcile_route_is_left_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = fake_reconcile_server(404, "", streams.clone(), asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let bridge = resumed_at(cfg, unix_ms_now());
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter.clone(), session));
+    wait_for("several streams", || streams.load(Ordering::SeqCst) >= 5).await;
+    looped.abort();
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once, then never");
+    assert!(adapter.pokes.lock().unwrap().is_empty());
+    assert!(bridge.warnings().is_empty(), "{:?}", bridge.warnings());
+}
+
+// A stream that ends after reaching a position is followed by a reconcile from it on the
+// next stream, even without a switch; the same position never queues a second wake.
+#[tokio::test]
+async fn a_reconnect_reconciles_once_per_position() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = fake_reconcile_server(
+        200,
+        r#"{"wake": true, "count": 2, "newer": 2, "held": 0, "cursor": null}"#,
+        streams.clone(),
+        asked.clone(),
+    )
+    .await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let adapter = recording();
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+    wait_for("the reconnect's wake", || {
+        !adapter.pokes.lock().unwrap().is_empty()
+    })
+    .await;
+    wait_for("more streams", || streams.load(Ordering::SeqCst) >= 6).await;
+    looped.abort();
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 1, "{pokes:?}");
+    assert!(pokes[0].contains("2 unread Axle messages are"), "{pokes:?}");
+    assert!(asked.load(Ordering::SeqCst) >= 1);
+}
+
 // A replay longer than one page is sent whole, page by page, then `ReplayDone`, then the
 // live events on the same stream; the session comes from the `X-Axl-Session` header.
 store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
