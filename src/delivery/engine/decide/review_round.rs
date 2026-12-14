@@ -444,8 +444,10 @@ fn first_round(
     // Axle's request for an earlier head with the same patch (a pure rebase since) still
     // stands for this one while it is within its timeout, even when its comment is no
     // longer in the snapshot.
+    let ready_at = s.change.ready_at;
     if let Some((from, at)) = pending_request_on_same_patch(s, marks, &[], now, timeout)
         && reply.as_ref().is_none_or(|(r, _)| at > *r)
+        && ready_at.is_none_or(|r| at > r)
     {
         return skip(format!(
             "a review request at {} is pending on head {} with the same patch; waiting for \
@@ -454,7 +456,8 @@ fn first_round(
             short(&from)
         ));
     }
-    let asked = newest_request(s, marks, ctx, &[], None);
+    // Likewise only a request since the PR was last marked ready.
+    let asked = newest_request(s, marks, ctx, &[], ready_at);
     if let Some((at, bot)) = asked.filter(|(t, _)| reply.as_ref().is_none_or(|(r, _)| t > r)) {
         if now - at < timeout {
             return skip(format!(
@@ -1025,6 +1028,18 @@ pub(crate) mod tests {
         again.change.ready_at = Some(datetime!(2026-12-09 11:55 UTC));
         assert_eq!(
             rule(&again, &[], &c, NOW).reason(),
+            "waiting for Codex's first round (10 min left)"
+        );
+        // So is a request from before then, lapsed or not.
+        let mut asked = again.clone();
+        asked.conversation.comments.push(comment(
+            "c2",
+            person("octo", false),
+            "@codex review",
+            datetime!(2026-12-09 09:30 UTC),
+        ));
+        assert_eq!(
+            rule(&asked, &[], &c, NOW).reason(),
             "waiting for Codex's first round (10 min left)"
         );
         // Pending CI is not failing.
