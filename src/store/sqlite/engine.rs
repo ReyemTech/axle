@@ -582,47 +582,6 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // The write lock is held, so the newest-row check and the change see one state.
-        if w.decision == DecisionKind::Skip && matches!(w.reason, "PR is merged" | "PR is closed") {
-            let recent = sqlx::query(concat!(
-                "SELECT ",
-                action_cols!(),
-                " FROM engine_actions
-                  WHERE scope_id = ?1 AND id = (
-                    SELECT e.id FROM engine_actions e
-                     WHERE e.scope_id = ?1 AND e.forge = ?2 AND e.host = ?3 AND e.repo_path = ?4
-                       AND e.number = ?5 AND e.head_sha = ?6 AND e.rule = ?7 AND e.task_id IS ?8
-                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
-                    AND decision = ?9 AND action_kind IS ?10 AND idempotency_key IS ?11
-                    AND reason = ?12 AND mode = ?13 AND outcome = ?14
-                    AND error_class IS ?15 AND credential IS ?16
-                  LIMIT 1"
-            ))
-            .bind(in_scope)
-            .bind(&w.key.forge)
-            .bind(&w.key.host)
-            .bind(&w.key.repo_path)
-            .bind(w.key.number)
-            .bind(w.head_sha)
-            .bind(w.rule)
-            .bind(w.task_id.map(|t| t.to_string()))
-            .bind(w.decision.as_str())
-            .bind(w.action_kind)
-            .bind(w.idempotency_key)
-            .bind(w.reason)
-            .bind(w.mode.as_str())
-            .bind(w.outcome.as_str())
-            .bind(w.error_class)
-            .bind(w.credential)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(row) = recent {
-                let action = action_from(&row)?;
-                if action.last_seen_at > w.now - time::Duration::hours(1) {
-                    tx.commit().await?;
-                    return Ok(action);
-                }
-            }
-        }
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
                 SET last_seen_at = ?14, seen_count = seen_count + 1

@@ -341,8 +341,8 @@ pub struct EngineActionWrite<'a> {
 }
 
 /// A row of the engine's decision log: one per (PR, head, rule, decision, task). A repeat of
-/// the same decision for the same task bumps `last_seen_at` and `seen_count`; an identical
-/// Skip is bumped at most once an hour.
+/// the same decision for the same task bumps `last_seen_at` and `seen_count`. The executor
+/// coalesces identical skips for one hour before it calls the store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineAction {
     pub id: Uuid,

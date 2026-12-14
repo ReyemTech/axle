@@ -562,47 +562,6 @@ impl PostgresStore {
             ))
             .execute(&mut *tx)
             .await?;
-        if w.decision == DecisionKind::Skip && matches!(w.reason, "PR is merged" | "PR is closed") {
-            let recent = sqlx::query(concat!(
-                "SELECT ",
-                action_cols!(),
-                " FROM engine_actions
-                  WHERE id = (
-                    SELECT e.id FROM engine_actions e
-                     WHERE e.forge = $1 AND e.host = $2 AND e.repo_path = $3 AND e.number = $4
-                       AND e.head_sha = $5 AND e.rule = $6 AND e.task_id IS NOT DISTINCT FROM $7
-                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
-                    AND decision = $8 AND action_kind IS NOT DISTINCT FROM $9
-                    AND idempotency_key IS NOT DISTINCT FROM $10 AND reason = $11
-                    AND mode = $12 AND outcome = $13 AND error_class IS NOT DISTINCT FROM $14
-                    AND credential IS NOT DISTINCT FROM $15
-                  LIMIT 1"
-            ))
-            .bind(&w.key.forge)
-            .bind(&w.key.host)
-            .bind(&w.key.repo_path)
-            .bind(w.key.number)
-            .bind(w.head_sha)
-            .bind(w.rule)
-            .bind(w.task_id)
-            .bind(w.decision.as_str())
-            .bind(w.action_kind)
-            .bind(w.idempotency_key)
-            .bind(w.reason)
-            .bind(w.mode.as_str())
-            .bind(w.outcome.as_str())
-            .bind(w.error_class)
-            .bind(w.credential)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(row) = recent {
-                let action = action_from(&row)?;
-                if action.last_seen_at > w.now - time::Duration::hours(1) {
-                    tx.commit().await?;
-                    return Ok(action);
-                }
-            }
-        }
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
                 SET last_seen_at = $13, seen_count = seen_count + 1

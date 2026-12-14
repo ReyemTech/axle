@@ -1135,6 +1135,10 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     d.deploy_source = DeploySource::GithubDeployments;
     d.required_environment = "production".into();
     store.set_project_delivery(&d, None, None).await.unwrap();
+    let task = store.delivery_in_flight().await.unwrap()[0].task.id;
+    let delivery = DeliveryService::new(store.clone(), Arc::new(TestClock::new(T0)));
+    delivery.advance(task).await.unwrap(); // Merged
+    delivery.advance(task).await.unwrap(); // Released, so deployment observation is eligible
 
     let f = fx(store.clone());
     let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
