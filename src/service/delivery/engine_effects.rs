@@ -570,10 +570,15 @@ impl DeliveryService {
     /// `request_round`, guarded by the same review mark). `again`: the replacement for a
     /// request on this head that went unanswered (the engine's timeout re-request), which
     /// the once-per-head mark would refuse; the engine's send key for that lapse keeps it to
-    /// one post.
+    /// one post. A posted request is recorded under `key` (the PR's engine key) as a
+    /// `model::POSTED_REQUEST_MARK`, with the threads `settled` (resolved) in the read it
+    /// was decided on: the proof that Axle itself asked, and of what was settled then.
+    #[allow(clippy::too_many_arguments)]
     pub async fn engine_request_review(
         &self,
         client: &GithubClient,
+        key: &crate::store::PrKey,
+        settled: &[String],
         task: &Task,
         pr: &TaskPr,
         head: &str,
@@ -585,6 +590,27 @@ impl DeliveryService {
         } else {
             self.request_round(client, task, pr, head, round).await?
         };
+        if matches!(requested, Requested::Posted | Requested::PostedWithApp(_)) {
+            // The engine's own record that it posted this request and of the threads resolved
+            // then: a comment that only looks like one proves nothing (`PrSnapshot::re_raised`). A failed write leaves a
+            // re-raised finding blocking, so the post still counts as done.
+            let now = self.clock.now();
+            let (rule, detail) =
+                crate::delivery::engine::model::posted_request_mark(head, round, now, settled);
+            let mark = crate::store::EngineMarkWrite {
+                key,
+                head_sha: head,
+                rule: &rule,
+                detail: &detail,
+                now,
+            };
+            if let Err(e) = self.store.put_engine_mark(&mark).await {
+                eprintln!(
+                    "axl: engine: PR #{} of {}: the review request mark was not written: {e}",
+                    key.number, key.repo_path
+                );
+            }
+        }
         Ok(match requested {
             Requested::Posted => Effect::Done(format!("requested review round {round}")),
             Requested::PostedWithApp(note) => {

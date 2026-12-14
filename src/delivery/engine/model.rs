@@ -347,19 +347,19 @@ impl Threads {
     /// Whether unresolved thread `t` re-raises a settled finding: a resolved thread its
     /// first comment's author opened earlier, with the same finding title (the first line
     /// with text, badge and markup left out; any case), sits on the same path, diff side and
-    /// line, neither thread is outdated, and `asked_between(earlier, t)` says a review round
-    /// was asked for between the two threads' first comments. GitHub marks a thread outdated
-    /// once the lines under it change, so the lines are unchanged since the resolved thread
-    /// was opened. GitHub gives no time a thread was resolved: Axle asks for a round only
-    /// once every thread is resolved or outdated, so its request in between is what shows
-    /// the earlier finding was settled before it was raised again (see
-    /// `PrSnapshot::re_raised`). Anything else (another finding on the same line, the same
-    /// one worded differently, no Axle request in between) is not re-raised and blocks as
-    /// usual. A re-raised thread is still shown, but it does not block on its own.
+    /// line, neither thread is outdated, and `settled_before(earlier, t)` says the earlier
+    /// thread (its first comment) is known to have been resolved before `t` was opened (`t`'s
+    /// first comment's time). GitHub marks a thread outdated once the lines under it change,
+    /// so the lines are unchanged since the resolved thread was opened. GitHub gives no time
+    /// a thread was resolved: Axle's record of a review request it posted, with the threads
+    /// resolved in the read it decided on, is what shows it (see `PrSnapshot::re_raised`).
+    /// Anything else (another finding on the same line, the same one worded differently, no
+    /// such record) is not re-raised and blocks as usual. A re-raised thread is still shown,
+    /// but it does not block on its own.
     pub fn re_raised(
         &self,
         t: &Thread,
-        asked_between: impl Fn(OffsetDateTime, OffsetDateTime) -> bool,
+        settled_before: impl Fn(&Comment, OffsetDateTime) -> bool,
     ) -> bool {
         if t.resolved || t.outdated {
             return false;
@@ -389,7 +389,7 @@ impl Threads {
                         && c.author
                             .as_ref()
                             .is_some_and(|a| a.login.eq_ignore_ascii_case(&who.login))
-                        && asked_between(c.created_at, first.created_at)
+                        && settled_before(c, first.created_at)
                 })
         })
     }
@@ -716,38 +716,110 @@ impl LandingView {
     }
 }
 
-/// How long after a thread was opened Axle's review request must come to show the thread
-/// was settled when it was posted (`PrSnapshot::re_raised`): more than the time between the
-/// engine's read and its post.
-pub const SETTLED_MARGIN: time::Duration = time::Duration::minutes(10);
+/// The engine mark (its `rule` column, followed by `#<round>#<unix seconds>`) the engine
+/// writes once it posted a review request: `{"posted_head", "posted_round", "settled"}`,
+/// timed by the mark's `created_at`. It is the engine's own record that it asked, and of
+/// which threads were resolved when it decided to, which a request comment cannot give:
+/// anyone can copy one, and a thread outdated then may be current again later
+/// (`PrSnapshot::re_raised`).
+pub const POSTED_REQUEST_MARK: &str = "review_round.posted";
+/// The head a `POSTED_REQUEST_MARK` asked for.
+pub const POSTED_HEAD: &str = "posted_head";
+/// The round a `POSTED_REQUEST_MARK` asked for.
+pub const POSTED_ROUND: &str = "posted_round";
+/// The first comment ids of the threads resolved (and not outdated) in the read a
+/// `POSTED_REQUEST_MARK`'s request was decided on.
+pub const POSTED_SETTLED: &str = "settled";
+
+/// The first comment ids of `s`'s threads that are resolved and not outdated: what a
+/// `POSTED_REQUEST_MARK` records as settled.
+pub fn settled_threads(s: &PrSnapshot) -> Vec<String> {
+    s.threads
+        .items
+        .iter()
+        .filter(|t| t.resolved && !t.outdated)
+        .filter_map(|t| t.first.as_ref().map(|c| c.id.clone()))
+        .collect()
+}
+
+/// The `rule` column and detail of the `POSTED_REQUEST_MARK` for a request for round `round`
+/// on `head`, posted at `at` and decided on a read where the threads `settled` were
+/// resolved: one mark per post, a re-request included.
+pub fn posted_request_mark(
+    head: &str,
+    round: i64,
+    at: OffsetDateTime,
+    settled: &[String],
+) -> (String, serde_json::Value) {
+    (
+        format!("{POSTED_REQUEST_MARK}#{round}#{}", at.unix_timestamp()),
+        serde_json::json!({ POSTED_HEAD: head, POSTED_ROUND: round, POSTED_SETTLED: settled }),
+    )
+}
+
+/// A `POSTED_REQUEST_MARK` as the store gives it back, for tests.
+#[cfg(test)]
+pub fn posted_mark(head: &str, at: OffsetDateTime, settled: &[&str]) -> store::EngineMark {
+    let settled: Vec<String> = settled.iter().map(|s| s.to_string()).collect();
+    let (rule, detail) = posted_request_mark(head, 2, at, &settled);
+    store::EngineMark {
+        key: store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 7,
+        },
+        head_sha: head.into(),
+        rule,
+        detail,
+        created_at: at,
+    }
+}
 
 impl PrSnapshot {
     /// Whether unresolved thread `t` re-raises a settled finding (`Threads::re_raised`),
-    /// with Axle's requests for round 2 or later in the conversation as the proof that the
-    /// earlier thread was settled: Axle posts one only once every review thread is resolved
-    /// or outdated. A round 1 request is posted whatever the threads say, and a request past
-    /// the conversation read proves nothing, so the thread then blocks.
-    ///
-    /// The engine decides on a read taken a little before it posts, so a thread opened in
-    /// between was not seen as open: the request counts only `SETTLED_MARGIN` or more after
-    /// the earlier thread was opened.
-    pub fn re_raised(&self, t: &Thread) -> bool {
-        use crate::service::delivery::review_rounds::request_round;
-        self.threads.re_raised(t, |from, to| {
-            self.conversation.comments.iter().any(|c| {
-                from + SETTLED_MARGIN <= c.created_at
-                    && c.created_at < to
-                    && request_round(&c.body).is_some_and(|r| r > 1)
+    /// with the engine's records of the review requests it posted (`POSTED_REQUEST_MARK` in
+    /// `marks`, the PR's engine marks) as the proof that the earlier thread was resolved
+    /// before `t` was opened: a request posted before `t` whose read had the earlier thread
+    /// resolved. Neither a request comment (anyone can copy one) nor the request alone (a
+    /// thread outdated then may be current again later) proves it, so without such a
+    /// record the thread blocks.
+    pub fn re_raised(&self, t: &Thread, marks: &[store::EngineMark]) -> bool {
+        let posted: Vec<(OffsetDateTime, Vec<&str>)> = marks
+            .iter()
+            .filter(|m| m.rule.starts_with(POSTED_REQUEST_MARK))
+            .map(|m| {
+                let settled = m
+                    .detail
+                    .get(POSTED_SETTLED)
+                    .and_then(|v| v.as_array())
+                    .map(|ids| ids.iter().filter_map(|id| id.as_str()).collect())
+                    .unwrap_or_default();
+                (m.created_at, settled)
+            })
+            .collect();
+        self.threads.re_raised(t, |earlier, to| {
+            posted.iter().any(|(at, settled)| {
+                earlier.created_at < *at && *at < to && settled.contains(&earlier.id.as_str())
             })
         })
     }
 
     /// The unresolved threads that block (outdated ones included), and how many unresolved
-    /// threads are re-raised (`re_raised`) and so do not.
-    pub fn open_thread_counts(&self) -> (usize, usize) {
+    /// threads are re-raised (`re_raised`, with the PR's engine `marks`) and so do not.
+    pub fn open_thread_counts(&self, marks: &[store::EngineMark]) -> (usize, usize) {
         let open = self.threads.items.iter().filter(|t| !t.resolved);
-        let re_raised = open.clone().filter(|t| self.re_raised(t)).count();
+        let re_raised = open.clone().filter(|t| self.re_raised(t, marks)).count();
         (open.count() - re_raised, re_raised)
+    }
+
+    /// Whether any unresolved thread could be re-raised were Axle's request in between
+    /// proven: when not, nothing needs the PR's engine marks to tell.
+    pub fn may_re_raise(&self) -> bool {
+        self.threads
+            .items
+            .iter()
+            .any(|t| self.threads.re_raised(t, |_: &Comment, _| true))
     }
 
     /// The moment the forge data is known to be at least as new as: when its read started
@@ -1211,18 +1283,18 @@ mod tests {
             items,
             complete: true,
         };
-        // A round asked for at 10:03, between the threads opened at 10:00 and 10:05.
-        let asked = |from: OffsetDateTime, to: OffsetDateTime| {
+        // Recorded settled at 10:03, between the threads opened at 10:00 and 10:05.
+        let asked = |earlier: &Comment, to: OffsetDateTime| {
             let at = datetime!(2026-12-09 10:03 UTC);
-            from < at && at < to
+            earlier.created_at < at && at < to
         };
         let settled = thread("codex[bot]", 0, 10, true, false);
         let again = thread("Codex[bot]", 5, 10, false, false);
         let t = threads(vec![settled.clone(), again.clone()]);
         assert!(t.re_raised(&again, asked));
         assert!(!t.re_raised(&settled, asked));
-        // No round asked for in between: the earlier thread may have been resolved after.
-        assert!(!t.re_raised(&again, |_, _| false));
+        // Not known settled in between: the earlier thread may have been resolved after.
+        assert!(!t.re_raised(&again, |_: &Comment, _| false));
         // Another line or diff side, an outdated resolved thread (its lines changed),
         // another author, another finding title, or a resolved thread opened later: not
         // re-raised, so it blocks.

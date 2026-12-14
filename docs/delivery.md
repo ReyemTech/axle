@@ -967,21 +967,24 @@ effect while requests are off; its saved value is retained for when requests are
 - **Re-raised.** An unresolved review thread is re-raised when a resolved thread its first
   comment's author opened earlier, with the same finding title (its first line, badge and
   markup left out), sits on the same file, diff side and line, neither thread is outdated,
-  and Axle posted a request for round 2 or later between the two threads, at least 10
-  minutes after the resolved one was opened (the engine decides on a read taken a little
-  before it posts). GitHub marks a thread outdated
-  once the lines under it change, so the lines are unchanged since that finding was raised.
-  GitHub gives no time a thread was resolved; Axle asks for round 2 or later only once every
-  thread is resolved or outdated, so its request in between shows the earlier finding was settled
-  before it was raised again. A re-raised thread does not block on its own: auto-complete
+  and Axle recorded the earlier thread as resolved before the new one was opened. GitHub
+  marks a thread outdated once the lines under it change, so the lines are unchanged since
+  that finding was raised. GitHub gives no time a thread was resolved: when the engine
+  posts a review request, it writes an engine mark naming the round, the head and the
+  threads resolved (and not outdated) in the read it decided on, and a mark from between
+  the two threads that names the earlier one is the proof. A request comment is not: anyone
+  can copy one, and a request alone does not show the earlier thread was resolved (it may
+  have been outdated then and current again since). A request posted before Axle kept these
+  marks proves nothing either. A re-raised thread does not block on its own: auto-complete
   and auto-merge count it as settled, and it does not send a delivering task back to
   `claimed`. It is still listed, marked "re-raised": in the findings note to the agent, in
   the "not clean" reason ("1 unresolved review thread(s) (and 1 re-raised)"), and on the
   task page, under **Not blocking** whatever its severity. The findings note tells the agent
   to reply why and resolve it. A re-raised thread still holds the next review request until
   it is resolved, as every open thread does. Anything else blocks as usual: another finding
-  on the same line, the same one worded differently, a request you posted yourself or a
-  round 1 request (neither waits for threads to be resolved), or a request older than the comments Axle reads.
+  on the same line, the same one worded differently, or no record of Axle's that the
+  earlier thread was resolved in between (a request you posted yourself, even a copy of
+  Axle's, records nothing).
   Axle reads only a thread's end line, so a multi-line thread matches on its last line.
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
   subtasks is the agents' rule.

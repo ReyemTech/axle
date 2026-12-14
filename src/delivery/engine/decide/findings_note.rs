@@ -28,7 +28,14 @@ pub struct Item {
 /// The open review feedback on `s`: unresolved threads still on the diff that the PR's
 /// author did not open, then change requests on the head by anyone but the author that the
 /// same reviewer has not since answered with an approval or change request on the head.
+/// No thread is marked re-raised: that needs the PR's engine marks (`items_with`).
 pub fn items(s: &PrSnapshot) -> Vec<Item> {
+    items_with(s, &[])
+}
+
+/// `items`, marking the threads that are re-raised (`PrSnapshot::re_raised`) by the PR's
+/// engine `marks`.
+pub fn items_with(s: &PrSnapshot, marks: &[crate::store::EngineMark]) -> Vec<Item> {
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let not_author = |login: &str| Some(login) != author;
     let mut out: Vec<Item> = s
@@ -56,7 +63,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 }),
                 body: Some(c.body.clone()),
                 at: Some(c.created_at),
-                re_raised: s.re_raised(t),
+                re_raised: s.re_raised(t, marks),
             })
         })
         .collect();
@@ -260,7 +267,7 @@ mod tests {
             c.created_at = datetime!(2026-12-09 11:00 UTC);
         }
         s.threads.items = vec![thread("t1", "rev", true, false), again];
-        // Not re-raised until Axle's request shows the earlier thread was settled first.
+        // Not re-raised until Axle's record shows the earlier thread was settled first.
         assert!(!items(&s)[0].re_raised);
         let asked = |round| {
             comment(
@@ -277,17 +284,25 @@ mod tests {
                 datetime!(2026-12-09 10:30 UTC),
             )
         };
-        // Round 1 is requested whatever the threads say: no proof.
-        s.conversation.comments.push(asked(1));
+        use crate::delivery::engine::model::posted_mark;
+        s.conversation.comments.push(asked(2));
+        // A request comment the engine has no record of posting (a copy) proves nothing.
+        assert!(!items_with(&s, &[])[0].re_raised);
+        // Nor does a record whose read did not have t1 resolved.
+        let marks = vec![posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:30 UTC),
+            &[],
+        )];
+        assert!(!items_with(&s, &marks)[0].re_raised);
+        let marks = vec![posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:30 UTC),
+            &["t1"],
+        )];
+        // `items` reads no marks, so it marks nothing re-raised.
         assert!(!items(&s)[0].re_raised);
-        // A request within `SETTLED_MARGIN` of the earlier thread may have been decided on
-        // a read from before it: no proof either.
-        let mut soon = asked(2);
-        soon.created_at = datetime!(2026-12-09 10:05 UTC);
-        s.conversation.comments = vec![soon];
-        assert!(!items(&s)[0].re_raised);
-        s.conversation.comments = vec![asked(2)];
-        let found = items(&s);
+        let found = items_with(&s, &marks);
         assert_eq!(found.len(), 1);
         assert!(found[0].re_raised);
     }

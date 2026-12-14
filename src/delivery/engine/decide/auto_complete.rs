@@ -82,7 +82,7 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     }
     // A re-raised thread (a resolved finding raised again on unchanged lines) does not
     // block on its own.
-    let (open, re_raised) = s.open_thread_counts();
+    let (open, re_raised) = s.open_thread_counts(marks);
     if open > 0 {
         let also = if re_raised > 0 {
             format!(" (and {re_raised} re-raised)")
@@ -571,7 +571,13 @@ fn thread_id(t: &Thread) -> String {
 /// reopened once. Each completion is its own episode, so a thread resolved and later
 /// unresolved on the same head (which a snapshot cannot tell from one never resolved), or a
 /// completion with threads still open, sends the task back again.
-fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action> {
+fn reopen(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    task: &TaskLink,
+    n: i64,
+    head: &str,
+) -> Option<Action> {
     // When the read started, not when this PR's snapshot was made: a batch read is
     // fetched once, then made into snapshots one PR at a time.
     let read_after = task
@@ -585,7 +591,7 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
         .threads
         .items
         .iter()
-        .filter(|t| !t.resolved && !t.outdated && !s.re_raised(t))
+        .filter(|t| !t.resolved && !t.outdated && !s.re_raised(t, marks))
         .filter(|t| read_after || !before(t))
         .collect();
     if open.is_empty() {
@@ -765,7 +771,7 @@ pub fn rule(
                                 "task is past Merged; review findings no longer reopen it".into(),
                             );
                         }
-                        if let Some(a) = reopen(s, &task, n, head) {
+                        if let Some(a) = reopen(s, marks, &task, n, head) {
                             return Decision::Act(a);
                         }
                     }
@@ -1648,15 +1654,13 @@ mod tests {
         settled.resolved = true;
         let again = open_thread("t2", 12, datetime!(2026-12-09 10:20 UTC));
         s.threads.items.extend([settled, again]);
-        // Without Axle's request in between, the earlier thread may have been resolved after
+        // Without Axle's record in between, the earlier thread may have been resolved after
         // the new one was opened: it blocks.
         assert_eq!(
             unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("PR #7 has 1 unresolved review thread(s)")
         );
-        // Axle asked for round 2 at 10:10, 10 minutes after the first thread (every thread
-        // was settled then); Codex answered it
-        // on the head at 10:15.
+        // A request for round 2 at 10:10, which Codex answered on the head at 10:15.
         s.conversation.comments.push(comment(
             "c1",
             person("axle-app[bot]", true),
@@ -1671,16 +1675,44 @@ mod tests {
             submitted_at: Some(datetime!(2026-12-09 10:15 UTC)),
             comments: Some(1),
         });
-        assert_eq!(unclean(&s, &[], &ctx(TaskStatus::Claimed)), None);
+        // A request comment the engine has no record of posting (a hand-copied one) proves
+        // nothing: the thread still blocks and still reopens.
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("PR #7 has 1 unresolved review thread(s)")
+        );
         let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
-        assert!(!matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
+        assert!(matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
+        // The engine's record of its post, with t1 resolved in the read it decided on, does.
+        use crate::delivery::engine::model::posted_mark;
+        let posted = [posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:10:02 UTC),
+            &["t1"],
+        )];
+        assert_eq!(unclean(&s, &posted, &ctx(TaskStatus::Claimed)), None);
+        assert!(!matches!(rule(&s, &posted, &c, NOW), Decision::Act(_)));
+        // A record without t1 resolved (it was outdated then, and current again since), or
+        // one not between the two threads, proves nothing, whatever the conversation shows.
+        let outdated = [posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:10 UTC),
+            &[],
+        )];
+        assert!(unclean(&s, &outdated, &ctx(TaskStatus::Claimed)).is_some());
+        let late = [posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:25 UTC),
+            &["t1"],
+        )];
+        assert!(unclean(&s, &late, &ctx(TaskStatus::Claimed)).is_some());
         let mut fresh = s.clone();
         fresh
             .threads
             .items
             .push(open_thread("t3", 40, datetime!(2026-12-09 10:20 UTC)));
         assert_eq!(
-            unclean(&fresh, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            unclean(&fresh, &posted, &ctx(TaskStatus::Claimed)).as_deref(),
             Some("PR #7 has 1 unresolved review thread(s) (and 1 re-raised)")
         );
     }

@@ -356,7 +356,14 @@ impl ServicePerformer {
                 effect
             }
             ActionKind::NoteFindings { .. } => {
-                let items: Vec<Feedback> = findings_note::items(t.snapshot)
+                // The engine's marks prove which review requests it posted, which tells a
+                // re-raised thread (`PrSnapshot::re_raised`); read only when one may be.
+                let marks = if t.snapshot.may_re_raise() {
+                    d.store().engine_marks(t.key).await?
+                } else {
+                    Vec::new()
+                };
+                let items: Vec<Feedback> = findings_note::items_with(t.snapshot, &marks)
                     .into_iter()
                     .map(|i| Feedback {
                         who: i.who,
@@ -373,7 +380,8 @@ impl ServicePerformer {
                 };
                 // A key scoped `:after:<ts>` is the replacement for a lapsed request.
                 let again = action.idempotency_key.contains(":after:");
-                d.engine_request_review(client, task, pr, head, *round, again)
+                let settled = crate::delivery::engine::model::settled_threads(t.snapshot);
+                d.engine_request_review(client, t.key, &settled, task, pr, head, *round, again)
                     .await?
             }
             ActionKind::NoteReviewWanted { round, ignored_at } => {

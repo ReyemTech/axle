@@ -464,8 +464,9 @@ pub struct FindingRow {
 }
 
 /// The review comment ids of `pr`'s threads that re-raise a resolved finding on unchanged
-/// lines (`Threads::re_raised`), from the engine's stored snapshot of it. Empty when there
-/// is none or it cannot be read: the mark is a label, and the engine decides what blocks.
+/// lines (`PrSnapshot::re_raised`), from the engine's stored snapshot of it and its marks.
+/// Empty when there is none or they cannot be read: the mark is a label, and the engine
+/// decides what blocks.
 /// `host` is the engine's GitHub host (`github::github_host`).
 pub async fn re_raised_comments(store: &dyn Store, host: &str, pr: &TaskPr) -> HashSet<i64> {
     use crate::delivery::engine::model::PrSnapshot;
@@ -484,10 +485,18 @@ pub async fn re_raised_comments(store: &dyn Store, host: &str, pr: &TaskPr) -> H
     let Ok(snap) = PrSnapshot::from_stored(&stored) else {
         return HashSet::new();
     };
+    // The engine's marks prove which requests it posted (`PrSnapshot::re_raised`); read
+    // only when a thread could be re-raised at all.
+    if !snap.may_re_raise() {
+        return HashSet::new();
+    }
+    let Ok(marks) = store.engine_marks(&key).await else {
+        return HashSet::new();
+    };
     snap.threads
         .items
         .iter()
-        .filter(|t| snap.re_raised(t))
+        .filter(|t| snap.re_raised(t, &marks))
         .filter_map(|t| t.number)
         .collect()
 }
