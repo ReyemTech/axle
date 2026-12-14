@@ -19,6 +19,7 @@ use axum::Extension;
 use axum::extract::{Query, RawQuery, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
+use std::collections::HashMap;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -29,7 +30,8 @@ use super::views::{
     picker_over, project_options,
 };
 use crate::domain::{
-    Actor, Address, Message, MessageId, ProjectId, Task, TaskId, TaskStatus, ack_state,
+    Actor, Address, Message, MessageId, ProjectId, Task, TaskEventKind, TaskId, TaskStatus,
+    ack_state,
 };
 use crate::http::AppState;
 use crate::service::messages::InboxFilter;
@@ -159,9 +161,9 @@ pub struct FinishedRow {
     pub owner: Option<String>,
     /// Its newest PR: `(text, url)`, e.g. `("PR #312 merged", url)`.
     pub pr: Option<(String, String)>,
-    /// RFC 3339, for `<time datetime>`.
-    pub done_at: String,
-    pub done_ago: String,
+    /// RFC 3339, from the done timestamp or cancellation event.
+    pub finished_at: String,
+    pub finished_ago: String,
     /// `unseen`, `acked` or `auto-acked`.
     pub state: &'static str,
 }
@@ -784,6 +786,22 @@ pub(super) async fn finished_rows(
     let parents: Vec<TaskId> = tasks.iter().filter_map(|t| t.parent_id).collect();
     labels.prefetch_titles(&parents).await?;
     let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+    let cancelled_ids: Vec<TaskId> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Cancelled)
+        .map(|t| t.id)
+        .collect();
+    let cancelled_at: HashMap<TaskId, OffsetDateTime> = if cancelled_ids.is_empty() {
+        HashMap::new()
+    } else {
+        labels
+            .store
+            .latest_task_events(&cancelled_ids, TaskEventKind::Cancelled)
+            .await?
+            .into_iter()
+            .map(|event| (event.task_id, event.at))
+            .collect()
+    };
     let prs = if ids.is_empty() {
         Vec::new()
     } else {
@@ -818,7 +836,21 @@ pub(super) async fn finished_rows(
             };
             (text, p.url.clone())
         });
-        let done_at = t.done_at.unwrap_or(t.updated_at);
+        let finished_at = match t.status {
+            TaskStatus::Done => t
+                .done_at
+                .ok_or_else(|| UiError::Internal(format!("done task {} has no done_at", t.id)))?,
+            TaskStatus::Cancelled => *cancelled_at.get(&t.id).ok_or_else(|| {
+                UiError::Internal(format!("cancelled task {} has no cancellation event", t.id))
+            })?,
+            status => {
+                return Err(UiError::Internal(format!(
+                    "task {} has unfinished status {}",
+                    t.id,
+                    status.as_str()
+                )));
+            }
+        };
         rows.push(FinishedRow {
             id: t.id.to_string(),
             outcome: t.status.as_str(),
@@ -827,8 +859,8 @@ pub(super) async fn finished_rows(
             parent,
             owner,
             pr,
-            done_at: done_at.format(&Rfc3339).unwrap_or_default(),
-            done_ago: ago(now, done_at),
+            finished_at: finished_at.format(&Rfc3339).unwrap_or_default(),
+            finished_ago: ago(now, finished_at),
             state: state_of(t),
         });
     }

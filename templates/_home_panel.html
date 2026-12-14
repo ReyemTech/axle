@@ -55,7 +55,7 @@
       {% call ui::pill(r.project) %}{% endcall %}
       {% if let Some(o) = r.owner %}<span class="muted">by <span class="owner">{{ o }}</span></span>{% endif %}
       {% if let Some((text, url)) = r.pr %}{% call ui::chip_link("pr", text, url, "The task's pull request") %}{% endcall %}{% endif %}
-      <span class="muted"><time datetime="{{ r.done_at }}" title="{{ r.done_at }}">{{ r.done_ago }}</time></span>
+      <span class="muted"><time datetime="{{ r.finished_at }}" title="{{ r.finished_at }}">{{ r.finished_ago }}</time></span>
     </li>
   {% endfor %}
   </ul>

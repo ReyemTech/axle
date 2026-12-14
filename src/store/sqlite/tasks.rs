@@ -179,10 +179,26 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
         (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
             "status IN ('done', 'cancelled') AND ",
             " AND (?12 IS NULL
-                    OR (COALESCE(done_at, updated_at), id) < (
-                        SELECT COALESCE(done_at, updated_at), id FROM tasks
-                         WHERE scope_id = ?1 AND id = ?12))
-                 ORDER BY COALESCE(done_at, updated_at) DESC, id DESC
+                    OR (COALESCE(done_at, (SELECT e.created_at FROM task_events e
+                                            WHERE e.scope_id = tasks.scope_id
+                                              AND e.task_id = tasks.id
+                                              AND e.kind = 'cancelled'
+                                            ORDER BY e.created_at DESC, e.id DESC LIMIT 1)), id)
+                       < (SELECT COALESCE(cursor_task.done_at,
+                                          (SELECT e.created_at FROM task_events e
+                                            WHERE e.scope_id = cursor_task.scope_id
+                                              AND e.task_id = cursor_task.id
+                                              AND e.kind = 'cancelled'
+                                            ORDER BY e.created_at DESC, e.id DESC LIMIT 1)),
+                                 cursor_task.id
+                            FROM tasks cursor_task WHERE cursor_task.scope_id = ?1
+                              AND cursor_task.id = ?12))
+                 ORDER BY COALESCE(done_at, (SELECT e.created_at FROM task_events e
+                                              WHERE e.scope_id = tasks.scope_id
+                                                AND e.task_id = tasks.id
+                                                AND e.kind = 'cancelled'
+                                              ORDER BY e.created_at DESC, e.id DESC LIMIT 1)) DESC,
+                          id DESC
                  LIMIT ?13"
         ),
         (TaskOrder::Created, _, true, _) => list_sql!("parent_id = ?5 AND ", created!()),

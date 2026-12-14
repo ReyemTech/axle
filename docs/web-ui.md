@@ -1033,7 +1033,8 @@ task changes state.
 ### Finished tasks
 
 **Finished tasks** lists every finished task, subtasks included, newest first, 50 to a page;
-**Older finished tasks** loads the next page. Each row shows **done**, the title, project, the parent for a subtask, who finished it, its
+**Older finished tasks** loads the next page. History includes cancelled tasks; each row shows
+its outcome (**done** or **cancelled**), the title, project, the parent for a subtask, who finished it, its
 current PR (an open one, else the merged one, so not a closed PR a newer one replaced), when it finished, and its state in words:
 
 - **unseen**: finished recently and not acked yet; it is on the board.
@@ -1043,7 +1044,8 @@ current PR (an open one, else the merged one, so not a closed PR a newer one rep
 
 Filter by project, or search titles (case-insensitive for ASCII letters, and Postgres folds other letters too; `%` and `_` match literally), then
 press **Show**. **Show only auto-acked, unseen** lists the tasks behind the board's
-"N auto-acked, unseen" line, respecting the project filter. There, **Ack these** acks exactly
+"N auto-acked, unseen" line, respecting the project filter; this view includes done tasks only.
+There, **Ack these** acks exactly
 the rows on the page (up to 50) and returns to the same list.
 
 

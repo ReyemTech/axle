@@ -50,7 +50,7 @@
       {% if let Some((pid, ptitle)) = r.parent %}<span class="muted">Subtask of <a href="/ui/tasks/{{ pid }}">{{ ptitle }}</a></span>{% endif %}
       {% if let Some(o) = r.owner %}<span class="muted">by <span class="owner">{{ o }}</span></span>{% endif %}
       {% if let Some((text, url)) = r.pr %}{% call ui::chip_link("pr", text, url, "The task's pull request") %}{% endcall %}{% endif %}
-      <span class="muted">done <time datetime="{{ r.done_at }}" title="{{ r.done_at }}">{{ r.done_ago }}</time></span>
+      <span class="muted">finished <time datetime="{{ r.finished_at }}" title="{{ r.finished_at }}">{{ r.finished_ago }}</time></span>
     </div>
     <span class="ack-state" data-ack="{{ r.state }}">{{ r.state }}</span>
   </li>
