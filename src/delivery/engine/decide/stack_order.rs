@@ -70,7 +70,8 @@
 //! the order is carried out as for an answer. Every sibling a draft: nothing is asked. Two
 //! or more drafts end up sharing the bottom PR's branch and are ordered by a later round.
 //! A draft's own pass skips ("PR is a draft") until a round holding it is open; from then
-//! on it carries out its part (rebase, retarget) like any upper PR. With a draft upper, the
+//! on it carries out its part (rebase, retarget) like any upper PR. With a draft upper, or a
+//! draft bottom the owner chose with "#N at the bottom" (the choice is honoured), the
 //! retarget alone completes the round: `stack_register` stacks it once it is ready. A draft
 //! that becomes ready mid-round changes nothing: it stays an upper PR of the order in effect.
 //!
@@ -564,7 +565,8 @@ pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
 /// upper, GitHub shows it in an open stack right above `lower`. The retarget alone
 /// completes the round while another open PR outside the round also targets the parent's
 /// branch (a sibling joined mid-round: that stack cannot be registered, `stack_register`
-/// waits for the new set's order, and that round waits for this one), and without a write
+/// waits for the new set's order, and that round waits for this one), while any PR of the
+/// chain is a draft (`stack_register` skips a chain holding one), and without a write
 /// credential (the engine cannot register the stack itself; asking for that is
 /// `stack_register`'s own job, outside this round).
 fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
@@ -583,10 +585,11 @@ fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
             && x.change.target_branch == set.branch()
             && set.member(x.change.number).is_none()
     });
-    // `stack_register` does not stack a draft: with a draft upper, the retarget alone
-    // completes the round, and the stack is registered once it is ready.
-    let draft_upper = uppers.iter().any(|m| is_draft(m));
-    if joined || !ctx.can_write || draft_upper {
+    // `stack_register` does not stack a chain holding a draft: with a draft anywhere in the
+    // chosen chain (an upper, or a bottom the owner chose with "#N at the bottom"), the
+    // retarget alone completes the round, and the stack is registered once it is ready.
+    let draft = lower.change.draft || uppers.iter().any(|m| is_draft(m));
+    if joined || !ctx.can_write || draft {
         return true;
     }
     match uppers.as_slice() {
@@ -1616,6 +1619,34 @@ mod tests {
         // Other engine posts never answer.
         let other = asked(Some(COORD), &[(true, "#9 at the bottom")]);
         assert_eq!(answer(&other.thread, &[8, 9]), None);
+    }
+
+    #[test]
+    fn a_draft_chosen_as_the_bottom_completes_once_the_ready_sibling_is_retargeted() {
+        // #8 is a draft; the owner overrides the engine's decision with "#8 at the bottom".
+        let ask = || {
+            asked(
+                Some(COORD),
+                &[(true, &decided_answer(9)), (false, "#8 at the bottom")],
+            )
+        };
+        assert_eq!(answer(&ask().thread, &[8, 9]), Some(8));
+        // The ready #9 retargeted onto the draft's branch: stack_register skips a chain
+        // holding a draft, so the retarget alone completes the round (with a write
+        // credential too).
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask()));
+        s.members[0].snapshot.as_mut().unwrap().change.draft = true;
+        s.members[1].snapshot.as_mut().unwrap().change.target_branch = "feat/8".into();
+        let c = with(s);
+        for n in [8, 9] {
+            assert!(
+                matches!(
+                    acted(decide_with(&member(&c, n), &c, true)).kind,
+                    ActionKind::CloseStackOrder { done: true, .. }
+                ),
+                "PR #{n}"
+            );
+        }
     }
 
     #[test]
