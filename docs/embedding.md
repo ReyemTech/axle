@@ -299,9 +299,10 @@ let server = builder.with_mcp_tools(tools).build()?;
 - **Errors.** `ToolError::invalid` shows its message; `ToolError::coded` adds a stable code
   in `_meta["ai.axle/errorCode"]`; `ToolError::internal` logs its detail and shows
   `internal error`. A panic in a handler is caught and shown as `internal error`.
-- **Offline listing.** While the server is unreachable, `axl bridge` answers `tools/list`
-  from its compiled catalog, which knows only the core tools: extension tools disappear
-  until the server is back.
+- **Bridge listing.** `axl bridge` answers `tools/list` from its compiled catalog, which
+  knows only the core tools, while the server is unreachable and in sessions that enrol on
+  their first call (`codex exec`, `codex review`): those clients do not see extension
+  tools.
 
 ## Delivery engine
 
@@ -315,7 +316,7 @@ The `AppState` setters they replace still work.
 | `with_engine_rule(Arc<dyn Rule>)` | a rule, after the built-in ones |
 | `with_action_handler(Arc<dyn ActionHandler>)` | the handler of one custom action kind |
 | `with_observer_extension(Arc<dyn ObserverExtension>)` | facts attached to every PR snapshot (`PrSnapshot::extra[key]`) |
-| `with_forge_scopes(Arc<dyn ForgeScopes>)` | routing of forge deliveries and install callbacks to scopes |
+| `with_forge_scopes(Arc<dyn ForgeScopes>)` | routing of forge deliveries and install callbacks to scopes; App installations then bind only through the signed install state |
 | `with_github(read, merge)` | the scope's GitHub credentials, instead of the configuration's |
 
 Your rule shows on the Engine page (Health tab, **Rule owners**; the Activity tab's rule

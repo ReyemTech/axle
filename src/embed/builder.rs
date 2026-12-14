@@ -240,7 +240,9 @@ impl ServerBuilder {
         self
     }
 
-    /// Hands forge deliveries and install callbacks to the scopes `scopes` names.
+    /// Hands forge deliveries and install callbacks to the scopes `scopes` names. The
+    /// scope's GitHub App installations then bind only through a signed install state, not
+    /// automatically as on a one-scope server.
     pub fn with_forge_scopes(mut self, scopes: Arc<dyn ForgeScopes>) -> Self {
         self.forge_scopes = Some(scopes);
         self
@@ -283,14 +285,17 @@ impl ServerBuilder {
         if !self.observers.is_empty() {
             state = state.with_observer_extensions(self.observers);
         }
+        // Without `forge_scopes` the server serves one scope, so every installation of the
+        // App is this scope's. With it, installations bind through the signed install state
+        // the router hands to the named scope (the resolver's default).
+        let one_scope = self.forge_scopes.is_none();
         if let Some(scopes) = self.forge_scopes {
             state = state.with_forge_scopes(scopes);
         }
         if let Some((read, merge)) = self.github {
             state = state.with_github(read, merge);
         }
-        // The server serves one scope, so every installation of the App is this scope's.
-        if let Some(resolver) = &state.credentials {
+        if one_scope && let Some(resolver) = &state.credentials {
             resolver.set_binding(crate::delivery::github::resolver::Binding::Auto);
         }
         let directory: Arc<dyn ScopeDirectory> = self
