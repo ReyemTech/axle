@@ -47,6 +47,7 @@ pub fn routes() -> Router<AppState> {
         .route("/activity", post(activity))
         .route("/wake/result", post(wake_result))
         .route("/wake/validate", post(wake_validate))
+        .route("/wake/pending", post(wake_pending))
         .route("/receiver", post(receiver).delete(release_receiver))
         .route("/receiver/pending", post(receiver_pending))
         .route("/session", get(session_state))
@@ -1328,6 +1329,39 @@ async fn receiver_pending(
         cursor: p.cursor,
     })
     .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WakePendingRequest {
+    pub session_id: SessionId,
+    /// Mail newer than this message counts. An id that names no message (a bridge makes one
+    /// up from a time) counts by its UUIDv7 time; absent, all undelivered direct mail does.
+    #[serde(default)]
+    pub after: Option<MessageId>,
+}
+
+/// A bridge reconciling after an in-place switch or a reconnect: whether direct mail newer
+/// than `after` would wake the session now, by the router's own rules
+/// (`WakeService::receiver_pending`). The session's own token may ask, with no receiver
+/// lease: the bridge delivers its wakes itself. Reads only.
+async fn wake_pending(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<WakePendingRequest>,
+) -> Result<Json<PendingResponse>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let p = state
+        .wake
+        .receiver_pending(r.session.id, req.after)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(PendingResponse {
+        wake: p.wake,
+        count: p.count,
+        newer: p.newer,
+        held: p.held,
+        cursor: p.cursor,
+    }))
 }
 
 /// The wake channel a heartbeat records: a live receiver lease (an `axl watch`) makes a

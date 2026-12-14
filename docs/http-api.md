@@ -18,6 +18,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
 | `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
+| `POST /v1/wake/pending` | bearer token | The same answer for a bridge after an in-place switch or a reconnect, without a receiver lease |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -492,7 +493,8 @@ falls back to `none` in the same write. `200 {"released": bool}`. Errors as for 
 What an `axl watch` asks after a gap in its event stream (a reconnect or a `Lagged` event),
 since a wake published during the gap is not sent again. Body:
 `{"session_id", "receiver_id", "after"}`, where `after` is the newest message id the watcher
-has accounted for (absent on its first call). Only the live holder of the session's receiver
+has accounted for (absent on its first call). An `after` that names no message (one since purged) counts by its UUIDv7
+time: mail created at or after it. Only the live holder of the session's receiver
 lease is answered; anyone else gets `409 {"wake": false, "count": 0, "cursor": after}`.
 
 The server looks at direct mail to the session or its agent that is neither acked nor
@@ -510,6 +512,44 @@ would wake the session, `newer` undelivered direct messages are newer than `afte
 the rules say, `held` would wake it but are held for now (wake-ups paused, quiet hours, peer
 mail while the session is busy; the watcher asks again after its next renewal), and `cursor` is the newest message considered (the caller's `after`
 when there is none), which the watcher stores once it has printed.
+
+## `POST /v1/wake/pending`
+
+What a bridge asks once after it switched binaries in place, and after its event stream
+reconnects, since events are hints and a wake whose outbox row was missed by the replay (or
+published while no stream was open) is not sent again. Body: `{"session_id", "after"}`. Only
+the token that registered the session is answered (another token's session is 403, an
+unknown one 404); no receiver lease is needed, since the bridge delivers its own wakes. It
+reads only: nothing is logged and no lease or reservation changes.
+
+`after` is a message id, as for `/v1/receiver/pending`; absent, all undelivered direct mail
+counts. An id that names no message (one since purged, or one the bridge makes up) is read
+as a time: mail created at or after its UUIDv7 timestamp counts. The bridge sends a UUIDv7 for its
+stream's last `Cursor` position less 10 minutes, with no random bits (after a switch with
+no position, the Unix epoch: all undelivered mail). The answer is the one
+`/v1/receiver/pending` gives, by the same rules: `200 {"wake": bool, "count", "newer",
+"held", "cursor"}`.
+
+When the stream handed over mail wakes before its first `Cursor`, the bridge waits until
+they are delivered: if one reached the harness it asks only about mail since the server
+made that wake (`after` is a UUIDv7 for the time in the wake's own UUIDv7 id, by the
+server's clock, so never later than the delivery), otherwise about the whole gap. While a notice
+waits for a busy harness, a later reconcile adopts it instead of queuing another. When `wake` is true, the bridge queues one mail notice (`[axle] N unread Axle messages are waiting for
+this session. Read them with fetch_inbox.`) on the lane that never steers, under an id of
+its own for that switch or stream position, so it is delivered once and its outcome is not
+reported to `/v1/wake/result`. A notice that does not reach the harness (held, failed) is
+followed by a new question and, if mail still waits, a new notice. A later reconcile at
+the same position sends a notice only when the answer's `cursor` (its newest message) is
+not the one a delivered notice already announced. A stream that ends before
+its first `Cursor` is reconciled from when it opened, by the server's clock (the stream
+response's `Date` header; without one, all undelivered mail is asked about). Held mail
+(`held` above 0, even beside waking mail whose notice was delivered) and a failed request are asked
+about again every heartbeat interval until an answer settles it, a newer reconcile for the
+session takes over, or the bridge switches again (the earliest unsettled position crosses
+the switch). A bridge talking to an older server without this route (a bare 404, with no
+`error` body) stops asking for the rest of the process, silently. Task,
+autonomy and handoff-reset wakes have no durable source to reconcile from yet: only mail is
+covered.
 
 ## `GET /v1/session`
 

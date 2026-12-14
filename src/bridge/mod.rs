@@ -405,6 +405,9 @@ struct Inner {
     busy: reexec::Busy,
     /// Set once the server turned out to be from before the `X-Axl-Session` header: no
     /// wake stream subscribes again in this process (`wake::wake_loop`).
+    /// The server has no `POST /v1/wake/pending` (it answered 404): an older server, never
+    /// asked again by this process.
+    wake_pending_missing: std::sync::atomic::AtomicBool,
     events_too_old: std::sync::atomic::AtomicBool,
     /// The warnings logged so far (`Bridge::warn`), oldest first.
     warnings: StdMutex<Vec<String>>,
@@ -516,6 +519,7 @@ impl Bridge {
                 late_presence: StdMutex::new(None),
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
+                wake_pending_missing: std::sync::atomic::AtomicBool::new(false),
                 warnings: StdMutex::default(),
             }),
         }
@@ -552,6 +556,12 @@ impl Bridge {
     /// that process already took.
     pub fn resume_listeners(&self, stopped_ms: Option<u64>, seen: &[String]) {
         self.inner.busy.resume_from(stopped_ms, seen);
+    }
+
+    /// Each session's wake book from the process this one replaced in place (`reexec`),
+    /// with the last stream position its next stream replays and reconciles from.
+    pub fn restore_wake_books(&self, books: Vec<(SessionId, reexec::WakeBook)>) {
+        self.inner.busy.restore_wake_books(books);
     }
 
     /// The mapped chat sessions as an in-place switch hands them over (`reexec`).
@@ -1288,6 +1298,78 @@ impl Bridge {
     }
 }
 
+impl Bridge {
+    /// Whether direct mail newer than `after` would wake `session` now (`POST
+    /// /v1/wake/pending`). A server without the route answers `Rejected::NotFound`.
+    async fn wake_pending(
+        &self,
+        http: &reqwest::Client,
+        session: SessionId,
+        after: uuid::Uuid,
+    ) -> Result<wake::PendingMail, Rejected> {
+        use std::sync::atomic::Ordering;
+        if self.inner.wake_pending_missing.load(Ordering::SeqCst) {
+            return Err(Rejected::NotFound);
+        }
+        let token = self.inner.config.token().map_err(Rejected::Other)?;
+        let url = format!("{}/v1/wake/pending", self.inner.config.server_url);
+        let response = http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&json!({ "session_id": session, "after": after }))
+            .send()
+            .await
+            .map_err(|e| Rejected::Other(format!("cannot reach the server at {url}: {e}")))?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            // A route this server lacks is a bare 404; an unknown session's names its error
+            // and says nothing about the other sessions.
+            let body = response.text().await.unwrap_or_default();
+            if serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").cloned())
+                .is_none()
+            {
+                self.inner
+                    .wake_pending_missing
+                    .store(true, Ordering::SeqCst);
+            }
+            return Err(Rejected::NotFound);
+        }
+        if !status.is_success() {
+            return Err(Rejected::Other(format!(
+                "wake reconcile rejected ({status})"
+            )));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| Rejected::Other(format!("wake reconcile answer was invalid: {e}")))?;
+        let number = |key: &str| {
+            body.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u32::try_from(c).ok())
+                .unwrap_or(0)
+        };
+        Ok(
+            if body.get("wake").and_then(serde_json::Value::as_bool) == Some(true) {
+                wake::PendingMail::Wake {
+                    count: number("count").max(1),
+                    held: number("held"),
+                    newest: body
+                        .get("cursor")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                }
+            } else if number("held") > 0 {
+                wake::PendingMail::Held
+            } else {
+                wake::PendingMail::Nothing
+            },
+        )
+    }
+}
+
 enum Rejected {
     NotFound,
     Other(String),
@@ -1504,7 +1586,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         bridge.restore_chats(&r.chats);
         bridge.inner.busy.restore(r.deferred.clone());
         bridge.resume_listeners(r.listeners_stopped_ms, &r.seen);
-        bridge.inner.busy.restore_wake_books(r.wake_books.clone());
+        bridge.restore_wake_books(r.wake_books.clone());
     }
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {
