@@ -508,8 +508,10 @@ pub mod pg {
     use axle::domain::{ScopeId, ScopeInfo};
     use axle::store::postgres::PostgresStore;
     use axle::store::{DEFAULT_SCOPE_NAME, Storage, Store, open_storage};
-    use sqlx::AssertSqlSafe;
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::time::{Duration, Instant};
+
+    use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+    use sqlx::{AssertSqlSafe, Connection};
 
     /// The role the test stores run as: no superuser, no `BYPASSRLS`, owns nothing, so
     /// row-level security applies to it. Created once per server, never dropped.
@@ -555,11 +557,7 @@ pub mod pg {
                         Ok(())
                     })
                 })
-                .connect_with(
-                    self.admin
-                        .clone()
-                        .options([("search_path", self.name.as_str())]),
-                )
+                .connect_with(self.options())
                 .await
                 .expect("connect raw test pool")
         }
@@ -584,10 +582,12 @@ pub mod pg {
                 .expect("connect raw scoped test pool")
         }
 
-        /// Connect options on this test's schema.
+        /// Connect options on this test's schema. Their `application_name` is the schema's
+        /// name, so `drop` finds and ends what the test left connected.
         pub fn options(&self) -> PgConnectOptions {
             self.admin
                 .clone()
+                .application_name(&self.name)
                 .options([("search_path", self.name.as_str())])
         }
 
@@ -595,6 +595,7 @@ pub mod pg {
         pub fn options_as(&self, role: &str) -> PgConnectOptions {
             self.admin
                 .clone()
+                .application_name(&self.name)
                 .options([("search_path", self.name.as_str()), ("role", role)])
         }
 
@@ -632,21 +633,89 @@ pub mod pg {
             &self.name
         }
 
+        /// Drops the schema, even while something the test started still uses it: a spawned
+        /// task, ticker, relay or pool the body left running. Each attempt first ends every
+        /// other backend that holds or awaits a lock on the schema or one of its relations,
+        /// or that a pool of this schema opened (their `application_name` is the schema's
+        /// name), then drops under a `lock_timeout`; a writer that slips in between, a lost
+        /// deadlock or a timed-out lock means another attempt, with backoff, up to
+        /// `DROP_DEADLINE`. Only this schema's name selects backends, so another test's
+        /// connections are never touched.
         pub async fn drop(self) {
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(self.admin)
-                .await
-                .expect("connect to drop test schema");
-            sqlx::query(AssertSqlSafe(format!(
-                "DROP SCHEMA \"{}\" CASCADE",
-                self.name
-            )))
-            .execute(&pool)
-            .await
-            .expect("drop test schema");
-            pool.close().await;
+            let deadline = Instant::now() + DROP_DEADLINE;
+            let mut backoff = Duration::from_millis(50);
+            for attempt in 1.. {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let outcome =
+                    match tokio::time::timeout(left, drop_attempt(&self.admin, &self.name)).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(format!("attempt {attempt} did not finish in time")),
+                    };
+                let error = match outcome {
+                    Ok(()) => return,
+                    Err(error) => error,
+                };
+                if Instant::now() + backoff >= deadline {
+                    panic!(
+                        "drop test schema {}: gave up after {attempt} attempts: {error}",
+                        self.name
+                    );
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            }
         }
+    }
+
+    /// How long `TestSchema::drop` keeps trying before it fails the test instead of hanging.
+    const DROP_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// One try at dropping schema `name` on a fresh admin connection (see `TestSchema::drop`).
+    async fn drop_attempt(admin: &PgConnectOptions, name: &str) -> Result<(), String> {
+        let mut conn = PgConnection::connect_with(admin)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let outcome = async {
+            // A lock the drop cannot get in time means: end the new holders and try again.
+            sqlx::query("SET lock_timeout = '2s'")
+                .execute(&mut conn)
+                .await?;
+            sqlx::query("SET statement_timeout = '20s'")
+                .execute(&mut conn)
+                .await?;
+            sqlx::query(
+                "SELECT count(pg_terminate_backend(pid, 5000))
+                   FROM (SELECT l.pid
+                           FROM pg_locks l
+                           JOIN pg_namespace n ON n.nspname = $1
+                           LEFT JOIN pg_class c ON c.oid = l.relation
+                          WHERE l.database IN (0, (SELECT oid FROM pg_database
+                                                    WHERE datname = current_database()))
+                            AND ((l.locktype = 'relation' AND c.relnamespace = n.oid)
+                                 OR (l.locktype = 'object'
+                                     AND l.classid = 'pg_namespace'::regclass
+                                     AND l.objid = n.oid))
+                         UNION
+                         SELECT pid
+                           FROM pg_stat_activity
+                          WHERE application_name = $1
+                            AND datname = current_database()) holders
+                  WHERE pid <> pg_backend_pid()",
+            )
+            .bind(name)
+            .execute(&mut conn)
+            .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS \"{name}\" CASCADE"
+            )))
+            .execute(&mut conn)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        }
+        .await
+        .map_err(|e| e.to_string());
+        let _ = conn.close().await;
+        outcome
     }
 
     /// A fresh, empty schema: created, but no migrations run.
