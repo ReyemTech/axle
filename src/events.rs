@@ -468,7 +468,8 @@ impl EventBus {
             host: host.to_string(),
             path: repo.to_string(),
         };
-        let qualifying = qualifying_repos(&*self.store, host).await?;
+        let now = self.clock.now();
+        let qualifying = qualifying_repos(&*self.store, host, now).await?;
         if !qualifying.iter().any(|candidate| {
             candidate.forge == target.forge && candidate.path.eq_ignore_ascii_case(&target.path)
         }) {
@@ -476,7 +477,7 @@ impl EventBus {
         }
         // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
         // when the elected engine is starting or temporarily disconnected from this bus.
-        enqueue_nudge(&*self.store, &target, self.clock.now()).await?;
+        enqueue_nudge(&*self.store, &target, now).await?;
         self.emit(Event::EngineNudge {
             repo: repo.to_string(),
         })
