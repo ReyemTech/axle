@@ -212,10 +212,11 @@ impl MergeRisk {
 
 /// The risk tier `a` (a PR's newest `auto_merge` decision) shows for the PR at `head`:
 /// `High` when a high-risk gate stopped it (its own, or a PR's below it in the stack), `Low`
-/// when it cleared every gate (a merge sent or about to be, a shadow "would merge", or a
-/// stacked PR that is ready). `None` for a decision at another head (a push since), or one
-/// that stopped at an earlier gate, so the tier was never reached, or at a later gate that
-/// leaves the merge to the owner anyway (a release PR, no write credential).
+/// when it cleared every gate and auto-merge acts on it (a merge sent or about to be, or a
+/// stacked PR that is ready). `None` for a decision at another head (a push since), one
+/// that stopped at an earlier gate, so the tier was never reached, one at a later gate that
+/// leaves the merge to the owner anyway (a release PR, no write credential), or a shadow
+/// "would merge", which sends nothing.
 pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     if a.rule != "auto_merge" || !a.head_sha.eq_ignore_ascii_case(head) {
         return None;
@@ -227,7 +228,8 @@ pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     if own.contains(" is high risk: ") {
         return Some(MergeRisk::High);
     }
-    matches!(state, "merged" | "queued" | "ready" | "would-merge").then_some(MergeRisk::Low)
+    // A shadow "would merge" sends nothing: the owner still merges, so no tier is claimed.
+    matches!(state, "merged" | "queued" | "ready").then_some(MergeRisk::Low)
 }
 
 /// The risk tier of each stack's current PR (`store::current_pr`), by its URL, from the
@@ -449,7 +451,8 @@ mod tests {
              #10: PR #10 is high risk: `Cargo.toml` matches `Cargo.toml`",
             none.clone(),
         );
-        assert_eq!(risk_of(&above, "aaaaaaaa1"), Some(MergeRisk::Low));
+        // Shadow sends nothing: no tier is claimed, and the higher PR's is not this one's.
+        assert_eq!(risk_of(&above, "aaaaaaaa1"), None);
         let merge = decision(
             Some("merge_pr"),
             "merge PR #9; stops below PR #10: PR #10 is high risk: `a` matches `a`",
@@ -461,11 +464,6 @@ mod tests {
             decision(
                 Some("merge_stack"),
                 "merge #8, #9 (up to #9) as one GitHub stack",
-                none.clone(),
-            ),
-            decision(
-                None,
-                "shadow: would merge #9 (up to #9); nothing is sent in shadow",
                 none.clone(),
             ),
             decision(
