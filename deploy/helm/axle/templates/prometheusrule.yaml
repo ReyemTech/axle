@@ -1,0 +1,115 @@
+{{- $pr := .Values.metrics.prometheusRule }}
+{{- if and $pr.enabled (not .Values.metrics.enabled) }}
+{{- fail "metrics.prometheusRule.enabled needs metrics.enabled=true: the alerts read the metrics port, which only exists when metrics are on" }}
+{{- end }}
+{{- if and $pr.enabled .Values.metrics.enabled }}
+{{- $r := $pr.rules }}
+{{- $sel := $pr.selector | default (printf "job=%q,namespace=%q" (include "axle.metricsServiceName" .) .Release.Namespace) }}
+{{- $runbook := $pr.runbookBaseUrl | trimSuffix "/" }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "axle.fullname" . }}
+  namespace: {{ $pr.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "axle.labels" . | nindent 4 }}
+    {{- with $pr.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: axle
+      rules:
+        {{- with $r.slowRoute }}
+        {{- if .enabled }}
+        - alert: AxleSlowRoute
+          expr: >-
+            histogram_quantile(0.95, sum by (namespace, route, le) (rate(axl_http_request_seconds_bucket{ {{- $sel }},route=~{{ .routes | quote }}{{ with .excludeRoutes }},route!~{{ . | quote }}{{ end }}}[{{ .window }}])))
+            > {{ .threshold }}
+          for: {{ .for }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $pr.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: {{ printf "Axle route {{ $labels.route }} is slow (p95 above %vs)" .threshold | quote }}
+            description: {{ printf "The 95th percentile of {{ $labels.route }} in {{ $labels.namespace }} has been {{ $value | humanizeDuration }} over the last %s, above %vs, for %s." .window .threshold .for | quote }}
+            runbook_url: {{ printf "%s#axleslowroute" $runbook }}
+        {{- end }}
+        {{- end }}
+        {{- with $r.dbPoolSaturated }}
+        {{- if .enabled }}
+        - alert: AxleDbPoolSaturated
+          expr: >-
+            histogram_quantile(0.95, sum by (namespace, pod, instance, le) (rate(axl_db_pool_acquire_seconds_bucket{ {{- $sel -}} }[{{ .window }}])))
+            > {{ .threshold }}
+          for: {{ .for }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $pr.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: "Axle operations are waiting for a database connection"
+            description: {{ printf "On {{ $labels.instance }} in {{ $labels.namespace }}, the 95th percentile wait for a pool connection has been {{ $value | humanizeDuration }} over the last %s, above %vs, for %s." .window .threshold .for | quote }}
+            runbook_url: {{ printf "%s#axledbpoolsaturated" $runbook }}
+        {{- end }}
+        {{- end }}
+        {{- with $r.backgroundJobFailing }}
+        {{- if .enabled }}
+        - alert: AxleBackgroundJobFailing
+          expr: >-
+            sum by (namespace, loop) (increase(axl_tick_errors_total{ {{- $sel }}{{ with .excludeLoops }},loop!~{{ . | quote }}{{ end }}}[{{ .window }}]))
+            > 0
+          for: {{ .for }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $pr.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: "Axle background job {{ "{{" }} $labels.loop }} keeps failing"
+            description: {{ printf "The {{ $labels.loop }} loop in {{ $labels.namespace }} failed {{ $value | humanize }} times in the last %s, and has kept failing for %s." .window .for | quote }}
+            runbook_url: {{ printf "%s#axlebackgroundjobfailing" $runbook }}
+        {{- end }}
+        {{- end }}
+        {{- with $r.outboxRelayFailing }}
+        {{- if .enabled }}
+        - alert: AxleOutboxRelayFailing
+          expr: >-
+            sum by (namespace, pod, instance) (increase(axl_tick_errors_total{ {{- $sel }},loop="outbox_relay"}[{{ .window }}]))
+            > 0
+          for: {{ .for }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $pr.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: "Axle cannot relay events on {{ "{{" }} $labels.instance }}"
+            description: {{ printf "The event outbox relay on {{ $labels.instance }} in {{ $labels.namespace }} failed {{ $value | humanize }} times in the last %s, and has kept failing for %s. Web UI pages and agent bridges on this replica stop getting live updates." .window .for | quote }}
+            runbook_url: {{ printf "%s#axleoutboxrelayfailing" $runbook }}
+        {{- end }}
+        {{- end }}
+        {{- with $r.down }}
+        {{- if .enabled }}
+        - alert: AxleDown
+          expr: >-
+            up{ {{- $sel -}} } == 0 or absent(up{ {{- $sel -}} })
+          for: {{ .for }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $pr.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: "Prometheus cannot scrape Axle"
+            description: {{ printf "Axle's metrics endpoint {{ $labels.instance }} has been down, or missing from Prometheus's targets, for %s." .for | quote }}
+            runbook_url: {{ printf "%s#axledown" $runbook }}
+        {{- end }}
+        {{- end }}
+        {{- with $pr.additionalRules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

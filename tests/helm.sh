@@ -284,6 +284,108 @@ has "$(helm template t "$CHART" -f "$S" --set metrics.serviceMonitor.enabled=tru
 rejects "metrics on the main port" --set metrics.enabled=true --set metrics.port=7420
 rejects "an unknown metrics key" --set metrics.bind=x
 
+# ServiceMonitor namespace and namespaceSelector: the release namespace by default, both
+# overridable
+expect "$(doc ServiceMonitor -f "$M" -n axle | yq '.metadata.namespace')" axle "ServiceMonitor in the release namespace"
+expect "$(doc ServiceMonitor -f "$M" -n axle | yq '.spec.namespaceSelector.matchNames | join(",")')" axle \
+  "ServiceMonitor selects the release namespace"
+expect "$(doc ServiceMonitor -f "$M" -n axle --set metrics.serviceMonitor.namespace=monitoring | yq '.metadata.namespace')" \
+  monitoring "ServiceMonitor namespace override"
+expect "$(doc ServiceMonitor -f "$M" -n axle --set metrics.serviceMonitor.namespace=monitoring | yq '.spec.namespaceSelector.matchNames | join(",")')" \
+  axle "ServiceMonitor in another namespace still selects the release namespace"
+expect "$(doc ServiceMonitor -f "$M" --set metrics.serviceMonitor.namespaceSelector.any=true | yq -o=json -I=0 '.spec.namespaceSelector')" \
+  '{"any":true}' "ServiceMonitor namespaceSelector override"
+
+# PrometheusRule: off by default and with metrics alone; needs metrics.enabled; every alert
+# on by default with its thresholds, scoped to this release's series, with annotations and a
+# runbook link; every threshold, window, duration and severity overridable; alerts can be
+# turned off one by one; extra labels and rules
+expect "$(count PrometheusRule -f "$S")" 0 "no PrometheusRule by default"
+expect "$(count PrometheusRule -f "$S" --set metrics.enabled=true)" 0 "no PrometheusRule with metrics alone"
+expect "$(count PrometheusRule -f "$S" --set metrics.enabled=true --set metrics.prometheusRule.enabled=true)" 1 \
+  "PrometheusRule with metrics.prometheusRule.enabled"
+expect "$(count ServiceMonitor -f "$S" --set metrics.enabled=true --set metrics.prometheusRule.enabled=true)" 0 \
+  "PrometheusRule does not need the ServiceMonitor"
+rejects "prometheusRule without metrics" --set metrics.prometheusRule.enabled=true
+has "$(helm template t "$CHART" -f "$S" --set metrics.prometheusRule.enabled=true 2>&1 || true)" \
+  "metrics.prometheusRule.enabled needs metrics.enabled=true" || fail "prometheusRule error message"
+pr="$(doc PrometheusRule -f "$M" -n axle)"
+expect "$(echo "$pr" | yq '.apiVersion')" monitoring.coreos.com/v1 "PrometheusRule apiVersion"
+expect "$(echo "$pr" | yq '.metadata.namespace')" axle "PrometheusRule in the release namespace"
+expect "$(echo "$pr" | yq '.metadata.labels.release')" kube-prometheus-stack "PrometheusRule extra label"
+expect "$(echo "$pr" | yq '[.spec.groups[0].rules[].alert] | join(",")')" \
+  AxleSlowRoute,AxleDbPoolSaturated,AxleBackgroundJobFailing,AxleOutboxRelayFailing,AxleDown "PrometheusRule alerts"
+rule() { local alert="$1"; shift; doc PrometheusRule -f "$M" -n axle "$@" | yq ".spec.groups[0].rules[] | select(.alert == \"$alert\")"; }
+for alert in AxleSlowRoute AxleDbPoolSaturated AxleBackgroundJobFailing AxleOutboxRelayFailing AxleDown; do
+  r="$(echo "$pr" | yq ".spec.groups[0].rules[] | select(.alert == \"$alert\")")"
+  has "$(echo "$r" | yq '.expr')" 'job="t-axle-metrics",namespace="axle"' || fail "$alert is scoped to the release"
+  [ -n "$(echo "$r" | yq '.annotations.summary // ""')" ] || fail "$alert summary"
+  [ -n "$(echo "$r" | yq '.annotations.description // ""')" ] || fail "$alert description"
+  lower="$(echo "$alert" | tr '[:upper:]' '[:lower:]')"
+  expect "$(echo "$r" | yq '.annotations.runbook_url')" \
+    "https://github.com/ReyemTech/axle/blob/main/docs/monitoring.md#$lower" "$alert runbook_url"
+  grep -qx "### $alert" docs/monitoring.md || fail "docs/monitoring.md has no '### $alert' runbook"
+done
+expect "$(rule AxleSlowRoute | yq '.expr')" \
+  'histogram_quantile(0.95, sum by (namespace, route, le) (rate(axl_http_request_seconds_bucket{job="t-axle-metrics",namespace="axle",route=~"/ui.*|/v1/.*",route!~"/ui/live|/v1/events|/v1/admin/(backup|export|import)|/mcp.*"}[5m]))) > 1.5' \
+  "AxleSlowRoute expr"
+expect "$(rule AxleSlowRoute | yq '.for + "/" + .labels.severity')" 10m/warning "AxleSlowRoute for and severity"
+expect "$(rule AxleDbPoolSaturated | yq '.expr')" \
+  'histogram_quantile(0.95, sum by (namespace, pod, instance, le) (rate(axl_db_pool_acquire_seconds_bucket{job="t-axle-metrics",namespace="axle"}[5m]))) > 0.25' \
+  "AxleDbPoolSaturated expr"
+expect "$(rule AxleDbPoolSaturated | yq '.for + "/" + .labels.severity')" 10m/warning "AxleDbPoolSaturated for and severity"
+expect "$(rule AxleBackgroundJobFailing | yq '.expr')" \
+  'sum by (namespace, loop) (increase(axl_tick_errors_total{job="t-axle-metrics",namespace="axle",loop!~"outbox_relay"}[15m])) > 0' \
+  "AxleBackgroundJobFailing expr"
+expect "$(rule AxleBackgroundJobFailing | yq '.for + "/" + .labels.severity')" 15m/warning "AxleBackgroundJobFailing for and severity"
+expect "$(rule AxleOutboxRelayFailing | yq '.expr')" \
+  'sum by (namespace, pod, instance) (increase(axl_tick_errors_total{job="t-axle-metrics",namespace="axle",loop="outbox_relay"}[5m])) > 0' \
+  "AxleOutboxRelayFailing expr"
+expect "$(rule AxleOutboxRelayFailing | yq '.for + "/" + .labels.severity')" 5m/critical "AxleOutboxRelayFailing for and severity"
+expect "$(rule AxleDown | yq '.expr')" \
+  'up{job="t-axle-metrics",namespace="axle"} == 0 or absent(up{job="t-axle-metrics",namespace="axle"})' "AxleDown expr"
+expect "$(rule AxleDown | yq '.for + "/" + .labels.severity')" 5m/critical "AxleDown for and severity"
+# overrides
+P=metrics.prometheusRule
+o="$(rule AxleSlowRoute --set $P.rules.slowRoute.threshold=5 --set $P.rules.slowRoute.window=10m \
+  --set $P.rules.slowRoute.for=30m --set $P.rules.slowRoute.severity=critical \
+  --set $P.rules.slowRoute.routes='/ui.*' --set $P.rules.slowRoute.excludeRoutes=)"
+expect "$(echo "$o" | yq '.expr')" \
+  'histogram_quantile(0.95, sum by (namespace, route, le) (rate(axl_http_request_seconds_bucket{job="t-axle-metrics",namespace="axle",route=~"/ui.*"}[10m]))) > 5' \
+  "AxleSlowRoute overrides"
+expect "$(echo "$o" | yq '.for + "/" + .labels.severity')" 30m/critical "AxleSlowRoute for and severity overrides"
+has "$(echo "$o" | yq '.annotations.summary')" "above 5s" || fail "AxleSlowRoute summary names the threshold"
+o="$(rule AxleDbPoolSaturated --set $P.rules.dbPoolSaturated.threshold=0.5 --set $P.rules.dbPoolSaturated.for=20m \
+  --set $P.rules.dbPoolSaturated.severity=critical)"
+has "$(echo "$o" | yq '.expr')" ' > 0.5' || fail "AxleDbPoolSaturated threshold override"
+expect "$(echo "$o" | yq '.for + "/" + .labels.severity')" 20m/critical "AxleDbPoolSaturated overrides"
+o="$(rule AxleBackgroundJobFailing --set $P.rules.backgroundJobFailing.window=30m \
+  --set $P.rules.backgroundJobFailing.for=1h --set $P.rules.backgroundJobFailing.excludeLoops=)"
+expect "$(echo "$o" | yq '.expr')" \
+  'sum by (namespace, loop) (increase(axl_tick_errors_total{job="t-axle-metrics",namespace="axle"}[30m])) > 0' \
+  "AxleBackgroundJobFailing overrides"
+expect "$(echo "$o" | yq '.for')" 1h "AxleBackgroundJobFailing for override"
+expect "$(rule AxleOutboxRelayFailing --set $P.rules.outboxRelayFailing.severity=warning | yq '.labels.severity')" \
+  warning "AxleOutboxRelayFailing severity override"
+expect "$(rule AxleDown --set $P.rules.down.for=1m | yq '.for')" 1m "AxleDown for override"
+expect "$(rule AxleDown --set $P.selector='job="axle"' | yq '.expr')" 'up{job="axle"} == 0 or absent(up{job="axle"})' \
+  "selector override"
+expect "$(rule AxleDown --set $P.runbookBaseUrl=https://wiki.example.com/axle/ | yq '.annotations.runbook_url')" \
+  https://wiki.example.com/axle#axledown "runbookBaseUrl override"
+expect "$(rule AxleDown --set $P.alertLabels.team=platform | yq '.labels.team + "/" + .labels.severity')" \
+  platform/critical "alertLabels on every alert"
+expect "$(doc PrometheusRule -f "$M" --set $P.rules.slowRoute.enabled=false --set $P.rules.down.enabled=false \
+  | yq '[.spec.groups[0].rules[].alert] | join(",")')" AxleDbPoolSaturated,AxleBackgroundJobFailing,AxleOutboxRelayFailing \
+  "alerts turned off one by one"
+expect "$(doc PrometheusRule -f "$M" --set "$P.additionalRules[0].alert=Extra" --set "$P.additionalRules[0].expr=vector(1)" \
+  | yq '.spec.groups[0].rules[-1].alert')" Extra "additionalRules appended"
+expect "$(doc PrometheusRule -f "$M" -n axle --set $P.namespace=monitoring | yq '.metadata.namespace')" monitoring \
+  "PrometheusRule namespace override"
+rejects "an unknown prometheusRule key" --set metrics.enabled=true --set $P.bogus=x
+rejects "an unknown alert" --set metrics.enabled=true --set $P.rules.bogus.enabled=true
+rejects "a non-numeric threshold" --set metrics.enabled=true --set-string $P.rules.slowRoute.threshold=fast
+rejects "a bad duration" --set metrics.enabled=true --set $P.rules.down.for=soon
+
 # ingress is off by default and renders when enabled
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')" 1 "ingress on"
