@@ -82,7 +82,7 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     }
     // A re-raised thread (a resolved finding raised again on unchanged lines) does not
     // block on its own.
-    let (open, re_raised) = s.threads.open_counts();
+    let (open, re_raised) = s.open_thread_counts();
     if open > 0 {
         let also = if re_raised > 0 {
             format!(" (and {re_raised} re-raised)")
@@ -585,7 +585,7 @@ fn reopen(s: &PrSnapshot, task: &TaskLink, n: i64, head: &str) -> Option<Action>
         .threads
         .items
         .iter()
-        .filter(|t| !t.resolved && !t.outdated && !s.threads.re_raised(t))
+        .filter(|t| !t.resolved && !t.outdated && !s.re_raised(t))
         .filter(|t| read_after || !before(t))
         .collect();
     if open.is_empty() {
@@ -1428,6 +1428,7 @@ mod tests {
             repliers: Vec::new(),
             resolved: false,
             outdated: true,
+            side: None,
             path: None,
             line: None,
             first: None,
@@ -1584,6 +1585,7 @@ mod tests {
             repliers: Vec::new(),
             resolved: false,
             outdated: false,
+            side: None,
             path: None,
             line: None,
             first: Some(c),
@@ -1627,30 +1629,47 @@ mod tests {
             repliers: Vec::new(),
             resolved: false,
             outdated: false,
+            side: Some("RIGHT".into()),
             path: Some("src/app.rs".into()),
             line: Some(line),
             first: Some(c),
         }
     }
 
-    /// axl-ebedff7f: a finding raised again on a resolved, answered thread's unchanged line
-    /// (same path, line, title and author, neither outdated) is re-raised: it does not block completion
-    /// or reopen a delivering task, and a new finding next to it still blocks.
+    /// axl-ebedff7f: a finding raised again on a resolved thread's unchanged line (same
+    /// path, side, line, title and author, neither outdated, Axle's request in between) is
+    /// re-raised: it does not block completion or reopen a delivering task, and a new
+    /// finding next to it still blocks.
     #[test]
     fn a_re_raised_thread_does_not_block() {
+        use crate::service::delivery::review_rounds::request_body;
         let mut s = clean();
         let mut settled = open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC));
         settled.resolved = true;
-        settled.last = Some(comment(
-            "r1",
-            person("octo", false),
-            "not an issue",
-            datetime!(2026-12-09 10:05 UTC),
+        let again = open_thread("t2", 12, datetime!(2026-12-09 10:20 UTC));
+        s.threads.items.extend([settled, again]);
+        // Without Axle's request in between, the earlier thread may have been resolved after
+        // the new one was opened: it blocks.
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("PR #7 has 1 unresolved review thread(s)")
+        );
+        // Axle asked for round 2 at 10:10 (every thread was settled then); Codex answered it
+        // on the head at 10:15.
+        s.conversation.comments.push(comment(
+            "c1",
+            person("axle-app[bot]", true),
+            &request_body("@codex review", "mario", 2, 5, "aaaaaaaa1", None),
+            datetime!(2026-12-09 10:10 UTC),
         ));
-        s.threads.items.extend([
-            settled,
-            open_thread("t2", 12, datetime!(2026-12-09 10:20 UTC)),
-        ]);
+        s.reviews.items.push(Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some("aaaaaaaa1".into()),
+            submitted_at: Some(datetime!(2026-12-09 10:15 UTC)),
+            comments: Some(1),
+        });
         assert_eq!(unclean(&s, &[], &ctx(TaskStatus::Claimed)), None);
         let c = delivering_at(datetime!(2026-12-09 10:30 UTC));
         assert!(!matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));

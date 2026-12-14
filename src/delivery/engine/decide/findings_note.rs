@@ -56,7 +56,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 }),
                 body: Some(c.body.clone()),
                 at: Some(c.created_at),
-                re_raised: s.threads.re_raised(t),
+                re_raised: s.re_raised(t),
             })
         })
         .collect();
@@ -208,6 +208,7 @@ mod tests {
             repliers: Vec::new(),
             resolved,
             outdated,
+            side: Some("RIGHT".into()),
             path: Some("src/a.rs".into()),
             line: Some(1),
             first: Some(comment(
@@ -258,14 +259,22 @@ mod tests {
         if let Some(c) = again.first.as_mut() {
             c.created_at = datetime!(2026-12-09 11:00 UTC);
         }
-        let mut settled = thread("t1", "rev", true, false);
-        settled.last = Some(comment(
-            "r1",
-            person("octo", false),
-            "not an issue",
-            datetime!(2026-12-09 10:05 UTC),
+        s.threads.items = vec![thread("t1", "rev", true, false), again];
+        // Not re-raised until Axle's request shows the earlier thread was settled first.
+        assert!(!items(&s)[0].re_raised);
+        s.conversation.comments.push(comment(
+            "c1",
+            person("axle-app[bot]", true),
+            &crate::service::delivery::review_rounds::request_body(
+                "@codex review",
+                "mario",
+                2,
+                5,
+                "aaaaaaaa1",
+                None,
+            ),
+            datetime!(2026-12-09 10:30 UTC),
         ));
-        s.threads.items = vec![settled, again];
         let found = items(&s);
         assert_eq!(found.len(), 1);
         assert!(found[0].re_raised);

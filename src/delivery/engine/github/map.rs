@@ -368,6 +368,7 @@ pub(crate) fn to_snapshot(
                 outdated: t.is_outdated,
                 path: t.path.clone(),
                 line: t.line,
+                side: t.diff_side.clone(),
                 first: t.comments.items().next().and_then(comment),
                 number: t.comments.items().next().and_then(|c| c.database_id),
                 repliers: t

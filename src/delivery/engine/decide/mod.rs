@@ -1142,6 +1142,7 @@ pub(crate) mod tests {
         findings.threads.items.push(Thread {
             resolved: false,
             outdated: false,
+            side: None,
             path: Some("src/a.rs".into()),
             line: Some(1),
             first: Some(comment(

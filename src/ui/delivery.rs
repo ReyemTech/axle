@@ -487,7 +487,7 @@ pub async fn re_raised_comments(store: &dyn Store, host: &str, pr: &TaskPr) -> H
     snap.threads
         .items
         .iter()
-        .filter(|t| snap.threads.re_raised(t))
+        .filter(|t| snap.re_raised(t))
         .filter_map(|t| t.number)
         .collect()
 }

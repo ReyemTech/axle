@@ -1020,6 +1020,7 @@ async fn complete_then_reopen_on(
             last: None,
             resolved: false,
             outdated: false,
+            side: None,
             path: None,
             line: None,
             number: None,

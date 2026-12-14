@@ -1812,6 +1812,7 @@ fn with_thread(mut snap: PrSnapshot, id: &str, line: i64, at: OffsetDateTime) ->
         repliers: Vec::new(),
         resolved: false,
         outdated: false,
+        side: None,
         path: Some("src/app.rs".into()),
         line: Some(line),
         first: Some(Comment {

@@ -318,6 +318,10 @@ pub struct Thread {
     pub outdated: bool,
     pub path: Option<String>,
     pub line: Option<i64>,
+    /// The diff side `line` is on (`LEFT`: the base, `RIGHT`: the head); `None` when the
+    /// forge did not say (an older snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
     pub first: Option<Comment>,
     /// The first comment's numeric id, the one the forge's REST API also uses (Axle's
     /// review findings are keyed by it); `None` when the forge did not give one.
@@ -342,20 +346,27 @@ pub struct Threads {
 impl Threads {
     /// Whether unresolved thread `t` re-raises a settled finding: a resolved thread its
     /// first comment's author opened earlier, with the same finding title (the first line
-    /// with text, badge and markup left out; any case), sits on the same path and line, and
-    /// neither thread is outdated, and the resolved thread was answered (its latest comment
-    /// is a reply by someone else) before `t` was opened. GitHub marks a thread outdated
+    /// with text, badge and markup left out; any case), sits on the same path, diff side and
+    /// line, neither thread is outdated, and `asked_between(earlier, t)` says a review round
+    /// was asked for between the two threads' first comments. GitHub marks a thread outdated
     /// once the lines under it change, so the lines are unchanged since the resolved thread
-    /// was opened; GitHub gives no resolution time, so the earlier answer is what shows the
-    /// finding was settled before it was raised again. Another finding on the same line,
-    /// the same one worded differently, or two raised before either was answered are not
-    /// re-raised and block as usual. A re-raised thread is still shown, but it does not
-    /// block on its own.
-    pub fn re_raised(&self, t: &Thread) -> bool {
+    /// was opened. GitHub gives no time a thread was resolved: Axle asks for a round only
+    /// once every thread is resolved or outdated, so its request in between is what shows
+    /// the earlier finding was settled before it was raised again (see
+    /// `PrSnapshot::re_raised`). Anything else (another finding on the same line, the same
+    /// one worded differently, no Axle request in between) is not re-raised and blocks as
+    /// usual. A re-raised thread is still shown, but it does not block on its own.
+    pub fn re_raised(
+        &self,
+        t: &Thread,
+        asked_between: impl Fn(OffsetDateTime, OffsetDateTime) -> bool,
+    ) -> bool {
         if t.resolved || t.outdated {
             return false;
         }
-        let (Some(path), Some(line), Some(first)) = (&t.path, t.line, &t.first) else {
+        let (Some(path), Some(side), Some(line), Some(first)) =
+            (&t.path, &t.side, t.line, &t.first)
+        else {
             return false;
         };
         let Some(who) = &first.author else {
@@ -369,33 +380,18 @@ impl Threads {
             o.resolved
                 && !o.outdated
                 && o.path.as_ref() == Some(path)
+                && o.side.as_ref() == Some(side)
                 && o.line == Some(line)
                 && o.first.as_ref().is_some_and(|c| {
-                    let answered = o.last.as_ref().is_some_and(|r| {
-                        r.created_at < first.created_at
-                            && r.author.as_ref().is_some_and(|a| {
-                                c.author
-                                    .as_ref()
-                                    .is_some_and(|f| !a.login.eq_ignore_ascii_case(&f.login))
-                            })
-                    });
-                    answered
-                        && c.created_at < first.created_at
+                    c.created_at < first.created_at
                         && crate::delivery::github::findings::finding_title(&c.body)
                             .eq_ignore_ascii_case(&title)
                         && c.author
                             .as_ref()
                             .is_some_and(|a| a.login.eq_ignore_ascii_case(&who.login))
+                        && asked_between(c.created_at, first.created_at)
                 })
         })
-    }
-
-    /// The unresolved threads that block (outdated ones included), and how many unresolved
-    /// threads are re-raised (`re_raised`) and so do not.
-    pub fn open_counts(&self) -> (usize, usize) {
-        let open = self.items.iter().filter(|t| !t.resolved);
-        let re_raised = open.clone().filter(|t| self.re_raised(t)).count();
-        (open.count() - re_raised, re_raised)
     }
 }
 
@@ -721,6 +717,29 @@ impl LandingView {
 }
 
 impl PrSnapshot {
+    /// Whether unresolved thread `t` re-raises a settled finding (`Threads::re_raised`),
+    /// with Axle's review requests in the conversation (`REQUEST_MARKER`) as the proof
+    /// that the earlier thread was settled: Axle posts one only once every review thread is
+    /// resolved or outdated. A request past the conversation read proves nothing, so the
+    /// thread then blocks.
+    pub fn re_raised(&self, t: &Thread) -> bool {
+        let marker = crate::service::delivery::review_rounds::REQUEST_MARKER;
+        self.threads.re_raised(t, |from, to| {
+            self.conversation
+                .comments
+                .iter()
+                .any(|c| c.body.contains(marker) && from < c.created_at && c.created_at < to)
+        })
+    }
+
+    /// The unresolved threads that block (outdated ones included), and how many unresolved
+    /// threads are re-raised (`re_raised`) and so do not.
+    pub fn open_thread_counts(&self) -> (usize, usize) {
+        let open = self.threads.items.iter().filter(|t| !t.resolved);
+        let re_raised = open.clone().filter(|t| self.re_raised(t)).count();
+        (open.count() - re_raised, re_raised)
+    }
+
     /// The moment the forge data is known to be at least as new as: when its read started
     /// (`read_started_at`), else `taken_at`. A fact that changed after it (a thread
     /// resolved, a task completed) may not be in this snapshot.
@@ -891,6 +910,7 @@ mod tests {
                     repliers: Vec::new(),
                     resolved: false,
                     outdated: true,
+                    side: None,
                     path: Some("src/a.rs".into()),
                     line: Some(12),
                     first: Some(comment("t1")),
@@ -1160,6 +1180,7 @@ mod tests {
             outdated,
             path: Some("src/a.rs".into()),
             line: Some(line),
+            side: Some("RIGHT".into()),
             first: Some(Comment {
                 id: format!("c{minute}"),
                 author: Some(person(who, true)),
@@ -1170,15 +1191,7 @@ mod tests {
             }),
             number: None,
             repliers: Vec::new(),
-            // A resolved thread was answered a minute after it was opened.
-            last: resolved.then(|| Comment {
-                id: format!("r{minute}"),
-                author: Some(person("mario", false)),
-                body: "not an issue".into(),
-                created_at: datetime!(2026-12-09 10:01 UTC)
-                    + time::Duration::minutes(minute.into()),
-                url: None,
-            }),
+            last: None,
         }
     }
 
@@ -1188,40 +1201,39 @@ mod tests {
             items,
             complete: true,
         };
+        // A round asked for at 10:03, between the threads opened at 10:00 and 10:05.
+        let asked = |from: OffsetDateTime, to: OffsetDateTime| {
+            let at = datetime!(2026-12-09 10:03 UTC);
+            from < at && at < to
+        };
         let settled = thread("codex[bot]", 0, 10, true, false);
         let again = thread("Codex[bot]", 5, 10, false, false);
         let t = threads(vec![settled.clone(), again.clone()]);
-        assert!(t.re_raised(&again));
-        assert!(!t.re_raised(&settled));
-        assert_eq!(t.open_counts(), (0, 1));
-        // Another line, an outdated resolved thread (its lines changed), another author,
-        // another finding title, or a resolved thread opened later: not re-raised, so it
-        // blocks.
+        assert!(t.re_raised(&again, asked));
+        assert!(!t.re_raised(&settled, asked));
+        // No round asked for in between: the earlier thread may have been resolved after.
+        assert!(!t.re_raised(&again, |_, _| false));
+        // Another line or diff side, an outdated resolved thread (its lines changed),
+        // another author, another finding title, or a resolved thread opened later: not
+        // re-raised, so it blocks.
         let other_line = thread("codex[bot]", 5, 11, false, false);
-        assert!(!threads(vec![settled.clone(), other_line.clone()]).re_raised(&other_line));
+        assert!(!threads(vec![settled.clone(), other_line.clone()]).re_raised(&other_line, asked));
+        let mut left = again.clone();
+        left.side = Some("LEFT".into());
+        assert!(!threads(vec![settled.clone(), left.clone()]).re_raised(&left, asked));
+        let mut sideless = again.clone();
+        sideless.side = None;
+        assert!(!threads(vec![settled.clone(), sideless.clone()]).re_raised(&sideless, asked));
         let changed = thread("codex[bot]", 0, 10, true, true);
-        assert!(!threads(vec![changed, again.clone()]).re_raised(&again));
+        assert!(!threads(vec![changed, again.clone()]).re_raised(&again, asked));
         let human = thread("mario", 5, 10, false, false);
-        assert!(!threads(vec![settled.clone(), human.clone()]).re_raised(&human));
+        assert!(!threads(vec![settled.clone(), human.clone()]).re_raised(&human, asked));
         let mut reworded = again.clone();
         if let Some(c) = reworded.first.as_mut() {
             c.body = "**Another problem**".into();
         }
-        assert!(!threads(vec![settled.clone(), reworded.clone()]).re_raised(&reworded));
-        // Not answered before the new finding (both raised before either was settled), or
-        // not answered at all: not re-raised.
-        let mut late_answer = settled.clone();
-        if let Some(r) = late_answer.last.as_mut() {
-            r.created_at = datetime!(2026-12-09 10:30 UTC);
-        }
-        assert!(!threads(vec![late_answer, again.clone()]).re_raised(&again));
-        let mut unanswered = settled.clone();
-        unanswered.last = None;
-        assert!(!threads(vec![unanswered, again.clone()]).re_raised(&again));
+        assert!(!threads(vec![settled.clone(), reworded.clone()]).re_raised(&reworded, asked));
         let later = thread("codex[bot]", 9, 10, true, false);
-        assert!(!threads(vec![later, again.clone()]).re_raised(&again));
-        // An outdated unresolved thread still counts as blocking.
-        let stale = thread("codex[bot]", 6, 10, false, true);
-        assert_eq!(threads(vec![settled, again, stale]).open_counts(), (1, 1));
+        assert!(!threads(vec![later, again.clone()]).re_raised(&again, asked));
     }
 }
