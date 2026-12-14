@@ -14,9 +14,9 @@ use uuid::Uuid;
 use super::engine_effects::Effect;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::stack_order::{
-    Coordinator, LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING, MARK_COORDINATOR,
-    MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, MEMBER_HEAD, decided_answer, mark_rule, options,
-    title,
+    Coordinator, DECIDED_NOTE, LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING,
+    MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, MEMBER_HEAD, decided_answer,
+    mark_rule, options, title,
 };
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
@@ -311,6 +311,7 @@ impl DeliveryService {
                 break;
             }
         }
+        let reused = existing.is_some();
         let order = match existing {
             Some(t) => t,
             None => {
@@ -376,8 +377,17 @@ impl DeliveryService {
             // it): no question, no quick replies, nobody woken. The order is carried out
             // next, and a later "#N at the bottom" post still replaces it.
             Some(lower) => {
-                self.order_answer(&order, to, subject.clone(), decided_answer(lower))
-                    .await?;
+                // A lost attempt that posted the decision already: not posted again, or it
+                // would replace a human's "#N at the bottom" posted since.
+                let posted =
+                    reused
+                        && self.store.task_thread(order.id).await?.iter().any(|m| {
+                            m.kind == MessageKind::System && m.body.contains(DECIDED_NOTE)
+                        });
+                if !posted {
+                    self.order_answer(&order, to, subject.clone(), decided_answer(lower))
+                        .await?;
+                }
             }
             None => {
                 self.order_question(

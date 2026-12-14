@@ -692,6 +692,74 @@ store_matrix!(
     }
 );
 
+// 3d. A retry of the decided ask that finds the earlier attempt's ordering task (its mark
+// write was lost) does not post the decision again: a human's "#N at the bottom" posted
+// since stays the answer.
+store_matrix!(a_retried_decision_keeps_a_human_answer, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let tp = f.task_pr(5, Some(&f.owner)).await;
+    f.task_pr(6, Some(&f.owner)).await;
+    f.task_pr(7, Some(&f.owner)).await;
+    f.observed(&snap(5, "main", json!({}))).await;
+    f.observed(&snap(6, "feat/5", json!({"change": {"draft": true}})))
+        .await;
+    f.observed(&snap(7, "feat/5", json!({}))).await;
+    f.run(true).await;
+    let order = f.order(tp).await;
+    f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+
+    // The mark no longer holds the round (as if the first attempt's write was lost).
+    let mark = f
+        .store
+        .engine_marks(&key(5))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.head_sha == axle::delivery::engine::decide::stack_order::MARK_HEAD)
+        .expect("the ordering mark");
+    f.store
+        .merge_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key(5),
+            head_sha: &mark.head_sha,
+            rule: &mark.rule,
+            detail: &json!({"closed": true}),
+            now: f.clock.now(),
+        })
+        .await
+        .unwrap();
+    f.delivery
+        .engine_stack_order_ask(
+            &f.tasks,
+            &key(6),
+            axle::service::delivery::stack_order::OrderAsk {
+                parent: 5,
+                prs: &[6, 7],
+                branch: "feat/5",
+                parent_task: tp.as_uuid(),
+                coordinator: None,
+                recommended: 7,
+                choices: &[7],
+                decided: Some(7),
+                body: "",
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.order(tp).await.id, order.id, "the earlier task is reused");
+    let thread = f.store.task_thread(order.id).await.unwrap();
+    let decided = thread
+        .iter()
+        .filter(|m| m.body.contains("(decided by Axle: the others are drafts)"))
+        .count();
+    assert_eq!(decided, 1, "the decision is not posted again");
+    assert_eq!(
+        thread.last().map(|m| m.body.as_str()),
+        Some("#6 at the bottom")
+    );
+});
+
 // 4b. No write credential: the owner gets the `gh pr edit` command instead of a retarget.
 store_matrix!(retarget_without_credential_is_a_note, |store: Arc<
     dyn Store,

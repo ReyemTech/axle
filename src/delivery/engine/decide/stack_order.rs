@@ -736,6 +736,17 @@ fn decide_set(
             [only] if ready.len() < prs.len() => Some(*only),
             _ => None,
         };
+        // The engine decides alone only on fresh reads: a stale snapshot may still show a
+        // draft that has since been marked ready, which would make it a choice to ask about.
+        if decided.is_some()
+            && let Some(m) = set.members.iter().find(|m| m.stale)
+        {
+            return skip(format!(
+                "PR #{}'s snapshot is out of date: waiting for a fresh read before deciding \
+                 the order",
+                m.number
+            ));
+        }
         let to = match set.coordinator {
             Coordinator::Agent(a) => format!("coordinator agent {a}"),
             Coordinator::Human => "the human".to_string(),
@@ -1607,6 +1618,18 @@ mod tests {
             acted(decide_with(&member(&c, 9), &c, true)).kind,
             ActionKind::CloseStackOrder { done: true, .. }
         ));
+    }
+
+    #[test]
+    fn a_stale_sibling_snapshot_defers_the_engine_decision() {
+        // #8 reads as a draft, but its snapshot is stale: it may be ready by now.
+        let mut c = with_drafts(&[8, 9], &[8], None);
+        c.sets[0].members[0].stale = true;
+        assert!(
+            decide_with(&member(&c, 9), &c, true)
+                .reason()
+                .contains("PR #8's snapshot is out of date"),
+        );
     }
 
     #[test]
