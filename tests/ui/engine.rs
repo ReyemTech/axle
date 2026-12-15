@@ -629,6 +629,7 @@ impl axle::delivery::engine::status::BudgetSource for FakeBudget {
                 reserved: 1,
             }],
             backoff: None,
+            setting: None,
         }]
     }
 }
@@ -645,6 +646,7 @@ impl axle::delivery::engine::status::BudgetSource for AppBudgets {
                 credential: c.into(),
                 shares: Vec::new(),
                 backoff: None,
+                setting: None,
             })
             .collect()
     }
@@ -1117,4 +1119,116 @@ async fn health_names_the_github_app_settings_once_checked() {
         .await
         .text();
     assert!(text.contains("in sync"), "{text}");
+}
+
+/// One credential's budget at a percent from `source`.
+struct SetBudget(axle::delivery::engine::budget::EffectivePercent);
+
+impl axle::delivery::engine::status::BudgetSource for SetBudget {
+    fn budgets(&self) -> Vec<axle::delivery::engine::status::CredentialBudget> {
+        use axle::delivery::engine::status::{CredentialBudget, ShareView};
+        vec![CredentialBudget {
+            credential: "env:AXL_GITHUB_TOKEN".into(),
+            shares: vec![ShareView {
+                api: "rest",
+                percent: self.0.percent,
+                window_reset: Some(NOW + time::Duration::minutes(20)),
+                window_start: Some(5000),
+                share: Some(5000 * u32::from(self.0.percent) / 100),
+                spent: 0,
+                reserved: 0,
+            }],
+            backoff: None,
+            setting: Some(self.0.clone()),
+        }]
+    }
+}
+
+/// The Budget table says where each credential's percent comes from and links to the
+/// setting; a repo capped by the share links to it too.
+#[tokio::test]
+async fn budget_shows_the_share_setting_and_capped_repos_link_to_it() {
+    use axle::delivery::engine::budget::{EffectivePercent, PercentSource};
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let cookie = app.login().await;
+    let href = "/ui/settings?scope=user#setting-delivery.github_budget_percent";
+    for (source, text, link) in [
+        (
+            PercentSource::Default,
+            "built-in default, 60%",
+            href.to_string(),
+        ),
+        (
+            PercentSource::Workspace,
+            "your defaults (workspace), 60%",
+            href.to_string(),
+        ),
+        (
+            PercentSource::Project {
+                id,
+                repo: "acme/web".into(),
+            },
+            "project acme/web, 60%",
+            format!("/ui/settings?scope={id}#setting-delivery.github_budget_percent"),
+        ),
+    ] {
+        app.state.engine.attach(
+            NOW - time::Duration::hours(1),
+            "github.com".into(),
+            Arc::new(SetBudget(EffectivePercent {
+                percent: 60,
+                source,
+            })),
+        );
+        let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert_eq!(select_texts(&page, "td.engine-budget-source a"), [text]);
+        assert_eq!(page.attrs("td.engine-budget-source a", "href"), [link]);
+        assert!(
+            page.text().contains("3000 (60% of 5000)"),
+            "{}",
+            page.text()
+        );
+    }
+    for repo in ["acme/web", "acme/api"] {
+        let p = app
+            .state
+            .store
+            .upsert_project(&format!("github.com/{repo}"), repo, NOW)
+            .await
+            .unwrap();
+        let mut d = axle::domain::ProjectDelivery::defaults(&p, NOW);
+        d.stages = vec![axle::domain::DeliveryStage::InPr];
+        d.github_enabled = true;
+        app.state
+            .store
+            .set_project_delivery(&d, None, None)
+            .await
+            .unwrap();
+    }
+    observation(
+        &app,
+        "acme/web",
+        NOW - time::Duration::minutes(2),
+        Some("budget_capped"),
+        false,
+    )
+    .await;
+    observation(
+        &app,
+        "acme/api",
+        NOW - time::Duration::minutes(2),
+        Some("missing_permission"),
+        false,
+    )
+    .await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "a.engine-budget-setting"),
+        ["Change the GitHub budget share"],
+        "only the capped repo links to the setting"
+    );
+    assert_eq!(page.attrs("a.engine-budget-setting", "href"), [href]);
 }

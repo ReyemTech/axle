@@ -223,6 +223,8 @@ pub const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
     "deploy/**",
     "Dockerfile*",
 ];
+/// `delivery.github_budget_percent` when nothing sets it.
+pub const DEFAULT_GITHUB_BUDGET_PERCENT: u8 = 60;
 /// `delivery.write_credential`.
 pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
@@ -238,7 +240,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 46] = [
+pub static KEYS: [KeySpec; 47] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -459,6 +461,19 @@ pub static KEYS: [KeySpec; 46] = [
         per_project: true,
         enforced: true,
         default: || json!({}),
+    },
+    KeySpec {
+        key: "delivery.github_budget_percent",
+        label: "GitHub budget share",
+        help: "Percent of each GitHub credential's rate budget the delivery engine may spend \
+               per rate-limit window, counted from what GitHub reports left when the window \
+               starts. Projects whose repositories share a credential (one App installation, \
+               one token) share its budget: the lowest value among them applies. A change \
+               applies from the engine's next request, without a restart.",
+        kind: Kind::Int { min: 1, max: 100 },
+        per_project: true,
+        enforced: true,
+        default: || json!(DEFAULT_GITHUB_BUDGET_PERCENT),
     },
     KeySpec {
         key: "delivery.auto_merge",
@@ -1316,6 +1331,16 @@ impl Effective {
             .unwrap_or_default()
     }
 
+    /// `delivery.github_budget_percent`: the engine's share of a credential's rate budget,
+    /// 1 to 100.
+    pub fn github_budget_percent(&self) -> u8 {
+        self.value("delivery.github_budget_percent")
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| (1..=100).contains(n))
+            .unwrap_or(DEFAULT_GITHUB_BUDGET_PERCENT)
+    }
+
     /// `delivery.auto_merge`: `off`, `shadow` or `on`.
     pub fn auto_merge(&self) -> &'static str {
         let v = self.value("delivery.auto_merge");
@@ -1562,6 +1587,34 @@ mod tests {
             Effective::resolve(&[], Some(&rows)).write_credential(),
             "pat"
         );
+    }
+
+    #[test]
+    fn github_budget_percent_setting() {
+        assert_eq!(Effective::defaults().github_budget_percent(), 60);
+        let key = "delivery.github_budget_percent";
+        let project = SettingScope::Project(ProjectId::new());
+        for ok in [1, 35, 100] {
+            assert!(check(project, key, &json!(ok)).is_ok(), "{ok}");
+            assert!(check(SettingScope::User, key, &json!(ok)).is_ok(), "{ok}");
+        }
+        for bad in [json!(0), json!(101), json!(-5), json!(20.5), json!("40")] {
+            let err = check(project, key, &bad).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{key} must be a whole number from 1 to 100"),
+                "{bad}"
+            );
+        }
+        let user = [row(key, json!(40))];
+        let rows = [row(key, json!(25))];
+        assert_eq!(Effective::resolve(&user, None).github_budget_percent(), 40);
+        let e = Effective::resolve(&user, Some(&rows));
+        assert_eq!(e.github_budget_percent(), 25);
+        assert_eq!(e.get(key).unwrap().source, Source::Project);
+        // A stored value the registry no longer accepts reads as the default.
+        let stale = [row(key, json!(0))];
+        assert_eq!(Effective::resolve(&stale, None).github_budget_percent(), 60);
     }
 
     #[test]

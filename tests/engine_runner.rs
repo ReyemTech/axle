@@ -295,6 +295,16 @@ async fn nudge_enqueues_without_reconcile() {
 async fn engine_respects_budget_share() {
     let f = fx(&[], &["acme/web", "acme/api", "acme/cli"]).await;
     f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
+    // `delivery.github_budget_percent` at 20: 2 of the 10 left in the window.
+    axle::service::settings::set(
+        &*f.state.store,
+        T0,
+        axle::settings::SettingScope::User,
+        "delivery.github_budget_percent",
+        &json!(20),
+    )
+    .await
+    .unwrap();
     let engine = Engine::from_state(&f.state).unwrap();
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.finished, r.failed), (3, 2, 1));
@@ -317,6 +327,44 @@ async fn engine_respects_budget_share() {
         }
     }
     assert_eq!(capped, 1);
+}
+
+/// The default share (60 %) reads all three; a lower `delivery.github_budget_percent` saved
+/// while the engine runs caps the next pass, without a restart.
+#[tokio::test]
+async fn a_budget_share_change_applies_mid_run() {
+    let f = fx(&[], &["acme/web", "acme/api", "acme/cli"]).await;
+    f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
+    let engine = Engine::from_state(&f.state).unwrap();
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.enqueued, r.finished, r.failed), (3, 3, 0));
+    let v = f.state.engine.view().unwrap();
+    let setting = v.budgets[0].setting.clone().unwrap();
+    assert_eq!(
+        (setting.percent, setting.source),
+        (60, axle::delivery::engine::budget::PercentSource::Default)
+    );
+    axle::service::settings::set(
+        &*f.state.store,
+        T0,
+        axle::settings::SettingScope::User,
+        "delivery.github_budget_percent",
+        &json!(20),
+    )
+    .await
+    .unwrap();
+    let r = engine.tick_once(true).await;
+    assert_eq!(
+        (r.enqueued, r.finished, r.failed),
+        (3, 0, 3),
+        "20 % of 10 is already spent"
+    );
+    let v = f.state.engine.view().unwrap();
+    let setting = v.budgets[0].setting.clone().unwrap();
+    assert_eq!(
+        (setting.percent, setting.source),
+        (20, axle::delivery::engine::budget::PercentSource::Workspace)
+    );
 }
 
 #[tokio::test]
@@ -657,11 +705,12 @@ async fn engine_attaches_runtime_and_notes_reconcile() {
     let g = b.shares.iter().find(|s| s.api == "graphql").unwrap();
     assert_eq!(
         (g.window_start, g.share, g.reserved),
-        (Some(1000), Some(200), 0)
+        (Some(1000), Some(600), 0),
+        "the default 60 % share"
     );
     // The window starts from the remaining GitHub reported after the first answer, so
     // that answer's cost is already outside it.
-    assert!(g.spent < 200);
+    assert!(g.spent < 600);
     assert_eq!(b.backoff, None);
 }
 

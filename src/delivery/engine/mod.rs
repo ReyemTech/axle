@@ -4,6 +4,7 @@
 
 pub mod ancestry;
 pub mod backfill;
+pub mod budget;
 pub mod compare;
 pub mod decide;
 pub mod execute;

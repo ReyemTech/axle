@@ -558,6 +558,9 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{n} round{}", if n == 1 { "" } else { "s" })
             }
             ("handoff.context_percent", Some(n)) => format!("{n}% context"),
+            ("delivery.github_budget_percent", Some(n)) => {
+                format!("{n}% of each GitHub credential's rate budget")
+            }
             ("work.autonomy_max_nudges", Some(n)) => {
                 format!("{n} nudge{}", if n == 1 { "" } else { "s" })
             }

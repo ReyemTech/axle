@@ -490,8 +490,11 @@ It has two tabs:
   - **Repos**: each repo the engine reads or has read, with its last observe (when, **ok**
     or **failed**, how long it took, PRs read), the snapshots stored (open of total) and a
     note: **truncated** (more open PRs than one pass reads; later passes rotate through
-    them; a pass that went on from where a failed or capped one stopped shows it too), the failure class, **never** (waiting for the first reconcile) or **not read**
-    (no delivery stages, GitHub off or another host, with rows still stored).
+    them; a pass that went on from where a failed or capped one stopped shows it too), the
+    failure class (`budget_capped` links to **Change the GitHub budget share**, the
+    `delivery.github_budget_percent` setting), **never** (waiting for the first reconcile)
+    or **not read** (no delivery stages, GitHub off or another host, with rows still
+    stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
     default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.
   - **Queue removals**: distinct dequeue-note actions first recorded in the last 24 hours,
@@ -502,8 +505,11 @@ It has two tabs:
     beside it, or "App installation 7" alone when Axle has no account for it; click or tap it
     for the full key `app:installation/7`; any other credential by its key, such as
     `env:AXL_GITHUB_TOKEN`) and API, when the
-    rate window resets, the engine's share (20 % of what GitHub reported at the window's
-    start), spent, reserved by requests in flight, left, and any backoff after a limit.
+    rate window resets, the engine's share (`delivery.github_budget_percent`, default 60 %, of
+    what GitHub reported at the window's start), **Percent set by** (the built-in default,
+    your defaults (workspace), or the project whose override applies, the lowest among the
+    projects the credential serves; it links to the setting), spent, reserved by requests in
+    flight, left, and any backoff after a limit.
     This server's counters, in memory.
 
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
@@ -1466,6 +1472,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.register_stacks` | on, off; default on | Let the delivery engine register a chain of open stacked PRs (each based on the one below, down to the default branch) as a GitHub stack: create it, add to it, or unstack one that no longer matches. Needs a write credential with Pull requests: write; without one the task gets the `gh stack` commands. See [GitHub stacks](delivery.md#github-stacks). |
 | `delivery.engine_rules` | rule=owner pairs; default none | Whether the delivery engine acts for an embedder's own rule: **engine** (it acts) or **shadow** (it records what it would do; the default). Built-in rules always run on the engine and an entry for one is ignored; **poller**, a word from before the old GitHub poller was removed, reads as shadow. Enter pairs such as `acme.ping=engine`; rule ids are on the Engine page. |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
+| `delivery.github_budget_percent` | 1 to 100; default 60 | GitHub budget share: the percent of each GitHub credential's rate budget the delivery engine may spend per rate-limit window. Projects whose repositories share a credential share its budget, and the lowest value among them applies. A change applies from the engine's next request. See [GitHub budget share](configuration.md#github-budget-share). |
 | `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Auto-merge: merge a PR by itself once every gate passes (on), or record what it would merge (shadow). See [Auto-merge](delivery.md#auto-merge). |
 | `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as lists, see [Lists of globs](#lists-of-globs). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |

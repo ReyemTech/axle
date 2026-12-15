@@ -655,3 +655,66 @@ async fn auto_start_moves_into_settings_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+// `delivery.github_budget_percent` read from the store per credential: the workspace value,
+// a project's override, and the lowest among projects one credential serves.
+store_matrix!(
+    github_budget_percent_resolves_per_credential,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::budget::{BudgetPercents, PercentSource};
+        let t0 = datetime!(2026-11-28 9:00 UTC);
+        let clock = TestClock::new(t0);
+        let key = "delivery.github_budget_percent";
+        let mut ids = Vec::new();
+        for repo in ["acme/web", "acme/api"] {
+            let id = project(&*store, &clock, &format!("github.com/{repo}"), None).await;
+            let p = store
+                .list_projects()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == id)
+                .unwrap();
+            let mut d = axle::domain::ProjectDelivery::defaults(&p, t0);
+            d.stages = vec![axle::domain::DeliveryStage::InPr];
+            d.github_enabled = true;
+            store.set_project_delivery(&d, None, None).await.unwrap();
+            ids.push(id);
+        }
+        let shared = ["acme/web", "acme/api"];
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        assert_eq!(p.for_repos(shared).percent, 60);
+        assert_eq!(p.for_repos(shared).source, PercentSource::Default);
+        settings::set(&*store, t0, SettingScope::User, key, &json!(45))
+            .await
+            .unwrap();
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        assert_eq!(p.for_repos(shared).percent, 45);
+        assert_eq!(p.for_repos(shared).source, PercentSource::Workspace);
+        settings::set(&*store, t0, SettingScope::Project(ids[0]), key, &json!(80))
+            .await
+            .unwrap();
+        settings::set(&*store, t0, SettingScope::Project(ids[1]), key, &json!(15))
+            .await
+            .unwrap();
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        let low = p.for_repos(shared);
+        assert_eq!(low.percent, 15, "the lowest of 80 and 15");
+        assert_eq!(
+            low.source,
+            PercentSource::Project {
+                id: ids[1],
+                repo: "acme/api".into()
+            }
+        );
+        assert_eq!(p.for_repos(["acme/web"]).percent, 80);
+        for bad in [json!(0), json!(101)] {
+            assert!(matches!(
+                settings::set(&*store, t0, SettingScope::User, key, &bad).await,
+                Err(settings::SettingsError::Invalid(
+                    SettingError::Invalid { .. }
+                ))
+            ));
+        }
+    }
+);

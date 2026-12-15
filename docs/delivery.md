@@ -690,7 +690,8 @@ What it read is stored as a snapshot per PR (`pr_snapshots`) and written to the 
 rows (state, head, `mergeable`, CI, review state and rounds, findings, file reservations,
 stack parents): the task card, the task page, Needs you and `/v1` read those rows. Then the
 rules decide (see [The delivery engine](#the-delivery-engine)). Reads run four at a time per
-credential, within a fifth of GitHub's remaining budget per window; a rate limit or failure
+credential, within `delivery.github_budget_percent` (default 60 %) of GitHub's remaining
+budget per window ([GitHub budget share](configuration.md#github-budget-share)); a rate limit or failure
 backs off that credential only, and a repository GitHub does not show backs off that
 repository only. A project without stages never causes a request.
 
@@ -1173,7 +1174,7 @@ top bar says why:
 |---|---|---|
 | No credential | The engine is off | GitHub token missing — delivery stages are paused. |
 | `401`, or a credential that cannot be used | That credential waits; retried with backoff | GitHub token rejected since 10:02 — … |
-| Rate limit, secondary limit, or the engine's own budget share | That credential waits until GitHub's reset | GitHub rate limited until 10:40 — … |
+| Rate limit, secondary limit, or the engine's own budget share (`delivery.github_budget_percent`, default 60 % of each window; `budget_capped`) | That credential waits until GitHub's reset; raise the share in Settings to let it read more of each window | GitHub rate limited until 10:40 — … |
 | `5xx`, unreachable | Backoff, doubling | GitHub unreachable since 10:02 — … |
 | `404` or a missing permission for one repository | That repository waits; the others go on | GitHub: no access to acme/web-app — its delivery stages are paused. |
 | An App installation or stored token fails (suspended, rejected, cannot mint or open) | Only the repositories that credential serves wait; the others go on | The project shows `GitHub token rejected`; the log names the credential once |

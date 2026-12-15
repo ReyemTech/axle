@@ -58,7 +58,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Work and wake-ups 7",
             "Autonomy 6",
             "Review 9",
-            "Delivery 10",
+            "Delivery 11",
             "Needs you 3",
             "Handoff 5",
             "Done 1",
@@ -537,6 +537,63 @@ async fn the_row_swapped_after_a_write_targets_only_its_own_scope() {
     assert_eq!(
         stored(&app, SettingScope::Project(id), "review.max_rounds").await,
         None
+    );
+}
+
+/// `delivery.github_budget_percent`: shown in words with its default of 60, saved per
+/// project, and 0 or more than 100 refused.
+#[tokio::test]
+async fn the_github_budget_share_renders_saves_and_refuses_out_of_range() {
+    let key = "delivery.github_budget_percent";
+    let field = "delivery.github_budget_percent:value";
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, &format!("#section-delivery {} .row-title", row(key))),
+        ["GitHub budget share"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{} .setting-value", row(key))),
+        ["60% of each GitHub credential's rate budget"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{} .setting-source", row(key))),
+        ["Built-in default"]
+    );
+    for bad in ["0", "101"] {
+        let body = form(&csrf, &[("scope", "user"), ("key", key), (field, bad)]);
+        let (status, headers, body) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let trigger = headers.get("hx-trigger").unwrap().to_str().unwrap();
+        assert!(trigger.contains("Not saved"), "{bad}: {trigger}");
+        assert!(trigger.contains("from 1 to 100"), "{bad}: {trigger}");
+        assert_eq!(stored(&app, SettingScope::User, key).await, None, "{bad}");
+    }
+    let body = form(
+        &csrf,
+        &[("scope", &id.to_string()), ("key", key), (field, "35")],
+    );
+    let (status, _, body) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), key).await,
+        Some(json!(35))
+    );
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&tab, &format!("{} .setting-value", row(key))),
+        ["35% of each GitHub credential's rate budget"]
+    );
+    assert_eq!(
+        select_texts(&tab, &format!("{} .setting-source", row(key))),
+        ["Overridden for this project"]
     );
 }
 

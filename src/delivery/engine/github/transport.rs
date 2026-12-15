@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
+use crate::delivery::engine::budget::{BudgetPercents, EffectivePercent};
 use crate::delivery::github::client::{REQUEST_TIMEOUT, graphql_url, next_page};
 use crate::delivery::github::credentials::{CredentialError, GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
@@ -83,6 +84,12 @@ impl ShareBudget {
         self.allows(now)?;
         self.reserved = self.reserved.saturating_add(1);
         Ok(())
+    }
+
+    /// Changes the share to `percent` of the window's start (1 to 100) from the next check
+    /// on; what is spent and reserved stays counted.
+    pub fn set_percent(&mut self, percent: u8) {
+        self.percent = percent.clamp(1, 100);
     }
 
     /// Returns a unit `reserve` took, once its request is charged or failed unsent.
@@ -201,12 +208,13 @@ impl Lane {
         self.observe_headers(Api::Rest, headers);
     }
 
-    /// The backoff, then the budget share: errors without sending, or reserves one unit of
-    /// the share under the same lock as the check.
+    /// The backoff, then the budget share at `percent`: errors without sending, or reserves
+    /// one unit of the share under the same lock as the check.
     fn precheck(
         self: &Arc<Self>,
         api: Api,
         now: OffsetDateTime,
+        percent: u8,
     ) -> Result<Reservation, ObserveError> {
         let mut st = self.state();
         if let Some(err) = &st.backoff
@@ -215,6 +223,7 @@ impl Lane {
             return Err(err.clone());
         }
         if let Some(b) = Transport::budget_mut(&mut st, api) {
+            b.set_percent(percent);
             b.reserve(now)
                 .map_err(|until| ObserveError::BudgetCapped { until })?;
         }
@@ -246,6 +255,10 @@ pub struct Transport {
     creds: Arc<dyn GithubCredentials>,
     concurrency: usize,
     budget_percent: Option<u8>,
+    /// Each repository's `delivery.github_budget_percent`, which the runner refreshes; a
+    /// lane's share takes the percent of the repositories its credential served
+    /// (`budget::BudgetPercents::for_repos`) on each reserve.
+    percents: Mutex<BudgetPercents>,
     /// One lane per resolved credential, keyed by its `CredentialSource::key`.
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
     /// The key of the credential that served each repository's latest request.
@@ -276,6 +289,9 @@ impl Transport {
             creds,
             concurrency: concurrency.max(1),
             budget_percent,
+            percents: Mutex::new(BudgetPercents::uniform(
+                budget_percent.unwrap_or(crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT),
+            )),
             lanes: Mutex::new(HashMap::new()),
             served_by: Mutex::new(HashMap::new()),
             served_names: Mutex::new(HashMap::new()),
@@ -301,6 +317,27 @@ impl Transport {
                 })
             })
             .clone()
+    }
+
+    /// Replaces the percents each lane's share follows, from the next request on.
+    pub fn set_percents(&self, percents: BudgetPercents) {
+        *self.percents.lock().unwrap_or_else(|e| e.into_inner()) = percents;
+    }
+
+    /// The percent of the credential keyed `cred_key`: from the repositories it served last.
+    fn percent_for(&self, cred_key: &str) -> EffectivePercent {
+        let repos: Vec<String> = self
+            .served_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, k)| k.as_str() == cred_key)
+            .map(|(r, _)| r.clone())
+            .collect();
+        self.percents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .for_repos(repos.iter().map(String::as_str))
     }
 
     /// When the credential expires, as GitHub last said (`None`: no expiry, or not read).
@@ -426,12 +463,13 @@ impl Transport {
                 .insert(key, name.clone());
         }
         let lane = self.lane(&cred_key);
+        let percent = self.percent_for(&cred_key).percent;
         let _permit = lane
             .permits
             .acquire()
             .await
             .map_err(|_| ObserveError::Transient("transport closed".into()))?;
-        let reservation = lane.precheck(api, self.clock.now())?;
+        let reservation = lane.precheck(api, self.clock.now(), percent)?;
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", resolved.token.expose()))
             .map_err(|_| ObserveError::InvalidCredential {
                 credential: name.clone(),
@@ -511,7 +549,20 @@ impl Transport {
         let mut out: Vec<_> = lanes
             .into_iter()
             .map(|(label, lane)| {
-                let st = lane.state();
+                let setting = self
+                    .budget_percent
+                    .is_some()
+                    .then(|| self.percent_for(&label));
+                let mut guard = lane.state();
+                let st = &mut *guard;
+                if let Some(p) = &setting {
+                    for b in [st.graphql.as_mut(), st.rest.as_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        b.set_percent(p.percent);
+                    }
+                }
                 let mut shares = Vec::new();
                 if let Some(b) = &st.graphql {
                     shares.push(b.view("graphql"));
@@ -527,6 +578,7 @@ impl Transport {
                     credential: label,
                     shares,
                     backoff,
+                    setting,
                 }
             })
             .collect();
@@ -751,6 +803,124 @@ mod tests {
             matches!(capped, Err(ObserveError::BudgetCapped { .. })),
             "{capped:?}"
         );
+    }
+
+    /// A server that answers every request `200 []` with `remaining` left in one window.
+    async fn steady_server(remaining: u32) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reset = (T0 + Duration::hours(1)).unix_timestamp();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     x-ratelimit-remaining: {remaining}\r\nx-ratelimit-reset: {reset}\r\n\
+                     connection: close\r\ncontent-length: 2\r\n\r\n[]"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    fn token_transport(url: String, percent: Option<u8>) -> Transport {
+        Transport::new(
+            url,
+            Arc::new(crate::delivery::github::credentials::StaticToken(Some(
+                crate::delivery::github::credentials::SecretToken::new("t".into()),
+            ))),
+            Arc::new(crate::clock::TestClock::new(T0)),
+            4,
+            percent,
+        )
+    }
+
+    /// The share follows `set_percents` from the next request, mid-window: raising it lets
+    /// a capped credential go on, lowering it caps one that had room, and what was spent
+    /// stays counted.
+    #[tokio::test]
+    async fn a_new_percent_applies_at_the_next_reserve() {
+        use crate::delivery::engine::budget::BudgetPercents;
+        let t = token_transport(steady_server(10).await, Some(20));
+        let repo = RepoRef {
+            owner: "a".into(),
+            name: "b".into(),
+        };
+        let get = || t.rest_get::<serde_json::Value>(&repo, "/x");
+        // The first answer opens the window (10 left, spent from there on); 20 % of 10 is
+        // 2 more requests.
+        get().await.unwrap();
+        get().await.unwrap();
+        get().await.unwrap();
+        assert!(matches!(
+            get().await,
+            Err(ObserveError::BudgetCapped { .. })
+        ));
+        t.set_percents(BudgetPercents::uniform(50));
+        for _ in 0..3 {
+            get().await.unwrap();
+        }
+        assert!(
+            matches!(get().await, Err(ObserveError::BudgetCapped { .. })),
+            "5 of 10 spent"
+        );
+        let rest = |b: &crate::delivery::engine::status::CredentialBudget| {
+            b.shares.iter().find(|s| s.api == "rest").unwrap().clone()
+        };
+        let b = &t.budgets()[0];
+        assert_eq!((rest(b).percent, rest(b).share), (50, Some(5)));
+        assert_eq!(b.setting.as_ref().map(|s| s.percent), Some(50));
+        t.set_percents(BudgetPercents::uniform(30));
+        assert_eq!(rest(&t.budgets()[0]).share, Some(3), "the view follows");
+        assert!(matches!(
+            get().await,
+            Err(ObserveError::BudgetCapped { .. })
+        ));
+    }
+
+    /// Uncapped (no percent): no share and no setting in the view.
+    #[tokio::test]
+    async fn an_uncapped_transport_reports_no_setting() {
+        let t = token_transport(steady_server(10).await, None);
+        let repo = RepoRef {
+            owner: "a".into(),
+            name: "b".into(),
+        };
+        for _ in 0..5 {
+            t.rest_get::<serde_json::Value>(&repo, "/x").await.unwrap();
+        }
+        let b = &t.budgets()[0];
+        assert!(b.shares.is_empty());
+        assert_eq!(b.setting, None);
+    }
+
+    #[test]
+    fn share_follows_the_percent() {
+        let reset = T0 + Duration::hours(1);
+        let mut b = ShareBudget::new(20);
+        b.observe(1000, reset);
+        b.spend(200);
+        assert_eq!(b.allows(T0), Err(reset));
+        b.set_percent(60);
+        assert_eq!(b.view("rest").share, Some(600));
+        assert!(b.allows(T0).is_ok(), "the same window, a larger share");
+        b.spend(400);
+        assert_eq!(b.allows(T0), Err(reset));
+        b.set_percent(0);
+        assert_eq!(b.view("rest").percent, 1, "clamped to 1");
+        b.set_percent(250);
+        assert_eq!(b.view("rest").percent, 100, "clamped to 100");
+        b.set_percent(10);
+        // A new window starts at the new percent.
+        b.observe(500, reset + Duration::hours(1));
+        b.spend(49);
+        assert!(b.allows(T0).is_ok());
+        b.spend(1);
+        assert_eq!(b.allows(T0), Err(reset + Duration::hours(1)));
     }
 
     #[test]

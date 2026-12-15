@@ -128,6 +128,20 @@ impl AllEffective {
         }
     }
 
+    /// Resolves the owner's rows and each project's.
+    pub fn from_rows(
+        user: &[StoredSetting],
+        projects: HashMap<ProjectId, Vec<StoredSetting>>,
+    ) -> Self {
+        Self {
+            user: Effective::resolve(user, None),
+            projects: projects
+                .into_iter()
+                .map(|(p, rows)| (p, Effective::resolve(user, Some(&rows))))
+                .collect(),
+        }
+    }
+
     /// The settings that apply to `project` (the owner's for `None` or a project with no
     /// rows of its own).
     pub fn get(&self, project: Option<ProjectId>) -> &Effective {
@@ -199,12 +213,5 @@ pub async fn all_effective(store: &dyn Store) -> Result<AllEffective, StoreError
             SettingScope::Project(p) => by_project.entry(p).or_default().push(row),
         }
     }
-    let projects = by_project
-        .into_iter()
-        .map(|(p, rows)| (p, Effective::resolve(&user, Some(&rows))))
-        .collect();
-    Ok(AllEffective {
-        user: Effective::resolve(&user, None),
-        projects,
-    })
+    Ok(AllEffective::from_rows(&user, by_project))
 }
