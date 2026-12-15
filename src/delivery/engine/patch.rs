@@ -74,7 +74,11 @@ fn differs(s: &PrSnapshot, fact: &PrFact) -> FieldSet {
     if !c.head_sha.eq_ignore_ascii_case(&fact.head_sha) || c.source_branch != fact.source_branch {
         d.insert(SnapField::Head);
     }
-    if c.target_branch != fact.target_branch {
+    // An open PR's base moved (same branch, new tip): its commits, files and
+    // mergeability against it are no longer known.
+    if c.target_branch != fact.target_branch
+        || (fact.state == CrState::Open && !c.base_sha.eq_ignore_ascii_case(&fact.base_sha))
+    {
         d.insert(SnapField::Base);
     }
     d
@@ -119,8 +123,8 @@ fn queue_fields(s: &PrSnapshot, mv: QueueMove) -> (FieldSet, FieldSet) {
 ///   forge changed twice within its timestamp's resolution); so does one against a
 ///   snapshot without `updated_at`, which cannot be ordered;
 /// - a newer one writes the fields that differ, and marks what they make unknown stale (a
-///   new head: commits, files, checks and mergeability; a new base: commits, files and
-///   mergeability).
+///   new head: commits, files, checks and mergeability; a new base branch, or a new tip of
+///   an open PR's base: commits, files and mergeability).
 ///
 /// Written fields are fresh as of `received_at`; the patch is recorded on the snapshot.
 pub fn apply(
@@ -160,6 +164,7 @@ pub fn apply(
                 received_at,
                 updated_at: Some(fact.updated_at),
                 fields: FieldSet::EMPTY,
+                staled: FieldSet::EMPTY,
             });
             let over = s
                 .patches
@@ -218,6 +223,7 @@ pub fn apply(
         received_at,
         updated_at: Some(fact.updated_at),
         fields: written,
+        staled,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -272,7 +278,9 @@ fn same(a: &PrSnapshot, b: &PrSnapshot, f: SnapField) -> bool {
         SnapField::Head => {
             x.head_sha.eq_ignore_ascii_case(&y.head_sha) && x.source_branch == y.source_branch
         }
-        SnapField::Base => x.target_branch == y.target_branch,
+        SnapField::Base => {
+            x.target_branch == y.target_branch && x.base_sha.eq_ignore_ascii_case(&y.base_sha)
+        }
         SnapField::Queue => {
             a.merge_queue.as_ref().map(|q| q.entry.is_some())
                 == b.merge_queue.as_ref().map(|q| q.entry.is_some())
@@ -353,7 +361,10 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             _ => {}
         }
     }
-    read.stale = read.stale.union(stored.stale);
+    // What those patches left unknown stays unknown; what the read refreshed does not.
+    read.stale = after
+        .iter()
+        .fold(read.stale, |s, p| s.union(p.staled));
     if let Some(at) = after.iter().filter_map(|p| p.updated_at).max()
         && read.change.updated_at.is_none_or(|r| at > r)
     {

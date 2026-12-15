@@ -1185,6 +1185,10 @@ pub struct AppliedPatch {
     pub updated_at: Option<OffsetDateTime>,
     /// The field groups it wrote.
     pub fields: FieldSet,
+    /// The field groups it marked stale (a full read that started before it keeps them
+    /// stale).
+    #[serde(default, skip_serializing_if = "FieldSet::is_empty")]
+    pub staled: FieldSet,
 }
 
 #[cfg(test)]
@@ -1422,6 +1426,7 @@ mod tests {
                 delivery: Some(format!("d{i}")),
                 received_at: started + time::Duration::seconds(i),
                 updated_at: None,
+                staled: FieldSet::EMPTY,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }

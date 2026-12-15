@@ -230,7 +230,8 @@ pass acts on it. A merge reaches the Merged stage without any GitHub request.
   changes; an older one is ignored; one in the same second that states other values marks
   them stale instead of guessing. A merged snapshot is never patched again.
 - **What it makes unknown.** A new head marks the commits, files, checks and mergeability
-  stale; a new base, the commits, files and mergeability. A queue entry leaves its position
+  stale; a new base branch, or a new tip of an open PR's base, the commits, files and
+  mergeability. A queue entry leaves its position
   unknown, and a queue exit its removal reason (never made up). A rule that needs a stale
   field waits for a read ([rules](#the-rules)); while the head, base or commits are stale the
   projector does not restack or retarget and leaves the PR row at its old head, and a merge
