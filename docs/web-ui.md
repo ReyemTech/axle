@@ -1412,6 +1412,21 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 ([`settings_get`](mcp-tools.md#settings_get), `whoami`,
 [`GET /v1/settings`](http-api.md#get-v1settings)) but never change them.
 
+**Lists of globs.** Auto-merge risk tiers (`delivery.auto_merge_tiers`) is not typed as
+JSON. Its row takes the full width: **Default for unmatched paths** (Low risk or High risk),
+then **High-risk paths** and **Low-risk paths**, each one glob per line (`src/store/**`,
+`docs/**`) in a monospace field that never wraps a glob (a long one scrolls sideways) and
+grows with its lines. Spaces around a line, blank lines and repeated globs are dropped, and a
+glob is stored in its normal form (`src/store/` becomes `src/store/**`). As you type, a line
+under the field names each bad line ("Line 3: invalid glob "src/[": has an unclosed [.");
+the save checks every rule again, so without JavaScript it works the same. A refused save
+names the list and the line ("Not saved: High-risk line 3: invalid glob "src/[": …") and
+keeps what you typed: in place the field is left as it was, and the no-script **Save**
+shows the section again as you typed it, with the reason on the row, and saves nothing in
+that section. **View JSON** under the lists shows the saved value read-only, to copy elsewhere (its
+shape is in [Configuration](configuration.md)). It works the same on your defaults and on a
+project's overrides.
+
 A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
 the Delivery section of [that project's page](#a-projects-page), where they are set.
 
@@ -1444,7 +1459,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.engine_rules` | rule=owner pairs; default none | Whether the delivery engine acts for an embedder's own rule: **engine** (it acts) or **shadow** (it records what it would do; the default). Built-in rules always run on the engine and an entry for one is ignored; **poller**, a word from before the old GitHub poller was removed, reads as shadow. Enter pairs such as `acme.ping=engine`; rule ids are on the Engine page. |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
 | `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Auto-merge: merge a PR by itself once every gate passes (on), or record what it would merge (shadow). See [Auto-merge](delivery.md#auto-merge). |
-| `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as JSON in a text box. |
+| `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as lists, see [Lists of globs](#lists-of-globs). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |

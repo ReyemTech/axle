@@ -747,3 +747,367 @@ async fn settings_links_to_github_tokens_on_the_tokens_page() {
             .contains(&"#github-credentials".to_string())
     );
 }
+
+// ---------------------------------------------------------------- auto-merge risk tiers
+
+const TIERS: &str = "delivery.auto_merge_tiers";
+
+/// A `lines` field's text exactly as the page holds it (untrimmed).
+fn raw_text(page: &Page, css: &str) -> Vec<String> {
+    let sel = Selector::parse(css).unwrap();
+    page.html()
+        .select(&sel)
+        .map(|e| e.text().collect::<String>())
+        .collect()
+}
+
+/// The risk tiers as the engine reads them, for `scope`, and how they tier `paths`.
+async fn engine_tiers(
+    app: &App,
+    project: Option<axle::domain::ProjectId>,
+    paths: &[&str],
+) -> Vec<String> {
+    use axle::delivery::engine::model::ChangedFile;
+    use axle::delivery::engine::risk_tiers::classify;
+    let tiers = axle::service::settings::effective(&*app.state.store, project)
+        .await
+        .unwrap()
+        .auto_merge_tiers();
+    paths
+        .iter()
+        .map(|p| {
+            let file = ChangedFile {
+                path: (*p).to_string(),
+                additions: 1,
+                deletions: 0,
+                change: "modified".into(),
+                previous_path: None,
+            };
+            classify(&tiers, &[file], true).tier.as_str().to_string()
+        })
+        .collect()
+}
+
+/// The risk tiers are a list editor, not JSON: the default as a choice, each list one glob
+/// per line in a full-width, never-wrapped field, and the saved JSON read-only under "View
+/// JSON". On your defaults and on a project alike.
+#[tokio::test]
+async fn risk_tiers_render_as_a_list_editor() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    for scope in ["user".to_string(), id.to_string()] {
+        let page = app
+            .get(&format!("/ui/settings?scope={scope}"), Some(&cookie))
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        let r = row(TIERS);
+        assert_eq!(page.attrs(&r, "class"), ["row setting setting-wide"]);
+        assert_eq!(
+            page.attrs(&format!("{r} select"), "name"),
+            [format!("{TIERS}:default")]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{r} select option")),
+            ["Low risk", "High risk"]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{r} select option[selected]")),
+            ["High risk"]
+        );
+        let lists = format!("{r} textarea.list-editor");
+        assert_eq!(
+            page.attrs(&lists, "name"),
+            [format!("{TIERS}:high"), format!("{TIERS}:low")]
+        );
+        assert_eq!(page.attrs(&lists, "wrap"), ["off", "off"]);
+        assert_eq!(
+            page.attrs(&lists, "aria-describedby"),
+            [format!("{TIERS}-high-check"), format!("{TIERS}-low-check")]
+        );
+        assert_eq!(
+            raw_text(&page, &lists),
+            [
+                axle::settings::DEFAULT_HIGH_RISK_GLOBS.join("\n"),
+                String::new()
+            ]
+        );
+        assert_eq!(page.attrs(&lists, "rows"), ["12", "3"]);
+        assert_eq!(
+            select_texts(&page, &format!("{r} label")),
+            [
+                "Default for unmatched paths",
+                "High-risk paths, one glob per line",
+                "Low-risk paths, one glob per line"
+            ]
+        );
+        // No JSON to type any more; the JSON is there to copy.
+        assert!(
+            page.attrs(&format!("{r} [name='{TIERS}:value']"), "name")
+                .is_empty()
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{r} details.setting-json summary")),
+            ["View JSON"]
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&select_texts(&page, &format!("{r} .setting-json-value"))[0])
+                .unwrap();
+        assert_eq!(
+            json,
+            json!({"high": axle::settings::DEFAULT_HIGH_RISK_GLOBS, "low": [], "default": "high"})
+        );
+    }
+    // The live check ships on every page, served as JavaScript from this origin.
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    assert!(
+        page.attrs("script", "src")
+            .contains(&axle::ui::assets::url("settings.js"))
+    );
+}
+
+/// Saving the list editor in place (htmx): lines trimmed, blanks and duplicates dropped,
+/// globs normalised, and what is stored is exactly what the engine reads.
+#[tokio::test]
+async fn risk_tiers_save_from_the_list_editor() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let default = format!("{TIERS}:default");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (default.as_str(), "low"),
+            (
+                high.as_str(),
+                "  src/store/\r\n\r\nsrc/store/**\r\nsrc/delivery/github/credentials.rs  \r\n",
+            ),
+            (low.as_str(), "docs/**\n./docs/**\n\n"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("Saved Auto-merge risk tiers"), "{html}");
+    let want = json!({
+        "high": ["src/store/**", "src/delivery/github/credentials.rs"],
+        "low": ["docs/**"],
+        "default": "low",
+    });
+    let scope = SettingScope::Project(id);
+    assert_eq!(stored(&app, scope, TIERS).await, Some(want.clone()));
+    // The engine reads the same value: the effective setting is the stored JSON, and it
+    // tiers paths by it.
+    let effective = axle::service::settings::effective(&*app.state.store, Some(id))
+        .await
+        .unwrap();
+    let value = effective
+        .entries
+        .iter()
+        .find(|e| e.spec.key == TIERS)
+        .map(|e| e.value.clone());
+    assert_eq!(value, Some(want));
+    assert_eq!(
+        engine_tiers(
+            &app,
+            Some(id),
+            &["src/store/tasks.rs", "docs/web-ui.md", "src/ui/settings.rs"]
+        )
+        .await,
+        ["high", "low", "low"]
+    );
+    // Your defaults are untouched, and the engine there still reads the built-in tiers.
+    assert_eq!(stored(&app, SettingScope::User, TIERS).await, None);
+    assert_eq!(
+        engine_tiers(&app, None, &["src/ui/settings.rs"]).await,
+        ["high"]
+    );
+    // The row comes back with the saved lines.
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        raw_text(&page, &format!("{} textarea.list-editor", row(TIERS))),
+        [
+            "src/store/**\nsrc/delivery/github/credentials.rs".to_string(),
+            "docs/**".to_string()
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{} .setting-value", row(TIERS))),
+        ["2 high-risk globs · 1 low-risk glob · other paths low"]
+    );
+}
+
+/// A bad glob is named by its list and line (blank lines counted, as the field shows them),
+/// and nothing is saved. In place the row keeps what was typed (only a toast comes back);
+/// without script the page comes back with the section as typed.
+#[tokio::test]
+async fn a_bad_glob_names_its_line_and_keeps_the_input() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let default = format!("{TIERS}:default");
+    let typed_high = "src/store/**\n\nsrc/[\nCargo.toml";
+    let fields = |extra: &[(&str, &str)]| {
+        let mut all = vec![
+            ("scope", "user"),
+            (default.as_str(), "low"),
+            (high.as_str(), typed_high),
+            (low.as_str(), "docs/**"),
+        ];
+        all.extend_from_slice(extra);
+        form(&csrf, &all)
+    };
+    let want = "High-risk line 3: invalid glob \\\"src/[\\\"";
+    // In place: a warning toast, the row not swapped.
+    let (status, headers, body) =
+        hx_post(&app, &cookie, "/ui/settings/set", fields(&[("key", TIERS)])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty(), "{body}");
+    assert_eq!(headers["hx-reswap"], "none");
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains(want), "{trigger}");
+    assert!(trigger.contains("Not saved"), "{trigger}");
+    let bad_low = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", TIERS),
+            (default.as_str(), "low"),
+            (high.as_str(), ""),
+            (low.as_str(), "docs/**\n/etc/passwd"),
+        ],
+    );
+    let (_, headers, _) = hx_post(&app, &cookie, "/ui/settings/set", bad_low).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(
+        trigger.contains("Low-risk line 2: invalid glob \\\"/etc/passwd\\\": must be relative"),
+        "{trigger}"
+    );
+    assert_eq!(stored(&app, SettingScope::User, TIERS).await, None);
+
+    // Without script: the section form comes back (422) as typed, the row says why, and
+    // another row's change in the same section is kept on screen, not saved.
+    let r = app
+        .post_form(
+            "/ui/settings/section",
+            Some(&cookie),
+            &fields(&[
+                ("section", "delivery"),
+                ("delivery.auto_merge:value", "shadow"),
+            ]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let row_error = select_texts(&r, &format!("{} [data-setting-error]", row(TIERS)));
+    assert_eq!(row_error.len(), 1);
+    assert!(
+        row_error[0].starts_with("Not saved: High-risk line 3: invalid glob \"src/[\""),
+        "{row_error:?}"
+    );
+    let page_error = select_texts(&r, "p.error[role=alert]");
+    assert!(
+        page_error
+            .iter()
+            .any(|t| t.starts_with("Auto-merge risk tiers: Not saved: High-risk line 3")),
+        "{page_error:?}"
+    );
+    assert_eq!(
+        raw_text(&r, &format!("{} textarea.list-editor", row(TIERS))),
+        [typed_high.to_string(), "docs/**".to_string()]
+    );
+    assert_eq!(
+        select_texts(&r, &format!("{} select option[selected]", row(TIERS))),
+        ["Low risk"]
+    );
+    assert_eq!(
+        select_texts(
+            &r,
+            &format!("{} select option[selected]", row("delivery.auto_merge"))
+        ),
+        ["Shadow: record what it would merge"]
+    );
+    assert_eq!(stored(&app, SettingScope::User, TIERS).await, None);
+    assert_eq!(
+        stored(&app, SettingScope::User, "delivery.auto_merge").await,
+        None
+    );
+}
+
+/// Without script the delivery section's Save posts the list editor like any row and saves
+/// it; with nothing changed it writes nothing.
+#[tokio::test]
+async fn without_script_the_list_editor_saves_with_its_section() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let default = format!("{TIERS}:default");
+    let defaults = axle::settings::DEFAULT_HIGH_RISK_GLOBS.join("\r\n");
+    let section = |high_text: &str| {
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("section", "delivery"),
+                (default.as_str(), "high"),
+                (high.as_str(), high_text),
+                (low.as_str(), ""),
+            ],
+        )
+    };
+    // Unchanged: the inherited built-in default stays a default.
+    let r = app
+        .post_form("/ui/settings/section", Some(&cookie), &section(&defaults))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(stored(&app, SettingScope::User, TIERS).await, None);
+    // One glob more is saved.
+    let more = format!("{defaults}\r\nsrc/settings.rs\r\n");
+    let r = app
+        .post_form("/ui/settings/section", Some(&cookie), &section(&more))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        r.location.as_deref(),
+        Some("/ui/settings?scope=user#section-delivery")
+    );
+    let mut want: Vec<&str> = axle::settings::DEFAULT_HIGH_RISK_GLOBS.to_vec();
+    want.push("src/settings.rs");
+    assert_eq!(
+        stored(&app, SettingScope::User, TIERS).await,
+        Some(json!({"high": want, "low": [], "default": "high"}))
+    );
+    assert_eq!(
+        engine_tiers(&app, None, &["src/settings.rs", "README.md"]).await,
+        ["high", "high"]
+    );
+}
+
+/// The stale-save guard in `static/settings.js` holds back only the answer to the row's own
+/// save (the element htmx is answering, set on `htmx:beforeSwap`), so Reset and the toast's
+/// Undo (whose form sits outside the row) always replace the row.
+#[test]
+fn settings_js_guards_only_the_rows_own_save() {
+    let js = include_str!("../../static/settings.js");
+    assert!(
+        js.contains("'htmx:beforeSwap'"),
+        "tracks which request is answered"
+    );
+    assert!(
+        js.contains("answering === row && sent.has(row)"),
+        "the guard needs the answer to be the row's own save"
+    );
+    assert_eq!(js.matches("e.detail.shouldSwap = false").count(), 1);
+}

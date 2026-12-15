@@ -83,7 +83,8 @@ pub struct Field {
     /// The form field name.
     pub name: &'static str,
     pub label: &'static str,
-    /// `select`, `number`, `text` or `check`.
+    /// `select`, `number`, `text`, `textarea`, `check`, or `lines` (the Settings list
+    /// editor: one entry per line, monospace, never wrapped, checked as you type).
     pub control: &'static str,
     pub options: Vec<Choice>,
     pub value: String,
@@ -91,6 +92,8 @@ pub struct Field {
     pub max: i64,
     pub checked: bool,
     pub placeholder: &'static str,
+    /// A `lines` field's height in lines (it grows with what it holds).
+    pub rows: usize,
 }
 
 /// The page's sections: `(anchor id, title)`, in order. A key's section comes from its
@@ -154,6 +157,12 @@ pub struct SettingRow {
     pub overridden_in: Vec<(String, String)>,
     /// What the search box matches: label, key and help, lowercased.
     pub search: String,
+    /// The row's controls take the row's full width (a Settings list editor).
+    pub wide: bool,
+    /// The value as pretty JSON, read-only under "View JSON"; blank for none.
+    pub json: String,
+    /// Why the no-script save refused this row; the fields hold what was typed.
+    pub error: Option<String>,
 }
 
 /// One setting row as a component: on the page, and alone (out of band) after an in-place
@@ -208,6 +217,21 @@ struct SettingsPage {
     q: String,
     /// Whether the page links the instance admin's Server health page.
     instance_admin: bool,
+    /// A refused no-script save: why, and the anchor of the row it names.
+    error: Option<(String, String)>,
+}
+
+/// A no-script section save the registry refused: the page shows the section as typed, the
+/// refused row with its reason.
+struct Echo {
+    section: &'static str,
+    key: &'static str,
+    /// The posted form, `<key>:<field>` → what was typed.
+    form: HashMap<String, String>,
+    /// The row's reason ("Not saved: …").
+    why: String,
+    /// The page's line ("<label>: Not saved: …").
+    page_why: String,
 }
 
 /// The scope named by `?scope=` / the form's `scope`: `user` or an existing project's id.
@@ -322,7 +346,7 @@ pub async fn settings_page(
         Some(s) => Some(s),
         None => super::nav::scoped_project(&state, &session, None).await?,
     };
-    page_with(&state, &session, raw, q.q).await
+    page_with(&state, &session, raw, q.q, None).await
 }
 
 /// The page for the scope `raw` names (see [`scope_of`]), narrowed by the search `q`.
@@ -331,6 +355,7 @@ async fn page_with(
     session: &SessionCtx,
     raw: Option<String>,
     q: Option<String>,
+    echo: Option<Echo>,
 ) -> UiResult<Response> {
     let q = SettingsQuery { scope: None, q };
     let (scope, project) = scope_of(state, raw.as_deref()).await?;
@@ -348,9 +373,17 @@ async fn page_with(
     let mut total = 0;
     for e in &ctx.effective.entries {
         total += 1;
-        let view = ctx
+        let mut view = ctx
             .view(e.spec.key, &session.csrf, false)
             .ok_or_else(|| UiError::Internal("setting vanished".into()))?;
+        if let Some(echo) = &echo
+            && section_of(e.spec.key) == echo.section
+        {
+            echo_fields(&mut view.r.fields, e.spec.key, e.spec.kind, &echo.form);
+            if e.spec.key == echo.key {
+                view.r.error = Some(echo.why.clone());
+            }
+        }
         if !needle.is_empty() && !view.r.search.contains(&needle) {
             continue;
         }
@@ -384,7 +417,9 @@ async fn page_with(
             )
         }
     };
-    html(&SettingsPage {
+    let refused = echo.is_some();
+    let mut res = html(&SettingsPage {
+        error: echo.map(|e| (e.page_why, format!("setting-{}", e.key))),
         shell: Shell::load(state, session, Nav::Settings).await?,
         moved_anchor: super::github_credentials::ANCHOR,
         scope: scope.db_key(),
@@ -394,7 +429,11 @@ async fn page_with(
         total,
         instance_admin: state.instance_admin,
         q: q.q.unwrap_or_default().trim().to_string(),
-    })
+    })?;
+    if refused {
+        *res.status_mut() = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(res)
 }
 
 /// The words for option `value` of setting `key` (a structured setting's part is
@@ -426,6 +465,8 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("review.request_as", "none") => "Nobody: don't request reviews",
         ("delivery.auto_merge", "shadow") => "Shadow: record what it would merge",
         ("delivery.auto_merge", "on") => "On: merge when every gate passes",
+        ("delivery.auto_merge_tiers.default", "low") => "Low risk",
+        ("delivery.auto_merge_tiers.default", "high") => "High risk",
         _ => {
             let mut c = value.chars();
             return c
@@ -460,6 +501,7 @@ fn select(name: &'static str, label: &'static str, options: Vec<Choice>) -> Fiel
         max: 0,
         checked: false,
         placeholder: "",
+        rows: 0,
     }
 }
 
@@ -627,6 +669,7 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             max,
             checked: false,
             placeholder: "",
+            rows: 0,
         }],
         Kind::Choice(options) => vec![select(
             "value",
@@ -698,6 +741,7 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 max: 0,
                 checked: false,
                 placeholder: "22:00-07:00, 12:00-13:00",
+                rows: 0,
             },
             Field {
                 name: "human_mail_only",
@@ -709,6 +753,7 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 max: 0,
                 checked: v.get("human_mail_only").and_then(Value::as_bool) == Some(true),
                 placeholder: "",
+                rows: 0,
             },
         ],
         // Free text may hold line breaks, which a one-line input would drop on save.
@@ -729,6 +774,7 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 Kind::Login => "chatgpt-codex-connector[bot]",
                 _ => "@codex review",
             },
+            rows: 0,
         }],
         Kind::EngineRules => vec![Field {
             name: "rules",
@@ -740,18 +786,86 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             max: 0,
             checked: false,
             placeholder: "ci_note=engine, findings_note=engine",
+            rows: 0,
         }],
-        Kind::RiskTiers => vec![Field {
-            name: "value",
-            label: "Tiers (JSON)",
-            control: "textarea",
-            options: vec![],
-            value: serde_json::to_string_pretty(v).unwrap_or_default(),
-            min: 0,
-            max: 0,
-            checked: false,
-            placeholder: r#"{"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}"#,
-        }],
+        Kind::RiskTiers => {
+            let list = |name: &'static str, label: &'static str, placeholder: &'static str| {
+                let value = v
+                    .get(name)
+                    .and_then(Value::as_array)
+                    .map(|globs| {
+                        globs
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                Field {
+                    name,
+                    label,
+                    control: "lines",
+                    options: vec![],
+                    rows: lines_rows(&value),
+                    value,
+                    min: 0,
+                    max: 0,
+                    checked: false,
+                    placeholder,
+                }
+            };
+            vec![
+                select(
+                    "default",
+                    "Default for unmatched paths",
+                    choices(
+                        "delivery.auto_merge_tiers.default",
+                        &["low", "high"],
+                        str_at(v, "default"),
+                    ),
+                ),
+                list("high", "High-risk paths, one glob per line", "src/store/**"),
+                list("low", "Low-risk paths, one glob per line", "docs/**"),
+            ]
+        }
+    }
+}
+
+/// A `lines` field's height: what it holds plus a line to type in, at least 3, at most 24
+/// (past that it scrolls).
+fn lines_rows(value: &str) -> usize {
+    (value.lines().count() + 1).clamp(3, 24)
+}
+
+/// Fills `fields` with what the no-script form posted for `key` (`<key>:<field>`), so a
+/// refused save shows what was typed, not the stored value. A field the form did not send
+/// keeps its value; a checkbox follows the form only when the row was posted at all.
+fn echo_fields(fields: &mut [Field], key: &str, kind: Kind, form: &HashMap<String, String>) {
+    let posted = |name: &str| form.get(&format!("{key}:{name}"));
+    let row_posted = posted(first_field(kind)).is_some();
+    for f in fields {
+        match f.control {
+            "check" => {
+                if row_posted {
+                    f.checked = posted(f.name).is_some();
+                }
+            }
+            "select" => {
+                if let Some(raw) = posted(f.name) {
+                    for o in &mut f.options {
+                        o.selected = &o.value == raw;
+                    }
+                }
+            }
+            _ => {
+                if let Some(raw) = posted(f.name) {
+                    f.value = raw.replace("\r\n", "\n");
+                    if f.control == "lines" {
+                        f.rows = lines_rows(&f.value);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -838,6 +952,13 @@ fn row(
         fields: if editable { fields(e, all) } else { vec![] },
         overridden_in: overridden_in.get(e.spec.key).cloned().unwrap_or_default(),
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
+        wide: matches!(e.spec.kind, Kind::RiskTiers),
+        json: if matches!(e.spec.kind, Kind::RiskTiers) {
+            serde_json::to_string_pretty(&e.value).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        error: None,
     }
 }
 
@@ -878,12 +999,10 @@ fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> O
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool
-        | Kind::Int { .. }
-        | Kind::Choice(_)
-        | Kind::Text { .. }
-        | Kind::Login
-        | Kind::RiskTiers => "value",
+        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
+            "value"
+        }
+        Kind::RiskTiers => "default",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
         Kind::QuietHours => "ranges",
@@ -952,9 +1071,23 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             }
             Value::Object(rules)
         }
-        Kind::RiskTiers => serde_json::from_str(get("value")).map_err(|e| {
-            UiError::Invalid(format!("Not saved: the tiers are not valid JSON ({e})."))
-        })?,
+        // The list editor posts `default`, `high` and `low` (one glob per line); a client
+        // that posts the whole value as JSON in `value` still can.
+        Kind::RiskTiers => match form_field(form, key, "default") {
+            Some(default) => {
+                // Untrimmed, so a line number counts the field's leading blank lines too.
+                let lines = |name: &str| {
+                    form.get(&format!("{key}:{name}"))
+                        .or_else(|| form.get(name))
+                        .map_or("", String::as_str)
+                };
+                crate::settings::risk_tiers_from_lines(lines("high"), lines("low"), default)
+                    .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+            }
+            None => serde_json::from_str(get("value")).map_err(|e| {
+                UiError::Invalid(format!("Not saved: the tiers are not valid JSON ({e})."))
+            })?,
+        },
     })
 }
 
@@ -1128,9 +1261,11 @@ pub async fn undo_setting(
 /// `POST /ui/settings/section`: the no-script Save for one section (`scope`, `section`, and
 /// each row's fields as `<key>:<field>`). Every value is checked first; then only the keys
 /// whose value differs from what applies now are written, so saving a project's section
-/// never turns inherited values into overrides.
+/// never turns inherited values into overrides. A refused value answers with the page
+/// itself (422): the section as typed, the refused row saying why, so nothing typed is lost.
 pub async fn save_section(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     Form(form): Form<HashMap<String, String>>,
 ) -> UiResult<Response> {
     let (scope, project) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
@@ -1148,13 +1283,25 @@ pub async fn save_section(
         {
             continue;
         }
-        let labelled = |e: UiError| match e {
-            UiError::Invalid(why) => UiError::Invalid(format!("{}: {why}", spec.label)),
-            e => e,
+        let checked = form_value(spec.key, spec.kind, &form).and_then(|value| {
+            crate::settings::check(scope, spec.key, &value)
+                .map_err(|e| write_error(SettingsError::Invalid(e)))
+        });
+        let value = match checked {
+            Ok((_, value)) => value,
+            Err(UiError::Invalid(why)) => {
+                let echo = Echo {
+                    section,
+                    key: spec.key,
+                    page_why: format!("{}: {why}", spec.label),
+                    why,
+                    form: form.clone(),
+                };
+                let raw = form.get("scope").cloned();
+                return page_with(&state, &session, raw, None, Some(echo)).await;
+            }
+            Err(e) => return Err(e),
         };
-        let value = form_value(spec.key, spec.kind, &form).map_err(labelled)?;
-        let (_, value) = crate::settings::check(scope, spec.key, &value)
-            .map_err(|e| labelled(write_error(SettingsError::Invalid(e))))?;
         if value != e.value {
             writes.push((spec.key, value));
         }
