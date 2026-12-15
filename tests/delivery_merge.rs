@@ -1621,3 +1621,45 @@ async fn a_failed_ui_request_records_githubs_words() {
         Some("GitHub could not merge PR #12: Base branch was modified")
     );
 }
+
+#[tokio::test]
+async fn the_queue_fallback_checks_the_ui_gates_again() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000439";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } })),
+        ],
+    );
+    f.queue(1);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    // CI went red at the same head while the request was pending.
+    f.store
+        .set_ci(&CiWrite {
+            task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
+            head_sha: "aa1".into(),
+            state: CiState::Failing,
+            failing: vec![],
+            note: None,
+            now: f.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(f.submit(&t).await, Err(MergeError::NotReady(_))));
+    assert!(f.enqueues().is_empty(), "nothing enqueued past a red CI");
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}

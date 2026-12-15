@@ -500,7 +500,7 @@ impl DeliveryService {
         // The base merges through its merge queue, which refused the request's merge
         // parameters: the PR is enqueued instead, once (GraphQL, the head still guarded).
         let (method, result) = match self
-            .enqueue_after_params_refused(client, &repo, req.up_to, top_head, &result)
+            .enqueue_after_params_refused(client, &repo, req.up_to, top_head, &result, None)
             .await
         {
             None => (method, result),

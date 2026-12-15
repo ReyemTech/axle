@@ -434,7 +434,14 @@ impl DeliveryService {
         // parameters: enqueued instead, once, at the head the request guarded. Should that
         // fail too, the request is recorded as failed (so the next press starts afresh).
         let result = match self
-            .enqueue_after_params_refused(merger, &repo, number, &head, &result)
+            .enqueue_after_params_refused(
+                merger,
+                &repo,
+                number,
+                &head,
+                &result,
+                Some((&pr, effective.blocking_severity())),
+            )
             .await
         {
             None => result,
@@ -598,6 +605,8 @@ impl DeliveryService {
     /// GitHub finished an async request as `failed` because the base merges through its
     /// merge queue, which takes no custom merge parameters: the PR at `head` is enqueued
     /// instead, once (GraphQL, the head still guarded). `None`: the failure was another.
+    /// `ui`: a **Merge PR** request, whose PR row must still be ready at `head` (CI or a
+    /// review finding can change while a request is pending) before a new request goes.
     pub(crate) async fn enqueue_after_params_refused(
         &self,
         merger: &GithubClient,
@@ -605,12 +614,26 @@ impl DeliveryService {
         number: i64,
         head: &str,
         result: &AsyncMergeResult,
+        ui: Option<(&TaskPr, Severity)>,
     ) -> Option<Result<AsyncMergeResult, MergeError>> {
         let AsyncMergeResult::Failed { message } = result else {
             return None;
         };
         if !queue_rejects_merge_params(message) {
             return None;
+        }
+        if let Some((pr, cutoff)) = ui {
+            if pr.head_sha.as_deref() != Some(head) {
+                return Some(Err(MergeError::Stale));
+            }
+            let findings = match self.store.review_findings(pr.task_id).await {
+                Ok(f) => f,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let why = not_ready(pr, &findings, cutoff);
+            if !why.is_empty() {
+                return Some(Err(MergeError::NotReady(why)));
+            }
         }
         Some(
             self.merge_pr(merger, repo, number, MergeCaller::Engine { head }, true)
