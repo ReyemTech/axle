@@ -1309,7 +1309,9 @@ the old and new heads; a rewrite sends one restack note and wake per PR stacked 
 that parent, to that PR's task, once for that new head. Its command rebases only that
 child's branch (`git switch <branch> && git merge --ff-only origin/<branch> && git rebase
 --onto origin/<parent> <old-parent-tip>`) and pushes only it, never the parent's; it does not use `gh stack rebase --upstack`, so a
-conflict in a branch above cannot stop the push. A PR stacked higher up is told once the PR
+conflict in a branch above cannot stop the push. It fetches the old parent tip by its id when
+the clone lacks it, and if the parent is force-pushed again before the child moves, the next
+note still rebases from the tip the child is actually based on. A PR stacked higher up is told once the PR
 below it is pushed again (that push is a rewrite too), so the stack restacks bottom up and no
 owner force-pushes a branch that belongs to another task. The exception is a child whose task
 nobody holds: nobody would push it, so one PR stacked on it is told instead (the

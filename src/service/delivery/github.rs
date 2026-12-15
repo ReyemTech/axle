@@ -238,7 +238,13 @@ impl DeliveryService {
         // `origin` when the clone has none yet, and the fast-forward brings a stale local
         // branch up to the fetched tip (it stops on a diverged one), so a push never drops
         // commits only `origin` had.
-        let mut steps = vec!["git fetch origin".to_string()];
+        // The old parent tip may be on no branch any more (a fresh clone lacks it): fetch it
+        // by its id when it is missing.
+        let upstream_word = shell_word(&cap_chars(&upstream, 64));
+        let mut steps = vec![format!(
+            "git fetch origin && {{ git cat-file -e {upstream_word} || git fetch origin \
+             {upstream_word}; }}"
+        )];
         let mut base = (format!("origin/{parent_ref}"), cap_chars(&upstream, 64));
         for (branch, head) in branches {
             steps.push(format!(

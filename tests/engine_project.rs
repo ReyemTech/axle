@@ -767,7 +767,7 @@ store_matrix!(
         // the branches above are never rebased or pushed from the child owner's clone.
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/child && git merge --ff-only origin/feat/child && git rebase --onto \
+                "`git fetch origin && { git cat-file -e pppp1111 || git fetch origin pppp1111; } && git switch feat/child && git merge --ff-only origin/feat/child && git rebase --onto \
                  origin/feat/parent pppp1111 && git push --force-with-lease origin feat/child`"
             ),
             "{}",
@@ -859,7 +859,7 @@ store_matrix!(
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/grand && git merge --ff-only origin/feat/grand && git rebase --onto \
+                "`git fetch origin && { git cat-file -e kkkk1111 || git fetch origin kkkk1111; } && git switch feat/grand && git merge --ff-only origin/feat/grand && git rebase --onto \
                  origin/feat/child kkkk1111 && git push --force-with-lease origin feat/grand`"
             ),
             "{}",
@@ -924,7 +924,7 @@ store_matrix!(
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/child && git merge --ff-only \
+                "`git fetch origin && { git cat-file -e pppp1111 || git fetch origin pppp1111; } && git switch feat/child && git merge --ff-only \
                  origin/feat/child && git rebase --onto origin/feat/parent pppp1111 && git push \
                  --force-with-lease origin feat/child && git switch feat/grand && git merge \
                  --ff-only origin/feat/grand && git rebase --onto feat/child kkkk1111 && git \
