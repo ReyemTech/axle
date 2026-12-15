@@ -72,10 +72,74 @@ Charts published before this signing was added (0.1.13 and earlier) carry no sig
 | `secretKeySecret.name` / `.key` | `""` / `secret-key` | An existing Secret holding 32 random bytes in standard base64 (`openssl rand -base64 32`), mounted as `AXL_SECRET_KEY` to seal [delivery webhook](../delivery.md#signed-webhook) secrets. Empty name: webhooks are off. Keep the same key across upgrades. |
 | `extraEnv` | `[]` | Other server settings, such as `AXL_RATE_LIMIT_PER_SEC`. |
 | `resources`, `nodeSelector`, `tolerations`, `affinity`, `podAnnotations` | empty | Scheduling. |
+| `migrations.initContainer.enabled` | `true` | Postgres only: an init container `migrate` runs `axl migrate` before the server starts. See [Probes and long migrations](#probes-and-long-migrations). |
+| `probes.startup.periodSeconds` / `.failureThreshold` | `10` / `60` | The startup probe (`/healthz`): how long a start may take, here 10 min, before Kubernetes restarts the container. See [Probes and long migrations](#probes-and-long-migrations). |
+| `probes.liveness.periodSeconds` / `.failureThreshold` | `10` / `3` | The liveness probe (`/healthz`), once the startup probe has passed. |
+| `probes.readiness.periodSeconds` / `.failureThreshold` | `5` / `3` | The readiness probe (`/readyz`): the database answers. |
 | `terminationGracePeriodSeconds` | `15` | The server drains for up to 5 s on SIGTERM. |
 
 The pod runs as non-root with a read-only root filesystem and all capabilities dropped, and
-has liveness (`/healthz`) and readiness (`/readyz`) probes.
+has startup and liveness (`/healthz`) and readiness (`/readyz`) probes.
+
+## Probes and long migrations
+
+Every start runs the pending database migrations before the server is ready, and an upgrade
+that backfills a large table can take minutes. A migration runs in one transaction, so a
+container killed halfway rolls it back, and the next start runs it again from the beginning.
+With only a liveness probe, a migration longer than the probe's patience (30 s at 10 s x 3)
+never finishes: the container restarts in a loop.
+
+Three things prevent that:
+
+- **Postgres: an init container migrates first.** With `database.mode: postgres` the pod
+  has an init container named `migrate` (on by default, `migrations.initContainer.enabled`)
+  that runs `axl migrate` with the server's image, database Secret (and
+  `database.migrateUrlKey`, when set) and security context. Kubernetes never probes init
+  containers, so a migration of any length runs to the end; the server container starts
+  after it and finds nothing pending. Follow it with:
+
+  ```sh
+  kubectl logs -n axle <pod> -c migrate -f
+  ```
+
+  SQLite has no init container: its migrations are quick and run in the server container,
+  on the pod's PVC.
+
+- **One migrator at a time, without a queue.** A migrator (the init container, `axl migrate`
+  or a starting server) tries the database's migration lock and, while another holds it,
+  logs `axl: waiting for another migrator: the migration lock is held by backend <pid>…`
+  and tries again with backoff (up to every 10 s), instead of waiting inside Postgres. Its
+  session also sets `client_connection_check_interval`, so the session of a migrator that
+  was killed ends within seconds and gives the lock back: restarts no longer pile up
+  sessions waiting on the lock.
+
+- **The server answers while it migrates.** `axl serve` opens its port before it opens the
+  database. Until the database is migrated and the server is up, `/healthz` answers 200 and
+  `/readyz` and every other request answer 503 `starting`, so the pod stays out of the
+  Service but is not killed. The log shows the progress:
+
+  ```text
+  axl: starting on http://0.0.0.0:7420 (/healthz ok, /readyz 503 until the database is ready)
+  axl: migrating the database: 1 pending, 77 already applied
+  axl: migration 202612132230 delivery_merges…
+  axl: migration 202612132230 delivery_merges done in 42.17s
+  axl: migrations done in 42.2s (1 applied)
+  ```
+
+- **A startup probe.** Kubernetes runs the liveness and readiness probes only after the
+  startup probe has passed once. The chart's startup probe asks `/healthz` every 10 s and
+  allows 60 failures (10 min), which covers a start that is slow before the port opens (an
+  unreachable database, an image older than this behaviour). Raise it for a very large
+  database:
+
+  ```yaml
+  probes:
+    startup:
+      periodSeconds: 10
+      failureThreshold: 180   # 30 min
+  ```
+
+If a pod restarts during an upgrade, its last log lines name the migration it was in.
 
 ## Database
 

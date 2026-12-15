@@ -23,11 +23,57 @@ probes() {
   expect "$(echo "$d" | yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path')" /readyz "$f readiness path"
   expect "$(echo "$d" | yq '.spec.template.spec.containers[0].livenessProbe.httpGet.port')" 7420 "$f liveness port"
   expect "$(echo "$d" | yq '.spec.replicas')" 1 "$f replicas"
+  # The startup probe holds liveness off while a long migration runs (10 min by default).
+  local c='.spec.template.spec.containers[0]'
+  expect "$(echo "$d" | yq "$c.startupProbe.httpGet.path")" /healthz "$f startup path"
+  expect "$(echo "$d" | yq "$c.startupProbe.httpGet.port")" 7420 "$f startup port"
+  expect "$(echo "$d" | yq "$c.startupProbe.periodSeconds")" 10 "$f startup period"
+  expect "$(echo "$d" | yq "$c.startupProbe.failureThreshold")" 60 "$f startup failureThreshold"
+  expect "$(echo "$d" | yq "$c.livenessProbe.periodSeconds")" 10 "$f liveness period"
+  expect "$(echo "$d" | yq "$c.livenessProbe.failureThreshold")" 3 "$f liveness failureThreshold"
+  expect "$(echo "$d" | yq "$c.readinessProbe.periodSeconds")" 5 "$f readiness period"
+  expect "$(echo "$d" | yq "$c.readinessProbe.failureThreshold")" 3 "$f readiness failureThreshold"
 }
 
 for f in "$CHART"/ci/*.yaml; do
   probes "$f"
 done
+
+# Probe timings are values: a slower database gets a longer startup window.
+d="$(doc Deployment -f "$CHART/ci/postgres-values.yaml" \
+  --set probes.startup.periodSeconds=15 --set probes.startup.failureThreshold=120 \
+  --set probes.liveness.failureThreshold=5 --set probes.readiness.periodSeconds=7)"
+c='.spec.template.spec.containers[0]'
+expect "$(echo "$d" | yq "$c.startupProbe.periodSeconds")" 15 "startup period override"
+expect "$(echo "$d" | yq "$c.startupProbe.failureThreshold")" 120 "startup failureThreshold override"
+expect "$(echo "$d" | yq "$c.livenessProbe.failureThreshold")" 5 "liveness failureThreshold override"
+expect "$(echo "$d" | yq "$c.readinessProbe.periodSeconds")" 7 "readiness period override"
+if render -f "$CHART/ci/postgres-values.yaml" --set probes.startup.failureThreshold=0 >/dev/null 2>&1; then
+  fail "a zero startup failureThreshold rendered"
+fi
+
+# migrations.initContainer: `axl migrate` before the server in postgres mode (on by
+# default), with the server's database env and security context; never with sqlite
+P="$CHART/ci/postgres-values.yaml"
+init='.spec.template.spec.initContainers'
+d="$(doc Deployment -f "$P" --set database.migrateUrlKey=owner-url)"
+expect "$(echo "$d" | yq "$init | length")" 1 "postgres has the migrate init container by default"
+expect "$(echo "$d" | yq "$init[0].name")" migrate "init container name"
+expect "$(echo "$d" | yq "$init[0].args | join(\" \")")" migrate "init container runs axl migrate"
+expect "$(echo "$d" | yq "$init[0].image")" "$(echo "$d" | yq '.spec.template.spec.containers[0].image')" "init container image"
+expect "$(echo "$d" | yq "$init[0].env[] | select(.name == \"DATABASE_URL\") | .valueFrom.secretKeyRef.name")" \
+  axle-db "init container database secret"
+expect "$(echo "$d" | yq "$init[0].env[] | select(.name == \"AXL_MIGRATE_DATABASE_URL\") | .valueFrom.secretKeyRef.key")" \
+  owner-url "init container owner URL"
+expect "$(echo "$d" | yq "$init[0].securityContext.readOnlyRootFilesystem")" true "init container readOnlyRootFilesystem"
+expect "$(echo "$d" | yq "$init[0] | has(\"livenessProbe\")")" false "init container has no probe"
+expect "$(doc Deployment -f "$P" | yq "$init[0].env[] | select(.name == \"AXL_MIGRATE_DATABASE_URL\")")" \
+  "" "init container has no owner URL without migrateUrlKey"
+expect "$(doc Deployment -f "$P" --set resources.limits.memory=256Mi | yq "$init[0].resources.limits.memory")" \
+  256Mi "init container resources follow the server's"
+expect "$(doc Deployment -f "$P" --set migrations.initContainer.enabled=false | yq "$init")" null \
+  "no init container when disabled"
+expect "$(doc Deployment -f "$CHART/ci/sqlite-values.yaml" | yq "$init")" null "no init container with sqlite"
 
 # sqlite: PVC, Recreate, URL on /data
 f="$CHART/ci/sqlite-values.yaml"

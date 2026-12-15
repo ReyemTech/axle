@@ -131,7 +131,16 @@ impl SqliteStore {
 
     /// Wraps an existing pool, runs migrations and binds the database's `default` scope.
     pub async fn from_pool(pool: SqlitePool) -> StoreResult<Self> {
-        sqlx::migrate!("migrations/sqlite").run(&pool).await?;
+        {
+            let mut conn = pool.acquire().await?;
+            super::migrate::run_logged(
+                &super::migrate::SQLITE,
+                &mut *conn,
+                super::migrate::MigrationLock::Take,
+                super::migrate::to_stderr,
+            )
+            .await?;
+        }
         // The scope this store binds: the database's `default` scope (unscoped read, before
         // any handle exists).
         let scope: Option<String> =

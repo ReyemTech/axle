@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod cache;
 pub mod metered;
+pub mod migrate;
 pub mod postgres;
 pub mod rollup;
 pub mod sqlite;

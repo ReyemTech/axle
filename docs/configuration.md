@@ -475,7 +475,11 @@ client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
 | Postgres | `postgres://axle:password@db.example.com:5432/axle` | PostgreSQL 15 or later. `postgresql://` works too. Standard libpq-style query parameters such as `?sslmode=require` are accepted. |
 
 The schema is migrated on every start, so `axl migrate` is only needed to migrate without
-starting the server.
+starting the server (the Helm chart's `migrate` init container runs it on Postgres). Both
+print each pending migration as it starts and how long it took. On Postgres one migrator runs
+at a time: another one logs `axl: waiting for another migrator…` and tries again with backoff
+rather than queueing a session in the database. `axl serve` answers `/healthz` (and `/readyz`
+with 503) while it migrates.
 
 `AXL_DB_POOL_SIZE` applies to the server's runtime pool for either backend. When unset, Axle
 keeps SQLx's default of 10 connections; in-memory SQLite always uses one connection so every

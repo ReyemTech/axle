@@ -205,6 +205,36 @@ extraEnv: []
 
 resources: {}
 
+# The container's probes, all on port 7420. Kubernetes runs liveness and readiness only
+# after the startup probe has passed once, so a start that takes long (a database migration
+# that backfills a large table) is not killed by the liveness probe: a kill rolls the
+# migration back, and the next start runs it again from the beginning, in a loop. The server
+# also answers /healthz while it migrates (with /readyz 503); the startup probe covers an
+# image that does not, and a start slow before the port opens.
+probes:
+  # GET /healthz until it answers, for up to periodSeconds x failureThreshold (10 min).
+  startup:
+    periodSeconds: 10
+    failureThreshold: 60
+  # GET /healthz: the process answers. Restarts the container after this many failures.
+  liveness:
+    periodSeconds: 10
+    failureThreshold: 3
+  # GET /readyz: the database answers. Takes the pod out of the Service meanwhile.
+  readiness:
+    periodSeconds: 5
+    failureThreshold: 3
+
+# Postgres only: an init container named `migrate` runs `axl migrate` (same image, database
+# env and security context as the server) before the server container starts, so the
+# migration runs where no probe applies: Kubernetes never probes init containers. Its log:
+# `kubectl logs <pod> -c migrate`. Several pods' init containers take turns on the
+# migration lock, each logging while it waits. The server still checks at start and finds
+# nothing pending. SQLite migrates in the server container (its file is on the PVC).
+migrations:
+  initContainer:
+    enabled: true
+
 # The server drains in-flight requests for up to 5 s on SIGTERM.
 terminationGracePeriodSeconds: 15
 
