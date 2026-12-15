@@ -4,21 +4,20 @@ name = "React"
 description = "A React front end: manifests, lockfiles, build config, auth, env files and CI are high risk; docs, tests, stories, translations and images are low."
 default = "high"
 high = [
-    "package.json",
     "**/package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    ".npmrc",
-    "vite.config.*",
-    "webpack.config.*",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/.npmrc",
+    "**/vite.config.*",
+    "**/webpack.config.*",
     "**/auth/**",
     "**/*secret*",
-    ".env*",
+    "**/.env*",
     ".github/**",
-    "Dockerfile*",
+    "**/Dockerfile*",
 ]
 low = [
     "docs/**",

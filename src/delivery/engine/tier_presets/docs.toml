@@ -9,12 +9,12 @@ high = [
     "**/book.toml",
     "**/conf.py",
     "**/package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "netlify.toml",
-    "vercel.json",
-    "CNAME",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/netlify.toml",
+    "**/vercel.json",
+    "**/CNAME",
     ".github/**",
 ]
 low = [

@@ -261,6 +261,8 @@ mod tests {
                     ("tests/store.rs", Low),
                     ("crates/x/tests/a.rs", Low),
                     ("benches/b.rs", Low),
+                    ("tests/fixtures/.env", High),
+                    ("examples/x/Cargo.lock", High),
                 ],
             ),
             (
@@ -276,6 +278,8 @@ mod tests {
                     ("src/a.test.ts", Low),
                     ("src/__tests__/a.ts", Low),
                     ("docs/api.md", Low),
+                    ("tests/fixture/package-lock.json", High),
+                    ("test/.npmrc", High),
                 ],
             ),
             (
@@ -289,6 +293,7 @@ mod tests {
                     ("src/Button.test.tsx", Low),
                     ("src/locales/de.json", Low),
                     ("public/logo.png", Low),
+                    ("src/locales/package.json", High),
                 ],
             ),
             (
@@ -301,6 +306,8 @@ mod tests {
                     ("app/page.tsx", High),
                     ("public/hero.webp", Low),
                     ("components/Card.stories.tsx", Low),
+                    ("src/middleware.ts", High),
+                    ("public/.env", High),
                 ],
             ),
             (
@@ -316,6 +323,7 @@ mod tests {
                     ("app/Models/User.php", High),
                     ("tests/Feature/LoginTest.php", Low),
                     ("lang/de/messages.php", Low),
+                    ("tests/fixtures/composer.lock", High),
                 ],
             ),
             (
@@ -354,6 +362,10 @@ mod tests {
                     ("docs/intro.md", Low),
                     ("blog/2026-01-01-hello.mdx", Low),
                     ("img/logo.png", Low),
+                    ("docs/netlify.toml", High),
+                    ("docs/vercel.json", High),
+                    ("docs/package-lock.json", High),
+                    ("blog/CNAME", High),
                 ],
             ),
         ];

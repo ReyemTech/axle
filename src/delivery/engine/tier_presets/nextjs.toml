@@ -4,22 +4,21 @@ name = "Next.js"
 description = "A Next.js app: its config, middleware, API routes, manifests, lockfiles, auth, env files and CI are high risk; docs, tests, stories, translations and images are low."
 default = "high"
 high = [
-    "next.config.*",
-    "middleware.{js,ts}",
-    "src/middleware.{js,ts}",
+    "**/next.config.*",
+    "**/middleware.{js,ts}",
     "**/api/**",
-    "package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "vercel.json",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/vercel.json",
     "**/auth/**",
     "**/*secret*",
-    ".env*",
+    "**/.env*",
     ".github/**",
-    "Dockerfile*",
+    "**/Dockerfile*",
 ]
 low = [
     "docs/**",

@@ -4,21 +4,18 @@ name = "Rust"
 description = "A Rust crate or workspace: manifests, lockfile, build scripts, migrations, auth and CI are high risk; docs, tests, benches and examples are low."
 default = "high"
 high = [
-    "Cargo.toml",
     "**/Cargo.toml",
-    "Cargo.lock",
-    "build.rs",
+    "**/Cargo.lock",
     "**/build.rs",
-    "rust-toolchain*",
-    ".cargo/**",
-    "deny.toml",
-    "release-plz.toml",
+    "**/rust-toolchain*",
+    "**/.cargo/**",
+    "**/deny.toml",
+    "**/release-plz.toml",
     "**/migrations/**",
     "**/auth*/**",
     "**/*secret*",
-    ".env*",
+    "**/.env*",
     ".github/**",
-    "Dockerfile*",
     "**/Dockerfile*",
     "deploy/**",
 ]
