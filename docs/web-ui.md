@@ -474,9 +474,11 @@ their own `delivery.engine_rules` are listed under it with their value.
 
 It has two tabs:
 
-- **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then five sections.
+- **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then the Work queue,
+  Repos, Failures, Observes by origin, Queue removals, Budget, and (when applicable) **Stage
+  rules not used** sections.
   - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
-    this process`; or `running · acts for every delivery rule`), **Reconcile** (the interval in use and
+    this process`; or `running · acts for every applicable delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
@@ -520,13 +522,17 @@ It has two tabs:
     share above that 75 % still free for webhook, rule and manual work) and any backoff
     after a limit.
     This server's counters, in memory.
+  - **Stage rules not used** (when a project lacks later stages): lists the Released and/or
+    Deployed stages that are not configured. Those rules do not run and do not create
+    Activity decisions. For example, a project whose stages end at Merged lists both
+    Released and Deployed here.
 
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
   stored, it shows them under "Not running. Showing what it stored before." A section that
   cannot be read says so and leaves the others. The observe log (`engine_observations`)
   follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when an engine tick did work
   and every 30 seconds.
-- **Activity** (`/ui/engine/activity`): each rule's decision per
+- **Activity** (`/ui/engine/activity`): each applicable rule's decision per
   pull request and head, newest first, up to the latest 200. A row shows when it was last
   seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**, **Stack retarget**, **Conflict
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
@@ -548,6 +554,12 @@ It has two tabs:
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token) and source (an origin, or a read path:
   `?source=webhook|rule|manual|reconcile|graphql|rest`).
+
+  Released and Deployed stage rules run only when that stage is configured for the project.
+  If a stage is absent, its rule has no Activity decision; **Stage rules not used** on Health
+  lists it instead. A configured stage can still be waiting, which produces a **Skip** row
+  with the reason, such as when no eligible release contains the merge commit yet or the
+  deployment has not been read.
 
 The old Shadow tab is gone: an embedder's recorded-only rules show on Activity as
 **not sent (shadow)**, and `/ui/engine/shadow` redirects to `/ui/engine/activity`.

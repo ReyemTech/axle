@@ -346,6 +346,10 @@ impl crate::delivery::engine::registry::Rule for ReleaseStage {
         crate::delivery::engine::model::FieldSet::of(&[State, Delivery])
     }
 
+    fn applies(&self, delivery: &super::DeliveryContext) -> bool {
+        delivery.has(DeliveryStage::Released)
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,
@@ -369,6 +373,10 @@ impl crate::delivery::engine::registry::Rule for DeployStage {
     fn needs(&self) -> crate::delivery::engine::model::FieldSet {
         use crate::delivery::engine::model::SnapField::*;
         crate::delivery::engine::model::FieldSet::of(&[State, Delivery])
+    }
+
+    fn applies(&self, delivery: &super::DeliveryContext) -> bool {
+        delivery.has(DeliveryStage::Deployed)
     }
 
     fn decide(

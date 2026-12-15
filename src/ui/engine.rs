@@ -16,6 +16,7 @@ use super::SessionCtx;
 use super::views::{UiError, UiResult, ago, html};
 use crate::delivery::engine::budget;
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
+use crate::domain::DeliveryStage;
 use crate::http::AppState;
 use crate::service::engine_health::{
     EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow, health,
@@ -123,6 +124,12 @@ pub(super) struct OwnerOverride {
     rules: String,
 }
 
+/// A project's stage rules that cannot apply under its configured delivery stages.
+pub(super) struct StageRuleNote {
+    project: String,
+    note: String,
+}
+
 #[derive(Template)]
 #[template(path = "engine.html")]
 struct EnginePage {
@@ -141,6 +148,7 @@ struct EnginePage {
     health: Option<(String, &'static str)>,
     owners: Vec<OwnerRow>,
     overrides: Vec<OwnerOverride>,
+    stage_rule_notes: Vec<StageRuleNote>,
 }
 
 impl EnginePage {
@@ -225,10 +233,11 @@ async fn page(
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
     // The rule owners sit on the Health tab, under its panel: the other tabs start with
     // their own content.
-    let (owners, overrides) = if health.is_some() {
-        owners(state, &defaults).await?
+    let (owners, overrides, stage_rule_notes) = if health.is_some() {
+        let (owners, overrides) = owners(state, &defaults).await?;
+        (owners, overrides, stage_rule_notes(state).await?)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     html(&EnginePage {
         shell: Shell::load(state, &session, Nav::Engine).await?,
@@ -251,7 +260,42 @@ async fn page(
         health,
         owners,
         overrides,
+        stage_rule_notes,
     })
+}
+
+/// Lists Released/Deployed rules omitted for each project whose stage settings do not enable
+/// them. A missing delivery row means no stages are configured.
+async fn stage_rule_notes(state: &AppState) -> UiResult<Vec<StageRuleNote>> {
+    let projects = state.store.list_projects().await?;
+    let configured = state.store.list_project_delivery().await?;
+    let configured: std::collections::HashMap<_, _> = configured
+        .into_iter()
+        .map(|delivery| (delivery.project_id, delivery))
+        .collect();
+
+    Ok(projects
+        .into_iter()
+        .filter_map(|project| {
+            let delivery = configured.get(&project.id);
+            let missing: Vec<_> = [DeliveryStage::Released, DeliveryStage::Deployed]
+                .into_iter()
+                .filter(|stage| delivery.is_none_or(|d| !d.stages.contains(stage)))
+                .map(DeliveryStage::label)
+                .collect();
+            if missing.is_empty() {
+                return None;
+            }
+            let stages_end = delivery
+                .and_then(|d| d.last_stage())
+                .map(|stage| format!("stages end at {}", stage.label()))
+                .unwrap_or_else(|| "no delivery stages are configured".into());
+            Some(StageRuleNote {
+                project: project.display_name,
+                note: format!("Not used here: {} ({stages_end})", missing.join(", ")),
+            })
+        })
+        .collect())
 }
 
 /// Each rule's owner under the owner's defaults, and the projects whose own value replaces
@@ -535,7 +579,7 @@ impl HealthPanel {
         match &self.h.mode {
             EngineMode::Off => "off: no GitHub credential".into(),
             EngineMode::NotRunning { reason } => format!("not running: {reason}"),
-            EngineMode::Running => "running · acts for every delivery rule".into(),
+            EngineMode::Running => "running · acts for every applicable delivery rule".into(),
         }
     }
 

@@ -835,7 +835,7 @@ async fn health_shows_queue_repos_failures_and_budget() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let text = page.text();
     for want in [
-        "running · acts for every delivery rule",
+        "running · acts for every applicable delivery rule",
         "this server",
         "Work queue",
         "retrying",
@@ -1076,7 +1076,7 @@ async fn engine_page_lists_rule_owners() {
 }
 
 #[tokio::test]
-async fn health_says_the_engine_acts_for_every_rule() {
+async fn health_says_the_engine_acts_for_every_applicable_rule() {
     let app = app().await;
     app.state.engine.attach(
         NOW - time::Duration::hours(2),
@@ -1086,7 +1086,40 @@ async fn health_says_the_engine_acts_for_every_rule() {
     let cookie = app.login().await;
     let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
     let page = app.get("/ui/engine", Some(&cookie)).await;
-    assert_eq!(status(&page), ["running · acts for every delivery rule"]);
+    assert_eq!(
+        status(&page),
+        ["running · acts for every applicable delivery rule"]
+    );
+}
+
+#[tokio::test]
+async fn engine_page_lists_stage_rules_not_used_by_each_project() {
+    let app = app().await;
+    let project = app
+        .state
+        .store
+        .upsert_project("github.com/acme/web", "web", NOW)
+        .await
+        .unwrap();
+    axle::service::delivery::DeliveryService::new(app.state.store.clone(), app.state.clock.clone())
+        .set_stages(
+            &project,
+            [
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ]
+            .into(),
+        )
+        .await
+        .unwrap();
+
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, ".engine-stage-rules li"),
+        ["web: Not used here: Released, Deployed (stages end at Merged)"]
+    );
 }
 
 #[tokio::test]

@@ -38,6 +38,16 @@ use time::macros::datetime;
 
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 
+fn default_applicable_rule_count() -> usize {
+    let registry = axle::delivery::engine::RuleRegistry::builtin();
+    let delivery = axle::delivery::engine::decide::DeliveryContext::default();
+    registry
+        .rules()
+        .iter()
+        .filter(|rule| rule.applies(&delivery))
+        .count()
+}
+
 fn key() -> PrKey {
     PrKey {
         forge: "github".into(),
@@ -395,10 +405,7 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     let task = linked(&store, &clock).await;
     store_snapshot(&store, &snapshot("failing")).await;
     let r = pass(&store, &clock).run().await;
-    assert_eq!(
-        (r.prs, r.decisions),
-        (1, axle::delivery::engine::owners::BUILTIN_RULES.len())
-    );
+    assert_eq!((r.prs, r.decisions), (1, default_applicable_rule_count()));
     let rows = store
         .list_engine_actions(&EngineActionFilter {
             rule: Some("ci_note".into()),
@@ -417,7 +424,8 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     );
     assert_eq!(ci.credential, None, "no write provider");
     // The engine-only result waits for the window.
-    assert_eq!(r.diffs, 8, "the eight skips match the old poller's silence");
+    // Two stage rules do not run for the default In PR → Merged project.
+    assert_eq!(r.diffs, 6, "the skips match the old poller's silence");
     clock.advance(Duration::minutes(16));
     pass(&store, &clock).run().await;
     let diffs = store
@@ -465,7 +473,9 @@ store_matrix!(
                 .old_reason
                 .starts_with("noted \"CI failing on PR #9\"")
         );
-        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 9);
+        // Two stage rules do not produce comparisons for this default In PR → Merged
+        // project because those rules cannot apply.
+        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 7);
     }
 );
 
@@ -572,7 +582,7 @@ store_matrix_raw!(
         assert_eq!(before, after);
         assert_eq!(
             count("engine_actions").await,
-            axle::delivery::engine::owners::BUILTIN_RULES.len() as i64,
+            default_applicable_rule_count() as i64,
             "repeats only count"
         );
     }
@@ -591,6 +601,36 @@ store_matrix!(
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    merged_pr_ending_at_merged_records_no_release_or_deploy_rows,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        // `linked_with` configures In PR → Merged, so both later stage rules are
+        // inapplicable even while the merged task remains in flight.
+        linked_with(&store, &clock).await;
+        let mut merged = snapshot("passing");
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.change.merge_commit_sha = Some("merge12345".into());
+        store_snapshot(&store, &merged).await;
+
+        let report = pass(&store, &clock).run().await;
+        assert_eq!(report.prs, 1);
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| { row.rule == "release_stage" || row.rule == "deploy_stage" }),
+            "unconfigured stage rules must not record decisions: {rows:?}"
         );
     }
 );
@@ -766,6 +806,8 @@ store_matrix!(
             .unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].rule, "deploy_stage");
+        assert_eq!(rows[0].decision, DecisionKind::Skip);
+        assert!(rows[0].reason.contains("deployments have not been read"));
     }
 );
 

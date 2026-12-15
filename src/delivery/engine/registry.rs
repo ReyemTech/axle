@@ -12,15 +12,15 @@ use uuid::Uuid;
 
 use super::decide::DequeueNote;
 use super::decide::{
-    Action, AutoComplete, AutoMerge, CiNote, ConflictNote, Decision, DeployStage, FindingsNote,
-    ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged,
-    builtin_kind,
+    Action, AutoComplete, AutoMerge, CiNote, ConflictNote, Decision, DeliveryContext, DeployStage,
+    FindingsNote, ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget,
+    StageMerged, builtin_kind,
 };
 use super::model::{FieldSet, PrSnapshot};
 use crate::store::{EngineMark, PrKey};
 
 /// One rule. `decide` is pure: the same inputs give the same decision, and it returns an
-/// action or a skip with its reason on every run.
+/// action or a skip with its reason whenever the rule applies.
 pub trait Rule: Send + Sync {
     /// The stored word (`ci_note`, `acme.ping`); unique in a registry.
     fn id(&self) -> &'static str;
@@ -36,6 +36,11 @@ pub trait Rule: Send + Sync {
     /// not say waits for any stale field.
     fn needs(&self) -> FieldSet {
         FieldSet::ALL
+    }
+    /// Whether this rule can ever apply to the project's configured delivery stages.
+    /// Inapplicable rules are not evaluated and do not produce Engine Activity rows.
+    fn applies(&self, _delivery: &DeliveryContext) -> bool {
+        true
     }
     fn decide(
         &self,
