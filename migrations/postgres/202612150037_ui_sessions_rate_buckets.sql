@@ -4,7 +4,10 @@
 -- `ui_sessions`: one row per signed-in UI session, so a login on one replica works on every
 -- other. `id` is the SHA-256 (lowercase hex) of the cookie value, never the value itself.
 -- `identity` is who signed in (`admin`, the trusted header's user, or `anonymous` with no
--- sign-in). A session lives until `expires_at` (12 hours after login); expired rows are
+-- sign-in). `realm` binds
+-- the session to the sign-in rules it started under (`ui::session_realm`): one started with
+-- no sign-in, or under another admin secret or trusted header, is not accepted after a
+-- change. A session lives until `expires_at` (12 hours after login); expired rows are
 -- deleted when the next session starts.
 --
 -- `rate_buckets`: the login, enroll and webhook limits' token buckets, one per limiter and
@@ -22,6 +25,7 @@ CREATE TABLE ui_sessions (
     scope_id    uuid NOT NULL DEFAULT axl_current_scope(),
     id          text NOT NULL,
     identity    text NOT NULL,
+    realm       text NOT NULL,
     csrf        text NOT NULL,
     created_at  timestamptz NOT NULL,
     last_seen   timestamptz NOT NULL,

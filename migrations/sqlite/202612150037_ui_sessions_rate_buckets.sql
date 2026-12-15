@@ -3,7 +3,9 @@
 --
 -- `ui_sessions`: one row per signed-in UI session. `id` is the SHA-256 (lowercase hex) of
 -- the cookie value, never the value itself. `identity` is who signed in (`admin`, the
--- trusted header's user, or `anonymous` with no sign-in). A session lives until
+-- trusted header's user, or `anonymous` with no sign-in). `realm` binds the session
+-- to the sign-in rules it started under (`ui::session_realm`): one started with no sign-in,
+-- or under another admin secret or trusted header, is not accepted after a change. A session lives until
 -- `expires_at` (12 hours after login); expired rows are deleted when the next session
 -- starts.
 --
@@ -16,6 +18,7 @@ CREATE TABLE ui_sessions (
     scope_id    TEXT NOT NULL DEFAULT '',
     id          TEXT NOT NULL,
     identity    TEXT NOT NULL,
+    realm       TEXT NOT NULL,
     csrf        TEXT NOT NULL,
     created_at  TEXT NOT NULL,
     last_seen   TEXT NOT NULL,

@@ -17,7 +17,8 @@ using one would sign you out of the other. The name stays the same across restar
 
 Sessions are stored in the database (by a hash of the cookie, never the cookie itself), so a
 restart keeps them and every replica of one database knows them. A session ends 12 hours
-after login. If you press a button or send a form with a session the server does not know
+after login, or when the sign-in settings change (`AXL_UI_AUTH`, `AXL_ADMIN_SECRET` or the
+trusted header). If you press a button or send a form with a session the server does not know
 (it expired, or another server overwrote the cookie), nothing is done: the page reloads
 with a fresh session and shows **Your session was refreshed, please try again.** Send it
 again. (With a sign-in, you go to the login page instead.)

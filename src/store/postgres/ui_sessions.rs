@@ -17,11 +17,13 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO ui_sessions (id, identity, csrf, created_at, last_seen, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO ui_sessions
+                    (id, identity, realm, csrf, created_at, last_seen, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(&s.id)
         .bind(&s.identity)
+        .bind(&s.realm)
         .bind(&s.csrf)
         .bind(s.created_at)
         .bind(s.last_seen)
@@ -38,7 +40,7 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<UiSessionRow>> {
         let row = sqlx::query(
-            "SELECT id, identity, csrf, created_at, last_seen, expires_at FROM ui_sessions
+            "SELECT id, identity, realm, csrf, created_at, last_seen, expires_at FROM ui_sessions
               WHERE scope_id = axl_current_scope() AND id = $1 AND expires_at > $2",
         )
         .bind(id)
@@ -49,6 +51,7 @@ impl PostgresStore {
             Ok(UiSessionRow {
                 id: r.try_get("id")?,
                 identity: r.try_get("identity")?,
+                realm: r.try_get("realm")?,
                 csrf: r.try_get("csrf")?,
                 created_at: r.try_get("created_at")?,
                 last_seen: r.try_get("last_seen")?,
@@ -147,21 +150,32 @@ impl PostgresStore {
             tokens: row.try_get("tokens")?,
             granted: row.try_get("granted")?,
         };
+        tx.commit().await?;
         if taken.granted && taken.tokens >= take.burst - 1.000000001 {
             // A full bucket: the limiter's buckets idle for a whole refill are full too, and
-            // a fresh one behaves the same, so they go.
-            sqlx::query(
-                "DELETE FROM rate_buckets
-                  WHERE scope_id = axl_current_scope() AND limiter = $1 AND at_ms <= $2
-                    AND key <> $3",
-            )
-            .bind(take.limiter)
-            .bind(now_ms - take.refill_ms())
-            .bind(take.key)
-            .execute(&mut *tx)
-            .await?;
+            // a fresh one behaves the same, so they go. In a transaction of its own, after
+            // the take's row lock is released (two takes pruning each other's rows would
+            // otherwise deadlock), and best effort: a failed prune is retried by the next.
+            if let Err(e) = self.prune_rate_buckets(take, now_ms).await {
+                eprintln!("axl: idle rate buckets not pruned: {e}");
+            }
         }
-        tx.commit().await?;
         Ok(taken)
+    }
+
+    async fn prune_rate_buckets(&self, take: &RateTake<'_>, now_ms: i64) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "DELETE FROM rate_buckets
+              WHERE scope_id = axl_current_scope() AND limiter = $1 AND at_ms <= $2
+                AND key <> $3",
+        )
+        .bind(take.limiter)
+        .bind(now_ms - take.refill_ms())
+        .bind(take.key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }

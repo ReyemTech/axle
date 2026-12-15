@@ -24,6 +24,9 @@ pub struct UiSessionRow {
     /// Who signed in: `admin` (the admin secret), the trusted header's user, or `anonymous`
     /// (the UI has no sign-in).
     pub identity: String,
+    /// The sign-in rules the session started under (`ui::session_realm`): a session is only
+    /// accepted while the server's rules give the same value.
+    pub realm: String,
     /// The session's CSRF token, which every page carries and every POST must send back.
     pub csrf: String,
     pub created_at: OffsetDateTime,

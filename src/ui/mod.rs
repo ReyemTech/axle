@@ -157,10 +157,12 @@ async fn create_session(
         scope: None,
     };
     let identity: String = identity.chars().take(IDENTITY_MAX).collect();
+    let key = ui_session_key(&ctx.id);
     state
         .store
         .create_ui_session(&UiSessionRow {
-            id: ui_session_key(&ctx.id),
+            realm: session_realm(&state.config.ui_auth, &key),
+            id: key,
             identity,
             csrf: ctx.csrf.clone(),
             created_at: now,
@@ -169,6 +171,30 @@ async fn create_session(
         })
         .await?;
     Ok(ctx)
+}
+
+/// The sign-in rules a session started under, for the session stored as `key`: the hex
+/// HMAC-SHA256, keyed by the admin secret (empty without one), of the mode, the trusted header's
+/// name and `key`. A session is accepted only while the server's rules give the same value,
+/// so one started with no sign-in, or under another secret or header, is refused after the
+/// configuration changes (as a restart did when sessions lived in memory). Keyed per session
+/// and never the secret itself, so the table does not hold a fast hash of the secret.
+pub(crate) fn session_realm(auth: &UiAuth, key: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(auth.secret().unwrap_or("").as_bytes())
+            .expect("HMAC takes a key of any length");
+    mac.update(b"axl-ui-realm\0");
+    mac.update(auth.name().as_bytes());
+    mac.update(b"\0");
+    mac.update(auth.trusted_header().unwrap_or("").as_bytes());
+    mac.update(b"\0");
+    mac.update(key.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Whether `value` has the shape of a session cookie (64 lowercase hex digits); anything
@@ -194,6 +220,11 @@ async fn load_session(
     let Some(row) = state.store.ui_session(&key, now).await? else {
         return Ok(None);
     };
+    // Started under other sign-in rules (none before a secret was set, another secret or
+    // header): not a session here.
+    if !constant_time_eq(&row.realm, &session_realm(&state.config.ui_auth, &key)) {
+        return Ok(None);
+    }
     let stale_before = now - LAST_SEEN_EVERY;
     if row.last_seen < stale_before
         && let Err(e) = state.store.touch_ui_session(&key, now, stale_before).await

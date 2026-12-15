@@ -23,6 +23,7 @@ fn session(cookie: &str, at: OffsetDateTime) -> UiSessionRow {
     UiSessionRow {
         id: ui_session_key(cookie),
         identity: "admin".into(),
+        realm: "realm".into(),
         csrf: format!("csrf-{cookie}"),
         created_at: at,
         last_seen: at,
@@ -270,13 +271,20 @@ store_matrix!(
 // ---------------------------------------------------------------- two replicas
 
 fn config_for(backend: &Backend) -> ServerConfig {
+    config_with(backend, Some(SECRET))
+}
+
+/// The config of a server on `backend` with the admin secret `secret` (none: no sign-in on
+/// a loopback bind).
+fn config_with(backend: &Backend, secret: Option<&str>) -> ServerConfig {
     let url = match backend {
         Backend::Sqlite(u) => u.clone(),
         Backend::Postgres(p) => p.url.clone(),
     };
+    let secret = secret.map(str::to_string);
     ServerConfig::from_lookup(move |k| match k {
         "DATABASE_URL" => Some(url.clone()),
-        "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        "AXL_ADMIN_SECRET" => secret.clone(),
         _ => None,
     })
     .unwrap()
@@ -398,5 +406,77 @@ backend_matrix!(
         clock.advance(Duration::seconds(6));
         let page = send(&b, post("/ui/login", None, &format!("secret={SECRET}"))).await;
         assert_eq!(page.status, StatusCode::SEE_OTHER);
+    }
+);
+
+// A session is bound to the sign-in rules it started under: one started with no sign-in, or
+// under another admin secret, is not accepted after the server's rules change.
+backend_matrix!(
+    sessions_do_not_survive_a_sign_in_change,
+    |backend: Backend| async move {
+        let clock = Arc::new(TestClock::new(datetime!(2026-12-15 9:00 UTC)));
+        let server = |secret: Option<&'static str>| {
+            let backend = backend.clone();
+            let clock = clock.clone();
+            async move {
+                AppState::new(
+                    open_store(&backend).await.unwrap(),
+                    clock,
+                    config_with(&backend, secret),
+                )
+            }
+        };
+        let open = server(None).await;
+        let first = send(
+            &open,
+            Request::get("/ui/")
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK);
+        let anonymous = first
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            send(&open, get("/ui/", &anonymous)).await.status,
+            StatusCode::OK
+        );
+
+        // A secret is set: the anonymous session no longer signs anyone in.
+        let guarded = server(Some(SECRET)).await;
+        let refused = send(&guarded, get("/ui/", &anonymous)).await;
+        assert_eq!(refused.location.as_deref(), Some("/ui/login"));
+
+        // A session signed in under one secret is refused once the secret changes.
+        let login = send(
+            &guarded,
+            post("/ui/login", None, &format!("secret={SECRET}")),
+        )
+        .await;
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            send(&guarded, get("/ui/", &cookie)).await.status,
+            StatusCode::OK
+        );
+        let rotated = server(Some("another-secret-0123456789")).await;
+        let refused = send(&rotated, get("/ui/", &cookie)).await;
+        assert_eq!(refused.location.as_deref(), Some("/ui/login"));
+        // Back under the first secret it is live again (nothing was deleted).
+        assert_eq!(
+            send(&guarded, get("/ui/", &cookie)).await.status,
+            StatusCode::OK
+        );
     }
 );
