@@ -74,11 +74,10 @@ fn differs(s: &PrSnapshot, fact: &PrFact) -> FieldSet {
     if !c.head_sha.eq_ignore_ascii_case(&fact.head_sha) || c.source_branch != fact.source_branch {
         d.insert(SnapField::Head);
     }
-    // An open PR's base moved (same branch, new tip): its commits, files and
-    // mergeability against it are no longer known.
-    if c.target_branch != fact.target_branch
-        || (fact.state == CrState::Open && !c.base_sha.eq_ignore_ascii_case(&fact.base_sha))
-    {
+    // The base moved (same branch, new tip): the commits, files and mergeability against
+    // it are no longer known, for a PR that just merged too (its merge record waits for the
+    // files a read lists again).
+    if c.target_branch != fact.target_branch || !c.base_sha.eq_ignore_ascii_case(&fact.base_sha) {
         d.insert(SnapField::Base);
     }
     d
@@ -124,7 +123,7 @@ fn queue_fields(s: &PrSnapshot, mv: QueueMove) -> (FieldSet, FieldSet) {
 ///   snapshot without `updated_at`, which cannot be ordered;
 /// - a newer one writes the fields that differ, and marks what they make unknown stale (a
 ///   new head: commits, files, checks and mergeability; a new base branch, or a new tip of
-///   an open PR's base: commits, files and mergeability).
+///   the base: commits, files and mergeability).
 ///
 /// Written fields are fresh as of `received_at`; the patch is recorded on the snapshot.
 pub fn apply(
@@ -680,6 +679,7 @@ mod tests {
         );
         assert_eq!(s.change.state, CrState::Merged);
         assert_eq!(s.change.merge_commit_sha.as_deref(), Some("m1"));
+        assert!(s.stale.is_empty(), "the same base: the files stand");
         assert_eq!(s.change.updated_at, Some(at));
         assert_eq!(s.patches.len(), 1);
         assert_eq!(s.fresh_at(SnapField::State), T + time::Duration::minutes(5));
@@ -758,6 +758,19 @@ mod tests {
             go(&mut s, &other),
             PatchOutcome::Ignored("another change request")
         );
+    }
+
+    #[test]
+    fn a_merge_at_a_moved_base_waits_for_the_files() {
+        let mut s = snap();
+        let mut f = merged(T + time::Duration::minutes(1));
+        f.base_sha = "base2".into();
+        let PatchOutcome::Applied { written, staled } = go(&mut s, &f) else {
+            panic!()
+        };
+        assert_eq!(written, FieldSet::of(&[SnapField::State, SnapField::Base]));
+        assert!(staled.contains(SnapField::Files));
+        assert_eq!(s.change.state, CrState::Merged);
     }
 
     #[test]
