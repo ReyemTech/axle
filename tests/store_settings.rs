@@ -780,5 +780,11 @@ store_matrix!(
         sync(vec![seen("web", 1)], t0 + Duration::hours(1)).await;
         let p = BudgetPercents::load(&*store).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 50, "api no longer counts");
+        // Nor at the workspace value, when that is lower than web's own.
+        settings::set(&*store, t0, SettingScope::User, key, &json!(5))
+            .await
+            .unwrap();
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        assert_eq!(p.for_repos(shared).percent, 50, "api is skipped, not 5");
     }
 );

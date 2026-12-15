@@ -83,6 +83,9 @@ pub struct BudgetPercents {
     workspace: EffectivePercent,
     /// Keyed by the lowercased `owner/name`.
     repos: HashMap<String, EffectivePercent>,
+    /// Repositories only projects no installation sees any more read: skipped, not counted
+    /// at the workspace value.
+    gone: std::collections::HashSet<String>,
 }
 
 impl BudgetPercents {
@@ -91,6 +94,7 @@ impl BudgetPercents {
         Self {
             workspace: EffectivePercent::default_of(percent),
             repos: HashMap::new(),
+            gone: Default::default(),
         }
     }
 
@@ -118,13 +122,14 @@ impl BudgetPercents {
         Self {
             workspace: EffectivePercent::of(all.get(None), None),
             repos,
+            gone: Default::default(),
         }
     }
 
     /// Reads the settings and the projects' delivery and resolves them.
     pub async fn load(store: &dyn Store) -> StoreResult<Self> {
         let all = crate::service::settings::all_effective(store).await?;
-        let mut deliveries = store.list_project_delivery().await?;
+        let deliveries = store.list_project_delivery().await?;
         // Like `queue::qualifying_repos`: a project no installation sees any more is not read.
         let gone: std::collections::HashSet<ProjectId> = store
             .list_projects()
@@ -133,15 +138,27 @@ impl BudgetPercents {
             .filter(|p| p.no_longer_visible())
             .map(|p| p.id)
             .collect();
-        deliveries.retain(|d| !gone.contains(&d.project_id));
-        Ok(Self::resolve(&all, &deliveries))
+        let (hidden, seen): (Vec<_>, Vec<_>) = deliveries
+            .into_iter()
+            .partition(|d| gone.contains(&d.project_id));
+        let mut out = Self::resolve(&all, &seen);
+        out.gone = Self::resolve(&all, &hidden)
+            .repos
+            .into_keys()
+            .filter(|r| !out.repos.contains_key(r))
+            .collect();
+        Ok(out)
     }
 
     /// The percent of a credential that served `repos` (lowercased `owner/name`): the lowest
-    /// among them, a repository no project reads counting with the workspace value; the
-    /// workspace value when it served none.
+    /// among them, a repository no project reads counting with the workspace value and one
+    /// only no-longer-visible projects read not counting; the workspace value when none is
+    /// left.
     pub fn for_repos<'a>(&self, repos: impl IntoIterator<Item = &'a str>) -> EffectivePercent {
-        let mut repos: Vec<&str> = repos.into_iter().collect();
+        let mut repos: Vec<&str> = repos
+            .into_iter()
+            .filter(|r| !self.gone.contains(*r))
+            .collect();
         repos.sort_unstable();
         repos
             .into_iter()
