@@ -74,7 +74,7 @@ impl DeliveryService {
             .find(|p| p.number == Some(number) && p.repo.eq_ignore_ascii_case(&s.repo))
             .map(place)
             .unwrap_or_default();
-        let base = defuse(&s.base_ref.replace('`', ""));
+        let base = defuse(&crate::delivery::engine::restack::shell_word(&s.base_ref));
         let current_pr = self
             .store
             .task_prs(&[task.id])
@@ -188,7 +188,9 @@ impl DeliveryService {
         let (subject, body) = if let Some(parent) = stack_parent {
             let parent_number = parent.number.unwrap_or_default();
             let raw_parent_ref = parent.head_ref.unwrap_or_else(|| s.base_ref.clone());
-            let parent_ref = defuse(&raw_parent_ref.replace('`', ""));
+            let parent_ref = defuse(&crate::delivery::engine::restack::shell_word(
+                &raw_parent_ref,
+            ));
             let command = defuse(&crate::delivery::engine::restack::restack_command(
                 &s.head_ref,
                 &[s.head_ref.as_str()],

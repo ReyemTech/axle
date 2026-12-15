@@ -732,7 +732,7 @@ impl Fx {
 }
 
 store_matrix!(
-    force_pushed_parent_notes_the_leaf_once,
+    force_pushed_parent_notes_its_child_once,
     |store| async move {
         let f = fx(store).await;
         let (child, forge, mut parent, kid) = f.stack().await;
@@ -743,7 +743,9 @@ store_matrix!(
         *forge.contains.lock().unwrap() = Some(false);
         f.next_drain(&obs).await;
         f.next_drain(&obs).await;
-        let notes = f.notes_titled(child, "Restack after parent PR #9").await;
+        let notes = f
+            .notes_titled(child, "Restack PR #12 after parent PR #9")
+            .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains("git rebase --onto origin/feat/parent pppp1111"),
@@ -771,6 +773,72 @@ store_matrix!(
 );
 
 store_matrix!(
+    force_pushed_parent_notes_each_child_bottom_up,
+    |store| async move {
+        // 9 ← 12 (task `child`) ← 15 (task `grand`): a force-push of 9 tells only 12's
+        // owner; 15's owner is told once 12 is pushed again, and each pushes only its own
+        // branch, never the one below it.
+        let f = fx(store).await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let grand = f.unlinked_task("grand").await;
+        f.delivery
+            .link_pr(Caller::Human, grand, "https://github.com/acme/web/pull/15")
+            .await
+            .unwrap();
+        let mut top = snap(15, "gggg1111");
+        top.change.source_branch = "feat/grand".into();
+        top.change.target_branch = "feat/child".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone()];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        let notes = f
+            .notes_titled(child, "Restack PR #12 after parent PR #9")
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("git push --force-with-lease origin feat/child`"),
+            "{}",
+            notes[0]
+        );
+        assert!(!notes[0].contains("feat/grand"), "{}", notes[0]);
+        assert!(f.notes_titled(grand, "Restack").await.is_empty());
+        assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 0);
+        // 12's owner restacks and force-pushes 12: now 15's owner is told.
+        kid.change.head_sha = "kkkk2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid, top];
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        let notes = f
+            .notes_titled(grand, "Restack PR #15 after parent PR #12")
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(
+                "`gh stack checkout feat/grand && gh stack rebase --upstack && \
+                 git push --force-with-lease origin feat/grand`"
+            ),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("git rebase --onto origin/feat/child kkkk1111"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 1);
+        assert_eq!(
+            f.notes_titled(child, "Restack").await.len(),
+            1,
+            "12's owner is not told again"
+        );
+    }
+);
+
+store_matrix!(
     restack_after_a_failed_containment_read_is_retried,
     |store| async move {
         // The containment read fails once: the row stays at the old head. The snapshot is
@@ -789,7 +857,9 @@ store_matrix!(
         *forge.contains_fails.lock().unwrap() = false;
         *forge.contains.lock().unwrap() = Some(false);
         f.next_drain(&obs).await;
-        let notes = f.notes_titled(child, "Restack after parent PR #9").await;
+        let notes = f
+            .notes_titled(child, "Restack PR #12 after parent PR #9")
+            .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp2222"));
     }

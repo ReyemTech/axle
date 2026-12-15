@@ -346,7 +346,7 @@ impl DeliveryService {
                     "origin/{}",
                     fixed.base
                 )));
-                let base = defuse(&fixed.base.replace('`', ""));
+                let base = defuse(&crate::delivery::engine::restack::shell_word(fixed.base));
                 let command = defuse(&crate::delivery::engine::restack::restack_command(
                     &pr.url,
                     &pr.head_ref.as_deref().into_iter().collect::<Vec<_>>(),
@@ -458,7 +458,7 @@ impl DeliveryService {
         let onto = defuse(&crate::delivery::engine::restack::shell_word(&format!(
             "origin/{base}"
         )));
-        let base = defuse(&base.replace('`', ""));
+        let base = defuse(&crate::delivery::engine::restack::shell_word(base));
         let short = &head[..head.len().min(7)];
         let command = defuse(&crate::delivery::engine::restack::restack_command(
             &pr.url,

@@ -1305,9 +1305,11 @@ every branch in the stack, the parent's included. A branch above the notified on
 also moved in that clone is left unpushed: it belongs to its own task, whose owner gets a
 restack note once the pushed branch moves. Branch names in these commands are shell-quoted
 when they hold characters a shell would interpret. If a parent is force-pushed, Axle compares
-the old and new heads; a rewrite sends one restack note and wake to the top task in the stack
-for that new head. That note checks out the parent's immediate child, not the parent, and
-pushes the branches from that child up to the top task's.
+the old and new heads; a rewrite sends one restack note and wake per PR stacked directly on
+that parent, to that PR's task, once for that new head. Each note checks out that child's own
+branch and pushes only it, never the parent's. A PR stacked higher up is told once the PR
+below it is pushed again (that push is a rewrite too), so the stack restacks bottom up and no
+owner force-pushes a branch that belongs to another task.
 
 After a parent merges, GitHub may already have changed an open child's base. If it has not,
 Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` when

@@ -30,19 +30,6 @@ pub(super) const MAX_REVIEW_ITEMS: usize = 10;
 /// Characters of one review or comment body quoted in a note.
 const MAX_QUOTE: usize = 500;
 
-/// Per-child marker recorded on its task so conflict notifications can suppress a duplicate
-/// wake for the same rewritten ancestor.
-pub(crate) struct RestackMarker {
-    pub task_id: TaskId,
-    pub child_number: i64,
-    pub parent_number: i64,
-    pub parent_ref: String,
-    pub old_parent_tip: String,
-    pub new_parent_tip: String,
-    pub rewrite_parent_number: i64,
-    pub rewrite_parent_tip: String,
-}
-
 /// What the engine read of a PR's reviews, for `DeliveryService::record_reviews`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewFacts {
@@ -168,7 +155,7 @@ impl DeliveryService {
         merge_guidance: &str,
         url: &str,
     ) -> Result<(), DeliveryError> {
-        let base = defuse(&base.replace('`', ""));
+        let base = defuse(&crate::delivery::engine::restack::shell_word(base));
         let body = if command {
             format!(
                 "Parent PR merged. Retarget this child with `gh pr edit {number} --base {base}`. \
@@ -199,82 +186,65 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// Records idempotent per-PR restack markers and one note for the top task. The engine
-    /// advances the restack cursor only after the stable-ID wake is published.
+    /// Records the restack marker on the task of child PR `child_number` (stacked directly
+    /// on the force-pushed parent) and one note telling its owner to restack that PR alone.
+    /// The engine advances the restack cursor only after the stable-ID wake is published.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_restack(
         &self,
         task: &Task,
+        child_number: i64,
+        child_ref: &str,
         parent_number: i64,
         parent_ref: &str,
         old_parent_tip: &str,
         new_parent_tip: &str,
-        chain: &[i64],
-        branches: &[String],
-        markers: &[RestackMarker],
     ) -> Result<(), DeliveryError> {
-        let onto = defuse(&format!(
-            "{} {}",
-            crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
-            crate::delivery::engine::restack::shell_word(&cap_chars(old_parent_tip, 64))
-        ));
-        let parent_ref = defuse(&parent_ref.replace('`', ""));
-        let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
-        let child = branches.first().copied().unwrap_or("<child-branch>");
-        let command = defuse(&crate::delivery::engine::restack::restack_command(
-            child, &branches,
-        ));
-        let child = defuse(&child.replace('`', ""));
+        use crate::delivery::engine::restack::{restack_command, shell_word};
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
-        let chain_label = chain
-            .iter()
-            .map(|number| format!("#{number}"))
-            .collect::<Vec<_>>()
-            .join(" → ");
-        let now = self.clock.now();
-        for marker in markers {
-            let exists = self
-                .store
-                .task_events(marker.task_id)
-                .await?
-                .iter()
-                .any(|event| {
-                    event.kind == TaskEventKind::Restack
-                        && event.payload.as_ref().is_some_and(|payload| {
-                            payload["child_number"] == marker.child_number
-                                && payload["rewrite_parent_number"] == marker.rewrite_parent_number
-                                && payload["rewrite_parent_tip"] == marker.rewrite_parent_tip
-                        })
-                });
-            if !exists {
-                self.store
-                    .append_task_event(&crate::domain::TaskEvent {
-                        id: Uuid::now_v7(),
-                        task_id: marker.task_id,
-                        at: now,
-                        actor: Actor::Human,
-                        kind: TaskEventKind::Restack,
-                        note: Some(format!(
-                            "parent PR #{} was force-pushed",
-                            marker.rewrite_parent_number
-                        )),
-                        payload: Some(serde_json::json!({
-                            "parent_number": marker.parent_number,
-                            "parent_ref": marker.parent_ref,
-                            "old_parent_tip": marker.old_parent_tip,
-                            "new_parent_tip": marker.new_parent_tip,
-                            "child_number": marker.child_number,
-                            "rewrite_parent_number": marker.rewrite_parent_number,
-                            "rewrite_parent_tip": marker.rewrite_parent_tip,
-                            "chain": chain,
-                        })),
-                    })
-                    .await?;
-            }
+        let onto = defuse(&format!(
+            "{} {}",
+            shell_word(&format!("origin/{parent_ref}")),
+            shell_word(&old_tip)
+        ));
+        let command = defuse(&restack_command(child_ref, &[child_ref]));
+        let parent_label = defuse(&shell_word(parent_ref));
+        let child_label = defuse(&shell_word(child_ref));
+        let exists = self.store.task_events(task.id).await?.iter().any(|event| {
+            event.kind == TaskEventKind::Restack
+                && event.payload.as_ref().is_some_and(|payload| {
+                    payload["child_number"] == child_number
+                        && payload["rewrite_parent_number"] == parent_number
+                        && payload["rewrite_parent_tip"] == new_parent_tip
+                })
+        });
+        if !exists {
+            self.store
+                .append_task_event(&crate::domain::TaskEvent {
+                    id: Uuid::now_v7(),
+                    task_id: task.id,
+                    at: self.clock.now(),
+                    actor: Actor::Human,
+                    kind: TaskEventKind::Restack,
+                    note: Some(format!("parent PR #{parent_number} was force-pushed")),
+                    payload: Some(serde_json::json!({
+                        "parent_number": parent_number,
+                        "parent_ref": parent_ref,
+                        "old_parent_tip": old_parent_tip,
+                        "new_parent_tip": new_parent_tip,
+                        "child_number": child_number,
+                        "rewrite_parent_number": parent_number,
+                        "rewrite_parent_tip": new_parent_tip,
+                        "chain": [parent_number, child_number],
+                    })),
+                })
+                .await?;
         }
-        let subject =
-            format!("Restack after parent PR #{parent_number} was force-pushed to {new_tip}");
+        let subject = format!(
+            "Restack PR #{child_number} after parent PR #{parent_number} was force-pushed to \
+             {new_tip}"
+        );
         let exists = self
             .store
             .task_thread(task.id)
@@ -286,14 +256,12 @@ impl DeliveryService {
                 task,
                 subject,
                 format!(
-                    "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
-                     (`{parent_ref}`) moved \
-                     from `{old_tip}` to `{new_tip}`. \
-                     Restack the open child PRs onto the new parent tip, starting at the \
-                     immediate child `{child}` so `{parent_ref}` itself is never rebased or \
-                     pushed: run {command}, or run `git rebase --onto {onto}` on `{child}`, push it with `git push --force-with-lease`, \
-                     and restack each higher child onto its own parent the same way, bottom \
-                     up. Keep the stack based on its parent branch."
+                    "Parent PR #{parent_number} (`{parent_label}`) was force-pushed from \
+                     `{old_tip}` to `{new_tip}`. Restack your PR #{child_number} \
+                     (`{child_label}`) onto it: run {command}, or `git rebase --onto {onto}` \
+                     on `{child_label}` and push it with `git push --force-with-lease`. Push \
+                     only `{child_label}`, never `{parent_label}`: a PR stacked on yours gets \
+                     its own note once your branch moves."
                 ),
                 true,
             );

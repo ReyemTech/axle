@@ -308,8 +308,10 @@ impl Projector {
     }
 
     /// A parent PR force-pushed (its new head does not contain the head its row holds) with
-    /// open PRs stacked on it: each leaf's task gets the restack note, its markers and a
-    /// wake, once per new parent tip (`claim_restack`). `false` when that could not be done
+    /// open PRs stacked on it: each PR stacked directly on it gets its own restack note,
+    /// marker and wake, once per new parent tip (`claim_restack`). A PR higher up is told
+    /// when the one below it is pushed again (that push is a rewrite too), so each owner
+    /// pushes only its own branch, bottom up. `false` when that could not be done
     /// in full (the containment could not be read, an owner could not be woken): the row is
     /// then left at its old head, so the next observation tries again.
     async fn restack(&self, snap: &PrSnapshot, rows: &[InFlight]) -> Result<bool, DeliveryError> {
@@ -333,7 +335,7 @@ impl Projector {
         if old_head.eq_ignore_ascii_case(new_head) {
             return Ok(true);
         }
-        let children = restack::stack_descendants(rows, parent, parent_ref);
+        let children = restack::stack_children(rows, parent, parent_ref);
         if children.is_empty() {
             return Ok(true);
         }
@@ -357,35 +359,42 @@ impl Projector {
             return Ok(true);
         }
         let mut complete = true;
-        for leaf in restack::leaves(&children) {
-            if leaf.pr.restack_sha.as_deref() == Some(new_head) {
+        for child in children {
+            let (Some(child_number), Some(child_ref)) =
+                (child.pr.number, child.pr.head_ref.as_deref())
+            else {
+                continue;
+            };
+            if child.pr.restack_sha.as_deref() == Some(new_head) {
                 continue;
             }
-            let current = store.task_prs(&[leaf.task.id]).await?;
+            let current = store.task_prs(&[child.task.id]).await?;
             if current
                 .iter()
-                .any(|p| p.url == leaf.pr.url && p.restack_sha.as_deref() == Some(new_head))
+                .any(|p| p.url == child.pr.url && p.restack_sha.as_deref() == Some(new_head))
             {
                 continue;
             }
-            let chain = restack::stack_chain(rows, parent, parent_ref, leaf);
-            let branches = restack::chain_branches(rows, parent, &chain);
-            let tip = |n: i64| (n == number).then(|| new_head.to_string());
-            let markers = restack::markers(rows, &children, &chain, (number, new_head), &tip);
             self.delivery
                 .notify_restack(
-                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &branches, &markers,
+                    &child.task,
+                    child_number,
+                    child_ref,
+                    number,
+                    parent_ref,
+                    old_head,
+                    new_head,
                 )
                 .await?;
             if !self
                 .delivery
-                .wake_restack_owner(&leaf.task, new_head)
+                .wake_restack_owner(&child.task, new_head)
                 .await?
             {
                 complete = false;
                 continue;
             }
-            store.claim_restack(&leaf.pr.url, new_head).await?;
+            store.claim_restack(&child.pr.url, new_head).await?;
         }
         Ok(complete)
     }
