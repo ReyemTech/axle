@@ -402,20 +402,23 @@ impl Projector {
             {
                 continue;
             }
-            // The owner already restacks this branch as part of the ownerless one below it
-            // it was told to carry: record the marker (it suppresses a conflict note for the
-            // new tip) without a second note or wake, once.
-            if branches.len() == 1
-                && self
-                    .delivery
-                    .restack_carried(&child.task, child_number, parent_ref)
-                    .await?
+            // The owner was told to carry the rewritten ownerless branch (and any ownerless
+            // ones above it, on its path) already: record the marker (it suppresses a conflict
+            // note for the new tip) without a second note or wake, once.
+            // shortcut: any rewrite of a carried branch counts as the carrier's own push; a
+            // third party force-pushing that ownerless branch first goes unnoticed for this
+            // child until its next rewrite. Upgrade by matching the pushed head's ancestry.
+            if let Some(above) = self
+                .delivery
+                .restack_carried(&child.task, child_number, parent_ref)
+                .await?
             {
+                let above: Vec<&str> = above.iter().map(String::as_str).collect();
                 self.delivery
                     .record_restack_marker(
                         &child.task,
                         child_number,
-                        &[],
+                        &above,
                         number,
                         parent_ref,
                         old_head,

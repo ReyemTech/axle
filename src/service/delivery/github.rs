@@ -335,26 +335,32 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// Whether the latest restack note for child PR `child_number` on `task` already told
-    /// its owner to restack and push the ownerless branch `parent_ref` itself: that push is
-    /// the owner's own step, not a new rewrite to be told about.
+    /// When the latest restack note for child PR `child_number` on `task` already told its
+    /// owner to restack and push the ownerless branch `parent_ref` itself, the carried
+    /// branches above `parent_ref` (still to come); `None` otherwise. That push is the
+    /// owner's own step, not a new rewrite to be told about.
     pub(crate) async fn restack_carried(
         &self,
         task: &Task,
         child_number: i64,
         parent_ref: &str,
-    ) -> Result<bool, DeliveryError> {
-        Ok(self
-            .store
-            .task_events(task.id)
-            .await?
+    ) -> Result<Option<Vec<String>>, DeliveryError> {
+        let events = self.store.task_events(task.id).await?;
+        let Some(carried) = events
             .iter()
             .rev()
             .filter(|event| event.kind == TaskEventKind::Restack)
             .filter_map(|event| event.payload.as_ref())
             .find(|payload| payload["child_number"] == child_number)
             .and_then(|payload| payload["carried"].as_array())
-            .is_some_and(|carried| carried.iter().any(|b| b == parent_ref)))
+        else {
+            return Ok(None);
+        };
+        let carried: Vec<&str> = carried.iter().filter_map(|b| b.as_str()).collect();
+        Ok(carried
+            .iter()
+            .position(|b| *b == parent_ref)
+            .map(|at| carried[at + 1..].iter().map(|b| b.to_string()).collect()))
     }
 
     pub(crate) async fn wake_restack_owner(
