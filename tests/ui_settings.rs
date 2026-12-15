@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 46);
+    assert_eq!(page.texts("li.setting").len(), 47);
     // Scope navigation lives in the top bar, shared with every page.
     let scopes = page.texts(".scope-full select#scope-picker[name=project] option");
     assert_eq!(scopes, vec!["All projects", "acme › platform-infra"]);

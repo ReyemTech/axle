@@ -39,7 +39,7 @@ variables.
 | `AXL_GITHUB_POLL_SECS` | `90` | Seconds between the delivery engine's reconciles while [webhooks](delivery.md#webhooks) are not healthy (or not set up). At least `30`. |
 | `AXL_GITHUB_API_URL` | `https://api.github.com` | The GitHub API base. Must be `https://`, except for a loopback host (a test stub). The token is sent only here. |
 | `AXL_ENGINE_RECONCILE_SECS` | `600` | Seconds between the engine's full reconciles while [webhooks](delivery.md#webhooks) are healthy (a verified delivery in the last 24 hours, and no bad signature or unreadable request since). While they are not, the engine reconciles every `AXL_GITHUB_POLL_SECS` if that is shorter. At least `60`. |
-| *(removed)* `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER`, `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | | No longer read since the old GitHub poller was removed: the [delivery engine](delivery.md#the-delivery-engine) runs whenever a GitHub credential is configured, at most 20 % of each credential's remaining rate budget. Set, startup names them in a warning. |
+| *(removed)* `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER`, `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` | | No longer read since the old GitHub poller was removed: the [delivery engine](delivery.md#the-delivery-engine) runs whenever a GitHub credential is configured, within `delivery.github_budget_percent` (default 60 %) of each credential's remaining rate budget ([GitHub budget share](#github-budget-share)). Set, startup names them in a warning. |
 | `AXL_ENGINE_LOG_RETENTION_DAYS` | `30` | Days of engine snapshots, decisions (`engine_actions`), shadow comparisons (`engine_shadow_diffs`) and observe log (`engine_observations`, what the Engine page's Health tab reads), and of webhook delivery ids and health counts, kept, swept hourly. `0` keeps them forever. |
 | `AXL_SECRET_KEY` | unset | 32 random bytes in standard base64 (`openssl rand -base64 32`). Seals each project's [delivery webhook](delivery.md#signed-webhook) secret and each stored [GitHub credential](delivery.md#github-credentials) (tokens and the App's secrets) at rest (XChaCha20-Poly1305). Unset or blank: webhooks are off (their URLs answer `404`) and the Delivery panel says so; `axl report` with an agent token still works; storing a GitHub credential is refused, and a stored one reports `no_secret_key`. Anything else stops startup naming the variable. Keep it across restarts and upgrades: secrets sealed under another key no longer open, their webhooks answer `404` until you create a new secret, and each stored GitHub credential reports `key_mismatch` (naming the key it was stored under) until you store it again; Axle never falls back to another credential meanwhile. It also keys the web UI's session check, so changing it signs everyone out, and every replica on one database needs the same value ([security](security.md#rate-limits)). In Helm: `secretKeySecret`. |
 | `AXL_METRICS_BIND` | unset | Address of a second listener that serves only Prometheus metrics at `GET /metrics`, in the same forms as `AXL_BIND`, such as `0.0.0.0:9420`. It has **no sign-in**: keep it off the public ingress (see [Metrics](#metrics)). Unset or blank: no metrics listener. It must differ from `AXL_BIND`. |
@@ -179,6 +179,29 @@ default:
  "low": [],
  "default": "high"}
 ```
+
+### GitHub budget share
+
+`delivery.github_budget_percent` (per project, 1 to 100, default **60**) is the share of each
+GitHub credential's rate budget the delivery engine may spend per rate-limit window: a
+percent of what GitHub reports left when the window starts, for GraphQL and REST each. Once
+it is spent, that credential's reads wait for GitHub's reset (`budget_capped` on the Engine
+page), and the rest of the window is left to other tools that use the same credential. Raise
+it when Axle is the only thing using the credential; lower it when other tools share it.
+
+A budget belongs to a credential, and one credential (an App installation, a stored or env
+token) serves the repositories of several projects. A credential's percent is the **lowest**
+among the projects whose repositories it served last (each project's own override, else your
+defaults, else 60). A project reads its own repository (with delivery stages) and the
+repositories of PRs its tasks link; a project no App installation sees any more reads
+none. A repository no project reads counts with your defaults, and so does a credential
+that has served nothing yet. The lowest wins so a project
+that asks the engine to leave more of a shared budget gets it, whatever its neighbours set.
+The engine re-reads the setting on each pass (settings are cached for up to 30 seconds) and
+applies it from the next request, mid-window too, without a restart. A raised share does
+not wake work it already capped: those repositories resume at GitHub's window reset (at most
+an hour). The Engine page's **Budget** table shows each credential's percent and where it
+comes from.
 
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its

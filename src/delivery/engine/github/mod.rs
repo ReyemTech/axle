@@ -134,8 +134,8 @@ fn failing_merge_group_jobs(data: MergeQueueRefs, prefix: &str) -> (Vec<String>,
 pub struct GithubForgeOptions {
     /// Requests in flight at once on this credential.
     pub concurrency: usize,
-    /// The share of the remaining rate budget the engine may spend per window; `None` is
-    /// no cap.
+    /// The share of the remaining rate budget the engine may spend per window until the
+    /// first `Transport::set_percents` (`delivery.github_budget_percent`); `None` is no cap.
     pub budget_percent: Option<u8>,
 }
 

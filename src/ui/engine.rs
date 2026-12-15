@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 
 use super::SessionCtx;
 use super::views::{UiError, UiResult, ago, html};
+use crate::delivery::engine::budget;
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::http::AppState;
 use crate::service::engine_health::{
@@ -416,6 +417,9 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
     .render()?)
 }
 
+/// The Settings row of `delivery.github_budget_percent` in the owner's defaults.
+const BUDGET_SETTING_HREF: &str = "/ui/settings?scope=user#setting-delivery.github_budget_percent";
+
 /// The Health tab's panel. Figures from memory (start, reconcile, budget) say "this
 /// server"; every time shows its age.
 #[derive(Template)]
@@ -598,6 +602,42 @@ impl HealthPanel {
                 .to_string(),
             (None, _) => "none".into(),
         }
+    }
+
+    /// Where a credential's `delivery.github_budget_percent` comes from, in words, and the
+    /// Settings row that sets it.
+    fn setting(&self, b: &CredentialBudget) -> Option<(String, String)> {
+        use crate::delivery::engine::budget::PercentSource;
+        let p = b.setting.as_ref()?;
+        Some(match &p.source {
+            PercentSource::Default => (
+                format!("built-in default, {}%", p.percent),
+                BUDGET_SETTING_HREF.to_string(),
+            ),
+            PercentSource::Workspace => (
+                format!("your defaults (workspace), {}%", p.percent),
+                BUDGET_SETTING_HREF.to_string(),
+            ),
+            PercentSource::Project { id, repo } => (
+                format!("project {repo}, {}%", p.percent),
+                format!("/ui/settings?scope={id}#setting-{}", budget::KEY),
+            ),
+        })
+    }
+
+    /// Where a capped repo's note links: the Budget table, whose "Percent set by" names and
+    /// links the setting that caps each credential (a project's override or your defaults);
+    /// your defaults' row when this server shows no budgets.
+    fn budget_href(&self) -> &'static str {
+        match &self.h.runtime {
+            Some(rt) if !rt.budgets.is_empty() => "#engine-budget",
+            _ => BUDGET_SETTING_HREF,
+        }
+    }
+
+    /// The repo's last observe stopped at the engine's budget share.
+    fn budget_capped(&self, r: &RepoRow) -> bool {
+        matches!(&r.note, RepoNote::Failed(class) if class == "budget_capped")
     }
 
     fn backoff(&self, b: &CredentialBudget) -> Option<(&'static str, String)> {

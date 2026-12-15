@@ -100,7 +100,7 @@
           <td class="num">{% if let Some(o) = r.last %}{{ self.took(o.duration_ms) }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{% if let Some(o) = r.last %}{{ o.prs_read }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{{ r.snapshots_open }} open of {{ r.snapshots_total }}</td>
-          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}{% if *chip == "failed" %}{% call ui::chip(chip, word, "", "mono") %}{% endcall %}{% else %}{% call ui::chip(chip, word) %}{% endcall %}{% endif %} {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}</td>
+          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}{% if *chip == "failed" %}{% call ui::chip(chip, word, "", "mono") %}{% endcall %}{% else %}{% call ui::chip(chip, word) %}{% endcall %}{% endif %} {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}{% if self.budget_capped(r) %} <a class="engine-budget-setting" href="{{ self.budget_href() }}">See the GitHub budget share that applies</a>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -176,6 +176,7 @@
           <th scope="col">API</th>
           <th scope="col">Window resets</th>
           <th scope="col">Share</th>
+          <th scope="col">Percent set by</th>
           <th scope="col" class="num">Spent</th>
           <th scope="col" class="num">Reserved</th>
           <th scope="col" class="num">Left</th>
@@ -190,6 +191,7 @@
           <td>{{ self.api_label(s) }}</td>
           <td>{{ self.window_reset(s) }}</td>
           <td>{{ self.share_text(s) }}</td>
+          <td class="engine-budget-source">{% if let Some((text, href)) = self.setting(b) %}<a href="{{ href }}">{{ text }}</a>{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{{ s.spent }}</td>
           <td class="num">{{ s.reserved }}</td>
           <td class="num">{{ self.left(s) }}</td>
@@ -198,7 +200,7 @@
         {% else %}
         <tr>
           <th scope="row" class="engine-credential">{% call ui::credential_name(self.credential(b), b.credential) %}{% endcall %}</th>
-          <td colspan="6"><span class="muted">no budget share (uncapped)</span></td>
+          <td colspan="7"><span class="muted">no budget share (uncapped)</span></td>
           <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>
         {% endfor %}

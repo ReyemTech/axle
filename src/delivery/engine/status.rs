@@ -33,6 +33,9 @@ pub struct CredentialBudget {
     pub shares: Vec<ShareView>,
     /// The limit's error class and when it ends, only while it has not ended.
     pub backoff: Option<(&'static str, OffsetDateTime)>,
+    /// `delivery.github_budget_percent` as it applies to this credential and where it comes
+    /// from (`delivery::engine::budget`); `None` when the lane has no share (uncapped).
+    pub setting: Option<super::budget::EffectivePercent>,
 }
 
 /// Where the runtime reads budgets from (the engine's GitHub transport).
@@ -149,6 +152,7 @@ mod tests {
                 credential: "env:AXL_GITHUB_TOKEN".into(),
                 shares: vec![],
                 backoff: None,
+                setting: None,
             }]
         }
     }

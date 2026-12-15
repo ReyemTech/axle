@@ -23,8 +23,6 @@ use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::store::{ENGINE_PRUNE_BATCH, EnginePruned, Store, StoreResult};
 
-/// The share of the remaining rate budget the engine may spend per window.
-pub const ENGINE_BUDGET_PERCENT: u8 = 20;
 /// Requests in flight at once on the engine's credential.
 pub const ENGINE_CONCURRENCY: usize = 4;
 /// How often the engine log is pruned.
@@ -79,7 +77,8 @@ impl Engine {
             state.clock.clone(),
             GithubForgeOptions {
                 concurrency: ENGINE_CONCURRENCY,
-                budget_percent: Some(ENGINE_BUDGET_PERCENT),
+                // Until the first tick reads `delivery.github_budget_percent`.
+                budget_percent: Some(crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT),
             },
         ));
         let host = forge.host().to_string();
@@ -201,6 +200,17 @@ impl Engine {
         reconcile_interval(self.reconcile, self.fallback, healthy)
     }
 
+    /// Re-reads `delivery.github_budget_percent` (settings are cached for up to 30 s, and
+    /// dropped on a write in this process) and hands it to the transport, so a change
+    /// applies from the next request. Work the share already capped waits for GitHub's
+    /// reset. A failed read keeps the percents it had.
+    pub async fn refresh_budget_percents(&self) {
+        match super::budget::BudgetPercents::load(&*self.store, self.clock.now()).await {
+            Ok(p) => self.forge.transport().set_percents(p),
+            Err(e) => (self.log)(format!("engine: read the GitHub budget share: {e}")),
+        }
+    }
+
     fn reconcile_gap(&self) -> time::Duration {
         time::Duration::try_from(self.reconcile).unwrap_or(time::Duration::minutes(10))
     }
@@ -242,6 +252,7 @@ impl Engine {
                 }
             }
         }
+        self.refresh_budget_percents().await;
         let (finished, failed) = self
             .observer
             .drain(ENGINE_CONCURRENCY, self.reconcile_gap())
