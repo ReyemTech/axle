@@ -311,9 +311,9 @@ impl Projector {
     /// open PRs stacked on it: each PR stacked directly on it gets its own restack note,
     /// marker and wake, once per new parent tip (`claim_restack`). A PR higher up is told
     /// when the one below it is pushed again (that push is a rewrite too), so each owner
-    /// pushes only its own branch, bottom up. A child whose task has no owner gets no note:
-    /// nobody would push it, so the nearest owned PRs above it are told instead and restack
-    /// its branch with theirs. `false` when that could not be done
+    /// pushes only its own branch, bottom up. A child whose task has no owner gets no note
+    /// while a PR is stacked on it: nobody would push it, so the lowest-numbered PR above it
+    /// is told instead and restacks its branch with its own. `false` when that could not be done
     /// in full (the containment could not be read, an owner could not be woken): the row is
     /// then left at its old head, so the next observation tries again.
     async fn restack(&self, snap: &PrSnapshot, rows: &[InFlight]) -> Result<bool, DeliveryError> {
@@ -375,12 +375,17 @@ impl Projector {
                 continue;
             }
             branches.push(child_ref.to_string());
-            if child.task.owner_session_id.is_none() && child.task.owner_agent_id.is_none() {
-                work.extend(
-                    restack::stack_children(rows, child, child_ref)
-                        .into_iter()
-                        .map(|c| (c, branches.clone())),
-                );
+            // Nobody would push an ownerless branch: exactly one PR above it (the lowest
+            // number) carries it, so no two owners rewrite it; the others are told once it is
+            // pushed. An ownerless branch with nothing above it keeps its note in its own
+            // thread, for whoever claims the task.
+            if child.task.owner_session_id.is_none()
+                && child.task.owner_agent_id.is_none()
+                && let Some(next) = restack::stack_children(rows, child, child_ref)
+                    .into_iter()
+                    .min_by_key(|c| c.pr.number)
+            {
+                work.push((next, branches));
                 continue;
             }
             if child.pr.restack_sha.as_deref() == Some(new_head) {

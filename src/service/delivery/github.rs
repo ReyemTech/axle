@@ -211,15 +211,18 @@ impl DeliveryService {
         };
         // Each branch is rebased onto the (already rebased) one below it, from that base's
         // old tip; the first onto the new parent from the parent's old tip. `git switch`
-        // creates a local branch from `origin` when the clone has none yet.
+        // creates a local branch from `origin` when the clone has none yet, and the
+        // fast-forward brings a stale local branch up to the fetched tip (it stops on a
+        // diverged one), so the push never drops commits only `origin` had.
         let mut steps = vec!["git fetch origin".to_string()];
         let mut base = (format!("origin/{parent_ref}"), old_tip.clone());
         for branch in branches {
             steps.push(format!(
-                "git switch {} && git rebase --onto {} {}",
-                shell_word(branch),
+                "git switch {b} && git merge --ff-only {} && git rebase --onto {} {}",
+                shell_word(&format!("origin/{branch}")),
                 shell_word(&base.0),
-                shell_word(&base.1)
+                shell_word(&base.1),
+                b = shell_word(branch),
             ));
             base = (branch.to_string(), format!("origin/{branch}"));
         }

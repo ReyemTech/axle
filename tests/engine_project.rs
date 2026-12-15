@@ -725,6 +725,22 @@ impl Fx {
         (child, forge, parent, kid)
     }
 
+    /// A task nobody holds.
+    async fn ownerless_task(&self) -> TaskId {
+        self.tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: self.project.id,
+                    title: "ownerless".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
     async fn next_drain(&self, obs: &Observer) {
         self.clock.advance(Duration::minutes(11));
         self.drain(obs).await;
@@ -751,7 +767,7 @@ store_matrix!(
         // the branches above are never rebased or pushed from the child owner's clone.
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/child && git rebase --onto \
+                "`git fetch origin && git switch feat/child && git merge --ff-only origin/feat/child && git rebase --onto \
                  origin/feat/parent pppp1111 && git push --force-with-lease origin feat/child`"
             ),
             "{}",
@@ -813,7 +829,7 @@ store_matrix!(
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/grand && git rebase --onto \
+                "`git fetch origin && git switch feat/grand && git merge --ff-only origin/feat/grand && git rebase --onto \
                  origin/feat/child kkkk1111 && git push --force-with-lease origin feat/grand`"
             ),
             "{}",
@@ -834,19 +850,7 @@ store_matrix!(
         // 9 ← 12 (a task nobody holds) ← 15 (task `grand`): nobody would push 12, so 15's
         // owner is told at once and restacks 12 with its own branch.
         let f = fx(store).await;
-        let middle = f
-            .tasks
-            .create(
-                Caller::Human,
-                NewTask {
-                    project_id: f.project.id,
-                    title: "ownerless".into(),
-                    ..NewTask::default()
-                },
-            )
-            .await
-            .unwrap()
-            .id;
+        let middle = f.ownerless_task().await;
         f.delivery
             .link_pr(Caller::Human, middle, "https://github.com/acme/web/pull/12")
             .await
@@ -880,8 +884,8 @@ store_matrix!(
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/child && git rebase --onto \
-                 origin/feat/parent pppp1111 && git switch feat/grand && git rebase --onto \
+                "`git fetch origin && git switch feat/child && git merge --ff-only origin/feat/child && git rebase --onto \
+                 origin/feat/parent pppp1111 && git switch feat/grand && git merge --ff-only origin/feat/grand && git rebase --onto \
                  feat/child origin/feat/child && git push --force-with-lease origin \
                  feat/child feat/grand`"
             ),
@@ -894,6 +898,38 @@ store_matrix!(
             notes[0]
         );
         assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 1);
+    }
+);
+
+store_matrix!(
+    force_pushed_parent_notes_an_ownerless_leaf_in_its_thread,
+    |store| async move {
+        // 9 ← 12 (a task nobody holds, nothing above it): the note waits in 12's thread
+        // for whoever claims the task.
+        let f = fx(store).await;
+        let middle = f.ownerless_task().await;
+        f.delivery
+            .link_pr(Caller::Human, middle, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut parent = snap(9, "pppp1111");
+        parent.change.source_branch = "feat/parent".into();
+        let mut kid = snap(12, "kkkk1111");
+        kid.change.source_branch = "feat/child".into();
+        kid.change.target_branch = "feat/parent".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        let notes = f
+            .notes_titled(middle, "Restack PR #12 after parent PR #9")
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(f.events_of(middle, TaskEventKind::Restack).await, 1);
     }
 );
 
