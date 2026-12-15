@@ -259,6 +259,8 @@ pub struct Transport {
     /// lane's share takes the percent of the repositories its credential served
     /// (`budget::BudgetPercents::for_repos`) on each reserve.
     percents: Mutex<BudgetPercents>,
+    /// Each lane's percent at the last `set_percents`, which the next one compares against.
+    applied: Mutex<HashMap<String, u8>>,
     /// One lane per resolved credential, keyed by its `CredentialSource::key`.
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
     /// The key of the credential that served each repository's latest request.
@@ -292,6 +294,7 @@ impl Transport {
             percents: Mutex::new(BudgetPercents::uniform(
                 budget_percent.unwrap_or(crate::settings::DEFAULT_GITHUB_BUDGET_PERCENT),
             )),
+            applied: Mutex::new(HashMap::new()),
             lanes: Mutex::new(HashMap::new()),
             served_by: Mutex::new(HashMap::new()),
             served_names: Mutex::new(HashMap::new()),
@@ -320,8 +323,9 @@ impl Transport {
     }
 
     /// Replaces the percents each lane's share follows, from the next request on. Whether
-    /// some credential that has sent requests now has a higher percent than before (work
-    /// held back by its share may go on now).
+    /// some credential that has sent requests now has a higher percent than at the previous
+    /// call (a setting changed, or a repository moved to another credential): work held back
+    /// by its share may go on now.
     pub fn set_percents(&self, percents: BudgetPercents) -> bool {
         let keys: Vec<String> = self
             .lanes
@@ -344,11 +348,23 @@ impl Transport {
                 .map(|(r, _)| r.as_str())
                 .collect::<Vec<_>>()
         };
-        let mut held = self.percents.lock().unwrap_or_else(|e| e.into_inner());
-        let raised = keys
+        let now: HashMap<String, u8> = keys
             .iter()
-            .any(|k| percents.for_repos(repos_of(k)).percent > held.for_repos(repos_of(k)).percent);
-        *held = percents;
+            .map(|k| (k.clone(), percents.for_repos(repos_of(k)).percent))
+            .collect();
+        let held = std::mem::replace(
+            &mut *self.percents.lock().unwrap_or_else(|e| e.into_inner()),
+            percents,
+        );
+        let mut before = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        // A lane new since the last call compares against the percents it ran under.
+        let raised = now.iter().any(|(k, p)| {
+            *p > before
+                .get(k)
+                .copied()
+                .unwrap_or_else(|| held.for_repos(repos_of(k)).percent)
+        });
+        *before = now;
         raised
     }
 
@@ -906,6 +922,15 @@ mod tests {
         assert_eq!(b.setting.as_ref().map(|s| s.percent), Some(50));
         assert!(!t.set_percents(BudgetPercents::uniform(30)), "lowered");
         assert!(!t.set_percents(BudgetPercents::uniform(30)), "unchanged");
+        // The same percents, but the repo whose project set 10 % moved to another
+        // credential: this one's percent rose since the last call.
+        let key = t.budgets()[0].credential.clone();
+        t.served_by
+            .lock()
+            .unwrap()
+            .insert("a/b".into(), "elsewhere".into());
+        t.applied.lock().unwrap().insert(key, 10);
+        assert!(t.set_percents(BudgetPercents::uniform(30)), "reassigned");
         assert_eq!(rest(&t.budgets()[0]).share, Some(3), "the view follows");
         assert!(matches!(
             get().await,
