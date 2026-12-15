@@ -786,6 +786,22 @@ mod tests {
         }
         assert_eq!(s.patches.len(), super::super::model::PATCH_HISTORY_MAX);
         assert_eq!(s.patches[0].fields, FieldSet::of(&[SnapField::Draft]));
+        // More field changes than the history holds: the oldest folds into the next.
+        let mut h = snap();
+        let mut f = fact(T + time::Duration::minutes(1));
+        f.target_branch = "release".into();
+        go(&mut h, &f);
+        for i in 2..30 {
+            let mut d = fact(T + time::Duration::minutes(i));
+            d.target_branch = "release".into();
+            d.draft = i % 2 == 0;
+            go(&mut h, &d);
+        }
+        assert_eq!(h.patches.len(), super::super::model::PATCH_HISTORY_MAX);
+        assert!(
+            h.patches[0].fields.contains(SnapField::Base),
+            "kept for a read"
+        );
     }
 
     #[test]

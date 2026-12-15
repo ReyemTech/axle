@@ -1163,15 +1163,23 @@ mod fresh_serde {
 }
 
 /// Keeps `patches` at most `PATCH_HISTORY_MAX` long: the oldest order-only entries (no field
-/// written or marked stale) go first, so a field change a read in flight must re-apply is
-/// not pushed out by later repeats; then the oldest.
+/// written or marked stale) go first; then the oldest, whose fields fold into the next one,
+/// so a read in flight still re-applies every field a patch changed since it started.
 pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
     while patches.len() > PATCH_HISTORY_MAX {
-        let i = patches
+        match patches
             .iter()
             .position(|p| p.fields.is_empty() && p.staled.is_empty())
-            .unwrap_or(0);
-        patches.remove(i);
+        {
+            Some(i) => {
+                patches.remove(i);
+            }
+            None => {
+                let first = patches.remove(0);
+                patches[0].fields = patches[0].fields.union(first.fields);
+                patches[0].staled = patches[0].staled.union(first.staled);
+            }
+        }
     }
 }
 
