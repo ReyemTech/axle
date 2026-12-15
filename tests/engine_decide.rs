@@ -1588,14 +1588,20 @@ store_matrix!(
         let r = after_reads(&store, &[(false, false)], Some(forge.clone())).await;
         assert!(names_base(&r), "{r:?}");
         assert_eq!(forge.calls(), vec![2]);
-        // The fresh read is stored, and keeps the stack view the stored one had.
+        // The fresh read is stored, its stack membership unknown until a repository pass
+        // reads the stacks: the stack is not registered on an old view.
         let stored = store
             .pr_snapshot(&PrKey { number: 2, ..key() })
             .await
             .unwrap()
             .unwrap();
         assert_eq!(stored.taken_at, T0 + Duration::minutes(10));
-        assert!(stored.snapshot.get("stack").is_some());
+        assert!(stored.snapshot.get("stack").is_none());
+        assert!(
+            r.iter().any(|x| x
+                == "stack membership of PR #2 not read yet; base is #2 (not linked to a task)"),
+            "{r:?}"
+        );
     }
 );
 
@@ -1740,10 +1746,23 @@ store_matrix!(
         assert_eq!(
             reasons(&store, "stack_register", 9).await,
             vec![
-            "siblings #4, #9 on feat/b: waiting for the order; base is #2 (not linked to a task)"
-                .to_string()
-        ]
+                "siblings #4, #9 on feat/b: #4 is not linked to a task, so Axle does not order \
+             them; the owner decides; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
         );
+        // No ordering round: no pass would ever tell #4 to move.
+        let asks: Vec<_> = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("stack_order".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action_kind.is_some())
+            .collect();
+        assert!(asks.is_empty(), "{asks:?}");
     }
 );
 

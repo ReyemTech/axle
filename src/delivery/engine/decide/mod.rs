@@ -865,6 +865,9 @@ pub struct RuleContext<'a> {
     /// target branch is this PR's or one of its parents' (not the default branch): siblings
     /// on one branch of the chain, which a linear stack cannot hold.
     pub siblings: &'a [PrSnapshot],
+    /// The numbers of the `siblings` no task links (found on the branch of a parent no task
+    /// links).
+    pub unlinked_siblings: &'a [i64],
     /// Stored snapshots of the other members of the forge stack this PR is in (any task),
     /// when its stack view shows one: what `stack_register` reads to find the PR below it
     /// after its base changed.
@@ -1090,6 +1093,7 @@ pub(crate) mod tests {
             unlinked_parents: &[],
             unread_bases: &[],
             siblings: &[],
+            unlinked_siblings: &[],
             stack_members: &[],
             delivery: default_delivery(),
             extensions: no_extensions(),

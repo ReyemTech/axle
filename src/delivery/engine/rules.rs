@@ -737,9 +737,9 @@ impl RulePass {
             None => Err("not re-read (no forge read here)".to_string()),
             Some(forge) => match forge.observe_one(&s.repo, s.change.number, None).await {
                 Ok(Some(mut fresh)) => {
-                    if fresh.stack.is_none() {
-                        fresh.stack = s.stack.clone();
-                    }
+                    // A single read has no stack view, and the stored one may be out of date:
+                    // membership stays unknown until a repository pass reads the stacks.
+                    fresh.stack = None;
                     self.store_reread(&fresh).await;
                     if fresh.change.state == CrState::Open {
                         Ok(fresh)
@@ -791,14 +791,14 @@ impl RulePass {
     /// `snap`'s or one of `parents'`, when that is not the default branch: siblings on a
     /// branch of the chain `stack_register` would register. On the head branch of a parent
     /// no task links (`unlinked`), open PRs no task links count too
-    /// (`Store::open_snapshots_by_branch`).
+    /// (`Store::open_snapshots_by_branch`); the second list holds their numbers.
     async fn siblings(
         &self,
         repo: &RepoRef,
         snap: &PrSnapshot,
         parents: &[PrSnapshot],
         unlinked: &[i64],
-    ) -> StoreResult<Vec<PrSnapshot>> {
+    ) -> StoreResult<(Vec<PrSnapshot>, Vec<i64>)> {
         let key = snap.key();
         let chain: Vec<i64> = std::iter::once(snap.change.number)
             .chain(parents.iter().map(|p| p.change.number))
@@ -813,6 +813,7 @@ impl RulePass {
             }
         }
         let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut unlinked_out: Vec<i64> = Vec::new();
         let mut last_read: Option<Option<time::OffsetDateTime>> = None;
         for branch in branches {
             for pr in self
@@ -864,15 +865,19 @@ impl RulePass {
                 }
                 // One that cannot be read again still counts: an unknown sibling holds the
                 // stack back rather than letting a linear stack hide it.
-                match self.confirm_open(s.clone(), last_read.flatten()).await? {
-                    Ok(fresh) if fresh.change.target_branch == branch => out.push(fresh),
-                    Ok(_) => {}
-                    Err(why) if why.starts_with("not re-read") => out.push(s),
-                    Err(_) => {}
+                let kept = match self.confirm_open(s.clone(), last_read.flatten()).await? {
+                    Ok(fresh) if fresh.change.target_branch == branch => Some(fresh),
+                    Ok(_) => None,
+                    Err(why) if why.starts_with("not re-read") => Some(s),
+                    Err(_) => None,
+                };
+                if let Some(k) = kept {
+                    unlinked_out.push(k.change.number);
+                    out.push(k);
                 }
             }
         }
-        Ok(out)
+        Ok((out, unlinked_out))
     }
 
     /// Stored snapshots of the other members of the forge stack `snap` is in, by its stack
@@ -969,6 +974,7 @@ impl RulePass {
         snap: &PrSnapshot,
         parents: &[PrSnapshot],
         siblings: &[PrSnapshot],
+        unlinked_siblings: &[i64],
         settings: &crate::settings::Effective,
     ) -> StoreResult<StackOrderContext> {
         let mut out = StackOrderContext {
@@ -1016,7 +1022,11 @@ impl RulePass {
                 .filter(|x| x.change.target_branch == snap.change.target_branch)
                 .map(|x| x.change.number)
                 .collect();
-            if !prs.is_empty() {
+            // No round with a PR no task links: no pass runs for it, so it could never be
+            // told to move and the round would never close. `stack_register` leaves that set
+            // to the owner.
+            let unlinked_member = prs.iter().any(|n| unlinked_siblings.contains(n));
+            if !prs.is_empty() && !unlinked_member {
                 prs.push(number);
                 prs.sort_unstable();
                 prs.dedup();
@@ -1870,12 +1880,19 @@ impl RulePass {
                 MAX_STACK_PARENTS,
             )
             .await?;
-        let siblings = self
+        let (siblings, unlinked_siblings) = self
             .siblings(&repo, &snap, &parents, &unlinked_parents)
             .await?;
         let stack_members = self.stack_members(&snap).await?;
         let stack_order = self
-            .stack_order(&repo, &snap, &parents, &siblings, &settings)
+            .stack_order(
+                &repo,
+                &snap,
+                &parents,
+                &siblings,
+                &unlinked_siblings,
+                &settings,
+            )
             .await?;
         let credential = self.write_key(&repo).await;
         if !terminal || snap.change.state != CrState::Merged {
@@ -1923,6 +1940,7 @@ impl RulePass {
             unlinked_parents: &unlinked_parents,
             unread_bases: &unread_bases,
             siblings: &siblings,
+            unlinked_siblings: &unlinked_siblings,
             stack_members: &stack_members,
             delivery: &delivery,
             extensions: &self.extensions,

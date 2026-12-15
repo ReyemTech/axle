@@ -61,9 +61,26 @@ fn siblings_on(ctx: &RuleContext, branch: &str, member: i64) -> Option<String> {
     if on.is_empty() {
         return None;
     }
+    let unlinked: Vec<i64> = on
+        .iter()
+        .copied()
+        .filter(|n| ctx.unlinked_siblings.contains(n))
+        .collect();
     on.push(member);
     on.sort_unstable();
     on.dedup();
+    if !unlinked.is_empty() {
+        return Some(format!(
+            "siblings {} on {branch}: {} not linked to a task, so Axle does not order them; \
+             the owner decides",
+            hashes(&on),
+            if unlinked.len() == 1 {
+                format!("#{} is", unlinked[0])
+            } else {
+                format!("{} are", hashes(&unlinked))
+            }
+        ));
+    }
     let task = ctx
         .stack_order
         .sets
