@@ -1151,11 +1151,14 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
     let send = |body: Value| report_activity(harness, stdin, home, env_token, "push", Some(body));
     let mut fresh = None;
     match push::push_dir(stdin) {
-        Some(dir) => {
-            // A push git cannot read (no remote-tracking ref yet) still checks the watches.
-            let read = push::body(&dir).await;
+        Some(pushed) => {
+            // A push git cannot read (no remote-tracking ref yet), or one that sent anything
+            // but the checked-out branch to origin, is not reported; the watches are still
+            // checked.
+            let read = push::body(&pushed.dir).await;
             if let Some(body) = read
                 && let Some(mut w) = Watched::of(&body, false)
+                && pushed.sends_branch(&w.branch)
             {
                 // Keyed by worktree and branch: a watch on another branch of this worktree stays
                 // for the loop below, which reports it no longer whole. Saved as unsent first,

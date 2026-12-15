@@ -11,11 +11,44 @@ use serde_json::{Value, json};
 
 use crate::bridge::workspace::GIT_TIMEOUT;
 
-/// The folder a PostToolUse payload's shell call pushed from, when its command runs
-/// `git push`: the payload's `cwd`, moved by a `cd <dir>` before the push or by
-/// `git -C <dir>`. `None` for any other tool or command. A Codex argv command
-/// (`["bash", "-lc", "<script>"]`) reads its script.
-pub fn push_dir(stdin: &str) -> Option<PathBuf> {
+/// A `git push` a shell call ran: the folder it ran in and its positional arguments (the
+/// remote and refspecs, options left out).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Push {
+    pub dir: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl Push {
+    /// Whether this push sent the checked-out `branch` to `origin` and nothing else: no
+    /// arguments, `origin`, or `origin` with refspecs that each name that branch (`HEAD`,
+    /// `<branch>`, `HEAD:<branch>`, `<branch>:<branch>`, a leading `+` and `refs/heads/`
+    /// allowed). Anything else is not reported: the head read would be another ref's.
+    pub fn sends_branch(&self, branch: &str) -> bool {
+        let Some((remote, refs)) = self.args.split_first() else {
+            return true;
+        };
+        let names = |r: &str| {
+            let r = r.strip_prefix("refs/heads/").unwrap_or(r);
+            r == branch
+        };
+        remote == "origin"
+            && refs.iter().all(|r| {
+                let r = r.strip_prefix('+').unwrap_or(r);
+                match r.split_once(':') {
+                    Some((src, dst)) => (src == "HEAD" || names(src)) && names(dst),
+                    None => r == "HEAD" || names(r),
+                }
+            })
+    }
+}
+
+/// The `git push` a PostToolUse payload's shell call ran (`Push`): its folder is the
+/// payload's `cwd`, moved by a `cd <dir>` before the push or by `git -C <dir>`. `None` for
+/// any other tool or command. A Codex argv command (`["bash", "-lc", "<script>"]`) reads
+/// its script. A push that failed or never ran is still read: Claude Code runs PostToolUse
+/// only for a command that exited 0, and the report is the worktree's state, not the push's.
+pub fn push_dir(stdin: &str) -> Option<Push> {
     let input: Value = serde_json::from_str(stdin).ok()?;
     let command = match input.pointer("/tool_input/command")? {
         Value::String(s) => s.clone(),
@@ -59,8 +92,18 @@ pub fn push_dir(stdin: &str) -> Option<PathBuf> {
                     rest.next();
                 }
                 // A dry run pushes nothing.
-                "push" if rest.any(|w| w == "--dry-run" || w == "-n") => break,
-                "push" => return at.is_absolute().then_some(at),
+                "push" => {
+                    let rest: Vec<&str> = rest.collect();
+                    if rest.iter().any(|w| *w == "--dry-run" || *w == "-n") {
+                        break;
+                    }
+                    let args = rest
+                        .iter()
+                        .filter(|w| !w.starts_with('-'))
+                        .map(|w| w.to_string())
+                        .collect();
+                    return at.is_absolute().then_some(Push { dir: at, args });
+                }
                 w if w.starts_with('-') => {}
                 _ => break,
             }
@@ -207,7 +250,7 @@ mod tests {
 
     #[test]
     fn finds_the_folder_a_push_ran_in() {
-        let dir = |c: &str| push_dir(&post(c));
+        let dir = |c: &str| push_dir(&post(c)).map(|p| p.dir);
         assert_eq!(dir("git push"), Some("/w/repo".into()));
         assert_eq!(
             dir("git push --force-with-lease origin feat/x"),
@@ -239,7 +282,7 @@ mod tests {
 
     #[test]
     fn ignores_everything_that_is_not_a_push() {
-        let dir = |c: &str| push_dir(&post(c));
+        let dir = |c: &str| push_dir(&post(c)).map(|p| p.dir);
         assert_eq!(dir("git status"), None);
         assert_eq!(dir("git log --grep push"), None);
         assert_eq!(
@@ -264,9 +307,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_push_of_the_checked_out_branch_to_origin_is_reported() {
+        let sends = |c: &str| push_dir(&post(c)).unwrap().sends_branch("feat/a");
+        for yes in [
+            "git push",
+            "git push -u origin",
+            "git push --force-with-lease origin feat/a",
+            "git push origin HEAD",
+            "git push origin HEAD:feat/a +feat/a:refs/heads/feat/a",
+        ] {
+            assert!(sends(yes), "{yes}");
+        }
+        for no in [
+            "git push origin other",
+            "git push origin feat/a other",
+            "git push fork feat/a",
+            "git push origin HEAD:other",
+            "git push origin --tags v1",
+        ] {
+            assert!(!sends(no), "{no}");
+        }
+    }
+
+    #[test]
     fn codex_array_commands_are_read_too() {
-        let argv =
-            |a: Value| push_dir(&json!({"cwd": "/w", "tool_input": {"command": a}}).to_string());
+        let argv = |a: Value| {
+            push_dir(&json!({"cwd": "/w", "tool_input": {"command": a}}).to_string()).map(|p| p.dir)
+        };
         assert_eq!(argv(json!(["git", "push"])), Some("/w".into()));
         assert_eq!(
             argv(json!(["git", "-C", "/w/a b", "push"])),
