@@ -202,7 +202,7 @@ by default, so only what it lists as low can be merged:
 | `laravel` | a Laravel app | Markdown, images under `docs/`, tests, JSON translations |
 | `helm` | Kubernetes manifests and Helm charts (every YAML file is high) | Markdown, images under `docs/` |
 | `terraform` | Terraform or OpenTofu | Markdown, images under `docs/` |
-| `docs` | a documentation site | Markdown, MDX, reStructuredText, images (not the site's code, hooks or templates) |
+| `docs` | a documentation site | Markdown, reStructuredText, images (not MDX, which runs code, nor the site's code, hooks or templates) |
 
 Each also lists high-risk globs (manifests, lockfiles, migrations, auth, env files, CI,
 deployment), which win over any layer's low globs. A release that changes a built-in preset

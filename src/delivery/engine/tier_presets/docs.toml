@@ -1,7 +1,7 @@
 # Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
 # with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
 name = "Docs site"
-description = "A documentation site: its build config, manifests, lockfiles, hosting config and CI are high risk; pages and images are low."
+description = "A documentation site: its build config, manifests, lockfiles, hosting config and CI are high risk; Markdown, reStructuredText and images are low; MDX runs code, so it is high."
 default = "high"
 high = [
     "**/mkdocs.yml",
@@ -18,7 +18,7 @@ high = [
     ".github/**",
 ]
 low = [
-    "**/*.{md,mdx,rst}",
+    "**/*.{md,rst}",
     "**/*.{png,jpg,jpeg,gif,webp}",
 ]
 
