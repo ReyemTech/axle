@@ -198,12 +198,12 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 
 | Event | Lint, build, tests | MSRV, upgrade test | Helm | Docker smoke / full image | cargo-deny | CodeQL / zizmor |
 |---|---|---|---|---|---|---|
-| Pull request | Affected test binaries plus unit tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the `axl` the test build already compiled when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | No CodeQL; zizmor for `.github/**` (skips release-plz PRs) |
+| Pull request | Builds only the affected test binaries plus unit tests, in 1, 2 or 4 shards (one shard runs inline, without an archive); skips Postgres variants unless a Postgres path changed, and the two slow timing tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the `axl` the test build already compiled when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | No CodeQL; zizmor for `.github/**` (skips release-plz PRs) |
 | Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No | No | No |
 | Pull request labelled `ci:full` | Everything | No | Yes | Smoke from the compiled `axl`; no full image build | Yes | The same path filters apply |
-| Merge queue | Everything | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
+| Merge queue | Everything, Postgres and slow timing tests included, in 4 shards | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
 | Push to `main` | Nothing: the queue already tested the merge commit | No | No | No | No | CodeQL and zizmor, filtered to their paths |
-| Nightly CI (on `main`) | Everything; saves the Rust cache pull requests restore | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
+| Nightly CI (on `main`) | Everything, in 4 shards; saves the Rust cache pull requests restore | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
 
 A newer push to a pull request cancels its older `ci`, `zizmor` and `harness-compat` runs.
 The merge queue and nightly CI skip cargo-deny so a new advisory never blocks
@@ -211,31 +211,62 @@ unrelated work; `cargo-deny-advisories.yml` checks advisories daily and opens an
 one appears. CodeQL and zizmor do not run in the merge queue: path-filtered `main` pushes
 and the weekly scans cover those changes.
 
-`scripts/ci/affected-tests.sh` holds the path map, in one place:
+`scripts/ci/affected-tests.sh` holds the path map, in one place. It prints the test
+binaries to build (`tests`), the nextest filter, `pg`, and the shard matrix (`shards`):
 
 | Changed path | Test binaries |
 |---|---|
-| `src/store/**`, `migrations/**` | `store_*`, `migrations`, `pg_round_trips` |
+| `src/lib.rs`, `src/main.rs`, `src/config*`, `src/store/mod.rs`, `src/store/metered.rs`, `src/store/{sqlite,postgres}/{mod,common}.rs`, `src/http/mod.rs`, `Cargo.*`, `build.rs`, `tests/common/**`, `tests/fixtures/**` | everything |
+| `src/store/<area>.rs`, `src/store/{sqlite,postgres}/<area>.rs` | `store_<area>*` (every `store_*` when none exists), `store_scope`, `pg_rls`, `sqlite_scope_lint`, `query_count` |
+| `migrations/**` | `store_*`, `migrations`, `pg_*`, `sqlite_scope_lint`, `query_count` |
 | `src/service/wake/**` | `wake_*`, `autonomy_*`, `hook*` |
-| `src/ui/**`, `templates/**`, `static/**` | `ui*` |
-| `src/bridge/**`, `src/hook/**` | `bridge`, `hook*`, `adapter*`, `driver_*` |
-| `src/install/**` | `install_*` |
-| `tests/<name>.rs`, `tests/ui/**` | that test's own binary |
+| `src/ui/**`, `templates/**`, `static/**` | `ui`, `ui_*`, `query_count` |
+| `src/delivery/**` | `engine_*`, `delivery_*`, `http_delivery`, `ui` |
+| `src/install/**` | `install_*`, `hook` |
+| `src/hook/**` | `hook*` |
+| `src/bridge/**` | `bridge*`, `adapter*`, `driver_*` |
+| `src/mcp/**` | `mcp_*` |
+| `src/http/**` (not `mod.rs`) | `http_*` |
+| `src/embed/**` | `server_builder`, `engine_extend` |
+| `src/cli/**` | `cli`, `cli_*` |
+| `tests/<name>.rs`, `tests/<dir>/**` | that test's own binary |
 | `docs/**`, `*.md` outside `src/`, `LICENSE` | none |
 | `tests/harness/**` | none (the `changes` job shellchecks them on every PR) |
-| anything else (`Cargo.*`, `build.rs`, `.github/**`, `.config/**`, `tests/common/**`, the rest of `src/`) | everything |
+| anything else (`.github/**`, `.config/**`, the rest of `src/`) | everything |
 
-A subset always adds the unit tests (`kind(lib) | kind(bin)`). The map can miss a dependency
-(a `src/store` change that breaks a UI test); the merge queue's full run catches that before
+A subset always adds the unit tests (`--lib --bins`, `kind(lib) | kind(bin)`). On a pull
+request the filter also drops:
+
+- the Postgres variants (`test(/::postgres$/)`, `test(/^postgres::/)`, the `pg_*` binaries),
+  unless `pg=true`: a change under `src/store/postgres/`, `migrations/postgres/`,
+  `tests/pg_*`, `tests/common/`, or to `Cargo.lock`, `src/store/mod.rs`,
+  `.github/workflows/ci.yml` or `.config/nextest.toml`;
+- the slow timing tests `leader_lease postgres::two_replicas_share_the_resolved_schema_lock_and_drain_on_failover`
+  and `idle_polls leader_lease_queries_per_minute`.
+
+The merge queue, `ci:full` and nightly run both. The map can miss a dependency (a
+`src/store` change that breaks a UI test); the merge queue's full run catches that before
 it reaches `main`, at the cost of the PR bouncing out of the queue. Widen the map when that
 happens. `bash scripts/ci/affected-tests.test.sh` tests the map and runs in CI.
 
-Tests compile once into a nextest archive (`build-tests`) and run in four shards
-(`test (1/4)` … `test (4/4)`), each with its own Postgres, using the `ci` profile in
+**Shards.** Each shard costs about 1.5–2 minutes of fixed overhead (runner, Postgres,
+archive download and extract). The script counts the test definitions (`#[test]`,
+`#[tokio::test]`, `store_matrix!(` and its siblings) in the selected binaries' sources:
+
+| Selection | `shards` | Jobs |
+|---|---|---|
+| no code change | `[]` | none |
+| under 300 tests | `[1]` | `test (inline)`: builds and runs on one runner, no archive; no Postgres service and no `pg-tests` build unless `pg=true` |
+| under 1000 tests | `[1,2]` | `build-tests` archive, then `test (1/2)`, `test (2/2)` |
+| more, or everything (always off pull requests) | `[1,2,3,4]` | `build-tests` archive, then four shards |
+
+The archive path compiles the selected binaries once with `pg-tests` into a nextest archive
+(`build-tests`) and runs it in shards, each with its own Postgres, using the `ci` profile in
 `.config/nextest.toml`. One retry is allowed; a recovered failure remains visible in the
 nextest summary and uploaded JUnit report. Rust build caches are saved in each PR's own cache
 scope, so later pushes to that PR can reuse cached dependency artifacts without writing to
-`main`'s cache.
+`main`'s cache. The Docker smoke test uses the `axl` that `build-tests` or `test-inline`
+already compiled.
 
 **Full run on a pull request:** add the `ci:full` label, then re-run the workflow (or push).
 The label is read when the run starts.

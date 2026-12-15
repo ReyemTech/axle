@@ -37,6 +37,9 @@ jobs:
     outputs:
       code: ${{ steps.affected.outputs.code }}
       filter: ${{ steps.affected.outputs.filter }}
+      tests: ${{ steps.affected.outputs.tests }}
+      pg: ${{ steps.affected.outputs.pg }}
+      shards: ${{ steps.affected.outputs.shards }}
       helm: ${{ steps.affected.outputs.helm }}
       docker: ${{ steps.affected.outputs.docker }}
       deps: ${{ steps.affected.outputs.deps }}
@@ -144,11 +147,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --all-targets --locked
 
-  # Code changes compile every test binary once (with pg-tests, so store_matrix! tests cover
-  # both backends), archived for the shards. Docker-only changes build just axl for smoke.
+  # Code changes compile the selected test binaries once (with pg-tests, so store_matrix!
+  # tests can cover both backends), archived for the shards: every binary off pull requests,
+  # the affected ones on them (`tests`, see scripts/ci/affected-tests.sh). A pull request
+  # whose selection fits one shard skips the archive and runs in `test-inline` instead.
+  # Docker-only changes build just axl for smoke.
   build-tests:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true' }}
+    if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' }}
     runs-on: ubuntu-24.04
     env:
       # Every shard downloads the archive, so its size is the shards' start-up time. Strip
@@ -170,19 +176,36 @@ jobs:
         if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           tool: nextest
-      - run: cargo nextest archive --features pg-tests --archive-file nextest.tar.zst
+      # `tests` is `all`, or the affected binaries: then the unit tests (`--lib --bins`) and
+      # one `--test` per binary, so the shards only download what they run.
+      # The restored cache can hold an axl from an older commit; the fallback builds below
+      # must never mistake it for this checkout's.
+      - name: Drop a cached axl
+        run: rm -f target/debug/axl
+      - name: Archive the test binaries
         if: ${{ needs.changes.outputs.code == 'true' }}
+        env:
+          TESTS: ${{ needs.changes.outputs.tests }}
+        run: |
+          args=()
+          if [[ $TESTS != all ]]; then
+            args=(--lib --bins)
+            for t in $TESTS; do args+=(--test "$t"); done
+          fi
+          echo "cargo nextest archive --features pg-tests ${args[*]}"
+          cargo nextest archive --features pg-tests "${args[@]}" --archive-file nextest.tar.zst
       # Integration tests use CARGO_BIN_EXE_axl, so the archive build above already leaves the
       # pg-tests `target/debug/axl` on disk; smoke uploads that one. A separate build after
       # the archive would recompile ~40 crates under different feature unification. Only a
-      # docker-only change, which builds no archive, compiles axl here.
-      - run: cargo build --locked --features pg-tests --bin axl
-        if: ${{ needs.changes.outputs.code != 'true' && needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
+      # docker-only change, or a selection without integration tests, compiles axl here.
+      - name: Build axl for smoke when the archive did not
+        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
+        run: '[[ -x target/debug/axl ]] || cargo build --locked --features pg-tests --bin axl'
       - run: ls -l nextest.tar.zst
         if: ${{ needs.changes.outputs.code == 'true' }}
       - run: ls -l target/debug/axl
         if: ${{ needs.changes.outputs.docker == 'true' }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           name: nextest-archive
@@ -190,22 +213,24 @@ jobs:
           retention-days: 1
           # The archive is already zstd-compressed.
           compression-level: 0
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
         with:
           name: smoke-binary
           path: target/debug/axl
           retention-days: 1
 
+  # `shards` is [1,2,3,4] off pull requests and for a full run; a smaller affected subset
+  # gets [1,2], and one that fits a single shard runs in `test-inline` instead.
   test:
     needs: [changes, build-tests]
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    name: test (${{ matrix.shard }}/4)
+    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.shards != '[]' && needs.changes.outputs.shards != '[1]' }}
+    name: test (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     services:
       postgres:
         image: postgres:17
@@ -229,29 +254,111 @@ jobs:
       # tests/install_script.rs runs shellcheck on the served install script.
       - name: shellcheck
         run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
       # Extracting into the checkout puts the binaries at the same absolute paths as on the
       # build runner (target/debug/…), which tests that use env!("CARGO_BIN_EXE_axl") need.
       # `slice:` partitions after the filter, so every shard gets a share of a subset too.
-      - name: Run shard ${{ matrix.shard }}/4
+      - name: Run shard ${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           FILTER: ${{ needs.changes.outputs.filter }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           echo "Filter: $FILTER"
           cargo nextest run \
             --archive-file nextest.tar.zst \
             --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
             --workspace-remap "$GITHUB_WORKSPACE" \
-            --partition "slice:${{ matrix.shard }}/4" \
+            --partition "slice:$SHARD" \
             --profile ci \
             --no-tests pass \
             -E "$FILTER"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: junit-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # A pull request whose affected tests fit one shard builds and runs them on one runner:
+  # no archive, upload, download or extract. Without a Postgres path (`pg` false) it builds
+  # without pg-tests, so no Postgres test is compiled and no Postgres service starts; the
+  # filter still drops the slow timing tests.
+  test-inline:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.shards == '[1]' }}
+    name: test (inline)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        # An empty image skips the service.
+        image: ${{ needs.changes.outputs.pg == 'true' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_PASSWORD: x
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AXL_TEST_PG_URL: postgres://postgres:x@localhost:5432/postgres
+      # The same profile as build-tests, so this job restores the cache nightly saves.
+      CARGO_PROFILE_DEV_DEBUG: "false"
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: pg-tests-dev-debug-false
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: nextest
+      # tests/install_script.rs runs shellcheck on the served install script.
+      - name: shellcheck
+        run: command -v shellcheck || (sudo apt-get update && sudo apt-get install -y shellcheck)
+      # The restored cache can hold an axl from an older commit; the fallback build below
+      # must never mistake it for this checkout's.
+      - name: Drop a cached axl
+        run: rm -f target/debug/axl
+      - name: Run the affected tests
+        env:
+          TESTS: ${{ needs.changes.outputs.tests }}
+          FILTER: ${{ needs.changes.outputs.filter }}
+          PG: ${{ needs.changes.outputs.pg }}
+        run: |
+          args=(--lib --bins)
+          for t in $TESTS; do args+=(--test "$t"); done
+          if [[ $PG == true ]]; then args+=(--features pg-tests); fi
+          echo "cargo nextest run ${args[*]}"
+          echo "Filter: $FILTER"
+          cargo nextest run --locked "${args[@]}" --profile ci --no-tests pass -E "$FILTER"
+      # Smoke uses the axl the integration tests built (CARGO_BIN_EXE_axl); pg-tests only
+      # gates tests, so the binary is the same either way.
+      - name: Build axl for smoke when the tests did not
+        if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' }}
+        run: '[[ -x target/debug/axl ]] || cargo build --locked --bin axl'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' }}
+        with:
+          name: smoke-binary
+          path: target/debug/axl
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-inline
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: ignore
@@ -273,15 +380,16 @@ jobs:
       - name: Chart assertions
         run: bash tests/helm.sh
 
+  # The smoke binary comes from build-tests, or from test-inline when that ran instead.
   smoke:
-    needs: [changes, build-tests]
-    if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
+    needs: [changes, build-tests, test-inline]
+    if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' && (needs.build-tests.result == 'success' || needs.test-inline.result != 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: smoke-binary
           path: target/debug
@@ -451,7 +559,7 @@ jobs:
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, msrv, build-tests, test, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
+    needs: [changes, lint, msrv, build-tests, test, test-inline, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
     runs-on: ubuntu-latest
     steps:
       - name: Check every job
