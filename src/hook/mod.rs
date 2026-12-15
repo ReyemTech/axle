@@ -1180,68 +1180,67 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         .filter_map(Watched::parse)
         .collect();
     let send = |body: Value| report_activity(harness, stdin, home, env_token, "push", Some(body));
-    let mut fresh = None;
-    match push::push_dir(stdin) {
-        Some(pushed) => {
-            // A push git cannot read (no remote-tracking ref yet), or one that sent anything
-            // but the checked-out branch to origin, is not reported; the watches are still
-            // checked.
-            let read = push::body(&pushed.dir).await;
-            if let Some(body) = read
-                && let Some(mut w) = Watched::of(&body, false)
-                && pushed.sends_branch(&w.branch)
-                && (pushed.args.len() > 1
-                    || push::bare_push_is_origin_branch(
-                        &pushed.dir,
-                        &w.branch,
-                        !pushed.args.is_empty(),
-                    )
-                    .await)
-            {
-                // Keyed by worktree and branch: a watch on another branch of this worktree stays
-                // for the loop below, which reports it no longer whole. Saved as unsent first,
-                // so a report cut off by the budget is retried.
-                watched.retain(|e| !e.same(&w));
-                fresh = Some(w.clone());
-                watched.push(w.clone());
-                // Over the cap, the oldest clean watches turn into reports of a push no
-                // longer whole: the pass below sends them and drops each once the server
-                // took it, so an unwatched clean push never stays recorded.
-                let mut over = watched.len().saturating_sub(PUSH_WATCH_MAX);
-                for e in watched.iter_mut() {
-                    if over == 0 {
-                        break;
-                    }
-                    if e.clean && !e.same(&w) {
-                        *e = e.gone();
-                        over -= 1;
-                    }
+    let mut fresh: Vec<Watched> = Vec::new();
+    let pushes = push::pushes(stdin);
+    for pushed in &pushes {
+        // A push git cannot read (no remote-tracking ref yet), or one that sent anything
+        // but the checked-out branch to origin, is not reported; the watches are still
+        // checked.
+        let read = push::body(&pushed.dir).await;
+        if let Some(body) = read
+            && let Some(mut w) = Watched::of(&body, false)
+            && pushed.sends_branch(&w.branch)
+            && (pushed.args.len() > 1
+                || push::bare_push_is_origin_branch(
+                    &pushed.dir,
+                    &w.branch,
+                    !pushed.args.is_empty(),
+                )
+                .await)
+        {
+            // Keyed by worktree and branch: a watch on another branch of this worktree stays
+            // for the loop below, which reports it no longer whole. Saved as unsent first,
+            // so a report cut off by the budget is retried.
+            watched.retain(|e| !e.same(&w));
+            fresh.push(w.clone());
+            watched.push(w.clone());
+            // Over the cap, the oldest clean watches turn into reports of a push no
+            // longer whole: the pass below sends them and drops each once the server
+            // took it, so an unwatched clean push never stays recorded.
+            let mut over = watched.len().saturating_sub(PUSH_WATCH_MAX);
+            for e in watched.iter_mut() {
+                if over == 0 {
+                    break;
                 }
-                save_watched(&marker, &watched);
-                w.sent = send(body).await;
-                watched.retain(|e| !e.same(&w));
-                // Unpushed work that reached the server needs no watching.
-                if w.clean || !w.sent {
-                    watched.push(w);
+                if e.clean && !e.same(&w) {
+                    *e = e.gone();
+                    over -= 1;
                 }
-                save_watched(&marker, &watched);
             }
+            save_watched(&marker, &watched);
+            w.sent = send(body).await;
+            watched.retain(|e| !e.same(&w));
+            // Unpushed work that reached the server needs no watching.
+            if w.clean || !w.sent {
+                watched.push(w);
+            }
+            save_watched(&marker, &watched);
         }
-        None => {
-            let input: ToolInput = serde_json::from_str(stdin).unwrap_or_default();
-            if !input
-                .tool_name
-                .is_some_and(|t| WORK_TOOLS.contains(&t.as_str()))
-            {
-                return;
-            }
+    }
+    if pushes.is_empty() {
+        let input: ToolInput = serde_json::from_str(stdin).unwrap_or_default();
+        if !input
+            .tool_name
+            .is_some_and(|t| WORK_TOOLS.contains(&t.as_str()))
+        {
+            return;
         }
     }
     // Oldest first, and each watch checked moves to the back: a pass cut off by the budget
     // leaves the next one to start where it stopped, so no watch starves.
     for _ in 0..watched.len() {
         let e = watched.remove(0);
-        if fresh.as_ref().is_some_and(|f| f.same(&e)) {
+        if fresh.iter().any(|f| f.same(&e)) {
             watched.push(e);
             continue;
         }

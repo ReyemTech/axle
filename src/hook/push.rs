@@ -50,25 +50,16 @@ impl Push {
 /// its script. A push that failed or never ran is still read: Claude Code runs PostToolUse
 /// only for a command that exited 0, and the report is the worktree's state, not the push's.
 pub fn push_dir(stdin: &str) -> Option<Push> {
-    let input: Value = serde_json::from_str(stdin).ok()?;
-    let command = match input.pointer("/tool_input/command")? {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => {
-            let argv: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-            match argv.as_slice() {
-                [_, flag, script] if flag.starts_with('-') && flag.ends_with('c') => {
-                    script.to_string()
-                }
-                // Already words: quote each so `segments` keeps them whole.
-                words => words
-                    .iter()
-                    .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            }
-        }
-        _ => return None,
+    pushes(stdin).into_iter().next()
+}
+
+/// Every `git push` the shell call ran, in order (`push_dir` is the first).
+pub fn pushes(stdin: &str) -> Vec<Push> {
+    let mut found = Vec::new();
+    let Some(command) = command_of(stdin) else {
+        return found;
     };
+    let input: Value = serde_json::from_str(stdin).unwrap_or(Value::Null);
     let mut dir = PathBuf::from(input.get("cwd").and_then(Value::as_str).unwrap_or(""));
     for words in segments(&command) {
         if words.first().map(String::as_str) == Some("cd") {
@@ -88,7 +79,10 @@ pub fn push_dir(stdin: &str) -> Option<Push> {
         let mut at = dir.clone();
         while let Some(w) = rest.next() {
             match w {
-                "-C" => at = at.join(rest.next()?),
+                "-C" => match rest.next() {
+                    Some(d) => at = at.join(d),
+                    None => break,
+                },
                 "-c" => {
                     rest.next();
                 }
@@ -116,14 +110,41 @@ pub fn push_dir(stdin: &str) -> Option<Push> {
                         .filter(|w| !w.starts_with('-'))
                         .map(|w| w.to_string())
                         .collect();
-                    return at.is_absolute().then_some(Push { dir: at, args });
+                    if at.is_absolute() {
+                        found.push(Push { dir: at, args });
+                    }
+                    break;
                 }
                 w if w.starts_with('-') => {}
                 _ => break,
             }
         }
     }
-    None
+    found
+}
+
+/// The shell command a PostToolUse payload ran: its `tool_input.command`, a string or a
+/// Codex argv (`["bash", "-lc", "<script>"]` reads its script).
+fn command_of(stdin: &str) -> Option<String> {
+    let input: Value = serde_json::from_str(stdin).ok()?;
+    Some(match input.pointer("/tool_input/command")? {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => {
+            let argv: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            match argv.as_slice() {
+                [_, flag, script] if flag.starts_with('-') && flag.ends_with('c') => {
+                    script.to_string()
+                }
+                // Already words: quote each so `segments` keeps them whole.
+                words => words
+                    .iter()
+                    .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// `command` as simple shell commands (split at `;`, `&`, `|` and newlines), each as its
@@ -373,6 +394,15 @@ mod tests {
         ] {
             assert!(!sends(no), "{no}");
         }
+    }
+
+    #[test]
+    fn every_push_in_one_command_is_found() {
+        let found = pushes(&post(
+            "git -C /w/a push origin feat/a && cd /w/b && git push && git push --tags",
+        ));
+        let dirs: Vec<PathBuf> = found.into_iter().map(|p| p.dir).collect();
+        assert_eq!(dirs, vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]);
     }
 
     #[test]
