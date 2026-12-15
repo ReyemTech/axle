@@ -1123,6 +1123,9 @@ pub trait Store: Send + Sync {
     -> StoreResult<()>;
     /// Appends one row to the wake log.
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()>;
+    /// Appends every row of `rows` to the wake log in one statement (none for an empty
+    /// batch), each as `insert_wake_attempt` would.
+    async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()>;
     /// The newest `sent` wake (kind `wake`) to `session`, if any: what a later outcome row
     /// for the same wake (claimed, expired, delivered, failed) takes its trigger from.
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>>;
@@ -1130,6 +1133,9 @@ pub trait Store: Send + Sync {
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>>;
     /// How many wake-log rows match `q`.
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32>;
+    /// The wake-cap counts of each of `q.sessions` (see [`WakeCapQuery`]) in one read; a
+    /// session with none of those rows is left out.
+    async fn wake_caps(&self, q: &WakeCapQuery) -> StoreResult<Vec<(SessionId, WakeCaps)>>;
     /// For each of `sessions` with rows `count_wake_attempts(q)` would count (its
     /// `session` set to that session; `q.session` is ignored), the newest row's time: one
     /// read for many sessions.
@@ -1297,6 +1303,9 @@ pub trait Store: Send + Sync {
     /// Records a wake deferred because its session was busy: inserts the `(session, task)`
     /// row, or replaces its trigger, sender and time. `true` when the row is new.
     async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool>;
+    /// `defer_wake` for every row of `rows` (distinct `(session, task)` keys), in one
+    /// transaction: whether each row is new, in order.
+    async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>>;
     /// Deferred wakes of `session` (every session's with `None`), oldest first, then by task.
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>>;
     /// Deletes the deferred wake of `session` about `task`; `false` when there was none.

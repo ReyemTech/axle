@@ -2,6 +2,8 @@
 //! may claim it (the first claim wins), and a peer's direct message wakes the recipient
 //! within the peer guards.
 
+use std::collections::HashMap;
+
 use time::OffsetDateTime;
 
 use crate::domain::{
@@ -13,7 +15,8 @@ use crate::store::{Claimant, PendingWake, StoreResult, eligible};
 use super::guards::{self, GuardError};
 use super::not_routed::{Exclusion, Judge};
 use super::{
-    Attempt, DEFERRED_BUSY, SteerResult, WakeService, held_origin, session_busy, survivor,
+    Attempt, DEFERRED_BUSY, SteerResult, WakeService, cap_hold_of, held_origin, session_busy,
+    survivor,
 };
 
 /// What [`WakeService::announce_new_task`] did: sessions woken now, and sessions given a
@@ -132,52 +135,97 @@ impl WakeService {
         for project in project_ids {
             sessions.extend(self.store.list_sessions(Some(project)).await?);
         }
+        sessions.retain(|(agent, session)| {
+            Some(session.id) != creator
+                && session.last_heartbeat_at >= live_since
+                && session.wake_channel != WakeChannel::None
+                && eligible(task, &extra, &claimant(agent, session))
+        });
+        let takes = self.take_new_work(task, &sessions, now).await?;
+        sessions = sessions
+            .into_iter()
+            .zip(takes)
+            .filter_map(|(s, takes)| takes.then_some(s))
+            .collect();
+        let ids: Vec<SessionId> = sessions.iter().map(|(_, s)| s.id).collect();
+        let caps = self.caps_of(&ids, None, now).await?;
+        // The pending wakes and the log rows are written together after the loop, one store
+        // call each; a reservation made before an error is still logged and woken.
         let mut out = Announced::default();
-        for (agent, session) in sessions {
-            if Some(session.id) == creator
-                || session.last_heartbeat_at < live_since
-                || session.wake_channel == WakeChannel::None
-                || !eligible(task, &extra, &claimant(&agent, &session))
-                || !self.takes_new_work(task, &agent, &session, now).await?
-            {
-                continue;
-            }
-            if session_busy(&session, now, live_since) {
-                self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
-                    .await?;
+        let mut deferred = Vec::new();
+        let mut attempts = Vec::new();
+        let mut woken = Vec::new();
+        let looped: StoreResult<()> = async {
+            for (_, session) in &sessions {
+                let why = if session_busy(session, now, live_since) {
+                    DEFERRED_BUSY
+                } else if session.turn_state != TurnState::Idle {
+                    continue;
+                } else if let Some(why) = cap_hold_of(caps.get(&session.id), false, trigger) {
+                    why
+                } else if !self
+                    .store
+                    .reserve_session(&self.reservation(session.id, None, now, false))
+                    .await?
+                {
+                    // It went busy (or was reserved) since it was read.
+                    DEFERRED_BUSY
+                } else {
+                    attempts.push(Attempt {
+                        trigger,
+                        task: Some(task.id),
+                        session: Some(session.id),
+                        from: None,
+                        outcome: WakeOutcome::Sent,
+                        detail: None,
+                        at: now,
+                    });
+                    woken.push(session.id);
+                    out.woken += 1;
+                    continue;
+                };
+                // A pending new-task wake (no history event: one per session would flood
+                // the task's history) and a `deferred` attempt with why.
+                deferred.push(PendingWake {
+                    session: session.id,
+                    task: Some(task.id),
+                    trigger,
+                    from: None,
+                    at: now,
+                });
+                attempts.push(Attempt {
+                    trigger,
+                    task: Some(task.id),
+                    session: Some(session.id),
+                    from: None,
+                    outcome: WakeOutcome::Deferred,
+                    detail: Some(why.into()),
+                    at: now,
+                });
                 out.deferred += 1;
-                continue;
             }
-            if session.turn_state != TurnState::Idle {
-                continue;
-            }
-            if let Some(why) = self.session_cap(session.id, trigger, now).await? {
-                self.defer_new_task(task, session.id, why, now).await?;
-                out.deferred += 1;
-                continue;
-            }
-            let reservation = self.reservation(session.id, None, now, false);
-            if !self.store.reserve_session(&reservation).await? {
-                // It went busy (or was reserved) since it was read.
-                self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
-                    .await?;
-                out.deferred += 1;
-                continue;
-            }
-            self.log(Attempt {
-                trigger,
-                task: Some(task.id),
-                session: Some(session.id),
-                from: None,
-                outcome: WakeOutcome::Sent,
-                detail: None,
-                at: now,
-            })
-            .await?;
-            self.request_wake(session.id, Some(task), trigger, false)
-                .await;
-            out.woken += 1;
+            Ok(())
         }
+        .await;
+        // A failed pending-wake write drops only the deferred rows' log: the sessions
+        // already reserved are still logged.
+        let deferred_written = if deferred.is_empty() {
+            Ok(())
+        } else {
+            self.store.defer_wakes(&deferred).await.map(drop)
+        };
+        if deferred_written.is_err() {
+            attempts.retain(|a| a.outcome == WakeOutcome::Sent);
+        }
+        // Reserved sessions are woken even when the log write fails: a reservation left
+        // without its wake would hold the session until it lapses.
+        let logged = self.log_all(attempts).await;
+        for session in woken {
+            self.request_wake(session, Some(task), trigger, false).await;
+        }
+        logged?;
+        looped?;
+        deferred_written?;
         if !out.reached() {
             let marks = self.routing_marks(task.id).await?;
             self.mark_not_routed(task, &extra, &judge, None, marks, now)
@@ -199,82 +247,89 @@ impl WakeService {
         session: &Session,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        use crate::domain::Billing;
-        use crate::service::autonomy::{Hold, limits};
-        let billing = self
-            .store
-            .session_billing(&[session.id])
-            .await?
-            .into_iter()
-            .next()
-            .map_or(Billing::Unknown, |(_, b)| b);
-        if billing == Billing::Api {
-            return Ok(true);
-        }
-        let rows = self.store.account_limits(Some(&agent.host)).await?;
-        let key = match self
-            .store
-            .session_accounts(&[session.id])
-            .await?
-            .into_iter()
-            .next()
-        {
-            Some((_, k)) => k,
-            None => {
-                // The only account of its harness seen on the machine, else none to judge.
-                let mut keys: Vec<_> = rows
-                    .iter()
-                    .filter(|l| l.key.harness == agent.harness)
-                    .map(|l| l.key.clone())
-                    .collect();
-                keys.sort();
-                keys.dedup();
-                match keys.as_slice() {
-                    [only] => only.clone(),
-                    _ => return Ok(true),
-                }
-            }
-        };
-        let mine: Vec<_> = rows.into_iter().filter(|l| l.key == key).collect();
-        let limit = crate::service::settings::effective(&*self.store, Some(task.project_id))
-            .await?
-            .autonomy()
-            .limit_percent;
-        let verdict = limits::subscription_gate(&mine, limit, now, self.clock.local_offset(now));
-        Ok(!matches!(
-            verdict,
-            limits::GateVerdict::Hold(Hold::Limit { .. })
-        ))
+        let one = [(agent.clone(), session.clone())];
+        Ok(self.take_new_work(task, &one, now).await?[0])
     }
 
-    /// Records a pending new-task wake of `session` (no history event: one per session
-    /// would flood the task's history) and a `deferred` attempt with `why`.
-    async fn defer_new_task(
+    /// [`Self::takes_new_work`] for each of `sessions`, in order, with one read of their
+    /// billing and of their accounts, and one of the account limits per host.
+    pub(super) async fn take_new_work(
         &self,
         task: &Task,
-        session: SessionId,
-        why: &str,
+        sessions: &[(Agent, Session)],
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
-        self.store
-            .defer_wake(&PendingWake {
-                session,
-                task: Some(task.id),
-                trigger: WakeTrigger::NewTask,
-                from: None,
-                at: now,
-            })
-            .await?;
-        self.log(Attempt {
-            trigger: WakeTrigger::NewTask,
-            task: Some(task.id),
-            session: Some(session),
-            from: None,
-            outcome: WakeOutcome::Deferred,
-            detail: Some(why.into()),
-            at: now,
-        })
-        .await
+    ) -> StoreResult<Vec<bool>> {
+        use crate::domain::Billing;
+        use crate::service::autonomy::{Hold, limits};
+        let mut out = vec![true; sessions.len()];
+        if sessions.is_empty() {
+            return Ok(out);
+        }
+        let ids: Vec<SessionId> = sessions.iter().map(|(_, s)| s.id).collect();
+        let billing: HashMap<_, _> = self
+            .store
+            .session_billing(&ids)
+            .await?
+            .into_iter()
+            .collect();
+        let judged: Vec<SessionId> = ids
+            .into_iter()
+            .filter(|id| billing.get(id) != Some(&Billing::Api))
+            .collect();
+        if judged.is_empty() {
+            return Ok(out);
+        }
+        let accounts: HashMap<_, _> = self
+            .store
+            .session_accounts(&judged)
+            .await?
+            .into_iter()
+            .collect();
+        let mut limits_by_host = HashMap::new();
+        let mut limit = None;
+        for (i, (agent, session)) in sessions.iter().enumerate() {
+            if !judged.contains(&session.id) {
+                continue;
+            }
+            if !limits_by_host.contains_key(&agent.host) {
+                let rows = self.store.account_limits(Some(&agent.host)).await?;
+                limits_by_host.insert(agent.host.clone(), rows);
+            }
+            let rows = &limits_by_host[&agent.host];
+            let key = match accounts.get(&session.id) {
+                Some(k) => k.clone(),
+                None => {
+                    // The only account of its harness seen on the machine, else none to judge.
+                    let mut keys: Vec<_> = rows
+                        .iter()
+                        .filter(|l| l.key.harness == agent.harness)
+                        .map(|l| l.key.clone())
+                        .collect();
+                    keys.sort();
+                    keys.dedup();
+                    match keys.as_slice() {
+                        [only] => only.clone(),
+                        _ => continue,
+                    }
+                }
+            };
+            let mine: Vec<_> = rows.iter().filter(|l| l.key == key).cloned().collect();
+            let limit = match limit {
+                Some(l) => l,
+                None => {
+                    let l =
+                        crate::service::settings::effective(&*self.store, Some(task.project_id))
+                            .await?
+                            .autonomy()
+                            .limit_percent;
+                    *limit.insert(l)
+                }
+            };
+            let verdict =
+                limits::subscription_gate(&mine, limit, now, self.clock.local_offset(now));
+            out[i] = !matches!(verdict, limits::GateVerdict::Hold(Hold::Limit { .. }));
+        }
+        Ok(out)
     }
 
     /// A peer's direct message (`send_message` to an agent or one of its sessions): wakes

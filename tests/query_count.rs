@@ -992,3 +992,133 @@ async fn warm_requests_make_no_autonomy_calls() {
         assert!(extra.is_empty(), "{route}: autonomy calls: {extra:?}");
     }
 }
+
+/// What one wake-routing call cost: store calls and pool checkouts on its own task, and its
+/// calls by method.
+async fn tallied<F: std::future::Future<Output = ()>>(
+    run: F,
+) -> (u64, u64, BTreeMap<&'static str, u64>) {
+    let tally = Arc::new(axle::store::metered::StoreTally::default());
+    axle::store::metered::StoreTally::scope(tally.clone(), run).await;
+    let by_method = tally
+        .top(usize::MAX)
+        .into_iter()
+        .map(|m| (m.method, m.calls))
+        .collect();
+    (tally.calls(), tally.acquires(), by_method)
+}
+
+/// Wake routing's store calls: a turn going idle with 3 queued tasks to place, then a new
+/// task announced to a project with 10 live, wakeable sessions (2 idle, 8 busy or reserved).
+/// Both made one or more calls per session or candidate (a wake-log row, a pending wake,
+/// cap counts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_routing_calls() {
+    use axle::domain::{TurnState, WakeChannel};
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(axle::clock::TestClock::new(T0));
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_UI_AUTH" => Some("none".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, clock.clone(), config);
+    let (token, _) = state.auth.create("mac").await.unwrap();
+    let resolve = |i: usize| {
+        let state = state.clone();
+        async move {
+            IdentityService::resolve(
+                &*state.store,
+                &*state.clock,
+                IdentityInput {
+                    project_key: Some("github.com/acme/wake".into()),
+                    folder: None,
+                    host: format!("host{}", i % 3),
+                    harness: "claude-code".into(),
+                    session: SessionId::new(),
+                    token,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let first = resolve(0).await;
+    let project = first.agent.project_id.unwrap();
+    let new = |title: &str| NewTask {
+        project_id: project,
+        title: title.into(),
+        body: "body".into(),
+        ..NewTask::default()
+    };
+    // Three sanctioned tasks created while no session is live: they queue.
+    for i in 0..3 {
+        state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    start_now: true,
+                    ..new(&format!("queued {i}"))
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut sessions = vec![first];
+    for i in 1..10 {
+        sessions.push(resolve(i).await);
+    }
+    for (i, r) in sessions.iter().enumerate() {
+        let idle = i % 2 == 0;
+        state
+            .store
+            .report_turn(
+                r.session.id,
+                Some(if idle {
+                    TurnState::Idle
+                } else {
+                    TurnState::Busy
+                }),
+                Some(WakeChannel::ClaudeSocket),
+                T0 - time::Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        state.store.touch_heartbeat(r.session.id, T0).await.unwrap();
+    }
+    let (turn_calls, turn_acq, turn_by) = tallied(async {
+        state
+            .wake
+            .on_turn(sessions[1].session.id, TurnState::Idle)
+            .await
+            .unwrap();
+    })
+    .await;
+    let (create_calls, create_acq, create_by) = tallied(async {
+        state
+            .tasks
+            .create(Caller::Human, new("announced"))
+            .await
+            .unwrap();
+    })
+    .await;
+    println!("WAKE idle turn: {turn_calls} calls, {turn_acq} checkouts: {turn_by:?}");
+    println!("WAKE task_create: {create_calls} calls, {create_acq} checkouts: {create_by:?}");
+    // Before batching: 53 calls for the turn (6 cap counts per route) and 56 for the
+    // create (a billing, an account and a wake-log row per session, a pending wake per
+    // deferred one).
+    assert!(
+        turn_calls <= 38,
+        "idle turn: {turn_calls} calls: {turn_by:?}"
+    );
+    assert!(
+        create_calls <= 19,
+        "task_create: {create_calls} calls: {create_by:?}"
+    );
+    for per_session in ["defer_wake", "insert_wake_attempt", "count_wake_attempts"] {
+        assert_eq!(create_by.get(per_session), None, "{per_session}");
+    }
+    assert_eq!(turn_by.get("count_wake_attempts"), None);
+}
