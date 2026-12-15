@@ -815,6 +815,7 @@ pub(crate) mod tests {
             repliers: Vec::new(),
             resolved: true,
             outdated: false,
+            side: None,
             path: None,
             line: None,
             first: Some(comment(

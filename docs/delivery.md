@@ -798,7 +798,8 @@ the engine finishes work its agent left `claimed`:
   review request still unanswered on the head keeps it pending; Axle's own request for an
   earlier head, which its attribution line names, does not, unless that head had the same
   patch and was not reviewed since); no reviewer's latest
-  decision is a change request; every review thread is resolved, outdated ones included;
+  decision is a change request; every review thread is resolved, outdated ones included,
+  except a [re-raised](#review-rounds-and-findings) one;
   the PR is open, not a draft and not conflicting; and the PR has not stopped at the
   review cap.
   The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
@@ -817,7 +818,8 @@ the engine finishes work its agent left `claimed`:
   #12"). A thread that was already open counts once GitHub was read after the
   completion, so a thread resolved just before completing does not send the task back on
   a stale read. A PR with more review threads than Axle reads does not go back for that
-  alone, only for an unresolved thread among those read (auto-complete still refuses it). The note names each thread (`path:line` and its
+  alone, only for an unresolved thread among those read (auto-complete still refuses it). A
+  re-raised thread does not send it back. The note names each thread (`path:line` and its
   link, up to 10). It happens once per completion, head and set of open threads, so
   passes over the same state do not send it back twice; completing the task again while
   threads are still open sends it back again, so a task never sits in `delivering` (or
@@ -888,7 +890,10 @@ effect while requests are off; its saved value is retained for when requests are
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
   post GitHub refuses gives the claim back for a later pass. The comment carries Axle's
   attribution line (`_Requested by Axle on behalf
-  of <owner>, round N of M, head <short sha>_`) and the hidden marker
+  of <owner>, round N of M, head <short sha>_`), after round 1 a line asking for an
+  incremental round ("Review only the changes since your last reviewed head. Skip nits and
+  pre-existing issues, and do not reopen resolved threads."), whatever
+  `review.request_message` says, and the hidden marker
   `<!-- axl:review-request -->`; Axle recognises its own requests, and counts them, by the
   marker, so the message can say anything. A comment starting with the message's first line,
   or with the old `@codex review`, is a request too. It is posted with the write credential,
@@ -959,6 +964,28 @@ effect while requests are off; its saved value is retained for when requests are
   missing from a partial read is never settled for that. The task
   page lists the open findings as **Blocking**
   (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
+- **Re-raised.** An unresolved review thread is re-raised when a resolved thread its first
+  comment's author opened earlier, with the same finding title (its first line, badge and
+  markup left out), sits on the same file, diff side and line, neither thread is outdated,
+  and Axle recorded the earlier thread as resolved before the new one was opened. GitHub
+  marks a thread outdated once the lines under it change, so the lines are unchanged since
+  that finding was raised. GitHub gives no time a thread was resolved: when the engine
+  posts a review request, it writes an engine mark naming the round, the head and the
+  threads resolved (and not outdated) in the read it decided on, and a mark from between
+  the two threads that names the earlier one is the proof. A request comment is not: anyone
+  can copy one, and a request alone does not show the earlier thread was resolved (it may
+  have been outdated then and current again since). A request posted before Axle kept these
+  marks proves nothing either. A re-raised thread does not block on its own: auto-complete
+  and auto-merge count it as settled, and it does not send a delivering task back to
+  `claimed`. It is still listed, marked "re-raised": in the findings note to the agent, in
+  the "not clean" reason ("1 unresolved review thread(s) (and 1 re-raised)"), and on the
+  task page, under **Not blocking** whatever its severity. The findings note tells the agent
+  to reply why and resolve it. A re-raised thread still holds the next review request until
+  it is resolved, as every open thread does. Anything else blocks as usual: another finding
+  on the same line, the same one worded differently, or no record of Axle's that the
+  earlier thread was resolved in between (a request you posted yourself, even a copy of
+  Axle's, records nothing).
+  Axle reads only a thread's end line, so a multi-line thread matches on its last line.
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
   subtasks is the agents' rule.
 

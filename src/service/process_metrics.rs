@@ -39,6 +39,9 @@ pub struct ProcessMetricsReport {
     pub snapshot_at: String,
     pub stages: Vec<ProcessStageMetrics>,
     pub review_rounds: Vec<ProcessReviewRounds>,
+    /// The 95th percentile (nearest rank) of `review_rounds`' per-PR counts; `None` when no
+    /// PR has a round in the period.
+    pub review_rounds_p95: Option<i64>,
     pub ci_causes: Vec<ProcessCiCause>,
     pub flakes: ProcessFlakes,
     /// Fraction of observed failure episodes that passed on the same head.
@@ -46,6 +49,18 @@ pub struct ProcessMetricsReport {
     pub stalled_tasks: Vec<ProcessStalledTask>,
     pub refused_wakes: i64,
     pub delivery: DeliveryHealth,
+}
+
+/// The 95th percentile of `values` by nearest rank (the smallest value at or above 95% of
+/// them); `None` for no values.
+pub fn p95(values: impl IntoIterator<Item = i64>) -> Option<i64> {
+    let mut v: Vec<i64> = values.into_iter().collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let rank = (v.len() * 95).div_ceil(100);
+    Some(v[rank.max(1) - 1])
 }
 
 /// Weeks the follow-up strip shows.
@@ -372,6 +387,7 @@ pub async fn report(
         window_start: timestamp(since),
         snapshot_at: timestamp(now),
         stages: metrics.stages,
+        review_rounds_p95: p95(metrics.review_rounds.iter().map(|r| r.rounds)),
         review_rounds: metrics.review_rounds,
         ci_causes: metrics.ci_causes,
         flakes: metrics.flakes,
@@ -387,7 +403,7 @@ pub async fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::nearest_rank;
+    use super::{nearest_rank, p95};
 
     #[test]
     fn nearest_rank_percentiles() {
@@ -398,5 +414,15 @@ mod tests {
         assert_eq!(nearest_rank(&ten, 0.9), Some(9));
         assert_eq!(nearest_rank(&[1, 2, 3], 0.5), Some(2));
         assert_eq!(nearest_rank(&[1, 2, 3], 0.9), Some(3));
+    }
+
+    #[test]
+    fn p95_is_the_nearest_rank() {
+        assert_eq!(p95([]), None);
+        assert_eq!(p95([3]), Some(3));
+        // 20 PRs: the 19th smallest.
+        let twenty: Vec<i64> = (1..=20).collect();
+        assert_eq!(p95(twenty), Some(19));
+        assert_eq!(p95([1, 1, 1, 5]), Some(5));
     }
 }

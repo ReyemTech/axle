@@ -17,7 +17,7 @@ pub(crate) const MAX_THREAD_PAGES: u32 = 10;
 macro_rules! thread_page {
     () => {
         concat!(
-    "totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line ",
+    "totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line diffSide ",
     "comments(first: 1) { nodes { id databaseId author { __typename login } body createdAt url } } ",
     "repliers: comments(first: 20) { nodes { author { login } } } ",
     "latest: comments(last: 1) { nodes { id databaseId author { __typename login } body createdAt url } } } "
@@ -552,6 +552,9 @@ pub(crate) struct GqlThread {
     pub is_outdated: bool,
     pub path: Option<String>,
     pub line: Option<i64>,
+    /// `LEFT` or `RIGHT`.
+    #[serde(default)]
+    pub diff_side: Option<String>,
     #[serde(default)]
     pub comments: Conn<GqlComment>,
     #[serde(default)]

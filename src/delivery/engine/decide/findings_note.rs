@@ -20,12 +20,22 @@ pub struct Item {
     pub body: Option<String>,
     /// When it was left.
     pub at: Option<time::OffsetDateTime>,
+    /// A thread that raises a resolved thread's finding again on unchanged lines
+    /// (`Threads::re_raised`): listed, but it does not block on its own.
+    pub re_raised: bool,
 }
 
 /// The open review feedback on `s`: unresolved threads still on the diff that the PR's
 /// author did not open, then change requests on the head by anyone but the author that the
 /// same reviewer has not since answered with an approval or change request on the head.
+/// No thread is marked re-raised: that needs the PR's engine marks (`items_with`).
 pub fn items(s: &PrSnapshot) -> Vec<Item> {
+    items_with(s, &[])
+}
+
+/// `items`, marking the threads that are re-raised (`PrSnapshot::re_raised`) by the PR's
+/// engine `marks`.
+pub fn items_with(s: &PrSnapshot, marks: &[crate::store::EngineMark]) -> Vec<Item> {
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let not_author = |login: &str| Some(login) != author;
     let mut out: Vec<Item> = s
@@ -53,6 +63,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 }),
                 body: Some(c.body.clone()),
                 at: Some(c.created_at),
+                re_raised: s.re_raised(t, marks),
             })
         })
         .collect();
@@ -95,6 +106,7 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                 place: None,
                 body: None,
                 at: r.submitted_at,
+                re_raised: false,
             }),
     );
     out
@@ -203,6 +215,7 @@ mod tests {
             repliers: Vec::new(),
             resolved,
             outdated,
+            side: Some("RIGHT".into()),
             path: Some("src/a.rs".into()),
             line: Some(1),
             first: Some(comment(
@@ -244,6 +257,54 @@ mod tests {
             a.reason,
             "open review feedback on PR #7: 1 open thread(s), 0 change request(s)"
         );
+    }
+
+    #[test]
+    fn findings_note_marks_a_re_raised_thread() {
+        let mut s = snapshot("aaaaaaaa1");
+        let mut again = thread("t2", "rev", false, false);
+        if let Some(c) = again.first.as_mut() {
+            c.created_at = datetime!(2026-12-09 11:00 UTC);
+        }
+        s.threads.items = vec![thread("t1", "rev", true, false), again];
+        // Not re-raised until Axle's record shows the earlier thread was settled first.
+        assert!(!items(&s)[0].re_raised);
+        let asked = |round| {
+            comment(
+                "c1",
+                person("axle-app[bot]", true),
+                &crate::service::delivery::review_rounds::request_body(
+                    "@codex review",
+                    "mario",
+                    round,
+                    5,
+                    "aaaaaaaa1",
+                    None,
+                ),
+                datetime!(2026-12-09 10:30 UTC),
+            )
+        };
+        use crate::delivery::engine::model::posted_mark;
+        s.conversation.comments.push(asked(2));
+        // A request comment the engine has no record of posting (a copy) proves nothing.
+        assert!(!items_with(&s, &[])[0].re_raised);
+        // Nor does a record whose read did not have t1 resolved.
+        let marks = vec![posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:30 UTC),
+            &[],
+        )];
+        assert!(!items_with(&s, &marks)[0].re_raised);
+        let marks = vec![posted_mark(
+            "aaaaaaaa1",
+            datetime!(2026-12-09 10:30 UTC),
+            &["t1"],
+        )];
+        // `items` reads no marks, so it marks nothing re-raised.
+        assert!(!items(&s)[0].re_raised);
+        let found = items_with(&s, &marks);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].re_raised);
     }
 
     #[test]
