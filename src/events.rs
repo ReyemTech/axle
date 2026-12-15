@@ -326,6 +326,9 @@ pub struct EventBus {
     /// reader that noted it before reading knows its read is current while it is unchanged
     /// (`published`).
     published: Arc<std::sync::atomic::AtomicU64>,
+    /// Changes after each event is durable and before broadcast. In-process subscribers such
+    /// as the UI use this as a generation for fragments shared by requests.
+    generation: Arc<std::sync::atomic::AtomicU64>,
     /// Publishes under way: counted before the event's time is read, until it is broadcast
     /// (or failed). See [`EventBus::settled`].
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -373,6 +376,7 @@ impl EventBus {
         let (ready_tx, relay_ready) = watch::channel(false);
         let origin = uuid::Uuid::now_v7();
         let published: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        let generation: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(relay_outbox(
                 store.clone(),
@@ -380,6 +384,7 @@ impl EventBus {
                 origin,
                 ready_tx,
                 published.clone(),
+                generation.clone(),
                 metrics,
             ));
         } else {
@@ -390,6 +395,7 @@ impl EventBus {
             clock,
             tx,
             published,
+            generation,
             in_flight: Arc::default(),
             local_tx,
             origin,
@@ -423,6 +429,11 @@ impl EventBus {
         self.published.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The in-process generation of durable events, advanced before broadcasting each event.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Wait until the relay has taken its initial scoped cursor, so events published after
     /// startup cannot be mistaken for the outbox's pre-existing backlog.
     pub async fn wait_relay_ready(&self) {
@@ -452,6 +463,10 @@ impl EventBus {
             .insert_outbox(event.name(), event.project_id(), &payload, self.clock.now())
             .await?;
         self.published
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The row is durable now. Advance before waking subscribers so a handler triggered
+        // by this broadcast cannot observe the prior generation and reuse stale markup.
+        self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.tx.send(event.clone());
         let _ = self.local_tx.send(event);
@@ -524,6 +539,7 @@ async fn relay_outbox(
     origin: uuid::Uuid,
     ready: watch::Sender<bool>,
     published: Arc<std::sync::atomic::AtomicU64>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     metrics: Option<Arc<crate::metrics::Metrics>>,
 ) {
     use crate::metrics::TickLoop::OutboxRelay;
@@ -575,6 +591,7 @@ async fn relay_outbox(
         if announce_lag && listener.is_some() {
             if let Some(sender) = tx.upgrade() {
                 published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = sender.send(Event::Lagged { dropped: 0 });
             }
             announce_lag = false;
@@ -601,7 +618,16 @@ async fn relay_outbox(
             }
             let polled = {
                 let _timer = metrics.as_ref().map(|m| m.tick_timer(OutboxRelay));
-                poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await
+                poll_outbox(
+                    &*store,
+                    &tx,
+                    &origin,
+                    &published,
+                    &generation,
+                    &mut cursor,
+                    &mut seen,
+                )
+                .await
             };
             match polled {
                 // A full batch may leave a backlog that no NOTIFY will announce again
@@ -646,6 +672,7 @@ async fn poll_outbox(
     tx: &broadcast::WeakSender<Event>,
     origin: &str,
     published: &std::sync::atomic::AtomicU64,
+    generation: &std::sync::atomic::AtomicU64,
     cursor: &mut Option<i64>,
     seen: &mut HashSet<i64>,
 ) -> StoreResult<bool> {
@@ -669,6 +696,7 @@ async fn poll_outbox(
             Ok(event) => {
                 if let Some(sender) = tx.upgrade() {
                     published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = sender.send(event);
                 } else {
                     return Ok(false);

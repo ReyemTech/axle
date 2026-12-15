@@ -4,6 +4,82 @@
 use super::*;
 
 #[tokio::test]
+async fn board_fragment_cache_uses_event_generation_and_session_csrf() {
+    let app = app().await;
+    let first_cookie = app.login().await;
+    let second_cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let done = app.task(&infra, "cached done task", None).await;
+    app.complete(&infra, done.id).await;
+
+    let first = app.get("/ui/board/columns", Some(&first_cookie)).await;
+    let second = app.get("/ui/board/columns", Some(&second_cookie)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(second.status, StatusCode::OK);
+    assert!(first.body.contains("cached done task"));
+    let csrf = |page: &Page| page.attrs("input[name=csrf]", "value");
+    let first_tokens = csrf(&first);
+    let second_tokens = csrf(&second);
+    assert!(!first_tokens.is_empty());
+    assert_eq!(first_tokens.len(), second_tokens.len());
+    assert_ne!(first_tokens[0], second_tokens[0]);
+    assert!(!first.body.contains("__AXL_BOARD_CSRF_PLACEHOLDER__"));
+
+    // A committed task event changes the generation and forces a fresh shared rendering.
+    app.task(&infra, "visible after event", None).await;
+    let refreshed = app.get("/ui/board/columns", Some(&first_cookie)).await;
+    assert!(refreshed.body.contains("visible after event"));
+}
+
+#[tokio::test]
+async fn board_fragment_cache_keys_density_and_expanded_columns() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.task(&infra, "density card", None).await;
+
+    let detailed = app
+        .get("/ui/board/columns?expand=open", Some(&cookie))
+        .await;
+    let compact_set = app
+        .get("/ui/board/density?set=compact", Some(&cookie))
+        .await;
+    let compact_cookie = format!(
+        "{cookie}; {}",
+        cookie_pair(&compact_set.set_cookie.unwrap())
+    );
+    let compact = app
+        .get("/ui/board/columns?expand=open", Some(&compact_cookie))
+        .await;
+    let collapsed = app.get("/ui/board/columns", Some(&cookie)).await;
+
+    assert!(!detailed.body.contains("data-density=\"compact\""));
+    assert!(compact.body.contains("data-density=\"compact\""));
+    assert!(detailed.body.contains("data-expanded"));
+    assert!(!collapsed.body.contains("data-expanded"));
+}
+
+#[tokio::test]
+async fn board_fragment_cache_refreshes_time_dependent_cards_without_events() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "countdown", None).await;
+    app.claim(&infra, task.id).await;
+
+    let first = app.get("/ui/board/columns", Some(&cookie)).await;
+    let first_left: i64 = first.attrs(".lease-meter", "data-lease-left")[0]
+        .parse()
+        .unwrap();
+    app.clock.advance(time::Duration::seconds(31));
+    let refreshed = app.get("/ui/board/columns", Some(&cookie)).await;
+    let refreshed_left: i64 = refreshed.attrs(".lease-meter", "data-lease-left")[0]
+        .parse()
+        .unwrap();
+    assert_eq!(first_left - refreshed_left, 31);
+}
+
+#[tokio::test]
 async fn board_columns_and_progress() {
     let app = app().await;
     let cookie = app.login().await;

@@ -41,6 +41,7 @@ pub mod transport;
 pub mod usage;
 pub mod views;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
@@ -80,6 +81,505 @@ const IDENTITY_MAX: usize = 256;
 const LIVE_SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 /// Largest form body a UI POST may send.
 const FORM_LIMIT: usize = 256 * 1024;
+/// Maximum number of rendered Board fragments retained by one server.
+const BOARD_FRAGMENT_CACHE_CAP: usize = 128;
+/// Leave one render slot for misses serialized through the overflow gate.
+const MAX_ACTIVE_BOARD_RENDERS: usize = BOARD_FRAGMENT_CACHE_CAP - 1;
+
+/// The rendered Board fragment's inputs, excluding the viewer-specific CSRF token.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct BoardFragmentKey {
+    pub generation: u64,
+    /// Lease countdowns and auto-ack windows need to advance during periodic refreshes.
+    pub time_bucket: i64,
+    pub project: Option<String>,
+    pub priority: Option<String>,
+    pub expanded_all: bool,
+    pub expanded: String,
+    pub compact: bool,
+    /// Preserve links for an explicitly selected All projects scope.
+    pub all_projects: bool,
+}
+
+/// Bounded in-memory cache for shared Board markup. Per-key async gates coalesce misses;
+/// cached strings contain a CSRF placeholder that the request replaces before responding.
+pub(super) struct BoardFragmentCache {
+    entries: tokio::sync::Mutex<HashMap<BoardFragmentKey, String>>,
+    flight_registry: std::sync::Mutex<BoardFlightRegistry>,
+    /// Serializes misses that cannot register a per-key flight because the map is full.
+    overflow_render: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct BoardFlightRegistry {
+    flights: HashMap<BoardFragmentKey, std::sync::Arc<BoardRenderFlight>>,
+    overflow_users: usize,
+}
+
+struct BoardRenderFlight {
+    gate: tokio::sync::Mutex<()>,
+    users: std::sync::atomic::AtomicUsize,
+}
+
+enum BoardRenderPermit<'a> {
+    Keyed(BoardRenderFlightGuard<'a>),
+    Overflow { _guard: BoardOverflowGuard<'a> },
+}
+
+struct BoardRenderFlightGuard<'a> {
+    cache: &'a BoardFragmentCache,
+    key: BoardFragmentKey,
+    flight: std::sync::Arc<BoardRenderFlight>,
+}
+
+struct BoardOverflowGuard<'a> {
+    cache: &'a BoardFragmentCache,
+}
+
+impl Drop for BoardOverflowGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self
+            .cache
+            .flight_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.overflow_users -= 1;
+    }
+}
+
+impl Drop for BoardRenderFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self
+            .cache
+            .flight_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = self
+            .flight
+            .users
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if previous == 1
+            && registry
+                .flights
+                .get(&self.key)
+                .is_some_and(|active| std::sync::Arc::ptr_eq(active, &self.flight))
+        {
+            registry.flights.remove(&self.key);
+        }
+    }
+}
+
+impl Default for BoardFragmentCache {
+    fn default() -> Self {
+        Self {
+            entries: tokio::sync::Mutex::new(HashMap::new()),
+            flight_registry: std::sync::Mutex::new(BoardFlightRegistry::default()),
+            overflow_render: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl BoardFragmentCache {
+    pub async fn get_or_render<E, F, Fut>(
+        &self,
+        key: BoardFragmentKey,
+        render: F,
+    ) -> Result<String, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, E>>,
+    {
+        if let Some(hit) = self.entries.lock().await.get(&key).cloned() {
+            return Ok(hit);
+        }
+
+        // Each key has its own gate, so identical misses share work without serializing
+        // unrelated renders. The active-user count keeps a gate registered until all queued
+        // callers have released it, including when a render fails or a future is cancelled.
+        let _permit = self.join_flight(&key);
+        let _gate = match &_permit {
+            BoardRenderPermit::Keyed(flight) => flight.flight.gate.lock().await,
+            BoardRenderPermit::Overflow { .. } => self.overflow_render.lock().await,
+        };
+        if let Some(hit) = self.entries.lock().await.get(&key).cloned() {
+            return Ok(hit);
+        }
+        let rendered = render().await?;
+        let mut entries = self.entries.lock().await;
+        entries.retain(|cached, _| {
+            cached.generation == key.generation && cached.time_bucket == key.time_bucket
+        });
+        if entries.len() >= BOARD_FRAGMENT_CACHE_CAP
+            && let Some(oldest) = entries.keys().next().cloned()
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(key.clone(), rendered.clone());
+        Ok(rendered)
+    }
+
+    fn join_flight(&self, key: &BoardFragmentKey) -> BoardRenderPermit<'_> {
+        let mut registry = self
+            .flight_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flight) = registry.flights.get(key).cloned() {
+            flight
+                .users
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return BoardRenderPermit::Keyed(BoardRenderFlightGuard {
+                cache: self,
+                key: key.clone(),
+                flight,
+            });
+        }
+        // Once overflow is queued, do not admit new keyed flights. Otherwise a slot released
+        // while an overflow render holds its gate could let the same key bypass that gate.
+        if registry.overflow_users > 0 {
+            registry.overflow_users += 1;
+            return BoardRenderPermit::Overflow {
+                _guard: BoardOverflowGuard { cache: self },
+            };
+        }
+        if registry.flights.len() >= MAX_ACTIVE_BOARD_RENDERS {
+            registry.overflow_users += 1;
+            return BoardRenderPermit::Overflow {
+                _guard: BoardOverflowGuard { cache: self },
+            };
+        }
+        let flight = std::sync::Arc::new(BoardRenderFlight {
+            gate: tokio::sync::Mutex::new(()),
+            users: std::sync::atomic::AtomicUsize::new(0),
+        });
+        registry.flights.insert(key.clone(), flight.clone());
+        flight
+            .users
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BoardRenderPermit::Keyed(BoardRenderFlightGuard {
+            cache: self,
+            key: key.clone(),
+            flight,
+        })
+    }
+}
+
+#[cfg(test)]
+mod board_fragment_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn key(generation: u64, project: Option<&str>) -> BoardFragmentKey {
+        BoardFragmentKey {
+            generation,
+            time_bucket: 0,
+            project: project.map(str::to_owned),
+            priority: None,
+            expanded_all: false,
+            expanded: String::new(),
+            compact: false,
+            all_projects: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn same_key_concurrent_misses_render_once() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            requests.push(tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, None), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        Ok::<_, ()>("columns".to_string())
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for request in requests {
+            assert_eq!(request.await.unwrap(), "columns");
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn different_keys_render_concurrently() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut requests = Vec::new();
+        for project in ["one", "two"] {
+            let cache = cache.clone();
+            let barrier = barrier.clone();
+            requests.push(tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, Some(project)), || async move {
+                        barrier.wait().await;
+                        Ok::<_, ()>(project.to_string())
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for request in requests {
+            request.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_miss_is_retried_by_waiting_caller() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let first = {
+            let cache = cache.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, None), || async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Err::<String, _>("first render failed")
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        let retry = {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, None), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, &str>("recovered".to_string())
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        release.notify_one();
+        assert_eq!(first.await.unwrap(), Err("first render failed"));
+        assert_eq!(retry.await.unwrap().unwrap(), "recovered");
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert!(cache.flight_registry.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_flight_map_is_bounded() {
+        let cache = BoardFragmentCache::default();
+        let mut active = Vec::new();
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
+        }
+        assert!(matches!(
+            cache.join_flight(&key(1, Some("overflow"))),
+            BoardRenderPermit::Overflow { .. }
+        ));
+        drop(active);
+        let registry = cache.flight_registry.lock().unwrap();
+        assert!(registry.flights.is_empty());
+        assert_eq!(registry.overflow_users, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_overflow_misses_render_once() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let mut active = Vec::new();
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
+        }
+
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            let start = start.clone();
+            requests.push(tokio::spawn(async move {
+                start.wait().await;
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        Ok::<_, ()>("columns".to_string())
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for request in requests {
+            assert_eq!(request.await.unwrap(), "columns");
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.flight_registry.lock().unwrap().flights.len(),
+            MAX_ACTIVE_BOARD_RENDERS
+        );
+        drop(active);
+        assert!(cache.flight_registry.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn overflow_render_prevents_new_keyed_flights_until_waiters_finish() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let mut active = Vec::new();
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
+        }
+
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let first = {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok::<_, ()>("columns".to_string())
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        started.notified().await;
+
+        // A keyed flight finishes while the overflow render owns the shared gate.
+        drop(active.pop().unwrap());
+        let second = {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, ()>("wrong second render".to_string())
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        for _ in 0..100 {
+            if cache.flight_registry.lock().unwrap().overflow_users == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cache.flight_registry.lock().unwrap().overflow_users, 2);
+        assert!(matches!(
+            cache.join_flight(&key(1, Some("another-key"))),
+            BoardRenderPermit::Overflow { .. }
+        ));
+        release.notify_one();
+
+        assert_eq!(first.await.unwrap(), "columns");
+        assert_eq!(second.await.unwrap(), "columns");
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        drop(active);
+        let registry = cache.flight_registry.lock().unwrap();
+        assert!(registry.flights.is_empty());
+        assert_eq!(registry.overflow_users, 0);
+    }
+
+    #[test]
+    fn every_view_input_is_part_of_the_key() {
+        let base = key(1, None);
+        let mut variants = Vec::new();
+        let mut value = base.clone();
+        value.priority = Some("high".into());
+        variants.push(value);
+        let mut value = base.clone();
+        value.expanded_all = true;
+        variants.push(value);
+        let mut value = base.clone();
+        value.expanded = "open".into();
+        variants.push(value);
+        let mut value = base.clone();
+        value.compact = true;
+        variants.push(value);
+        let mut value = base.clone();
+        value.all_projects = true;
+        variants.push(value);
+        let mut value = base.clone();
+        value.project = Some("project".into());
+        variants.push(value);
+        let mut value = base.clone();
+        value.generation += 1;
+        variants.push(value);
+        let mut value = base.clone();
+        value.time_bucket += 1;
+        variants.push(value);
+        assert!(variants.into_iter().all(|variant| variant != base));
+
+        let all_open = BoardFragmentKey {
+            expanded_all: true,
+            expanded: "open".into(),
+            ..base.clone()
+        };
+        let all_delivering = BoardFragmentKey {
+            expanded_all: true,
+            expanded: "delivering".into(),
+            ..base
+        };
+        assert_ne!(all_open, all_delivering);
+    }
+
+    #[tokio::test]
+    async fn generation_and_project_are_distinct_keys_and_storage_is_bounded() {
+        let cache = BoardFragmentCache::default();
+        for (generation, project) in [(1, None), (2, None), (2, Some("project"))] {
+            cache
+                .get_or_render(key(generation, project), || async {
+                    Ok::<_, ()>("columns".to_string())
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            cache.entries.lock().await.len(),
+            2,
+            "old generations pruned"
+        );
+
+        cache
+            .get_or_render(
+                BoardFragmentKey {
+                    time_bucket: 1,
+                    ..key(2, None)
+                },
+                || async { Ok::<_, ()>("columns".to_string()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.entries.lock().await.len(),
+            1,
+            "old time buckets pruned"
+        );
+
+        for index in 0..BOARD_FRAGMENT_CACHE_CAP + 8 {
+            cache
+                .get_or_render(key(3, Some(&index.to_string())), || async {
+                    Ok::<_, ()>("columns".to_string())
+                })
+                .await
+                .unwrap();
+        }
+        assert!(cache.entries.lock().await.len() <= BOARD_FRAGMENT_CACHE_CAP);
+    }
+}
 
 /// The UI's cookie names, the login rate limit and the top bar's shared counts. Sessions
 /// themselves live in the database (`Store::ui_session`), so every replica knows them.
@@ -97,6 +597,8 @@ pub struct UiState {
     pub(crate) scope_cookie: String,
     /// The top bar's counts, computed once per burst of events for every open tab.
     pub pulse: transport::PulseHub,
+    /// Server-wide Board fragment cache, shared across tabs and sessions.
+    pub(super) board_fragments: BoardFragmentCache,
 }
 
 /// The signed-in request's session, for handlers (the CSRF token goes into every page).
@@ -135,6 +637,7 @@ impl UiState {
             scope_cookie: format!("{cookie}_scope"),
             cookie,
             pulse: transport::PulseHub::default(),
+            board_fragments: BoardFragmentCache::default(),
         }
     }
 
