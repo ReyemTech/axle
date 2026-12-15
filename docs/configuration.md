@@ -476,9 +476,10 @@ client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
 
 The schema is migrated on every start, so `axl migrate` is only needed to migrate without
 starting the server (the Helm chart's `migrate` init container runs it on Postgres). Both
-print each pending migration as it starts and how long it took. On Postgres one migrator runs
-at a time: another one logs `axl: waiting for another migrator…` and tries again with backoff
-rather than queueing a session in the database. `axl serve` answers `/healthz` (and `/readyz`
+print each pending migration as it starts and how long it took. One migrator runs at a time:
+another one logs `axl: waiting for another migrator…` and tries again with backoff (on
+Postgres without queueing a session in the database; on SQLite it locks the file
+`<database>.migrate.lock` next to the database, which may be left in place). `axl serve` answers `/healthz` (and `/readyz`
 with 503) while it migrates.
 
 `AXL_DB_POOL_SIZE` applies to the server's runtime pool for either backend. When unset, Axle

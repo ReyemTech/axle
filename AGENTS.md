@@ -119,7 +119,10 @@ applied is missing from the source, or when an applied file's checksum changed.
 - Migrations run through `store::migrate::run_logged` (progress lines on stderr). On
   Postgres a migrator takes sqlx's advisory lock with `pg_try_advisory_lock` and retries
   with backoff instead of queueing, and sets `client_connection_check_interval`, so a
-  killed migrator's session ends instead of running on with the lock.
+  killed migrator's session ends instead of running on with the lock. On SQLite (whose sqlx
+  lock is a no-op) it takes an OS lock on `<database>.migrate.lock`, so `axl token create`
+  beside a migrating `axl serve` waits instead of racing it. Scripts wait on `/readyz`:
+  `/healthz` answers before the database is migrated.
 - Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
   that writes rows into a scoped table must set the scope for each scope it writes, e.g. a
   loop over `scopes` running `set_config('axl.scope_id', id::text, true)`: the column

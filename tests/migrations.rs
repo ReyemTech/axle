@@ -1828,11 +1828,14 @@ async fn time_delivery_merges(n: i64, rls: bool) -> (std::time::Duration, i64, i
     // As the server runs it: with the patched copy (`store::migrate::POSTGRES_PATCHES`),
     // unless `AXL_BENCH_PATCHED=0` asks for the shipped file.
     let source = Migrator::new(path.as_path()).await.expect("source");
-    let migrator = if std::env::var("AXL_BENCH_PATCHED").as_deref() == Ok("0") {
+    let mut migrator = if std::env::var("AXL_BENCH_PATCHED").as_deref() == Ok("0") {
         source
     } else {
         axle::store::migrate::patched(&source, axle::store::migrate::POSTGRES_PATCHES)
     };
+    // The schema is this test's own: time the migration, not a wait for the per-database
+    // lock behind other tests' migrations.
+    migrator.set_locking(false);
     let started = std::time::Instant::now();
     migrator
         .run(&runner)
@@ -1936,7 +1939,8 @@ async fn migration_lock_is_tried_not_queued() {
                 .execute(&mut holder)
                 .await
                 .unwrap();
-            let (got, mut waiter) = tokio::time::timeout(std::time::Duration::from_secs(15), task)
+            // Other tests migrate under the same per-database lock and may take it first.
+            let (got, mut waiter) = tokio::time::timeout(std::time::Duration::from_secs(120), task)
                 .await
                 .expect("takes the lock once free")
                 .unwrap();
@@ -1971,4 +1975,42 @@ async fn migrating_a_database_with_several_scopes_succeeds() {
     .await;
     schema.drop().await;
     common::resume(outcome);
+}
+
+/// Two processes opening one fresh SQLite file at once (`axl serve` migrating while
+/// `axl token create` starts) take turns on the migration lock: both succeed, and the
+/// second finds nothing pending instead of racing the first ("table already exists").
+#[tokio::test]
+async fn concurrent_sqlite_migrators_take_turns() {
+    let dir = Scratch::new();
+    let url = format!("sqlite://{}", dir.0.join("axl.db").display());
+    for round in 0..3 {
+        let path = dir.0.join(format!("axl-{round}.db"));
+        let url = format!("sqlite://{}", path.display());
+        let backend = axle::config::Backend::Sqlite(url);
+        let (a, b) = tokio::join!(
+            axle::store::run_migrations(&backend),
+            axle::store::run_migrations(&backend),
+        );
+        a.expect("first migrator");
+        b.expect("second migrator");
+    }
+    // And a lock held elsewhere makes a migrator wait, then go on.
+    let path = dir.0.join("axl.db");
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".migrate.lock");
+    let held = std::fs::File::create(&lock).expect("lock file");
+    held.lock().expect("hold the lock");
+    let migrating = tokio::spawn({
+        let url = url.clone();
+        async move { axle::store::run_migrations(&axle::config::Backend::Sqlite(url)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!migrating.is_finished(), "waits while the lock is held");
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), migrating)
+        .await
+        .expect("goes on once the lock is free")
+        .unwrap()
+        .expect("migrates");
 }

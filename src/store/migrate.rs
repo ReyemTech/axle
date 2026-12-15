@@ -5,7 +5,9 @@
 //! what it is doing: which migrations are pending, each one as it starts and how long it
 //! took, and the total. A server whose start is slow then shows which migration it is in,
 //! instead of going quiet until a liveness probe kills it. With nothing pending it says
-//! nothing, so CLI commands that open the store stay quiet.
+//! nothing, so CLI commands that open the store stay quiet. One migrator runs at a time:
+//! Postgres takes sqlx's advisory lock without queueing (`lock_postgres`), SQLite an OS lock
+//! on a file next to the database (`lock_sqlite_file`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -285,6 +287,67 @@ pub async fn lock_postgres(
         ));
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LOCK_RETRY_MAX);
+    }
+}
+
+/// How long `lock_sqlite_file` waits between tries, at most.
+const FILE_LOCK_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Takes an exclusive OS lock on `<database>.migrate.lock` next to a SQLite database file,
+/// retrying with backoff while another process holds it (and logging so): one migrator per
+/// file at a time, and a second finds nothing pending. The lock lasts as long as the
+/// returned file. `None` for an in-memory database (nothing to share) and, after a warning,
+/// when the lock file cannot be opened: SQLite then migrates unlocked, as sqlx does.
+pub async fn lock_sqlite_file(
+    database: &std::path::Path,
+    mut log: impl FnMut(&str),
+) -> Option<std::fs::File> {
+    let name = database.to_string_lossy();
+    if name.is_empty() || name == ":memory:" || name.starts_with("file:") {
+        return None;
+    }
+    let mut path = database.as_os_str().to_owned();
+    path.push(".migrate.lock");
+    let path = std::path::PathBuf::from(path);
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            log(&format!(
+                "axl: cannot open the migration lock {}: {e}; migrating without it",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let started = Instant::now();
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                log(&format!(
+                    "axl: waiting for another migrator: {} is locked; waited {:.0}s, \
+                     trying again in {:.1}s",
+                    path.display(),
+                    started.elapsed().as_secs_f64(),
+                    wait.as_secs_f64()
+                ));
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(FILE_LOCK_RETRY_MAX);
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                log(&format!(
+                    "axl: cannot lock {}: {e}; migrating without it",
+                    path.display()
+                ));
+                return None;
+            }
+        }
     }
 }
 

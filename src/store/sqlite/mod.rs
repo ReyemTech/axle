@@ -126,11 +126,23 @@ impl SqliteStore {
         if !in_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
-        Self::from_pool(pool.connect_with(opts).await?).await
+        // Locked from the connect on: switching a new file to WAL races another process too.
+        let _lock =
+            super::migrate::lock_sqlite_file(opts.get_filename(), super::migrate::to_stderr).await;
+        Self::from_pool_locked(pool.connect_with(opts).await?).await
     }
 
     /// Wraps an existing pool, runs migrations and binds the database's `default` scope.
     pub async fn from_pool(pool: SqlitePool) -> StoreResult<Self> {
+        // sqlx's SQLite migrator does not lock: another process opening the same file
+        // (`axl token create` while `axl serve` migrates) would race it.
+        let filename = pool.connect_options().get_filename().to_path_buf();
+        let _lock = super::migrate::lock_sqlite_file(&filename, super::migrate::to_stderr).await;
+        Self::from_pool_locked(pool).await
+    }
+
+    /// `from_pool` under the migration lock the caller holds.
+    async fn from_pool_locked(pool: SqlitePool) -> StoreResult<Self> {
         {
             let mut conn = pool.acquire().await?;
             super::migrate::run_logged(
