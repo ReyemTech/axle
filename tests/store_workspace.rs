@@ -861,3 +861,49 @@ store_matrix!(
         assert_eq!((push.unpushed, push.at), (true, env.clock.now()));
     }
 );
+
+store_matrix!(
+    a_new_owner_is_not_held_back_by_the_old_owner_push_time,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        env.clock.advance(Duration::minutes(10));
+        env.svc
+            .record_push(
+                &a,
+                "/w",
+                "feat/a",
+                SHA1,
+                true,
+                false,
+                Some(T0 + Duration::minutes(9)),
+            )
+            .await
+            .unwrap();
+        env.svc.release(&a, task.id, None).await.unwrap();
+        match env.svc.claim(&b, task.id).await.unwrap() {
+            ClaimOutcome::Claimed(_) => {}
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+        // B's clock lags A's: its push still lands, since A's time is not B's order.
+        let got = env
+            .svc
+            .record_push(
+                &b,
+                "/w",
+                "feat/a",
+                SHA1,
+                false,
+                false,
+                Some(T0 + Duration::minutes(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, vec![task.id]);
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.session, push.unpushed), (b.session.id, false));
+    }
+);

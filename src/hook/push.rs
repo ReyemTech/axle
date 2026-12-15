@@ -209,27 +209,28 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Whether a `git push` without arguments sends `branch` to `origin` under its own name:
-/// the push remote (`branch.<b>.pushRemote`, else `remote.pushDefault`, else the
-/// upstream's remote, else `origin`) is `origin`, no `remote.origin.push` refspec
+/// Whether a `git push` with no refspec sends `branch` to `origin` under its own name:
+/// the push remote (named in the command, `named_origin`; else `branch.<b>.pushRemote`,
+/// else `remote.pushDefault`, else the upstream's remote, else `origin`) is `origin`, no `remote.origin.push` refspec
 /// redirects it, and `push.default` is not `upstream`/`tracking` (which push to the
 /// upstream's name) or `nothing`.
-pub async fn bare_push_is_origin_branch(dir: &Path, branch: &str) -> bool {
+pub async fn bare_push_is_origin_branch(dir: &Path, branch: &str, named_origin: bool) -> bool {
     let get = |key: String| async move {
         git(dir, &["config", "--get", &key])
             .await
             .filter(|v| !v.is_empty())
     };
-    let mut remote = None;
+    // `git push origin` names the remote; its refspec still comes from the config.
+    let mut remote = named_origin.then(|| "origin".to_string());
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_string(),
         format!("branch.{branch}.remote"),
     ] {
-        remote = get(key).await;
         if remote.is_some() {
             break;
         }
+        remote = get(key).await;
     }
     remote.as_deref().unwrap_or("origin") == "origin"
         && get("remote.origin.push".into()).await.is_none()

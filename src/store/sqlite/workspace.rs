@@ -183,7 +183,7 @@ impl SqliteStore {
               WHERE scope_id = ?1 AND owner_session_id = ?2
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)
-                AND (pushed_at IS NULL OR pushed_at <= ?6)
+                AND (pushed_at IS NULL OR pushed_session IS NOT ?2 OR pushed_at <= ?6)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.scope_id = ?1 AND w.task_id = tasks.id
                                 AND w.branch = ?3 AND w.path = ?7)

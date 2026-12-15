@@ -1190,8 +1190,13 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             if let Some(body) = read
                 && let Some(mut w) = Watched::of(&body, false)
                 && pushed.sends_branch(&w.branch)
-                && (!pushed.args.is_empty()
-                    || push::bare_push_is_origin_branch(&pushed.dir, &w.branch).await)
+                && (pushed.args.len() > 1
+                    || push::bare_push_is_origin_branch(
+                        &pushed.dir,
+                        &w.branch,
+                        !pushed.args.is_empty(),
+                    )
+                    .await)
             {
                 // Keyed by worktree and branch: a watch on another branch of this worktree stays
                 // for the loop below, which reports it no longer whole. Saved as unsent first,
@@ -1199,14 +1204,20 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
                 watched.retain(|e| !e.same(&w));
                 fresh = Some(w.clone());
                 watched.push(w.clone());
-                // Over the cap, the oldest watches go, each reported no longer whole first
-                // (best effort): an unwatched clean push must not stay recorded.
-                let over = watched.len().saturating_sub(PUSH_WATCH_MAX);
-                let evicted: Vec<Watched> = watched.drain(..over).collect();
-                save_watched(&marker, &watched);
-                for e in &evicted {
-                    send(e.gone().body()).await;
+                // Over the cap, the oldest clean watches turn into reports of a push no
+                // longer whole: the pass below sends them and drops each once the server
+                // took it, so an unwatched clean push never stays recorded.
+                let mut over = watched.len().saturating_sub(PUSH_WATCH_MAX);
+                for e in watched.iter_mut() {
+                    if over == 0 {
+                        break;
+                    }
+                    if e.clean && !e.same(&w) {
+                        *e = e.gone();
+                        over -= 1;
+                    }
                 }
+                save_watched(&marker, &watched);
                 w.sent = send(body).await;
                 watched.retain(|e| !e.same(&w));
                 // Unpushed work that reached the server needs no watching.
