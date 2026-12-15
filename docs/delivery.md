@@ -1305,9 +1305,21 @@ every branch in the stack, the parent's included. A branch above the notified on
 also moved in that clone is left unpushed: it belongs to its own task, whose owner gets a
 restack note once the pushed branch moves. Branch names in these commands are shell-quoted
 when they hold characters a shell would interpret. If a parent is force-pushed, Axle compares
-the old and new heads; a rewrite sends one restack note and wake to the top task in the stack
-for that new head. That note checks out the parent's immediate child, not the parent, and
-pushes the branches from that child up to the top task's.
+the old and new heads; a rewrite sends one restack note and wake per PR stacked directly on
+that parent, to that PR's task, once for that new head. Its command rebases only that
+child's branch (`git switch <branch> && git merge --ff-only origin/<branch> && git rebase
+--onto origin/<parent> <old-parent-tip>`) and pushes only it, never the parent's; it does not use `gh stack rebase --upstack`, so a
+conflict in a branch above cannot stop the push. It fetches the old parent tip by its id when
+the clone lacks it, and if the parent is force-pushed again before the child moves, the next
+note still rebases from the tip the child is actually based on. A PR stacked higher up is told once the PR
+below it is pushed again (that push is a rewrite too), so the stack restacks bottom up and no
+owner force-pushes a branch that belongs to another task. The exception is a child whose task
+nobody holds: nobody would push it, so one PR stacked on it is told instead (the
+lowest-numbered one whose task, or a task stacked above it, has an owner), with a command that
+restacks and pushes the ownerless branch first, then its own (any other PR on that branch is
+told once it moves; that push is not news to the PR that carried it, so it gets no second
+note for it). An ownerless child with nothing stacked on it keeps
+its note in its own thread, for whoever claims the task.
 
 After a parent merges, GitHub may already have changed an open child's base. If it has not,
 Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` when

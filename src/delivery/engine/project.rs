@@ -308,8 +308,12 @@ impl Projector {
     }
 
     /// A parent PR force-pushed (its new head does not contain the head its row holds) with
-    /// open PRs stacked on it: each leaf's task gets the restack note, its markers and a
-    /// wake, once per new parent tip (`claim_restack`). `false` when that could not be done
+    /// open PRs stacked on it: each PR stacked directly on it gets its own restack note,
+    /// marker and wake, once per new parent tip (`claim_restack`). A PR higher up is told
+    /// when the one below it is pushed again (that push is a rewrite too), so each owner
+    /// pushes only its own branch, bottom up. A child whose task has no owner gets no note
+    /// while a PR is stacked on it: nobody would push it, so the lowest-numbered PR above it
+    /// is told instead and restacks its branch with its own. `false` when that could not be done
     /// in full (the containment could not be read, an owner could not be woken): the row is
     /// then left at its old head, so the next observation tries again.
     async fn restack(&self, snap: &PrSnapshot, rows: &[InFlight]) -> Result<bool, DeliveryError> {
@@ -333,7 +337,7 @@ impl Projector {
         if old_head.eq_ignore_ascii_case(new_head) {
             return Ok(true);
         }
-        let children = restack::stack_descendants(rows, parent, parent_ref);
+        let children = restack::stack_children(rows, parent, parent_ref);
         if children.is_empty() {
             return Ok(true);
         }
@@ -357,35 +361,97 @@ impl Projector {
             return Ok(true);
         }
         let mut complete = true;
-        for leaf in restack::leaves(&children) {
-            if leaf.pr.restack_sha.as_deref() == Some(new_head) {
+        // Each child with the ownerless branches (and their heads) below it, between it and
+        // the parent.
+        let mut work: Vec<(&InFlight, Vec<(String, String)>)> =
+            children.into_iter().map(|c| (c, Vec::new())).collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some((child, mut branches)) = work.pop() {
+            let (Some(child_number), Some(child_ref)) =
+                (child.pr.number, child.pr.head_ref.as_deref())
+            else {
+                continue;
+            };
+            if !seen.insert(child.pr.url.as_str()) {
                 continue;
             }
-            let current = store.task_prs(&[leaf.task.id]).await?;
+            branches.push((
+                child_ref.to_string(),
+                child.pr.head_sha.clone().unwrap_or_default(),
+            ));
+            // Nobody would push an ownerless branch: exactly one PR above it carries it (the
+            // lowest number among those that reach an owner), so no two owners rewrite it; the
+            // others are told once it is pushed. An ownerless branch with nothing above it
+            // keeps its note in its own thread, for whoever claims the task.
+            if child.task.owner_session_id.is_none()
+                && child.task.owner_agent_id.is_none()
+                && let Some(next) = restack::stack_children(rows, child, child_ref)
+                    .into_iter()
+                    .min_by_key(|c| (!restack::reaches_owner(rows, c, 16), c.pr.number))
+            {
+                work.push((next, branches));
+                continue;
+            }
+            if child.pr.restack_sha.as_deref() == Some(new_head) {
+                continue;
+            }
+            let current = store.task_prs(&[child.task.id]).await?;
             if current
                 .iter()
-                .any(|p| p.url == leaf.pr.url && p.restack_sha.as_deref() == Some(new_head))
+                .any(|p| p.url == child.pr.url && p.restack_sha.as_deref() == Some(new_head))
             {
                 continue;
             }
-            let chain = restack::stack_chain(rows, parent, parent_ref, leaf);
-            let branches = restack::chain_branches(rows, parent, &chain);
-            let tip = |n: i64| (n == number).then(|| new_head.to_string());
-            let markers = restack::markers(rows, &children, &chain, (number, new_head), &tip);
+            // The owner was told to carry the rewritten ownerless branch (and any ownerless
+            // ones above it, on its path) already: record the marker (it suppresses a conflict
+            // note for the new tip) without a second note or wake, once.
+            // shortcut: any rewrite of a carried branch counts as the carrier's own push; a
+            // third party force-pushing that ownerless branch first goes unnoticed for this
+            // child until its next rewrite. Upgrade by matching the pushed head's ancestry.
+            if let Some(above) = self
+                .delivery
+                .restack_carried(&child.task, child_number, parent_ref)
+                .await?
+            {
+                let above: Vec<&str> = above.iter().map(String::as_str).collect();
+                self.delivery
+                    .record_restack_marker(
+                        &child.task,
+                        child_number,
+                        &above,
+                        number,
+                        parent_ref,
+                        old_head,
+                        new_head,
+                    )
+                    .await?;
+                store.claim_restack(&child.pr.url, new_head).await?;
+                continue;
+            }
+            let branches: Vec<(&str, &str)> = branches
+                .iter()
+                .map(|(b, sha)| (b.as_str(), sha.as_str()))
+                .collect();
             self.delivery
                 .notify_restack(
-                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &branches, &markers,
+                    &child.task,
+                    child_number,
+                    &branches,
+                    number,
+                    parent_ref,
+                    old_head,
+                    new_head,
                 )
                 .await?;
             if !self
                 .delivery
-                .wake_restack_owner(&leaf.task, new_head)
+                .wake_restack_owner(&child.task, new_head)
                 .await?
             {
                 complete = false;
                 continue;
             }
-            store.claim_restack(&leaf.pr.url, new_head).await?;
+            store.claim_restack(&child.pr.url, new_head).await?;
         }
         Ok(complete)
     }

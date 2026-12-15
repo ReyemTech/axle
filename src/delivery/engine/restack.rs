@@ -8,156 +8,38 @@ use std::collections::HashSet;
 
 use super::model::{CrState, MergeMethod, PrSnapshot};
 use crate::domain::PrState;
-use crate::service::delivery::github::RestackMarker;
 use crate::store::InFlight;
 
-/// The open PRs stacked on `parent` (on its head branch `parent_ref`), and theirs, in
-/// `rows`.
-pub fn stack_descendants<'a>(
+/// The open PRs stacked directly on `parent` (based on its head branch `parent_ref`) in
+/// `rows`. Only these are told when the parent is force-pushed; a PR stacked on one of them
+/// is told once that one is pushed again, so the stack restacks bottom up and each owner
+/// pushes only its own branch.
+pub fn stack_children<'a>(
     rows: &'a [InFlight],
     parent: &InFlight,
     parent_ref: &str,
 ) -> Vec<&'a InFlight> {
-    let mut descendants = Vec::new();
-    let mut seen_refs = HashSet::from([parent_ref.to_string()]);
-    let mut seen_urls = HashSet::new();
-    let mut bases = vec![parent_ref.to_string()];
-    while let Some(base) = bases.pop() {
-        if !seen_refs.insert(base.clone()) && base != parent_ref {
-            continue;
-        }
-        for child in rows.iter().filter(|row| {
+    rows.iter()
+        .filter(|row| {
             row.pr.url != parent.pr.url
                 && row.pr.repo == parent.pr.repo
                 && row.pr.state == PrState::Open
-                && row.pr.base_ref.as_deref() == Some(base.as_str())
-        }) {
-            if !seen_urls.insert(child.pr.url.clone()) {
-                continue;
-            }
-            descendants.push(child);
-            if let Some(head_ref) = child.pr.head_ref.as_deref()
-                && !seen_refs.contains(head_ref)
-            {
-                bases.push(head_ref.to_string());
-            }
-        }
-    }
-    descendants
-}
-
-/// The PR numbers from `parent` down to `leaf`.
-pub fn stack_chain(
-    rows: &[InFlight],
-    parent: &InFlight,
-    parent_ref: &str,
-    leaf: &InFlight,
-) -> Vec<i64> {
-    let mut chain = parent.pr.number.into_iter().collect::<Vec<_>>();
-    let Some(leaf_number) = leaf.pr.number else {
-        return chain;
-    };
-    let mut path = Vec::new();
-    let mut current = leaf;
-    let mut seen = HashSet::new();
-    loop {
-        let Some(base_ref) = current.pr.base_ref.as_deref() else {
-            return chain;
-        };
-        path.push(current);
-        if base_ref == parent_ref {
-            break;
-        }
-        if !seen.insert(base_ref.to_string()) {
-            return chain;
-        }
-        let Some(next) = rows.iter().find(|row| {
-            row.pr.url != current.pr.url
-                && row.pr.repo == parent.pr.repo
-                && row.pr.state == PrState::Open
-                && row.pr.head_ref.as_deref() == Some(base_ref)
-        }) else {
-            return chain;
-        };
-        current = next;
-    }
-    path.reverse();
-    chain.extend(path.iter().filter_map(|row| row.pr.number));
-    if chain.last() != Some(&leaf_number) {
-        chain.push(leaf_number);
-    }
-    chain
-}
-
-/// The head branches of `chain` above the rewritten parent (`chain[0]`), from its
-/// immediate child up to the leaf: the branches the leaf's owner restacks and pushes.
-pub fn chain_branches(rows: &[InFlight], parent: &InFlight, chain: &[i64]) -> Vec<String> {
-    chain
-        .iter()
-        .skip(1)
-        .filter_map(|number| {
-            rows.iter()
-                .find(|row| {
-                    row.pr.repo == parent.pr.repo
-                        && row.pr.state == PrState::Open
-                        && row.pr.number == Some(*number)
-                })
-                .and_then(|row| row.pr.head_ref.clone())
+                && row.pr.base_ref.as_deref() == Some(parent_ref)
         })
         .collect()
 }
 
-/// The leaves among `children` (no other child is stacked on them).
-pub fn leaves<'a>(children: &[&'a InFlight]) -> Vec<&'a InFlight> {
-    children
-        .iter()
-        .copied()
-        .filter(|child| {
-            !children.iter().any(|candidate| {
-                candidate.pr.url != child.pr.url
-                    && child
-                        .pr
-                        .head_ref
-                        .as_deref()
-                        .is_some_and(|head_ref| candidate.pr.base_ref.as_deref() == Some(head_ref))
-            })
-        })
-        .collect()
-}
-
-/// The restack markers of the children of `chain` (`chain[0]` is the rewritten parent).
-pub(crate) fn markers(
-    rows: &[InFlight],
-    children: &[&InFlight],
-    chain: &[i64],
-    rewritten: (i64, &str),
-    new_tips: &dyn Fn(i64) -> Option<String>,
-) -> Vec<RestackMarker> {
-    let covered: HashSet<i64> = chain.iter().skip(1).copied().collect();
-    children
-        .iter()
-        .filter(|child| child.pr.number.is_some_and(|n| covered.contains(&n)))
-        .filter_map(|child| {
-            let child_number = child.pr.number?;
-            let immediate = rows.iter().find(|c| {
-                c.pr.repo == child.pr.repo
-                    && c.pr.state == PrState::Open
-                    && c.pr.head_ref.as_deref() == child.pr.base_ref.as_deref()
-            })?;
-            let parent_number = immediate.pr.number?;
-            let old_tip = immediate.pr.head_sha.clone()?;
-            Some(RestackMarker {
-                task_id: child.task.id,
-                child_number,
-                parent_number,
-                parent_ref: immediate.pr.head_ref.clone()?,
-                new_parent_tip: new_tips(parent_number).unwrap_or_else(|| old_tip.clone()),
-                old_parent_tip: old_tip,
-                rewrite_parent_number: rewritten.0,
-                rewrite_parent_tip: rewritten.1.to_string(),
-            })
-        })
-        .collect()
+/// Whether `row`'s task has an owner, or a PR stacked on it (within `depth` levels) has
+/// one: someone who can carry an ownerless branch when its parent is restacked.
+pub fn reaches_owner(rows: &[InFlight], row: &InFlight, depth: usize) -> bool {
+    row.task.owner_session_id.is_some()
+        || row.task.owner_agent_id.is_some()
+        || (depth > 0
+            && row.pr.head_ref.as_deref().is_some_and(|head_ref| {
+                stack_children(rows, row, head_ref)
+                    .into_iter()
+                    .any(|c| reaches_owner(rows, c, depth - 1))
+            }))
 }
 
 /// The literal placeholders a restack command may carry instead of a branch name, left
