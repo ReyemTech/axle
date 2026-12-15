@@ -2148,6 +2148,10 @@ pub trait Store: Send + Sync {
     /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`), bumping `revision` on an update.
     /// Whether it wrote.
     async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;
+    /// Inserts the snapshot row of `s.key` only when there is none (`ON CONFLICT DO
+    /// NOTHING`): a first read never writes over a row another writer stored meanwhile.
+    /// Whether it wrote.
+    async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;
     /// Replaces the snapshot row of `s.key` only while its `revision` is still
     /// `expected_revision`, and bumps it: a compare-and-swap, so of two writers that read the
     /// same revision exactly one wins. Writes every column as given (`s.taken_at` included,

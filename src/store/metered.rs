@@ -3101,6 +3101,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.timed("insert_pr_snapshot", self.inner.insert_pr_snapshot(s))
+            .await
+    }
+
     async fn replace_pr_snapshot(
         &self,
         s: &SnapshotWrite<'_>,

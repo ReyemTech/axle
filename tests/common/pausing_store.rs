@@ -2517,6 +2517,11 @@ impl Store for PausingStore {
         self.inner.upsert_pr_snapshot(s).await
     }
 
+    async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.before("insert_pr_snapshot").await;
+        self.inner.insert_pr_snapshot(s).await
+    }
+
     async fn replace_pr_snapshot(
         &self,
         s: &SnapshotWrite<'_>,

@@ -370,6 +370,36 @@ impl PostgresStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "INSERT INTO pr_snapshots
+                 (forge, host, repo_path, number, head_sha, base_sha, state, draft, ci,
+                  merge_state, patch_hash, snapshot, credential, taken_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             ON CONFLICT (scope_id, forge, host, repo_path, number) DO NOTHING",
+        )
+        .bind(&s.key.forge)
+        .bind(&s.key.host)
+        .bind(&s.key.repo_path)
+        .bind(s.key.number)
+        .bind(s.head_sha)
+        .bind(s.base_sha)
+        .bind(s.state)
+        .bind(s.draft)
+        .bind(s.ci)
+        .bind(s.merge_state)
+        .bind(s.patch_hash)
+        .bind(s.snapshot)
+        .bind(s.credential)
+        .bind(s.taken_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
     pub(super) async fn replace_pr_snapshot(
         &self,
         s: &SnapshotWrite<'_>,

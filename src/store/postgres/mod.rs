@@ -2219,6 +2219,10 @@ impl Store for PostgresStore {
         PostgresStore::upsert_pr_snapshot(self, s).await
     }
 
+    async fn insert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::insert_pr_snapshot(self, s).await
+    }
+
     async fn replace_pr_snapshot(
         &self,
         s: &super::SnapshotWrite<'_>,

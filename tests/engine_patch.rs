@@ -358,3 +358,38 @@ store_matrix!(patch_drift_counts_and_prunes, |store: Arc<dyn Store>| async move 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].day, date!(2026 - 12 - 09));
 });
+
+store_matrix!(insert_never_writes_over_a_row, |store: Arc<dyn Store>| async move {
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    }
+    .key(7);
+    let write = |head: &'static str, snap: &'static Value, at| axle::store::SnapshotWrite {
+        key: &key,
+        head_sha: head,
+        base_sha: "b",
+        state: "open",
+        draft: false,
+        ci: "passing",
+        merge_state: "clean",
+        patch_hash: None,
+        snapshot: snap,
+        credential: "env:AXL_GITHUB_TOKEN",
+        taken_at: at,
+    };
+    let a: &'static Value = Box::leak(Box::new(json!({ "n": 1 })));
+    let b: &'static Value = Box::leak(Box::new(json!({ "n": 2 })));
+    assert!(store.insert_pr_snapshot(&write("aaa", a, T0)).await.unwrap());
+    // A later read finds the row there: nothing written, the first row kept.
+    assert!(
+        !store
+            .insert_pr_snapshot(&write("bbb", b, T0 + time::Duration::minutes(1)))
+            .await
+            .unwrap()
+    );
+    let row = store.pr_snapshot(&key).await.unwrap().unwrap();
+    assert_eq!((row.head_sha.as_str(), row.revision), ("aaa", 0));
+    assert_eq!(row.snapshot, json!({ "n": 1 }));
+});

@@ -504,9 +504,15 @@ pub async fn apply_facts(
                 eprintln!("axl: engine: patch drift: {e}");
             }
             let moved = !written.is_empty() || snap.stale != previous.stale;
+            // The newest stored snapshot, not this one: two deliveries patching the same PR
+            // at once then both project the newest.
+            let latest = match store.pr_snapshot(&key).await {
+                Ok(Some(r)) => PrSnapshot::from_stored(&r).unwrap_or_else(|_| snap.clone()),
+                _ => snap.clone(),
+            };
             if let Some(projector) = projector
                 && moved
-                && let Err(e) = projector.project(&snap, Some(&previous)).await
+                && let Err(e) = projector.project(&latest, Some(&previous)).await
             {
                 // The read the hint queues projects it again.
                 settled = false;

@@ -440,12 +440,11 @@ impl Observer {
     /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
     /// replaced under its revision (a compare-and-swap) after `patch::rebase`: webhook
     /// patches received after the read started are applied again on top of it, and the
-    /// ones before it are judged for the drift counters. With no stored row it is the plain
-    /// `taken_at`-guarded upsert. After `patch::CAS_TRIES` lost swaps the item fails as
-    /// transient and is retried, so a patch is never written over.
+    /// ones before it are judged for the drift counters. With no stored row it is inserted
+    /// only while there still is none. After `patch::CAS_TRIES` lost writes the item fails
+    /// as transient and is retried, so a patch is never written over.
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
         let key = snap.key();
-        let mut existed = false;
         for _ in 0..super::patch::CAS_TRIES {
             let Some(row) = self
                 .store
@@ -453,9 +452,18 @@ impl Observer {
                 .await
                 .map_err(ItemError::Store)?
             else {
-                break;
+                let value = self.stored_value(snap)?;
+                if self
+                    .store
+                    .insert_pr_snapshot(&super::patch::snapshot_write(snap, &key, &value))
+                    .await
+                    .map_err(ItemError::Store)?
+                {
+                    self.record_merge(snap).await?;
+                    return Ok(true);
+                }
+                continue;
             };
-            existed = true;
             if row.taken_at > snap.taken_at {
                 return Ok(false);
             }
@@ -479,22 +487,10 @@ impl Observer {
                 return Ok(true);
             }
         }
-        if existed {
-            return Err(ItemError::Observe(ObserveError::Transient(format!(
-                "PR #{}'s snapshot kept changing while it was written",
-                snap.change.number
-            ))));
-        }
-        let value = self.stored_value(snap)?;
-        let wrote = self
-            .store
-            .upsert_pr_snapshot(&super::patch::snapshot_write(snap, &key, &value))
-            .await
-            .map_err(ItemError::Store)?;
-        if wrote {
-            self.record_merge(snap).await?;
-        }
-        Ok(wrote)
+        Err(ItemError::Observe(ObserveError::Transient(format!(
+            "PR #{}'s snapshot kept changing while it was written",
+            snap.change.number
+        ))))
     }
 
     /// Records `snap`'s merge once it is stored (`merges::record`): every merged PR seen,
