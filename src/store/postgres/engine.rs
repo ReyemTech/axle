@@ -230,6 +230,26 @@ impl PostgresStore {
         .transpose()
     }
 
+    pub(super) async fn release_engine_work(
+        &self,
+        error_class: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "UPDATE engine_work
+                SET not_before = $2, reason = 'nudge', updated_at = $2
+              WHERE state = 'queued' AND last_error_class = $1 AND not_before > $2",
+        )
+        .bind(error_class)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
     pub(super) async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         let due: Option<OffsetDateTime> = sqlx::query_scalar(
             "SELECT MIN(CASE WHEN state = 'queued' THEN not_before ELSE lease_until END)

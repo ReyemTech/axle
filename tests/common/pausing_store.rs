@@ -2416,6 +2416,15 @@ impl Store for PausingStore {
         self.inner.engine_work(key).await
     }
 
+    async fn release_engine_work(
+        &self,
+        error_class: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.before("release_engine_work").await;
+        self.inner.release_engine_work(error_class, now).await
+    }
+
     async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         self.before("next_engine_work_due").await;
         self.inner.next_engine_work_due().await

@@ -341,6 +341,53 @@ async fn engine_respects_budget_share() {
     assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
 }
 
+/// A server that starts with work a share capped before (its share then unknown) reads it
+/// at once instead of waiting for GitHub's reset.
+#[tokio::test]
+async fn a_start_releases_work_capped_before() {
+    use axle::store::{NewEngineWork, WorkEnd, WorkReason};
+    let f = fx(&[], &["acme/web"]).await;
+    f.stub.on("POST", "/graphql", vec![page(vec![], 1000)]);
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "acme/web".into(),
+    }
+    .key(REPO_WORK);
+    f.store
+        .enqueue_engine_work(&NewEngineWork {
+            key: &key,
+            reason: WorkReason::Reconcile,
+            not_before: T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let w = f
+        .store
+        .claim_engine_work(T0, Duration::minutes(5))
+        .await
+        .unwrap()
+        .unwrap();
+    f.store
+        .finish_engine_work(
+            w.id,
+            w.lease_token.unwrap(),
+            WorkEnd::Retry {
+                not_before: T0 + Duration::hours(1),
+                error_class: "budget_capped",
+                error: "request budget capped",
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
+    assert!(f.store.engine_work(&key).await.unwrap().is_none());
+}
+
 /// The default share (60 %) reads all three; a lower `delivery.github_budget_percent` saved
 /// while the engine runs caps the next pass, without a restart.
 #[tokio::test]

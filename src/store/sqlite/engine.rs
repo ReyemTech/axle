@@ -236,6 +236,29 @@ impl SqliteStore {
         .transpose()
     }
 
+    pub(super) async fn release_engine_work(
+        &self,
+        error_class: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query(
+            "UPDATE engine_work
+                SET not_before = ?3, reason = 'nudge', updated_at = ?3
+              WHERE scope_id = ?1 AND state = 'queued' AND last_error_class = ?2
+                AND not_before > ?3",
+        )
+        .bind(in_scope)
+        .bind(error_class)
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
     pub(super) async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         let in_scope = self.db.scope();
         // Timestamps are fixed-width text, so `MIN` orders them as `claim_engine_work` does.

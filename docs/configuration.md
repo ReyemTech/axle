@@ -197,8 +197,9 @@ defaults, and so does a credential that has served nothing yet. The lowest wins 
 that asks the engine to leave more of a shared budget gets it, whatever its neighbours set.
 The engine re-reads the setting on each pass (settings are cached for up to 30 seconds) and
 applies it from the next request, mid-window too, without a restart; when a credential's
-percent rises, repositories its share had held back until GitHub's reset are read again at
-once. The Engine page's
+percent rises, and once after the server starts, repositories a share had held back until
+GitHub's reset are read again at once (one still over its share is held back again without
+a request). The Engine page's
 **Budget** table shows each credential's percent and where it comes from.
 
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new

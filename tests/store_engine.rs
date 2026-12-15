@@ -1791,3 +1791,66 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(release_makes_capped_rows_due_now, |store: Arc<
+    dyn Store,
+>| async move {
+    let reset = T0 + Duration::hours(1);
+    // Rows 1 and 2 capped by the budget share, 3 backed off for another class, 4 leased.
+    for (n, class) in [
+        (1, "budget_capped"),
+        (2, "budget_capped"),
+        (3, "rate_limited"),
+    ] {
+        let k = key(n);
+        enqueue(&store, &k, WorkReason::Reconcile, T0, T0).await;
+        let w = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
+        assert!(
+            store
+                .finish_engine_work(
+                    w.id,
+                    w.lease_token.unwrap(),
+                    WorkEnd::Retry {
+                        not_before: reset,
+                        error_class: class,
+                        error: "until the reset",
+                    },
+                    T0,
+                )
+                .await
+                .unwrap()
+        );
+    }
+    enqueue(&store, &key(4), WorkReason::Reconcile, T0, T0).await;
+    let leased = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
+    assert_eq!(leased.key, key(4));
+    let now = T0 + Duration::minutes(5);
+    assert_eq!(
+        store
+            .release_engine_work("budget_capped", now)
+            .await
+            .unwrap(),
+        2
+    );
+    for n in [1, 2] {
+        let w = store.engine_work(&key(n)).await.unwrap().unwrap();
+        assert_eq!(
+            (w.state, w.not_before, w.reason),
+            (WorkState::Queued, now, WorkReason::Nudge)
+        );
+        assert_eq!(w.attempts, 1, "attempts kept");
+        assert_eq!(w.last_error_class.as_deref(), Some("budget_capped"));
+    }
+    let other = store.engine_work(&key(3)).await.unwrap().unwrap();
+    assert_eq!(other.not_before, reset, "another class keeps its backoff");
+    let still = store.engine_work(&key(4)).await.unwrap().unwrap();
+    assert_eq!(still.state, WorkState::Leased);
+    // Nothing left to release.
+    assert_eq!(
+        store
+            .release_engine_work("budget_capped", now)
+            .await
+            .unwrap(),
+        0
+    );
+});
