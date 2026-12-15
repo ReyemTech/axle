@@ -678,6 +678,17 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             1 => "1 preset".into(),
             n => format!("{n} presets"),
         },
+        Kind::LabelPolicy => {
+            let mode = str_at(v, "mode").unwrap_or("shadow");
+            let names = v
+                .get("names")
+                .and_then(Value::as_object)
+                .map_or(0, |o| o.len());
+            format!(
+                "{mode} · {names} custom label name{}",
+                if names == 1 { "" } else { "s" }
+            )
+        }
     }
 }
 
@@ -974,6 +985,18 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             placeholder: r#"{"mine": {"description": "", "high": [], "low": ["docs/**"], "default": "high"}}"#,
             rows: 0,
         }],
+        Kind::LabelPolicy => vec![Field {
+            name: "value",
+            label: "Label policy as JSON",
+            control: "textarea",
+            options: vec![],
+            value: serde_json::to_string_pretty(v).unwrap_or_default(),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: r#"{"mode":"shadow","names":{"feature":"type: feature"}}"#,
+            rows: 0,
+        }],
     }
 }
 
@@ -1116,8 +1139,14 @@ fn row(
         },
         overridden_in: overridden_in.get(e.spec.key).cloned().unwrap_or_default(),
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
-        wide: matches!(e.spec.kind, Kind::RiskTiers | Kind::RiskPresets),
-        json: if matches!(e.spec.kind, Kind::RiskTiers | Kind::RiskPresets) {
+        wide: matches!(
+            e.spec.kind,
+            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy
+        ),
+        json: if matches!(
+            e.spec.kind,
+            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy
+        ) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
             String::new()
@@ -1187,7 +1216,8 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
-        | Kind::RiskPresets => "value",
+        | Kind::RiskPresets
+        | Kind::LabelPolicy => "value",
         Kind::RiskTiers => "default",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
@@ -1281,6 +1311,11 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         },
         Kind::RiskPresets => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!("Not saved: the presets are not valid JSON ({e})."))
+        })?,
+        Kind::LabelPolicy => serde_json::from_str(get("value")).map_err(|e| {
+            UiError::Invalid(format!(
+                "Not saved: the label policy is not valid JSON ({e})."
+            ))
         })?,
     })
 }

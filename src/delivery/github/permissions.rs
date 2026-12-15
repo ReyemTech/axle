@@ -51,6 +51,8 @@ pub const MERGE_PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
     ("contents", "write"),
     ("pull_requests", "write"),
+    // Pull-request labels are managed through Issues endpoints.
+    ("issues", "write"),
 ];
 
 /// What GitHub's fine-grained token form asks for in a read token (`docs/delivery.md`, "The
@@ -66,8 +68,11 @@ pub const READ_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
 
 /// What GitHub's fine-grained token form asks for in a merge (write) token
 /// (`docs/delivery.md`, "The merge token"); Metadata: read is always granted.
-pub const MERGE_TOKEN_PERMISSIONS: &[(&str, &str)] =
-    &[("contents", "write"), ("pull_requests", "write")];
+pub const MERGE_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("issues", "write"),
+];
 
 /// The `<permission>=<level>` parameters of GitHub's fine-grained token template URL, shared
 /// by `axl github token` and the UI's "Create a … token on GitHub" links so they cannot
@@ -91,6 +96,7 @@ pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("checks", "read"),
     ("statuses", "write"),
     ("deployments", "read"),
+    ("issues", "write"),
     // The `merge_group` event needs it ("Merge queues" repository permission).
     ("merge_queues", "read"),
 ];

@@ -98,11 +98,20 @@ impl Engine {
             state.store.clone(),
             state.clock.clone(),
         ));
+        let mut action_handlers = (*state.action_handlers).clone();
+        action_handlers
+            .register(Arc::new(super::labels::PullRequestLabelHandler::new(
+                writer.clone(),
+                state.store.clone(),
+                state.clock.clone(),
+            )))
+            .expect("Axle's pull-request label action kind is reserved");
+        let action_handlers = Arc::new(action_handlers);
         let performer = Arc::new(
             super::perform::ServicePerformer::new(
                 state.delivery.clone(),
                 Some(writer.clone()),
-                state.action_handlers.clone(),
+                action_handlers.clone(),
             )
             .with_tasks(state.tasks.clone()),
         );
@@ -116,7 +125,7 @@ impl Engine {
         )
         .with_rules(state.engine_rules.clone())
         .with_lifecycle(state.lifecycle.clone())
-        .with_handlers(state.action_handlers.clone())
+        .with_handlers(action_handlers)
         .with_live(performer)
         .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile))
         // Compare reads (the read credential) for `stack_order`'s rebase proof.

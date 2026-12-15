@@ -450,6 +450,7 @@ mod tests {
             tag_pattern: Some("v*".into()),
             deploy_source: DeploySource::GithubDeployments,
             required_environment: "Production".into(),
+            ..DeliveryContext::default()
         }
     }
 

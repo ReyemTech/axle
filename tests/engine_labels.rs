@@ -1,0 +1,157 @@
+//! Deterministic PR label classification and the live GitHub reconciliation path.
+
+#[macro_use]
+mod common;
+
+use axle::clock::TestClock;
+use axle::delivery::engine::labels::{LabelInputs, desired_labels};
+use axle::delivery::github::client::{GhError, GithubClient};
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::links::RepoRef;
+use common::github_stub::{GithubStub, StubResponse};
+use std::sync::Arc;
+use time::macros::datetime;
+
+#[test]
+fn title_then_snapshot_commits_determine_type_and_metadata_labels() {
+    let labels = desired_labels(&LabelInputs {
+        title: "PR title without a conventional prefix",
+        commits: &["feat(api)!: add endpoint".into()],
+        files: &["src/service/auth.rs".into()],
+        risk: "high",
+        harness: Some("codex"),
+        stacked: true,
+    });
+    assert_eq!(
+        labels,
+        [
+            "agent:codex",
+            "axle",
+            "breaking",
+            "feature",
+            "risk:high",
+            "security",
+            "stacked"
+        ]
+    );
+
+    let title_wins = desired_labels(&LabelInputs {
+        title: "fix: title classification",
+        commits: &["feat: commit classification".into()],
+        files: &[],
+        risk: "low",
+        harness: None,
+        stacked: false,
+    });
+    assert!(title_wins.contains(&"bug".to_string()));
+    assert!(!title_wins.contains(&"feature".to_string()));
+}
+
+#[tokio::test]
+async fn live_reconciliation_preserves_manual_labels_and_removes_old_axle_labels() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("token".into())))),
+        store,
+        Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC))),
+    );
+    let repo = RepoRef::parse("acme/web").unwrap();
+    stub.get(
+        "/repos/acme/web/issues/4/labels?per_page=100",
+        vec![StubResponse::ok(serde_json::json!([
+            {"name":"team-owned","description":"Set by a person"},
+            {"name":"old","description":"Managed by Axle (delivery engine)."}
+        ]))],
+    );
+    stub.get(
+        "/repos/acme/web/labels/bug",
+        vec![StubResponse::status(404)],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/labels",
+        vec![StubResponse::status(201)],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/issues/4/labels",
+        vec![StubResponse::ok(serde_json::json!([]))],
+    );
+    stub.on(
+        "DELETE",
+        "/repos/acme/web/issues/4/labels/old",
+        vec![StubResponse::status(200)],
+    );
+
+    assert!(
+        client
+            .reconcile_pr_labels(&repo, 4, &["bug".to_string()])
+            .await
+            .unwrap()
+    );
+    let requests = stub.requests();
+    let added = requests
+        .iter()
+        .find(|request| {
+            request.method == "POST" && request.path_and_query.ends_with("/issues/4/labels")
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&added.body).unwrap(),
+        serde_json::json!({"labels":["bug"]})
+    );
+    assert!(requests.iter().any(
+        |request| request.method == "DELETE" && request.path_and_query.ends_with("/labels/old")
+    ));
+    assert!(requests.iter().any(|request| request.method == "POST"
+        && request.path_and_query.ends_with("/labels")
+        && request.body.contains("Managed by Axle")));
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.path_and_query != "/repos/acme/web/issues/4/labels/team-owned")
+    );
+}
+
+#[tokio::test]
+async fn live_reconciliation_surfaces_a_github_permission_refusal() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let client = GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("token".into())))),
+        store,
+        Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC))),
+    );
+    let repo = RepoRef::parse("acme/web").unwrap();
+    stub.get(
+        "/repos/acme/web/issues/4/labels?per_page=100",
+        vec![StubResponse::ok(serde_json::json!([]))],
+    );
+    stub.get(
+        "/repos/acme/web/labels/bug",
+        vec![StubResponse::status(404)],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/labels",
+        vec![StubResponse::status(201)],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/issues/4/labels",
+        vec![StubResponse::json(
+            403,
+            serde_json::json!({"message": "Resource not accessible by integration"}),
+        )],
+    );
+
+    assert_eq!(
+        client
+            .reconcile_pr_labels(&repo, 4, &["bug".to_string()])
+            .await,
+        Err(GhError::Unexpected(403))
+    );
+}

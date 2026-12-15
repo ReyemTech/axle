@@ -1,0 +1,384 @@
+//! Deterministic labels for pull requests linked to Axle tasks.
+//!
+//! This module owns the classification rules. Keeping them pure makes shadow planning and
+//! live reconciliation use exactly the same names.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use super::decide::{Action, ActionKind, Decision, RuleContext, RuleId};
+use super::model::PrSnapshot;
+use super::registry::Rule;
+use super::registry::{ActionHandler, ActionTarget, HandlerOutcome};
+use crate::clock::Clock;
+use crate::delivery::github::client::{GhError, GithubClient};
+use crate::delivery::links::RepoRef;
+use crate::store::EngineMark;
+use crate::store::{EngineMarkWrite, Store};
+
+/// Facts used to classify a linked pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelInputs<'a> {
+    pub title: &'a str,
+    pub commits: &'a [String],
+    pub files: &'a [String],
+    pub risk: &'a str,
+    pub harness: Option<&'a str>,
+    pub stacked: bool,
+}
+
+/// The conventional type prefix and the managed labels it implies.
+fn conventional_type(text: &str) -> Option<(&'static str, bool)> {
+    let (prefix, breaking) = text.split_once(':')?;
+    let prefix = prefix.trim();
+    let breaking = prefix.ends_with('!');
+    let prefix = prefix.trim_end_matches('!');
+    let kind = prefix.split_once('(').map_or(prefix, |(kind, _)| kind);
+    let label = match kind {
+        "feat" | "feature" => "feature",
+        "fix" | "bug" | "hotfix" => "bug",
+        "perf" | "performance" => "performance",
+        "refactor" => "refactor",
+        "docs" | "doc" => "docs",
+        "test" | "tests" => "tests",
+        "chore" => "chore",
+        "ci" => "ci",
+        "build" => "build",
+        _ => return None,
+    };
+    Some((label, breaking))
+}
+
+fn security_scope(text: &str) -> bool {
+    let Some((head, _)) = text.split_once(':') else {
+        return false;
+    };
+    head.split_once('(')
+        .and_then(|(_, scope)| scope.strip_suffix(')'))
+        .is_some_and(|scope| scope.split(',').any(|part| part.trim() == "security"))
+}
+
+fn security_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    ["auth", "credential", "secret", "seal", "token", "security"]
+        .iter()
+        .any(|part| {
+            path.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|s| s.starts_with(part))
+        })
+}
+
+/// Computes the desired Axle labels in stable order. A breaking label is additive to its
+/// conventional type; security is also additive when a security scope or sensitive path is
+/// present.
+pub fn desired_labels(input: &LabelInputs<'_>) -> Vec<String> {
+    let mut labels = BTreeSet::new();
+    labels.insert("axle".to_string());
+
+    let mut recognized = None;
+    let mut breaking = false;
+    for text in std::iter::once(input.title).chain(input.commits.iter().map(String::as_str)) {
+        if let Some((kind, is_breaking)) = conventional_type(text) {
+            recognized = Some(kind);
+            breaking |= is_breaking;
+            break;
+        }
+    }
+    if let Some(kind) = recognized {
+        labels.insert(kind.to_string());
+    }
+    if breaking {
+        labels.insert("breaking".to_string());
+    }
+
+    let text = std::iter::once(input.title)
+        .chain(input.commits.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let security_scope = text.lines().any(|line| {
+        security_scope(line) || line.starts_with("security:") || line.starts_with("security(")
+    });
+    if security_scope || input.files.iter().any(|path| security_path(path)) {
+        labels.insert("security".to_string());
+    }
+    if text
+        .lines()
+        .any(|line| line.starts_with("revert ") || line.starts_with("revert\""))
+    {
+        labels.insert("revert".to_string());
+    }
+    if input.title.to_ascii_lowercase().starts_with("release ")
+        || input.title.to_ascii_lowercase().starts_with("release:")
+        || input.title.to_ascii_lowercase().contains("release-plz")
+    {
+        labels.insert("release".to_string());
+    }
+    if input.title.to_ascii_lowercase().contains("[bot]")
+        || input.title.to_ascii_lowercase().starts_with("chore(deps)")
+        || input.title.to_ascii_lowercase().starts_with("build(deps)")
+    {
+        labels.insert("dependencies".to_string());
+    }
+
+    if input.risk == "high" || input.risk == "low" {
+        labels.insert(format!("risk:{}", input.risk));
+    }
+    if let Some(harness) = input.harness.filter(|name| !name.is_empty()) {
+        labels.insert(format!("agent:{harness}"));
+    }
+    if input.stacked {
+        labels.insert("stacked".to_string());
+    }
+    labels.into_iter().collect()
+}
+
+fn configured_name(names: &std::collections::BTreeMap<String, String>, label: &str) -> String {
+    if let Some(name) = names.get(label) {
+        return name.clone();
+    }
+    if let Some(harness) = label.strip_prefix("agent:")
+        && let Some(name) = names.get("agent")
+    {
+        return format!("{name}:{harness}");
+    }
+    names
+        .get(label)
+        .cloned()
+        .unwrap_or_else(|| label.to_string())
+}
+
+fn digest(labels: &[String]) -> String {
+    Sha256::digest(labels.join("\n").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The built-in linked-PR label rule. Its last successful desired set is stored as an engine
+/// mark, so unchanged observations make no Activity row and a later reversal can be applied.
+pub struct PullRequestLabels;
+
+impl Rule for PullRequestLabels {
+    fn id(&self) -> &'static str {
+        "pr_labels"
+    }
+
+    fn label(&self) -> &'static str {
+        "Pull request labels"
+    }
+
+    fn decide(
+        &self,
+        snapshot: &PrSnapshot,
+        marks: &[EngineMark],
+        ctx: &RuleContext<'_>,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        let rule = RuleId("pr_labels");
+        if ctx.task.is_none() || snapshot.change.state != super::model::CrState::Open {
+            return Decision::skip(rule, "labels apply to open pull requests linked to a task");
+        }
+        let desired = desired_labels(&LabelInputs {
+            title: &snapshot.change.title,
+            commits: &snapshot
+                .change
+                .commits
+                .iter()
+                .map(|commit| commit.message.clone())
+                .collect::<Vec<_>>(),
+            files: &snapshot
+                .change
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+            risk: &ctx.delivery.risk_tier,
+            harness: ctx.delivery.harness.as_deref(),
+            stacked: ctx.parents.iter().any(|parent| {
+                parent.change.state == super::model::CrState::Open
+                    && parent.change.source_branch == snapshot.change.target_branch
+            }),
+        })
+        .into_iter()
+        .map(|name| configured_name(&ctx.delivery.label_names, &name))
+        .collect::<Vec<_>>();
+        let latest_mark = marks
+            .iter()
+            .filter(|mark| mark.rule == "pr_labels")
+            .max_by_key(|mark| mark.created_at);
+        let latest = latest_mark
+            .and_then(|mark| mark.detail.get("labels"))
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
+        let from = latest
+            .as_deref()
+            .map(digest)
+            .unwrap_or_else(|| "initial".to_string());
+        let to = digest(&desired);
+        let idempotency_key = latest_mark
+            .and_then(|mark| mark.detail.get("action_key"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|_| latest.as_ref() == Some(&desired))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "pr-labels:{}/{}#{}:{from}:{to}",
+                    snapshot.repo.host, snapshot.repo.path, snapshot.change.number
+                )
+            });
+        let action = Action {
+            rule,
+            kind: ActionKind::Custom {
+                kind: "axle.pr_labels".to_string(),
+                payload: serde_json::json!({ "labels": desired }),
+            },
+            idempotency_key,
+            reason: "reconcile Axle-managed pull-request labels".to_string(),
+        };
+        if latest.as_ref() == Some(&desired) {
+            Decision::satisfied_replaying(rule, "the desired Axle labels are unchanged", action)
+        } else {
+            Decision::Act(action)
+        }
+    }
+}
+
+/// Performs a label reconciliation and records the desired set as the rule's last mark.
+pub struct PullRequestLabelHandler {
+    client: Arc<GithubClient>,
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+}
+
+impl PullRequestLabelHandler {
+    pub fn new(client: Arc<GithubClient>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            client,
+            store,
+            clock,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionHandler for PullRequestLabelHandler {
+    fn kind(&self) -> &str {
+        "axle.pr_labels"
+    }
+
+    async fn execute(&self, action: &Action, target: &ActionTarget<'_>) -> HandlerOutcome {
+        let Some(repo) = RepoRef::parse(&target.key.repo_path) else {
+            return HandlerOutcome::Failed {
+                class: "invalid_repo".into(),
+                message: "the pull request repository path is invalid".into(),
+            };
+        };
+        let labels: Vec<String> = match serde_json::from_value(
+            action
+                .kind
+                .detail()
+                .get("labels")
+                .cloned()
+                .unwrap_or_default(),
+        ) {
+            Ok(labels) => labels,
+            Err(_) => {
+                return HandlerOutcome::Failed {
+                    class: "invalid_labels".into(),
+                    message: "the engine's planned labels could not be read".into(),
+                };
+            }
+        };
+        match self.client.reconcile_pr_labels(&repo, target.key.number, &labels).await {
+            Ok(changed) => {
+                let detail = serde_json::json!({"labels": labels, "action_key": action.idempotency_key});
+                if let Err(error) = self.store.put_engine_mark(&EngineMarkWrite {
+                    key: target.key,
+                    head_sha: target.head_sha,
+                    rule: "pr_labels",
+                    detail: &detail,
+                    now: self.clock.now(),
+                }).await {
+                    return HandlerOutcome::Failed {
+                        class: "store".into(),
+                        message: error.to_string(),
+                    };
+                }
+                if changed {
+                    HandlerOutcome::Done
+                } else {
+                    HandlerOutcome::Skipped { reason: "Axle labels already match the desired set".into() }
+                }
+            }
+            Err(GhError::NoToken) => HandlerOutcome::Failed {
+                class: "no_write_credential".into(),
+                message: "no write credential covers this repository".into(),
+            },
+            Err(GhError::Unexpected(403)) => HandlerOutcome::Failed {
+                class: "missing_issues_write".into(),
+                message: "GitHub refused label management; the App needs Issues: write on this repository".into(),
+            },
+            Err(error) => HandlerOutcome::Failed {
+                class: crate::delivery::engine::perform::gh_class(&error),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_type_security_risk_agent_and_stack_labels() {
+        let input = LabelInputs {
+            title: "feat(auth)!: rotate session token",
+            commits: &[],
+            files: &["src/service/auth.rs".to_string()],
+            risk: "high",
+            harness: Some("codex"),
+            stacked: true,
+        };
+        assert_eq!(
+            desired_labels(&input),
+            [
+                "agent:codex",
+                "axle",
+                "breaking",
+                "feature",
+                "risk:high",
+                "security",
+                "stacked"
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_commit_type_and_marks_dependencies_and_reverts() {
+        let input = LabelInputs {
+            title: "Dependabot update [bot]",
+            commits: &[
+                "revert \\\"feat: add api\\\"".to_string(),
+                "fix: repair".to_string(),
+            ],
+            files: &[],
+            risk: "low",
+            harness: None,
+            stacked: false,
+        };
+        let labels = desired_labels(&input);
+        assert!(labels.contains(&"bug".to_string()));
+        assert!(labels.contains(&"dependencies".to_string()));
+        assert!(labels.contains(&"revert".to_string()));
+        assert!(labels.contains(&"risk:low".to_string()));
+    }
+}

@@ -35,7 +35,7 @@ macro_rules! fragment {
     "author { __typename login } headRefName headRefOid isCrossRepository baseRefName baseRefOid ",
     "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
     "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
-    "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { nodes { user { login } email } } } } } ",
+    "commits(last: 30) { totalCount nodes { commit { oid messageHeadline authors(first: 3) { nodes { user { login } email } } } } } ",
     "latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state ",
     "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
@@ -456,6 +456,8 @@ pub(crate) struct GqlCommitNode {
 pub(crate) struct GqlCommit {
     #[serde(default)]
     pub oid: String,
+    #[serde(default)]
+    pub message_headline: String,
     #[serde(default)]
     pub authors: Conn<GqlCommitAuthor>,
 }

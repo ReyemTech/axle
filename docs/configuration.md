@@ -169,6 +169,7 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges (or enqueues, where the base branch has a merge queue) with the merge credential, never as an admin. |
 | `delivery.auto_merge_tiers` | per project | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" \| "low"}` (`presets` optional) | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
 | `delivery.auto_merge_presets` | your defaults only | JSON `{"<name>": {"description": text, "high": [globs], "low": [globs], "default": "high" \| "low"}}` | `{}` | Your own presets, which risk tiers name as `custom:<name>`. At most 50. |
+| `delivery.pr_labels` | per project | JSON `{"mode": "shadow" \| "live", "names": {label: name}}` | `{"mode":"shadow","names":{}}` | Plan or reconcile Axle-owned labels on linked pull requests. Live mode requires GitHub App Issues: write. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
 

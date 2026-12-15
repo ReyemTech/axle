@@ -125,6 +125,8 @@ pub enum Kind {
     /// `{"<name>": {"description", "high", "low", "default"}}`: the owner's own auto-merge
     /// presets.
     RiskPresets,
+    /// `{"mode": "shadow" | "live", "names": {label: name}}` for Axle PR labels.
+    LabelPolicy,
 }
 
 /// One registered key.
@@ -180,6 +182,7 @@ impl KeySpec {
             Kind::Login => login(v),
             Kind::RiskTiers => risk_tiers(v),
             Kind::RiskPresets => risk_presets(v),
+            Kind::LabelPolicy => label_policy(v),
         }
     }
 }
@@ -532,6 +535,19 @@ pub static KEYS: [KeySpec; 50] = [
         per_project: false,
         enforced: true,
         default: || json!({}),
+    },
+    KeySpec {
+        key: "delivery.pr_labels",
+        label: "Pull request labels",
+        help: "Whether Axle labels linked pull requests: shadow (the default, records the \
+               labels it would apply) or live (creates and reconciles Axle-owned labels; \
+               requires Issues: write). Optional names let this project use its own label \
+               names. Enter JSON: {\"mode\": \"shadow\", \"names\": {\"feature\": \
+               \"type: feature\"}}.",
+        kind: Kind::LabelPolicy,
+        per_project: true,
+        enforced: true,
+        default: || json!({"mode": "shadow", "names": {}}),
     },
     KeySpec {
         key: "delivery.auto_merge_release_prs",
@@ -1106,6 +1122,68 @@ fn risk_presets(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// A label mode and optional names keyed by the built-in label id.
+fn label_policy(v: &Value) -> Result<Value, String> {
+    const LABELS: &[&str] = &[
+        "axle",
+        "feature",
+        "bug",
+        "performance",
+        "refactor",
+        "docs",
+        "tests",
+        "chore",
+        "ci",
+        "build",
+        "security",
+        "breaking",
+        "release",
+        "revert",
+        "dependencies",
+        "risk:high",
+        "risk:low",
+        "agent",
+        "stacked",
+    ];
+    let o = object(v, &["mode", "names"])?;
+    let mode = field(o, "mode", &["shadow", "live"])?;
+    let names = o["names"]
+        .as_object()
+        .ok_or_else(|| "names must be an object of label ids to names".to_string())?;
+    if names.len() > LABELS.len() {
+        return Err(format!("names may set at most {} labels", LABELS.len()));
+    }
+    let mut out = Map::new();
+    for (id, name) in names {
+        if !LABELS.contains(&id.as_str()) {
+            return Err(format!("unknown label id {id:?}"));
+        }
+        let name = name
+            .as_str()
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty() && name.len() <= 50 && !name.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                format!("{id} must be a non-empty label name of at most 50 characters")
+            })?;
+        out.insert(id.clone(), json!(name));
+    }
+    let names = Value::Object(out);
+    let mut unique = std::collections::BTreeSet::new();
+    for name in names
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, v)| v.as_str())
+    {
+        if !unique.insert(name.to_ascii_lowercase()) {
+            return Err("label names must be unique (ignoring case)".to_string());
+        }
+    }
+    Ok(json!({"mode": mode, "names": names}))
+}
+
 /// `delivery.auto_merge_tiers` from the Settings list editor: `high` and `low` hold one glob
 /// per line. Lines are trimmed, blank lines and duplicates (after normalising) dropped, and
 /// each glob is checked as the setting checks it. An error names the list and the line,
@@ -1526,6 +1604,16 @@ impl Effective {
             Ok(r) => RiskTiers::new(&r.high, &r.low, r.default),
             Err(why) => RiskTiers::all_high_because(why),
         }
+    }
+
+    /// `delivery.pr_labels`: project label mode and optional names.
+    pub fn pr_labels(&self) -> Value {
+        self.value("delivery.pr_labels")
+    }
+
+    /// Whether linked-PR labels may be written to GitHub for this project.
+    pub fn pr_labels_live(&self) -> bool {
+        self.value("delivery.pr_labels")["mode"].as_str() == Some("live")
     }
 
     /// `delivery.auto_merge_release_prs`.
@@ -2027,6 +2115,40 @@ mod tests {
         ] {
             assert!(check(SettingScope::User, key, &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn project_pr_label_policy_defaults_to_shadow_and_accepts_names() {
+        let project = SettingScope::Project(ProjectId::new());
+        let spec = spec("delivery.pr_labels").unwrap();
+        assert_eq!(spec.default_value(), json!({"mode": "shadow", "names": {}}));
+        assert_eq!(
+            spec.validate(&json!({"mode": "live", "names": {"feature": "type: feature"}}))
+                .unwrap(),
+            json!({"mode": "live", "names": {"feature": "type: feature"}})
+        );
+        assert!(
+            check(
+                project,
+                "delivery.pr_labels",
+                &json!({"mode": "live", "names": {"feature": "feature", "bug": "FEATURE"}})
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                project,
+                "delivery.pr_labels",
+                &json!({"mode": "yes", "names": {}})
+            )
+            .is_err()
+        );
+        assert!(!Effective::defaults().pr_labels_live());
+        let live = [row(
+            "delivery.pr_labels",
+            json!({"mode": "live", "names": {}}),
+        )];
+        assert!(Effective::resolve(&[], Some(&live)).pr_labels_live());
     }
 
     #[test]

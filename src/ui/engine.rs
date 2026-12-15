@@ -184,6 +184,7 @@ struct EnginePage {
     owners: Vec<OwnerRow>,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
+    label_permission_notice: bool,
 }
 
 impl EnginePage {
@@ -270,12 +271,23 @@ async fn page(
     let shell = Shell::load(state, &session, Nav::Engine).await?;
     // The rule owners sit on the Health tab, under its panel: the other tabs start with
     // their own content.
-    let (owners, overrides, stage_rules) = if health.is_some() {
+    let (owners, overrides, stage_rules, label_permission_notice) = if health.is_some() {
         let (owners, overrides) = owners(state, &defaults).await?;
         let rules = stage_rules(state, &shell, stage_project.as_deref()).await?;
-        (owners, overrides, rules)
+        let label_permission_notice = !state
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("pr_labels".into()),
+                outcome: Some(ActionOutcome::Failed),
+                limit: 1,
+                ..EngineActionFilter::default()
+            })
+            .await?
+            .iter()
+            .all(|action| action.error_class.as_deref() != Some("missing_issues_write"));
+        (owners, overrides, rules, label_permission_notice)
     } else {
-        (Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), None, false)
     };
     html(&EnginePage {
         shell,
@@ -299,6 +311,7 @@ async fn page(
         owners,
         overrides,
         stage_rules,
+        label_permission_notice,
     })
 }
 

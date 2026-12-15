@@ -16,6 +16,7 @@ use super::decide::{
     FindingsNote, ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget,
     StageMerged, builtin_kind,
 };
+use super::labels::PullRequestLabels;
 use super::model::{FieldSet, PrSnapshot};
 use crate::store::{EngineMark, PrKey};
 
@@ -76,7 +77,7 @@ impl RuleRegistry {
     /// The built-in rules, in the order `decide` runs them.
     pub fn builtin() -> Self {
         let mut r = Self::new();
-        let rules: [Arc<dyn Rule>; 13] = [
+        let rules: [Arc<dyn Rule>; 14] = [
             Arc::new(CiNote),
             Arc::new(FindingsNote),
             Arc::new(ReviewRound),
@@ -90,6 +91,7 @@ impl RuleRegistry {
             Arc::new(AutoMerge),
             Arc::new(StackRegister),
             Arc::new(StackOrder),
+            Arc::new(PullRequestLabels),
         ];
         for rule in rules {
             r.register(rule).expect("built-in rule ids are unique");
@@ -292,6 +294,7 @@ mod tests {
                 "auto_merge",
                 "stack_register",
                 "stack_order",
+                "pr_labels",
             ]
         );
     }

@@ -93,6 +93,9 @@ pub struct Person {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commit {
     pub sha: String,
+    /// The commit subject, used for deterministic PR label classification.
+    #[serde(default)]
+    pub message: String,
     pub authors: Vec<String>,
 }
 
@@ -1335,6 +1338,7 @@ mod tests {
                 merge_state: MergeState::Clean,
                 commits: vec![Commit {
                     sha: "aaa".into(),
+                    message: "feat: add thing".into(),
                     authors: vec!["octo".into()],
                 }],
                 commits_complete: true,

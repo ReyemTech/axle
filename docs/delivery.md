@@ -482,7 +482,8 @@ through a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only
 `AXL_GITHUB_MERGE_TOKEN` is optional: a second fine-grained token for the same repositories.
 Axle uses it for every write: **Merge PR** on the task page, the engine's review
 requests and review-cap note ([review rounds](#review-rounds-and-findings)), and
-retargeting stacked child PRs ([stacked pull requests](#stacked-pull-requests)). It needs
+retargeting stacked child PRs ([stacked pull requests](#stacked-pull-requests)) and live
+pull-request label reconciliation ([pull-request labels](#pull-request-labels)). It needs
 these repository permissions:
 
 | Permission | Access | Used for |
@@ -490,6 +491,7 @@ these repository permissions:
 | Metadata | Read-only | Required by GitHub for every fine-grained token |
 | Contents | Read and write | Merging a PR (also through the merge queue) |
 | Pull requests | Read and write | Posting review requests and the review-cap note on a PR, and changing a stacked child PR's base branch |
+| Issues | Read and write | Creating, adding, and removing labels when `delivery.pr_labels` is live |
 | Workflows | Read and write | Only if your PRs change files under `.github/workflows/`: GitHub refuses to merge those with a token that lacks it |
 
 Without it nothing merges from the UI, no review round is requested (the owner's agent is
@@ -630,7 +632,7 @@ merge token:
 
 ```sh
 axl github token            # read token: Pull requests, Contents, Commit statuses, Deployments (read)
-axl github token --merge    # merge token: Contents and Pull requests (read and write)
+axl github token --merge    # merge token: Contents, Pull requests and Issues (read and write)
 ```
 
 Each opens GitHub's token form already filled in (pick the repositories, click
@@ -1625,3 +1627,20 @@ task it names; it never moves a stage. A Released or Deployed stage reached by a
 the signal's `version`, `environment` and `url` on its timeline row.
 
 Releases and deployments read from GitHub come in a later release.
+
+## Pull-request labels
+
+For every linked task PR, the delivery engine plans an `axle` label, a conventional type
+label, risk tier, the task owner's harness, and `stacked` when the PR targets another PR.
+It also marks breaking changes, security-sensitive changes, release PRs, reverts, and
+dependency updates when their title, commits, or changed paths identify them. Type comes
+from the PR title first and then from commit messages. The project may rename the built-in
+labels in `delivery.pr_labels`.
+
+`delivery.pr_labels` defaults to `{"mode":"shadow","names":{}}`: the Engine page records
+the labels Axle would apply, without changing GitHub. Set its mode to `live` to reconcile
+labels on linked PRs after a push. Live mode creates missing labels with an Axle ownership
+marker, adds the desired labels, and removes only labels that Axle created. A same-name
+manual label is left untouched. Live mode requires the GitHub App's **Issues: write**
+permission; GitHub may ask an installation administrator to approve the permission change.
+The Engine page reports a rejected label write with the missing permission.

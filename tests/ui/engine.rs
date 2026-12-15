@@ -23,6 +23,7 @@ struct Row<'a> {
     mode: ActionMode,
     outcome: ActionOutcome,
     credential: Option<&'a str>,
+    error_class: Option<&'a str>,
     task: Option<uuid::Uuid>,
     at: time::OffsetDateTime,
 }
@@ -39,6 +40,7 @@ impl<'a> Row<'a> {
             mode: ActionMode::Shadow,
             outcome: ActionOutcome::Skipped,
             credential: None,
+            error_class: None,
             task: None,
             at: datetime!(2026-11-27 09:00 UTC),
         }
@@ -61,7 +63,7 @@ async fn seed(app: &App, r: Row<'_>) {
             reason: r.reason,
             mode: r.mode,
             outcome: r.outcome,
-            error_class: None,
+            error_class: r.error_class,
             credential: r.credential,
             detail: &detail,
             now: r.at,
@@ -99,6 +101,30 @@ async fn seed_dequeue(app: &App, number: i64, reason: Option<&str>, at: time::Of
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn engine_health_explains_missing_label_write_permission() {
+    let app = app().await;
+    let cookie = app.login().await;
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Action,
+            kind: Some("axle.pr_labels"),
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Failed,
+            error_class: Some("missing_issues_write"),
+            ..Row::skip("acme/web", 8, "pr_labels", "label update refused")
+        },
+    )
+    .await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = page.text();
+    assert!(text.contains("Pull-request labels need GitHub permission"));
+    assert!(text.contains("Issues: write"));
+    assert!(text.contains("approve the updated installation permissions"));
 }
 
 #[tokio::test]

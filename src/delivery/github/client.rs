@@ -30,6 +30,7 @@ use crate::store::Store;
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
+const REST_API_VERSION: &str = "2022-11-28";
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
 /// rendering and htmx refreshes do not spend one GraphQL request each.
 const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
@@ -295,6 +296,43 @@ fn plain_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct WireIssueLabel {
+    name: String,
+    description: Option<String>,
+}
+
+fn path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn label_color(name: &str) -> &'static str {
+    if name.starts_with("risk:") {
+        "d93f0b"
+    } else if name.starts_with("agent:") {
+        "5319e7"
+    } else {
+        match name {
+            "axle" => "1d76db",
+            "security" | "breaking" => "b60205",
+            "bug" => "d73a4a",
+            "feature" => "0e8a16",
+            "performance" => "fbca04",
+            "stacked" => "c5def5",
+            _ => "ededed",
+        }
+    }
+}
+
 impl GithubClient {
     pub fn new(
         api_url: String,
@@ -523,6 +561,141 @@ impl GithubClient {
         serde_json::from_slice(&bytes)
             .map(Unstacked::Remaining)
             .map_err(|_| StackError::Gh(GhError::Decode))
+    }
+
+    /// Reconciles Axle's desired labels on a pull request while preserving every label that
+    /// Axle did not create. Axle-owned repository labels carry a fixed description marker;
+    /// labels with the same name but without that marker are treated as manual.
+    pub async fn reconcile_pr_labels(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        desired: &[String],
+    ) -> Result<bool, GhError> {
+        const MARKER: &str = "Managed by Axle (delivery engine).";
+        if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        let Fetched::Fresh { body: current, .. } = self
+            .get_fresh::<Vec<WireIssueLabel>>(
+                repo,
+                &format!("/issues/{number}/labels?per_page=100"),
+            )
+            .await?
+        else {
+            return Err(GhError::Decode);
+        };
+
+        let mut created = false;
+        for name in desired {
+            let path = format!("/labels/{}", path_segment(name));
+            match self.get_fresh::<WireIssueLabel>(repo, &path).await {
+                Ok(Fetched::Fresh { .. }) => {}
+                Ok(Fetched::NotModified) => return Err(GhError::Decode),
+                Err(GhError::Unexpected(404) | GhError::NotFound) => {
+                    let body = serde_json::json!({
+                        "name": name,
+                        "color": label_color(name),
+                        "description": MARKER,
+                    });
+                    match self
+                        .label_request(repo, reqwest::Method::POST, "/labels", Some(body))
+                        .await
+                    {
+                        Ok(_) => created = true,
+                        // A concurrent creator or an existing manual label is a collision.
+                        // Keep it untouched and let the issue label operation use its name.
+                        Err(GhError::Unexpected(422)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let current_names: std::collections::HashSet<&str> =
+            current.iter().map(|label| label.name.as_str()).collect();
+        let add: Vec<&String> = desired
+            .iter()
+            .filter(|name| !current_names.contains(name.as_str()))
+            .collect();
+        if !add.is_empty() {
+            self.label_request(
+                repo,
+                reqwest::Method::POST,
+                &format!("/issues/{number}/labels"),
+                Some(serde_json::json!({ "labels": add })),
+            )
+            .await?;
+        }
+
+        let desired_names: std::collections::HashSet<&str> =
+            desired.iter().map(String::as_str).collect();
+        let mut changed = created || !add.is_empty();
+        for label in current
+            .iter()
+            .filter(|label| label.description.as_deref() == Some(MARKER))
+            .filter(|label| !desired_names.contains(label.name.as_str()))
+        {
+            self.label_request(
+                repo,
+                reqwest::Method::DELETE,
+                &format!("/issues/{number}/labels/{}", path_segment(&label.name)),
+                None,
+            )
+            .await?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    async fn label_request(
+        &self,
+        repo: &RepoRef,
+        method: reqwest::Method,
+        suffix: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<Vec<u8>, GhError> {
+        let Resolved { token, source: _ } = self
+            .creds
+            .resolve(repo, TokenPurpose::Merge)
+            .await
+            .map_err(cred_err)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!(
+            "/repos/{}/{}/{}",
+            repo.owner,
+            repo.name,
+            suffix.trim_start_matches('/')
+        );
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", REST_API_VERSION)
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        drop(token);
+        let response = req.send().await.map_err(|_| GhError::Unreachable)?;
+        self.read_rate(response.headers());
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.map_err(|_| GhError::Unreachable)?;
+        if status.is_success() || status == StatusCode::NO_CONTENT {
+            return Ok(bytes.to_vec());
+        }
+        if status == StatusCode::FORBIDDEN {
+            if let Some(error) = rate_limit(status.as_u16(), &headers, &bytes, self.clock.now()) {
+                Err(error)
+            } else {
+                Err(GhError::Unexpected(403))
+            }
+        } else {
+            Err(classify(status, &headers, self.clock.now()))
+        }
     }
 
     /// One stacks API request with the credential `purpose` resolves: the status and body of
