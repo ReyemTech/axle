@@ -8,6 +8,11 @@
 //! nothing, so CLI commands that open the store stay quiet. One migrator runs at a time:
 //! Postgres takes sqlx's advisory lock without queueing (`lock_postgres`), SQLite an OS lock
 //! on a file next to the database (`lock_sqlite_file`).
+//!
+//! An applied migration this binary does not know (a newer axl ran it; this is a rollback,
+//! or an old pod restarting mid-rollout) is tolerated when it was additive, and refuses the
+//! start when its name says `contract` or `rebuild` (`is_breaking_name`): what it dropped or
+//! changed is what this binary may still read.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -42,13 +47,26 @@ pub const POSTGRES_PATCHES: &[Patch] = &[Patch {
 /// SQLite's planner picks the indexed plan without statistics: no patch.
 pub const SQLITE_PATCHES: &[Patch] = &[];
 
-/// The Postgres migrations, patched.
-pub static POSTGRES: LazyLock<Migrator> =
-    LazyLock::new(|| patched(&sqlx::migrate!("migrations/postgres"), POSTGRES_PATCHES));
+/// The Postgres migrations, patched, tolerating a newer axl's additive ones.
+pub static POSTGRES: LazyLock<Migrator> = LazyLock::new(|| Migrator {
+    ignore_missing: true,
+    ..patched(&sqlx::migrate!("migrations/postgres"), POSTGRES_PATCHES)
+});
 
-/// The SQLite migrations, patched.
-pub static SQLITE: LazyLock<Migrator> =
-    LazyLock::new(|| patched(&sqlx::migrate!("migrations/sqlite"), SQLITE_PATCHES));
+/// The SQLite migrations, patched, tolerating a newer axl's additive ones.
+pub static SQLITE: LazyLock<Migrator> = LazyLock::new(|| Migrator {
+    ignore_missing: true,
+    ..patched(&sqlx::migrate!("migrations/sqlite"), SQLITE_PATCHES)
+});
+
+/// Whether a migration's file name or description (`contract_drop_x`, `contract drop x`)
+/// names it a contract or rebuild step: a word `contract` or `rebuild`. A migration marked
+/// `-- axl:contract` or `-- axl:rebuild` must be named so (`tests/migrations.rs`), because an
+/// older axl sees only the description sqlx records in `_sqlx_migrations`.
+pub fn is_breaking_name(name: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("contract") || word.eq_ignore_ascii_case("rebuild"))
+}
 
 /// `migrator` with each patch's SQL in place of its version's, keeping that version's
 /// checksum. Panics on a patch whose version `migrator` lacks: a patch of nothing is a bug.
@@ -112,8 +130,10 @@ pub struct MigrationReport {
 }
 
 /// Runs `migrator` on `conn` with `Migrator::run`'s semantics, passing a progress line to
-/// `log` before and after each migration it applies (nothing when none is pending).
-pub async fn run_logged<C>(
+/// `log` before and after each migration it applies (nothing when none is pending). An
+/// applied migration `migrator` lacks is an error unless `ignore_missing`, and always when
+/// `is_breaking_name` says it was a contract or rebuild step.
+pub async fn run_logged<C, DB>(
     migrator: &Migrator,
     conn: &mut C,
     lock: MigrationLock,
@@ -121,6 +141,10 @@ pub async fn run_logged<C>(
 ) -> Result<MigrationReport, MigrateError>
 where
     C: Migrate + ?Sized,
+    DB: sqlx::Database,
+    for<'c> &'c mut C: sqlx::Executor<'c, Database = DB>,
+    for<'r> (i64, String): sqlx::FromRow<'r, DB::Row>,
+    DB::Arguments: sqlx::IntoArguments<DB>,
 {
     let started = Instant::now();
     let locking = migrator.locking && lock == MigrationLock::Take;
@@ -135,10 +159,28 @@ where
         return Err(MigrateError::Dirty(version));
     }
     let applied = conn.list_applied_migrations(&migrator.table_name).await?;
-    if !migrator.ignore_missing {
-        let known: HashSet<i64> = migrator.iter().map(|m| m.version).collect();
-        if let Some(missing) = applied.iter().find(|m| !known.contains(&m.version)) {
-            return Err(MigrateError::VersionMissing(missing.version));
+    let known: HashSet<i64> = migrator.iter().map(|m| m.version).collect();
+    if applied.iter().any(|m| !known.contains(&m.version)) {
+        // sqlx's `AppliedMigration` has no description: read it.
+        let unknown: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT version, description FROM {} ORDER BY version",
+            migrator.table_name
+        )))
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut unknown = unknown.into_iter().filter(|(v, _)| !known.contains(v));
+        if let Some((version, name)) = unknown.clone().find(|(_, d)| is_breaking_name(d)) {
+            return Err(MigrateError::Source(
+                format!(
+                    "the database was migrated by a newer axl with a breaking step \
+                     {version} {name}; upgrade axl, or restore the database backup taken \
+                     before that upgrade"
+                )
+                .into(),
+            ));
+        }
+        if let Some((version, _)) = unknown.next().filter(|_| !migrator.ignore_missing) {
+            return Err(MigrateError::VersionMissing(version));
         }
     }
     let applied: HashMap<i64, _> = applied.into_iter().map(|m| (m.version, m)).collect();

@@ -40,9 +40,12 @@ release no longer reads.
   role's `GRANT`s run under it too, so pods starting together are safe without a
   pre-upgrade Job. The chart runs one replica with `maxSurge: 0`, so the old pod stops
   before the new one migrates.
-- **Rollback.** An older axl refuses a database that has a migration it does not know
-  (`VersionMissing`) and does not start. After a release that migrated, fix forward with a
-  new release, or restore the database backup taken before the upgrade.
+- **Rollback.** An older axl starts on a database a newer one migrated with additive
+  migrations, so `helm rollback` across additive releases is safe, and so is an old pod
+  restarting mid-rollout, as long as the older release is newer than v0.2.6: v0.2.6 and
+  earlier refuse any migration they do not know (`VersionMissing`), additive or not. It refuses a database with a newer contract or rebuild step (a
+  migration named `…_contract_…` or `…_rebuild_…`) and says so: after such a release, fix
+  forward with a new release, or restore the database backup taken before the upgrade.
 
 ### Refresh the price table
 

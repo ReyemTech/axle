@@ -94,9 +94,10 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
 sqlx 0.9 (`sqlx::migrate!`) takes a migration's version from the integer before the first `_`
 in its file name; `0015_x.sql` is version 15. On every start it applies each pending migration
 in ascending version order, including one whose version is lower than a version already
-applied: it does not skip it and does not error. It does error when a version recorded as
-applied is missing from the source, or when an applied file's checksum changed.
-`tests/migrations.rs` pins this behaviour.
+applied: it does not skip it and does not error. It errors when an applied file's checksum
+changed. axl's own migrator (`store::migrate`) tolerates an applied version the binary does
+not have (a rollback, or an old pod mid-rollout) unless its name marks it a contract or
+rebuild step. `tests/migrations.rs` pins this behaviour.
 
 - `0001`–`0015` are the historical sequential versions. Never rename them: a new name is a
   new version, and every deployed database would fail to start.
@@ -140,6 +141,11 @@ applied is missing from the source, or when an applied file's checksum changed.
     COLUMN … NOT NULL` without `DEFAULT` in a new migration, unless the file carries
     `-- axl:contract <why>` (a contract step) or `-- axl:rebuild <why>` (a SQLite rebuild
     that keeps every column). Review checks the why; the rest of this list is review only.
+  - A marked migration, and only a marked one, has `contract` or `rebuild` as a word in its
+    file name (`202612200000_contract_drop_x.sql`); the same test checks the pairing. An
+    older axl sees only that name (sqlx records it in `_sqlx_migrations`): it starts on a
+    database with a newer additive migration, and refuses one with a newer contract or
+    rebuild step (`store::migrate::is_breaking_name`).
   - The runtime `GRANT`s (`postgres/roles.rs`) run under the migration lock, after the
     migrations; the chart's `migrate` init container needs no pre-upgrade Job.
 - Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
