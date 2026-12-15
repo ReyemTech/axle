@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::store::{
     AttemptQuery, ClaimReceiver, ReceiverClaim, ReceiverLease, RequestAdmission, RequestInsert,
-    StoreError, StoreResult, to_u32,
+    StoreError, StoreResult, WakeCapQuery, WakeCaps, to_u32,
 };
 
 use super::PostgresStore;
@@ -241,6 +241,95 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let col =
+            |f: fn(&WakeAttempt) -> Option<uuid::Uuid>| rows.iter().map(f).collect::<Vec<_>>();
+        let text = |f: fn(&WakeAttempt) -> Option<String>| rows.iter().map(f).collect::<Vec<_>>();
+        let ids: Vec<uuid::Uuid> = rows.iter().map(|a| a.id).collect();
+        let at: Vec<OffsetDateTime> = rows.iter().map(|a| a.at).collect();
+        let mut tx = begin(&self.db).await?;
+        // The senders resolve through merges in the statement, under `MERGE_LOCK`.
+        sqlx::query(
+            "INSERT INTO wake_attempts
+                 (id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                  outcome, detail, pr_url, created_at)
+             SELECT r.id, r.kind, r.trigger, r.task_id, r.session_id,
+                    COALESCE((SELECT merged_into FROM agents WHERE id = r.from_agent_id),
+                             r.from_agent_id),
+                    r.runner_id, r.run_id, r.outcome, r.detail, r.pr_url, r.created_at
+               FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::uuid[], $5::uuid[],
+                           $6::uuid[], $7::uuid[], $8::uuid[], $9::text[], $10::text[],
+                           $11::text[], $12::timestamptz[])
+                 AS r(id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
+                      outcome, detail, pr_url, created_at)",
+        )
+        .bind(ids)
+        .bind(text(|a| Some(a.kind.as_str().to_string())))
+        .bind(text(|a| Some(a.trigger.as_str().to_string())))
+        .bind(col(|a| a.task_id.map(|t| t.as_uuid())))
+        .bind(col(|a| a.session_id.map(|s| s.as_uuid())))
+        .bind(col(|a| a.from_agent_id.map(|g| g.as_uuid())))
+        .bind(col(|a| a.runner_id))
+        .bind(col(|a| a.run_id))
+        .bind(text(|a| Some(a.outcome.as_str().to_string())))
+        .bind(text(|a| a.detail.clone()))
+        .bind(text(|a| a.pr_url.clone()))
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn wake_caps(
+        &self,
+        q: &WakeCapQuery,
+    ) -> StoreResult<Vec<(SessionId, WakeCaps)>> {
+        if q.sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = q.sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows: Vec<(uuid::Uuid, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT session_id,
+                    COUNT(*) FILTER (WHERE outcome = 'sent' AND created_at >= $2
+                                       AND (detail IS NULL OR detail <> 'coalesced')),
+                    COUNT(*) FILTER (WHERE outcome = 'sent' AND created_at >= $3
+                                       AND (detail IS NULL OR detail <> 'coalesced')),
+                    COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id = $4
+                                       AND created_at >= $5),
+                    COUNT(*) FILTER (WHERE outcome IN ('failed', 'held', 'refused')
+                                       AND task_id = $4)
+               FROM wake_attempts
+              WHERE scope_id = axl_current_scope() AND kind = 'wake'
+                AND session_id = ANY($1)
+                AND (created_at >= $3 OR task_id = $4)
+              GROUP BY session_id",
+        )
+        .bind(ids)
+        .bind(q.minute_since)
+        .bind(q.hour_since)
+        .bind(q.task.map(|t| t.as_uuid()))
+        .bind(q.gap_since)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(s, minute, hour, recent, gave_up)| {
+                Ok((
+                    s.into(),
+                    WakeCaps {
+                        last_minute: to_u32(minute)?,
+                        last_hour: to_u32(hour)?,
+                        task_recent: to_u32(recent)?,
+                        task_gave_up: to_u32(gave_up)?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     // Every wake-log read names the scope as well as the row-level security policy: the

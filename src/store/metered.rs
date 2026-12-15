@@ -981,6 +981,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        self.timed(
+            "insert_wake_attempts",
+            self.inner.insert_wake_attempts(rows),
+        )
+        .await
+    }
+
+    async fn wake_caps(&self, q: &WakeCapQuery) -> StoreResult<Vec<(SessionId, WakeCaps)>> {
+        self.timed("wake_caps", self.inner.wake_caps(q)).await
+    }
+
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
         self.timed("last_wakes_sent", self.inner.last_wakes_sent(sessions))
             .await
@@ -1233,6 +1245,11 @@ impl Store for MeteredStore {
 
     async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
         self.timed("defer_wake", self.inner.defer_wake(w)).await
+    }
+
+    async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>> {
+        self.timed("defer_wakes", self.inner.defer_wakes(rows))
+            .await
     }
 
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>> {

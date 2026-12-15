@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::store::{
     AttemptQuery, ClaimReceiver, ReceiverClaim, ReceiverLease, RequestAdmission, RequestInsert,
-    StoreError, StoreResult, to_u32,
+    StoreError, StoreResult, WakeCapQuery, WakeCaps, to_u32,
 };
 
 use super::SqliteStore;
@@ -270,6 +270,103 @@ impl SqliteStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let listed: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id.to_string(),
+                    "kind": a.kind.as_str(),
+                    "trigger": a.trigger.as_str(),
+                    "task": a.task_id.map(|t| t.to_string()),
+                    "session": a.session_id.map(|s| s.to_string()),
+                    "from": a.from_agent_id.map(|g| g.to_string()),
+                    "runner": a.runner_id.map(|r| r.to_string()),
+                    "run": a.run_id.map(|r| r.to_string()),
+                    "outcome": a.outcome.as_str(),
+                    "detail": a.detail,
+                    "pr_url": a.pr_url,
+                    "at": ts::enc(a.at),
+                })
+            })
+            .collect();
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO wake_attempts
+                 (scope_id, id, kind, trigger, task_id, session_id, from_agent_id, runner_id,
+                  run_id, outcome, detail, pr_url, created_at)
+             SELECT ?1, json_extract(value, '$.id'), json_extract(value, '$.kind'),
+                    json_extract(value, '$.trigger'), json_extract(value, '$.task'),
+                    json_extract(value, '$.session'),
+                    COALESCE((SELECT merged_into FROM agents
+                               WHERE scope_id = ?1 AND id = json_extract(value, '$.from')),
+                             json_extract(value, '$.from')),
+                    json_extract(value, '$.runner'), json_extract(value, '$.run'),
+                    json_extract(value, '$.outcome'), json_extract(value, '$.detail'),
+                    json_extract(value, '$.pr_url'), json_extract(value, '$.at')
+               FROM json_each(?2)",
+        )
+        .bind(in_scope)
+        .bind(serde_json::Value::Array(listed).to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn wake_caps(
+        &self,
+        q: &WakeCapQuery,
+    ) -> StoreResult<Vec<(SessionId, WakeCaps)>> {
+        if q.sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed =
+            serde_json::to_string(&q.sessions.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .expect("strings serialize");
+        let rows: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT session_id,
+                    SUM(CASE WHEN outcome = 'sent' AND created_at >= ?3
+                              AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN outcome = 'sent' AND created_at >= ?4
+                              AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN outcome = 'sent' AND task_id = ?5 AND created_at >= ?6
+                             THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN outcome IN ('failed', 'held', 'refused') AND task_id = ?5
+                             THEN 1 ELSE 0 END)
+               FROM wake_attempts
+              WHERE scope_id = ?1 AND kind = 'wake'
+                AND session_id IN (SELECT value FROM json_each(?2))
+                AND (created_at >= ?4 OR task_id = ?5)
+              GROUP BY session_id",
+        )
+        .bind(self.db.scope())
+        .bind(listed)
+        .bind(ts::enc(q.minute_since))
+        .bind(ts::enc(q.hour_since))
+        .bind(q.task.map(|t| t.to_string()))
+        .bind(ts::enc(q.gap_since))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(s, minute, hour, recent, gave_up)| {
+                Ok((
+                    uuid_of(&s)?,
+                    WakeCaps {
+                        last_minute: to_u32(minute)?,
+                        last_hour: to_u32(hour)?,
+                        task_recent: to_u32(recent)?,
+                        task_gave_up: to_u32(gave_up)?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     pub(super) async fn last_wakes_sent(

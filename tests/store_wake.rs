@@ -2186,3 +2186,189 @@ store_matrix!(
         assert_eq!(store.list_queued(T0).await.unwrap().len(), 1);
     }
 );
+
+store_matrix!(defer_wakes_matches_defer_wake_per_row, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::PendingWake;
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let b = agent(&store, &clock).await;
+    let project = a.agent.project_id.unwrap();
+    let t = task_in(project, "t", T0);
+    insert(&store, &t).await;
+    let wake = |session: SessionId, task: Option<TaskId>, trigger, at| PendingWake {
+        session,
+        task,
+        trigger,
+        from: None,
+        at,
+    };
+    // An empty batch writes nothing.
+    assert!(store.defer_wakes(&[]).await.unwrap().is_empty());
+    assert!(store.pending_wakes(None).await.unwrap().is_empty());
+    // Rows already there (a's task row, b's inbox row) are replaced, not new; the others are.
+    store
+        .defer_wake(&wake(a.session.id, Some(t.id), WakeTrigger::Queue, T0))
+        .await
+        .unwrap();
+    store
+        .defer_wake(&wake(b.session.id, None, WakeTrigger::Queue, T0))
+        .await
+        .unwrap();
+    let later = T0 + Duration::minutes(1);
+    let batch = [
+        wake(a.session.id, Some(t.id), WakeTrigger::NewTask, later),
+        wake(a.session.id, None, WakeTrigger::NewTask, later),
+        wake(b.session.id, None, WakeTrigger::HumanPost, later),
+        wake(b.session.id, Some(t.id), WakeTrigger::NewTask, later),
+    ];
+    assert_eq!(
+        store.defer_wakes(&batch).await.unwrap(),
+        vec![false, true, false, true]
+    );
+    let mut stored = store.pending_wakes(None).await.unwrap();
+    let mut want = batch.to_vec();
+    let key = |w: &PendingWake| (w.session, w.task);
+    stored.sort_by_key(key);
+    want.sort_by_key(key);
+    assert_eq!(stored, want);
+});
+
+store_matrix!(insert_wake_attempts_logs_every_row, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let b = agent(&store, &clock).await;
+    store.insert_wake_attempts(&[]).await.unwrap();
+    let mut rows = vec![
+        attempt(a.session.id, WakeTrigger::NewTask, WakeOutcome::Sent, T0),
+        attempt(
+            b.session.id,
+            WakeTrigger::NewTask,
+            WakeOutcome::Deferred,
+            T0,
+        ),
+    ];
+    rows[1].detail = Some("busy".into());
+    rows[1].from_agent_id = Some(a.agent.id);
+    store.insert_wake_attempts(&rows).await.unwrap();
+    let logged = store
+        .wake_attempts(
+            &AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Deferred,
+                session: Some(b.session.id),
+                task: None,
+                from_agent: None,
+                triggers: None,
+                since: T0,
+                per_prompt: false,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(logged, vec![rows[1].clone()]);
+    assert_eq!(
+        store.last_wake_sent(a.session.id).await.unwrap(),
+        Some(rows[0].clone())
+    );
+});
+
+store_matrix!(
+    wake_caps_count_each_session,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{WakeCapQuery, WakeCaps};
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let b = agent(&store, &clock).await;
+        let idle = agent(&store, &clock).await;
+        let project = a.agent.project_id.unwrap();
+        let t = task_in(project, "t", T0);
+        insert(&store, &t).await;
+        let now = T0 + Duration::hours(2);
+        let on = |mut r: WakeAttempt, task: Option<TaskId>, detail: Option<&str>| {
+            r.task_id = task;
+            r.detail = detail.map(Into::into);
+            r
+        };
+        let sent = |s, at| attempt(s, WakeTrigger::Queue, WakeOutcome::Sent, at);
+        let rows = [
+            // a: one prompt this minute (and a coalesced row that is not one), one an hour
+            // ago, one about the task within the gap.
+            on(sent(a.session.id, now), None, None),
+            on(sent(a.session.id, now), None, Some("coalesced")),
+            on(
+                sent(a.session.id, now - Duration::minutes(30)),
+                Some(t.id),
+                None,
+            ),
+            on(sent(a.session.id, now - Duration::minutes(90)), None, None),
+            // b: gave up on the task long ago, and a headless row that never counts.
+            on(
+                attempt(b.session.id, WakeTrigger::Queue, WakeOutcome::Refused, T0),
+                Some(t.id),
+                None,
+            ),
+            on(
+                attempt(b.session.id, WakeTrigger::Queue, WakeOutcome::Held, T0),
+                Some(t.id),
+                None,
+            ),
+            WakeAttempt {
+                kind: WakeKind::Headless,
+                ..sent(b.session.id, now)
+            },
+        ];
+        store.insert_wake_attempts(&rows).await.unwrap();
+        let q = WakeCapQuery {
+            sessions: vec![a.session.id, b.session.id, idle.session.id],
+            task: Some(t.id),
+            minute_since: now - Duration::minutes(1),
+            hour_since: now - Duration::hours(1),
+            gap_since: now - Duration::minutes(45),
+        };
+        let mut caps = store.wake_caps(&q).await.unwrap();
+        caps.sort_by_key(|(s, _)| *s);
+        let mut want = vec![
+            (
+                a.session.id,
+                WakeCaps {
+                    last_minute: 1,
+                    last_hour: 2,
+                    task_recent: 1,
+                    task_gave_up: 0,
+                },
+            ),
+            (
+                b.session.id,
+                WakeCaps {
+                    last_minute: 0,
+                    last_hour: 0,
+                    task_recent: 0,
+                    task_gave_up: 2,
+                },
+            ),
+        ];
+        want.sort_by_key(|(s, _)| *s);
+        assert_eq!(caps, want);
+        // Without a task, only the last hour is read: b's old give-ups are not; no
+        // sessions, no rows.
+        let caps = store
+            .wake_caps(&WakeCapQuery {
+                task: None,
+                sessions: vec![b.session.id],
+                ..q.clone()
+            })
+            .await
+            .unwrap();
+        assert!(caps.is_empty(), "{caps:?}");
+        let none = WakeCapQuery {
+            sessions: Vec::new(),
+            ..q
+        };
+        assert!(store.wake_caps(&none).await.unwrap().is_empty());
+    }
+);

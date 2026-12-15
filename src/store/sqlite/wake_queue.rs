@@ -446,6 +446,69 @@ impl SqliteStore {
         Ok(inserted)
     }
 
+    pub(super) async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|w| {
+                serde_json::json!({
+                    "session": w.session.to_string(),
+                    "task": w.task.map(|t| t.to_string()),
+                    "trigger": w.trigger.as_str(),
+                    "from": w.from.map(|a| a.to_string()),
+                    "at": ts::enc(w.at),
+                })
+            })
+            .collect();
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // As `defer_wake` row by row: insert the new keys, then replace the rest.
+        let inserted: Vec<(String, Option<String>)> = sqlx::query_as(
+            "INSERT INTO pending_wakes (scope_id, session_id, task_id, trigger, from_agent_id, at)
+             SELECT ?1, json_extract(value, '$.session'), json_extract(value, '$.task'),
+                    json_extract(value, '$.trigger'), json_extract(value, '$.from'),
+                    json_extract(value, '$.at')
+               FROM json_each(?2) WHERE true
+             ON CONFLICT DO NOTHING RETURNING session_id, task_id",
+        )
+        .bind(in_scope)
+        .bind(serde_json::Value::Array(listed.clone()).to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let new: Vec<bool> = rows
+            .iter()
+            .map(|w| {
+                let key = (w.session.to_string(), w.task.map(|t| t.to_string()));
+                inserted.contains(&key)
+            })
+            .collect();
+        let rest: Vec<serde_json::Value> = listed
+            .into_iter()
+            .zip(&new)
+            .filter(|(_, new)| !**new)
+            .map(|(row, _)| row)
+            .collect();
+        if !rest.is_empty() {
+            sqlx::query(
+                "UPDATE pending_wakes
+                    SET trigger = json_extract(j.value, '$.trigger'),
+                        from_agent_id = json_extract(j.value, '$.from'),
+                        at = json_extract(j.value, '$.at')
+                   FROM json_each(?2) j
+                  WHERE scope_id = ?1 AND session_id = json_extract(j.value, '$.session')
+                    AND task_id IS json_extract(j.value, '$.task')",
+            )
+            .bind(in_scope)
+            .bind(serde_json::Value::Array(rest).to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(new)
+    }
+
     pub(super) async fn pending_wakes(
         &self,
         session: Option<SessionId>,

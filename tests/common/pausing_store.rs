@@ -665,6 +665,19 @@ impl Store for PausingStore {
         self.inner.insert_wake_attempt(a).await
     }
 
+    async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        self.before("insert_wake_attempts").await;
+        self.inner.insert_wake_attempts(rows).await
+    }
+
+    async fn wake_caps(
+        &self,
+        q: &axle::store::WakeCapQuery,
+    ) -> StoreResult<Vec<(SessionId, axle::store::WakeCaps)>> {
+        self.before("wake_caps").await;
+        self.inner.wake_caps(q).await
+    }
+
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
         self.before("last_wakes_sent").await;
         self.inner.last_wakes_sent(sessions).await
@@ -869,6 +882,11 @@ impl Store for PausingStore {
     async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
         self.before("defer_wake").await;
         self.inner.defer_wake(w).await
+    }
+
+    async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>> {
+        self.before("defer_wakes").await;
+        self.inner.defer_wakes(rows).await
     }
 
     async fn pending_wakes(&self, session: Option<SessionId>) -> StoreResult<Vec<PendingWake>> {

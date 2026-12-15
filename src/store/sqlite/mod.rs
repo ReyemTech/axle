@@ -1095,6 +1095,17 @@ impl Store for SqliteStore {
         SqliteStore::insert_wake_attempt(self, a).await
     }
 
+    async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        SqliteStore::insert_wake_attempts(self, rows).await
+    }
+
+    async fn wake_caps(
+        &self,
+        q: &super::WakeCapQuery,
+    ) -> StoreResult<Vec<(SessionId, super::WakeCaps)>> {
+        SqliteStore::wake_caps(self, q).await
+    }
+
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
         SqliteStore::last_wakes_sent(self, sessions).await
     }
@@ -1264,6 +1275,10 @@ impl Store for SqliteStore {
 
     async fn defer_wake(&self, w: &super::PendingWake) -> StoreResult<bool> {
         SqliteStore::defer_wake(self, w).await
+    }
+
+    async fn defer_wakes(&self, rows: &[super::PendingWake]) -> StoreResult<Vec<bool>> {
+        SqliteStore::defer_wakes(self, rows).await
     }
 
     async fn pending_wakes(

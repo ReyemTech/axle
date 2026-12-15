@@ -10,6 +10,15 @@ use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
 use super::PostgresStore;
 use super::common::{agent_from, begin, parse_text, session_from, task_from, task_lock};
 
+/// The values of `col` whose row `new` says was not inserted.
+fn not_new<T: Copy>(col: &[T], new: &[bool]) -> Vec<T> {
+    col.iter()
+        .zip(new)
+        .filter(|(_, n)| !**n)
+        .map(|(v, _)| *v)
+        .collect()
+}
+
 impl PostgresStore {
     pub(super) async fn reserve_session_steer(
         &self,
@@ -368,6 +377,57 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(inserted)
+    }
+
+    pub(super) async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sessions: Vec<Uuid> = rows.iter().map(|w| w.session.as_uuid()).collect();
+        let tasks: Vec<Option<Uuid>> = rows.iter().map(|w| w.task.map(|t| t.as_uuid())).collect();
+        let triggers: Vec<&str> = rows.iter().map(|w| w.trigger.as_str()).collect();
+        let from: Vec<Option<Uuid>> = rows.iter().map(|w| w.from.map(|a| a.as_uuid())).collect();
+        let at: Vec<OffsetDateTime> = rows.iter().map(|w| w.at).collect();
+        let mut tx = begin(&self.db).await?;
+        // As `defer_wake` row by row: insert the new keys, then replace the rest.
+        let inserted: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "INSERT INTO pending_wakes (session_id, task_id, trigger, from_agent_id, at)
+             SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::uuid[],
+                                  $5::timestamptz[])
+             ON CONFLICT DO NOTHING RETURNING session_id, task_id",
+        )
+        .bind(&sessions)
+        .bind(&tasks)
+        .bind(&triggers)
+        .bind(&from)
+        .bind(&at)
+        .fetch_all(&mut *tx)
+        .await?;
+        let new: Vec<bool> = sessions
+            .iter()
+            .zip(&tasks)
+            .map(|(s, t)| inserted.contains(&(*s, *t)))
+            .collect();
+        if new.contains(&false) {
+            sqlx::query(
+                "UPDATE pending_wakes p
+                    SET trigger = r.trigger, from_agent_id = r.from_agent_id, at = r.at
+                   FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::uuid[],
+                               $5::timestamptz[])
+                     AS r(session_id, task_id, trigger, from_agent_id, at)
+                  WHERE p.session_id = r.session_id
+                    AND p.task_id IS NOT DISTINCT FROM r.task_id",
+            )
+            .bind(not_new(&sessions, &new))
+            .bind(not_new(&tasks, &new))
+            .bind(not_new(&triggers, &new))
+            .bind(not_new(&from, &new))
+            .bind(not_new(&at, &new))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(new)
     }
 
     pub(super) async fn pending_wakes(

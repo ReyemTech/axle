@@ -30,8 +30,8 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
 use crate::store::{
-    AttemptQuery, Claimant, ClusterGuard, ClusterLock, PendingWake, Reservation, Store,
-    StoreResult, TaskFilter, eligible,
+    AttemptQuery, ClusterGuard, ClusterLock, PendingWake, Reservation, Store, StoreResult,
+    TaskFilter, WakeCapQuery, WakeCaps, eligible,
 };
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
@@ -319,6 +319,27 @@ async fn receive_event(
     }
 }
 
+/// [`WakeService::cap_hold`] from a session's counts (`None`: it has none): the session
+/// caps, then (`task`: the counts are about one) the task gap. A human trigger skips both.
+pub(super) fn cap_hold_of(
+    caps: Option<&WakeCaps>,
+    task: bool,
+    trigger: WakeTrigger,
+) -> Option<&'static str> {
+    let caps = caps.copied().unwrap_or_default();
+    if human_trigger(trigger) {
+        None
+    } else if caps.last_minute >= SESSION_WAKES_PER_MINUTE {
+        Some(CAP_PER_MINUTE)
+    } else if caps.last_hour >= SESSION_WAKES_PER_HOUR {
+        Some(CAP_PER_HOUR)
+    } else if task && caps.task_recent > 0 {
+        Some(CAP_TASK_GAP)
+    } else {
+        None
+    }
+}
+
 impl WakeService {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, cfg: &ServerConfig) -> Self {
         Self {
@@ -497,31 +518,23 @@ impl WakeService {
             .store
             .wake_candidates(now - self.presence_stale, idle_before, now)
             .await?;
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|(agent, session)| {
+                requester != Some(agent.id)
+                    && !opts.exclude_sessions.contains(&session.id)
+                    && opts
+                        .allow
+                        .as_ref()
+                        .is_none_or(|allow| allow.contains(&session.id))
+                    && eligible(task, &extra, &new_task::claimant(agent, session))
+            })
+            .collect();
+        let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
+        let caps = self.caps_of(&ids, Some(task.id), now).await?;
         for (agent, session) in candidates {
-            if requester == Some(agent.id)
-                || opts.exclude_sessions.contains(&session.id)
-                || opts
-                    .allow
-                    .as_ref()
-                    .is_some_and(|allow| !allow.contains(&session.id))
-            {
-                continue;
-            }
-            let claimant = Claimant {
-                agent: agent.id,
-                session: session.id,
-                token: session.token_id,
-                project: agent.project_id,
-                harness: agent.harness.clone(),
-                host: agent.host.clone(),
-            };
-            if !eligible(task, &extra, &claimant)
-                || self
-                    .cap_hold(session.id, Some(task.id), trigger, now)
-                    .await?
-                    .is_some()
-                || self.gave_up(session.id, task.id).await?
-            {
+            let c = caps.get(&session.id);
+            if cap_hold_of(c, true, trigger).is_some() || c.is_some_and(|c| c.task_gave_up > 0) {
                 continue;
             }
             let reservation = Reservation {
@@ -2583,6 +2596,31 @@ impl WakeService {
         Ok(true)
     }
 
+    /// The wake-cap counts of each of `sessions` (about `task`), in one read: see
+    /// [`Self::cap_hold`] and [`Self::gave_up`].
+    pub(super) async fn caps_of(
+        &self,
+        sessions: &[SessionId],
+        task: Option<TaskId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<HashMap<SessionId, WakeCaps>> {
+        if sessions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .store
+            .wake_caps(&WakeCapQuery {
+                sessions: sessions.to_vec(),
+                task,
+                minute_since: now - Duration::minutes(1),
+                hour_since: now - Duration::hours(1),
+                gap_since: now - TASK_WAKE_GAP,
+            })
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     /// Why a wake of `session` (about `task`, for `trigger`) is held back by a cap now, if it
     /// is: the session caps (see [`Self::session_cap`]), then the gap between wakes of this
     /// session about the same task (see [`Self::task_gap`]).
@@ -2593,15 +2631,11 @@ impl WakeService {
         trigger: WakeTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<&'static str>> {
-        if let Some(why) = self.session_cap(session, trigger, now).await? {
-            return Ok(Some(why));
+        if human_trigger(trigger) {
+            return Ok(None);
         }
-        if let Some(t) = task
-            && self.task_gap(session, t, trigger, now).await?
-        {
-            return Ok(Some(CAP_TASK_GAP));
-        }
-        Ok(None)
+        let caps = self.caps_of(&[session], task, now).await?;
+        Ok(cap_hold_of(caps.get(&session), task.is_some(), trigger))
     }
 
     /// Which session cap `session` is over, if any: `sent` prompts in the last minute and
@@ -2612,36 +2646,7 @@ impl WakeService {
         trigger: WakeTrigger,
         now: OffsetDateTime,
     ) -> StoreResult<Option<&'static str>> {
-        if human_trigger(trigger) {
-            return Ok(None);
-        }
-        let sent = |window: Duration| AttemptQuery {
-            kind: WakeKind::Wake,
-            outcome: WakeOutcome::Sent,
-            session: Some(session),
-            task: None,
-            from_agent: None,
-            triggers: None,
-            since: now - window,
-            per_prompt: true,
-        };
-        if self
-            .store
-            .count_wake_attempts(&sent(Duration::minutes(1)))
-            .await?
-            >= SESSION_WAKES_PER_MINUTE
-        {
-            return Ok(Some(CAP_PER_MINUTE));
-        }
-        if self
-            .store
-            .count_wake_attempts(&sent(Duration::hours(1)))
-            .await?
-            >= SESSION_WAKES_PER_HOUR
-        {
-            return Ok(Some(CAP_PER_HOUR));
-        }
-        Ok(None)
+        self.cap_hold(session, None, trigger, now).await
     }
 
     /// Whether `session` was sent a wake about `task` within the task gap, for a wake caused
@@ -2658,45 +2663,18 @@ impl WakeService {
         if human_trigger(trigger) {
             return Ok(false);
         }
-        Ok(self
-            .store
-            .count_wake_attempts(&AttemptQuery {
-                kind: WakeKind::Wake,
-                outcome: WakeOutcome::Sent,
-                session: Some(session),
-                task: Some(task),
-                from_agent: None,
-                triggers: None,
-                since: now - TASK_WAKE_GAP,
-                per_prompt: false,
-            })
-            .await?
-            > 0)
+        let caps = self.caps_of(&[session], Some(task), now).await?;
+        Ok(caps.get(&session).is_some_and(|c| c.task_recent > 0))
     }
 
     /// Whether a wake of `session` for `task` ever failed, was held or was refused: in
     /// practice within the wake-log retention (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30
     /// days), since older rows are pruned. That is fine: a give-up that old is stale.
     pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
-        for outcome in [WakeOutcome::Failed, WakeOutcome::Held, WakeOutcome::Refused] {
-            let n = self
-                .store
-                .count_wake_attempts(&AttemptQuery {
-                    kind: WakeKind::Wake,
-                    outcome,
-                    session: Some(session),
-                    task: Some(task),
-                    from_agent: None,
-                    triggers: None,
-                    since: OffsetDateTime::UNIX_EPOCH,
-                    per_prompt: false,
-                })
-                .await?;
-            if n > 0 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let caps = self
+            .caps_of(&[session], Some(task), self.clock.now())
+            .await?;
+        Ok(caps.get(&session).is_some_and(|c| c.task_gave_up > 0))
     }
 
     /// Appends a `queued` event, and a `not_routed` one saying why (see
@@ -2742,8 +2720,14 @@ impl WakeService {
     }
 
     async fn log(&self, a: Attempt) -> StoreResult<()> {
-        self.store
-            .insert_wake_attempt(&WakeAttempt {
+        self.log_all(vec![a]).await
+    }
+
+    /// Logs every attempt of `all`, in order, in one store call (none when it is empty).
+    async fn log_all(&self, all: Vec<Attempt>) -> StoreResult<()> {
+        let rows: Vec<WakeAttempt> = all
+            .into_iter()
+            .map(|a| WakeAttempt {
                 id: uuid::Uuid::now_v7(),
                 kind: WakeKind::Wake,
                 trigger: a.trigger,
@@ -2757,8 +2741,15 @@ impl WakeService {
                 pr_url: None,
                 at: a.at,
             })
-            .await?;
-        self.metrics.wake(a.trigger, a.outcome);
+            .collect();
+        match rows.as_slice() {
+            [] => return Ok(()),
+            [one] => self.store.insert_wake_attempt(one).await?,
+            _ => self.store.insert_wake_attempts(&rows).await?,
+        }
+        for a in &rows {
+            self.metrics.wake(a.trigger, a.outcome);
+        }
         Ok(())
     }
 

@@ -1117,6 +1117,17 @@ impl Store for PostgresStore {
         PostgresStore::insert_wake_attempt(self, a).await
     }
 
+    async fn insert_wake_attempts(&self, rows: &[WakeAttempt]) -> StoreResult<()> {
+        PostgresStore::insert_wake_attempts(self, rows).await
+    }
+
+    async fn wake_caps(
+        &self,
+        q: &super::WakeCapQuery,
+    ) -> StoreResult<Vec<(SessionId, super::WakeCaps)>> {
+        PostgresStore::wake_caps(self, q).await
+    }
+
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
         PostgresStore::last_wakes_sent(self, sessions).await
     }
@@ -1286,6 +1297,10 @@ impl Store for PostgresStore {
 
     async fn defer_wake(&self, w: &super::PendingWake) -> StoreResult<bool> {
         PostgresStore::defer_wake(self, w).await
+    }
+
+    async fn defer_wakes(&self, rows: &[super::PendingWake]) -> StoreResult<Vec<bool>> {
+        PostgresStore::defer_wakes(self, rows).await
     }
 
     async fn pending_wakes(

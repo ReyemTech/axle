@@ -51,6 +51,31 @@ pub struct AttemptQuery {
     pub per_prompt: bool,
 }
 
+/// What `Store::wake_caps` counts for each of `sessions`, all from kind `wake` rows: the
+/// session caps' `sent` prompts (`coalesced` rows skipped) since `minute_since` and
+/// `hour_since`, and with `task`, its `sent` wakes since `gap_since` and its `failed`,
+/// `held` or `refused` ones ever. Rows older than `hour_since` are read only about `task`,
+/// so `minute_since` and `gap_since` must not be before it.
+#[derive(Debug, Clone)]
+pub struct WakeCapQuery {
+    pub sessions: Vec<SessionId>,
+    pub task: Option<TaskId>,
+    pub minute_since: OffsetDateTime,
+    pub hour_since: OffsetDateTime,
+    pub gap_since: OffsetDateTime,
+}
+
+/// One session's counts from `Store::wake_caps` (zero when it has no such rows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WakeCaps {
+    pub last_minute: u32,
+    pub last_hour: u32,
+    /// `sent` wakes about the query's task since `gap_since`.
+    pub task_recent: u32,
+    /// `failed`, `held` or `refused` wakes about the query's task, ever.
+    pub task_gave_up: u32,
+}
+
 /// One claim of a session's receiver lease (harness adapters design, "Receiver lease"):
 /// which `axl watch` process speaks for a session its harness wakes from the inside.
 #[derive(Debug, Clone, PartialEq, Eq)]
