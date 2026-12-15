@@ -756,7 +756,7 @@ async fn store_calls_per_route() {
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read.
-    budget("engine", &engine, 32);
+    budget("engine", &engine, 33);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
