@@ -353,8 +353,8 @@ async fn apply_in_scope(
                 };
                 // What the payload states is patched onto the stored snapshots first; a PR
                 // it settles needs no read, so its hint is dropped.
-                let projector = Projector::new(t.delivery.clone(), Arc::new(Codex))
-                    .with_events(t.bus.clone());
+                let projector =
+                    Projector::new(t.delivery.clone(), Arc::new(Codex)).with_events(t.bus.clone());
                 let patched = apply_facts(
                     &*t.store,
                     Some(&projector),

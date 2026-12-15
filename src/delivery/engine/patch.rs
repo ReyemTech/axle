@@ -149,7 +149,10 @@ pub fn apply(
         Some(std::cmp::Ordering::Less) => return PatchOutcome::Ignored("older than the snapshot"),
         Some(std::cmp::Ordering::Greater) => (diff.union(queue_written), queue_unknown),
         // A tie, or no order to check against: what differs is unknown, not written.
-        _ => (FieldSet::EMPTY, diff.union(queue_written).union(queue_unknown)),
+        _ => (
+            FieldSet::EMPTY,
+            diff.union(queue_written).union(queue_unknown),
+        ),
     };
     if written.is_empty() && staled.is_empty() {
         // Newer, and the same values: only the order moves on, so an older delivery that
@@ -315,9 +318,7 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
     let from = read.read_from();
     let (before, after): (Vec<&AppliedPatch>, Vec<&AppliedPatch>) =
         stored.patches.iter().partition(|p| p.received_at < from);
-    let later = after
-        .iter()
-        .fold(FieldSet::EMPTY, |s, p| s.union(p.fields));
+    let later = after.iter().fold(FieldSet::EMPTY, |s, p| s.union(p.fields));
     let mut judged = Vec::new();
     for p in &before {
         for f in p.fields.difference(later).iter() {
@@ -362,9 +363,7 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
         }
     }
     // What those patches left unknown stays unknown; what the read refreshed does not.
-    read.stale = after
-        .iter()
-        .fold(read.stale, |s, p| s.union(p.staled));
+    read.stale = after.iter().fold(read.stale, |s, p| s.union(p.staled));
     if let Some(at) = after.iter().filter_map(|p| p.updated_at).max()
         && read.change.updated_at.is_none_or(|r| at > r)
     {
@@ -470,8 +469,15 @@ pub async fn apply_facts(
             let mut snap = previous.clone();
             let written = match apply(&mut snap, fact, p.event, p.delivery, p.received_at) {
                 PatchOutcome::Ignored(_) => {
-                    // Nothing new; a read is still owed while a field is stale.
-                    if snap.stale.is_empty() {
+                    // Nothing new; a read is still owed while a field is stale, or when this
+                    // delivery was applied before (a redelivery after a failure: its merge
+                    // record or projection may not have happened).
+                    let seen = p.delivery.is_some_and(|id| {
+                        snap.patches
+                            .iter()
+                            .any(|a| a.delivery.as_deref() == Some(id))
+                    });
+                    if snap.stale.is_empty() && !seen {
                         report.settled.insert(fact.number);
                     }
                     break;
@@ -584,7 +590,13 @@ mod tests {
     }
 
     fn go(s: &mut PrSnapshot, f: &PrFact) -> PatchOutcome {
-        apply(s, f, "pull_request", Some("d1"), T + time::Duration::minutes(5))
+        apply(
+            s,
+            f,
+            "pull_request",
+            Some("d1"),
+            T + time::Duration::minutes(5),
+        )
     }
 
     #[test]
@@ -653,7 +665,9 @@ mod tests {
         let mut s = snap();
         s.change.updated_at = None;
         closed.updated_at = T + time::Duration::minutes(1);
-        assert!(matches!(go(&mut s, &closed), PatchOutcome::Applied { written, .. } if written.is_empty()));
+        assert!(
+            matches!(go(&mut s, &closed), PatchOutcome::Applied { written, .. } if written.is_empty())
+        );
     }
 
     #[test]
@@ -703,8 +717,10 @@ mod tests {
         // Never read: both unknown.
         let mut s = snap();
         f.queue = Some(QueueMove::Entered);
-        assert!(matches!(go(&mut s, &f), PatchOutcome::Applied { staled, .. }
-            if staled == FieldSet::of(&[SnapField::Queue, SnapField::QueueRemoval])));
+        assert!(
+            matches!(go(&mut s, &f), PatchOutcome::Applied { staled, .. }
+            if staled == FieldSet::of(&[SnapField::Queue, SnapField::QueueRemoval]))
+        );
     }
 
     #[test]

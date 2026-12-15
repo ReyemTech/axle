@@ -460,7 +460,10 @@ async fn queue_removals_view(
     Ok(QueueRemovalView { reasons, total })
 }
 
-async fn drift_view(store: &dyn Store, now: OffsetDateTime) -> crate::store::StoreResult<Vec<DriftRow>> {
+async fn drift_view(
+    store: &dyn Store,
+    now: OffsetDateTime,
+) -> crate::store::StoreResult<Vec<DriftRow>> {
     let since = crate::store::webhook_day(now - time::Duration::days(DRIFT_DAYS - 1));
     let mut out: Vec<DriftRow> = Vec::new();
     for r in store.patch_drift(since).await? {

@@ -2531,7 +2531,10 @@ impl Store for PausingStore {
         self.inner.replace_pr_snapshot(s, expected_revision).await
     }
 
-    async fn record_patch_drift(&self, rows: &[axle::store::PatchDriftWrite<'_>]) -> StoreResult<()> {
+    async fn record_patch_drift(
+        &self,
+        rows: &[axle::store::PatchDriftWrite<'_>],
+    ) -> StoreResult<()> {
         self.before("record_patch_drift").await;
         self.inner.record_patch_drift(rows).await
     }

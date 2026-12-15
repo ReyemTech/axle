@@ -3124,7 +3124,8 @@ impl Store for MeteredStore {
     }
 
     async fn patch_drift(&self, since: time::Date) -> StoreResult<Vec<super::PatchDriftRow>> {
-        self.timed("patch_drift", self.inner.patch_drift(since)).await
+        self.timed("patch_drift", self.inner.patch_drift(since))
+            .await
     }
 
     async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64> {

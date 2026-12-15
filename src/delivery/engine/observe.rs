@@ -26,8 +26,8 @@ use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{DeliveryStage, DeploySource, PrState, ReleaseSource};
 use crate::store::{
-    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, Store, StoreError,
-    StoredSnapshot, WorkEnd,
+    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, Store, StoreError, StoredSnapshot,
+    WorkEnd,
 };
 
 #[derive(Debug, thiserror::Error)]

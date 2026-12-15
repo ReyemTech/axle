@@ -1485,7 +1485,10 @@ async fn health_shows_webhook_patch_drift_by_field_and_event() {
     let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let sel = "section[aria-labelledby='engine-patch-drift'] tbody";
-    assert_eq!(select_texts(&page, &format!("{sel} th[scope='row']")), ["state"]);
+    assert_eq!(
+        select_texts(&page, &format!("{sel} th[scope='row']")),
+        ["state"]
+    );
     assert_eq!(
         select_texts(&page, &format!("{sel} td.num")),
         ["3", "2", "1"]

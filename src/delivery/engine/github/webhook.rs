@@ -430,14 +430,26 @@ mod tests {
         assert_eq!(f[0].state, CrState::Merged);
         assert_eq!(f[0].merge_commit_sha.as_deref(), Some("m1"));
         let f = facts(full("closed", false));
-        assert_eq!((f[0].state, f[0].merged_at.is_none()), (CrState::Closed, true));
-        assert_eq!(facts(full("dequeued", false))[0].queue, Some(QueueMove::Left));
-        assert_eq!(facts(full("enqueued", false))[0].queue, Some(QueueMove::Entered));
+        assert_eq!(
+            (f[0].state, f[0].merged_at.is_none()),
+            (CrState::Closed, true)
+        );
+        assert_eq!(
+            facts(full("dequeued", false))[0].queue,
+            Some(QueueMove::Left)
+        );
+        assert_eq!(
+            facts(full("enqueued", false))[0].queue,
+            Some(QueueMove::Entered)
+        );
         assert_eq!(facts(full("edited", false)).len(), 1, "a base edit");
         let mut title = full("edited", false);
         title["changes"] = json!({ "title": { "from": "x" } });
         assert!(facts(title).is_empty(), "a title edit is a hint only");
-        assert!(facts(full("labeled", false)).is_empty(), "labels are deferred");
+        assert!(
+            facts(full("labeled", false)).is_empty(),
+            "labels are deferred"
+        );
         // No full pull request (or a bad one): a hint, no fact.
         assert!(facts(json!({ "action": "closed", "number": 7, "repository": repo() })).is_empty());
         let mut bad = full("closed", false);

@@ -121,7 +121,8 @@ fn page(prs: Vec<Value>) -> StubResponse {
 
 /// The stubs one repository pass reads, with PR #7 open at `updated`.
 fn stub_repo_pass(f: &Fx, updated: &str) {
-    f.stub.on("POST", "/graphql", vec![page(vec![gql_pr(updated)])]);
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(updated)])]);
     f.stub.get(
         "/repos/acme/web/pulls/7/files?per_page=100&page=1",
         vec![StubResponse::ok(
@@ -165,12 +166,7 @@ fn pr_event(action: &str, merged: bool, updated: &str, head: &str) -> Value {
 /// does after the delivery claim. The PRs it settled.
 async fn deliver(f: &Fx, id: &str, body: &Value) -> Vec<i64> {
     let r = repo(f);
-    let d = parse(
-        "pull_request",
-        &serde_json::to_vec(body).unwrap(),
-        &r.host,
-    )
-    .unwrap();
+    let d = parse("pull_request", &serde_json::to_vec(body).unwrap(), &r.host).unwrap();
     let projector = Projector::new(f.state.delivery.clone(), Arc::new(Codex));
     let report = apply_facts(
         &*f.store,
@@ -203,7 +199,12 @@ async fn a_merged_webhook_moves_the_stage_with_no_forge_request() {
     let before = f.stub.requests().len();
 
     f.clock.advance(time::Duration::minutes(1));
-    let settled = deliver(&f, "d1", &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa")).await;
+    let settled = deliver(
+        &f,
+        "d1",
+        &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa"),
+    )
+    .await;
     assert_eq!(settled, vec![7], "a merge needs no read");
     let s = stored(&f).await;
     assert_eq!(s.change.state, CrState::Merged);
@@ -229,14 +230,41 @@ async fn a_merged_webhook_moves_the_stage_with_no_forge_request() {
     assert_eq!(src.origin.as_str(), "webhook");
     assert!(src.reads.contains(&axle::store::ReadPath::Patch));
 
-    // The same delivery again (a redelivery past the claim, or a duplicate) changes nothing.
-    let rev = f.store.pr_snapshot(&repo(&f).key(7)).await.unwrap().unwrap().revision;
+    // The same delivery again (a redelivery after a failure) changes nothing, but keeps its
+    // read: the first attempt may not have finished its side effects.
+    let rev = f
+        .store
+        .pr_snapshot(&repo(&f).key(7))
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(
+        deliver(
+            &f,
+            "d1",
+            &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa")
+        )
+        .await
+        .is_empty()
+    );
+    // Another delivery saying the same is settled.
     assert_eq!(
-        deliver(&f, "d1", &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa")).await,
+        deliver(
+            &f,
+            "d9",
+            &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa")
+        )
+        .await,
         vec![7]
     );
     assert_eq!(
-        f.store.pr_snapshot(&repo(&f).key(7)).await.unwrap().unwrap().revision,
+        f.store
+            .pr_snapshot(&repo(&f).key(7))
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
         rev
     );
     // Drift: one State patch from pull_request today.
@@ -254,24 +282,37 @@ async fn out_of_order_tie_and_other_head() {
 
     // Older than the snapshot: ignored, and settled (the snapshot already knows better).
     assert_eq!(
-        deliver(&f, "old", &pr_event("closed", false, "2026-12-09T07:00:00Z", "aaa")).await,
+        deliver(
+            &f,
+            "old",
+            &pr_event("closed", false, "2026-12-09T07:00:00Z", "aaa")
+        )
+        .await,
         vec![7]
     );
     assert_eq!(stored(&f).await.change.state, CrState::Open);
     // Same second, another value: stale, and the hint reads it.
     assert!(
-        deliver(&f, "tie", &pr_event("closed", false, "2026-12-09T08:00:00Z", "aaa"))
-            .await
-            .is_empty()
+        deliver(
+            &f,
+            "tie",
+            &pr_event("closed", false, "2026-12-09T08:00:00Z", "aaa")
+        )
+        .await
+        .is_empty()
     );
     let s = stored(&f).await;
     assert_eq!(s.change.state, CrState::Open);
     assert!(s.stale.contains(SnapField::State));
     // A new head: written, and what it makes unknown is stale; the hint reads it.
     assert!(
-        deliver(&f, "push", &pr_event("synchronize", false, "2026-12-09T08:30:00Z", "ccc"))
-            .await
-            .is_empty()
+        deliver(
+            &f,
+            "push",
+            &pr_event("synchronize", false, "2026-12-09T08:30:00Z", "ccc")
+        )
+        .await
+        .is_empty()
     );
     let s = stored(&f).await;
     assert_eq!(s.change.head_sha, "ccc");
@@ -295,7 +336,12 @@ async fn a_read_started_before_a_patch_keeps_it_and_a_later_one_judges_it() {
     let engine = Engine::from_state(&f.state).expect("engine on");
     engine.tick_once(true).await;
     f.clock.advance(time::Duration::minutes(1));
-    deliver(&f, "d1", &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa")).await;
+    deliver(
+        &f,
+        "d1",
+        &pr_event("closed", true, "2026-12-09T09:00:30Z", "aaa"),
+    )
+    .await;
 
     // A full read that started before the patch lands after it: it saw the PR open.
     let mut read = stored(&f).await;
@@ -306,7 +352,12 @@ async fn a_read_started_before_a_patch_keeps_it_and_a_later_one_judges_it() {
     read.read_started_at = Some(T0);
     read.taken_at = f.clock.now() + time::Duration::seconds(10);
     read.mark_full_read(T0);
-    let mut stored_row = f.store.pr_snapshot(&repo(&f).key(7)).await.unwrap().unwrap();
+    let mut stored_row = f
+        .store
+        .pr_snapshot(&repo(&f).key(7))
+        .await
+        .unwrap()
+        .unwrap();
     let old = PrSnapshot::from_stored(&stored_row).unwrap();
     let judged = axle::delivery::engine::patch::rebase(&mut read, &old);
     assert!(judged.is_empty());
@@ -327,69 +378,96 @@ async fn a_read_started_before_a_patch_keeps_it_and_a_later_one_judges_it() {
     assert!(later.patches.is_empty());
 }
 
-store_matrix!(patch_drift_counts_and_prunes, |store: Arc<dyn Store>| async move {
-    let w = |day, patched, confirmed, corrected| PatchDriftWrite {
-        day,
-        field: "state",
-        event: "pull_request",
-        patched,
-        confirmed,
-        corrected,
-    };
-    store
-        .record_patch_drift(&[w(date!(2026 - 12 - 08), 1, 0, 0)])
-        .await
-        .unwrap();
-    store
-        .record_patch_drift(&[
-            w(date!(2026 - 12 - 09), 2, 0, 0),
-            w(date!(2026 - 12 - 09), 0, 1, 1),
-        ])
-        .await
-        .unwrap();
-    store.record_patch_drift(&[]).await.unwrap();
-    let rows = store.patch_drift(date!(2026 - 12 - 08)).await.unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].day, date!(2026 - 12 - 09));
-    assert_eq!((rows[1].patched, rows[1].confirmed, rows[1].corrected), (2, 1, 1));
-    assert_eq!(store.patch_drift(date!(2026 - 12 - 09)).await.unwrap().len(), 1);
-    assert_eq!(store.prune_patch_drift(date!(2026 - 12 - 09)).await.unwrap(), 1);
-    let rows = store.patch_drift(date!(2026 - 12 - 01)).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].day, date!(2026 - 12 - 09));
-});
-
-store_matrix!(insert_never_writes_over_a_row, |store: Arc<dyn Store>| async move {
-    let key = ForgeRepo {
-        forge: ForgeKind::Github,
-        host: "github.com".into(),
-        path: "acme/web".into(),
-    }
-    .key(7);
-    let write = |head: &'static str, snap: &'static Value, at| axle::store::SnapshotWrite {
-        key: &key,
-        head_sha: head,
-        base_sha: "b",
-        state: "open",
-        draft: false,
-        ci: "passing",
-        merge_state: "clean",
-        patch_hash: None,
-        snapshot: snap,
-        credential: "env:AXL_GITHUB_TOKEN",
-        taken_at: at,
-    };
-    let a: &'static Value = Box::leak(Box::new(json!({ "n": 1 })));
-    let b: &'static Value = Box::leak(Box::new(json!({ "n": 2 })));
-    assert!(store.insert_pr_snapshot(&write("aaa", a, T0)).await.unwrap());
-    // A later read finds the row there: nothing written, the first row kept.
-    assert!(
-        !store
-            .insert_pr_snapshot(&write("bbb", b, T0 + time::Duration::minutes(1)))
+store_matrix!(
+    patch_drift_counts_and_prunes,
+    |store: Arc<dyn Store>| async move {
+        let w = |day, patched, confirmed, corrected| PatchDriftWrite {
+            day,
+            field: "state",
+            event: "pull_request",
+            patched,
+            confirmed,
+            corrected,
+        };
+        store
+            .record_patch_drift(&[w(date!(2026 - 12 - 08), 1, 0, 0)])
             .await
-            .unwrap()
-    );
-    let row = store.pr_snapshot(&key).await.unwrap().unwrap();
-    assert_eq!((row.head_sha.as_str(), row.revision), ("aaa", 0));
-    assert_eq!(row.snapshot, json!({ "n": 1 }));
-});
+            .unwrap();
+        store
+            .record_patch_drift(&[
+                w(date!(2026 - 12 - 09), 2, 0, 0),
+                w(date!(2026 - 12 - 09), 0, 1, 1),
+            ])
+            .await
+            .unwrap();
+        store.record_patch_drift(&[]).await.unwrap();
+        let rows = store.patch_drift(date!(2026 - 12 - 08)).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].day, date!(2026 - 12 - 09));
+        assert_eq!(
+            (rows[1].patched, rows[1].confirmed, rows[1].corrected),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            store
+                .patch_drift(date!(2026 - 12 - 09))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .prune_patch_drift(date!(2026 - 12 - 09))
+                .await
+                .unwrap(),
+            1
+        );
+        let rows = store.patch_drift(date!(2026 - 12 - 01)).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].day, date!(2026 - 12 - 09));
+    }
+);
+
+store_matrix!(
+    insert_never_writes_over_a_row,
+    |store: Arc<dyn Store>| async move {
+        let key = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        }
+        .key(7);
+        let write = |head: &'static str, snap: &'static Value, at| axle::store::SnapshotWrite {
+            key: &key,
+            head_sha: head,
+            base_sha: "b",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: snap,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: at,
+        };
+        let a: &'static Value = Box::leak(Box::new(json!({ "n": 1 })));
+        let b: &'static Value = Box::leak(Box::new(json!({ "n": 2 })));
+        assert!(
+            store
+                .insert_pr_snapshot(&write("aaa", a, T0))
+                .await
+                .unwrap()
+        );
+        // A later read finds the row there: nothing written, the first row kept.
+        assert!(
+            !store
+                .insert_pr_snapshot(&write("bbb", b, T0 + time::Duration::minutes(1)))
+                .await
+                .unwrap()
+        );
+        let row = store.pr_snapshot(&key).await.unwrap().unwrap();
+        assert_eq!((row.head_sha.as_str(), row.revision), ("aaa", 0));
+        assert_eq!(row.snapshot, json!({ "n": 1 }));
+    }
+);
