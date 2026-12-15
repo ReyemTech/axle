@@ -2260,7 +2260,7 @@ fn summarize(
     // fill for the first minutes, so growth is only judged over a long enough window.
     // Without readings (a remote target without `--metrics-url`, or failed scrapes) the
     // trend has no start, and growth cannot be judged: that fails a judged window.
-    let rss_measured = !rss["start_mb"].is_null();
+    let rss_measured = !rss["start_mb"].is_null() && rss_covers(&samples, measured);
     let rss_judged = measured >= args.rss_judge_secs as f64 && rss_measured;
     if measured >= args.rss_judge_secs as f64 && !rss_measured {
         fail.push("no RSS readings to judge memory growth (see --metrics-url)".into());
@@ -2315,6 +2315,23 @@ fn summarize(
         "fail_reasons": fail,
     });
     StepResult { json, pass }
+}
+
+/// Whether the RSS readings cover the window: at least half the samples have one, the first
+/// within its first quarter and the last within its final tenth. Readings from a short
+/// stretch say nothing about growth over the rest.
+fn rss_covers(samples: &[Sample], measured: f64) -> bool {
+    let valid: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.rss_kb > 0)
+        .map(|s| s.t_s)
+        .collect();
+    match (valid.first(), valid.last()) {
+        (Some(first), Some(last)) => {
+            valid.len() * 2 >= samples.len() && *first <= measured * 0.25 && *last >= measured * 0.9
+        }
+        _ => false,
+    }
 }
 
 /// RSS start, end, max and the growth over the window, from a least-squares line over the
@@ -2733,6 +2750,10 @@ async fn target_info(target: Option<&Target>) -> Value {
 
 async fn run(args: Args) -> Result<bool, String> {
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
+    // An earlier run's summary must not be printed as this one's.
+    for f in ["summary.md", "summary.json"] {
+        let _ = std::fs::remove_file(args.out.join(f));
+    }
     let remote = match &args.target_url {
         Some(url) => Some(remote_target(&args, url).await?),
         None => None,
@@ -2777,14 +2798,18 @@ async fn run(args: Args) -> Result<bool, String> {
     if let Some(n) = best {
         eprintln!("highest N that met the target: {n}");
     }
-    // The summary on stdout too, so a Job's log holds it (`kubectl logs`).
-    if let Ok(md) = std::fs::read_to_string(args.out.join("summary.md")) {
+    Ok(ok)
+}
+
+/// The summary on stdout, so a Job's log holds it (`kubectl logs`): whatever steps finished,
+/// however the run ended.
+fn print_summary(out: &Path) {
+    if let Ok(md) = std::fs::read_to_string(out.join("summary.md")) {
         println!("{md}");
     }
-    if let Ok(j) = std::fs::read_to_string(args.out.join("summary.json")) {
+    if let Ok(j) = std::fs::read_to_string(out.join("summary.json")) {
         println!("```json\n{}\n```", j.trim_end());
     }
-    Ok(ok)
 }
 
 fn write_summary(args: &Args, target: &Value, steps: &[Value]) -> Result<(), String> {
@@ -2974,6 +2999,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let out = args.out.clone();
     let code = rt.block_on(async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
@@ -2988,6 +3014,7 @@ fn main() -> ExitCode {
         }
     });
     kill_server();
+    print_summary(&out);
     let pending = PG_CLEANUP.lock().unwrap().take();
     if let Some((admin, name)) = pending {
         rt.block_on(async {
@@ -3099,6 +3126,33 @@ mod tests {
         assert_eq!(s.rss_bytes, Some(52_428_800.0));
         assert_eq!(s.open_fds, Some(42.0));
         assert_eq!(s.version.as_deref(), Some("0.2.5"));
+    }
+
+    #[test]
+    fn rss_must_cover_the_window_to_be_judged() {
+        let at = |t_s: f64, rss_kb: u64| Sample {
+            t_s,
+            rss_kb,
+            ..Default::default()
+        };
+        let full: Vec<Sample> = (0..=120).map(|i| at(f64::from(i) * 5.0, 50_000)).collect();
+        assert!(rss_covers(&full, 600.0));
+        // Readings only in the first minute.
+        let early: Vec<Sample> = (0..=120)
+            .map(|i| at(f64::from(i) * 5.0, if i < 12 { 50_000 } else { 0 }))
+            .collect();
+        assert!(!rss_covers(&early, 600.0));
+        // Readings at both ends but missing in most of the middle.
+        let gappy: Vec<Sample> = (0..=120)
+            .map(|i| {
+                at(
+                    f64::from(i) * 5.0,
+                    if i < 10 || i > 115 { 50_000 } else { 0 },
+                )
+            })
+            .collect();
+        assert!(!rss_covers(&gappy, 600.0));
+        assert!(!rss_covers(&[], 600.0));
     }
 
     #[test]
