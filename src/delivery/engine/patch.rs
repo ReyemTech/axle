@@ -150,8 +150,22 @@ pub fn apply(
     if written.is_empty() && staled.is_empty() {
         // Newer, and the same values: only the order moves on, so an older delivery that
         // arrives later cannot pass the guard.
+        // It is kept in the history (without counting as a patch for auto-merge) so a full
+        // read that started before it keeps the order too (`rebase`).
         if ordered == Some(std::cmp::Ordering::Greater) {
             s.change.updated_at = Some(fact.updated_at);
+            s.patches.push(AppliedPatch {
+                event: event.to_string(),
+                delivery: delivery.map(str::to_string),
+                received_at,
+                updated_at: Some(fact.updated_at),
+                fields: FieldSet::EMPTY,
+            });
+            let over = s
+                .patches
+                .len()
+                .saturating_sub(super::model::PATCH_HISTORY_MAX);
+            s.patches.drain(..over);
             return PatchOutcome::Applied { written, staled };
         }
         return PatchOutcome::Ignored("already in the snapshot");
@@ -600,7 +614,8 @@ mod tests {
             }
         );
         assert_eq!(s.change.updated_at, Some(T + time::Duration::minutes(1)));
-        assert!(s.patches.is_empty());
+        assert_eq!(s.patches.len(), 1, "kept for a read that started before it");
+        assert_eq!(s.patched_at, None, "not a patch auto-merge waits on");
         assert_eq!(
             go(&mut s, &fact(T + time::Duration::minutes(1))),
             PatchOutcome::Ignored("already in the snapshot")

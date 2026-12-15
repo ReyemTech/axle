@@ -464,7 +464,7 @@ impl Observer {
                 Ok(old) => super::patch::rebase(&mut out, &old),
                 Err(_) => Vec::new(),
             };
-            let value = self.stored_value(&out).await?;
+            let value = self.stored_value(&out)?;
             if self
                 .store
                 .replace_pr_snapshot(
@@ -474,6 +474,7 @@ impl Observer {
                 .await
                 .map_err(ItemError::Store)?
             {
+                self.record_merge(&out).await?;
                 super::patch::record_judged(&*self.store, &judged, self.clock.now()).await;
                 return Ok(true);
             }
@@ -484,27 +485,36 @@ impl Observer {
                 snap.change.number
             ))));
         }
-        let value = self.stored_value(snap).await?;
-        self.store
+        let value = self.stored_value(snap)?;
+        let wrote = self
+            .store
             .upsert_pr_snapshot(&super::patch::snapshot_write(snap, &key, &value))
             .await
+            .map_err(ItemError::Store)?;
+        if wrote {
+            self.record_merge(snap).await?;
+        }
+        Ok(wrote)
+    }
+
+    /// Records `snap`'s merge once it is stored (`merges::record`): every merged PR seen,
+    /// tracked or not. A failure fails the item, and its retry writes the same snapshot
+    /// again and records it.
+    async fn record_merge(&self, snap: &PrSnapshot) -> Result<(), ItemError> {
+        super::merges::record(&*self.store, snap)
+            .await
+            .map(|_| ())
             .map_err(ItemError::Store)
     }
 
-    /// The JSON `snap` is stored as, with where its data came from; records its merge
-    /// first (`merges::record`).
-    async fn stored_value(&self, snap: &PrSnapshot) -> Result<serde_json::Value, ItemError> {
+    /// The JSON `snap` is stored as, with where its data came from.
+    fn stored_value(&self, snap: &PrSnapshot) -> Result<serde_json::Value, ItemError> {
         let mut value =
             serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
         // Where its data came from, for the decisions made from it.
         if let (Some(src), Some(o)) = (super::source::current(), value.as_object_mut()) {
             o.insert("source".into(), src.to_json());
         }
-        // Every merged PR seen, tracked or not, is recorded as a merge. A failed record
-        // fails the write before the snapshot is stored, so the retry records it again.
-        super::merges::record(&*self.store, snap)
-            .await
-            .map_err(ItemError::Store)?;
         Ok(value)
     }
 
