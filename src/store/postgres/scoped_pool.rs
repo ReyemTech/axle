@@ -19,13 +19,15 @@ use sqlx::postgres::{PgListener, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, SqlSafeStr, Transaction};
 
 use crate::domain::ScopeId;
-use crate::store::{AcquireObserver, AcquireSlot, StoreResult};
+use crate::store::{AcquireObserver, AcquireSlot, ClusterLock, StoreResult};
 
 pub(super) struct ScopedPool {
     pool: PgPool,
-    /// The cluster-lock pool (`locks::LOCK_POOL_SIZE` connections, opened lazily with the
-    /// runtime pool's connect options), shared by every handle on this pool.
-    locks: PgPool,
+    /// The cluster-lock pools, one per `ClusterLock` kind so slow merges never hold the
+    /// connections wake routing needs (`locks::pool_size`, opened lazily with the runtime
+    /// pool's connect options), shared by every handle on this pool.
+    routing_locks: PgPool,
+    merge_locks: PgPool,
     scope: ScopeId,
     /// Shared by every handle on this pool (`rebound`).
     acquire: Arc<AcquireSlot>,
@@ -33,11 +35,14 @@ pub(super) struct ScopedPool {
 
 impl ScopedPool {
     pub(super) fn new(pool: PgPool, scope: ScopeId) -> Self {
-        let locks = PgPoolOptions::new()
-            .max_connections(super::locks::LOCK_POOL_SIZE)
-            .connect_lazy_with((*pool.connect_options()).clone());
+        let lock_pool = |kind| {
+            PgPoolOptions::new()
+                .max_connections(super::locks::pool_size(kind))
+                .connect_lazy_with((*pool.connect_options()).clone())
+        };
         Self {
-            locks,
+            routing_locks: lock_pool(ClusterLock::WakeRouting),
+            merge_locks: lock_pool(ClusterLock::UiMerge),
             pool,
             scope,
             acquire: Arc::default(),
@@ -48,7 +53,8 @@ impl ScopedPool {
     pub(super) fn rebound(&self, scope: ScopeId) -> Self {
         Self {
             pool: self.pool.clone(),
-            locks: self.locks.clone(),
+            routing_locks: self.routing_locks.clone(),
+            merge_locks: self.merge_locks.clone(),
             scope,
             acquire: self.acquire.clone(),
         }
@@ -111,16 +117,23 @@ impl ScopedPool {
         self.begin("BEGIN").await
     }
 
-    /// A read-write transaction on the lock pool, bound to the scope, that holds cluster
+    /// A read-write transaction on `kind`'s lock pool, bound to the scope, that holds cluster
     /// locks (`locks.rs`) while the work they serialise runs in other transactions. Locks are
     /// only tried, never waited for (`lock_timeout` 30 s bounds anything else that would
     /// wait). A holder has no idle timeout, even where the server or role sets
     /// `idle_in_transaction_session_timeout` (turned off for this transaction): the locks
     /// must last as long as the work they protect, however long it runs; they end with the
     /// guard, or with the session if the replica dies.
-    pub(super) async fn lock_tx(&self) -> StoreResult<Transaction<'static, Postgres>> {
+    pub(super) async fn lock_tx(
+        &self,
+        kind: ClusterLock,
+    ) -> StoreResult<Transaction<'static, Postgres>> {
+        let pool = match kind {
+            ClusterLock::WakeRouting => &self.routing_locks,
+            ClusterLock::UiMerge => &self.merge_locks,
+        };
         Self::begin_on(
-            &self.locks,
+            pool,
             self.scope,
             None,
             "BEGIN; SET LOCAL lock_timeout = '30s'; \

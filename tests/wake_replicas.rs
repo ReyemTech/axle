@@ -396,7 +396,7 @@ async fn waiters_do_not_starve_free_locks() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let free = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            b.cluster_lock(ClusterLock::UiMerge, &[TaskId::new().to_string()]),
+            b.cluster_lock(ClusterLock::WakeRouting, &[ProjectId::new().to_string()]),
         )
         .await
         .expect("a free lock is taken while six callers wait")

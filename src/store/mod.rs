@@ -1249,7 +1249,7 @@ pub trait Store: Send + Sync {
     /// Takes the cluster locks `kind` for each of `keys` (in the store's own sorted order,
     /// so two callers never deadlock) and holds them until the guard drops. On Postgres they
     /// are transaction-level advisory locks shared by every replica on the database, taken
-    /// on the small lock pool (`postgres::locks::LOCK_POOL_SIZE`); on SQLite the guard is
+    /// on small lock pools of their own (`postgres::locks::pool_size`); on SQLite the guard is
     /// empty (one process; the caller's in-process lock serialises).
     async fn cluster_lock(&self, kind: ClusterLock, keys: &[String]) -> StoreResult<ClusterGuard>;
     /// Clears every reservation pointing at `task` and returns those sessions.

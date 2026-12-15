@@ -20,14 +20,20 @@ use crate::store::{ClusterGuard, ClusterLock, StoreError, StoreResult};
 
 use super::PostgresStore;
 
-/// Connections in the lock pool, apart from the runtime pool (`AXL_DB_POOL_SIZE`), so a
-/// holder never takes a connection the queries it serialises need. Each routing or merge in
-/// progress on a replica holds one for its duration (a caller waiting for a lock holds one
-/// only for each short try); the in-process locks in front (`WakeService`,
-/// `DeliveryService`) queue a second caller for the same project or task inside the
-/// replica. The pool connects lazily and counts toward the database's `max_connections`
-/// per replica.
-pub const LOCK_POOL_SIZE: u32 = 4;
+/// Connections in `kind`'s lock pool. Each kind has its own pool, apart from the runtime
+/// pool (`AXL_DB_POOL_SIZE`) and from each other, so a holder never takes a connection the
+/// queries it serialises need, and slow merges (GitHub calls under the lock) never hold the
+/// connections wake routing needs. Each routing or merge in progress on a replica holds
+/// one for its duration (a caller waiting for a lock holds one only for each short try);
+/// the in-process locks in front (`WakeService`, `DeliveryService`) queue a second caller
+/// for the same project or task inside the replica. The pools connect lazily and count
+/// toward the database's `max_connections`: up to 6 per replica.
+pub fn pool_size(kind: ClusterLock) -> u32 {
+    match kind {
+        ClusterLock::WakeRouting => 4,
+        ClusterLock::UiMerge => 2,
+    }
+}
 
 /// How long `cluster_lock` keeps trying before it gives up with `StoreError::LockTimedOut`.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -61,7 +67,7 @@ impl PostgresStore {
         let started = std::time::Instant::now();
         let mut pause = FIRST_PAUSE;
         loop {
-            let mut tx = self.db.lock_tx().await?;
+            let mut tx = self.db.lock_tx(kind).await?;
             let missed: i64 = sqlx::query_scalar(
                 "SELECT count(*) FILTER (WHERE NOT pg_try_advisory_xact_lock($1, h))
                    FROM (SELECT DISTINCT hashtext(current_schema() || ':'

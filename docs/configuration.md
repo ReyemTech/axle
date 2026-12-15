@@ -489,9 +489,9 @@ keeps SQLx's default of 10 connections; in-memory SQLite always uses one connect
 operation sees the same database. The Postgres migration pool remains separate. SQLite's
 `AXL_SQLITE_BUSY_TIMEOUT_SECS` is applied to each connection and defaults to five seconds.
 
-On Postgres every replica also opens, on demand, up to 4 connections outside
-`AXL_DB_POOL_SIZE` for cluster locks: wake routing and **Merge PR** hold one each while they
-run, so replicas serialise them. Count them toward the database's `max_connections` per
+On Postgres every replica also opens, on demand, up to 6 connections outside
+`AXL_DB_POOL_SIZE` for cluster locks (4 for wake routing, 2 for **Merge PR**): each routing
+or merge holds one while it runs, so replicas serialise them. Count them toward the database's `max_connections` per
 replica.
 
 On Postgres, each `all` or `worker` replica uses one dedicated runtime connection outside

@@ -551,17 +551,18 @@ longer hold the server to one replica:
   project's sessions at once or submit one task's merge twice. On Postgres each is a
   transaction-level advisory lock (`(class, hashtext(schema:scope:key))`,
   classes "axlq" for routing and "axlu" for merges, apart from every other lock class and
-  from the leader lease's one-key lock), held by a transaction on a dedicated lock pool of 4
-  connections per replica (`postgres::locks::LOCK_POOL_SIZE`, outside `AXL_DB_POOL_SIZE`, so
-  holders never starve the queries they serialise). A caller tries all its keys at once
+  from the leader lease's one-key lock), held by a transaction on a dedicated lock pool per
+  kind (4 connections for routing, 2 for merges, per replica: `postgres::locks::pool_size`,
+  outside `AXL_DB_POOL_SIZE`, so holders never starve the queries they serialise and slow
+  merges never block routing). A caller tries all its keys at once
   (`pg_try_advisory_xact_lock`); one that misses any releases what it got and its
   connection, and retries with a short backoff for up to 30 seconds, so nobody waits while
   holding a lock (no deadlocks) or a pooled connection. Dropping the guard rolls the
   transaction back, so a cancelled request leaks no lock, and a replica that dies loses its
   locks with its session. The in-process locks stay in front, so within a replica only one
-  caller per project or task tries the database. On SQLite (one process) the cluster guard holds nothing. A busy session's steer
-  is reserved in the database (`sessions.steer_until`, `Store::reserve_session_steer`), so
-  replicas steer it once.
+  caller per project or task tries the database. On SQLite (one process) the cluster guard
+  holds nothing. A busy session's steer is reserved in the database
+  (`sessions.steer_until`, `Store::reserve_session_steer`), so replicas steer it once.
 - **Per-token API limits stay per replica** (in memory): with N replicas behind a load
   balancer a token may make up to N times `AXL_RATE_LIMIT_PER_SEC`. They bound a runaway
   client, not an attacker, and a database write per API call would cost more than they
