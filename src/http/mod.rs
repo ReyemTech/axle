@@ -308,6 +308,7 @@ impl AppState {
                 .with_lifecycle(lifecycle.clone()),
         );
         let (credentials, github) = credentials_from_config(&config, &store, &clock);
+        crate::ui::prepare_realm_key(&config);
         let state = Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
             messages: Arc::new(

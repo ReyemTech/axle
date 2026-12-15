@@ -534,3 +534,45 @@ backend_matrix!(
         assert_eq!(send(&a, get("/ui/", &cookie)).await.status, StatusCode::OK);
     }
 );
+
+// With `AXL_SECRET_KEY`, the realm is keyed by it: replicas with the same key share
+// sessions, and a server under another key does not accept them.
+backend_matrix!(
+    realm_is_keyed_by_the_server_secret_key,
+    |backend: Backend| async move {
+        const KEY_A: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        const KEY_B: &str = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=";
+        let clock = Arc::new(TestClock::new(datetime!(2026-12-15 9:00 UTC)));
+        let keyed = |key: &str| {
+            let mut config = config_for(&backend);
+            config.secret_key = Some(axle::delivery::seal::SecretKey::from_base64(key).unwrap());
+            config
+        };
+        let a = AppState::new(
+            open_store(&backend).await.unwrap(),
+            clock.clone(),
+            keyed(KEY_A),
+        );
+        let b = AppState::new(
+            open_store(&backend).await.unwrap(),
+            clock.clone(),
+            keyed(KEY_A),
+        );
+        let login = send(&a, post("/ui/login", None, &format!("secret={SECRET}"))).await;
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(send(&b, get("/ui/", &cookie)).await.status, StatusCode::OK);
+        let other = AppState::new(
+            open_store(&backend).await.unwrap(),
+            clock.clone(),
+            keyed(KEY_B),
+        );
+        let refused = send(&other, get("/ui/", &cookie)).await;
+        assert_eq!(refused.location.as_deref(), Some("/ui/login"));
+    }
+);

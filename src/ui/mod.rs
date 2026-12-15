@@ -166,7 +166,7 @@ async fn create_session(
     state
         .store
         .create_ui_session(&UiSessionRow {
-            realm: session_realm(state, &key),
+            realm: session_realm(state, &key).await,
             id: key,
             identity,
             csrf: ctx.csrf.clone(),
@@ -179,39 +179,96 @@ async fn create_session(
 }
 
 /// PBKDF2-HMAC-SHA256 rounds that turn the admin secret into the key [`session_realm`] signs
-/// with: what an offline guess at the secret costs for someone holding a copy of the database.
+/// with when the server has no `AXL_SECRET_KEY`: what an offline guess at the secret costs
+/// for someone holding a copy of the database. Debug builds (tests, `cargo run`) use far
+/// fewer, so a test never waits seconds for it; a release binary, the only kind deployed,
+/// uses the full count. (A debug and a release server on one database therefore disagree on
+/// realms and sign each other's sessions out.)
+#[cfg(not(debug_assertions))]
 const REALM_KEY_ROUNDS: u32 = 600_000;
+#[cfg(debug_assertions)]
+const REALM_KEY_ROUNDS: u32 = 1_000;
 
-/// The key [`session_realm`] signs with: PBKDF2-HMAC-SHA256 of the admin secret
-/// (`REALM_KEY_ROUNDS`, under a fixed salt, so every server on one database derives the same
-/// key from the same secret whatever its address or cookie name). Derived once per secret
-/// per process; empty without a secret.
-fn realm_key(secret: Option<&str>) -> Vec<u8> {
+/// The PBKDF2 realm keys by admin secret, each derived once per process.
+fn pbkdf2_cell(secret: &str) -> std::sync::Arc<tokio::sync::OnceCell<[u8; 32]>> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    /// Derived keys by secret.
-    type Keys = Mutex<HashMap<String, Vec<u8>>>;
-    static KEYS: OnceLock<Keys> = OnceLock::new();
-    let Some(secret) = secret else {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cells = Mutex<HashMap<String, Arc<tokio::sync::OnceCell<[u8; 32]>>>>;
+    static CELLS: OnceLock<Cells> = OnceLock::new();
+    CELLS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(secret.to_string())
+        .or_default()
+        .clone()
+}
+
+/// PBKDF2-HMAC-SHA256 of `secret` (`REALM_KEY_ROUNDS`, a fixed salt, so every server on one
+/// database derives the same key), computed once per process on a blocking thread; callers
+/// await the one computation.
+async fn pbkdf2_realm_key(secret: &str) -> [u8; 32] {
+    let cell = pbkdf2_cell(secret);
+    let secret = secret.to_string();
+    *cell
+        .get_or_init(|| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut key = [0u8; 32];
+                ring::pbkdf2::derive(
+                    ring::pbkdf2::PBKDF2_HMAC_SHA256,
+                    std::num::NonZeroU32::new(REALM_KEY_ROUNDS).expect("non-zero"),
+                    b"axl-ui-realm-key-v1",
+                    secret.as_bytes(),
+                    &mut key,
+                );
+                key
+            })
+            .await
+            .expect("the PBKDF2 derivation does not panic")
+        })
+        .await
+}
+
+/// Starts deriving the realm key in the background when this server will need the slow
+/// path (an admin secret, no `AXL_SECRET_KEY`), so no request waits for it. Called when the
+/// server's state is built; a no-op outside a Tokio runtime (the first request derives it).
+pub(crate) fn prepare_realm_key(config: &crate::config::ServerConfig) {
+    if config.secret_key.is_some() {
+        return;
+    }
+    let (Some(secret), Ok(rt)) = (
+        config.ui_auth.secret(),
+        tokio::runtime::Handle::try_current(),
+    ) else {
+        return;
+    };
+    let secret = secret.to_string();
+    rt.spawn(async move {
+        pbkdf2_realm_key(&secret).await;
+    });
+}
+
+/// The key [`session_realm`] signs with. Without an admin secret, empty. With one:
+/// HMAC-SHA256 of the secret under a key derived from `AXL_SECRET_KEY` (a server secret the
+/// database never holds, the same on every replica), so a copy of the database is no check
+/// of the secret at all; without `AXL_SECRET_KEY`, PBKDF2 of the secret
+/// ([`pbkdf2_realm_key`]).
+async fn realm_key(state: &AppState) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    let Some(secret) = state.config.ui_auth.secret() else {
         return Vec::new();
     };
-    let keys = KEYS.get_or_init(Default::default);
-    let id = secret.to_string();
-    if let Some(key) = keys.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-        return key.clone();
+    match &state.config.secret_key {
+        Some(server_key) => {
+            let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(
+                &server_key.derive(b"axl ui session realm v1"),
+            )
+            .expect("HMAC takes a key of any length");
+            mac.update(secret.as_bytes());
+            mac.finalize().into_bytes().to_vec()
+        }
+        None => pbkdf2_realm_key(secret).await.to_vec(),
     }
-    let mut key = vec![0u8; 32];
-    ring::pbkdf2::derive(
-        ring::pbkdf2::PBKDF2_HMAC_SHA256,
-        std::num::NonZeroU32::new(REALM_KEY_ROUNDS).expect("non-zero"),
-        b"axl-ui-realm-key-v1",
-        secret.as_bytes(),
-        &mut key,
-    );
-    keys.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, key.clone());
-    key
 }
 
 /// The sign-in rules a session started under, for the session stored as `key`: the hex
@@ -219,12 +276,11 @@ fn realm_key(secret: Option<&str>) -> Vec<u8> {
 /// the mode, the trusted header's name and `key`. A session is accepted only while the
 /// server's rules give the same value, so one started with no sign-in, or under another
 /// secret or header, is refused after the configuration changes (as a restart did when
-/// sessions lived in memory). The stored value is no fast check of the secret: testing a
-/// guess against it costs `REALM_KEY_ROUNDS` rounds of PBKDF2.
-pub(crate) fn session_realm(state: &AppState, key: &str) -> String {
+/// sessions lived in memory). The stored value is no fast check of the secret.
+pub(crate) async fn session_realm(state: &AppState, key: &str) -> String {
     use hmac::{Hmac, Mac};
     let auth = &state.config.ui_auth;
-    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&realm_key(auth.secret()))
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&realm_key(state).await)
         .expect("HMAC takes a key of any length");
     mac.update(b"axl-ui-realm\0");
     mac.update(auth.name().as_bytes());
@@ -252,7 +308,7 @@ async fn sweep_foreign_sessions(state: &AppState) {
         .get_or_try_init(|| async {
             let now = state.clock.now();
             for (key, realm) in state.store.ui_session_realms(now).await? {
-                if !constant_time_eq(&realm, &session_realm(state, &key)) {
+                if !constant_time_eq(&realm, &session_realm(state, &key).await) {
                     state.store.delete_ui_session(&key).await?;
                 }
             }
@@ -292,7 +348,7 @@ async fn load_session(
     // header): not a session here.
     // A row written by a server with other rules after this one swept: it goes too, so
     // undoing the change cannot bring it back.
-    if !constant_time_eq(&row.realm, &session_realm(state, &key)) {
+    if !constant_time_eq(&row.realm, &session_realm(state, &key).await) {
         if let Err(e) = state.store.delete_ui_session(&key).await {
             eprintln!("axl: ui session of other sign-in rules not deleted: {e}");
         }

@@ -213,13 +213,16 @@ reach its limit on each.
 UI sessions are stored in the database by the SHA-256 of the cookie value, never the value
 itself, with their CSRF token; a sign-in always starts a fresh session and ends the one the
 browser carried. Each session is bound to the sign-in rules it started under: an HMAC over the
-mode, the trusted header's name and the session's key, under a key derived from the admin
-secret with 600,000 rounds of PBKDF2-HMAC-SHA256 (once per process), so a copy of the
-database is no fast check of the secret. Setting a secret where there was none, changing
-it, or changing the mode or header signs everyone out for good: a server deletes the stored
-sessions its rules do not accept when it first serves the UI, so undoing the change does not
-bring them back. Every server on one database must therefore use the same sign-in
-settings.
+mode, the trusted header's name and the session's key, under a key made from the admin
+secret. With `AXL_SECRET_KEY` set, that key is an HMAC of the admin secret under a key
+derived from `AXL_SECRET_KEY`, which the database never holds, so a copy of the database
+gives no way to test guesses at the secret. Without it, the key is 600,000 rounds of
+PBKDF2-HMAC-SHA256 of the secret, computed once in the background when the server starts.
+Setting a secret where there was none, changing it, changing `AXL_SECRET_KEY`, or changing
+the mode or header signs everyone out for good: a server deletes the stored sessions its
+rules do not accept when it first serves the UI, so undoing the change does not bring them
+back. Every server on one database must therefore use the same sign-in settings and the
+same `AXL_SECRET_KEY` (which replicas already need to open sealed secrets).
 
 ## GitHub token
 
