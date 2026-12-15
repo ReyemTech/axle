@@ -197,10 +197,10 @@ by default, so only what it lists as low can be merged:
 |---|---|---|
 | `rust` | a Rust crate or workspace | Markdown, images under `docs/`, tests, benches, examples |
 | `node` | a Node.js or TypeScript package | Markdown, images under `docs/`, test files and directories |
-| `react` | a React front end | Markdown, images, tests, stories, translations |
-| `nextjs` | a Next.js app | Markdown, images under `docs/` and `public/`, tests, stories, translations |
-| `laravel` | a Laravel app | Markdown, images under `docs/`, tests, translations |
-| `helm` | Kubernetes manifests and Helm charts | Markdown, images under `docs/` |
+| `react` | a React front end | Markdown, images, tests, stories, translation data (JSON, YAML, PO) |
+| `nextjs` | a Next.js app | Markdown, images under `docs/` and `public/`, tests, stories, translation data (JSON, YAML, PO) |
+| `laravel` | a Laravel app | Markdown, images under `docs/`, tests, JSON translations |
+| `helm` | Kubernetes manifests and Helm charts (every YAML file is high) | Markdown, images under `docs/` |
 | `terraform` | Terraform or OpenTofu | Markdown, images under `docs/` |
 | `docs` | a documentation site | Markdown, MDX, reStructuredText, images (not the site's code, hooks or templates) |
 

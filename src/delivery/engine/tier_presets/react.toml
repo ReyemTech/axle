@@ -25,8 +25,8 @@ low = [
     "**/__tests__/**",
     "**/*.{test,spec}.{js,jsx,ts,tsx}",
     "**/*.stories.{js,jsx,ts,tsx,mdx}",
-    "**/locales/**",
-    "**/i18n/**",
+    "**/locales/**/*.{json,yaml,yml,po}",
+    "**/i18n/**/*.{json,yaml,yml,po}",
     "**/*.{png,jpg,jpeg,gif,webp,ico}",
 ]
 

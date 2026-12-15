@@ -1,7 +1,7 @@
 # Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
 # with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
 name = "Kubernetes/Helm"
-description = "Kubernetes manifests and Helm charts: everything is high risk except docs."
+description = "Kubernetes manifests and Helm charts: every YAML file, and everything else but docs, is high risk."
 default = "high"
 high = [
     "**/Chart.yaml",
@@ -10,6 +10,7 @@ high = [
     "**/templates/**",
     "**/crds/**",
     "**/kustomization.{yaml,yml}",
+    "**/*.{yaml,yml}",
     ".github/**",
 ]
 low = [
