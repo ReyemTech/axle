@@ -1497,7 +1497,8 @@ pub trait Store: Send + Sync {
     /// Records where work lives (see `WorkspaceWrite` and `workspace_change` for the rule),
     /// in one transaction: each task whose workspace changes gets its row replaced and a
     /// `workspace` event appended (payload: `workspace_payload`). Returns the tasks that
-    /// changed; an explicit write the guard refuses changes nothing and returns none.
+    /// changed; an explicit write the guard refuses changes nothing and returns none. A
+    /// task whose path or branch changes has its recorded push marked unpushed.
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
     /// The task's recorded workspace, if any.
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;

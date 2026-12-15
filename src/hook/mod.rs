@@ -1125,6 +1125,24 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         return;
     };
     let marker = session_file::clean_push_path(&session_file::path(home_dir, pid), session);
+    // Hooks of parallel tool calls run at once: one at a time reads, reports and saves.
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(session_file::clean_push_lock_path(&marker))
+    else {
+        return;
+    };
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(_) => return,
+        }
+    }
     let mut watched: Vec<Watched> = std::fs::read_to_string(&marker)
         .unwrap_or_default()
         .lines()

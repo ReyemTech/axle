@@ -117,7 +117,9 @@ worktree on each later edit or shell call. Once it finds anything else (an edit,
 another branch or head, a push of another branch from that worktree, a worktree git cannot
 read) it reports that push as unpushed, so a
 clean push never outlives the work that follows it. A report that does not reach the
-server is sent again on a later call.
+server is sent again on a later call, and a dry run (`--dry-run`, `-n`) is not a push. When
+a task's workspace moves to another worktree or branch, its recorded push counts as unpushed
+until the next push.
 
 A PR is **handoff-ready** when its task is claimed or delivering, the PR is open, and the
 task's current owner session last pushed the PR's head branch at the PR's head with nothing

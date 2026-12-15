@@ -554,6 +554,18 @@ store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
     assert_eq!((p.head.as_str(), p.unpushed), (SHA2, false));
     assert_eq!(p.at, T0 + Duration::minutes(1));
 
+    // The task's work moves to another worktree: the push no longer holds all of it.
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/moved", Some("feat/a")))
+        .await
+        .unwrap();
+    let moved = env.store.task_push(mine.id).await.unwrap().unwrap();
+    assert_eq!((moved.head.as_str(), moved.unpushed), (SHA2, true));
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+
     // Nothing held on that branch: nothing recorded, no error.
     assert!(
         env.svc

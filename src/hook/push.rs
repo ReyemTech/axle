@@ -58,6 +58,8 @@ pub fn push_dir(stdin: &str) -> Option<PathBuf> {
                 "-c" => {
                     rest.next();
                 }
+                // A dry run pushes nothing.
+                "push" if rest.any(|w| w == "--dry-run" || w == "-n") => break,
                 "push" => return at.is_absolute().then_some(at),
                 w if w.starts_with('-') => {}
                 _ => break,
@@ -244,6 +246,8 @@ mod tests {
         );
         assert_eq!(dir("git commit -m 'push it'"), None);
         assert_eq!(dir("cargo test"), None);
+        assert_eq!(dir("git push --dry-run origin feat/x"), None);
+        assert_eq!(dir("git push -n"), None);
         assert_eq!(
             push_dir(r#"{"tool_name":"Edit","tool_input":{"file_path":"/a"}}"#),
             None

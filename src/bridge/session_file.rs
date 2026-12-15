@@ -148,6 +148,12 @@ pub fn clean_push_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.clean-push"))
 }
 
+/// The lock that serialises the hooks reading and writing `clean_push_path` (held, never
+/// written).
+pub fn clean_push_lock_path(clean_push: &Path) -> PathBuf {
+    clean_push.with_extension("clean-push.lock")
+}
+
 /// `<pid>.<session>.watch-nudged`: an Antigravity hook asked this session to start its
 /// `axl watch`; cleared once a watcher holds the receiver lease.
 pub fn watch_nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
@@ -613,6 +619,7 @@ impl SessionFile {
         for companion in [
             seen_path(&self.path),
             clean_push_path(&self.path, self.session_id),
+            clean_push_lock_path(&clean_push_path(&self.path, self.session_id)),
             nudged_path(&self.path, self.session_id),
             watch_nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),
