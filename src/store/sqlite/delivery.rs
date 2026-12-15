@@ -520,9 +520,6 @@ impl SqliteStore {
         };
         upsert_delivery(&mut tx, in_scope, d).await?;
         let applied = apply_project_delivery(&mut tx, in_scope, d, token, unblock).await?;
-        // A released task's deployed mark follows whether `released` is the last stage.
-        super::task_flow::refresh_project_flow(&mut tx, in_scope, &d.project_id.to_string())
-            .await?;
         tx.commit().await?;
         Ok(applied)
     }

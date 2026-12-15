@@ -4,8 +4,8 @@
 //!   between: `created_at`, the first `claimed` event, the task's own (not implied) `in_pr`,
 //!   `merged` and `released` stages, `done_at`, the task's project, its first push (the
 //!   earlier of its earliest PR's `createdAt` and its earliest PR link) and when it was
-//!   deployed (its `deployed` stage, or its `released` stage when the project's last
-//!   enabled stage is `released`).
+//!   deployed (its `deployed` stage, or its `released` stage when reaching it finished the
+//!   task: `released` was the last stage enabled then).
 //! - **`task_flow_rollup`**: per (UTC hour, project, stage) cell, the completed spans that
 //!   end in that hour: their count and the sum of their durations in microseconds. A span
 //!   counts in the hour its end mark falls in, once both marks are set and the end is not
@@ -33,8 +33,7 @@ pub struct TaskFlowFacts {
     pub done: Option<OffsetDateTime>,
     /// The first push: the earliest of its PRs' `createdAt` and their `linked_at`.
     pub first_push: Option<OffsetDateTime>,
-    /// Its own `deployed` stage, or its `released` stage when the project's last enabled
-    /// stage is `released`.
+    /// Its own `deployed` stage, or its `released` stage when reaching it finished the task.
     pub deployed: Option<OffsetDateTime>,
 }
 

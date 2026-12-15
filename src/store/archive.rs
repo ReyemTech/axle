@@ -430,8 +430,8 @@ pub const TABLES: &[TableSpec] = &[
     TableSpec {
         name: "task_flow",
         decision: Decision::Rebuilt(
-            "each task's flow marks, from tasks, task_events, task_stages, task_prs and \
-             project_delivery; the import recomputes them",
+            "each task's flow marks, from tasks, task_events, task_stages and task_prs; the \
+             import recomputes them",
         ),
     },
     TableSpec {

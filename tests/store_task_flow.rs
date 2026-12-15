@@ -495,8 +495,8 @@ async fn shipped(f: &Flow, number: i64, steps: usize) -> (axle::domain::TaskId, 
 }
 
 // First push to deployed: the first push is the earlier of the PR's opening (GitHub's
-// `createdAt`) and its link; a task is deployed at its Deployed stage, or at Released while
-// that is the project's last stage, and a stage change re-reads the released tasks.
+// `createdAt`) and its link; a task is deployed at its Deployed stage, or at Released when
+// reaching it finished the task (the last stage then), which a later stage change keeps.
 store_matrix!(
     first_push_to_deployed_follows_prs_and_stages,
     |store: Arc<dyn Store>| async move {
@@ -554,7 +554,7 @@ store_matrix!(
         );
         assert_flow_matches_raw(&*store, &f.filters(), "released is the last stage").await;
 
-        // Deployed enabled: a released task is not deployed yet.
+        // Deployed enabled later: the task finished at Released keeps its sample.
         let project = f.a.project.as_ref().unwrap();
         let all = vec![
             DeliveryStage::InPr,
@@ -562,34 +562,32 @@ store_matrix!(
             DeliveryStage::Released,
             DeliveryStage::Deployed,
         ];
-        f.delivery.set_stages(project, all.clone()).await.unwrap();
-        assert!(deploy_samples(&f).await.is_empty());
+        f.delivery.set_stages(project, all).await.unwrap();
+        let first = (released - linked).whole_seconds();
+        assert_eq!(deploy_samples(&f).await, [first]);
         assert_flow_matches_raw(&*store, &f.filters(), "deployed enabled").await;
-        // A task deployed: from its link to its Deployed stage, three stages on.
+        // Released is no longer the last stage: a task released is not deployed yet, and one
+        // deployed counts from its link to its Deployed stage.
+        let (waiting, _) = shipped(&f, 3, 2).await;
         let (_, linked2) = shipped(&f, 2, 3).await;
         let deployed = f.clock.now();
         assert_eq!(
             deploy_samples(&f).await,
-            [(deployed - linked2).whole_seconds()]
+            [first, (deployed - linked2).whole_seconds()]
         );
-        // One still in progress counts as such.
-        shipped(&f, 3, 1).await;
         let m = store.process_metrics(&f.filters()[0]).await.unwrap();
         let stage = m
             .stages
             .iter()
             .find(|s| s.stage == "push_to_deployed")
             .unwrap();
-        assert_eq!((stage.completed.samples, stage.in_progress.samples), (1, 1));
+        assert_eq!((stage.completed.samples, stage.in_progress.samples), (2, 1));
         assert_flow_matches_raw(&*store, &f.filters(), "deployed").await;
-
-        // Deployed turned off again: the released task counts once more.
-        f.delivery
-            .set_stages(project, all[..3].to_vec())
-            .await
-            .unwrap();
-        assert_eq!(deploy_samples(&f).await.len(), 2);
-        assert_flow_matches_raw(&*store, &f.filters(), "deployed turned off").await;
+        // It is deployed later: a third sample.
+        f.clock.advance(Duration::hours(1));
+        f.delivery.advance(waiting).await.unwrap();
+        assert_eq!(deploy_samples(&f).await.len(), 3);
+        assert_flow_matches_raw(&*store, &f.filters(), "deployed later").await;
     }
 );
 
@@ -816,19 +814,10 @@ mod backfill {
         let s = Seeder::new(raw.clone(), token, Sizes::at(0.004)).await;
         s.base().await;
         s.tasks().await;
-        // First push to deployed: every project's stages end at `released`, each merged task
-        // is released when it merged, and each task in a PR has its PR linked then. One PR
-        // has a stored snapshot that says it was opened long before.
-        let stages = if raw.is_sqlite() {
-            "'[\"in_pr\",\"merged\",\"released\"]'"
-        } else {
-            "CAST('[\"in_pr\",\"merged\",\"released\"]' AS jsonb)"
-        };
+        // First push to deployed: each merged task is released (and so finished) when it
+        // merged, and each task in a PR has its PR linked then. One PR has a stored snapshot
+        // that says it was opened long before.
         for sql in [
-            format!(
-                "INSERT INTO project_delivery (scope_id, project_id, stages, updated_at)
-                 SELECT scope_id, id, {stages}, created_at FROM projects"
-            ),
             "INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied)
              SELECT scope_id, task_id, 'released', reached_at, FALSE FROM task_stages
               WHERE stage = 'merged'"

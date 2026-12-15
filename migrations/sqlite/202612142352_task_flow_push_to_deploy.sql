@@ -6,7 +6,7 @@
 -- delivery engine's projector; backfilled from the stored PR snapshots.
 -- `task_flow.first_push_at`: the earliest of the task's PRs' `opened_at` and `linked_at`.
 -- `task_flow.deployed_at`: the task's own `deployed` stage, or its `released` stage when
--- the project's enabled stages end at `released`.
+-- reaching it finished the task (`done_at` is its time: `released` was the last stage).
 -- `task_flow_rollup` gains the `push_to_deployed` stage, from first push to deployed.
 --
 -- The backfill computes both exactly as the store's full rebuild does.
@@ -38,12 +38,7 @@ UPDATE task_flow
            (SELECT MAX(s.reached_at) FROM task_stages s
              WHERE s.scope_id = task_flow.scope_id AND s.task_id = task_flow.task_id
                AND s.stage = 'deployed' AND NOT s.implied),
-           CASE WHEN EXISTS (SELECT 1 FROM project_delivery d
-                              WHERE d.scope_id = task_flow.scope_id
-                                AND d.project_id = task_flow.project_id
-                                AND d.stages LIKE '%"released"%'
-                                AND d.stages NOT LIKE '%"deployed"%')
-                THEN released_at END);
+           CASE WHEN done_at = released_at THEN released_at END);
 
 INSERT INTO task_flow_rollup (scope_id, cell_key, bucket, project_id, stage, completed_n,
                               completed_micros)

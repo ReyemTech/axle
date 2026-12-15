@@ -175,8 +175,8 @@ flake rate read **rollups** (`src/store/rollup.rs`, `<backend>/rollup.rs`,
   and Released stages, done, first push and deployed) and its project. The first push is
   the earliest of its PRs' `task_prs.opened_at` (GitHub's `createdAt`, written by the
   projector, which refreshes the task's marks when it changes) and `linked_at`; deployed
-  is its Deployed stage, or Released while the project's stages end there, so a stage
-  settings change (or a project merge) refreshes the project's released tasks. `task_flow_rollup` holds, per UTC hour,
+  is its Deployed stage, or Released when reaching it finished the task (`done_at` is
+  its time), so the mark never depends on the current stage settings. `task_flow_rollup` holds, per UTC hour,
   project and stage, the count and microsecond sum of the completed spans that end in that
   hour. `insert_event` and the stage inserts recompute the task's marks from the raw rows in
   their transaction and add the difference (old spans out, new ones in), so a reopen that

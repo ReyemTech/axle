@@ -357,8 +357,6 @@ async fn merge_project(
         .execute(&mut *c)
         .await?;
     merge_delivery(&mut *c, src, dst).await?;
-    // The moved tasks' deployed marks follow the survivor's stages.
-    super::task_flow::refresh_project_flow(&mut *c, dst).await?;
     carry_settings(&mut *c, src, dst, now).await?;
     for sql in [
         "UPDATE project_aliases SET project_id = $2 WHERE project_id = $1",

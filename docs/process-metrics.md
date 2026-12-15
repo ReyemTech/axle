@@ -91,13 +91,13 @@ weeks' p50 and samples. Each sample is dated by its deployment.
 - The **first push** is the earliest of when one of the task's pull requests was
   opened on GitHub (its `createdAt`) and when one was linked to the task. A pull
   request opened before it was linked counts from its opening.
-- The change is **deployed** when the task reaches its Deployed stage. In a
-  project whose last enabled stage is Released, reaching Released counts as
-  deployed. A project whose stages end before Released has no samples.
+- The change is **deployed** when the task reaches its Deployed stage. A task
+  that reaching Released finished (Released was its project's last enabled
+  stage then) counts as deployed at Released, and keeps that sample if
+  Deployed is enabled later. A project whose stages end before Released has no
+  samples.
 
-Changing a project's stages re-reads its released tasks: turning Deployed on
-takes back the samples of tasks that were only released, and turning it off
-again restores them. The same span is also a row of the cycle-time table
+The same span is also a row of the cycle-time table
 (averages and in-progress ages). On upgrade, the first push and deployment of
 existing tasks are backfilled from their pull request links, the stored pull
 request reads and their stages; a pull request Axle has not read since it

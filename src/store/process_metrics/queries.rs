@@ -41,9 +41,8 @@ macro_rules! process_metrics_queries {
                     SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at,
                            u.first_push_at,
                            COALESCE(d.deployed_at,
-                                    CASE WHEN CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
-                                          AND CAST(pd.stages AS TEXT) NOT LIKE '%\"deployed\"%'
-                                         THEN d.released_at END) AS deployed_at,
+                                    CASE WHEN t.done_at = d.released_at THEN d.released_at END)
+                               AS deployed_at,
                            (CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
                             OR CAST(pd.stages AS TEXT) LIKE '%\"deployed\"%') AS deploys
                       FROM selected t
@@ -230,9 +229,8 @@ macro_rules! in_progress_query {
                 SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at,
                        u.first_push_at,
                        COALESCE(d.deployed_at,
-                                CASE WHEN CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
-                                      AND CAST(pd.stages AS TEXT) NOT LIKE '%\"deployed\"%'
-                                     THEN d.released_at END) AS deployed_at,
+                                CASE WHEN t.done_at = d.released_at THEN d.released_at END)
+                           AS deployed_at,
                        (CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
                         OR CAST(pd.stages AS TEXT) LIKE '%\"deployed\"%') AS deploys
                   FROM selected t

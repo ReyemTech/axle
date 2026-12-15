@@ -29,17 +29,16 @@ use super::rollup::lock_rollup_shared;
 /// Every task's marks as the raw stage query reads them. `$ev`, `$st` and `$t` narrow the
 /// events, stages and PR links, and tasks (the per-task form binds the task as `$1`). The
 /// first push is the earliest of the PRs' `createdAt` (`opened_at`) and `linked_at`; the
-/// deployed mark is the `deployed` stage, or the `released` stage when the project's
-/// enabled stages end at `released`.
+/// deployed mark is the `deployed` stage, or the `released` stage when reaching it finished
+/// the task (`done_at` is its time: `released` was the last stage enabled).
 macro_rules! facts_sql {
     ($ev:literal, $st:literal, $t:literal) => {
         concat!(
             "SELECT t.id, t.project_id, t.created_at, c.claimed_at, s.in_pr_at, s.merged_at,
                     s.released_at, t.done_at, u.first_push_at,
                     COALESCE(s.deployed_at,
-                             CASE WHEN d.stages @> '[\"released\"]'
-                                   AND NOT d.stages @> '[\"deployed\"]'
-                                  THEN s.released_at END) AS deployed_at
+                             CASE WHEN t.done_at = s.released_at THEN s.released_at END)
+                        AS deployed_at
                FROM tasks t
                LEFT JOIN (SELECT task_id, MIN(created_at) AS claimed_at FROM task_events
                            WHERE scope_id = axl_current_scope() AND kind = 'claimed' ",
@@ -62,8 +61,6 @@ macro_rules! facts_sql {
                             FROM task_prs WHERE scope_id = axl_current_scope() ",
             $st,
             " GROUP BY task_id) u ON u.task_id = t.id
-               LEFT JOIN project_delivery d
-                      ON d.scope_id = axl_current_scope() AND d.project_id = t.project_id
               WHERE t.scope_id = axl_current_scope() ",
             $t
         )
@@ -285,11 +282,7 @@ async fn apply_deltas(c: &mut PgConnection, deltas: &[FlowDelta]) -> StoreResult
 /// event and stage write; a write that changed no mark writes nothing.
 pub(super) async fn refresh_task_flow(c: &mut PgConnection, task: TaskId) -> StoreResult<()> {
     lock_rollup_shared(c, RollupDomain::TaskFlow).await?;
-    refresh_id(c, task.as_uuid()).await
-}
-
-/// `refresh_task_flow` once the caller holds the rollup lock.
-async fn refresh_id(c: &mut PgConnection, id: Uuid) -> StoreResult<()> {
+    let id = task.as_uuid();
     let old = stored(c, id).await?;
     let new = computed(c, id).await?;
     if old == new {
@@ -297,25 +290,6 @@ async fn refresh_id(c: &mut PgConnection, id: Uuid) -> StoreResult<()> {
     }
     store_facts(c, id, new.as_ref()).await?;
     apply_deltas(c, &flow_change(old.as_ref(), new.as_ref())).await
-}
-
-/// `project`'s delivery stages changed (its settings, or a project merge): refreshes its
-/// tasks whose deployed mark can follow them, the ones with a `released` stage. Called after
-/// the caller's task row locks, as every task writer takes the rollup lock.
-pub(super) async fn refresh_project_flow(c: &mut PgConnection, project: Uuid) -> StoreResult<()> {
-    lock_rollup_shared(c, RollupDomain::TaskFlow).await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT task_id FROM task_flow
-          WHERE scope_id = axl_current_scope() AND project_id = $1 AND released_at IS NOT NULL
-          ORDER BY task_id",
-    )
-    .bind(project)
-    .fetch_all(&mut *c)
-    .await?;
-    for id in ids {
-        refresh_id(c, id).await?;
-    }
-    Ok(())
 }
 
 /// The first-push-to-deployed samples deployed in `[since, until)`, of every project or of
