@@ -336,6 +336,8 @@ impl SqliteStore {
                FROM delivery_waits w
                JOIN tasks t ON t.scope_id = ?1 AND t.id = w.task_id
               WHERE w.scope_id = ?1 AND w.outcome = 'answered'
+                -- Every kind, named, so the (scope_id, kind, ended_at) index serves the range.
+                AND w.kind IN ('ready_to_merge', 'plan_approval', 'blocked_on_you')
                 AND w.ended_at >= ?2 AND w.ended_at < ?3
                 AND (?4 IS NULL OR EXISTS (
                      SELECT 1 FROM projects p

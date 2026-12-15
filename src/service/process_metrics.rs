@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use super::settings;
-use crate::delivery::followups::{FOLLOWUP_WINDOW, FollowupCounts, MergeOutcome, count};
+use crate::delivery::followups::{FOLLOWUP_WINDOW, FollowupCounts};
 use crate::domain::{ProjectId, TaskId};
 use crate::store::{
-    DeliveryMergeFilter, DeliveryWaitFilter, ProcessCiCause, ProcessFlakes, ProcessMetricsFilter,
-    ProcessReviewRounds, ProcessStageMetrics, Store, StoreError, WaitKind, WaitSample,
+    DeliveryMergeFilter, DeliveryWaitFilter, FollowupDay, ProcessCiCause, ProcessFlakes,
+    ProcessMetricsFilter, ProcessReviewRounds, ProcessStageMetrics, Store, StoreError, WaitKind,
+    WaitSample,
 };
 
 pub const PERIODS: [u8; 3] = [7, 30, 90];
@@ -256,13 +257,10 @@ pub struct FollowupPeriod {
 }
 
 impl FollowupPeriod {
-    fn of(
-        outcomes: &[MergeOutcome],
-        start: OffsetDateTime,
-        end: OffsetDateTime,
-        now: OffsetDateTime,
-    ) -> Self {
-        let counts = count(outcomes, start, end);
+    /// The merges in `[now - older days, now - newer days)`.
+    fn of(days: &[FollowupDay], newer: i64, older: i64, now: OffsetDateTime) -> Self {
+        let (start, end) = (now - Duration::days(older), now - Duration::days(newer));
+        let counts = crate::store::sum_days(days, newer, older);
         Self {
             start: timestamp(start),
             end: timestamp(end),
@@ -337,26 +335,24 @@ async fn followups(
     days: u8,
     now: OffsetDateTime,
 ) -> Result<FollowupReport, StoreError> {
-    let period = Duration::days(i64::from(days));
-    let week = Duration::days(7);
-    let since = now - period;
-    let weeks_start = now - week * FOLLOWUP_WEEKS as i32;
-    let outcomes = store
-        .delivery_merge_outcomes(&DeliveryMergeFilter {
+    let period = i64::from(days);
+    let weeks = FOLLOWUP_WEEKS as i64;
+    let counted = store
+        .delivery_followup_days(&DeliveryMergeFilter {
             project,
-            since: (since - period).min(weeks_start),
+            since: now - Duration::days((2 * period).max(7 * weeks)),
             until: now,
         })
         .await?;
-    let current = FollowupPeriod::of(&outcomes, since, now, now);
-    let previous = FollowupPeriod::of(&outcomes, since - period, since, now);
+    let current = FollowupPeriod::of(&counted, 0, period, now);
+    let previous = FollowupPeriod::of(&counted, period, 2 * period, now);
     let rate_change_percent = match (current.rate_per_1000, previous.rate_per_1000) {
         (Some(c), Some(p)) if p > 0.0 => Some((c - p) / p * 100.0),
         _ => None,
     };
-    let weeks = (0..FOLLOWUP_WEEKS as i32)
+    let weeks = (0..weeks)
         .rev()
-        .map(|i| FollowupPeriod::of(&outcomes, now - week * (i + 1), now - week * i, now))
+        .map(|i| FollowupPeriod::of(&counted, 7 * i, 7 * (i + 1), now))
         .collect();
     Ok(FollowupReport {
         window_days: FOLLOWUP_WINDOW.whole_days(),
@@ -366,6 +362,98 @@ async fn followups(
         rate_change_percent,
         weeks,
     })
+}
+
+/// Days Home's delivery line covers.
+pub const SUMMARY_DAYS: i64 = 30;
+
+/// Home's delivery line: the follow-ups of the merges, the owner waits answered (every kind
+/// together) and the tasks deployed in the last `SUMMARY_DAYS` days.
+#[derive(Debug)]
+pub struct DeliverySummary {
+    pub followups: FollowupCounts,
+    pub owner_wait: WaitStats,
+    pub push_to_deploy: WaitStats,
+}
+
+/// `DeliverySummary` of `project` (every project for `None`), from the same reads as the
+/// metrics page's Delivery health, run at once.
+pub async fn summary(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    now: OffsetDateTime,
+) -> Result<DeliverySummary, StoreError> {
+    let since = now - Duration::days(SUMMARY_DAYS);
+    let window = DeliveryWaitFilter {
+        project,
+        since,
+        until: now,
+    };
+    let merges = DeliveryMergeFilter {
+        project,
+        since,
+        until: now,
+    };
+    let (counted, waits, pushes) = tokio::try_join!(
+        store.delivery_followup_days(&merges),
+        store.delivery_wait_samples(&window),
+        store.push_to_deploy_samples(&window),
+    )?;
+    Ok(DeliverySummary {
+        followups: crate::store::sum_days(&counted, 0, SUMMARY_DAYS),
+        owner_wait: WaitStats::over(waits.iter().map(|s| (s.ended_at, s.seconds())), since, now),
+        push_to_deploy: WaitStats::over(
+            pushes.iter().map(|s| (s.ended_at, s.seconds())),
+            since,
+            now,
+        ),
+    })
+}
+
+impl DeliverySummary {
+    /// The line in words (`follow-ups 12.5 per 1,000 merges (1 of 80) · owner wait p50 3h 0m
+    /// (14 answered) · first push to deployed p50 8h 0m (9 deployed)`); `None` when the period
+    /// has no merge, no answered wait and no deployment.
+    pub fn words(&self) -> Option<String> {
+        let f = &self.followups;
+        if f.merges == 0 && self.owner_wait.samples == 0 && self.push_to_deploy.samples == 0 {
+            return None;
+        }
+        let followups = match f.rate() {
+            Some(r) => format!(
+                "follow-ups {r:.1} per 1,000 merges ({} of {})",
+                f.followed_up, f.merges
+            ),
+            None => "no merges".to_string(),
+        };
+        let owner = match self.owner_wait.p50_seconds {
+            Some(s) => format!(
+                "owner wait p50 {} ({} answered)",
+                duration_words(s),
+                self.owner_wait.samples
+            ),
+            None => "no owner wait answered".to_string(),
+        };
+        let deploy = match self.push_to_deploy.p50_seconds {
+            Some(s) => format!(
+                "first push to deployed p50 {} ({} deployed)",
+                duration_words(s),
+                self.push_to_deploy.samples
+            ),
+            None => "nothing deployed".to_string(),
+        };
+        Some(format!("{followups} · {owner} · {deploy}"))
+    }
+}
+
+/// A duration in words, its two largest units: `2d 3h`, `3h 5m`, `4m 10s`, `9s`.
+pub fn duration_words(seconds: i64) -> String {
+    match seconds {
+        86_400.. => format!("{}d {}h", seconds / 86_400, seconds / 3_600 % 24),
+        3_600.. => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
+        60.. => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{seconds}s"),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -464,7 +552,52 @@ pub async fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::{nearest_rank, p95};
+    use super::{DeliverySummary, FollowupCounts, WaitStats, duration_words, nearest_rank, p95};
+    use time::macros::datetime;
+
+    fn stats(secs: &[i64]) -> WaitStats {
+        let at = datetime!(2026-12-01 0:00 UTC);
+        WaitStats::over(
+            secs.iter().map(|s| (at, *s)),
+            at,
+            at + time::Duration::days(1),
+        )
+    }
+
+    #[test]
+    fn summary_words() {
+        let mut s = DeliverySummary {
+            followups: FollowupCounts::default(),
+            owner_wait: stats(&[]),
+            push_to_deploy: stats(&[]),
+        };
+        assert_eq!(s.words(), None, "an empty period has no line");
+        s.owner_wait = stats(&[60, 7_200, 10_800]);
+        assert_eq!(
+            s.words().unwrap(),
+            "no merges · owner wait p50 2h 0m (3 answered) · nothing deployed"
+        );
+        s.followups = FollowupCounts {
+            merges: 80,
+            followed_up: 1,
+            reverted: 1,
+            fixed_forward: 0,
+        };
+        s.push_to_deploy = stats(&[90_000]);
+        assert_eq!(
+            s.words().unwrap(),
+            "follow-ups 12.5 per 1,000 merges (1 of 80) · owner wait p50 2h 0m (3 answered) \
+             · first push to deployed p50 1d 1h (1 deployed)"
+        );
+    }
+
+    #[test]
+    fn duration_words_two_largest_units() {
+        assert_eq!(duration_words(9), "9s");
+        assert_eq!(duration_words(250), "4m 10s");
+        assert_eq!(duration_words(11_100), "3h 5m");
+        assert_eq!(duration_words(183_600), "2d 3h");
+    }
 
     #[test]
     fn nearest_rank_percentiles() {

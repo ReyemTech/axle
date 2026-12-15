@@ -42,12 +42,7 @@ impl MetricsPage {
     }
 
     fn age(&self, seconds: &i64) -> String {
-        match *seconds {
-            86_400.. => format!("{}d {}h", seconds / 86_400, seconds / 3_600 % 24),
-            3_600.. => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
-            60.. => format!("{}m {}s", seconds / 60, seconds % 60),
-            _ => format!("{seconds}s"),
-        }
+        crate::service::process_metrics::duration_words(*seconds)
     }
 }
 

@@ -2093,6 +2093,17 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn delivery_followup_days(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<super::FollowupDay>> {
+        self.timed(
+            "delivery_followup_days",
+            self.inner.delivery_followup_days(filter),
+        )
+        .await
+    }
+
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         self.timed("process_metrics", self.inner.process_metrics(filter))
             .await

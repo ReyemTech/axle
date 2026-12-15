@@ -6,7 +6,8 @@
 //! 1,000,000 usage records over 400 days (five sessions at a time; about 17% split across
 //! two tasks), 30 agents in 5 projects, 5 models, 6,000 sessions (30 live, a tenth hidden), 50,000 tasks with their
 //! events and delivery stages, 200,000 engine observations over 30 days and 6,000 PR
-//! snapshots. `AXL_BENCH_SCALE=1` is the full dataset.
+//! snapshots, 200,000 merges and 100,000 owner-wait episodes. `AXL_BENCH_SCALE=1` is the
+//! full dataset.
 //!
 //! Every row is in the database's default scope. Values are arithmetic on the row number, so
 //! two runs seed the same data.
@@ -30,6 +31,8 @@ pub struct Sizes {
     pub tasks: i64,
     pub observations: i64,
     pub snapshots: i64,
+    pub merges: i64,
+    pub waits: i64,
 }
 
 impl Sizes {
@@ -42,6 +45,8 @@ impl Sizes {
             tasks: n(50_000.0, 200),
             observations: n(200_000.0, 1_000),
             snapshots: n(6_000.0, REPOS * 5),
+            merges: n(200_000.0, 1_000),
+            waits: n(100_000.0, 500),
         }
     }
 
@@ -375,6 +380,69 @@ impl Seeder {
             )
             .await
             .expect("rebuild the CI episodes");
+    }
+
+    /// The delivery-health facts (`/ui/metrics`' Delivery health, Home's line), over 400
+    /// days: `merges` merged PRs across 20 repos and 5 projects (every 50th a release PR,
+    /// every 30th a revert of the repo's previous merge, every 20th a fix-forward of it),
+    /// `waits` answered owner-wait episodes of the three kinds (30 minutes to about 10
+    /// hours each) on the seeded tasks, and first push to deployed on every done task's
+    /// flow row. Seed `base` and `tasks`, then `task_flow`, first.
+    pub async fn delivery(&self) {
+        let scope = &self.scope;
+        let (m, w, t) = (self.sizes.merges, self.sizes.waits, self.sizes.tasks);
+        let n = self.numbers(m);
+        let project = self.uid(1, "i % 5");
+        let at = self.ago(&format!("i * {} / {m}", 400 * DAY));
+        let (yes, no) = if self.raw.is_sqlite() {
+            ("1", "0")
+        } else {
+            ("TRUE", "FALSE")
+        };
+        self.run(
+            "delivery_merges",
+            format!(
+                "{n} INSERT INTO delivery_merges (scope_id, project_id, repo, number, title,
+                     merge_sha, merged_at, merged_by_kind, is_release, is_revert,
+                     followup_of_number, followup_kind)
+             SELECT {scope}, {project}, 'bench/r' || (i % {REPOS}), 1 + i / {REPOS},
+                    'bench merge ' || i, 'm' || i, {at},
+                    CASE i % 3 WHEN 0 THEN 'ui' WHEN 1 THEN 'auto' ELSE 'forge' END,
+                    CASE WHEN i % 50 = 0 THEN {yes} ELSE {no} END,
+                    CASE WHEN i % 30 = 1 THEN {yes} ELSE {no} END,
+                    CASE WHEN i % 30 = 1 OR i % 20 = 7 THEN 2 + i / {REPOS} END,
+                    CASE WHEN i % 30 = 1 THEN 'revert' WHEN i % 20 = 7 THEN 'fix_forward' END
+               FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(w);
+        let (id, task) = (self.uid(60, "i"), self.uid(20, &format!("(i % {t})")));
+        let back = format!("i * {} / {w}", 400 * DAY);
+        let (ended, started) = (
+            self.ago(&back),
+            self.ago(&format!("{back} + 1800 + (i % 20) * 1800")),
+        );
+        self.run(
+            "delivery_waits",
+            format!(
+                "{n} INSERT INTO delivery_waits (scope_id, id, task_id, kind, started_at,
+                     ended_at, seen_at, outcome)
+             SELECT {scope}, {id}, {task},
+                    CASE i % 3 WHEN 0 THEN 'ready_to_merge' WHEN 1 THEN 'plan_approval'
+                         ELSE 'blocked_on_you' END,
+                    {started}, {ended}, {ended}, 'answered'
+               FROM n"
+            ),
+        )
+        .await;
+        self.run(
+            "task_flow first push to deployed",
+            "UPDATE task_flow SET first_push_at = in_pr_at, deployed_at = done_at
+              WHERE in_pr_at IS NOT NULL AND done_at IS NOT NULL"
+                .to_string(),
+        )
+        .await;
     }
 
     /// Engine observations over 30 days across 20 repos (a quarter repo reads, `number = 0`;

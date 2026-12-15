@@ -1030,6 +1030,15 @@ on me, is anything stuck that is not on me, which project is healthy, who is wor
 and what just finished. It follows the [project scope](#the-top-bar); `?project=` (blank for
 All projects) overrides it for one view. The scope is named under the heading.
 
+Above Projects, one **Delivery health, last 30 days** line sums up the
+[Metrics](process-metrics.md#delivery-health) section for that scope: follow-ups per 1,000
+merges (with how many of how many merges), the p50 of every owner wait answered (all three
+kinds together, with how many) and the p50 from first push to deployed (with how many
+deployed). A part with no samples says so ("no merges", "no owner wait answered", "nothing
+deployed"); with none of the three in the period the line is left out. **Open Metrics →**
+opens the full section in the same scope. The line refreshes with Projects (on each pushed
+overview update and every 30 seconds).
+
 - **Needs you** shows the decisions waiting on you (plans, work requests, replies, blocked on
   you, handoffs, review caps), the first five as rows with their one primary action, Snooze
   and Dismiss, then "… N more" and **Open Needs you (N in all)**. An action returns to Home in

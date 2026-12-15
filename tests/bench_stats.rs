@@ -18,7 +18,9 @@ mod common;
 use std::sync::Arc;
 
 use axle::domain::Billing;
-use axle::store::{ProcessMetricsFilter, Store, UsageFilter, UsageGroup};
+use axle::store::{
+    DeliveryMergeFilter, DeliveryWaitFilter, ProcessMetricsFilter, Store, UsageFilter, UsageGroup,
+};
 use common::RawDb;
 use common::bench::{Seeder, Sizes, timed};
 use time::Duration;
@@ -497,6 +499,163 @@ bench_matrix!(
         if !cfg!(debug_assertions) || b == "postgres" {
             assert!(ms < 100.0, "{read} {ms:.1} ms (target 100)");
             assert!(page < 300.0, "process_metrics {page:.1} ms (target 300)");
+        }
+    }
+);
+
+// Delivery health (`/ui/metrics`' section and Home's line): the three fact reads it makes
+// (follow-ups by day, owner-wait samples, first push to deployed), every project and one,
+// over the default 30-day page's window (its 12-week strip: 84 days) and the widest (the
+// 90-day period and the one before: 180 days), with the per-merge outcomes as the raw
+// reference; then the whole metrics report at 30 and 90 days and Home's 30-day summary.
+// The facts are exact and bounded, so they are not rolled up (see docs/process-metrics.md).
+// Targets: the 30-day report under 300 ms and Home's summary under 100 ms on both backends;
+// the three reads under 100 ms at 84 and 180 days and the 90-day report under 300 ms on
+// Postgres (the server's backend). SQLite's reads are printed, not held: at 84 days they
+// measured 60-111 ms on a loaded machine (one run to the next, same code).
+bench_matrix!(
+    delivery_health,
+    |store: Arc<dyn Store>, raw: RawDb| async move {
+        let s = seeder(&store, raw).await;
+        seeded(&s, "base", s.base()).await;
+        seeded(&s, "tasks", s.tasks()).await;
+        s.analyze().await;
+        seeded(&s, "task-flow rollup (full rebuild)", s.task_flow(&*store)).await;
+        seeded(&s, "delivery facts", s.delivery()).await;
+        s.analyze().await;
+        let b = s.backend();
+        let st = &store;
+        let filters = |project, days| {
+            let (since, until) = (s.now - Duration::days(days), s.now);
+            (
+                DeliveryMergeFilter {
+                    project,
+                    since,
+                    until,
+                },
+                DeliveryWaitFilter {
+                    project,
+                    since,
+                    until,
+                },
+            )
+        };
+        let reads = |project: Option<axle::domain::ProjectId>, days: i64| async move {
+            let (m, w) = filters(project, days);
+            let (a, b, c) = tokio::join!(
+                st.delivery_followup_days(&m),
+                st.delivery_wait_samples(&w),
+                st.push_to_deploy_samples(&w),
+            );
+            (a.unwrap().len(), b.unwrap().len(), c.unwrap().len())
+        };
+        let one = Some(s.project_id(2).into());
+        for days in [84, 180] {
+            for project in [None, one] {
+                let tag = format!(
+                    "{days}d{}",
+                    if project.is_some() {
+                        ", one project"
+                    } else {
+                        ""
+                    }
+                );
+                let (m, w) = filters(project, days);
+                let (m, w) = (&m, &w);
+                timed(
+                    b,
+                    &format!("merge outcomes (raw reference) {tag}"),
+                    RUNS,
+                    || async { st.delivery_merge_outcomes(m).await.unwrap().len() },
+                )
+                .await;
+                timed(
+                    b,
+                    &format!("delivery_followup_days {tag}"),
+                    RUNS,
+                    || async { st.delivery_followup_days(m).await.unwrap().len() },
+                )
+                .await;
+                timed(b, &format!("delivery_wait_samples {tag}"), RUNS, || async {
+                    st.delivery_wait_samples(w).await.unwrap().len()
+                })
+                .await;
+                timed(
+                    b,
+                    &format!("push_to_deploy_samples {tag}"),
+                    RUNS,
+                    || async { st.push_to_deploy_samples(w).await.unwrap().len() },
+                )
+                .await;
+                let (m, w, p) = timed(b, &format!("delivery reads {tag}"), RUNS, || {
+                    reads(project, days)
+                })
+                .await;
+                println!("BENCH {b:<8} rows read {tag}: {m} merge days, {w} waits, {p} deployed");
+            }
+        }
+        let report = |days: &'static str| async move {
+            let q = axle::service::process_metrics::ProcessMetricsQuery {
+                project: None,
+                days: Some(days.into()),
+            };
+            axle::service::process_metrics::report(&**st, &q, s.now)
+                .await
+                .unwrap()
+                .delivery
+                .followups
+                .current
+                .counts
+                .merges
+        };
+        timed(b, "metrics report 30d", RUNS, || report("30")).await;
+        timed(b, "metrics report 90d", RUNS, || report("90")).await;
+        let summary = |project| async move {
+            axle::service::process_metrics::summary(&**st, project, s.now)
+                .await
+                .unwrap()
+                .words()
+        };
+        let line = timed(b, "home delivery summary 30d", RUNS, || summary(None)).await;
+        println!("BENCH {b:<8} home line: {}", line.unwrap_or_default());
+        let reads84 = best_ms(RUNS, || async {
+            reads(None, 84).await;
+        })
+        .await;
+        let reads180 = best_ms(RUNS, || async {
+            reads(None, 180).await;
+        })
+        .await;
+        let report30 = best_ms(RUNS, || async {
+            report("30").await;
+        })
+        .await;
+        let report90 = best_ms(RUNS, || async {
+            report("90").await;
+        })
+        .await;
+        let home = best_ms(RUNS, || async {
+            summary(None).await;
+        })
+        .await;
+        println!(
+            "BENCH {b:<8} delivery reads 84d {reads84:.1} ms, 180d {reads180:.1} ms; \
+             report 30d {report30:.1} ms, 90d {report90:.1} ms; home {home:.1} ms"
+        );
+        if !cfg!(debug_assertions) || b == "postgres" {
+            assert!(report30 < 300.0, "report 30d {report30:.1} ms (target 300)");
+            assert!(home < 100.0, "home summary {home:.1} ms (target 100)");
+        }
+        if b == "postgres" {
+            assert!(
+                reads84 < 100.0,
+                "delivery reads 84d {reads84:.1} ms (target 100)"
+            );
+            assert!(
+                reads180 < 100.0,
+                "delivery reads 180d {reads180:.1} ms (target 100)"
+            );
+            assert!(report90 < 300.0, "report 90d {report90:.1} ms (target 300)");
         }
     }
 );

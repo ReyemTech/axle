@@ -946,3 +946,76 @@ store_matrix!(a_stack_auto_merge_names_every_pr_it_merged, |store: Arc<
     assert_eq!(kind(8).await, MergedByKind::Auto, "an upper PR of the run");
     assert_eq!(kind(9).await, MergedByKind::Forge, "outside the run");
 });
+
+// `delivery_followup_days` counts what `delivery_merge_outcomes` returns: for every window
+// of whole days before `until`, the day sums equal `followups::count` over the outcomes,
+// with merges exactly on a day boundary and a microsecond either side of one.
+store_matrix!(
+    followup_days_match_the_outcomes,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::followups::count;
+        use axle::store::sum_days;
+        let until = T0 + Duration::days(30) + Duration::microseconds(123_456);
+        let files = [["src/a.rs"], ["src/b.rs"], ["src/c.rs"]];
+        let titles: Vec<String> = (0..60).map(|n| format!("feat: {n}")).collect();
+        let bodies: Vec<String> = (0..60).map(|n| format!("Reverts o/r#{}", n - 1)).collect();
+        let reverts: Vec<String> = (0..60)
+            .map(|n| format!("Revert \"feat: {}\"", n - 1))
+            .collect();
+        for n in 1..60i64 {
+            // Oldest first, so each follow-up comes after what it follows up.
+            let days = 29 - (n / 2);
+            let nudge = match n % 4 {
+                0 => Duration::ZERO,
+                1 => Duration::microseconds(1),
+                2 => Duration::microseconds(-1),
+                _ => Duration::hours(5),
+            };
+            let at = until - Duration::days(days.max(0)) - nudge - Duration::microseconds(1);
+            let f: &[&str] = &files[(n % 3) as usize];
+            let mut pr = match n % 7 {
+                3 => Pr::new(n, at, &reverts[n as usize], &[]),
+                5 => Pr::new(n, at, "fix: overlap", f),
+                _ => Pr::new(n, at, &titles[n as usize], f),
+            };
+            if n % 7 == 3 {
+                pr.body = Some(&bodies[n as usize]);
+            }
+            pr.release = n % 11 == 0;
+            record(&*store, pr).await;
+        }
+        let filter = DeliveryMergeFilter {
+            project: None,
+            since: until - Duration::days(31),
+            until,
+        };
+        let outcomes = store.delivery_merge_outcomes(&filter).await.unwrap();
+        assert!(outcomes.iter().any(|o| o.reverted));
+        assert!(outcomes.iter().any(|o| o.fixed_forward));
+        let days = store.delivery_followup_days(&filter).await.unwrap();
+        for newer in 0..31 {
+            for older in newer + 1..=31 {
+                assert_eq!(
+                    sum_days(&days, newer, older),
+                    count(
+                        &outcomes,
+                        until - Duration::days(older),
+                        until - Duration::days(newer)
+                    ),
+                    "days {newer}..{older}"
+                );
+            }
+        }
+        let none = DeliveryMergeFilter {
+            project: Some(ProjectId::new()),
+            ..filter
+        };
+        assert!(
+            store
+                .delivery_followup_days(&none)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);

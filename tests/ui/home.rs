@@ -390,3 +390,69 @@ async fn home_handoff_steps_open_needs_you_in_homes_scope() {
         );
     }
 }
+
+/// Delivery health: no line while nothing merged, waited or deployed; then the last 30
+/// days' follow-up rate in words, with what has no samples said so, and a Metrics link.
+#[tokio::test]
+async fn home_delivery_health_line() {
+    use axle::clock::Clock;
+    use axle::delivery::followups::revert_marks;
+    use axle::store::DeliveryMergeWrite;
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/", Some(&cookie)).await;
+    assert!(
+        select_texts(&page, ".home-delivery").is_empty(),
+        "{}",
+        page.body
+    );
+
+    let now = app.clock.now();
+    for (number, days, title, body) in [
+        (1, 5, "feat: a", None),
+        (2, 4, "Revert \"feat: a\"", Some("Reverts acme/infra#1")),
+        // Outside the 30 days.
+        (3, 40, "feat: old", None),
+    ] {
+        let revert = revert_marks(title, body, "acme/infra");
+        app.state
+            .store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: "acme/infra",
+                number,
+                title,
+                merge_sha: Some(&format!("{number:0>8}abcdef")),
+                merged_at: now - time::Duration::days(days),
+                merged_by: None,
+                is_release: false,
+                revert: &revert,
+                body_read: body.is_some(),
+                files: &[],
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".home-delivery"),
+        [
+            "Delivery health, last 30 days: follow-ups 500.0 per 1,000 merges (1 of 2) · no owner wait answered · nothing deployed Open Metrics →"
+        ]
+    );
+    assert!(
+        page.attrs(".home-delivery a", "href")
+            .iter()
+            .any(|h| h.starts_with("/ui/metrics")),
+        "{}",
+        page.body
+    );
+    // The live re-fetch of the panel carries it, so it keeps up while Home stays open.
+    let panel = app.get("/ui/home/panel", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&panel, ".home-delivery").len(),
+        1,
+        "{}",
+        panel.body
+    );
+}

@@ -13,6 +13,9 @@
 //!   live agents, autonomy and delivery health.
 //! - **Agents**: live first; stale ones behind a labelled toggle.
 //! - **Recent**: tasks finished in the last two hours.
+//! - **Delivery health**: one line above Projects, the last 30 days' follow-up rate, owner
+//!   wait and first push to deployed (`service::process_metrics::summary`), linking to
+//!   Metrics; left out while the scope has none of them.
 //!
 //! Everything follows the project scope (`?project=`, else the remembered one). Two regions
 //! re-fetch themselves: Needs you and Stuck on each pushed `pulse` (the snapshot is current
@@ -399,6 +402,8 @@ pub struct Panel {
     stale: Vec<AgentRow>,
     recent: Vec<FinishedRow>,
     activity_href: String,
+    /// The delivery-health line (`DeliverySummary::words`) and its Metrics link.
+    delivery: Option<(String, String)>,
 }
 
 impl askama::filters::HtmlSafe for Panel {}
@@ -535,6 +540,10 @@ async fn panel_of(
         .await?;
     recent.retain(|t| t.done_at.is_some_and(|d| d >= now - RECENT_WINDOW));
     let recent = finished_rows(labels, &recent, now, |_| "done").await?;
+    let delivery = crate::service::process_metrics::summary(&*state.store, scope.id, now)
+        .await?
+        .words()
+        .map(|w| (w, scope.url("/ui/metrics")));
 
     Ok(Panel {
         projects,
@@ -548,6 +557,7 @@ async fn panel_of(
             }
             super::activity::href(&pairs)
         },
+        delivery,
     })
 }
 

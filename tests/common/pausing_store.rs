@@ -1620,6 +1620,14 @@ impl Store for PausingStore {
         self.inner.delivery_merge_outcomes(filter).await
     }
 
+    async fn delivery_followup_days(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<axle::store::FollowupDay>> {
+        self.before("delivery_followup_days").await;
+        self.inner.delivery_followup_days(filter).await
+    }
+
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         self.before("process_metrics").await;
         self.inner.process_metrics(filter).await
