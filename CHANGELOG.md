@@ -7,6 +7,60 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/ReyemTech/axle/compare/v0.2.5...v0.2.6) - 2026-12-15
+
+### Added
+
+- report first push to deployed in delivery health
+- incremental review rounds and re-raised findings
+- soak harness remote mode for a staging cluster run
+- edit auto-merge risk tiers as glob lists, not JSON
+- MCP tools and delivery engine seams on the ServerBuilder
+- report time waiting for the owner in delivery health
+- extension routes and host sign-in on the ServerBuilder
+- count merge queue removals by reason
+
+### Fixed
+
+- check the prices file before axl serve takes its port
+- lock SQLite migrations across processes and wait on /readyz
+- keep a released task's deploy sample when Deployed is enabled later
+- migrate a database of any scopes in axl migrate
+- hold back only the answer to a row's own save, so the toast's Undo always lands
+- never let the liveness probe kill a migrating server
+- prove a settled finding with the engine's record of its review request
+- require a margin between a settled thread and the request that proves it
+- take only round 2 and later requests as proof a finding was settled
+- prove a re-raised finding was settled with Axle's request and match the diff side
+- count a finding as re-raised only after the earlier one was answered
+- match re-raised findings by title and keep round 1 whole
+- guard only a row's own in-flight save, so Reset and Undo always land
+- keep a settings row's newer typing when an earlier save answers
+- check glob lines on their normal form and count characters, as the server does
+- drop an open ready-to-merge stretch when a PR joins the stack
+- count every PR of an auto-merged stack as Axle's and answer a merge once
+- end ready-to-merge waits when a task leaves delivering and on queue removals
+- keep the embedder's GitHub credentials as given when the server starts
+- refuse an engine rule id the engine_rules setting cannot name
+- keep signed-state App binding when the builder routes several scopes
+- refuse an extension tool schema that does not describe an object
+- serialise merge steps with stack readings and drop a stretch on unlink
+- serialise a task's ready readings and find a closed PR's task by number
+- end ready-to-merge waits on every path that moves a PR row
+- let a stale not-ready reading never end a newer ready stretch
+- keep ready-to-merge waits right under re-projection and races
+- require the scope id for agent routes and refuse tokens admitted to an unserved scope
+- skip an empty extension route group instead of panicking on its layer
+- apply removal window to earliest ledger row
+- deduplicate merge queue removal counts
+- preserve stacked PR context in queue removal badge
+- show merge queue removals on shipping cards
+
+### Other
+
+- Merge pull request #432 from ReyemTech/fix/axl-8c4341c8-startup-probe
+- Merge pull request #423 from ReyemTech/feat/axl-fe0a179b-owner-waits
+
 ## [0.2.5](https://github.com/ReyemTech/axle/compare/v0.2.4...v0.2.5) - 2026-12-14
 
 ### Added
