@@ -908,6 +908,35 @@ pub struct RuleContext<'a> {
     pub stack_order: &'a stack_order::StackOrderContext,
 }
 
+impl RuleContext<'_> {
+    /// The other PRs' snapshots the context holds (parents, siblings, the stack and its
+    /// parents, auto-merge's candidates, the ordering sets): a rule reads them as it reads
+    /// the PR's own.
+    pub fn snapshots(&self) -> impl Iterator<Item = &PrSnapshot> {
+        let stack = self
+            .stack
+            .iter()
+            .flat_map(|m| m.snapshot.iter().chain(&m.parents));
+        let candidates = self
+            .auto_merge
+            .below
+            .iter()
+            .chain(&self.auto_merge.above)
+            .map(|c| &c.snapshot);
+        let sets = self.stack_order.sets.iter().flat_map(|set| {
+            std::iter::once(&set.parent)
+                .chain(set.members.iter().filter_map(|m| m.snapshot.as_ref()))
+        });
+        self.parents
+            .iter()
+            .chain(self.siblings)
+            .chain(self.stack_members)
+            .chain(stack)
+            .chain(candidates)
+            .chain(sets)
+    }
+}
+
 /// Embedder data for rules, by name.
 pub type Extensions = std::collections::HashMap<String, serde_json::Value>;
 
@@ -1026,7 +1055,8 @@ pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
 }
 
 /// One decision per rule in `registry`, in its order. A rule whose `needs` include a stale
-/// field (`PrSnapshot::stale`), or an action whose guard below reads one, becomes a skip that
+/// field (`PrSnapshot::stale`) of the PR or of another PR the context holds
+/// (`RuleContext::snapshots`), or an action whose guard below reads one, becomes a skip that
 /// waits for a read (`Decision::needs_read`). The common skip applies to every rule,
 /// and so does the open-PR guard: an action about an open PR (`ActionKind::needs_open_pr`)
 /// decided on a merged or closed PR, or for a finished task, becomes the skip `open_skip`
@@ -1049,7 +1079,10 @@ pub fn decide(
             if let Some(reason) = common_skip(ctx) {
                 return Decision::skip(RuleId(rule.id()), reason);
             }
-            let stale = rule.needs().intersection(s.stale);
+            let stale = ctx
+                .snapshots()
+                .fold(s.stale, |n, o| n.union(o.stale))
+                .intersection(rule.needs());
             if !stale.is_empty() {
                 return Decision::needs_read(RuleId(rule.id()), stale);
             }
@@ -1524,6 +1557,30 @@ pub(crate) mod tests {
         s.stale.insert(SnapField::State);
         let d = of(&registry, &s, "ci_note");
         assert!(d.waits_for_read(), "{d:?}");
+    }
+
+    #[test]
+    fn a_stale_field_of_a_parent_the_rule_reads_waits_for_a_read() {
+        let registry = RuleRegistry::builtin();
+        let (_, child, mut parents) = pr_writers().remove(4);
+        let retarget = |parents: &[PrSnapshot]| {
+            let c = RuleContext {
+                parents,
+                ..ctx(TaskStatus::Claimed)
+            };
+            decide(&registry, &child, &[], &c, NOW)
+                .into_iter()
+                .find(|d| d.rule() == RuleId::STACK_RETARGET)
+                .unwrap()
+        };
+        let fresh = retarget(&parents);
+        assert!(matches!(fresh, Decision::Act(_)), "{fresh:?}");
+        parents[0].stale.insert(SnapField::Checks);
+        assert_eq!(retarget(&parents), fresh);
+        parents[0].stale.insert(SnapField::State);
+        let d = retarget(&parents);
+        assert!(d.waits_for_read(), "{d:?}");
+        assert_eq!(d.reason(), "needs a fresh read: state");
     }
 
     #[test]

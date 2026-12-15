@@ -2003,9 +2003,20 @@ impl RulePass {
             self.lifecycle.may_auto_complete(&f.task, &snap)
         });
         if decisions.iter().any(Decision::waits_for_read) {
-            super::queue::enqueue_read(&*self.store, &key, now).await?;
+            // The PR, and every other PR the rules read whose snapshot has a stale field.
+            let mut keys = vec![key.clone()];
+            for o in ctx.snapshots().filter(|o| !o.stale.is_empty()) {
+                let k = o.key();
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            for k in &keys {
+                super::queue::enqueue_read(&*self.store, k, now).await?;
+            }
             (self.log)(format!(
-                "engine: rule pass {repo}#{number}: a rule needs a fresh read, queued one"
+                "engine: rule pass {repo}#{number}: a rule needs a fresh read, queued {}",
+                keys.len()
             ));
         }
         let head = snap.change.head_sha.as_str();
