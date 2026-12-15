@@ -856,7 +856,7 @@ pub struct RuleContext<'a> {
     /// theirs, nearest first (at most `MAX_STACK_PARENTS`).
     pub parents: &'a [PrSnapshot],
     /// The numbers of the `parents` found by their head branch alone: open PRs linked to no
-    /// task (`Store::open_snapshots_by_head`).
+    /// task (`Store::open_snapshots_by_branch`).
     pub unlinked_parents: &'a [i64],
     /// Stored snapshots of the other open same-repo PRs (linked PRs of any task) whose
     /// target branch is this PR's or one of its parents' (not the default branch): siblings

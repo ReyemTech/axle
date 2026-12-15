@@ -1567,6 +1567,27 @@ store_matrix!(
     }
 );
 
+// The unlinked base #2 (feat/b) has another open child no task links (#4): the two are
+// siblings a linear stack cannot hold, so #9 is not registered on #2.
+store_matrix!(
+    pass_sees_unlinked_siblings_under_an_unlinked_base,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        unlinked_pr(&store, 4, "feat/d", "feat/b").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_register", 9).await,
+            vec![
+            "siblings #4, #9 on feat/b: waiting for the order; base is #2 (not linked to a task)"
+                .to_string()
+        ]
+        );
+    }
+);
+
 // A closed PR on the base branch is no fallback parent, and a linked PR there is never
 // named as unlinked.
 store_matrix!(pass_ignores_a_closed_unlinked_base, |store: Arc<

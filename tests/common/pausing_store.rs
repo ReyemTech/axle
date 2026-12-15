@@ -2377,16 +2377,17 @@ impl Store for PausingStore {
         self.inner.repo_pr_snapshots(forge, host, repo_path).await
     }
 
-    async fn open_snapshots_by_head(
+    async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: BranchSide,
     ) -> StoreResult<Vec<StoredSnapshot>> {
-        self.before("open_snapshots_by_head").await;
+        self.before("open_snapshots_by_branch").await;
         self.inner
-            .open_snapshots_by_head(forge, host, repo_path, branch)
+            .open_snapshots_by_branch(forge, host, repo_path, branch, side)
             .await
     }
 

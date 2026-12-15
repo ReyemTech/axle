@@ -2048,17 +2048,19 @@ pub trait Store: Send + Sync {
         host: &str,
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
-    /// The stored snapshots of the open PRs in one repo whose head (source) branch is
-    /// `branch`, linked to a task or not, highest number first. A snapshot taken before the
-    /// newest complete repository read (`engine_observations`: repo-level, `ok`, not
+    /// The stored snapshots of the open PRs in one repo whose `side` branch (head or base)
+    /// is `branch`, linked to a task or not, highest number first. A snapshot taken before
+    /// the newest complete repository read (`engine_observations`: repo-level, `ok`, not
     /// truncated) started is left out: that read did not list the PR, so it is no longer
-    /// open. What a stacked PR whose base PR is linked to no task finds that base by.
-    async fn open_snapshots_by_head(
+    /// open. What a stacked PR whose base PR is linked to no task finds that base (`Head`)
+    /// and its other children (`Base`) by.
+    async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: BranchSide,
     ) -> StoreResult<Vec<StoredSnapshot>>;
     /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, up to
     /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read

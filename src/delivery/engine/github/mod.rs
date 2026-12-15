@@ -637,7 +637,7 @@ impl Forge for GithubForge {
     /// the top. Over a few passes every open PR is read. A pass that went on from a kept
     /// cursor is `truncated` too, even when it reaches the last page: it did not list the
     /// PRs before the cursor, so it is no proof that a PR it did not list has left the open
-    /// list (`Store::open_snapshots_by_head`). A kept cursor GitHub rejects is dropped and
+    /// list (`Store::open_snapshots_by_branch`). A kept cursor GitHub rejects is dropped and
     /// the pass starts at the top.
     ///
     /// A pass that fails part-way (a limit, the budget, a failed page) returns the PRs it

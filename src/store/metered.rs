@@ -2956,17 +2956,18 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn open_snapshots_by_head(
+    async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: BranchSide,
     ) -> StoreResult<Vec<StoredSnapshot>> {
         self.timed(
-            "open_snapshots_by_head",
+            "open_snapshots_by_branch",
             self.inner
-                .open_snapshots_by_head(forge, host, repo_path, branch),
+                .open_snapshots_by_branch(forge, host, repo_path, branch, side),
         )
         .await
     }

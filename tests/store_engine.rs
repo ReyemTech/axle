@@ -7,6 +7,7 @@ mod common;
 
 use std::sync::Arc;
 
+use axle::store::BranchSide;
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_PRUNE_BATCH, EngineActionFilter,
     EngineActionWrite, EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey,
@@ -350,7 +351,7 @@ fn head_json(source: &str) -> serde_json::Value {
 }
 
 store_matrix!(
-    open_snapshots_by_head_finds_the_open_pr_on_a_branch,
+    open_snapshots_by_branch_finds_the_open_prs_on_a_branch,
     |store: Arc<dyn Store>| async move {
         let (b, c, other) = (
             head_json("feat/b"),
@@ -388,7 +389,13 @@ store_matrix!(
             let store = store.clone();
             async move {
                 store
-                    .open_snapshots_by_head("github", "github.com", repo, branch)
+                    .open_snapshots_by_branch(
+                        "github",
+                        "github.com",
+                        repo,
+                        branch,
+                        BranchSide::Head,
+                    )
                     .await
                     .unwrap()
                     .iter()
@@ -404,20 +411,53 @@ store_matrix!(
         // Another forge or host is another repo.
         assert!(
             store
-                .open_snapshots_by_head("gitlab", "github.com", "reyemtech/axle", "feat/b")
+                .open_snapshots_by_branch(
+                    "gitlab",
+                    "github.com",
+                    "reyemtech/axle",
+                    "feat/b",
+                    BranchSide::Head,
+                )
                 .await
                 .unwrap()
                 .is_empty()
         );
         // The row comes back whole.
         let got = store
-            .open_snapshots_by_head("github", "github.com", "reyemtech/axle", "feat/c")
+            .open_snapshots_by_branch(
+                "github",
+                "github.com",
+                "reyemtech/axle",
+                "feat/c",
+                BranchSide::Head,
+            )
             .await
             .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].key, key(5));
         assert_eq!(got[0].snapshot, c);
         assert_eq!(got[0].state, "open");
+        // By base: every open PR targeting main here, whatever its head.
+        let base = |branch: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .open_snapshots_by_branch(
+                        "github",
+                        "github.com",
+                        "reyemtech/axle",
+                        branch,
+                        BranchSide::Base,
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.key.number)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(base("main").await, vec![7, 5, 3]);
+        assert!(base("feat/b").await.is_empty());
 
         // A complete repo read that started after T0 refreshed #3 only (taken the moment it
         // started): #7 left the open list. A PR-level read, or another repo's, proves

@@ -2084,14 +2084,15 @@ impl Store for SqliteStore {
         SqliteStore::repo_pr_snapshots(self, forge, host, repo_path).await
     }
 
-    async fn open_snapshots_by_head(
+    async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: super::BranchSide,
     ) -> StoreResult<Vec<super::StoredSnapshot>> {
-        SqliteStore::open_snapshots_by_head(self, forge, host, repo_path, branch).await
+        SqliteStore::open_snapshots_by_branch(self, forge, host, repo_path, branch, side).await
     }
 
     async fn prune_engine_log(

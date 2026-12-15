@@ -5,6 +5,7 @@ use sqlx::sqlite::SqliteRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::store::BranchSide;
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
@@ -364,38 +365,51 @@ impl SqliteStore {
         rows.iter().map(snapshot_from).collect()
     }
 
-    pub(super) async fn open_snapshots_by_head(
+    pub(super) async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: BranchSide,
     ) -> StoreResult<Vec<StoredSnapshot>> {
         let in_scope = self.db.scope();
-        // The expression is the index's (`pr_snapshots_open_head`), word for word.
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            snapshot_cols!(),
-            " FROM pr_snapshots
-              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
-                AND json_extract(snapshot, '$.change.source_branch') = ?5
-                AND state = 'open'
-                AND taken_at >= COALESCE((
-                    SELECT o.started_at FROM engine_observations o
-                     WHERE o.scope_id = ?1 AND o.forge = ?2 AND o.host = ?3
-                       AND o.repo_path = ?4 AND o.number = 0
-                       AND o.outcome = 'ok' AND o.truncated = 0
-                     ORDER BY o.finished_at DESC, o.id DESC
-                     LIMIT 1), taken_at)
-              ORDER BY number DESC"
-        ))
-        .bind(in_scope)
-        .bind(forge)
-        .bind(host)
-        .bind(repo_path)
-        .bind(branch)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+        // Each expression is its index's (`pr_snapshots_open_head`, `pr_snapshots_open_base`),
+        // word for word.
+        macro_rules! by {
+            ($path:literal) => {
+                concat!(
+                    "SELECT ",
+                    snapshot_cols!(),
+                    " FROM pr_snapshots
+                      WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                        AND json_extract(snapshot, '",
+                    $path,
+                    "') = ?5
+                        AND state = 'open'
+                        AND taken_at >= COALESCE((
+                            SELECT o.started_at FROM engine_observations o
+                             WHERE o.scope_id = ?1 AND o.forge = ?2 AND o.host = ?3
+                               AND o.repo_path = ?4 AND o.number = 0
+                               AND o.outcome = 'ok' AND o.truncated = 0
+                             ORDER BY o.finished_at DESC, o.id DESC
+                             LIMIT 1), taken_at)
+                      ORDER BY number DESC"
+                )
+            };
+        }
+        let sql = match side {
+            BranchSide::Head => by!("$.change.source_branch"),
+            BranchSide::Base => by!("$.change.target_branch"),
+        };
+        let rows = sqlx::query(sql)
+            .bind(in_scope)
+            .bind(forge)
+            .bind(host)
+            .bind(repo_path)
+            .bind(branch)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
         rows.iter().map(snapshot_from).collect()
     }
 

@@ -1304,7 +1304,8 @@ record as its parent, on a reused branch), the open PR whose head it is counts a
 even though no task links it (a repository pass stores every open PR it reads, linked or not).
 Its snapshot must still be current: one the newest complete repository read (one that
 succeeded and listed every open PR from the top, not cut at the page cap or resumed from
-where an earlier pass stopped) did not refresh left the open list, and is no parent. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
+where an earlier pass stopped) did not refresh left the open list, and is no parent. Other
+open PRs on such a parent's branch count as siblings whether a task links them or not. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
 end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
 under the child PR's task, since the parent has none.
 The engine reads which stack each PR is in once per pass and acts only on what it has read:

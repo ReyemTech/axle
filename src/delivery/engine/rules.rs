@@ -564,7 +564,7 @@ impl RulePass {
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
     /// first: linked PRs of any task, at most `limit`. A branch no linked PR has as its head
     /// falls back to the open PR whose head it is, linked to no task
-    /// (`Store::open_snapshots_by_head`); the second list holds those parents' numbers.
+    /// (`Store::open_snapshots_by_branch`); the second list holds those parents' numbers.
     /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
     /// first (`parent_rank`); each parent's own row gives the next level's.
     async fn parents(
@@ -612,7 +612,13 @@ impl RulePass {
                 // Highest number first, past any the checks turn down (a reused branch).
                 for stored in self
                     .store
-                    .open_snapshots_by_head(&key.forge, &key.host, &key.repo_path, &branch)
+                    .open_snapshots_by_branch(
+                        &key.forge,
+                        &key.host,
+                        &key.repo_path,
+                        &branch,
+                        BranchSide::Head,
+                    )
                     .await?
                 {
                     let Ok(s) = PrSnapshot::from_stored(&stored) else {
@@ -623,7 +629,6 @@ impl RulePass {
                         && n != snap.change.number
                         && !linked.contains(&n)
                         && !out.iter().any(|p| p.change.number == n)
-                        && !self.too_old(&s)
                     {
                         unlinked.push(n);
                         found = Some((s, None));
@@ -639,24 +644,17 @@ impl RulePass {
         Ok((out, unlinked))
     }
 
-    /// Whether a stored open snapshot of a PR no task links is older than
-    /// `max_snapshot_age`. Only linked PRs are read one by one once they leave the open
-    /// list; `Store::open_snapshots_by_head` drops the ones the newest complete repository
-    /// read missed, and this drops the ones no read refreshed for too long.
-    fn too_old(&self, s: &PrSnapshot) -> bool {
-        self.max_snapshot_age
-            .and_then(|max| stale_by(s, max, self.clock.now()))
-            .is_some()
-    }
-
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
     /// `snap`'s or one of `parents'`, when that is not the default branch: siblings on a
-    /// branch of the chain `stack_register` would register.
+    /// branch of the chain `stack_register` would register. On the head branch of a parent
+    /// no task links (`unlinked`), open PRs no task links count too
+    /// (`Store::open_snapshots_by_branch`).
     async fn siblings(
         &self,
         repo: &RepoRef,
         snap: &PrSnapshot,
         parents: &[PrSnapshot],
+        unlinked: &[i64],
     ) -> StoreResult<Vec<PrSnapshot>> {
         let key = snap.key();
         let chain: Vec<i64> = std::iter::once(snap.change.number)
@@ -684,6 +682,35 @@ impl RulePass {
                 }
                 if let Some(s) = self.snapshot_of(&key, n).await?
                     && s.change.state == CrState::Open
+                    && s.change.target_branch == branch
+                {
+                    out.push(s);
+                }
+            }
+            // The other children of a parent no task links need not be linked either.
+            let under_unlinked = parents
+                .iter()
+                .any(|p| p.change.source_branch == branch && unlinked.contains(&p.change.number));
+            if !under_unlinked {
+                continue;
+            }
+            for stored in self
+                .store
+                .open_snapshots_by_branch(
+                    &key.forge,
+                    &key.host,
+                    &key.repo_path,
+                    branch,
+                    BranchSide::Base,
+                )
+                .await?
+            {
+                let Ok(s) = PrSnapshot::from_stored(&stored) else {
+                    continue;
+                };
+                let n = s.change.number;
+                if !chain.contains(&n)
+                    && !out.iter().any(|p| p.change.number == n)
                     && s.change.target_branch == branch
                 {
                     out.push(s);
@@ -1683,7 +1710,9 @@ impl RulePass {
                 MAX_STACK_PARENTS,
             )
             .await?;
-        let siblings = self.siblings(&repo, &snap, &parents).await?;
+        let siblings = self
+            .siblings(&repo, &snap, &parents, &unlinked_parents)
+            .await?;
         let stack_members = self.stack_members(&snap).await?;
         let stack_order = self
             .stack_order(&repo, &snap, &parents, &siblings, &settings)

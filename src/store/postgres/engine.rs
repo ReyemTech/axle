@@ -5,6 +5,7 @@ use sqlx::postgres::PgRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::store::BranchSide;
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
@@ -346,35 +347,48 @@ impl PostgresStore {
         rows.iter().map(snapshot_from).collect()
     }
 
-    pub(super) async fn open_snapshots_by_head(
+    pub(super) async fn open_snapshots_by_branch(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
+        side: BranchSide,
     ) -> StoreResult<Vec<StoredSnapshot>> {
-        // The expression is the index's (`pr_snapshots_open_head`), word for word.
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            snapshot_cols!(),
-            " FROM pr_snapshots
-              WHERE forge = $1 AND host = $2 AND repo_path = $3
-                AND (snapshot -> 'change' ->> 'source_branch') = $4
-                AND state = 'open'
-                AND taken_at >= COALESCE((
-                    SELECT o.started_at FROM engine_observations o
-                     WHERE o.forge = $1 AND o.host = $2 AND o.repo_path = $3 AND o.number = 0
-                       AND o.outcome = 'ok' AND NOT o.truncated
-                     ORDER BY o.finished_at DESC, o.id DESC
-                     LIMIT 1), taken_at)
-              ORDER BY number DESC"
-        ))
-        .bind(forge)
-        .bind(host)
-        .bind(repo_path)
-        .bind(branch)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+        // Each expression is its index's (`pr_snapshots_open_head`, `pr_snapshots_open_base`),
+        // word for word.
+        macro_rules! by {
+            ($field:literal) => {
+                concat!(
+                    "SELECT ",
+                    snapshot_cols!(),
+                    " FROM pr_snapshots
+                      WHERE forge = $1 AND host = $2 AND repo_path = $3
+                        AND (snapshot -> 'change' ->> '",
+                    $field,
+                    "') = $4
+                        AND state = 'open'
+                        AND taken_at >= COALESCE((
+                            SELECT o.started_at FROM engine_observations o
+                             WHERE o.forge = $1 AND o.host = $2 AND o.repo_path = $3
+                               AND o.number = 0 AND o.outcome = 'ok' AND NOT o.truncated
+                             ORDER BY o.finished_at DESC, o.id DESC
+                             LIMIT 1), taken_at)
+                      ORDER BY number DESC"
+                )
+            };
+        }
+        let sql = match side {
+            BranchSide::Head => by!("source_branch"),
+            BranchSide::Base => by!("target_branch"),
+        };
+        let rows = sqlx::query(sql)
+            .bind(forge)
+            .bind(host)
+            .bind(repo_path)
+            .bind(branch)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
         rows.iter().map(snapshot_from).collect()
     }
 
