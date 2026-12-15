@@ -815,6 +815,23 @@ impl crate::delivery::engine::registry::Rule for AutoComplete {
         "Auto-complete"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[
+            State,
+            Draft,
+            Head,
+            Base,
+            Meta,
+            Checks,
+            Mergeability,
+            Reviews,
+            Threads,
+            Conversation,
+            Landing,
+        ])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,

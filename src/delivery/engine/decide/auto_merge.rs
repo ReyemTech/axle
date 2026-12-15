@@ -332,6 +332,11 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     if let Some(why) = p.stale {
         return fail(why.to_string());
     }
+    if patched_since_read(s) {
+        return fail(format!(
+            "PR #{n} was patched by a webhook since its last full read"
+        ));
+    }
     // 2. The task.
     let Some(task) = p.task else {
         return fail(format!(
@@ -531,7 +536,20 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
     }))
 }
 
+/// Whether a webhook patched `s` after its last full read: a merge is decided only on what
+/// a full read saw.
+fn patched_since_read(s: &PrSnapshot) -> bool {
+    s.patched_at.is_some_and(|at| at >= s.taken_at)
+}
+
 pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision {
+    if patched_since_read(s) {
+        return Decision::Skip {
+            rule: RuleId::AUTO_MERGE,
+            reason: "a webhook patched the PR since its last full read: waiting for one".into(),
+            needs_read: true,
+        };
+    }
     if let Some(owed) = audit_owed(s, marks) {
         return owed;
     }
@@ -917,6 +935,11 @@ impl crate::delivery::engine::registry::Rule for AutoMerge {
 
     fn label(&self) -> &'static str {
         "Auto-merge"
+    }
+
+    /// Every field: a merge is decided on a whole snapshot.
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        crate::delivery::engine::model::FieldSet::ALL
     }
 
     fn decide(

@@ -2019,3 +2019,72 @@ store_matrix!(
         assert_eq!(row.decision, DecisionKind::Action, "{}", row.reason);
     }
 );
+
+store_matrix!(pass_queues_a_read_for_a_stale_needed_field, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    linked(&store, &clock).await;
+    let mut s = snapshot("failing");
+    s.stale
+        .insert(axle::delivery::engine::model::SnapField::Checks);
+    store_snapshot(&store, &s).await;
+    assert!(store.engine_work(&pr9()).await.unwrap().is_none());
+    pass(&store, &clock).run().await;
+    let rows = store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some("ci_note".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].decision, DecisionKind::Skip);
+    assert_eq!(rows[0].reason, "needs a fresh read: checks");
+    let w = store
+        .engine_work(&pr9())
+        .await
+        .unwrap()
+        .expect("a read is queued");
+    assert_eq!(w.reason, axle::store::WorkReason::Reconcile);
+});
+
+store_matrix!(
+    a_read_a_rule_asks_for_keeps_a_later_not_before,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::queue::enqueue_read;
+        use axle::store::WorkEnd;
+        let k = pr9();
+        enqueue_read(&*store, &k, T0).await.unwrap();
+        let w = store
+            .claim_engine_work(T0, Duration::minutes(5))
+            .await
+            .unwrap()
+            .unwrap();
+        let backoff = T0 + Duration::minutes(30);
+        assert!(
+            store
+                .finish_engine_work(
+                    w.id,
+                    w.lease_token.unwrap(),
+                    WorkEnd::Retry {
+                        not_before: backoff,
+                        error_class: "budget_capped",
+                        error: "budget spent",
+                    },
+                    T0,
+                )
+                .await
+                .unwrap()
+        );
+        let soon = T0 + Duration::minutes(1);
+        assert_eq!(
+            enqueue_read(&*store, &k, soon).await.unwrap().not_before,
+            backoff
+        );
+        assert_eq!(
+            store.engine_work(&k).await.unwrap().unwrap().not_before,
+            backoff
+        );
+    }
+);

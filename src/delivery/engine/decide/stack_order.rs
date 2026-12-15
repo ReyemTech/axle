@@ -1074,6 +1074,13 @@ impl crate::delivery::engine::registry::Rule for StackOrder {
         "Stack order"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[
+            State, Draft, Head, Base, Commits, Files, Checks, Stack,
+        ])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,

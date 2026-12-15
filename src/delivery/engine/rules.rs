@@ -26,13 +26,13 @@ use super::decide::stack_order::{
     self, Coordinator, OrderAsk, SetMember, SiblingSet, StackOrderContext, ThreadPost,
 };
 use super::decide::{
-    DeliveryContext, Extensions, MAX_PARENTS, MAX_STACK_PARENTS, REVIEW_REQUEST_TIMEOUT,
+    Decision, DeliveryContext, Extensions, MAX_PARENTS, MAX_STACK_PARENTS, REVIEW_REQUEST_TIMEOUT,
     RuleContext, RuleId, StackMember, TaskLink, decide, no_extensions,
 };
 use super::execute::{Executor, LivePr, PrDecisions};
 use super::forge::ObserveError;
 use super::log::LogSink;
-use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
+use super::model::{CrState, FieldSet, ForgeKind, ForgeRepo, PrSnapshot};
 use super::owners::{Owner, owner};
 use super::perform::Performer;
 use super::registry::{ActionHandlers, RuleRegistry};
@@ -285,14 +285,22 @@ pub fn landing_evidence(
         .or(own.map(str::to_string))
 }
 
-/// How old `snap` is at `now` when that is more than `max` and the PR is open; `None`
-/// otherwise. A merged or closed PR is not read again, so its snapshot ages by design.
+/// How old the oldest of the `needs` fields of `snap` is at `now` when that is more than
+/// `max` and the PR is open; `None` otherwise (and for no fields). A field counts from
+/// `taken_at`, or from a later patch that moved it (`fresh_at`). A merged or closed PR is
+/// not read again, so its snapshot ages by design.
 pub fn stale_by(
     snap: &PrSnapshot,
+    needs: FieldSet,
     max: time::Duration,
     now: time::OffsetDateTime,
 ) -> Option<time::Duration> {
-    let age = now - snap.taken_at;
+    // A full read stamps its fields with its start; they count from `taken_at`, as before.
+    let at = needs
+        .iter()
+        .map(|f| snap.fresh_at(f).max(snap.taken_at))
+        .min()?;
+    let age = now - at;
     (snap.change.state == CrState::Open && age > max).then_some(age)
 }
 
@@ -1134,7 +1142,7 @@ impl RulePass {
                 let stale = *n != number
                     && snapshot.as_ref().is_some_and(|s| {
                         self.max_snapshot_age
-                            .and_then(|max| stale_by(s, max, self.clock.now()))
+                            .and_then(|max| stale_by(s, FieldSet::ALL, max, self.clock.now()))
                             .is_some()
                     });
                 members.push(SetMember {
@@ -1605,7 +1613,7 @@ impl RulePass {
         };
         let stale = self
             .max_snapshot_age
-            .and_then(|max| stale_by(&snapshot, max, now).map(|age| (max, age)))
+            .and_then(|max| stale_by(&snapshot, FieldSet::ALL, max, now).map(|age| (max, age)))
             .map(|(max, age)| {
                 format!(
                     "PR #{}'s snapshot is {}m old, older than the {}m the pass allows",
@@ -1727,9 +1735,14 @@ impl RulePass {
             }
         };
         let now = self.clock.now();
+        let needs = self
+            .registry
+            .rules()
+            .iter()
+            .fold(FieldSet::EMPTY, |n, r| n.union(r.needs()));
         if let Some(age) = self
             .max_snapshot_age
-            .and_then(|max| stale_by(&snap, max, now))
+            .and_then(|max| stale_by(&snap, needs, max, now))
         {
             (self.log)(format!(
                 "engine: rule pass {repo}#{number}: skipped, the snapshot is {}m old",
@@ -1989,6 +2002,12 @@ impl RulePass {
         let decisions = narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
             self.lifecycle.may_auto_complete(&f.task, &snap)
         });
+        if decisions.iter().any(Decision::waits_for_read) {
+            super::queue::enqueue_read(&*self.store, &key, now).await?;
+            (self.log)(format!(
+                "engine: rule pass {repo}#{number}: a rule needs a fresh read, queued one"
+            ));
+        }
         let head = snap.change.head_sha.as_str();
         let owners: HashMap<String, Owner> = if self.live {
             registry

@@ -167,6 +167,12 @@ Built-in rules always act. `delivery.engine_rules` only matters for an embedder'
 so. An embedder's rule can opt into merged and closed PRs with `Rule::acts_on_terminal`; by
 default, custom rules run on open PRs only.
 
+Each rule declares the snapshot field groups it reads with `Rule::needs` (by default all of
+them). While a field a rule needs is marked stale, the rule is not run: it records the skip
+"needs a fresh read: <fields>" and the PR is queued for a read, without pulling forward a
+read that is backing off. Auto-merge needs every field and acts only on a snapshot no
+webhook patched since its last full read.
+
 ## Guarantees
 
 **Each effect happens once.** Every action has an idempotency key that names the rule and

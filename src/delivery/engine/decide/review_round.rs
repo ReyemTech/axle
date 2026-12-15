@@ -766,6 +766,21 @@ impl crate::delivery::engine::registry::Rule for ReviewRound {
         "Review round"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[
+            State,
+            Draft,
+            Head,
+            Base,
+            Meta,
+            Checks,
+            Reviews,
+            Threads,
+            Conversation,
+        ])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,

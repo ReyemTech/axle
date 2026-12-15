@@ -98,6 +98,11 @@ impl crate::delivery::engine::registry::Rule for StageMerged {
         "Merged stage"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[State, Base, Landing])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,
