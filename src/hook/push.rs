@@ -110,6 +110,8 @@ fn segments(command: &str) -> Vec<Vec<String>> {
 /// upstream, and whether the tree has any change (untracked files included).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
+    /// The checked-out commit; `None` before the first commit.
+    pub oid: Option<String>,
     pub branch: Option<String>,
     pub upstream: Option<String>,
     pub dirty: bool,
@@ -117,12 +119,15 @@ pub struct Status {
 
 pub fn parse_status(out: &str) -> Status {
     let mut s = Status {
+        oid: None,
         branch: None,
         upstream: None,
         dirty: false,
     };
     for line in out.lines() {
-        if let Some(b) = line.strip_prefix("# branch.head ") {
+        if let Some(o) = line.strip_prefix("# branch.oid ") {
+            s.oid = (o != "(initial)").then(|| o.to_string());
+        } else if let Some(b) = line.strip_prefix("# branch.head ") {
             s.branch = (b != "(detached)").then(|| b.to_string());
         } else if let Some(u) = line.strip_prefix("# branch.upstream ") {
             s.upstream = Some(u.to_string());
@@ -176,15 +181,13 @@ pub async fn body(dir: &Path) -> Option<Value> {
         ],
     )
     .await?;
-    let ahead: u64 = git(dir, &["rev-list", "--count", &format!("{remote}..HEAD")])
-        .await?
-        .parse()
-        .ok()?;
+    // Anything but HEAD at the pushed head (commits ahead, a reset, a rebase) is unpushed.
+    let moved = status.oid.as_deref() != Some(head.as_str());
     Some(json!({
         "path": path,
         "branch": branch,
         "head": head,
-        "unpushed": ahead > 0 || status.dirty,
+        "unpushed": moved || status.dirty,
     }))
 }
 
@@ -282,6 +285,7 @@ mod tests {
         assert_eq!(
             parse_status(clean),
             Status {
+                oid: Some("abc".into()),
                 branch: Some("feat/x".into()),
                 upstream: Some("origin/feat/x".into()),
                 dirty: false
@@ -290,6 +294,7 @@ mod tests {
         let s = parse_status("# branch.oid abc\n# branch.head (detached)\n? new.txt\n");
         assert_eq!(s.branch, None);
         assert_eq!(s.upstream, None);
+        assert_eq!(parse_status("# branch.oid (initial)\n").oid, None);
         assert!(s.dirty);
     }
 }

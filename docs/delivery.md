@@ -106,8 +106,8 @@ push`), the `post-tool-use` hook reads the pushed folder and reports, with
 - the worktree root and the checked-out branch;
 - the head its remote-tracking ref holds after the push (the branch's upstream when it is
   the same-named branch, else `origin/<branch>`);
-- whether anything was left unpushed: commits ahead of that ref, or a dirty tree
-  (untracked files included).
+- whether anything was left unpushed: the checked-out commit is not that head (commits
+  ahead, a reset, a rebase), or the tree is dirty (untracked files included).
 
 Axle records it on each task the session holds (planning, claimed, blocked, review or
 delivering) whose workspace is that worktree on that branch, or that has a linked PR with

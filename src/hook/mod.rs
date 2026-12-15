@@ -1152,29 +1152,29 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
     let mut fresh = None;
     match push::push_dir(stdin) {
         Some(dir) => {
-            let Some(body) = push::body(&dir).await else {
-                return;
-            };
-            let Some(mut w) = Watched::of(&body, false) else {
-                return;
-            };
-            // Keyed by worktree and branch: a watch on another branch of this worktree stays
-            // for the loop below, which reports it no longer whole. Saved as unsent first,
-            // so a report cut off by the budget is retried.
-            watched.retain(|e| !e.same(&w));
-            fresh = Some(w.clone());
-            watched.push(w.clone());
-            if watched.len() > PUSH_WATCH_MAX {
-                watched.drain(..watched.len() - PUSH_WATCH_MAX);
+            // A push git cannot read (no remote-tracking ref yet) still checks the watches.
+            let read = push::body(&dir).await;
+            if let Some(body) = read
+                && let Some(mut w) = Watched::of(&body, false)
+            {
+                // Keyed by worktree and branch: a watch on another branch of this worktree stays
+                // for the loop below, which reports it no longer whole. Saved as unsent first,
+                // so a report cut off by the budget is retried.
+                watched.retain(|e| !e.same(&w));
+                fresh = Some(w.clone());
+                watched.push(w.clone());
+                if watched.len() > PUSH_WATCH_MAX {
+                    watched.drain(..watched.len() - PUSH_WATCH_MAX);
+                }
+                save_watched(&marker, &watched);
+                w.sent = send(body).await;
+                watched.retain(|e| !e.same(&w));
+                // Unpushed work that reached the server needs no watching.
+                if w.clean || !w.sent {
+                    watched.push(w);
+                }
+                save_watched(&marker, &watched);
             }
-            save_watched(&marker, &watched);
-            w.sent = send(body).await;
-            watched.retain(|e| !e.same(&w));
-            // Unpushed work that reached the server needs no watching.
-            if w.clean || !w.sent {
-                watched.push(w);
-            }
-            save_watched(&marker, &watched);
         }
         None => {
             let input: ToolInput = serde_json::from_str(stdin).unwrap_or_default();
