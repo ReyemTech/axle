@@ -1644,3 +1644,10 @@ marker, adds the desired labels, and removes only labels that Axle created. A sa
 manual label is left untouched. Live mode requires the GitHub App's **Issues: write**
 permission; GitHub may ask an installation administrator to approve the permission change.
 The Engine page reports a rejected label write with the missing permission.
+After changing the App permission and approving the installation update, push a new commit to
+the PR to retry a refused write. Axle checks and reconciles labels on each new PR head, so the
+next push also repairs external changes to Axle-managed labels even when the desired label set
+is unchanged. Repeated observations of the same head and label set are idempotent. If GitHub's
+labels already match, Axle retains a skipped reconciliation in its internal action audit, but
+does not show it as Engine Activity because no label write occurred. The Activity row appears
+for completed label changes, and failed writes remain visible for diagnosis.

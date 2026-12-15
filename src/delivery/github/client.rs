@@ -31,6 +31,9 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 const REST_API_VERSION: &str = "2022-11-28";
+/// Maximum pages read when reconciling labels. Exceeding the cap fails closed so a partial
+/// label listing can never cause Axle to leave stale labels behind unnoticed.
+const MAX_LABEL_PAGES: u32 = 30;
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
 /// rendering and htmx refreshes do not spend one GraphQL request each.
 const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
@@ -576,20 +579,35 @@ impl GithubClient {
         if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
-        let Fetched::Fresh { body: current, .. } = self
-            .get_fresh::<Vec<WireIssueLabel>>(
-                repo,
-                &format!("/issues/{number}/labels?per_page=100"),
-            )
-            .await?
-        else {
-            return Err(GhError::Decode);
-        };
+        let mut current = Vec::new();
+        let mut page = 1;
+        let mut pages_read = 0;
+        loop {
+            let path = format!("/issues/{number}/labels?per_page=100&page={page}");
+            let Fetched::Fresh {
+                body, next_page, ..
+            } = self
+                .get_fresh_for_merge::<Vec<WireIssueLabel>>(repo, &path)
+                .await?
+            else {
+                return Err(GhError::Decode);
+            };
+            current.extend(body);
+            pages_read += 1;
+            match next_page {
+                None => break,
+                Some(next) if next > page && pages_read < MAX_LABEL_PAGES => page = next,
+                Some(_) => return Err(GhError::Decode),
+            }
+        }
 
         let mut created = false;
         for name in desired {
             let path = format!("/labels/{}", path_segment(name));
-            match self.get_fresh::<WireIssueLabel>(repo, &path).await {
+            match self
+                .get_fresh_for_merge::<WireIssueLabel>(repo, &path)
+                .await
+            {
                 Ok(Fetched::Fresh { .. }) => {}
                 Ok(Fetched::NotModified) => return Err(GhError::Decode),
                 Err(GhError::Unexpected(404) | GhError::NotFound) => {

@@ -24,7 +24,8 @@ use crate::service::engine_health::{
 };
 use crate::service::settings;
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction, PrKey,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, ENGINE_LIST_MAX, EngineAction,
+    EngineActionFilter, PrKey, ReadPath, WorkOrigin,
 };
 
 /// The page's error for a service error: the same messages the page always gave.
@@ -451,28 +452,59 @@ async fn owners(
 }
 
 async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<ActivityView> {
-    let page = state
-        .engine_api()
-        .activity(&engine_api::ActivityQuery {
-            repo: q.repo.clone(),
-            pr: q.pr.clone(),
-            rule: q.rule.clone(),
-            outcome: q.outcome.clone(),
-            credential: q.credential.clone(),
-            source: q.source.clone(),
-            include_terminal_skips: q.include_terminal_skips,
-            limit: Some(ENGINE_ACTIONS_LIMIT),
-            ..engine_api::ActivityQuery::default()
-        })
-        .await
-        .map_err(ui_error)?;
-    let rows = page.rows;
-    let (number, rule, outcome, source) = (
-        page.filter.number,
-        page.filter.rule,
-        page.filter.outcome,
-        page.filter.source,
-    );
+    let number = match given(&q.pr) {
+        Some(pr) => Some(
+            pr.trim_start_matches('#')
+                .parse::<i64>()
+                .map_err(|_| UiError::BadRequest("PR must be a number."))?,
+        ),
+        None => None,
+    };
+    let outcome = match given(&q.outcome) {
+        Some(o) => Some(o.parse::<ActionOutcome>().map_err(|_| {
+            UiError::BadRequest("Outcome must be pending, done, failed or skipped.")
+        })?),
+        None => None,
+    };
+    let source = given(&q.source);
+    if source
+        .as_deref()
+        .is_some_and(|w| !source_words().contains(&w))
+    {
+        return Err(UiError::BadRequest("Unknown source."));
+    }
+    let rule = given(&q.rule);
+    if rule
+        .as_deref()
+        .is_some_and(|r| state.engine_rules.get(r).is_none())
+    {
+        return Err(UiError::BadRequest("Unknown rule."));
+    }
+    let filter = EngineActionFilter {
+        repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
+        number,
+        rule: rule.clone(),
+        outcome,
+        credential: given(&q.credential),
+        source: source.clone(),
+        include_terminal_skips: q.include_terminal_skips,
+        limit: ENGINE_LIST_MAX,
+        ..EngineActionFilter::default()
+    };
+    let mut rows = state.store.list_engine_actions(&filter).await?;
+    let mut capped = rows.len() as u32 >= ENGINE_LIST_MAX;
+    rows.retain(|row| {
+        !(row.rule == "pr_labels"
+            && ((row.outcome == ActionOutcome::Skipped
+                && row.reason == "Axle labels already match the desired set")
+                || (row.decision == DecisionKind::Skip
+                    && row.outcome == ActionOutcome::Skipped
+                    && row.reason == "the desired Axle labels are unchanged")))
+    });
+    if rows.len() as u32 > ENGINE_ACTIONS_LIMIT {
+        capped = true;
+        rows.truncate(ENGINE_ACTIONS_LIMIT as usize);
+    }
     let repos = super::options::repo_choices(&given(&q.repo).unwrap_or_default());
     let labels: Vec<&str> = rows
         .iter()
@@ -482,7 +514,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
     Ok(ActivityView {
         names,
         repos,
-        capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
+        capped,
         filters: ActivityFilters {
             repo: given(&q.repo).unwrap_or_default(),
             pr: number.map(|n| n.to_string()).unwrap_or_default(),

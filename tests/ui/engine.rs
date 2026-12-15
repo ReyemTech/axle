@@ -124,7 +124,76 @@ async fn engine_health_explains_missing_label_write_permission() {
     let text = page.text();
     assert!(text.contains("Pull-request labels need GitHub permission"));
     assert!(text.contains("Issues: write"));
-    assert!(text.contains("approve the updated installation permissions"));
+    assert!(
+        text.contains(
+            "approve the updated installation permissions, then push a new commit to retry"
+        )
+    );
+}
+
+#[tokio::test]
+async fn engine_activity_hides_no_op_label_checks_but_shows_label_changes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let base = datetime!(2026-11-27 09:00 UTC);
+    for offset in 0..200 {
+        seed(
+            &app,
+            Row {
+                decision: DecisionKind::Action,
+                kind: Some("custom"),
+                outcome: ActionOutcome::Skipped,
+                at: base + time::Duration::seconds(offset + 1),
+                ..Row::skip(
+                    "acme/web",
+                    100 + offset,
+                    "pr_labels",
+                    "Axle labels already match the desired set",
+                )
+            },
+        )
+        .await;
+    }
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Skip,
+            outcome: ActionOutcome::Skipped,
+            at: base + time::Duration::seconds(201),
+            ..Row::skip(
+                "acme/web",
+                400,
+                "pr_labels",
+                "the desired Axle labels are unchanged",
+            )
+        },
+    )
+    .await;
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Action,
+            kind: Some("custom"),
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Done,
+            at: base,
+            ..Row::skip("acme/web", 9, "pr_labels", "Axle labels changed")
+        },
+    )
+    .await;
+
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let rows = select_texts(&page, ".engine-table tbody tr");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("acme/web#9"), "{rows:?}");
+    assert!(rows[0].contains("Axle labels changed"), "{rows:?}");
+    assert!(!page.text().contains("already match the desired set"));
+    assert!(
+        !page
+            .text()
+            .contains("the desired Axle labels are unchanged")
+    );
 }
 
 #[tokio::test]

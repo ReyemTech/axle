@@ -1687,6 +1687,7 @@ pub(crate) mod tests {
             SnapField::Commits => {
                 a.change.commits.push(Commit {
                     sha: "c9".into(),
+                    message: String::new(),
                     authors: vec!["rev".into()],
                 });
                 b.change.commits_complete = !s.change.commits_complete;

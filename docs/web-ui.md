@@ -592,6 +592,10 @@ It has two tabs:
   with the reason, such as when no eligible release contains the merge commit yet or the
   deployment has not been read.
 
+For PR labels, Health shows a permission notice when GitHub refuses a write; grant the App
+**Issues: write**, approve the installation update, then push a new commit to retry. Activity
+shows completed label changes and failed writes, while no-op checks are hidden.
+
 The old Shadow tab is gone: an embedder's recorded-only rules show on Activity as
 **not sent (shadow)**, and `/ui/engine/shadow` redirects to `/ui/engine/activity`.
 

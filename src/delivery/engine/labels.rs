@@ -31,7 +31,7 @@ pub struct LabelInputs<'a> {
 
 /// The conventional type prefix and the managed labels it implies.
 fn conventional_type(text: &str) -> Option<(&'static str, bool)> {
-    let (prefix, breaking) = text.split_once(':')?;
+    let (prefix, _) = text.split_once(':')?;
     let prefix = prefix.trim();
     let breaking = prefix.ends_with('!');
     let prefix = prefix.trim_end_matches('!');
@@ -70,6 +70,47 @@ fn security_path(path: &str) -> bool {
         })
 }
 
+fn dependency_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "bun.lockb"
+            | "composer.json"
+            | "composer.lock"
+            | "go.mod"
+            | "go.sum"
+            | "pyproject.toml"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile"
+            | "pipfile.lock"
+            | "gemfile"
+            | "gemfile.lock"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "gradle.properties"
+            | "libs.versions.toml"
+            | "packages.lock.json"
+            | "directory.packages.props"
+            | "mix.exs"
+            | "mix.lock"
+            | "package.swift"
+            | "package.resolved"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || name.ends_with(".csproj")
+        || name.ends_with(".fsproj")
+        || name.ends_with(".vbproj")
+}
+
 /// Computes the desired Axle labels in stable order. A breaking label is additive to its
 /// conventional type; security is also additive when a security scope or sensitive path is
 /// present.
@@ -81,9 +122,10 @@ pub fn desired_labels(input: &LabelInputs<'_>) -> Vec<String> {
     let mut breaking = false;
     for text in std::iter::once(input.title).chain(input.commits.iter().map(String::as_str)) {
         if let Some((kind, is_breaking)) = conventional_type(text) {
-            recognized = Some(kind);
+            if recognized.is_none() {
+                recognized = Some(kind);
+            }
             breaking |= is_breaking;
-            break;
         }
     }
     if let Some(kind) = recognized {
@@ -104,10 +146,12 @@ pub fn desired_labels(input: &LabelInputs<'_>) -> Vec<String> {
     if security_scope || input.files.iter().any(|path| security_path(path)) {
         labels.insert("security".to_string());
     }
-    if text
-        .lines()
-        .any(|line| line.starts_with("revert ") || line.starts_with("revert\""))
-    {
+    if text.lines().any(|line| {
+        line.starts_with("revert:")
+            || line.starts_with("revert(")
+            || line.starts_with("revert ")
+            || line.starts_with("revert\"")
+    }) {
         labels.insert("revert".to_string());
     }
     if input.title.to_ascii_lowercase().starts_with("release ")
@@ -117,8 +161,12 @@ pub fn desired_labels(input: &LabelInputs<'_>) -> Vec<String> {
         labels.insert("release".to_string());
     }
     if input.title.to_ascii_lowercase().contains("[bot]")
-        || input.title.to_ascii_lowercase().starts_with("chore(deps)")
-        || input.title.to_ascii_lowercase().starts_with("build(deps)")
+        || text.lines().any(|line| {
+            line.starts_with("chore(deps)")
+                || line.starts_with("build(deps)")
+                || line.starts_with("update dependency ")
+        })
+        || input.files.iter().any(|path| dependency_path(path))
     {
         labels.insert("dependencies".to_string());
     }
@@ -209,6 +257,10 @@ impl Rule for PullRequestLabels {
             .iter()
             .filter(|mark| mark.rule == "pr_labels")
             .max_by_key(|mark| mark.created_at);
+        let latest_head_is_current = latest_mark.is_some_and(|mark| {
+            mark.head_sha
+                .eq_ignore_ascii_case(&snapshot.change.head_sha)
+        });
         let latest = latest_mark
             .and_then(|mark| mark.detail.get("labels"))
             .and_then(serde_json::Value::as_array)
@@ -226,12 +278,15 @@ impl Rule for PullRequestLabels {
         let idempotency_key = latest_mark
             .and_then(|mark| mark.detail.get("action_key"))
             .and_then(serde_json::Value::as_str)
-            .filter(|_| latest.as_ref() == Some(&desired))
+            .filter(|_| latest_head_is_current && latest.as_ref() == Some(&desired))
             .map(str::to_string)
             .unwrap_or_else(|| {
                 format!(
-                    "pr-labels:{}/{}#{}:{from}:{to}",
-                    snapshot.repo.host, snapshot.repo.path, snapshot.change.number
+                    "pr-labels:{}/{}#{}@{}:{from}:{to}",
+                    snapshot.repo.host,
+                    snapshot.repo.path,
+                    snapshot.change.number,
+                    snapshot.change.head_sha
                 )
             });
         let action = Action {
@@ -243,7 +298,7 @@ impl Rule for PullRequestLabels {
             idempotency_key,
             reason: "reconcile Axle-managed pull-request labels".to_string(),
         };
-        if latest.as_ref() == Some(&desired) {
+        if latest_head_is_current && latest.as_ref() == Some(&desired) {
             Decision::satisfied_replaying(rule, "the desired Axle labels are unchanged", action)
         } else {
             Decision::Act(action)
@@ -337,6 +392,9 @@ impl ActionHandler for PullRequestLabelHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delivery::engine::decide::{tests::NOW, tests::ctx};
+    use crate::delivery::engine::review::tests::snapshot;
+    use crate::domain::TaskStatus;
 
     #[test]
     fn derives_type_security_risk_agent_and_stack_labels() {
@@ -365,12 +423,12 @@ mod tests {
     #[test]
     fn falls_back_to_commit_type_and_marks_dependencies_and_reverts() {
         let input = LabelInputs {
-            title: "Dependabot update [bot]",
+            title: "Update dependency serde",
             commits: &[
-                "revert \\\"feat: add api\\\"".to_string(),
+                "revert: feat: add api".to_string(),
                 "fix: repair".to_string(),
             ],
-            files: &[],
+            files: &["Cargo.lock".to_string()],
             risk: "low",
             harness: None,
             stacked: false,
@@ -380,5 +438,107 @@ mod tests {
         assert!(labels.contains(&"dependencies".to_string()));
         assert!(labels.contains(&"revert".to_string()));
         assert!(labels.contains(&"risk:low".to_string()));
+    }
+
+    #[test]
+    fn open_pr_marks_make_a_reversed_label_transition_use_a_new_key() {
+        let context = ctx(TaskStatus::Review);
+        let rule = PullRequestLabels;
+        let mut snapshot = snapshot("aaaaaaaa1");
+        snapshot.change.title = "fix: update endpoint".into();
+
+        let action_key = |decision: Decision| match decision {
+            Decision::Act(action) => action.idempotency_key,
+            other => panic!("expected label action, got {other:?}"),
+        };
+        let mark =
+            |snapshot: &PrSnapshot, labels: Vec<String>, action_key: String, at| EngineMark {
+                key: snapshot.key(),
+                head_sha: snapshot.change.head_sha.clone(),
+                rule: "pr_labels".into(),
+                detail: serde_json::json!({"labels": labels, "action_key": action_key}),
+                created_at: at,
+            };
+
+        let first_key = action_key(rule.decide(&snapshot, &[], &context, NOW));
+        let first_labels = desired_labels(&LabelInputs {
+            title: &snapshot.change.title,
+            commits: &[],
+            files: &[],
+            risk: &context.delivery.risk_tier,
+            harness: None,
+            stacked: false,
+        });
+        let first_mark = mark(&snapshot, first_labels, first_key.clone(), NOW);
+
+        snapshot.change.title = "feat: update endpoint".into();
+        let second_key =
+            action_key(rule.decide(&snapshot, std::slice::from_ref(&first_mark), &context, NOW));
+        let second_labels = desired_labels(&LabelInputs {
+            title: &snapshot.change.title,
+            commits: &[],
+            files: &[],
+            risk: &context.delivery.risk_tier,
+            harness: None,
+            stacked: false,
+        });
+        let second_mark = mark(
+            &snapshot,
+            second_labels,
+            second_key,
+            NOW + time::Duration::seconds(1),
+        );
+
+        snapshot.change.title = "fix: update endpoint".into();
+        let reversed_key =
+            action_key(rule.decide(&snapshot, &[first_mark, second_mark], &context, NOW));
+        assert_ne!(reversed_key, first_key);
+    }
+
+    #[test]
+    fn label_marks_are_idempotent_on_the_same_head_and_reconcile_on_a_new_head() {
+        let context = ctx(TaskStatus::Review);
+        let rule = PullRequestLabels;
+        let mut snapshot = snapshot("aaaaaaaa1");
+        snapshot.change.title = "fix: update endpoint".into();
+        let desired = desired_labels(&LabelInputs {
+            title: &snapshot.change.title,
+            commits: &[],
+            files: &[],
+            risk: &context.delivery.risk_tier,
+            harness: None,
+            stacked: false,
+        });
+        let mark = EngineMark {
+            key: snapshot.key(),
+            head_sha: snapshot.change.head_sha.clone(),
+            rule: "pr_labels".into(),
+            detail: serde_json::json!({"labels": desired, "action_key": "previous-action"}),
+            created_at: NOW,
+        };
+
+        let same_head = rule.decide(
+            &snapshot,
+            std::slice::from_ref(&mark),
+            &context,
+            NOW + time::Duration::seconds(1),
+        );
+        assert!(
+            matches!(same_head, Decision::Satisfied { .. }),
+            "{same_head:?}"
+        );
+
+        snapshot.change.head_sha = "bbbbbbbb2".into();
+        let new_head = rule.decide(
+            &snapshot,
+            &[mark],
+            &context,
+            NOW + time::Duration::seconds(2),
+        );
+        let Decision::Act(action) = new_head else {
+            panic!("a new PR head must reconcile labels, got {new_head:?}");
+        };
+        assert_ne!(action.idempotency_key, "previous-action");
+        assert!(action.idempotency_key.contains("@bbbbbbbb2:"));
     }
 }
