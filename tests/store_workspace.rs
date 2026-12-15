@@ -441,3 +441,245 @@ store_matrix!(
         );
     }
 );
+
+const SHA1: &str = "1111111111111111111111111111111111111111";
+const SHA2: &str = "2222222222222222222222222222222222222222";
+
+/// Links PR #7 to `task` straight in the store and gives it head `feat/pr` at `head`.
+async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::domain::TaskPr {
+    use axle::domain::{PrLinkedBy, PrState};
+    use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot};
+    env.store
+        .link_pr(&LinkPrRequest {
+            task: task.id,
+            pr: NewTaskPr {
+                repo: "reyemtech/axle".into(),
+                number: Some(7),
+                url: "https://github.com/reyemtech/axle/pull/7".into(),
+                linked_by: PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Agent(by.agent.id, by.session.id),
+            token: Some(by.session.token_id),
+            now: T0,
+        })
+        .await
+        .unwrap();
+    env.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number: 7,
+                state: PrState::Open,
+                title: "Change".into(),
+                head_ref: "feat/pr".into(),
+                head_sha: head.into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    env.store
+        .task_prs(&[task.id])
+        .await
+        .unwrap()
+        .pop()
+        .expect("the linked PR")
+}
+
+store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let b = env.session("linux").await;
+    let mine = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+    let elsewhere = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, elsewhere.id, &ws("/w/b", Some("feat/b")))
+        .await
+        .unwrap();
+    // Same branch name, another worktree (another repository): not this push.
+    let twin = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, twin.id, &ws("/w/other-repo", Some("feat/a")))
+        .await
+        .unwrap();
+    let theirs = env.claimed(&b, false).await;
+    env.svc
+        .set_workspace(&b, theirs.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+    assert_eq!(env.store.task_push(mine.id).await.unwrap(), None);
+
+    let got = env
+        .svc
+        .record_push(&a, "/w/a", "feat/a", SHA1, true)
+        .await
+        .unwrap();
+    assert_eq!(got, vec![mine.id], "only the session's task on that branch");
+    let p = env
+        .store
+        .task_push(mine.id)
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(
+        (p.branch.as_str(), p.head.as_str(), p.unpushed),
+        ("feat/a", SHA1, true)
+    );
+    assert_eq!(p.at, T0);
+    assert_eq!(env.store.task_push(elsewhere.id).await.unwrap(), None);
+    assert_eq!(env.store.task_push(theirs.id).await.unwrap(), None);
+    assert_eq!(env.store.task_push(twin.id).await.unwrap(), None);
+
+    // The next push replaces it.
+    env.clock.advance(Duration::minutes(1));
+    let upper = SHA2.to_uppercase();
+    env.svc
+        .record_push(&a, "/w/a", "feat/a", &upper, false)
+        .await
+        .unwrap();
+    let p = env.store.task_push(mine.id).await.unwrap().unwrap();
+    assert_eq!((p.head.as_str(), p.unpushed), (SHA2, false));
+    assert_eq!(p.at, T0 + Duration::minutes(1));
+
+    // Nothing held on that branch: nothing recorded, no error.
+    assert!(
+        env.svc
+            .record_push(&a, "/w/a", "feat/none", SHA1, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Bad input is refused before the store.
+    for (path, branch, head) in [
+        ("/w/a", "", SHA1),
+        ("/w/a", "feat/a", "abc"),
+        ("/w/a", "feat/a", &"z".repeat(40)),
+        ("/w/a", "..", SHA1),
+        ("w/a", "feat/a", SHA1),
+    ] {
+        assert!(
+            matches!(
+                env.svc.record_push(&a, path, branch, head, false).await,
+                Err(TaskError::InvalidField { .. })
+            ),
+            "{path:?} {branch:?} {head:?}"
+        );
+    }
+});
+
+store_matrix!(
+    push_matches_a_linked_pr_head_and_feeds_handoff_ready,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::handoff_ready;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        let pr = open_pr(&env, &a, &task, SHA1).await;
+        let task = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert!(!handoff_ready(&task, None, &pr), "no push recorded yet");
+
+        // No workspace branch: the PR's head branch matches.
+        let got = env
+            .svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, true)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![task.id]);
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(
+            !handoff_ready(&task, push.as_ref(), &pr),
+            "work left unpushed"
+        );
+
+        env.svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA2, false)
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(
+            !handoff_ready(&task, push.as_ref(), &pr),
+            "PR head is not the push"
+        );
+
+        env.svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, false)
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(handoff_ready(&task, push.as_ref(), &pr));
+        let p = push.clone().unwrap();
+        assert_eq!(p.session, a.session.id);
+        // Once the task works on that branch in another worktree, a push of the same branch
+        // name from here is another repository's.
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w/elsewhere", Some("feat/pr")))
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(env.store.task_push(task.id).await.unwrap(), push);
+        let other_branch = axle::store::TaskPush {
+            branch: "feat/other".into(),
+            ..p.clone()
+        };
+        assert!(
+            !handoff_ready(&task, Some(&other_branch), &pr),
+            "another branch's push"
+        );
+        let other_owner = axle::store::TaskPush {
+            session: SessionId::new(),
+            ..p.clone()
+        };
+        assert!(
+            !handoff_ready(&task, Some(&other_owner), &pr),
+            "an earlier owner's push"
+        );
+
+        let closed = axle::domain::TaskPr {
+            state: axle::domain::PrState::Closed,
+            ..pr.clone()
+        };
+        assert!(!handoff_ready(&task, push.as_ref(), &closed), "PR closed");
+
+        // A finished task (no delivery stages here: straight to done) records nothing more.
+        let done = env
+            .svc
+            .complete(
+                &a,
+                task.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert!(
+            env.svc
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!handoff_ready(&done, push.as_ref(), &pr));
+    }
+);

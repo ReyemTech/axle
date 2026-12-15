@@ -57,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .route("/tasks", get(tasks_list))
         .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
+        .route("/push", post(push))
         .route("/resume", post(resume))
         .route("/project", get(session_project))
         .route("/usage", post(usage))
@@ -1516,6 +1517,38 @@ async fn record_workspace(
         .await
         .map_err(ApiError::internal)?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushRequest {
+    pub session_id: SessionId,
+    /// The pushed worktree's root.
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+    pub unpushed: bool,
+}
+
+/// A `git push` the PostToolUse hook saw: recorded on the tasks the session holds on that
+/// worktree and branch (`TaskService::record_push`). `204`; a bad path, branch or head is a
+/// 400.
+async fn push(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PushRequest>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    state
+        .tasks
+        .record_push(&r, &req.path, &req.branch, &req.head, req.unpushed)
+        .await
+        .map_err(|e| match e {
+            e @ crate::service::tasks::TaskError::InvalidField { .. } => {
+                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+            }
+            e => ApiError::internal(e),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Deserialize)]

@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use crate::domain::{Task, TaskEvent, TaskEventKind, TaskId, Workspace};
 use crate::store::{
-    StoreResult, StoredWorkspace, WorkspaceWrite, workspace_change, workspace_payload,
+    PushWrite, StoreResult, StoredWorkspace, TaskPush, WorkspaceWrite, workspace_change,
+    workspace_payload,
 };
 
 use super::PostgresStore;
@@ -137,6 +138,61 @@ impl PostgresStore {
                 branch: r.try_get("branch")?,
                 explicit: r.try_get("explicit")?,
                 updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
+        let mut tx = begin(&self.db).await?;
+        // Several task rows: `TASK_LOCK` before any row lock.
+        task_lock(&mut tx).await?;
+        let mut ids: Vec<TaskId> = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE tasks
+                SET pushed_branch = $2, pushed_head = $3, pushed_unpushed = $4, pushed_at = $5,
+                    pushed_session = $1
+              WHERE owner_session_id = $1
+                AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
+                AND (EXISTS (SELECT 1 FROM task_workspaces w
+                              WHERE w.task_id = tasks.id AND w.branch = $2 AND w.path = $6)
+                     OR (EXISTS (SELECT 1 FROM task_prs p
+                                  WHERE p.task_id = tasks.id AND p.head_ref = $2)
+                         AND NOT EXISTS (SELECT 1 FROM task_workspaces w
+                                          WHERE w.task_id = tasks.id AND w.branch = $2
+                                            AND w.path <> $6)))
+              RETURNING id",
+        )
+        .bind(w.session.as_uuid())
+        .bind(w.branch)
+        .bind(w.head)
+        .bind(w.unpushed)
+        .bind(w.now)
+        .bind(w.path)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(TaskId::from)
+        .collect();
+        tx.commit().await?;
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub(super) async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
+        let row = sqlx::query(
+            "SELECT pushed_session, pushed_branch, pushed_head, pushed_unpushed, pushed_at FROM tasks
+              WHERE id = $1 AND pushed_head IS NOT NULL",
+        )
+        .bind(task.as_uuid())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        row.map(|r| {
+            Ok(TaskPush {
+                session: r.try_get::<Uuid, _>("pushed_session")?.into(),
+                branch: r.try_get("pushed_branch")?,
+                head: r.try_get("pushed_head")?,
+                unpushed: r.try_get("pushed_unpushed")?,
+                at: r.try_get("pushed_at")?,
             })
         })
         .transpose()

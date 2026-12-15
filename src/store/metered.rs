@@ -2304,6 +2304,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
+        self.timed("record_push", self.inner.record_push(w)).await
+    }
+
+    async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
+        self.timed("task_push", self.inner.task_push(task)).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.timed("declare_paths", self.inner.declare_paths(d))
             .await

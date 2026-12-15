@@ -62,6 +62,7 @@ pub mod format;
 pub mod guard;
 pub mod hermes;
 pub mod nudge;
+pub mod push;
 pub mod rewake;
 pub mod upgrade;
 
@@ -685,11 +686,20 @@ pub async fn run(
             None
         }
     };
-    let (mut out, (), binding, watch) = tokio::join!(
+    let pushed = async {
+        if event == Event::PostToolUse {
+            let _ = budget(report_push(harness, stdin, home, env_token)).await;
+        }
+    };
+    let activity = async {
+        report_activity(harness, stdin, home, env_token, "activity", report).await;
+    };
+    let (mut out, (), binding, watch, ()) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token),
-        report_activity(harness, stdin, home, env_token, report),
+        activity,
         codex,
         watch,
+        pushed,
     );
     if let Some(line) = watch {
         out.stdout = Some(match out.stdout.take() {
@@ -977,8 +987,9 @@ fn codex_activity_session(stdin: &str, home: &Path, pid: u32) -> Option<SessionI
     crate::bridge::codex_binding::bound_session(home, pid, &thread)
 }
 
-/// Sends the activity report for this harness's session, best effort under the network
-/// budget: every failure (no session, no token, server down or older) is dropped silently.
+/// Sends `body` to `POST /v1/<path>` (the activity report, or the push report) for this
+/// harness's session, best effort under the network budget: every failure (no session, no
+/// token, server down or older) is dropped silently. `true` when the server took it.
 /// A Codex report goes to the session its thread is bound to (`codex_activity_session`)
 /// and is dropped while the thread is bound to none.
 async fn report_activity(
@@ -986,27 +997,186 @@ async fn report_activity(
     stdin: &str,
     home: Option<&Path>,
     env_token: Option<&str>,
+    path: &str,
     body: Option<Value>,
-) {
+) -> bool {
     let (Some(home), Some(mut body)) = (home, body) else {
-        return;
+        return false;
     };
     let Some((pid, info)) = find_session(home, harness) else {
-        return;
+        return false;
     };
     let session = if harness == Harness::Codex {
         match codex_activity_session(stdin, home, pid) {
             Some(s) => s,
-            None => return,
+            None => return false,
         }
     } else {
         info.session_id
     };
     let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
-        return;
+        return false;
     };
     body["session_id"] = json!(session);
-    let _ = budget(post_json(&client, &info, &token, "activity", &body)).await;
+    // A server without the path (404) counts as sent: it would never take it.
+    matches!(
+        budget(post_json(&client, &info, &token, path, &body)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// At most this many worktrees are watched after pushes; the oldest is dropped.
+const PUSH_WATCH_MAX: usize = 16;
+
+/// One watched worktree (a line of `clean_push_path`, tab-separated): the push last
+/// reported from it, whether that push left it clean, and whether the server took it.
+#[derive(Debug, Clone, PartialEq)]
+struct Watched {
+    path: String,
+    branch: String,
+    head: String,
+    clean: bool,
+    sent: bool,
+}
+
+impl Watched {
+    fn of(body: &Value, sent: bool) -> Option<Self> {
+        let text = |k: &str| body[k].as_str().map(str::to_string);
+        Some(Self {
+            path: text("path")?,
+            branch: text("branch")?,
+            head: text("head")?,
+            clean: body["unpushed"] == json!(false),
+            sent,
+        })
+    }
+
+    fn body(&self) -> Value {
+        json!({"path": self.path, "branch": self.branch, "head": self.head,
+               "unpushed": !self.clean})
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let mut f = line.split('\t');
+        let (path, branch, head) = (f.next()?, f.next()?, f.next()?);
+        Some(Self {
+            path: path.into(),
+            branch: branch.into(),
+            head: head.into(),
+            clean: f.next()? == "1",
+            sent: f.next()? == "1",
+        })
+    }
+
+    fn line(&self) -> String {
+        let flag = |b: bool| if b { "1" } else { "0" };
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            self.path,
+            self.branch,
+            self.head,
+            flag(self.clean),
+            flag(self.sent)
+        )
+    }
+}
+
+fn save_watched(marker: &Path, watched: &[Watched]) {
+    let _ = if watched.is_empty() {
+        std::fs::remove_file(marker)
+    } else {
+        std::fs::write(
+            marker,
+            watched.iter().map(Watched::line).collect::<String>(),
+        )
+    };
+}
+
+/// The push report (`push`), best effort. A shell call that ran `git push` reports what the
+/// push left, and its worktree is watched (`clean_push_path`). Each later work tool call
+/// re-reads every watched worktree: one unchanged (same branch, clean, same head) stays
+/// watched, its report sent again if it had failed; any other state (an edit, a commit,
+/// another branch or head, git unable to read it) reports the watched push as unpushed. A
+/// worktree stops being watched once the server took a report of unpushed work. So a clean push never outlives the work that
+/// follows it. The fresh push goes first, and the watch list is saved after each change.
+async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_token: Option<&str>) {
+    let Some(home_dir) = home else { return };
+    let Some((pid, _)) = find_session(home_dir, harness) else {
+        return;
+    };
+    let marker = session_file::clean_push_path(&session_file::path(home_dir, pid));
+    let mut watched: Vec<Watched> = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(Watched::parse)
+        .collect();
+    let send = |body: Value| report_activity(harness, stdin, home, env_token, "push", Some(body));
+    let mut fresh_path = None;
+    match push::push_dir(stdin) {
+        Some(dir) => {
+            let Some(body) = push::body(&dir).await else {
+                return;
+            };
+            let Some(mut w) = Watched::of(&body, false) else {
+                return;
+            };
+            // Saved as unsent first, so a report cut off by the budget is retried.
+            watched.retain(|e| e.path != w.path);
+            fresh_path = Some(w.path.clone());
+            watched.push(w.clone());
+            if watched.len() > PUSH_WATCH_MAX {
+                watched.drain(..watched.len() - PUSH_WATCH_MAX);
+            }
+            save_watched(&marker, &watched);
+            w.sent = send(body).await;
+            watched.retain(|e| e.path != w.path);
+            // Unpushed work that reached the server needs no watching.
+            if w.clean || !w.sent {
+                watched.push(w);
+            }
+            save_watched(&marker, &watched);
+        }
+        None => {
+            let input: ToolInput = serde_json::from_str(stdin).unwrap_or_default();
+            if !input
+                .tool_name
+                .is_some_and(|t| WORK_TOOLS.contains(&t.as_str()))
+            {
+                return;
+            }
+        }
+    }
+    for i in (0..watched.len()).rev() {
+        let e = watched[i].clone();
+        if fresh_path.as_deref() == Some(e.path.as_str()) {
+            continue;
+        }
+        let unchanged = push::body(Path::new(&e.path))
+            .await
+            .and_then(|b| Watched::of(&b, false))
+            .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
+        if e.clean && unchanged {
+            if !e.sent && send(e.body()).await {
+                watched[i].sent = true;
+                save_watched(&marker, &watched);
+            }
+            continue;
+        }
+        // Anything else (an edit, a commit, another branch or head, unreadable): the
+        // watched push no longer holds all the work. Never reported as a new push: only a
+        // push the session ran is one.
+        let gone = Watched {
+            clean: false,
+            sent: false,
+            ..e
+        };
+        if send(gone.body()).await {
+            watched.remove(i);
+        } else {
+            watched[i] = gone;
+        }
+        save_watched(&marker, &watched);
+    }
 }
 
 /// Copies Claude Code's inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, and the token when

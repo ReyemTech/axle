@@ -97,6 +97,33 @@ The rules agents get at session start say the same: report the PR at once with
 `task_update`, put the short id in the branch name, and after `task_complete` consider the
 task handed over.
 
+### The last push
+
+After a shell call that runs `git push` (also `cd <dir> && git push` and `git -C <dir>
+push`), the `post-tool-use` hook reads the pushed folder and reports, with
+[`POST /v1/push`](http-api.md#post-v1push):
+
+- the worktree root and the checked-out branch;
+- the head its remote-tracking ref holds after the push (the branch's upstream when it is
+  the same-named branch, else `origin/<branch>`);
+- whether anything was left unpushed: commits ahead of that ref, or a dirty tree
+  (untracked files included).
+
+Axle records it on each task the session holds (planning, claimed, blocked, review or
+delivering) whose workspace is that worktree on that branch, or that has a linked PR with
+that head branch and no workspace on the same branch in another worktree; the push replaces
+the task's previous one. After a push that left nothing unpushed, the hook re-reads that
+worktree on each later edit or shell call. Once it finds anything else (an edit, a commit,
+another branch or head, a worktree git cannot read) it reports that push as unpushed, so a
+clean push never outlives the work that follows it. A report that does not reach the
+server is sent again on a later call.
+
+A PR is **handoff-ready** when its task is claimed or delivering, the PR is open, and the
+task's current owner session last pushed the PR's head branch at the PR's head with nothing
+left unpushed: everything needed to fix the PR is on the branch. Anything unknown counts as
+not ready. The hook is fail-open: outside git, on a detached head, or with no
+remote-tracking ref it sends nothing.
+
 ## What happens at `task_complete`
 
 | Project stages | Task has a linked PR | Result |

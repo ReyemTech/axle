@@ -5105,3 +5105,215 @@ fn one_shot_codex_hooks_stay_silent() {
         "{o:?}"
     );
 }
+
+/// Runs `git` in `dir` with a fixed identity, panicking on failure.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let task = l.hold("ship it").await;
+    let work = home.0.join("work");
+    let remote = home.0.join("remote.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&home.0, &["init", "--bare", remote.to_str().unwrap()]);
+    git(&work, &["init"]);
+    git(&work, &["checkout", "-b", "feat/a"]);
+    git(&work, &["commit", "--allow-empty", "-m", "one"]);
+    git(
+        &work,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&work, &["push", "-q", "origin", "feat/a"]);
+    let me = axle::service::identity::IdentityService::load(&*l.state.store, l.session)
+        .await
+        .unwrap()
+        .unwrap();
+    let ws =
+        axle::service::tasks::WorkspaceInput::new(work.to_str().unwrap(), Some("feat/a")).unwrap();
+    l.state.tasks.set_workspace(&me, task, &ws).await.unwrap();
+
+    let run = |command: &'static str| {
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let stdin = json!({
+            "session_id": "s1",
+            "cwd": home.0,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {},
+        })
+        .to_string();
+        tokio::task::spawn_blocking(move || hook(&h, "post-tool-use", &stdin, Some(&t)))
+    };
+    let head = |dir: &Path| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // Not a push: nothing recorded.
+    let o = run("cd work && git status").await.unwrap();
+    assert_eq!(o.code, 0);
+    assert_eq!(l.state.store.task_push(task).await.unwrap(), None);
+
+    // Pushed without `-u`: `origin/feat/a` is the ref; nothing left behind.
+    let o = run("cd work && git push origin feat/a").await.unwrap();
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let p = l
+        .state
+        .store
+        .task_push(task)
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(
+        (p.branch.as_str(), p.head.clone(), p.unpushed),
+        ("feat/a", head(&work), false)
+    );
+
+    // After that clean push, a work tool call that changed nothing keeps it clean; the
+    // first one after an edit reports the work left unpushed.
+    run("cargo test").await.unwrap();
+    assert!(
+        !l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    std::fs::write(work.join("edit.txt"), "x").unwrap();
+    run("cargo test").await.unwrap();
+    let p = l.state.store.task_push(task).await.unwrap().unwrap();
+    assert_eq!((p.head.clone(), p.unpushed), (head(&work), true));
+    std::fs::remove_file(work.join("edit.txt")).unwrap();
+
+    // Two worktrees pushed clean are each watched: an edit in one reports only that one.
+    let task2 = l.hold("ship the other").await;
+    let work2 = home.0.join("work2");
+    git(
+        &home.0,
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            work2.to_str().unwrap(),
+        ],
+    );
+    git(&work2, &["checkout", "-q", "-b", "feat/b", "origin/feat/a"]);
+    git(&work2, &["push", "-q", "-u", "origin", "feat/b"]);
+    let ws2 =
+        axle::service::tasks::WorkspaceInput::new(work2.to_str().unwrap(), Some("feat/b")).unwrap();
+    l.state.tasks.set_workspace(&me, task2, &ws2).await.unwrap();
+    run("git -C work2 push").await.unwrap();
+    run("cd work && git push").await.unwrap();
+    assert!(
+        !l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    assert!(
+        !l.state
+            .store
+            .task_push(task2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    std::fs::write(work2.join("edit.txt"), "x").unwrap();
+    run("cargo test").await.unwrap();
+    assert!(
+        !l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    assert!(
+        l.state
+            .store
+            .task_push(task2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    std::fs::write(work.join("edit.txt"), "x").unwrap();
+    run("cargo test").await.unwrap();
+    assert!(
+        l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    std::fs::remove_file(work.join("edit.txt")).unwrap();
+
+    // A watched worktree moved to another branch: the push it watched is no longer whole.
+    run("cd work && git push").await.unwrap();
+    assert!(
+        !l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    git(&work, &["checkout", "-q", "-b", "elsewhere"]);
+    run("cargo test").await.unwrap();
+    let p = l.state.store.task_push(task).await.unwrap().unwrap();
+    assert_eq!((p.branch.as_str(), p.unpushed), ("feat/a", true));
+    git(&work, &["checkout", "-q", "feat/a"]);
+
+    // A commit the push did not carry, and a dirty tree: unpushed.
+    let pushed = head(&work);
+    git(&work, &["commit", "--allow-empty", "-m", "two"]);
+    let o = run("git -C work push").await.unwrap();
+    assert_eq!(o.code, 0);
+    let p = l.state.store.task_push(task).await.unwrap().unwrap();
+    assert_eq!((p.head.clone(), p.unpushed), (pushed, true));
+
+    git(&work, &["push", "-q", "-u", "origin", "feat/a"]);
+    std::fs::write(work.join("new.txt"), "x").unwrap();
+    run("cd work && git push").await.unwrap();
+    let p = l.state.store.task_push(task).await.unwrap().unwrap();
+    assert_eq!((p.head.clone(), p.unpushed), (head(&work), true));
+});

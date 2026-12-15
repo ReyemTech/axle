@@ -826,6 +826,23 @@ heartbeat. `204` with no body; a path that is not absolute is `400`.
 change appends a `workspace` event to the task's history. A workspace set explicitly with
 `task_update` is kept while the task's owner is the same and the reported path differs.
 
+## `POST /v1/push`
+
+A `git push` the session's `post-tool-use` hook saw ([the last push](delivery.md#the-last-push)),
+recorded on the tasks the session holds in that worktree on that branch. `204` with no
+body; a `path` that is not absolute, a branch that is not a git branch name, or a head that
+is not a full hex commit id, is `400`.
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "path": "/Users/me/code/web-app",
+  "branch": "feat/rotate-keys",
+  "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+  "unpushed": false
+}
+```
+
 ## `POST /v1/resume`
 
 Used by the `session-start` hook after a compaction, `/clear` or resume. Records

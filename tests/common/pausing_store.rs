@@ -1799,6 +1799,16 @@ impl Store for PausingStore {
         self.inner.task_workspace(task).await
     }
 
+    async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
+        self.before("record_push").await;
+        self.inner.record_push(w).await
+    }
+
+    async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
+        self.before("task_push").await;
+        self.inner.task_push(task).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.before("declare_paths").await;
         self.inner.declare_paths(d).await
