@@ -43,7 +43,8 @@ pub type KnownHeads = HashMap<i64, KnownHead>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoObservation {
     pub snapshots: Vec<PrSnapshot>,
-    /// The forge had more than the adapter read.
+    /// The forge had more than the adapter read: the pass stopped at its page cap, or went
+    /// on from where an earlier pass stopped instead of starting at the top.
     pub truncated: bool,
     /// The pass stopped part-way on this error; `snapshots` are the change requests it
     /// finished before it. The engine stores them, then retries the item.

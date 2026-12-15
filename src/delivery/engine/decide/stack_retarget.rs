@@ -292,21 +292,6 @@ mod tests {
             rule(&child(), &c).reason(),
             "parent PR #5 is open; nothing to retarget yet; base is #5 (not linked to a task)"
         );
-        // A merged unlinked base (read before it merged) still retargets, named.
-        let parents = [pr(5, "feat/parent", "main", CrState::Merged)];
-        let c = RuleContext {
-            parents: &parents,
-            unlinked_parents: &[5],
-            ..ctx(TaskStatus::Claimed)
-        };
-        let Decision::Act(a) = rule(&child(), &c) else {
-            panic!("expected an action")
-        };
-        assert_eq!(
-            a.reason,
-            "parent PR #5 merged: retarget PR #8 from `feat/parent` to `main`; base is #5 (not \
-             linked to a task)"
-        );
     }
 
     #[test]

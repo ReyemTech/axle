@@ -1302,8 +1302,9 @@ PR whose base is the head branch of an open linked PR, and so on down to the def
 When no linked PR has that head branch (or only a merged or closed one the child does not
 record as its parent, on a reused branch), the open PR whose head it is counts as the parent
 even though no task links it (a repository pass stores every open PR it reads, linked or not).
-Its snapshot must still be current: one the newest complete repository read did not refresh
-left the open list, and is no parent. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
+Its snapshot must still be current: one the newest complete repository read (one that
+succeeded and listed every open PR from the top, not cut at the page cap or resumed from
+where an earlier pass stopped) did not refresh left the open list, and is no parent. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
 end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
 under the child PR's task, since the parent has none.
 The engine reads which stack each PR is in once per pass and acts only on what it has read:

@@ -484,7 +484,7 @@ It has two tabs:
   - **Repos**: each repo the engine reads or has read, with its last observe (when, **ok**
     or **failed**, how long it took, PRs read), the snapshots stored (open of total) and a
     note: **truncated** (more open PRs than one pass reads; later passes rotate through
-    them), the failure class, **never** (waiting for the first reconcile) or **not read**
+    them; a pass that went on from where a failed or capped one stopped shows it too), the failure class, **never** (waiting for the first reconcile) or **not read**
     (no delivery stages, GitHub off or another host, with rows still stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
     default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.

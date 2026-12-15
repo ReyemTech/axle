@@ -419,12 +419,13 @@ store_matrix!(
         assert_eq!(got[0].snapshot, c);
         assert_eq!(got[0].state, "open");
 
-        // A complete repo read that started after T0 refreshed #3 only: #7 left the open
-        // list. A PR-level read, or another repo's, proves nothing.
+        // A complete repo read that started after T0 refreshed #3 only (taken the moment it
+        // started): #7 left the open list. A PR-level read, or another repo's, proves
+        // nothing.
         let repo = key(0);
         let k3 = key(3);
         store
-            .upsert_pr_snapshot(&write(&k3, "x", &b, T0 + Duration::minutes(1)))
+            .upsert_pr_snapshot(&write(&k3, "x", &b, T0 + Duration::seconds(30)))
             .await
             .unwrap();
         fn read(k: &PrKey, at: OffsetDateTime) -> NewEngineObservation<'_> {
