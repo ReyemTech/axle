@@ -136,6 +136,9 @@ struct CredState {
     backoff: Option<ObserveError>,
     graphql: Option<ShareBudget>,
     rest: Option<ShareBudget>,
+    /// The credential's percent as a reserve or `set_percents` last applied it (not a view):
+    /// what `set_percents` compares a new percent against.
+    applied: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +225,7 @@ impl Lane {
         {
             return Err(err.clone());
         }
+        st.applied = percent;
         if let Some(b) = Transport::budget_mut(&mut st, api) {
             b.set_percent(percent);
             b.reserve(now)
@@ -313,6 +317,7 @@ impl Transport {
                         backoff: None,
                         graphql: self.budget_percent.map(ShareBudget::new),
                         rest: self.budget_percent.map(ShareBudget::new),
+                        applied: self.budget_percent.unwrap_or(100),
                     }),
                 })
             })
@@ -344,15 +349,10 @@ impl Transport {
                 .filter(|(_, k)| k == key)
                 .map(|(r, _)| r.as_str());
             let new = percents.for_repos(repos).percent;
-            let st = lane.state();
-            // The lower of the shares in use (a window seen) as last applied to a reserve.
-            [st.graphql.as_ref(), st.rest.as_ref()]
-                .into_iter()
-                .flatten()
-                .filter(|b| b.reset.is_some())
-                .map(|b| b.percent)
-                .min()
-                .is_some_and(|applied| new > applied)
+            let mut st = lane.state();
+            let rose = new > st.applied;
+            st.applied = new;
+            rose
         });
         *self.percents.lock().unwrap_or_else(|e| e.into_inner()) = percents;
         raised
@@ -915,7 +915,7 @@ mod tests {
         // The lane's share was last applied at 10 % (say, while it also served a repo whose
         // project set 10 %): 30 % is a rise from what it ran under.
         let key = t.budgets()[0].credential.clone();
-        t.lane(&key).state().rest.as_mut().unwrap().set_percent(10);
+        t.lane(&key).state().applied = 10;
         assert!(
             t.set_percents(BudgetPercents::uniform(30)),
             "above the applied share"
