@@ -52,7 +52,12 @@ pub fn class() -> BudgetClass {
 
 /// Runs `f` with its reads in the background class (a repository pass's secondary reads).
 pub async fn background<F: Future>(f: F) -> F::Output {
-    CLASS.scope(BudgetClass::Background, f).await
+    with_class(BudgetClass::Background, f).await
+}
+
+/// Runs `f` with its reads in `class`.
+pub async fn with_class<F: Future>(class: BudgetClass, f: F) -> F::Output {
+    CLASS.scope(class, f).await
 }
 
 /// Records that the current item read through `path` (nothing outside an item).

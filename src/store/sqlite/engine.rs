@@ -73,9 +73,10 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again. A row keeps
-        // the highest priority (and its origin) asked for until it is finished, so a leased
-        // item that fails retries at its own priority.
+        // a nudge lowers it; a leased row only records that it must run again. A queued row
+        // keeps the highest priority (and its origin) asked for. A leased row holds what was
+        // queued since its claim (the run after this one), from the first such enqueue on;
+        // a failed attempt then takes the higher of that and its own back (`WorkEnd::Retry`).
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
                  (scope_id, id, forge, host, repo_path, number, reason, priority, origin,
@@ -84,10 +85,14 @@ impl SqliteStore {
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
-                 priority = MAX(engine_work.priority, excluded.priority),
-                 origin = CASE WHEN excluded.priority >= engine_work.priority
+                 priority = CASE WHEN engine_work.state = 'leased' AND engine_work.requeue = 0
+                                 THEN excluded.priority
+                                 ELSE MAX(engine_work.priority, excluded.priority) END,
+                 origin = CASE WHEN (engine_work.state = 'leased' AND engine_work.requeue = 0)
+                                    OR excluded.priority >= engine_work.priority
                                THEN excluded.origin ELSE engine_work.origin END,
-                 origin_detail = CASE WHEN excluded.priority >= engine_work.priority
+                 origin_detail = CASE WHEN (engine_work.state = 'leased' AND engine_work.requeue = 0)
+                                           OR excluded.priority >= engine_work.priority
                                       THEN excluded.origin_detail
                                       ELSE engine_work.origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'
@@ -214,11 +219,18 @@ impl SqliteStore {
                 not_before,
                 error_class,
                 error,
+                origin,
+                origin_detail,
             } => sqlx::query(
                 "UPDATE engine_work
                     SET state = 'queued', requeue = 0, attempts = attempts + 1,
                         not_before = ?4, last_error_class = ?5, last_error = ?6,
-                        lease_token = NULL, lease_until = NULL, updated_at = ?7
+                        lease_token = NULL, lease_until = NULL, updated_at = ?7,
+                        priority = CASE WHEN requeue = 1 THEN MAX(priority, ?8) ELSE ?8 END,
+                        origin = CASE WHEN requeue = 1 AND priority > ?8 THEN origin
+                                      ELSE ?9 END,
+                        origin_detail = CASE WHEN requeue = 1 AND priority > ?8
+                                             THEN origin_detail ELSE ?10 END
                   WHERE scope_id = ?1 AND id = ?2 AND state = 'leased' AND lease_token = ?3",
             )
             .bind(in_scope)
@@ -228,6 +240,9 @@ impl SqliteStore {
             .bind(error_class)
             .bind(error)
             .bind(ts::enc(now))
+            .bind(origin.priority())
+            .bind(origin.as_str())
+            .bind(origin_detail)
             .execute(&mut *tx)
             .await?
             .rows_affected(),

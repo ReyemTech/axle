@@ -548,7 +548,16 @@ impl Observer {
                     for n in wanted {
                         let known = stored.iter().find(|s| s.key.number == n).map(known_of);
                         report.observed_one += 1;
-                        match self.forge.observe_one(&repo, n, known.as_ref()).await {
+                        // An owner's Recheck reads its linked PRs (one just merged or closed)
+                        // on the whole share; any other item's, in the background.
+                        let class = match work.origin {
+                            crate::store::WorkOrigin::Manual => {
+                                super::source::BudgetClass::Priority
+                            }
+                            _ => super::source::BudgetClass::Background,
+                        };
+                        let read = self.forge.observe_one(&repo, n, known.as_ref());
+                        match super::source::with_class(class, read).await {
                             Ok(Some(mut s)) => {
                                 report.read += 1;
                                 carry_landing(std::slice::from_mut(&mut s), &stored);
@@ -1147,6 +1156,8 @@ impl Observer {
                 not_before: *not_before,
                 error_class: class,
                 error: message,
+                origin: work.origin,
+                origin_detail: work.origin_detail.as_deref(),
             },
         };
         let log = NewEngineObservation {

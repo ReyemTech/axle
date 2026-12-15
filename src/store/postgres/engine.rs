@@ -71,9 +71,10 @@ impl PostgresStore {
     ) -> StoreResult<EngineWork> {
         let mut tx = begin(&self.db).await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again. A row keeps
-        // the highest priority (and its origin) asked for until it is finished, so a leased
-        // item that fails retries at its own priority.
+        // a nudge lowers it; a leased row only records that it must run again. A queued row
+        // keeps the highest priority (and its origin) asked for. A leased row holds what was
+        // queued since its claim (the run after this one), from the first such enqueue on;
+        // a failed attempt then takes the higher of that and its own back (`WorkEnd::Retry`).
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
                  (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,
@@ -82,10 +83,14 @@ impl PostgresStore {
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
-                 priority = GREATEST(engine_work.priority, excluded.priority),
-                 origin = CASE WHEN excluded.priority >= engine_work.priority
+                 priority = CASE WHEN engine_work.state = 'leased' AND NOT engine_work.requeue
+                                 THEN excluded.priority
+                                 ELSE GREATEST(engine_work.priority, excluded.priority) END,
+                 origin = CASE WHEN (engine_work.state = 'leased' AND NOT engine_work.requeue)
+                                    OR excluded.priority >= engine_work.priority
                                THEN excluded.origin ELSE engine_work.origin END,
-                 origin_detail = CASE WHEN excluded.priority >= engine_work.priority
+                 origin_detail = CASE WHEN (engine_work.state = 'leased' AND NOT engine_work.requeue)
+                                           OR excluded.priority >= engine_work.priority
                                       THEN excluded.origin_detail
                                       ELSE engine_work.origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'
@@ -212,11 +217,17 @@ impl PostgresStore {
                 not_before,
                 error_class,
                 error,
+                origin,
+                origin_detail,
             } => sqlx::query(
                 "UPDATE engine_work
                     SET state = 'queued', requeue = false, attempts = attempts + 1,
                         not_before = $3, last_error_class = $4, last_error = $5,
-                        lease_token = NULL, lease_until = NULL, updated_at = $6
+                        lease_token = NULL, lease_until = NULL, updated_at = $6,
+                        priority = CASE WHEN requeue THEN GREATEST(priority, $7) ELSE $7 END,
+                        origin = CASE WHEN requeue AND priority > $7 THEN origin ELSE $8 END,
+                        origin_detail = CASE WHEN requeue AND priority > $7 THEN origin_detail
+                                             ELSE $9 END
                   WHERE id = $1 AND state = 'leased' AND lease_token = $2",
             )
             .bind(id)
@@ -225,6 +236,9 @@ impl PostgresStore {
             .bind(error_class)
             .bind(error)
             .bind(now)
+            .bind(int4(origin.priority()))
+            .bind(origin.as_str())
+            .bind(origin_detail)
             .execute(&mut *tx)
             .await?
             .rows_affected(),

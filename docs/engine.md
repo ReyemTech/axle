@@ -30,7 +30,8 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   (Recheck now, a merge or auto-merge change from the UI), **rule** (a read the rules ask for,
   such as a task change or a re-read of an unlinked PR), **webhook** (with the event and
   delivery id), then **reconcile**. A queued item keeps the highest priority asked for; a
-  lower one never lowers it.
+  lower one never lowers it. What is queued while an item runs is the run after it; a run
+  that fails retries at the higher of its own priority and that.
   Unlinking a PR nudges the task's remaining current PR so its delivery state is refreshed.
 - **Snapshot.** What it read is stored as one forge-neutral snapshot per PR
   (`pr_snapshots`): state, head, CI, reviews, threads, files and, for merged PRs waiting on
@@ -198,7 +199,8 @@ at the start of each rate window, for GraphQL and REST separately. When the shar
 the lane waits for the reset (`budget_capped`), so the engine never eats the budget your
 agents' own `gh` calls use. Within the share, **background** reads stop at 75 %: reconcile
 work, and a repository pass's secondary reads whatever queued it (stacks, recent changes,
-linked PRs read one by one, landing checks, releases and deployments). The last 25 % stays
+linked PRs read one by one, except on an owner's Recheck, landing checks, releases and
+deployments). The last 25 % stays
 for webhook, rule and manual work, so a busy reconcile never holds back a webhook or a
 **Recheck now**.
 

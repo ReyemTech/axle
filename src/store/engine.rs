@@ -139,6 +139,10 @@ pub enum WorkEnd<'a> {
         not_before: OffsetDateTime,
         error_class: &'a str,
         error: &'a str,
+        /// The failed attempt's origin and detail (as claimed): the retry keeps its
+        /// priority, or the higher one queued while it ran.
+        origin: WorkOrigin,
+        origin_detail: Option<&'a str>,
     },
 }
 
