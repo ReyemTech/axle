@@ -1535,6 +1535,8 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too), except the steps the holder of a task whose plan you approved creates under it: they are covered by that approval. An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
+| `work.share_followups` | on, off | A fix a task's PR needs (review, CI, conflict, restack) becomes a subtask any eligible agent may claim, once the PR holds all of the task's work and its owner has been away for the grace below. See [follow-ups](delivery.md#follow-ups-any-agent-can-claim). |
+| `work.followup_owner_grace` | 1 to 240, default 5 | Minutes a task's owner may be busy, quiet or offline before such a fix becomes a follow-up subtask. |
 | `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task and, after the nudges below with no progress, blocks the task on you; **pickup** also routes the next open task (highest priority first) that has sat unclaimed to an idle agent holding nothing; **chain** also hands an agent the next task as soon as it finishes one. See [autonomy](concepts.md#autonomy). |
 | `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task; the gap between nudges doubles from it. |
 | `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) before Axle stops and the task goes to Needs you. |
@@ -1556,7 +1558,8 @@ The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `delivery.retarget_stacked`, `delivery.register_stacks`, `delivery.write_credential`,
 `delivery.engine_rules`, the `delivery.auto_merge*` keys,
 `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
+`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`,
+`work.share_followups`, `work.followup_owner_grace`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,
 `needs_you.conflict_after_hours` and
 `handoff.*` keys work now

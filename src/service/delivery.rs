@@ -7,6 +7,7 @@ pub mod auto_complete;
 pub mod auto_merge;
 pub mod conflict;
 pub mod engine_effects;
+pub mod followup;
 pub mod github;
 pub mod hooks;
 pub mod landing;

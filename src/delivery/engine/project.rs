@@ -46,6 +46,8 @@ pub struct Projector {
     events: Option<EventBus>,
     /// Answers whether a force-pushed parent's new head contains its old one.
     forge: Option<Arc<dyn Forge>>,
+    /// Opens and closes PR follow-up subtasks (`service::delivery::followup`); none without.
+    tasks: Option<Arc<crate::service::tasks::TaskService>>,
 }
 
 /// `owner/name` the way Axle's PR rows hold it (lowercased by `RepoRef`).
@@ -229,6 +231,25 @@ impl Projector {
             handle: None,
             events: None,
             forge: None,
+            tasks: None,
+        }
+    }
+
+    /// Opens and closes PR follow-up subtasks with `tasks`.
+    pub fn with_tasks(mut self, tasks: Arc<crate::service::tasks::TaskService>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    /// The PR follow-ups after a projection (`DeliveryService::settle_followups`); a failure
+    /// is logged, never the projection's.
+    async fn settle_followups(&self, task: &Task, pr: Option<&TaskPr>, snap: &PrSnapshot) {
+        let Some(tasks) = &self.tasks else { return };
+        if let Err(e) = self.delivery.settle_followups(tasks, task, pr, snap).await {
+            eprintln!(
+                "axl: PR follow-ups of {}#{}: {e}",
+                snap.repo.path, snap.change.number
+            );
         }
     }
 
@@ -464,6 +485,31 @@ impl Projector {
                     new_head,
                 )
                 .await?;
+            if let Some(tasks) = &self.tasks {
+                // The owner's restack note holds the exact commands for the whole chain.
+                let facts = crate::mcp::defuse(&format!(
+                    "Parent PR #{number} (`{}`) was force-pushed to `{}`. Run the commands in \
+                     the \"Restack PR #{child_number}\" note in the task's thread.",
+                    parent_ref.replace('`', ""),
+                    &new_head[..new_head.len().min(7)]
+                ));
+                if let Err(e) = self
+                    .delivery
+                    .share_restack(
+                        tasks,
+                        &child.task,
+                        &child.pr,
+                        &snap.repo.key(child_number),
+                        &facts,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "axl: restack follow-up of {}#{child_number}: {e}",
+                        snap.repo.path
+                    );
+                }
+            }
             if !self
                 .delivery
                 .wake_restack_owner(&child.task, new_head)
@@ -722,6 +768,7 @@ impl Projector {
             return Ok(None);
         };
         if snap.change.state != CrState::Open {
+            self.settle_followups(&task, None, snap).await;
             return Ok(Some(task));
         }
         let Some(pr) = self.row(&task, &row.repo, row.number).await? else {
@@ -784,6 +831,7 @@ impl Projector {
                 .record_reviews(&task, &pr, review_facts(snap, reviewer))
                 .await?;
         }
+        self.settle_followups(&task, Some(&pr), snap).await;
         Ok(Some(task))
     }
 

@@ -544,7 +544,10 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
             (
-                "work.stall_minutes" | "work.autonomy_idle_minutes" | "review.first_round_wait",
+                "work.stall_minutes"
+                | "work.autonomy_idle_minutes"
+                | "work.followup_owner_grace"
+                | "review.first_round_wait",
                 Some(n),
             ) => {
                 format!("{n} minutes")

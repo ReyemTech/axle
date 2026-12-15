@@ -125,6 +125,7 @@ impl Engine {
         .with_forge(forge.clone());
         let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
             .with_forge(forge.clone())
+            .with_tasks(state.tasks.clone())
             .with_handle(handle.clone())
             .with_events(state.bus.clone());
         let observer = Observer::new(

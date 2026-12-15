@@ -132,6 +132,38 @@ left unpushed: everything needed to fix the PR is on the branch. Anything unknow
 not ready. The hook is fail-open: outside git, on a detached head, or with no
 remote-tracking ref it sends nothing.
 
+### Follow-ups any agent can claim
+
+Review feedback, failing CI, a conflict and a restack on a PR are noted in its task's thread
+and wake the owner, as before. When the owner is not there to act, the fix can go to another
+agent: on each observation of a **handoff-ready** PR whose owner session has been busy (since
+its turn started), quiet (no turn reports and no tool call) or offline (no heartbeat) for
+[`work.followup_owner_grace`](configuration.md#pr-follow-ups) (5 minutes by default), Axle
+opens a subtask of the task for each fix it needs:
+
+| The PR | Subtask |
+|---|---|
+| has open review feedback (as the review note counts it; a re-raised thread does not count) | **Fix review on PR #N** |
+| fails CI (not while the failure is held as "main is red") | **Fix CI on PR #N** |
+| conflicts with its base (task claimed or delivering) | **Resolve conflicts on PR #N** |
+| gets a restack note (its stacked parent was force-pushed) | **Restack PR #N** |
+
+The subtask holds the findings, the branch, a worktree command (`git worktree add --detach …
+origin/<branch>`) and the push rules: push to the same branch, fast-forward only or
+`--force-with-lease` after a rebase, open no new PR, reply on and resolve the threads it fixes.
+It needs no plan, keeps the task's host and harness eligibility, and is announced with the
+[new-task wake](concepts.md#new-tasks): the first eligible agent to claim it wins, and the
+owner may claim it too. The owner keeps the task, its PR and its history. An idle owner gets
+no subtask, only the wake; a PR that is not handoff-ready (unpushed work, a head the owner did
+not push) gets none either.
+
+At most one follow-up per PR and kind is open at a time (recorded as an engine mark on the PR,
+one winner per race). The engine completes it once the PR is clean again for its kind (no open
+feedback, CI passing, no conflict, or for a restack a new head that does not conflict), marks
+every open one done when the PR merges, and cancels them when it closes unmerged. A subtask
+someone closes by hand stays closed. A restack follow-up is opened only when the restack note
+is raised, not on later observations.
+
 ## What happens at `task_complete`
 
 | Project stages | Task has a linked PR | Result |
