@@ -801,7 +801,10 @@ pub async fn recheck(
         (Some(_), None) => "This task has no GitHub pull request to recheck.",
         (Some(_), Some(repo)) => {
             let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-            state.bus.nudge_engine(&host, &repo).await?;
+            state
+                .bus
+                .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+                .await?;
             return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
         }
     };
@@ -841,7 +844,10 @@ pub async fn merge_pr(
             ) {
                 let host =
                     crate::delivery::engine::github::github_host(&state.config.github.api_url);
-                state.bus.nudge_engine(&host, &repo).await?;
+                state
+                    .bus
+                    .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+                    .await?;
             }
             let notice = match outcome {
                 crate::service::delivery::merge::MergeOutcome::Merged(_) => "?merged=1",

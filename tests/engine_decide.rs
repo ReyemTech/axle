@@ -76,6 +76,7 @@ store_matrix!(executor_records_each_decision_once, |store: Arc<
         credential: Some("env:AXL_GITHUB_MERGE_TOKEN"),
         decisions: &ds,
         snapshot_taken_at: None,
+        source: None,
     };
     for i in 0..3 {
         let rows = ex
@@ -155,6 +156,7 @@ store_matrix!(
             credential: None,
             decisions: &ds,
             snapshot_taken_at: None,
+            source: None,
         };
         Executor::shadow(store.clone())
             .record(&decisions, T0)
@@ -200,6 +202,7 @@ store_matrix!(
                 credential: None,
                 detail: &detail,
                 now: T0,
+                source: None,
             })
             .await
             .unwrap();
@@ -213,6 +216,7 @@ store_matrix!(
                     credential: None,
                     decisions: &ds,
                     snapshot_taken_at: None,
+                    source: None,
                 },
                 T0,
             )
@@ -524,6 +528,7 @@ store_matrix!(pass_compares_only_this_tasks_decisions, |store: Arc<
             credential: None,
             detail: &detail,
             now: T0 - Duration::hours(1),
+            source: None,
         })
         .await
         .unwrap();
@@ -1454,6 +1459,7 @@ async fn repo_read(store: &Arc<dyn Store>, at: OffsetDateTime, ok: bool, truncat
             prs_read: 1,
             written: 1,
             truncated,
+            source: &axle::store::Source::new(axle::store::WorkOrigin::Reconcile, None),
         })
         .await
         .unwrap();

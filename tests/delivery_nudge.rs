@@ -288,6 +288,8 @@ store_matrix!(
                 reason: WorkReason::Reconcile,
                 not_before: T0,
                 now: T0,
+                origin: axle::store::WorkOrigin::Reconcile,
+                origin_detail: None,
             })
             .await
             .unwrap();

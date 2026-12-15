@@ -341,7 +341,11 @@ async fn apply_in_scope(
                         break 'decide (WebhookOutcome::Ignored, 0);
                     }
                 }
-                let r = enqueue_hints(&*t.store, repo, hints, now).await?;
+                let detail = match delivery_id {
+                    Some(id) => format!("{} delivery {id}", delivery.event),
+                    None => delivery.event.clone(),
+                };
+                let r = enqueue_hints(&*t.store, repo, hints, Some(&detail), now).await?;
                 if !r.tracked {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }

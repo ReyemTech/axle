@@ -14,7 +14,7 @@ use crate::store::{
 };
 use crate::store::{
     ENGINE_WORK_LIST_MAX, EngineObservation, NewEngineObservation, ObservationTally,
-    RepoSnapshotCount, cut_observation_error,
+    RepoSnapshotCount, Source, cut_observation_error,
 };
 
 use super::SqliteStore;
@@ -22,9 +22,20 @@ use super::common::{opt_uuid, parse_text, ts, uuid_of};
 
 macro_rules! work_cols {
     () => {
-        "id, forge, host, repo_path, number, reason, state, not_before, lease_token, \
-         lease_until, attempts, requeue, last_error, last_error_class, created_at, updated_at"
+        "id, forge, host, repo_path, number, reason, priority, origin, origin_detail, state, \
+         not_before, lease_token, lease_until, attempts, requeue, last_error, last_error_class, \
+         created_at, updated_at"
     };
+}
+
+/// The `origin`, `origin_detail` and `reads` columns of an observation or action row.
+fn source_from(r: &SqliteRow) -> StoreResult<Option<Source>> {
+    Source::from_columns(
+        r.try_get("origin")?,
+        r.try_get("origin_detail")?,
+        r.try_get("reads")?,
+    )
+    .map_err(StoreError::Corrupt)
 }
 
 fn work_from(r: &SqliteRow) -> StoreResult<EngineWork> {
@@ -38,6 +49,9 @@ fn work_from(r: &SqliteRow) -> StoreResult<EngineWork> {
             number: r.try_get("number")?,
         },
         reason: parse_text(r.try_get("reason")?)?,
+        priority: r.try_get("priority")?,
+        origin: parse_text(r.try_get("origin")?)?,
+        origin_detail: r.try_get("origin_detail")?,
         state: parse_text(r.try_get("state")?)?,
         not_before: ts::dec(r.try_get("not_before")?)?,
         lease_token: opt_uuid(r, "lease_token")?,
@@ -59,15 +73,28 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again.
+        // a nudge lowers it; a leased row only records that it must run again. A queued row
+        // keeps the highest priority (and its origin) asked for; the first enqueue while
+        // leased sets the run after this one's, as the running claim already holds its own.
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
-                 (scope_id, id, forge, host, repo_path, number, reason, state, not_before,
-                  attempts, requeue, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8, 0, 0, ?9, ?9)
+                 (scope_id, id, forge, host, repo_path, number, reason, priority, origin,
+                  origin_detail, state, not_before, attempts, requeue, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?11, ?12, 'queued', ?8, 0, 0, ?9, ?9)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
+                 priority = CASE WHEN engine_work.state = 'leased' AND engine_work.requeue = 0
+                                 THEN excluded.priority
+                                 ELSE MAX(engine_work.priority, excluded.priority) END,
+                 origin = CASE WHEN (engine_work.state = 'leased' AND engine_work.requeue = 0)
+                                    OR excluded.priority >= engine_work.priority
+                               THEN excluded.origin ELSE engine_work.origin END,
+                 origin_detail = CASE WHEN (engine_work.state = 'leased'
+                                            AND engine_work.requeue = 0)
+                                           OR excluded.priority >= engine_work.priority
+                                      THEN excluded.origin_detail
+                                      ELSE engine_work.origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'
                                    THEN MIN(engine_work.not_before, excluded.not_before)
                                    ELSE engine_work.not_before END,
@@ -87,6 +114,9 @@ impl SqliteStore {
         .bind(w.reason.as_str())
         .bind(ts::enc(w.not_before))
         .bind(ts::enc(w.now))
+        .bind(w.origin.priority())
+        .bind(w.origin.as_str())
+        .bind(w.origin_detail)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -100,8 +130,9 @@ impl SqliteStore {
     ) -> StoreResult<Option<EngineWork>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        // One guarded statement: the subquery picks the due row with the smallest
-        // `not_before`, and the outer `WHERE` re-checks it on the row it updates.
+        // One guarded statement: the subquery picks the due row with the highest priority,
+        // then the smallest `not_before`, and the outer `WHERE` re-checks it on the row it
+        // updates.
         let row = sqlx::query(concat!(
             "UPDATE engine_work
                 SET state = 'leased', lease_token = ?2, lease_until = ?3, updated_at = ?4
@@ -113,7 +144,7 @@ impl SqliteStore {
                      WHERE e.scope_id = ?1
                        AND ((e.state = 'queued' AND e.not_before <= ?4)
                             OR (e.state = 'leased' AND e.lease_until < ?4))
-                     ORDER BY e.not_before, e.id
+                     ORDER BY e.priority DESC, e.not_before, e.id
                      LIMIT 1)
              RETURNING ",
             work_cols!()
@@ -555,7 +586,7 @@ macro_rules! action_cols {
     () => {
         "id, forge, host, repo_path, number, head_sha, rule, task_id, decision, action_kind, \
          idempotency_key, reason, mode, outcome, error_class, credential, detail, \
-         first_seen_at, last_seen_at, seen_count, finished_at"
+         first_seen_at, last_seen_at, seen_count, finished_at, origin, origin_detail, reads"
     };
 }
 
@@ -598,6 +629,7 @@ fn action_from(r: &SqliteRow) -> StoreResult<EngineAction> {
         last_seen_at: ts::dec(r.try_get("last_seen_at")?)?,
         seen_count: r.try_get("seen_count")?,
         finished_at: opt_ts(r, "finished_at")?,
+        source: source_from(r)?,
     })
 }
 
@@ -640,7 +672,10 @@ impl SqliteStore {
         // The write lock is held, so the newest-row check and the change see one state.
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
-                SET last_seen_at = ?14, seen_count = seen_count + 1
+                SET last_seen_at = ?14, seen_count = seen_count + 1,
+                    origin = COALESCE(?18, origin),
+                    origin_detail = CASE WHEN ?18 IS NULL THEN origin_detail ELSE ?19 END,
+                    reads = CASE WHEN ?18 IS NULL THEN reads ELSE ?20 END
               WHERE scope_id = ?1 AND id = (
                     SELECT e.id FROM engine_actions e
                      WHERE e.scope_id = ?1 AND e.forge = ?2 AND e.host = ?3
@@ -670,6 +705,9 @@ impl SqliteStore {
         .bind(w.error_class)
         .bind(w.credential)
         .bind(w.task_id.map(|t| t.to_string()))
+        .bind(w.source.map(|s| s.origin.as_str()))
+        .bind(w.source.and_then(|s| s.detail.as_deref()))
+        .bind(w.source.map(Source::reads_text))
         .fetch_optional(&mut *tx)
         .await?;
         let row = match bumped {
@@ -681,9 +719,9 @@ impl SqliteStore {
                          (scope_id, id, forge, host, repo_path, number, head_sha, rule, task_id,
                           decision, action_kind, idempotency_key, reason, mode, outcome,
                           error_class, credential, detail, first_seen_at, last_seen_at,
-                          seen_count, finished_at)
+                          seen_count, finished_at, origin, origin_detail, reads)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                             ?16, ?17, ?18, ?19, ?19, 1, ?20)
+                             ?16, ?17, ?18, ?19, ?19, 1, ?20, ?21, ?22, ?23)
                      RETURNING ",
                     action_cols!()
                 ))
@@ -707,6 +745,9 @@ impl SqliteStore {
                 .bind(w.detail.to_string())
                 .bind(ts::enc(w.now))
                 .bind(finished)
+                .bind(w.source.map(|s| s.origin.as_str()))
+                .bind(w.source.and_then(|s| s.detail.as_deref()))
+                .bind(w.source.map(Source::reads_text))
                 .fetch_one(&mut *tx)
                 .await?
             }
@@ -742,6 +783,8 @@ impl SqliteStore {
                 AND (?4 IS NULL OR head_sha = ?4) AND (?5 IS NULL OR rule = ?5)
                 AND (?6 IS NULL OR outcome = ?6) AND (?7 IS NULL OR credential = ?7)
                 AND (?8 IS NULL OR task_id = ?8)
+                AND (?11 IS NULL OR origin = ?11
+                     OR (',' || COALESCE(reads, '') || ',') LIKE ('%,' || ?11 || ',%'))
                 AND (?9 OR NOT (decision = 'skip' AND
                      (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
                       reason LIKE 'PR was closed without merging%')))
@@ -758,6 +801,7 @@ impl SqliteStore {
         .bind(f.task_id.map(|t| t.to_string()))
         .bind(f.include_terminal_skips)
         .bind(f.row_limit())
+        .bind(f.source.as_deref())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(action_from).collect()
@@ -1185,8 +1229,9 @@ fn observation_insert<'q>(
         "INSERT INTO engine_observations
              (scope_id, id, forge, host, repo_path, number, reason, attempt, started_at,
               finished_at, duration_ms, outcome, error_class, error, prs_read, written,
-              truncated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+              truncated, origin, origin_detail, reads)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19, ?20)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(in_scope)
@@ -1206,12 +1251,16 @@ fn observation_insert<'q>(
     .bind(o.prs_read)
     .bind(o.written)
     .bind(i64::from(o.truncated))
+    .bind(o.source.origin.as_str())
+    .bind(o.source.detail.as_deref())
+    .bind(o.source.reads_text())
 }
 
 macro_rules! observation_cols {
     () => {
         "id, forge, host, repo_path, number, reason, attempt, started_at, finished_at, \
-         duration_ms, outcome, error_class, error, prs_read, written, truncated"
+         duration_ms, outcome, error_class, error, prs_read, written, truncated, origin, \
+         origin_detail, reads"
     };
 }
 
@@ -1230,6 +1279,7 @@ fn observation_from(r: &SqliteRow) -> StoreResult<EngineObservation> {
         prs_read: r.try_get("prs_read")?,
         written: r.try_get("written")?,
         truncated: r.try_get::<i64, _>("truncated")? != 0,
+        source: source_from(r)?,
     })
 }
 
@@ -1273,21 +1323,22 @@ impl SqliteStore {
         since: OffsetDateTime,
     ) -> StoreResult<Vec<ObservationTally>> {
         let in_scope = self.db.scope();
-        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT outcome, error_class, COUNT(*) AS n FROM engine_observations
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT outcome, error_class, origin, COUNT(*) AS n FROM engine_observations
               WHERE scope_id = ?1 AND finished_at >= ?2
-              GROUP BY outcome, error_class
-              ORDER BY n DESC, outcome, COALESCE(error_class, '')",
+              GROUP BY outcome, error_class, origin
+              ORDER BY n DESC, outcome, COALESCE(error_class, ''), COALESCE(origin, '')",
         )
         .bind(in_scope)
         .bind(ts::enc(since))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()
-            .map(|(outcome, error_class, count)| {
+            .map(|(outcome, error_class, origin, count)| {
                 Ok(ObservationTally {
                     outcome: parse_text(&outcome)?,
                     error_class,
+                    origin: origin.as_deref().map(parse_text).transpose()?,
                     count,
                 })
             })
@@ -1300,8 +1351,8 @@ impl SqliteStore {
             "SELECT ",
             work_cols!(),
             " FROM engine_work WHERE scope_id = ?1
-              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, not_before, repo_path,
-                       number, id
+              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, priority DESC, not_before,
+                       repo_path, number, id
               LIMIT ?2"
         ))
         .bind(in_scope)

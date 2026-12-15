@@ -373,8 +373,12 @@ impl Observer {
 
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
         let key = snap.key();
-        let value =
+        let mut value =
             serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
+        // Where its data came from, for the decisions made from it.
+        if let (Some(src), Some(o)) = (super::source::current(), value.as_object_mut()) {
+            o.insert("source".into(), src.to_json());
+        }
         // Every merged PR seen, tracked or not, is recorded as a merge. A failed record
         // fails the write before the snapshot is stored, so the retry records it again.
         super::merges::record(&*self.store, snap)
@@ -477,7 +481,9 @@ impl Observer {
                 snaps = obs.snapshots;
                 // One stack list read per repository pass covers its open PRs and the
                 // linked ones read below (the list holds merged stacks too).
-                let stacks = self.read_stacks(&repo).await;
+                // Secondary reads (stacks, recent changes, linked one-by-one reads, landing,
+                // releases and deployments) are background: they stop at the reserve.
+                let stacks = super::source::background(self.read_stacks(&repo)).await;
                 let stacks_at = self.clock.now();
                 if let Some(list) = &stacks {
                     apply_stacks(&mut snaps, list, stacks_at);
@@ -496,7 +502,7 @@ impl Observer {
                 // What is stored is projected whether the rest of the item succeeds or
                 // fails (a linked read, a store error after the upserts): the retry finds
                 // these heads already stored and would not project them again.
-                let rest: Result<(), ItemError> = async {
+                let rest: Result<(), ItemError> = super::source::background(async {
                     // The fallback match links unreported PRs before the linked set is read, so
                     // a PR linked now is observed in this same item.
                     self.link_recent(&repo).await;
@@ -650,7 +656,7 @@ impl Observer {
                         }
                     }
                     Ok(())
-                }
+                })
                 .await;
                 self.project_all(&repo, &snaps, &cached, &stored).await;
                 return rest;
@@ -1087,7 +1093,13 @@ impl Observer {
         let started_at = self.clock.now();
         let timer = std::time::Instant::now();
         let mut report = ItemReport::default();
-        let result = self.run_into(&work, &mut report).await;
+        // The item's reads use its origin's budget class and are recorded as its source.
+        let (result, source) = super::source::run(
+            work.origin,
+            work.origin_detail.clone(),
+            self.run_into(&work, &mut report),
+        )
+        .await;
         let duration_ms = i64::try_from(timer.elapsed().as_millis()).unwrap_or(i64::MAX);
         let now = self.clock.now();
         let Some(token) = work.lease_token else {
@@ -1155,6 +1167,7 @@ impl Observer {
             prs_read: i64::try_from(report.read).unwrap_or(i64::MAX),
             written: i64::try_from(report.written).unwrap_or(i64::MAX),
             truncated: report.truncated,
+            source: &source,
         };
         // Counted as finished only once the store took the finish (and its log row): a lost
         // lease or a failed write did not finish the item, so it is not reported as done.

@@ -15,9 +15,11 @@ use tokio::sync::Semaphore;
 use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
 use crate::delivery::engine::budget::{BudgetPercents, EffectivePercent};
+use crate::delivery::engine::source::{self, BudgetClass};
 use crate::delivery::github::client::{REQUEST_TIMEOUT, graphql_url, next_page};
 use crate::delivery::github::credentials::{CredentialError, GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
+use crate::store::ReadPath;
 
 /// How long a secondary limit without a `Retry-After`, or a GraphQL `RATE_LIMITED`, waits.
 const DEFAULT_BACKOFF: Duration = Duration::seconds(60);
@@ -51,6 +53,8 @@ pub struct ShareBudget {
     reset: Option<OffsetDateTime>,
     start_remaining: Option<u32>,
     spent: u32,
+    /// The part of `spent` charged to background reads (`BudgetClass::Background`).
+    spent_background: u32,
     /// Units held by requests in flight; they outlive a window change.
     reserved: u32,
 }
@@ -62,6 +66,7 @@ impl ShareBudget {
             reset: None,
             start_remaining: None,
             spent: 0,
+            spent_background: 0,
             reserved: 0,
         }
     }
@@ -72,16 +77,25 @@ impl ShareBudget {
             self.reset = Some(reset);
             self.start_remaining = Some(remaining);
             self.spent = 0;
+            self.spent_background = 0;
         }
     }
 
-    pub fn spend(&mut self, cost: u32) {
+    /// Spends `cost`, counted against `class`.
+    pub fn spend(&mut self, cost: u32, class: BudgetClass) {
         self.spent = self.spent.saturating_add(cost);
+        if class == BudgetClass::Background {
+            self.spent_background = self.spent_background.saturating_add(cost);
+        }
     }
 
     /// Reserves one unit for a request about to be sent, if the share `allows` it.
-    pub fn reserve(&mut self, now: OffsetDateTime) -> Result<(), OffsetDateTime> {
-        self.allows(now)?;
+    pub fn reserve(
+        &mut self,
+        now: OffsetDateTime,
+        class: BudgetClass,
+    ) -> Result<(), OffsetDateTime> {
+        self.allows(now, class)?;
         self.reserved = self.reserved.saturating_add(1);
         Ok(())
     }
@@ -108,20 +122,22 @@ impl ShareBudget {
                 u32::try_from(u64::from(s) * u64::from(self.percent) / 100).unwrap_or(u32::MAX)
             }),
             spent: self.spent,
+            spent_background: self.spent_background,
             reserved: self.reserved,
         }
     }
 
-    /// `Ok` while the share, counting reserved units, is not used up, nothing is known
-    /// yet, or the window's reset has passed; `Err(reset)` otherwise.
-    pub fn allows(&self, now: OffsetDateTime) -> Result<(), OffsetDateTime> {
+    /// `Ok` while the part of the share `class` may use (`BudgetClass::cap`), counting
+    /// reserved units, is not used up, nothing is known yet, or the window's reset has
+    /// passed; `Err(reset)` otherwise.
+    pub fn allows(&self, now: OffsetDateTime, class: BudgetClass) -> Result<(), OffsetDateTime> {
         let (Some(start), Some(reset)) = (self.start_remaining, self.reset) else {
             return Ok(());
         };
         if now >= reset {
             return Ok(());
         }
-        let share = u64::from(start) * u64::from(self.percent) / 100;
+        let share = class.cap(u64::from(start) * u64::from(self.percent) / 100);
         if u64::from(self.spent) + u64::from(self.reserved) < share {
             Ok(())
         } else {
@@ -160,7 +176,7 @@ impl Lane {
     /// Spends `cost` of the share for `api`.
     fn charge(&self, api: Api, cost: u32) {
         if let Some(b) = Transport::budget_mut(&mut self.state(), api) {
-            b.spend(cost);
+            b.spend(cost, source::class());
         }
     }
 
@@ -182,7 +198,7 @@ impl Lane {
         });
         let mut st = self.state();
         if let Some(b) = st.graphql.as_mut() {
-            b.spend(u32::try_from(cost).unwrap_or(u32::MAX));
+            b.spend(u32::try_from(cost).unwrap_or(u32::MAX), source::class());
             if let (Some(remaining), Some(reset)) = (remaining, reset) {
                 b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
             }
@@ -208,8 +224,9 @@ impl Lane {
         self.observe_headers(Api::Rest, headers);
     }
 
-    /// The backoff, then the budget share at `percent`: errors without sending, or reserves
-    /// one unit of the share under the same lock as the check.
+    /// The backoff, then the budget share at `percent` (the part the current read's
+    /// `source::class` may use): errors without sending, or reserves one unit of the share
+    /// under the same lock as the check.
     fn precheck(
         self: &Arc<Self>,
         api: Api,
@@ -224,7 +241,7 @@ impl Lane {
         }
         if let Some(b) = Transport::budget_mut(&mut st, api) {
             b.set_percent(percent);
-            b.reserve(now)
+            b.reserve(now, source::class())
                 .map_err(|until| ObserveError::BudgetCapped { until })?;
         }
         Ok(Reservation {
@@ -533,6 +550,10 @@ impl Transport {
             }
             return Err(err.with_credential(&name));
         }
+        source::note_read(match api {
+            Api::Graphql => ReadPath::Graphql,
+            Api::Rest => ReadPath::Rest,
+        });
         Ok((headers, bytes.to_vec(), reservation))
     }
 
@@ -705,6 +726,7 @@ mod tests {
     use crate::delivery::github::credentials::CredentialError;
 
     const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+    const P: BudgetClass = BudgetClass::Priority;
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -884,6 +906,75 @@ mod tests {
         ));
     }
 
+    /// Reconcile work stops at 75 % of the share; a webhook item goes on to 100 %. Each
+    /// read is recorded as the item's read path, and its spend counted by class.
+    #[tokio::test]
+    async fn reconcile_stops_at_the_reserve_and_a_webhook_goes_on() {
+        use crate::store::{ReadPath, WorkOrigin};
+        // 20 % of 100 is a share of 20; background work stops at 15.
+        let t = token_transport(steady_server(100).await, Some(20));
+        let repo = RepoRef {
+            owner: "a".into(),
+            name: "b".into(),
+        };
+        let get = || t.rest_get::<serde_json::Value>(&repo, "/x");
+        let drain = |origin| async move {
+            let mut ok = 0;
+            loop {
+                let (r, src) = source::run(origin, None, get()).await;
+                match r {
+                    Ok(_) => {
+                        assert_eq!(src.reads, vec![ReadPath::Rest]);
+                        ok += 1;
+                    }
+                    Err(ObserveError::BudgetCapped { .. }) => {
+                        assert!(src.reads.is_empty(), "a capped read is not recorded");
+                        return ok;
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+        };
+        // The first answer opens the window (100 left, spent from there on).
+        assert_eq!(drain(WorkOrigin::Reconcile).await, 16);
+        assert_eq!(drain(WorkOrigin::Webhook).await, 5);
+        let rest = t.budgets()[0]
+            .shares
+            .iter()
+            .find(|s| s.api == "rest")
+            .unwrap()
+            .clone();
+        assert_eq!((rest.spent, rest.spent_background), (20, 15));
+        assert_eq!(
+            (rest.background_cap(), rest.reserve_left()),
+            (Some(15), Some(0))
+        );
+    }
+
+    #[test]
+    fn background_reads_stop_at_the_reserve() {
+        let reset = T0 + Duration::hours(1);
+        let mut b = ShareBudget::new(20);
+        b.observe(1000, reset);
+        b.spend(149, BudgetClass::Background);
+        assert!(b.allows(T0, BudgetClass::Background).is_ok());
+        b.spend(1, BudgetClass::Background);
+        assert_eq!(b.allows(T0, BudgetClass::Background), Err(reset));
+        assert!(
+            b.allows(T0, P).is_ok(),
+            "the reserve is left for priority work"
+        );
+        let v = b.view("rest");
+        assert_eq!((v.spent_background, v.reserve_left()), (150, Some(50)));
+        b.spend(50, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
+        // A raised percent raises both; a new window clears the class count.
+        b.set_percent(40);
+        assert!(b.allows(T0, BudgetClass::Background).is_ok());
+        b.observe(1000, reset + Duration::hours(1));
+        assert_eq!(b.view("rest").spent_background, 0);
+    }
+
     /// Uncapped (no percent): no share and no setting in the view.
     #[tokio::test]
     async fn an_uncapped_transport_reports_no_setting() {
@@ -905,13 +996,13 @@ mod tests {
         let reset = T0 + Duration::hours(1);
         let mut b = ShareBudget::new(20);
         b.observe(1000, reset);
-        b.spend(200);
-        assert_eq!(b.allows(T0), Err(reset));
+        b.spend(200, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
         b.set_percent(60);
         assert_eq!(b.view("rest").share, Some(600));
-        assert!(b.allows(T0).is_ok(), "the same window, a larger share");
-        b.spend(400);
-        assert_eq!(b.allows(T0), Err(reset));
+        assert!(b.allows(T0, P).is_ok(), "the same window, a larger share");
+        b.spend(400, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
         b.set_percent(0);
         assert_eq!(b.view("rest").percent, 1, "clamped to 1");
         b.set_percent(250);
@@ -919,10 +1010,10 @@ mod tests {
         b.set_percent(10);
         // A new window starts at the new percent.
         b.observe(500, reset + Duration::hours(1));
-        b.spend(49);
-        assert!(b.allows(T0).is_ok());
-        b.spend(1);
-        assert_eq!(b.allows(T0), Err(reset + Duration::hours(1)));
+        b.spend(49, P);
+        assert!(b.allows(T0, P).is_ok());
+        b.spend(1, P);
+        assert_eq!(b.allows(T0, P), Err(reset + Duration::hours(1)));
     }
 
     #[test]
@@ -994,8 +1085,8 @@ mod tests {
         let mut b = ShareBudget::new(20);
         let reset = T0 + Duration::minutes(30);
         b.observe(1000, reset);
-        b.spend(5);
-        b.reserve(T0).unwrap();
+        b.spend(5, P);
+        b.reserve(T0, P).unwrap();
         let v = b.view("graphql");
         assert_eq!(
             (v.share, v.spent, v.reserved, v.window_reset, v.window_start),
@@ -1009,19 +1100,19 @@ mod tests {
     fn share_budget_caps_at_percent() {
         let reset = T0 + Duration::hours(1);
         let mut b = ShareBudget::new(20);
-        assert!(b.allows(T0).is_ok(), "nothing known yet");
+        assert!(b.allows(T0, P).is_ok(), "nothing known yet");
         b.observe(1000, reset);
-        b.spend(199);
-        assert!(b.allows(T0).is_ok());
-        b.spend(1);
-        assert_eq!(b.allows(T0), Err(reset));
-        assert!(b.allows(reset + Duration::seconds(1)).is_ok());
+        b.spend(199, P);
+        assert!(b.allows(T0, P).is_ok());
+        b.spend(1, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
+        assert!(b.allows(reset + Duration::seconds(1), P).is_ok());
         let reset2 = reset + Duration::hours(1);
         b.observe(500, reset2);
-        b.spend(99);
-        assert!(b.allows(T0).is_ok());
-        b.spend(1);
-        assert_eq!(b.allows(T0), Err(reset2));
+        b.spend(99, P);
+        assert!(b.allows(T0, P).is_ok());
+        b.spend(1, P);
+        assert_eq!(b.allows(T0, P), Err(reset2));
     }
 
     #[test]
@@ -1029,17 +1120,21 @@ mod tests {
         let reset = T0 + Duration::hours(1);
         let mut b = ShareBudget::new(20);
         b.observe(1000, reset);
-        b.spend(198);
-        assert!(b.reserve(T0).is_ok());
-        assert!(b.reserve(T0).is_ok());
-        assert_eq!(b.reserve(T0), Err(reset), "two in flight hold the last two");
+        b.spend(198, P);
+        assert!(b.reserve(T0, P).is_ok());
+        assert!(b.reserve(T0, P).is_ok());
+        assert_eq!(
+            b.reserve(T0, P),
+            Err(reset),
+            "two in flight hold the last two"
+        );
         b.release();
-        assert!(b.allows(T0).is_ok(), "a released unit is free again");
-        b.spend(1);
-        assert_eq!(b.allows(T0), Err(reset));
+        assert!(b.allows(T0, P).is_ok(), "a released unit is free again");
+        b.spend(1, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
         b.observe(500, reset + Duration::hours(1));
         b.release();
-        assert!(b.allows(T0).is_ok());
+        assert!(b.allows(T0, P).is_ok());
     }
 
     #[test]
@@ -1047,10 +1142,10 @@ mod tests {
         let reset = T0 + Duration::hours(1);
         let mut b = ShareBudget::new(20);
         b.observe(1000, reset);
-        b.spend(150);
+        b.spend(150, P);
         b.observe(850, reset);
-        b.spend(50);
-        assert_eq!(b.allows(T0), Err(reset));
+        b.spend(50, P);
+        assert_eq!(b.allows(T0, P), Err(reset));
     }
 
     #[test]

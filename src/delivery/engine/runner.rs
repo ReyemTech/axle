@@ -244,7 +244,7 @@ impl Engine {
                 host: self.host.clone(),
                 path: repo.to_string(),
             };
-            match enqueue_nudge(&*self.store, &repo, now).await {
+            match enqueue_nudge(&*self.store, &repo, crate::store::WorkOrigin::Manual, now).await {
                 Ok(_) => report.enqueued += 1,
                 Err(e) => {
                     errored = true;

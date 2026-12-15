@@ -1914,3 +1914,5 @@ html:not(.js) [data-js-only] { display: none; }
 .keys button.link { font-size: 12px; }
 .dialog-note { display: grid; gap: 4px; flex: 1 1 100%; }
 .dialog-note textarea { width: 100%; }
+.engine-table .engine-source-cell { white-space: normal; min-width: 9rem; }
+.engine-source-detail { font: 12px var(--mono); overflow-wrap: anywhere; }

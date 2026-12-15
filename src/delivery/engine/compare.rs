@@ -533,6 +533,7 @@ mod tests {
             last_seen_at: at,
             seen_count: 1,
             finished_at: None,
+            source: None,
         }
     }
 

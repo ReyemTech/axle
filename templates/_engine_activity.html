@@ -33,12 +33,19 @@
       <input id="engine-credential" type="text" name="credential" value="{{ a.filters.credential }}" placeholder="app:installation/7">
     </div>
     <div class="field">
+      <label for="engine-source">Source</label>
+      <select id="engine-source" name="source">
+        <option value="">All sources</option>
+        {% for w in sources %}<option value="{{ w }}"{% if *w == a.filters.source %} selected{% endif %}>{{ w }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
       <label class="check"><input type="checkbox" name="include_terminal_skips" value="true"{% if a.filters.include_terminal_skips %} checked{% endif %}> Show terminal-state skips</label>
     </div>
     <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
   </form>
   {% if a.rows.is_empty() %}
-  {% call ui::empty_with() %}No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the engine (on whenever a GitHub credential is configured) has a snapshot of an in-flight pull request{% endif %}.{% endcall %}
+  {% call ui::empty_with() %}No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() || !a.filters.source.is_empty() %} match these filters{% else %} yet. They appear once the engine (on whenever a GitHub credential is configured) has a snapshot of an in-flight pull request{% endif %}.{% endcall %}
   {% else %}
   {% call layout::table("Engine decisions", "engine-table") %}
       <thead>
@@ -51,6 +58,7 @@
           <th scope="col">Reason</th>
           <th scope="col">Outcome</th>
           <th scope="col">Credential</th>
+          <th scope="col">Source</th>
           <th scope="col" class="num">Seen</th>
         </tr>
       </thead>
@@ -65,6 +73,7 @@
           <td class="engine-reason">{% call ui::reason(self.reason(row)) %}{% endcall %}</td>
           <td>{% call ui::chip("outcome-" ~ row.outcome.as_str(), self.outcome(row)) %}{% endcall %}</td>
           <td class="mono engine-credential">{% if let Some(c) = row.credential %}{% let short = self.credential(c) %}{% if short.as_str() != c.as_str() %}<details class="credential-more"><summary><span title="{{ c }}">{{ short }}</span></summary><span class="credential-full">{{ c }}</span></details>{% else %}{{ c }}{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="engine-source-cell">{% call ui::source(row.source) %}{% endcall %}</td>
           <td class="num" title="first seen {{ row.first_seen_at }}">{{ row.seen_count }}</td>
         </tr>
         {% endfor %}

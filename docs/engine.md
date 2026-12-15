@@ -26,6 +26,11 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   forge, mostly one GraphQL query per page of open PRs
   ([what it reads](delivery.md#what-it-reads)).
   Webhook and manual nudges are queued only for repositories the engine currently tracks.
+  Each item carries its **origin** and is claimed by priority, highest first: **manual**
+  (Recheck now, a merge or auto-merge change from the UI), **rule** (a read the rules ask for,
+  such as a task change or a re-read of an unlinked PR), **webhook** (with the event and
+  delivery id), then **reconcile**. A queued item keeps the highest priority asked for; a
+  lower one never lowers it.
   Unlinking a PR nudges the task's remaining current PR so its delivery state is refreshed.
 - **Snapshot.** What it read is stored as one forge-neutral snapshot per PR
   (`pr_snapshots`): state, head, CI, reviews, threads, files and, for merged PRs waiting on
@@ -188,9 +193,19 @@ limits, after `max(reconcile, 15 min)` for credential, permission and not-found 
 otherwise after 60 s doubling to at most 30 minutes.
 
 **Rate budget.** Each credential has its own lane: four requests in flight at most, and a
-budget of 20 % of what GitHub reported remaining at the start of each rate window, for
-GraphQL and REST separately. When the share is spent the lane waits for the reset
-(`budget_capped`), so the engine never eats the budget your agents' own `gh` calls use.
+budget of `delivery.github_budget_percent` (default 60 %) of what GitHub reported remaining
+at the start of each rate window, for GraphQL and REST separately. When the share is spent
+the lane waits for the reset (`budget_capped`), so the engine never eats the budget your
+agents' own `gh` calls use. Within the share, **background** reads stop at 75 %: reconcile
+work, and a repository pass's secondary reads whatever queued it (stacks, recent changes,
+linked PRs read one by one, landing checks, releases and deployments). The last 25 % stays
+for webhook, rule and manual work, so a busy reconcile never holds back a webhook or a
+**Recheck now**.
+
+**Every read says where it came from.** Each observation records its origin (and a
+webhook's event and delivery id) and the read paths it used (`graphql`, `rest`); each
+snapshot carries that source, and each decision made from it records it too. Older rows say
+`not recorded`.
 
 **Failures stay where they happen.** A rate limit or a rejected credential stops only the
 repositories that credential serves. A repository GitHub does not show (`not_found`,
@@ -231,15 +246,17 @@ the answer.
 
 **Engine** (`/ui/engine`) is read-only ([Web UI](web-ui.md#engine)). It has two tabs:
 
-- **Health**: the status line, the work queue, the repositories, queue-removal counts by
-  structured reason, failures by class and the budget per credential. Queue-removal counts
+- **Health**: the status line, the work queue (with each item's origin), the repositories
+  (with the last observe's source), queue-removal counts by structured reason, failures by
+  class, observes by origin and the budget per credential (spent by class, and the reserve
+  left for webhook, rule and manual work). Queue-removal counts
   cover distinct `dequeue_note` action keys first recorded in the last 24 hours; they are not
   a count of every removal GitHub reports.
 - **Activity**: every rule's decision per PR and head, its reason, outcome (**done**,
   **failed** with its error class and next attempt, **skipped**, **pending (retrying)** for an
   action not sent yet, **not sent (shadow)** for an embedder's rule that only records), the
-  credential used and how often the same decision was reached. Filter by repository, PR, rule, outcome and
-  credential. The task page shows the same per PR under "What Axle did and why".
+  credential used, the source of the snapshot it decided on, and how often the same decision
+  was reached. Filter by repository, PR, rule, outcome, credential and source. The task page shows the same per PR under "What Axle did and why".
 
 The Shadow tab is gone (`/ui/engine/shadow` redirects to Activity). An embedder's
 recorded-only rules show on Activity; their comparison rows are still written to
@@ -272,7 +289,7 @@ work queue.
 | `not_found` | the credential cannot see the repository | add the repository to the token or the App installation |
 | `installation_suspended`, `installation_missing` | the App installation is suspended or was removed | unsuspend or reinstall the App on GitHub |
 | `rate_limited`, `secondary_limit` | GitHub's limits | wait for the reset; set up webhooks so the reconcile runs every 10 minutes; use the App for its own limit |
-| `budget_capped` | the engine's 20 % share is spent | normally nothing; the lane resumes at the reset |
+| `budget_capped` | the engine's share is spent (or, for reconcile and secondary reads, 75 % of it) | normally nothing; the lane resumes at the reset |
 | `key_mismatch`, `no_secret_key` | a stored credential was sealed under another `AXL_SECRET_KEY`, or the key is unset | restore the original key, or store the credential again |
 | `token_mint_failed`, `app_auth_failed`, `app_key_invalid` | the App's key or ID is wrong, or GitHub would not mint a token | check `AXL_GITHUB_APP_ID` and the private key |
 | `transient`, `query`, `decode` | GitHub unreachable, a GraphQL error, or an unreadable answer | retried with backoff; persistent ones are worth a bug report |

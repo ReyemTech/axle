@@ -65,6 +65,7 @@ async fn seed(app: &App, r: Row<'_>) {
             credential: r.credential,
             detail: &detail,
             now: r.at,
+            source: None,
         })
         .await
         .unwrap();
@@ -94,6 +95,7 @@ async fn seed_dequeue(app: &App, number: i64, reason: Option<&str>, at: time::Of
             credential: None,
             detail: &detail,
             now: at,
+            source: None,
         })
         .await
         .unwrap();
@@ -607,6 +609,7 @@ async fn observation(
             prs_read: 100,
             written: 100,
             truncated,
+            source: &axle::store::Source::new(axle::store::WorkOrigin::Reconcile, None),
         })
         .await
         .unwrap();
@@ -626,6 +629,7 @@ impl axle::delivery::engine::status::BudgetSource for FakeBudget {
                 window_start: Some(1000),
                 share: Some(200),
                 spent: 37,
+                spent_background: 30,
                 reserved: 1,
             }],
             backoff: None,
@@ -765,6 +769,8 @@ async fn health_shows_queue_repos_failures_and_budget() {
             reason: WorkReason::Reconcile,
             not_before: NOW - time::Duration::minutes(1),
             now: NOW - time::Duration::minutes(1),
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         })
         .await
         .unwrap();
@@ -1136,6 +1142,7 @@ impl axle::delivery::engine::status::BudgetSource for SetBudget {
                 window_start: Some(5000),
                 share: Some(5000 * u32::from(self.0.percent) / 100),
                 spent: 0,
+                spent_background: 30,
                 reserved: 0,
             }],
             backoff: None,
@@ -1235,4 +1242,181 @@ async fn budget_shows_the_share_setting_and_capped_repos_link_to_it() {
         page.attrs("a.engine-budget-setting", "href"),
         ["#engine-budget"]
     );
+}
+
+/// An app whose owner chose `theme` (`light` or `dark`).
+async fn themed_app(theme: &str) -> App {
+    let app = app().await;
+    app.state
+        .store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "ui.theme",
+            Some(&serde_json::json!(theme)),
+            "human",
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    app
+}
+
+fn assert_theme(page: &Page, theme: &str) {
+    let html = page.html();
+    let sel = Selector::parse(&format!("html[data-theme='{theme}']")).unwrap();
+    assert!(html.select(&sel).next().is_some(), "{theme}");
+}
+
+/// Each Activity row names where its data came from (the origin, its detail and the read
+/// paths, as text chips), in both themes, and the Source filter narrows by any of them.
+#[tokio::test]
+async fn engine_activity_shows_and_filters_the_source() {
+    use axle::store::{ReadPath, Source, WorkOrigin};
+    for theme in ["light", "dark"] {
+        let app = themed_app(theme).await;
+        let cookie = app.login().await;
+        let hook = Source {
+            origin: WorkOrigin::Webhook,
+            detail: Some("pull_request delivery 72d3".into()),
+            reads: vec![ReadPath::Graphql, ReadPath::Rest],
+        };
+        let reconcile = Source {
+            origin: WorkOrigin::Reconcile,
+            detail: None,
+            reads: vec![ReadPath::Graphql],
+        };
+        let detail = serde_json::json!({});
+        for (number, source) in [(7, Some(&hook)), (8, Some(&reconcile)), (9, None)] {
+            let k = key("acme/web", number);
+            app.state
+                .store
+                .record_engine_action(&EngineActionWrite {
+                    key: &k,
+                    head_sha: "aaaaaaaa1",
+                    rule: "ci_note",
+                    task_id: None,
+                    decision: DecisionKind::Skip,
+                    action_kind: None,
+                    idempotency_key: None,
+                    reason: "nothing to note",
+                    mode: ActionMode::Shadow,
+                    outcome: ActionOutcome::Skipped,
+                    error_class: None,
+                    credential: None,
+                    detail: &detail,
+                    source,
+                    now: NOW,
+                })
+                .await
+                .unwrap();
+        }
+        let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert_theme(&page, theme);
+        let mut cells: Vec<String> = select_texts(&page, "td.engine-source-cell")
+            .iter()
+            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        cells.sort();
+        assert_eq!(
+            cells,
+            [
+                "not recorded",
+                "reconcile graphql",
+                "webhook pull_request delivery 72d3 graphql rest",
+            ]
+        );
+        chips_have_words(&page);
+        for (word, shown, hidden) in [
+            ("webhook", "acme/web#7", "acme/web#8"),
+            ("reconcile", "acme/web#8", "acme/web#7"),
+            ("rest", "acme/web#7", "acme/web#8"),
+        ] {
+            let page = app
+                .get(&format!("/ui/engine/activity?source={word}"), Some(&cookie))
+                .await;
+            let text = page.text();
+            assert!(text.contains(shown), "{word}: missing {shown}");
+            assert!(!text.contains(hidden), "{word}: shows {hidden}");
+            assert!(
+                !text.contains("acme/web#9"),
+                "{word}: shows an unrecorded row"
+            );
+            let sel = Selector::parse(&format!(
+                "select[name='source'] option[value='{word}'][selected]"
+            ))
+            .unwrap();
+            assert!(page.html().select(&sel).next().is_some(), "{word} selected");
+        }
+        let bad = app
+            .get("/ui/engine/activity?source=carrier-pigeon", Some(&cookie))
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// Health splits the budget by class with the reserve left, names each queued item's origin
+/// and counts the window's observes by origin, in both themes.
+#[tokio::test]
+async fn health_shows_origins_and_the_budget_split() {
+    use axle::store::{NewEngineWork, WorkOrigin, WorkReason};
+    for theme in ["light", "dark"] {
+        let app = themed_app(theme).await;
+        app.state.engine.attach(
+            NOW - time::Duration::hours(2),
+            "github.com".into(),
+            Arc::new(FakeBudget),
+        );
+        let web = key("acme/web", 7);
+        app.state
+            .store
+            .enqueue_engine_work(&NewEngineWork {
+                key: &web,
+                reason: WorkReason::Nudge,
+                origin: WorkOrigin::Webhook,
+                origin_detail: Some("check_run delivery 9f1"),
+                not_before: NOW + time::Duration::minutes(1),
+                now: NOW,
+            })
+            .await
+            .unwrap();
+        observation(
+            &app,
+            "acme/api",
+            NOW - time::Duration::minutes(3),
+            None,
+            false,
+        )
+        .await;
+        let cookie = app.login().await;
+        let page = app.get("/ui/engine", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert_theme(&page, theme);
+        let text = page.text();
+        for want in [
+            "Origin",
+            "check_run delivery 9f1",
+            "Observes by origin",
+            "Spent by class",
+            // 37 spent, 30 of it background; background stops at 150 of 200.
+            "7 webhook, rule and manual · 30 reconcile and secondary (stops at 150)",
+            "Reserve left",
+        ] {
+            assert!(text.contains(want), "{theme}: missing {want:?}");
+        }
+        let origins = select_texts(
+            &page,
+            "section[aria-labelledby='engine-queue'] td.engine-source-cell .chip",
+        );
+        assert!(origins.iter().any(|o| o == "webhook"), "{origins:?}");
+        // The observation's source on the repo row, and the origin count.
+        let repo = select_texts(&page, "td .engine-source .chip");
+        assert!(repo.iter().any(|o| o == "reconcile"), "{repo:?}");
+        let rows = select_texts(&page, "section[aria-labelledby='engine-origins'] tbody tr");
+        assert_eq!(rows, ["reconcile1"]);
+        // 200 − max(37 + 1, 150): what only webhook, rule and manual work may still spend.
+        let cells = select_texts(&page, "section[aria-labelledby='engine-budget'] tbody td");
+        assert!(cells.iter().any(|c| c == "50"), "{cells:?}");
+        chips_have_words(&page);
+    }
 }

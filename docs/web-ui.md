@@ -484,11 +484,14 @@ It has two tabs:
     **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
     are this server's own figures, in memory: a restart resets them, and with several
     replicas each shows its own.
-  - **Work queue**: each queued repo or PR with its reason, state (**queued**, **leased**,
+  - **Work queue**: each queued repo or PR with its reason, its origin as a text chip
+    (**manual**, **rule**, **webhook** with the event and delivery id, or **reconcile**;
+    claimed in that order), state (**queued**, **leased**,
     **retrying** after a failure, or **lease expired** when a worker stopped holding it),
     attempts, when it runs next and its last error. Up to 200 rows.
   - **Repos**: each repo the engine reads or has read, with its last observe (when, **ok**
-    or **failed**, how long it took, PRs read), the snapshots stored (open of total) and a
+    or **failed**, how long it took, PRs read, and its source: the origin and the read
+    paths, **graphql** and **rest**, as text chips), the snapshots stored (open of total) and a
     note: **truncated** (more open PRs than one pass reads; later passes rotate through
     them; a pass that went on from where a failed or capped one stopped shows it too), the
     failure class (`budget_capped` links to **See the GitHub budget share that applies**:
@@ -498,6 +501,8 @@ It has two tabs:
     stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
     default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.
+  - **Observes by origin**: all observes in the same window by why they ran (rows from
+    before origins were recorded count as **not recorded**).
   - **Queue removals**: distinct dequeue-note actions first recorded in the last 24 hours,
     grouped by the structured GitHub removal reason. This is the Engine action ledger count,
     not a count of every removal GitHub reports.
@@ -509,8 +514,11 @@ It has two tabs:
     rate window resets, the engine's share (`delivery.github_budget_percent`, default 60 %, of
     what GitHub reported at the window's start), **Percent set by** (the built-in default,
     your defaults (workspace), or the project whose override applies, the lowest among the
-    projects the credential serves; it links to the setting), spent, reserved by requests in
-    flight, left, and any backoff after a limit.
+    projects the credential serves; it links to the setting), spent, **Spent by class**
+    (webhook, rule and manual work; reconcile and a repository pass's secondary reads, which
+    stop at 75 % of the share), reserved by requests in flight, left, **Reserve left** (the
+    share above that 75 % still free for webhook, rule and manual work) and any backoff
+    after a limit.
     This server's counters, in memory.
 
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
@@ -534,9 +542,12 @@ It has two tabs:
   recorded only), the credential the action uses, short (**App · ReyemTech** for an App
   installation whose account Axle knows, **App installation 7** for one it does not,
   **PAT merge** for a stored token; click or tap it for the full key; `none`
-  without a write credential) and how many runs reached the same decision. Filter by
+  without a write credential), the source of the snapshot it decided on (its origin, a
+  webhook's event and delivery id, and the read paths, as text chips; **not recorded** on
+  older rows) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
-  `pat:stored/merge/<full id>` for a stored token).
+  `pat:stored/merge/<full id>` for a stored token) and source (an origin, or a read path:
+  `?source=webhook|rule|manual|reconcile|graphql|rest`).
 
 The old Shadow tab is gone: an embedder's recorded-only rules show on Activity as
 **not sent (shadow)**, and `/ui/engine/shadow` redirects to `/ui/engine/activity`.

@@ -83,6 +83,7 @@ async fn observe(
             prs_read: 3,
             written: 3,
             truncated,
+            source: &axle::store::Source::new(axle::store::WorkOrigin::Reconcile, None),
         })
         .await
         .unwrap();
@@ -135,6 +136,7 @@ async fn dequeue_action_row(
             credential: None,
             detail: &detail,
             now: first_seen_at,
+            source: None,
         })
         .await
         .unwrap();
@@ -167,6 +169,8 @@ async fn enqueue(store: &Arc<dyn Store>, k: &PrKey, not_before: OffsetDateTime) 
             reason: WorkReason::Reconcile,
             not_before,
             now: T0 - Duration::hours(1),
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         })
         .await
         .unwrap();

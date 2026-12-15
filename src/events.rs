@@ -458,8 +458,14 @@ impl EventBus {
         Ok(())
     }
 
-    /// Persist a request for the elected delivery engine to re-read one repository.
-    pub async fn nudge_engine(&self, host: &str, repo: &RepoRef) -> StoreResult<()> {
+    /// Persist a request for the elected delivery engine to re-read one repository, from
+    /// `origin` (the owner's `Manual`, or a task change's `Rule`).
+    pub async fn nudge_engine(
+        &self,
+        host: &str,
+        repo: &RepoRef,
+        origin: crate::store::WorkOrigin,
+    ) -> StoreResult<()> {
         // Keep nudges within the same set of repositories the engine reconciles. This
         // avoids creating durable work for projects that are untracked or no longer
         // eligible for delivery.
@@ -477,7 +483,7 @@ impl EventBus {
         }
         // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
         // when the elected engine is starting or temporarily disconnected from this bus.
-        enqueue_nudge(&*self.store, &target, now).await?;
+        enqueue_nudge(&*self.store, &target, origin, now).await?;
         self.emit(Event::EngineNudge {
             repo: repo.to_string(),
         })

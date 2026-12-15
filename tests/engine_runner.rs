@@ -307,7 +307,8 @@ async fn engine_respects_budget_share() {
     .unwrap();
     let engine = Engine::from_state(&f.state).unwrap();
     let r = engine.tick_once(true).await;
-    assert_eq!((r.enqueued, r.finished, r.failed), (3, 2, 1));
+    // Reconcile work stops at 75 % of the share of 2: one read past the window's first.
+    assert_eq!((r.enqueued, r.finished, r.failed), (3, 1, 2));
     let mut capped = 0;
     for p in ["acme/web", "acme/api", "acme/cli"] {
         let key = ForgeRepo {
@@ -326,7 +327,7 @@ async fn engine_respects_budget_share() {
             capped += 1;
         }
     }
-    assert_eq!(capped, 1);
+    assert_eq!(capped, 2);
 }
 
 #[tokio::test]
@@ -475,7 +476,11 @@ async fn bus_nudge_reaches_the_delivery_engine() {
 
     f.state
         .bus
-        .nudge_engine(&host_of(&f), &RepoRef::parse("acme/web").unwrap())
+        .nudge_engine(
+            &host_of(&f),
+            &RepoRef::parse("acme/web").unwrap(),
+            axle::store::WorkOrigin::Manual,
+        )
         .await
         .unwrap();
 
@@ -506,7 +511,11 @@ async fn untracked_project_nudges_nothing() {
     let mut events = f.state.bus.subscribe();
     f.state
         .bus
-        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .nudge_engine(
+            &host_of(&f),
+            &RepoRef::parse("other/repo").unwrap(),
+            axle::store::WorkOrigin::Manual,
+        )
         .await
         .unwrap();
 
@@ -755,4 +764,81 @@ async fn engine_tick_emits_one_activity_event() {
     );
     engine.tick_once(false).await;
     assert!(rx.try_recv().is_err(), "an idle tick sends nothing");
+}
+
+/// Under a capped share, reconcile work stops at its 75 % while a webhook's item still runs
+/// on the rest: the webhook item finishes, the reconcile items wait for the reset.
+#[tokio::test]
+async fn a_webhook_item_runs_on_the_reserve_reconcile_cannot_use() {
+    use axle::store::{ObserveOutcome, WorkOrigin};
+    let f = fx(&[], &["acme/web", "acme/api", "acme/cli"]).await;
+    f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
+    // 20 % of 10 is a share of 2: reconcile stops at 1 spent.
+    axle::service::settings::set(
+        &*f.state.store,
+        T0,
+        axle::settings::SettingScope::User,
+        "delivery.github_budget_percent",
+        &json!(20),
+    )
+    .await
+    .unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
+    // The first read opens the window; the next spends the reconcile's part.
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.finished, r.failed), (1, 2));
+    let spent = |f: &Fx| f.state.engine.view().unwrap().budgets[0].shares[0].clone();
+    assert_eq!((spent(&f).spent, spent(&f).spent_background), (1, 1));
+    let web = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "acme/web".into(),
+    };
+    // Everything is due again, and a webhook asks for acme/web.
+    f.clock.advance(Duration::minutes(1));
+    for w in ["acme/web", "acme/api", "acme/cli"] {
+        let key = ForgeRepo {
+            path: w.into(),
+            ..web.clone()
+        }
+        .key(REPO_WORK);
+        if let Some(row) = f.store.engine_work(&key).await.unwrap() {
+            f.raw
+                .execute(&format!("DELETE FROM engine_work WHERE id = '{}'", row.id))
+                .await;
+        }
+    }
+    axle::delivery::engine::hints::enqueue_hints(
+        &*f.store,
+        &web,
+        &[axle::delivery::engine::webhook::WebhookHint::Pr(7)],
+        Some("release delivery d1"),
+        axle::clock::Clock::now(&*f.clock),
+    )
+    .await
+    .unwrap();
+    // The webhook's PR item and the three repositories' reconcile items are due.
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.finished, r.failed), (1, 3));
+    assert_eq!(spent(&f).spent, 2, "the webhook item spent the reserve");
+    assert!(
+        f.store.engine_work(&web.key(7)).await.unwrap().is_none(),
+        "finished"
+    );
+    for o in f.store.latest_engine_observations().await.unwrap() {
+        let src = o.source.expect("recorded");
+        assert_eq!(o.outcome, ObserveOutcome::Failed);
+        assert_eq!(o.error_class.as_deref(), Some("budget_capped"));
+        assert_eq!(src.origin, WorkOrigin::Reconcile);
+    }
+    assert_eq!(
+        f.raw
+            .count(
+                "SELECT count(*) FROM engine_observations WHERE number = 7 AND outcome = 'ok' \
+                 AND origin = 'webhook' AND origin_detail = 'release delivery d1' \
+                 AND reads = 'graphql'"
+            )
+            .await,
+        1
+    );
 }
