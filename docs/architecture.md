@@ -520,6 +520,20 @@ Each change is first written to an `outbox` table, then broadcast in process to 
 that lags gets a `Lagged` event and re-reads, and everything durable stays available through
 inboxes and tasks.
 
+## Stateless MCP
+
+`/mcp` keeps no MCP session (`src/mcp/mod.rs`: rmcp's `legacy_session_mode` off, with
+`NeverSessionManager`). `initialize` is answered without an `Mcp-Session-Id`; every
+`tools/list` and `tools/call` POST is served on its own, from the bearer token and the
+`X-Axl-*` headers alone, so a request needs no earlier `initialize` on the same replica,
+and a restart or a different replica behind the load balancer never answers 404 for an
+expired session. A client's leftover `Mcp-Session-Id` is ignored for routing (identity still
+derives a session from it when no `X-Axl-Session` is sent). `GET` and `DELETE` on `/mcp`
+answer 405: the server pushes nothing over MCP. Wakes and live updates travel on
+`/v1/events`, the bridge's `notifications/tools/list_changed` goes to its harness over
+stdio, and the Claude Code socket wake is written by the bridge on the agent's machine.
+Each tool call is a POST answered with one short SSE stream that carries the result.
+
 ## Why a single replica
 
 The MVP kept three kinds of state in process memory:

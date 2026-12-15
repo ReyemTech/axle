@@ -637,7 +637,7 @@ AXL_UI_AUTH=none AXL_ALLOWED_HOSTS=axle.internal.example.com axl serve --bind 0.
 What one server carries, measured with the load and soak harness (`examples/soak.rs`, see
 [Load and soak test](../CONTRIBUTING.md#load-and-soak-test); it can also drive a staging
 server in a cluster, see its remote mode). Each simulated agent is a
-session that heartbeats like a bridge, holds an MCP session and an event stream, and makes a
+session that heartbeats like a bridge, holds an MCP client and an event stream, and makes a
 tool call every 1 to 3 seconds (`whoami`, `fetch_inbox`, `ack_messages`, `send_message`, and
 `task_create` → `task_claim` → `task_renew` → `task_complete`), which is several times busier
 than a real coding agent. Ten agents share a project; every 30 seconds one agent creates 5

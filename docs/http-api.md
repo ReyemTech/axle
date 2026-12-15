@@ -139,9 +139,12 @@ A direct client identifies itself with headers. None is required.
 | `X-Axl-Branch` | none | The checked-out git branch (percent-encoded). |
 | `X-Axl-Client-Version` | none | The client's version; below the server's minimum, the request gets 426 (see [Versions](#versions)). |
 
-Without `X-Axl-Session`, the session is derived from the transport's `Mcp-Session-Id`, or,
-for a stateless client, from the token and the other headers, so the client keeps one
-session per agent and token. Direct clients get presence from their tool calls but no
+`/mcp` is stateless: `initialize` returns no `Mcp-Session-Id`, any request is served without
+an earlier `initialize`, and `GET` and `DELETE` answer 405. Without `X-Axl-Session`, the
+session is derived from the token and the other headers, so the client keeps one session
+per agent and token (two such clients with the same headers share it; send
+`X-Axl-Session` to keep them apart). A client that still sends an `Mcp-Session-Id` from an
+older server keeps the session derived from it. Direct clients get presence from their tool calls but no
 hooks.
 
 ## Moving data: `/v1/admin/*`
