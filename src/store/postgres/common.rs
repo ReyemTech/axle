@@ -996,6 +996,13 @@ pub(super) async fn parent_step(
     if open > 0 {
         return Ok(ParentStep::Unchanged);
     }
+    // After the row lock above, so a concurrent block edit is either seen or waits.
+    let status =
+        if status == TaskStatus::Blocked && lift_autonomy_block(conn, parent, source).await? {
+            TaskStatus::Claimed
+        } else {
+            status
+        };
     if status == TaskStatus::Claimed && row.try_get::<bool, _>("auto_parent")? {
         let project: ProjectId = row.try_get::<Uuid, _>("project_id")?.into();
         let finish = auto_finish(
@@ -1034,6 +1041,42 @@ pub(super) async fn parent_step(
     };
     insert_event(conn, &children_complete_event(parent, source), token).await?;
     Ok(ParentStep::ChildrenComplete(updated))
+}
+
+/// Lifts autonomy's "no progress" block from `parent` once its children are all closed: back
+/// to `claimed` with the block detail cleared, so the claimed-parent rule moves it on. Only
+/// when its newest `blocked` / `block_updated` event (in `latest_task_events`' order) is
+/// autonomy's own block (payload `by: "autonomy"`, which agents cannot set); a block an
+/// agent or the human set, or edited since, stays. `true` when lifted.
+async fn lift_autonomy_block(
+    conn: &mut PgConnection,
+    parent: TaskId,
+    source: &TaskEvent,
+) -> StoreResult<bool> {
+    let autonomy: Option<bool> = sqlx::query_scalar(
+        "SELECT kind = 'blocked' AND COALESCE(payload->>'by' = 'autonomy', false)
+           FROM task_events
+          WHERE task_id = $1 AND kind IN ('blocked', 'block_updated')
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(parent.as_uuid())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if autonomy != Some(true) {
+        return Ok(false);
+    }
+    let lifted = sqlx::query(concat!(
+        "UPDATE tasks SET status = 'claimed', ",
+        clear_block!(),
+        ", version = version + 1, updated_at = $2
+          WHERE id = $1 AND status = 'blocked'"
+    ))
+    .bind(parent.as_uuid())
+    .bind(source.at)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(lifted == 1)
 }
 
 /// Moves the `claimed` parent Axle created (its row locked by the caller) to where `finish`

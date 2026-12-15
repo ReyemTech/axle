@@ -3550,6 +3550,98 @@ store_matrix!(auto_parent_with_own_pr_goes_delivering, |store: Arc<
     assert_eq!(fx.get(p).await.status, TaskStatus::Done);
 });
 
+impl Fx {
+    /// Autonomy's "no progress" block on `task`, which the owner holds `claimed`.
+    async fn autonomy_block(&self, task: TaskId) {
+        let t = self.get(task).await;
+        let blocked = self
+            .svc
+            .block_for_autonomy(task, self.owner.session.id, t.version, 3, T0)
+            .await
+            .unwrap()
+            .expect("autonomy blocks it");
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+    }
+}
+
+store_matrix!(autonomy_blocked_auto_parent_finishes, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store).await;
+    fx.stages(&[InPr, Merged]).await;
+    let x = fx.claimed("build the api", None).await;
+    fx.link(x.id, 44).await;
+    let (c, p) = fx.split(&x).await;
+    fx.autonomy_block(p).await;
+
+    fx.complete(x.id, T1).await;
+    fx.deliver(x.id, T1).await;
+    assert_eq!(fx.get(p).await.status, TaskStatus::Blocked);
+    fx.complete(c.id, T2).await;
+    // The last child closed: autonomy's block is lifted and the parent finishes on its own.
+    let parent = fx.get(p).await;
+    assert_eq!(parent.status, TaskStatus::Done);
+    assert_eq!(parent.block, None);
+});
+
+store_matrix!(autonomy_blocked_parent_goes_to_review, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store).await;
+    let parent = fx.claimed("parent", None).await;
+    let child = fx.claimed("child", Some(parent.id)).await;
+    fx.autonomy_block(parent.id).await;
+
+    fx.complete(child.id, T1).await;
+    let parent = fx.get(parent.id).await;
+    assert_eq!(parent.status, TaskStatus::Review);
+    assert_eq!(parent.block, None);
+    assert!(
+        fx.kinds(parent.id)
+            .await
+            .contains(&TaskEventKind::ChildrenComplete)
+    );
+});
+
+store_matrix!(
+    a_deliberate_parent_block_stays,
+    |store: Arc<dyn Store>| async move {
+        let fx = Fx::new(store).await;
+        // Blocked by its agent.
+        let agent = fx.claimed("agent-blocked", None).await;
+        let a_child = fx.claimed("child a", Some(agent.id)).await;
+        fx.svc
+            .block(&fx.owner, agent.id, "waiting on the design")
+            .await
+            .unwrap();
+        // Blocked by autonomy, then the block was edited.
+        let edited = fx.claimed("edited", None).await;
+        let e_child = fx.claimed("child e", Some(edited.id)).await;
+        fx.autonomy_block(edited.id).await;
+        fx.svc
+            .block(&fx.owner, edited.id, "waiting on the owner")
+            .await
+            .unwrap();
+
+        fx.complete(a_child.id, T1).await;
+        fx.complete(e_child.id, T1).await;
+        for (id, reason) in [
+            (agent.id, "waiting on the design"),
+            (edited.id, "waiting on the owner"),
+        ] {
+            let t = fx.get(id).await;
+            assert_eq!(t.status, TaskStatus::Blocked);
+            assert_eq!(t.block.unwrap().reason, reason);
+            assert!(
+                fx.kinds(id)
+                    .await
+                    .contains(&TaskEventKind::ChildrenComplete)
+            );
+        }
+    }
+);
+
 // A done task takes a late link while its own PR has not merged; the task stays done. A
 // merged one and a cancelled one refuse.
 store_matrix_raw!(

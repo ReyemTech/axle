@@ -33,8 +33,8 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskStatus, TurnState, WakeKind,
-    WakeOutcome, WakeTrigger,
+    Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskId, TaskStatus, TurnState,
+    WakeKind, WakeOutcome, WakeTrigger,
 };
 use crate::service::settings::{self, AllEffective};
 use crate::settings::Effective;
@@ -652,12 +652,36 @@ impl AutonomyService {
         let a = eff.autonomy();
         let today = self.today_starts();
         let candidates = self.resume_tasks(project.id).await?;
+        // A parent whose subtasks are being worked on progresses through them: idle time on
+        // the parent itself is expected, so it is neither nudged nor stopped. `open` children
+        // don't count, so the holder is still nudged to start them.
+        let ids: Vec<TaskId> = candidates.iter().map(|t| t.id).collect();
+        let busy_parents: HashSet<TaskId> = self
+            .store
+            .children_of(&ids)
+            .await?
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    TaskStatus::Planning
+                        | TaskStatus::Claimed
+                        | TaskStatus::Blocked
+                        | TaskStatus::Review
+                        | TaskStatus::Delivering
+                )
+            })
+            .filter_map(|c| c.parent_id)
+            .collect();
         let (mut nudged, mut blocked) = (0, 0);
         // The machines' load as the pass goes: each nudge starts a turn, so a later owner on
         // the same machine sees it (the target verdicts are a snapshot from before the pass).
         let mut load = self.busy_by_host(now).await?;
         let limit = eff.max_parallel_builds();
         for task in candidates {
+            if busy_parents.contains(&task.id) {
+                continue;
+            }
             if task.status == TaskStatus::Planning
                 && !matches!(
                     task.plan_state,

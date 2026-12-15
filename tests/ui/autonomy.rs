@@ -825,6 +825,43 @@ async fn planning_stop_shows_card() {
     );
 }
 
+/// A parent autonomy stopped leaves Needs you once its last child closes: the block lifts
+/// and the parent moves on (to review here).
+#[tokio::test]
+async fn no_progress_card_leaves_when_the_children_finish() {
+    let app = app().await;
+    let (a, parent) = holding(&app, "Wrap the subtasks").await;
+    let child = app.task(&a, "the subtask", Some(parent.id)).await;
+    app.claim(&a, child.id).await;
+    let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();
+    app.state
+        .tasks
+        .block_for_autonomy(parent.id, a.session.id, p.version, 3, app.clock.now())
+        .await
+        .unwrap()
+        .expect("autonomy blocks it");
+    let cookie = app.login().await;
+    let needs = |board: &Page| -> Vec<String> {
+        board
+            .html()
+            .select(&Selector::parse("#needs-you .need-card").unwrap())
+            .map(|c| c.value().attr("data-need").unwrap().to_string())
+            .collect()
+    };
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(needs(&board), vec!["no-progress"]);
+
+    app.complete(&a, child.id).await;
+    let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();
+    assert_eq!(p.status, TaskStatus::Review, "{:?}", p.block);
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        !needs(&board).contains(&"no-progress".to_string()),
+        "{:?}",
+        needs(&board)
+    );
+}
+
 /// A stopped planning task shows as No progress only at a real intervention point: not while
 /// its owner works (the last nudge started a long turn), not the moment it goes idle, but
 /// once it has been idle the full idle interval.

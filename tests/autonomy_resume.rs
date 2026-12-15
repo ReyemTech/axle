@@ -1006,6 +1006,43 @@ store_matrix!(
     }
 );
 
+store_matrix!(a_parent_with_live_children_is_not_nudged, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let (s, parent) = env.holding("resume").await;
+    let child = env
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: s.agent.project_id.unwrap(),
+                parent_id: Some(parent.id),
+                title: "sub".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(child.parent_id, Some(parent.id));
+    // Worked on by another (offline) session.
+    let other = env.session(PA).await;
+    assert!(matches!(
+        env.tasks.claim(&other, child.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    // Its progress is the child's: the idle holder is neither nudged nor stopped.
+    for minute in [0, 16, 46, 106, 300] {
+        env.at(minute, &s).await;
+    }
+    assert_eq!(env.nudges(parent.id).await, 0);
+    assert_eq!(env.get(parent.id).await.status, TaskStatus::Claimed);
+    // An open child does not count: the holder is nudged to start it.
+    env.tasks.force_release(child.id).await.unwrap();
+    assert_eq!(env.at(301, &s).await.nudged, 1);
+    assert_eq!(env.nudges(parent.id).await, 1);
+});
+
 // ---------------------------------------------------------------- review round 1 (#103)
 
 store_matrix!(shared_task_follows_its_home_project, |store: Arc<

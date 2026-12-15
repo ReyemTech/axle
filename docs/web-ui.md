@@ -714,7 +714,8 @@ A card is one of:
   this task." A planning task autonomy stopped nudging (it stays planning: there is no plan
   to block) gets the same card. It replaces that task's Blocked on you card, with a reply box for the thread
   (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
-  **Turn autonomy off** for the project.
+  **Turn autonomy off** for the project. A parent's card goes away on its own when its last
+  subtask is done or cancelled: autonomy's block lifts and the parent moves on.
 - **Review**: a task in `review`, with a link to review the work. A review of a task you
   created shows at once; one an agent created is its agent's to finish first, so it waits the
   grace period, counted from when the task entered review (see
