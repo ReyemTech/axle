@@ -718,3 +718,67 @@ store_matrix!(
         }
     }
 );
+
+// A project no App installation sees any more is not read, so its low override does not
+// hold back the credential's other repositories.
+store_matrix!(
+    github_budget_percent_skips_projects_no_longer_visible,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::budget::BudgetPercents;
+        use axle::store::{ForgeRepoSeen, ForgeRepoSync};
+        let t0 = datetime!(2026-11-28 9:00 UTC);
+        let seen = |name: &str, id: i64| ForgeRepoSeen {
+            key: format!("github.com/acme/{name}"),
+            display_name: name.into(),
+            repo_id: id,
+            full_name: format!("acme/{name}"),
+            archived: false,
+        };
+        let sync = |repos: Vec<ForgeRepoSeen>, at| {
+            let store = store.clone();
+            async move {
+                store
+                    .sync_forge_repos(ForgeRepoSync {
+                        forge: "github",
+                        host: "github.com",
+                        account_external_id: "7",
+                        repos: &repos,
+                        complete: true,
+                        run_started: at,
+                        now: at,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        sync(vec![seen("web", 1), seen("api", 2)], t0).await;
+        let key = "delivery.github_budget_percent";
+        for (name, percent) in [("web", 50), ("api", 10)] {
+            let p = store
+                .get_project_by_key(&format!("github.com/acme/{name}"))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut d = axle::domain::ProjectDelivery::defaults(&p, t0);
+            d.stages = vec![axle::domain::DeliveryStage::InPr];
+            d.github_enabled = true;
+            store.set_project_delivery(&d, None, None).await.unwrap();
+            settings::set(
+                &*store,
+                t0,
+                SettingScope::Project(p.id),
+                key,
+                &json!(percent),
+            )
+            .await
+            .unwrap();
+        }
+        let shared = ["acme/web", "acme/api"];
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        assert_eq!(p.for_repos(shared).percent, 10, "both visible: api's 10");
+        // The installation stops listing api.
+        sync(vec![seen("web", 1)], t0 + Duration::hours(1)).await;
+        let p = BudgetPercents::load(&*store).await.unwrap();
+        assert_eq!(p.for_repos(shared).percent, 50, "api no longer counts");
+    }
+);

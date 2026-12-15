@@ -5,9 +5,10 @@
 //! App installation, a token) serves the repositories of several projects. A credential's
 //! percent is the **lowest** among the projects whose repositories it served last; a
 //! repository no project reads counts with the workspace value (the owner's defaults, else
-//! the built-in 60), and so does a credential that has served nothing yet. The lowest wins so
-//! that a project which asks the engine to leave more of a shared budget to other tools gets
-//! that, whatever its neighbours set.
+//! the built-in 60), and so does a credential that has served nothing yet. A project no App
+//! installation sees any more (`Project::no_longer_visible`) does not count. The lowest wins
+//! so that a project which asks the engine to leave more of a shared budget to other tools
+//! gets that, whatever its neighbours set.
 //!
 //! The runner resolves a [`BudgetPercents`] from the settings and the projects' delivery each
 //! tick and hands it to the transport, which looks a credential's percent up on each reserve:
@@ -123,7 +124,16 @@ impl BudgetPercents {
     /// Reads the settings and the projects' delivery and resolves them.
     pub async fn load(store: &dyn Store) -> StoreResult<Self> {
         let all = crate::service::settings::all_effective(store).await?;
-        let deliveries = store.list_project_delivery().await?;
+        let mut deliveries = store.list_project_delivery().await?;
+        // Like `queue::qualifying_repos`: a project no installation sees any more is not read.
+        let gone: std::collections::HashSet<ProjectId> = store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| p.no_longer_visible())
+            .map(|p| p.id)
+            .collect();
+        deliveries.retain(|d| !gone.contains(&d.project_id));
         Ok(Self::resolve(&all, &deliveries))
     }
 
