@@ -38,8 +38,8 @@ release no longer reads.
 - **Rollouts.** On Postgres the chart's `migrate` init container migrates each new pod
   before its server starts. Migrators take turns on one advisory lock, and the runtime
   role's `GRANT`s run under it too, so pods starting together are safe without a
-  pre-upgrade Job. The chart runs one replica with `maxSurge: 0`, so the old pod stops
-  before the new one migrates.
+  pre-upgrade Job. The chart rolls out with `maxSurge: 1` and `maxUnavailable: 0`, so
+  old pods keep serving on the schema a new pod migrated until it is ready.
 - **Rollback.** An older axl starts on a database a newer one migrated with additive
   migrations, so `helm rollback` across additive releases is safe, and so is an old pod
   restarting mid-rollout, as long as the older release is newer than v0.2.6: v0.2.6 and

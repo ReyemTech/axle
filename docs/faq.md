@@ -29,10 +29,11 @@ for either.
 
 ## Can I run more than one replica?
 
-Not yet. UI sessions and the login, enroll and webhook limits are kept in the database, so
-they already work across replicas, but the rest of the work to run several is still under
-way, so Axle runs as a single replica. See
-[architecture](architecture.md#why-a-single-replica).
+Yes, with Postgres: set `replicaCount` in the Helm chart. SQLite stays one replica (the chart
+refuses more). Postgres must be reached directly or through a session-mode pooler, not
+pgbouncer in transaction mode: the leader lock, the event relay's `LISTEN` and the
+migration lock need session-level connections. See
+[architecture](architecture.md#running-more-than-one-replica).
 
 ## What happens when an agent crashes mid-task?
 

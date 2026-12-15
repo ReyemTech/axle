@@ -3,14 +3,13 @@
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/axle)](https://artifacthub.io/packages/search?repo=axle)
 
 The Helm chart is published as an OCI artifact next to the image and listed on
-[Artifact Hub](https://artifacthub.io/packages/search?repo=axle). It runs Axle as a single
-replica with SQLite on a PVC or an external Postgres. Every value is documented in the
+[Artifact Hub](https://artifacthub.io/packages/search?repo=axle). It runs Axle with SQLite on
+a PVC (one replica) or an external Postgres (one or more replicas). Every value is documented in the
 [chart README](../../deploy/helm/axle/README.md), [values.yaml](../../deploy/helm/axle/values.yaml)
 and [values.schema.json](../../deploy/helm/axle/values.schema.json).
 
-The server runs as one replica, so scale it up, not out: [supported
-scale](../configuration.md#supported-scale) has the measured agent counts per database and
-what to tune.
+[Supported scale](../configuration.md#supported-scale) has the measured agent counts per
+database and what to tune; to scale out, see [several replicas](#several-replicas).
 
 ## Install
 
@@ -51,7 +50,7 @@ Charts published before this signing was added (0.1.13 and earlier) carry no sig
 
 | Value | Default | Meaning |
 |---|---|---|
-| `replicaCount` | `1` | Must be 1; the schema rejects anything else (see [architecture](../architecture.md#why-a-single-replica)). |
+| `replicaCount` | `1` | More than 1 needs `database.mode: postgres` ([several replicas](#several-replicas)); the chart refuses it with SQLite. |
 | `image.repository` / `image.tag` | `ghcr.io/reyemtech/axle` / chart appVersion | The image. |
 | `database.mode` | `sqlite` | `sqlite` (PVC at `/data`, `Recreate` rollouts) or `postgres`. |
 | `database.existingSecret` / `database.urlKey` | `""` / `DATABASE_URL` | Postgres only: the Secret and key holding the connection URL. |
@@ -248,19 +247,48 @@ ui:
 
 Agents are not affected by any of this: `/mcp` and `/v1` always need a bearer token.
 
+## Several replicas
+
+With `database.mode: postgres`, set `replicaCount` above 1:
+
+```yaml
+replicaCount: 3
+database:
+  mode: postgres
+  existingSecret: axle-db
+```
+
+The chart then adds a PodDisruptionBudget (`minAvailable: 1`) and spreads the pods across
+nodes (soft: `ScheduleAnyway`). Postgres rolls out with `maxSurge: 1` and
+`maxUnavailable: 0` at any replica count: a new pod migrates and turns ready before an old
+one stops. Requirements:
+
+- **A direct connection.** `DATABASE_URL` must reach Postgres directly or through a
+  session-mode pooler, **not pgbouncer in transaction mode**: the leader lease's advisory
+  lock, the event relay's `LISTEN/NOTIFY` and the migration lock need session-level
+  connections.
+- **Connections per replica:** `AXL_DB_POOL_SIZE` plus the leader connection, the relay's
+  listener and up to 6 cluster-lock connections; size `max_connections` for all replicas.
+- **Synchronised node clocks** (NTP), for the leader heartbeat.
+- **Rollback** (`helm rollback`) works across additive migrations when the release you roll
+  back to is newer than v0.2.6 ([releasing](../releasing.md#schema-changes-across-releases)).
+
+Per-token API rate limits stay per replica, so with N replicas a token may make up to N
+times `AXL_RATE_LIMIT_PER_SEC` ([architecture](../architecture.md#running-more-than-one-replica)).
+SQLite stays one replica with `Recreate` rollouts; the chart refuses `replicaCount` above 1.
+
 ## Ingress
 
-Axle streams events over SSE, so the ingress must not buffer responses and must keep idle
-connections open. For ingress-nginx:
+Axle streams events over SSE (`/v1/events`, `/ui/live`), so the ingress must not buffer
+responses and must keep idle connections open. With `className` empty or an nginx class,
+the chart sets these ingress-nginx annotations itself; set a key in `ingress.annotations`
+to override it, or the equivalent for another controller:
 
 ```yaml
 ingress:
   enabled: true
   className: nginx
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  # set by the chart: proxy-buffering "off", proxy-read-timeout and proxy-send-timeout "3600"
   hosts:
     - host: axle.example.com
   tls:

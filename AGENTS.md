@@ -82,8 +82,9 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
   the previous value. "Archive"/"ack" hides, it does not delete.
 - **Event bus** (`src/events.rs`): after each commit an outbox row is written, then broadcast
   in process. `/v1/events` and the UI's `/ui/live` SSE stream consume it. Events are hints;
-  durable state is always re-read from inboxes and tasks. In-process state is why the server
-  runs as a single replica.
+  durable state is always re-read from inboxes and tasks. On Postgres each replica relays
+  every replica's outbox rows (`LISTEN/NOTIFY`), so the server runs as several replicas;
+  SQLite stays one.
 - **Identity is never a tool argument.** The bridge adds the token and `X-Axl-Host/Harness/
   Project/Session` headers; the server resolves project → agent → session. Peer-written text
   is returned framed as information, not instructions.
