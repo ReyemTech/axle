@@ -1299,9 +1299,11 @@ origin <branch>` or `git rebase --onto`.
 With [`delivery.register_stacks`](web-ui.md#settings) on (the default), the engine registers a
 chain of open PRs as a GitHub stack, so GitHub shows it as one. A chain is an open, non-draft
 PR whose base is the head branch of an open linked PR, and so on down to the default branch.
-When no linked PR has that head branch, the open PR whose head it is counts as the parent even
-though no task links it (a repository pass stores every open PR it reads, linked or not): the
-chain goes on below it, and the `stack_register` and `stack_retarget` reasons
+When no linked PR has that head branch (or only a merged or closed one the child does not
+record as its parent, on a reused branch), the open PR whose head it is counts as the parent
+even though no task links it (a repository pass stores every open PR it reads, linked or not).
+Its snapshot must still be current: one the newest complete repository read did not refresh
+left the open list, and is no parent. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
 end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
 under the child PR's task, since the parent has none.
 The engine reads which stack each PR is in once per pass and acts only on what it has read:

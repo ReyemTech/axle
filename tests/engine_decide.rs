@@ -1424,6 +1424,103 @@ store_matrix!(pass_stacks_on_an_unlinked_open_base, |store: Arc<
     );
 });
 
+/// A repository-level observation of acme/web starting at `at`.
+async fn repo_read(store: &Arc<dyn Store>, at: OffsetDateTime, ok: bool, truncated: bool) {
+    let k = PrKey { number: 0, ..key() };
+    store
+        .record_engine_observation(&axle::store::NewEngineObservation {
+            id: uuid::Uuid::now_v7(),
+            key: &k,
+            reason: axle::store::WorkReason::Reconcile,
+            attempt: 0,
+            started_at: at,
+            finished_at: at,
+            duration_ms: 1,
+            outcome: if ok {
+                axle::store::ObserveOutcome::Ok
+            } else {
+                axle::store::ObserveOutcome::Failed
+            },
+            error_class: (!ok).then_some("forge"),
+            error: (!ok).then_some("boom"),
+            prs_read: 1,
+            written: 1,
+            truncated,
+        })
+        .await
+        .unwrap();
+}
+
+/// Whether the stack rules name unlinked PR #2 as PR #9's base, after a repository read
+/// that starts after #2's snapshot was taken.
+async fn named_after_read(store: Arc<dyn Store>, ok: bool, truncated: bool) -> bool {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    unlinked_pr(&store, 2, "feat/b", "main").await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    repo_read(&store, T0 + Duration::minutes(1), ok, truncated).await;
+    pass(&store, &clock).run().await;
+    [
+        reasons(&store, "stack_register", 9).await,
+        reasons(&store, "stack_retarget", 9).await,
+    ]
+    .concat()
+    .iter()
+    .any(|r| r.contains("base is #2 (not linked to a task)"))
+}
+
+// The unlinked base's open snapshot is older than the newest complete repository read: it
+// left the open list (merged or closed unseen), so it is no parent.
+store_matrix!(
+    pass_drops_an_unlinked_base_the_last_read_missed,
+    |store: Arc<dyn Store>| async move {
+        assert!(!named_after_read(store, true, false).await);
+    }
+);
+
+// A failed or truncated newest read proves nothing: the base is still taken.
+store_matrix!(
+    pass_keeps_an_unlinked_base_after_a_failed_read,
+    |store: Arc<dyn Store>| async move {
+        assert!(named_after_read(store, false, false).await);
+    }
+);
+
+store_matrix!(
+    pass_keeps_an_unlinked_base_after_a_truncated_read,
+    |store: Arc<dyn Store>| async move {
+        assert!(named_after_read(store, true, true).await);
+    }
+);
+
+// The linked PR on the base branch merged and the branch was reused by an open PR no task
+// links: the open one is the parent.
+store_matrix!(
+    pass_prefers_an_open_unlinked_base_over_a_merged_linked_one,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        let other = other_task(&tasks, &owner).await;
+        stacked_pr(&store, &delivery, other, 1, "feat/b", "main", None).await;
+        let mut merged = snapshot("passing");
+        merged.change.number = 1;
+        merged.change.source_branch = "feat/b".into();
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.taken_at = T0 + Duration::seconds(1);
+        store_snapshot(&store, &merged).await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_retarget", 9).await,
+            vec![
+                "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
+        );
+    }
+);
+
 // A closed PR on the base branch is no fallback parent, and a linked PR there is never
 // named as unlinked.
 store_matrix!(pass_ignores_a_closed_unlinked_base, |store: Arc<

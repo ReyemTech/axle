@@ -603,7 +603,12 @@ impl RulePass {
                     }
                 }
             }
-            if found.is_none()
+            // No linked parent, or only a merged or closed one the child's row does not
+            // record (a reused branch): an open PR no task links on that head is the parent.
+            let fallback = found.as_ref().is_none_or(|(f, _)| {
+                f.change.state != CrState::Open && want != Some(f.change.number)
+            });
+            if fallback
                 && let Some(s) = self
                     .store
                     .open_snapshot_by_head(&key.forge, &key.host, &key.repo_path, &branch)
@@ -613,6 +618,7 @@ impl RulePass {
                 && s.change.number != snap.change.number
                 && !linked.contains(&s.change.number)
                 && !out.iter().any(|p| p.change.number == s.change.number)
+                && self.still_open(&s).await?
             {
                 unlinked.push(s.change.number);
                 found = Some((s, None));
@@ -623,6 +629,37 @@ impl RulePass {
             out.push(parent);
         }
         Ok((out, unlinked))
+    }
+
+    /// Whether the stored open snapshot of a PR no task links can still be taken as open.
+    /// Only linked PRs are read one by one once they leave the open list, so an unlinked
+    /// PR that merged or closed keeps its last open snapshot: one the newest complete
+    /// repository read (succeeded, not truncated) did not refresh is gone from the open
+    /// list, and so is one older than `max_snapshot_age`.
+    async fn still_open(&self, s: &PrSnapshot) -> StoreResult<bool> {
+        if self
+            .max_snapshot_age
+            .and_then(|max| stale_by(s, max, self.clock.now()))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let key = s.key();
+        let newest = self
+            .store
+            .latest_engine_observations()
+            .await?
+            .into_iter()
+            .find(|o| {
+                o.key.forge == key.forge
+                    && o.key.host.eq_ignore_ascii_case(&key.host)
+                    && o.key.repo_path.eq_ignore_ascii_case(&key.repo_path)
+            });
+        Ok(!newest.is_some_and(|o| {
+            o.outcome == crate::store::ObserveOutcome::Ok
+                && !o.truncated
+                && s.taken_at < o.started_at
+        }))
     }
 
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
