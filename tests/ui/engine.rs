@@ -1227,8 +1227,12 @@ async fn budget_shows_the_share_setting_and_capped_repos_link_to_it() {
     let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
     assert_eq!(
         select_texts(&page, "a.engine-budget-setting"),
-        ["Change the GitHub budget share"],
-        "only the capped repo links to the setting"
+        ["See the GitHub budget share that applies"],
+        "only the capped repo links to the share"
     );
-    assert_eq!(page.attrs("a.engine-budget-setting", "href"), [href]);
+    // To the Budget table, whose "Percent set by" links the setting that caps it.
+    assert_eq!(
+        page.attrs("a.engine-budget-setting", "href"),
+        ["#engine-budget"]
+    );
 }

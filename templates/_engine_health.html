@@ -100,7 +100,7 @@
           <td class="num">{% if let Some(o) = r.last %}{{ self.took(o.duration_ms) }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{% if let Some(o) = r.last %}{{ o.prs_read }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{{ r.snapshots_open }} open of {{ r.snapshots_total }}</td>
-          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}{% if *chip == "failed" %}{% call ui::chip(chip, word, "", "mono") %}{% endcall %}{% else %}{% call ui::chip(chip, word) %}{% endcall %}{% endif %} {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}{% if self.budget_capped(r) %} <a class="engine-budget-setting" href="{{ self.budget_href() }}">Change the GitHub budget share</a>{% endif %}</td>
+          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}{% if *chip == "failed" %}{% call ui::chip(chip, word, "", "mono") %}{% endcall %}{% else %}{% call ui::chip(chip, word) %}{% endcall %}{% endif %} {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}{% if self.budget_capped(r) %} <a class="engine-budget-setting" href="{{ self.budget_href() }}">See the GitHub budget share that applies</a>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

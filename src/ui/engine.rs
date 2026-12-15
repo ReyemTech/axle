@@ -625,8 +625,14 @@ impl HealthPanel {
         })
     }
 
+    /// Where a capped repo's note links: the Budget table, whose "Percent set by" names and
+    /// links the setting that caps each credential (a project's override or your defaults);
+    /// your defaults' row when this server shows no budgets.
     fn budget_href(&self) -> &'static str {
-        BUDGET_SETTING_HREF
+        match &self.h.runtime {
+            Some(rt) if !rt.budgets.is_empty() => "#engine-budget",
+            _ => BUDGET_SETTING_HREF,
+        }
     }
 
     /// The repo's last observe stopped at the engine's budget share.

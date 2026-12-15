@@ -491,8 +491,9 @@ It has two tabs:
     or **failed**, how long it took, PRs read), the snapshots stored (open of total) and a
     note: **truncated** (more open PRs than one pass reads; later passes rotate through
     them; a pass that went on from where a failed or capped one stopped shows it too), the
-    failure class (`budget_capped` links to **Change the GitHub budget share**, the
-    `delivery.github_budget_percent` setting), **never** (waiting for the first reconcile)
+    failure class (`budget_capped` links to **See the GitHub budget share that applies**:
+    the Budget table below, whose **Percent set by** links the project override or your
+    default of `delivery.github_budget_percent` that caps it), **never** (waiting for the first reconcile)
     or **not read** (no delivery stages, GitHub off or another host, with rows still
     stored).
   - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
