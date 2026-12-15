@@ -661,16 +661,7 @@ impl AutonomyService {
             .children_of(&ids)
             .await?
             .into_iter()
-            .filter(|c| {
-                matches!(
-                    c.status,
-                    TaskStatus::Planning
-                        | TaskStatus::Claimed
-                        | TaskStatus::Blocked
-                        | TaskStatus::Review
-                        | TaskStatus::Delivering
-                )
-            })
+            .filter(live_child)
             .filter_map(|c| c.parent_id)
             .collect();
         let (mut nudged, mut blocked) = (0, 0);
@@ -800,6 +791,18 @@ impl AutonomyService {
                             of: a.max_nudges,
                         },
                     );
+                    // Read again just before the wake: a subtask taken on during the pass.
+                    // shortcut: not in the wake's transaction, so a claim landing in this
+                    // instant still lets one nudge through; the stop itself is guarded.
+                    if self
+                        .store
+                        .children_of(&[task.id])
+                        .await?
+                        .iter()
+                        .any(live_child)
+                    {
+                        continue;
+                    }
                     let idle_before = now - Duration::minutes(i64::from(a.idle_minutes));
                     let NudgeOutcome::Sent(session) = wake
                         .nudge_owner(&task, WakeTrigger::AutonomyResume, idle_before, text)
@@ -1277,6 +1280,19 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+/// A subtask being worked on: its parent's progress is its own, so the parent is left alone.
+/// An `open` one does not count: its holder is still nudged to start it.
+fn live_child(c: &Task) -> bool {
+    matches!(
+        c.status,
+        TaskStatus::Planning
+            | TaskStatus::Claimed
+            | TaskStatus::Blocked
+            | TaskStatus::Review
+            | TaskStatus::Delivering
+    )
 }
 
 #[cfg(test)]
