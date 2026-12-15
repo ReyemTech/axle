@@ -65,6 +65,8 @@ pub const UNAVAILABLE: &str = "axle unavailable";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a one-shot run's `tools/list` waits for the server before it lists the catalog.
+const ONE_SHOT_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A chat session (`SessionSource::RequestMeta`) not seen for this long stops heartbeating
 /// and loses its upstream connection.
@@ -1428,22 +1430,36 @@ impl ServerHandler for Bridge {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        // A run that has not enrolled lists the built-in tools: no request reaches the server.
-        if self.inner.config.enrol != Enrol::AtStart {
+        // With the session off no request reaches the server. A one-shot run lists the
+        // server's tools (an embedder's too): listing resolves no caller, so it enrols nothing.
+        if self.inner.config.enrol == Enrol::Never {
             return Ok(ListToolsResult::with_all_items(AxleMcp::tool_definitions()));
         }
-        let remote = match self.upstream(self.inner.config.session_id, None).await {
-            Ok(client) => match tokio::time::timeout(CALL_TIMEOUT, client.list_all_tools()).await {
-                Ok(Ok(tools)) => Some(tools),
-                _ => {
-                    self.discard(&client).await;
+        let fetch = async {
+            match self.upstream(self.inner.config.session_id, None).await {
+                Ok(client) => {
+                    match tokio::time::timeout(CALL_TIMEOUT, client.list_all_tools()).await {
+                        Ok(Ok(tools)) => Some(tools),
+                        _ => {
+                            self.discard(&client).await;
+                            None
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.problem(&reason);
                     None
                 }
-            },
-            Err(reason) => {
-                self.problem(&reason);
-                None
             }
+        };
+        // A one-shot run is not held up by an outage: it waits briefly, then lists the catalog.
+        let remote = if self.inner.config.enrol == Enrol::AtStart {
+            fetch.await
+        } else {
+            tokio::time::timeout(ONE_SHOT_LIST_TIMEOUT, fetch)
+                .await
+                .ok()
+                .flatten()
         };
         Ok(ListToolsResult::with_all_items(
             remote.unwrap_or_else(AxleMcp::tool_definitions),

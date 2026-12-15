@@ -4816,12 +4816,17 @@ async fn one_shot_codex_bridge_enrols_only_when_a_tool_is_called() {
         .env("AXL_HEARTBEAT_MS", "50");
     let bridge = connect(cmd).await;
 
+    // The listing goes to the server (a 404 here, then the version probe, so the built-in
+    // catalog); it enrols nothing.
     let tools = bridge.client.list_all_tools().await.unwrap();
     assert_eq!(tool_names(&tools), tool_names(&AxleMcp::tool_definitions()));
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
-        seen.lock().unwrap().is_empty(),
-        "nothing before a tool call: {:?}",
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|p| p == "/mcp" || p == "/healthz"),
+        "only the listing before a tool call: {:?}",
         seen.lock().unwrap()
     );
     assert!(sessions_dir_is_empty(&home.0), "no session file");
@@ -4835,4 +4840,73 @@ async fn one_shot_codex_bridge_enrols_only_when_a_tool_is_called() {
     let (ok, stderr) = bridge.close().await;
     assert!(ok);
     assert!(stderr.contains("one-shot `codex review` run"), "{stderr}");
+}
+
+/// `ext_echo`: an embedder's tool for the listing test; never called.
+struct Echo;
+
+#[async_trait::async_trait]
+impl axle::embed::ToolHandler for Echo {
+    async fn call(
+        &self,
+        _: axle::embed::ToolContext,
+        _: serde_json::Map<String, Value>,
+    ) -> Result<axle::embed::ToolOutput, axle::embed::ToolError> {
+        Ok(axle::embed::ToolOutput::text("echo"))
+    }
+}
+
+#[tokio::test]
+async fn one_shot_codex_bridge_lists_the_servers_extension_tools() {
+    let (store, _file) = common::sqlite_store().await;
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap();
+    let tools = axle::embed::ToolSet::new().with(axle::embed::ExtTool::new(
+        "ext_echo",
+        "an embedder's tool",
+        serde_json::json!({"type": "object", "properties": {}}),
+        Arc::new(Echo),
+    ));
+    let server = axle::embed::ServerBuilder::new(config, store.clone())
+        .with_mcp_tools(tools)
+        .build()
+        .unwrap();
+    let auth = axle::service::auth::AuthService::new(store.clone(), Arc::new(SystemClock));
+    let (_, token) = auth.create("bridge").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, server.router()).into_future());
+
+    let home = TempDir::new();
+    let work = TempDir::new();
+    let codex = common::fake_bin::fake_bin(
+        &work.0.join("bin"),
+        "codex",
+        "#!/bin/sh\n\"$AXL_BIN\" bridge --harness codex\nstatus=$?\nexit $status\n",
+    );
+    let mut cmd = Command::new(&codex);
+    cmd.args(["exec", "hello"])
+        .current_dir(&work.0)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("AXL_BIN", env!("CARGO_BIN_EXE_axl"))
+        .env("HOME", home.0.to_str().unwrap())
+        .env("AXL_SERVER_URL", url.as_str())
+        .env("AXL_TOKEN", token.as_str())
+        .env("AXL_HEARTBEAT_MS", "50");
+    let bridge = connect(cmd).await;
+
+    let names = tool_names(&bridge.client.list_all_tools().await.unwrap());
+    assert!(names.iter().any(|n| n == "ext_echo"), "{names:?}");
+    assert!(names.iter().any(|n| n == "whoami"), "{names:?}");
+    // Listing is not a tool call: the run is still no session.
+    assert!(store.list_sessions(None).await.unwrap().is_empty());
+    assert!(sessions_dir_is_empty(&home.0), "no session file");
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok);
+    assert!(stderr.contains("one-shot `codex exec` run"), "{stderr}");
 }
