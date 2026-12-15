@@ -177,7 +177,11 @@ pub async fn backup(
         &extensions,
         state.config.trusted_proxy_header.as_deref(),
     );
-    if let Err(retry_after) = state.enroll_limit.check(ip, state.clock.now()) {
+    if let Err(retry_after) = state
+        .enroll_limit
+        .check(state.store.as_ref(), &ip.to_string(), state.clock.now())
+        .await
+    {
         return super::rate_limited(retry_after);
     }
     let Ok(permit) = state.backup_lock.clone().try_acquire_owned() else {

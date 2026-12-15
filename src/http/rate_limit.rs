@@ -1,6 +1,12 @@
-//! Request rate limits (spec §7): an in-memory token bucket per key — per bearer token for
-//! the API, per client IP for UI logins. The MVP runs one replica, so process memory is the
-//! whole picture.
+//! Request rate limits (spec §7): a token bucket per key.
+//!
+//! - [`SharedLimiter`]: the unauthenticated endpoints' limits (UI login, enroll and device
+//!   login per client IP, the delivery and forge webhooks per hook), kept in the database
+//!   (`rate_buckets`, `Store::take_rate_token`), so every replica draws from the same bucket.
+//! - [`RateLimiter`]: in process memory, so per replica: the per-token API limit
+//!   (`AXL_RATE_LIMIT_PER_SEC`, `AXL_RATE_LIMIT_BURST`) and an embedder's extension-route
+//!   limits. With N replicas behind a load balancer a token may reach up to N times its
+//!   limit; it bounds a runaway client, not an attacker, so it stays off the database.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -9,6 +15,7 @@ use std::sync::Mutex;
 use time::OffsetDateTime;
 
 use crate::domain::TokenId;
+use crate::store::{RateTake, Store};
 
 /// Above this many buckets, `check` first drops the ones that have fully refilled (they are
 /// indistinguishable from a fresh bucket), so unauthenticated keys cannot grow the map forever.
@@ -70,6 +77,63 @@ impl<K: Eq + Hash> RateLimiter<K> {
         }
         let wait = (1.0 - bucket.tokens) / self.per_sec;
         Err((wait.ceil() as u64).max(1))
+    }
+}
+
+/// A token bucket per key kept in the database, shared by every replica (see the module
+/// docs). Same refill rule as [`RateLimiter`]: `burst` at once, refilled at `per_sec`.
+pub struct SharedLimiter {
+    /// The `rate_buckets.limiter` value; one per limit.
+    name: &'static str,
+    per_sec: f64,
+    burst: f64,
+}
+
+impl SharedLimiter {
+    /// `per_min` requests per minute sustained, up to `per_min` at once (at least 1), under
+    /// the limiter name `name`.
+    pub fn per_minute(name: &'static str, per_min: u32) -> Self {
+        let per_min = per_min.max(1);
+        Self {
+            name,
+            per_sec: f64::from(per_min) / 60.0,
+            burst: f64::from(per_min),
+        }
+    }
+
+    /// The limiter's name (`rate_buckets.limiter`).
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Takes one request from `key`'s bucket at `now`. `Err(secs)`: over the limit, retry
+    /// after `secs` whole seconds (at least 1). A store error refuses the request (retry
+    /// after 1 second) and is logged: a limit that cannot be counted is not skipped, so an
+    /// outage cannot open the login form to unlimited guessing.
+    pub async fn check(
+        &self,
+        store: &dyn Store,
+        key: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), u64> {
+        let take = RateTake {
+            limiter: self.name,
+            key,
+            burst: self.burst,
+            per_sec: self.per_sec,
+            now,
+        };
+        match store.take_rate_token(&take).await {
+            Ok(taken) if taken.granted => Ok(()),
+            Ok(taken) => {
+                let wait = (1.0 - taken.tokens) / self.per_sec;
+                Err((wait.ceil() as u64).max(1))
+            }
+            Err(e) => {
+                eprintln!("axl: rate limit {} not checked: {e}", self.name);
+                Err(1)
+            }
+        }
     }
 }
 

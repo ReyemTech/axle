@@ -1420,6 +1420,61 @@ impl Store for PausingStore {
         self.inner.leader_heartbeat().await
     }
 
+    async fn create_ui_session(&self, session: &axle::store::UiSessionRow) -> StoreResult<()> {
+        self.before("create_ui_session").await;
+        self.maybe_fail("create_ui_session")?;
+        self.inner.create_ui_session(session).await
+    }
+
+    async fn ui_session(
+        &self,
+        id: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<axle::store::UiSessionRow>> {
+        self.before("ui_session").await;
+        self.inner.ui_session(id, now).await
+    }
+
+    async fn touch_ui_session(
+        &self,
+        id: &str,
+        now: time::OffsetDateTime,
+        stale_before: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("touch_ui_session").await;
+        self.maybe_fail("touch_ui_session")?;
+        self.inner.touch_ui_session(id, now, stale_before).await
+    }
+
+    async fn ui_session_realms(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<(String, String)>> {
+        self.before("ui_session_realms").await;
+        self.inner.ui_session_realms(now).await
+    }
+
+    async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
+        self.before("delete_ui_session").await;
+        self.maybe_fail("delete_ui_session")?;
+        self.inner.delete_ui_session(id).await
+    }
+
+    async fn prune_ui_sessions(&self, now: time::OffsetDateTime) -> StoreResult<u64> {
+        self.before("prune_ui_sessions").await;
+        self.maybe_fail("prune_ui_sessions")?;
+        self.inner.prune_ui_sessions(now).await
+    }
+
+    async fn take_rate_token(
+        &self,
+        take: &axle::store::RateTake<'_>,
+    ) -> StoreResult<axle::store::RateTaken> {
+        self.before("take_rate_token").await;
+        self.maybe_fail("take_rate_token")?;
+        self.inner.take_rate_token(take).await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

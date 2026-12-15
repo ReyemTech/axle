@@ -1863,6 +1863,56 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn create_ui_session(&self, session: &crate::store::UiSessionRow) -> StoreResult<()> {
+        self.timed("create_ui_session", self.inner.create_ui_session(session))
+            .await
+    }
+
+    async fn ui_session(
+        &self,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::UiSessionRow>> {
+        self.timed("ui_session", self.inner.ui_session(id, now))
+            .await
+    }
+
+    async fn touch_ui_session(
+        &self,
+        id: &str,
+        now: OffsetDateTime,
+        stale_before: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "touch_ui_session",
+            self.inner.touch_ui_session(id, now, stale_before),
+        )
+        .await
+    }
+
+    async fn ui_session_realms(&self, now: OffsetDateTime) -> StoreResult<Vec<(String, String)>> {
+        self.timed("ui_session_realms", self.inner.ui_session_realms(now))
+            .await
+    }
+
+    async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
+        self.timed("delete_ui_session", self.inner.delete_ui_session(id))
+            .await
+    }
+
+    async fn prune_ui_sessions(&self, now: OffsetDateTime) -> StoreResult<u64> {
+        self.timed("prune_ui_sessions", self.inner.prune_ui_sessions(now))
+            .await
+    }
+
+    async fn take_rate_token(
+        &self,
+        take: &crate::store::RateTake<'_>,
+    ) -> StoreResult<crate::store::RateTaken> {
+        self.timed("take_rate_token", self.inner.take_rate_token(take))
+            .await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

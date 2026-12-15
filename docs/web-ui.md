@@ -15,12 +15,15 @@ from the server's bind address and `AXL_PUBLIC_URL`. Browsers share cookies betw
 one host, so two servers on one machine (say `:7420` and `:7421`) each need their own name, or
 using one would sign you out of the other. The name stays the same across restarts.
 
-Sessions live in the server's memory, so a restart forgets them. If you then press a button
-or send a form with a session the server does not know, nothing is done: the page reloads
+Sessions are stored in the database (by a hash of the cookie, never the cookie itself), so a
+restart keeps them and every replica of one database knows them. A session ends 12 hours
+after login, or when the sign-in settings change (`AXL_UI_AUTH`, `AXL_ADMIN_SECRET` or the
+trusted header). If you press a button or send a form with a session the server does not know
+(it expired, or another server overwrote the cookie), nothing is done: the page reloads
 with a fresh session and shows **Your session was refreshed, please try again.** Send it
 again. (With a sign-in, you go to the login page instead.)
 
-A tab left open across a restart or an expired session heals by itself. Its live connection
+A tab left open across an expired session heals by itself. Its live connection
 reconnects, gets a fresh session and asks the page to reload, so the page picks up the new
 session's token before you click anything (at most once per 30 seconds); other tabs open on
 the same server catch up the same way. A page where you have typed something (a reply, a plan

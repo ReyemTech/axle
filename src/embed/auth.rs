@@ -279,15 +279,16 @@ struct UiSessionAuth {
 #[async_trait::async_trait]
 impl Authenticator for UiSessionAuth {
     async fn authenticate(&self, parts: &Parts) -> Result<Option<Principal>, AuthError> {
-        Ok(
-            crate::ui::live_session(&self.state, &parts.headers).map(|session| {
-                Principal::ambient(
-                    "ui",
-                    session.csrf,
-                    vec![Grant::new(self.scope, Role::Owner)],
-                )
-            }),
-        )
+        let session = crate::ui::live_session(&self.state, &parts.headers)
+            .await
+            .map_err(|e| AuthError::new(format!("reading the UI session: {e}")))?;
+        Ok(session.map(|session| {
+            Principal::ambient(
+                "ui",
+                session.csrf,
+                vec![Grant::new(self.scope, Role::Owner)],
+            )
+        }))
     }
 }
 

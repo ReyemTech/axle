@@ -46,6 +46,7 @@ mod scopes;
 mod sessions;
 mod signals;
 mod tasks;
+mod ui_sessions;
 mod untracked;
 mod usage;
 mod wake;
@@ -83,6 +84,7 @@ pub use scopes::{
 pub use sessions::*;
 pub use signals::*;
 pub use tasks::*;
+pub use ui_sessions::*;
 pub use untracked::*;
 pub use usage::*;
 pub use wake::*;
@@ -1817,6 +1819,35 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<()>;
     /// The last leader heartbeat, if a leader ever wrote one.
     async fn leader_heartbeat(&self) -> StoreResult<Option<LeaderHeartbeat>>;
+
+    // ---- web UI sessions and shared request limits (`store::ui_sessions`) ----
+    /// Stores a new UI session, first deleting every session that expired at or before its
+    /// `created_at`.
+    async fn create_ui_session(&self, session: &UiSessionRow) -> StoreResult<()>;
+    /// The UI session keyed `id` (`ui_session_key` of its cookie), if it is live at `now`
+    /// (`expires_at` is after `now`).
+    async fn ui_session(&self, id: &str, now: OffsetDateTime) -> StoreResult<Option<UiSessionRow>>;
+    /// Sets the session's `last_seen` to `now` when it is older than `stale_before`
+    /// (one guarded statement, so concurrent requests write it once). Returns whether it did.
+    async fn touch_ui_session(
+        &self,
+        id: &str,
+        now: OffsetDateTime,
+        stale_before: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Every UI session live at `now`, as `(id, realm)`: what a server checks against its own
+    /// sign-in rules once at start (`ui::sweep_foreign_sessions`).
+    async fn ui_session_realms(&self, now: OffsetDateTime) -> StoreResult<Vec<(String, String)>>;
+    /// Ends the UI session keyed `id` (logout). Returns whether it existed.
+    async fn delete_ui_session(&self, id: &str) -> StoreResult<bool>;
+    /// Deletes every UI session that expired at or before `now`; returns how many.
+    async fn prune_ui_sessions(&self, now: OffsetDateTime) -> StoreResult<u64>;
+    /// Takes one token from the bucket of `take.key` under `take.limiter`, refilled for the
+    /// time since its last request (a fresh bucket is full; a clock that steps back refills
+    /// nothing). One guarded upsert, so concurrent requests each see the one before: of two
+    /// racing for the last token, exactly one is granted. A request that finds its bucket full
+    /// also deletes the limiter's buckets idle long enough to be full again.
+    async fn take_rate_token(&self, take: &RateTake<'_>) -> StoreResult<RateTaken>;
     /// The billing of each session's newest usage record (by `occurred_at`, then id); a
     /// session with no record is left out.
     async fn session_billing(

@@ -680,6 +680,10 @@ async fn store_calls_per_route() {
 
     // Budgets: none of these grows with the number of tasks, agents or sessions (each was
     // several reads per row before). Raise one only with a reason.
+    // Every `/ui` budget includes one session call: UI sessions live in the database so
+    // every replica knows them, so each request reads its session (`ui_session`, one
+    // primary-key read) or, without a cookie, starts one (`create_ui_session`). That call
+    // replaced an in-memory lookup and raised each `/ui` budget by one.
     // A full page computes the top bar's shared counts when no tab is open; they include the
     // human inbox's unread count (one read) since the live counters (Activity's "N unread").
     // Quick scope choices add one constant-time project_activity read to rank the five
@@ -698,58 +702,58 @@ async fn store_calls_per_route() {
     // one `get_agent` per card: one more call on this small board, a constant one, where a
     // large one saved a call per card (`needs_you_calls_do_not_grow_with_items`). Each page
     // whose top bar computes the shared counts here pays that one call.
-    budget("top bar", &pulse, 22);
-    budget("top bar, computed", &pulse_cold, 22);
-    budget("top bar, shared", &pulse_shared, 0);
-    budget("strip summary, shared", &strip_shared, 0);
-    budget("scope controls, shared", &scope_shared, 0);
-    budget("counters, shared", &counters_shared, 0);
+    budget("top bar", &pulse, 23);
+    budget("top bar, computed", &pulse_cold, 23);
+    budget("top bar, shared", &pulse_shared, 1);
+    budget("strip summary, shared", &strip_shared, 1);
+    budget("scope controls, shared", &scope_shared, 1);
+    budget("counters, shared", &counters_shared, 1);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
-    budget("board, boosted", &board_boosted, 37);
-    budget("snooze in place", &snooze, 4);
-    budget("ack in place", &ack, 6);
+    budget("board, boosted", &board_boosted, 38);
+    budget("snooze in place", &snooze, 5);
+    budget("ack in place", &ack, 7);
 
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
     // its agents' sessions and Recent (the shared counts include the unread count).
-    budget("home", &overview, 36);
-    budget("home, boosted", &home_boosted, 15);
-    budget("home attention re-fetch", &home_attention, 3);
-    budget("home panel re-fetch", &home_panel, 14);
+    budget("home", &overview, 37);
+    budget("home, boosted", &home_boosted, 16);
+    budget("home attention re-fetch", &home_attention, 4);
+    budget("home panel re-fetch", &home_panel, 15);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 27);
-    budget("activity, all messages", &activity_all, 27);
+    budget("activity", &activity, 28);
+    budget("activity, all messages", &activity_all, 28);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 24);
-    budget("activity, boosted", &activity_boosted, 6);
-    budget("activity finished, boosted", &finished_boosted, 3);
+    budget("activity, finished", &finished, 25);
+    budget("activity, boosted", &activity_boosted, 7);
+    budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 58);
+    budget("board", &board_page, 59);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 33);
-    budget("projects, boosted", &projects_boosted, 12);
+    budget("projects", &projects, 34);
+    budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
-    budget("project page", &project_page, 39);
-    budget("project page, boosted", &project_boosted, 16);
+    budget("project page", &project_page, 40);
+    budget("project page, boosted", &project_boosted, 17);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 22);
-    budget("settings, a project", &settings_project, 22);
-    budget("settings, boosted", &settings_boosted, 3);
+    budget("settings", &settings, 23);
+    budget("settings, a project", &settings_project, 23);
+    budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
-    budget("setting saved in place", &setting_saved, 4);
-    budget("needs", &needs, 21);
+    budget("setting saved in place", &setting_saved, 5);
+    budget("needs", &needs, 22);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 47);
+    budget("task page", &task, 48);
     // Engine: the top bar and one read per panel (queue, repos, failures, budget, removals).
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read.
-    budget("engine", &engine, 30);
+    budget("engine", &engine, 31);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
