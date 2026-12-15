@@ -114,9 +114,13 @@ rebuild step. `tests/migrations.rs` pins this behaviour.
   `migrations/patched/<backend>/<same file name>` holds the copy, and
   `store::migrate::{POSTGRES,SQLITE}_PATCHES` runs it in place of the original under the
   original's checksum, so databases that applied the original still match and pending ones
-  run the copy. A copy may only add `ANALYZE` statements (the effect stays the same);
-  `patched_migrations_only_add_analyze` checks it. Example: `202612132230_delivery_merges`
-  (#429), whose new tables had no statistics when its `UPDATE` was planned.
+  run the copy. A copy either only adds `ANALYZE` statements, or restructures queries and
+  has a test that runs the original and the copy on the same seeded database and compares
+  every row of the tables they write (listed in `EQUIVALENCE_TESTED`);
+  `patched_migrations_only_add_analyze` checks it. Examples: `202612132230_delivery_merges`
+  on Postgres (#429, `ANALYZE`: its new tables had no statistics when its `UPDATE` was
+  planned) and on SQLite (an indexed temp table for the `auto_merged` lookup,
+  `patched_delivery_merges_writes_identical_rows`).
 - Migrations run through `store::migrate::run_logged` (progress lines on stderr). On
   Postgres a migrator takes sqlx's advisory lock with `pg_try_advisory_lock` and retries
   with backoff instead of queueing, and sets `client_connection_check_interval`, so a
