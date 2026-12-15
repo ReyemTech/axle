@@ -7,6 +7,104 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/ReyemTech/axle/compare/v0.2.6...v0.2.7) - 2026-12-15
+
+### Added
+
+- rules declare the snapshot fields they need
+- keep owner grants, device-poll pacing and the token expiry in the database
+- serve MCP statelessly over streamable HTTP
+- prioritise engine work and show where each read came from
+- make the engine's GitHub budget share a setting
+- snapshot field freshness and a compare-and-swap snapshot write
+- share wake-routing and UI-merge locks across replicas
+- stack on an unlinked open base PR
+- find an open PR snapshot by its head branch
+- keep UI sessions and login, enroll and webhook limits in the database
+
+### Fixed
+
+- refresh Home's delivery line with the live panel
+- preserve expanded Board cache scope
+- *(ui)* clarify applicable engine rules
+- *(engine)* omit inapplicable delivery stage rules
+- coalesce Board cache overflow misses
+- keep repo-pass fields when a single PR is read
+- queue reads only for the snapshots a rule waits on
+- queue a full read for an auto-merge candidate a webhook patched
+- gate rules on stale fields of the other PRs they read
+- auto-merge waits on a patch received during the full read, not when off
+- show the stored token expiry only while a read token is configured and present
+- issue an owner grant only while its approved request is unexpired
+- read a task change's linked PRs on the whole budget share
+- hold work queued during a run apart from the running attempt
+- keep what was queued during a run apart from the run's own priority
+- keep a work item's priority until it finishes, and give background reads at least one unit
+- *(store)* start on a newer axl's additive migrations
+- reconcile bridge wakes after a lagged or reconnected stream
+- *(store)* run the runtime grants under the migration lock
+- link a capped repo to the budget share that applies
+- update every credential's applied share, not only up to the first rise
+- track each credential's applied share apart from its API views
+- compare a raised share against the share last applied
+- release capped work when a repo moving credentials raises a share
+- count followed PR repos at their project's budget share
+- skip repos only hidden projects read instead of counting them at the workspace share
+- ignore projects the App no longer sees when resolving the budget share
+- wake the engine when the GitHub budget share changes
+- release budget-capped work in one statement, and once after a start
+- release budget-capped work when the share rises; resolve the percent after the permit
+- send no merge-queue fallback for a finished task
+- close a merge request the queue refused before its enqueue waits
+- check Merge PR's gates again before the merge-queue fallback enqueue
+- enqueue merge-queue PRs without merge params and read a pending request before retrying
+- list extension tools in one-shot codex bridge runs
+- count fork siblings and re-read open unlinked bases every pass
+- never take a fork's head as an unlinked stack base
+- give wake routing and UI merges separate lock pools
+- turn off the idle-transaction timeout for cluster-lock holders
+- try cluster locks instead of waiting on a pooled connection
+- no stale stack view or ordering round for unlinked PRs
+- keep cluster locks for as long as their guard lives
+- re-read an unlinked stack base the last repo read did not refresh
+- see unlinked siblings and keep slow-rotating unlinked bases
+- count a resumed repo pass as truncated
+- judge unlinked bases by the newest complete repo read
+- take an unlinked base only while open and over a stale merged one
+- check the deciding PR's task project before claiming low risk
+- claim low risk only for a live merge that takes the covered PR
+- read the deciding PR at its current head, down multi-task stacks
+- judge a stacked PR's low risk by the PR that decides its merge
+- accept a summary-only Codex round as review only when it was clean
+- show no low risk while any PR of the stack is paused
+- show low risk only while auto-merge is on and not paused
+- claim no merge risk for a shadow-mode decision
+- name a stack's risk only when every open PR's decision agrees
+- keep a higher stacked PR's risk off the current PR's badge
+- board shows "Ready to merge · <risk>" when a Codex round reviewed the head
+- key the UI session realm by AXL_SECRET_KEY and derive the PBKDF2 fallback off the request path
+- derive the session realm from the sign-in rules only, not the server's cookie name
+- delete UI sessions of other sign-in rules so undoing a change cannot revive them
+- derive the session realm key with PBKDF2 so stored realms are no fast secret check
+- bind UI sessions to the sign-in rules and prune rate buckets outside the take
+
+### Other
+
+- Merge pull request #461 from ReyemTech/perf/axl-13b7af98-delivery-rollup
+- delivery health counts follow-ups by day in SQL; Home delivery line
+- cache shared Board column renders
+- *(store)* look up auto-merged PRs once in the SQLite delivery_merges backfill
+- Merge pull request #455 from ReyemTech/perf/axl-92875e23-batch-wake-routing
+- Merge pull request #449 from ReyemTech/feat/axl-ca654a24-migration-safety
+- Merge pull request #442 from ReyemTech/feat/axl-d6c91c32-snapshot-groundwork
+- batch wake-routing store calls
+- let budget-capped work wait for GitHub's reset
+- Merge pull request #441 from ReyemTech/feat/axl-f4db3106-advisory-locks
+- Merge pull request #439 from ReyemTech/feat/axl-d643f7f6-unlinked-base
+- index the delivery_merges backfill lookups
+- Merge pull request #420 from ReyemTech/fix/axl-4225f11c-ready-risk-badge
+- Merge pull request #431 from ReyemTech/feat/axl-e762d648-ui-sessions-db
+
 ## [0.2.6](https://github.com/ReyemTech/axle/compare/v0.2.5...v0.2.6) - 2026-12-15
 
 ### Added
