@@ -561,6 +561,58 @@ async fn bus_nudge_reaches_the_delivery_engine() {
     runner.await.unwrap();
 }
 
+/// Raising the budget share wakes an idle engine: the repo the share capped is read at once,
+/// not at GitHub's reset or the next reconcile.
+#[tokio::test]
+async fn a_budget_share_change_wakes_the_engine() {
+    let f = fx(
+        &[("AXL_ENGINE_RECONCILE_SECS", "3600")],
+        &["acme/web", "acme/api", "acme/cli"],
+    )
+    .await;
+    f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
+    let key = "delivery.github_budget_percent";
+    let user = axle::settings::SettingScope::User;
+    axle::service::settings::set(&*f.state.store, T0, user, key, &json!(20))
+        .await
+        .unwrap();
+    let engine = Arc::new(Engine::from_state(&f.state).unwrap());
+    let shutdown = axle::http::Shutdown::new();
+    let runner = tokio::spawn(engine.clone().run(shutdown.clone()));
+    let queued = |f: &Fx| {
+        let store = f.store.clone();
+        async move { store.list_engine_work(10).await.unwrap() }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = queued(&f).await;
+            if rows.len() == 1 && rows[0].last_error_class.as_deref() == Some("budget_capped") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the 20 % share caps one of the three repos");
+    axle::service::settings::set(&*f.state.store, T0, user, key, &json!(100))
+        .await
+        .unwrap();
+    f.state
+        .bus
+        .publish(axle::events::Event::settings_changed(user, key))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !queued(&f).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new share releases the capped repo at once");
+    shutdown.trigger();
+    runner.await.unwrap();
+}
+
 #[tokio::test]
 async fn untracked_project_nudges_nothing() {
     let f = fx(&[], &[]).await;

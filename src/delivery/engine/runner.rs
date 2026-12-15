@@ -432,6 +432,10 @@ impl Engine {
                     () = self.handle.nudged() => break,
                     event = events.recv() => match event {
                         Ok(crate::events::Event::EngineNudge { .. }) => break,
+                        // The budget share changed: apply it, and release what it held back,
+                        // now rather than at the next reconcile.
+                        Ok(crate::events::Event::SettingsChanged { key, .. })
+                            if key == super::budget::KEY => break,
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
                             (self.log)(format!("engine: missed {dropped} bus event(s)"));
