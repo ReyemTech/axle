@@ -10,14 +10,49 @@
 //! - **Readers:** `delivery_merge` (one row, with its files) and `delivery_merge_outcomes`
 //!   (the non-release merges in a window, with whether each was reverted or fixed forward;
 //!   a project filter matches the project of the task holding the PR now, else the stored
-//!   one, so a merge linked after it was recorded counts in its task's project).
+//!   one, so a merge linked after it was recorded counts in its task's project), and
+//!   `delivery_followup_days`, the same merges counted in SQL by whole day before the
+//!   window's end: what the metrics page and Home read (a few hundred rows, not one per
+//!   merge).
 
 use time::OffsetDateTime;
 
 use crate::delivery::followups::{FollowUp, MergeFacts, MergedByKind, RevertMarks, counted_path};
 use crate::domain::ProjectId;
 
+use crate::delivery::followups::FollowupCounts;
 pub use crate::delivery::followups::MergeOutcome;
+
+/// One microsecond short of a day: `delivery_followup_days` numbers a merge `d` when it
+/// was merged in `[until - (d + 1) days, until - d days)`, so `d = (us before until - 1) /
+/// DAY_US`.
+pub const DAY_US: i64 = 86_400_000_000;
+
+/// The follow-up counts of the merges `delivery_followup_days` read that were merged
+/// `days_before` whole days before the filter's `until`: in `[until - (days_before + 1)
+/// days, until - days_before days)`. A window `[until - a days, until - b days)` is the sum
+/// of the days `b..a` (`sum_days`), exactly as `followups::count` over the merges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowupDay {
+    pub days_before: i64,
+    pub counts: FollowupCounts,
+}
+
+/// The counts of the days in `newer..older` (whole days before `until`): the merges in
+/// `[until - older days, until - newer days)`.
+pub fn sum_days(days: &[FollowupDay], newer: i64, older: i64) -> FollowupCounts {
+    let mut c = FollowupCounts::default();
+    for d in days
+        .iter()
+        .filter(|d| d.days_before >= newer && d.days_before < older)
+    {
+        c.merges += d.counts.merges;
+        c.followed_up += d.counts.followed_up;
+        c.reverted += d.counts.reverted;
+        c.fixed_forward += d.counts.fixed_forward;
+    }
+    c
+}
 
 /// What the delivery engine saw of one merged PR.
 #[derive(Debug, Clone)]

@@ -1918,6 +1918,13 @@ impl Store for SqliteStore {
         SqliteStore::delivery_merge_outcomes(self, filter).await
     }
 
+    async fn delivery_followup_days(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<super::FollowupDay>> {
+        SqliteStore::delivery_followup_days(self, filter).await
+    }
+
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         SqliteStore::process_metrics(self, filter).await
     }

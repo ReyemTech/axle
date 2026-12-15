@@ -11,8 +11,8 @@ use crate::delivery::followups::{
 };
 use crate::domain::ProjectId;
 use crate::store::{
-    DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome, StoreError, StoreResult,
-    axle_merged_by, merged_row, stale_write,
+    DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
+    StoreError, StoreResult, axle_merged_by, merged_row, stale_write,
 };
 
 use super::PostgresStore;
@@ -376,5 +376,64 @@ impl PostgresStore {
                 })
             })
             .collect()
+    }
+
+    /// `delivery_merge_outcomes` counted by whole day before `until` in SQL (see the SQLite
+    /// backend); the day from the exact microsecond interval.
+    pub(super) async fn delivery_followup_days(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<FollowupDay>> {
+        let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "WITH f AS (
+                 SELECT repo, followup_of_number AS number,
+                        bool_or(followup_kind = 'revert') AS reverted,
+                        bool_or(followup_kind = 'fix_forward') AS fixed_forward
+                   FROM delivery_merges
+                  WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
+                    AND merged_at >= $1
+                  GROUP BY repo, followup_of_number),
+             m AS (
+                 SELECT m.repo, m.number,
+                        ((extract(epoch FROM ($2 - m.merged_at)) * 1000000)::bigint - 1) / $4
+                            AS day
+                   FROM delivery_merges m
+                  WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
+                    AND m.merged_at >= $1 AND m.merged_at < $2
+                    AND ($3::uuid IS NULL OR EXISTS (
+                     SELECT 1 FROM projects p
+                      WHERE p.scope_id = axl_current_scope()
+                        AND (p.id = $3::uuid OR p.merged_into = $3::uuid)
+                        AND p.id = COALESCE(
+                            (SELECT t.project_id FROM task_prs t
+                              WHERE t.scope_id = axl_current_scope() AND t.repo = m.repo
+                                AND t.number = m.number
+                              LIMIT 1),
+                            m.project_id))))
+             SELECT m.day, count(*), count(f.number),
+                    count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward)
+               FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
+              GROUP BY m.day ORDER BY m.day",
+        )
+        .bind(filter.since)
+        .bind(filter.until)
+        .bind(filter.project.map(|p| p.as_uuid()))
+        .bind(DAY_US)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(days_before, merges, followed_up, reverted, fixed_forward)| FollowupDay {
+                    days_before,
+                    counts: crate::delivery::followups::FollowupCounts {
+                        merges,
+                        followed_up,
+                        reverted,
+                        fixed_forward,
+                    },
+                },
+            )
+            .collect())
     }
 }

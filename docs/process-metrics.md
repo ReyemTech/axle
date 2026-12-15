@@ -104,6 +104,34 @@ request reads and their stages; a pull request Axle has not read since it
 started reading `createdAt` counts from its link. A sample counts in the project
 of its task.
 
+### How Delivery health is read
+
+Delivery health reads its facts directly (merges, wait episodes and the task-flow
+first push and deployment). There is no rollup table, so every count and percentile
+is exact:
+
+- **Follow-ups** are counted in the database by whole day before the snapshot: at most
+  180 rows, not one per merge. Every window the page shows (the period, the one before
+  it and each of the 12 weeks) starts and ends a whole number of days before the
+  snapshot, so adding up its days gives exactly the per-merge count.
+- **Owner waits and first push to deployed** read their samples in the window, so the
+  p50 and p90 are exact. A log-bucketed histogram rollup would only approximate them.
+
+Measured with `tests/bench_stats.rs` (`delivery_health`) at full scale in a release
+build: 200,000 merges, 100,000 owner waits and 50,000 tasks over 400 days.
+
+| Read | Postgres | SQLite |
+|---|---|---|
+| The three reads, 12-week window (84 days) | 19–36 ms | 60–111 ms |
+| The three reads, 90-day period and the one before (180 days) | 39–61 ms | 124–242 ms |
+| Whole metrics report, 30 days | 127–151 ms | 233–278 ms |
+| Whole metrics report, 90 days | 194–203 ms | 318–407 ms |
+| Home's delivery line | 11–14 ms | 25–39 ms |
+
+The SQLite ranges come from a machine running other builds at the same time. A
+rollup is worth adding only if these miss their targets on a real server: under
+100 ms for the three reads and under 300 ms for the page.
+
 ## Cycle time
 
 The page shows the number of samples and the average duration for each interval.

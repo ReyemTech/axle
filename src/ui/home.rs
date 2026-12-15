@@ -13,6 +13,9 @@
 //!   live agents, autonomy and delivery health.
 //! - **Agents**: live first; stale ones behind a labelled toggle.
 //! - **Recent**: tasks finished in the last two hours.
+//! - **Delivery health**: one line under the lede, the last 30 days' follow-up rate, owner
+//!   wait and first push to deployed (`service::process_metrics::summary`), linking to
+//!   Metrics; left out while the scope has none of them.
 //!
 //! Everything follows the project scope (`?project=`, else the remembered one). Two regions
 //! re-fetch themselves: Needs you and Stuck on each pushed `pulse` (the snapshot is current
@@ -700,6 +703,8 @@ struct HomePage {
     attention: Attention,
     panel: Panel,
     panel_url: String,
+    /// The delivery-health line (`DeliverySummary::words`) and its Metrics link.
+    delivery: Option<(String, String)>,
     /// Home with the scope it shows, All projects included (`?project=`): what its live
     /// counters are counted in, whatever scope is remembered later.
     counters_page: String,
@@ -716,6 +721,11 @@ pub async fn home(
     let attention = attention_of(&state, &mut labels, &scope, session.csrf.clone()).await?;
     let pulse = attention.snap.pulse.clone();
     let panel = panel_of(&state, &mut labels, &scope, &session.csrf, Some(&pulse)).await?;
+    let delivery =
+        crate::service::process_metrics::summary(&*state.store, scope.id, state.clock.now())
+            .await?
+            .words()
+            .map(|w| (w, scope.url("/ui/metrics")));
     let shell = if session.partial {
         Shell::content_only(&session, Nav::Home)
     } else {
@@ -727,6 +737,7 @@ pub async fn home(
         attention,
         panel,
         panel_url: scope.url("/ui/home/panel"),
+        delivery,
         counters_page: format!(
             "/ui/?{}",
             serde_urlencoded::to_string([("project", scope.param.as_deref().unwrap_or_default())])

@@ -1984,6 +1984,12 @@ pub trait Store: Send + Sync {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<MergeOutcome>>;
+    /// `delivery_merge_outcomes`' merges counted by whole day before `filter.until`
+    /// (`FollowupDay`), newest day first; days without a merge are left out.
+    async fn delivery_followup_days(
+        &self,
+        filter: &DeliveryMergeFilter,
+    ) -> StoreResult<Vec<FollowupDay>>;
 
     // ---- delivery waits (see `store::delivery_waits`) ----
 
