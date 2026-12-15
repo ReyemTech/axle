@@ -1505,7 +1505,9 @@ pub trait Store: Send + Sync {
     /// Records a push (`PushWrite`) on every task `w.session` holds (`planning`, `claimed`,
     /// `blocked`, `review` or `delivering`) whose workspace is `w.path` on `w.branch`, or
     /// that has a linked PR with head branch `w.branch` and no workspace on that branch
-    /// elsewhere, replacing the task's previous push. Returns those tasks' ids.
+    /// elsewhere, replacing the task's previous push. A report of unpushed work never
+    /// replaces a push recorded for another branch: it can only be an older branch's
+    /// invalidation, and the newer push stands. Returns those tasks' ids.
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>>;
     /// The task's last recorded push, if any.
     async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>>;

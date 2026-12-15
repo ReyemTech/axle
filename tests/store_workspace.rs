@@ -447,6 +447,18 @@ const SHA2: &str = "2222222222222222222222222222222222222222";
 
 /// Links PR #7 to `task` straight in the store and gives it head `feat/pr` at `head`.
 async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::domain::TaskPr {
+    open_pr_n(env, by, task, 7, "feat/pr", head).await
+}
+
+/// Links PR `n` to `task` straight in the store, its head `head_ref` at `head`.
+async fn open_pr_n(
+    env: &Env,
+    by: &Resolved,
+    task: &Task,
+    n: i64,
+    head_ref: &str,
+    head: &str,
+) -> axle::domain::TaskPr {
     use axle::domain::{PrLinkedBy, PrState};
     use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot};
     env.store
@@ -454,8 +466,8 @@ async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::dom
             task: task.id,
             pr: NewTaskPr {
                 repo: "reyemtech/axle".into(),
-                number: Some(7),
-                url: "https://github.com/reyemtech/axle/pull/7".into(),
+                number: Some(n),
+                url: format!("https://github.com/reyemtech/axle/pull/{n}"),
                 linked_by: PrLinkedBy::Agent,
                 project_id: None,
             },
@@ -469,10 +481,10 @@ async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::dom
         .update_pr_snapshot(
             &PrSnapshot {
                 repo: "reyemtech/axle".into(),
-                number: 7,
+                number: n,
                 state: PrState::Open,
                 title: "Change".into(),
-                head_ref: "feat/pr".into(),
+                head_ref: head_ref.into(),
                 head_sha: head.into(),
                 base_ref: "main".into(),
                 default_branch: Some("main".into()),
@@ -489,7 +501,8 @@ async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::dom
         .task_prs(&[task.id])
         .await
         .unwrap()
-        .pop()
+        .into_iter()
+        .find(|p| p.number == Some(n))
         .expect("the linked PR")
 }
 
@@ -695,5 +708,56 @@ store_matrix!(
                 .is_empty()
         );
         assert!(!handoff_ready(&done, push.as_ref(), &pr));
+    }
+);
+
+store_matrix!(
+    an_older_branch_invalidation_never_replaces_a_newer_push,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::handoff_ready;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        let pr_b = open_pr_n(&env, &a, &task, 8, "feat/b", SHA2).await;
+        env.svc
+            .record_push(&a, "/w", "feat/a", SHA1, false)
+            .await
+            .unwrap();
+        // One call switches the worktree to `feat/b` and pushes it: B's clean report lands
+        // first, then the invalidation of A's watch.
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false)
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/a", SHA1, true)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the stale invalidation matches no task"
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            (push.branch.as_str(), push.head.as_str(), push.unpushed),
+            ("feat/b", SHA2, false)
+        );
+        let task = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert!(handoff_ready(&task, Some(&push), &pr_b));
+        // Unpushed work on the recorded branch still lands.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, true)
+            .await
+            .unwrap();
+        assert!(
+            env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
     }
 );

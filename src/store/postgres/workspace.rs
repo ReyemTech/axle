@@ -174,6 +174,7 @@ impl PostgresStore {
                     pushed_session = $1
               WHERE owner_session_id = $1
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
+                AND (NOT $4 OR pushed_branch IS NULL OR pushed_branch = $2)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.task_id = tasks.id AND w.branch = $2 AND w.path = $6)
                      OR (EXISTS (SELECT 1 FROM task_prs p
