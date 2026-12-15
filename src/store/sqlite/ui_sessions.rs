@@ -87,6 +87,22 @@ impl SqliteStore {
         Ok(touched)
     }
 
+    pub(super) async fn ui_session_realms(
+        &self,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, realm FROM ui_sessions WHERE scope_id = ?1 AND expires_at > ?2",
+        )
+        .bind(self.db.scope())
+        .bind(ts::enc(now))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("id")?, r.try_get("realm")?)))
+            .collect()
+    }
+
     pub(super) async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;

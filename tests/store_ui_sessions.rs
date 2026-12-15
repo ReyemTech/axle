@@ -473,10 +473,35 @@ backend_matrix!(
         let rotated = server(Some("another-secret-0123456789")).await;
         let refused = send(&rotated, get("/ui/", &cookie)).await;
         assert_eq!(refused.location.as_deref(), Some("/ui/login"));
-        // Back under the first secret it is live again (nothing was deleted).
-        assert_eq!(
-            send(&guarded, get("/ui/", &cookie)).await.status,
-            StatusCode::OK
-        );
+        // Undoing the change does not bring it back: the server under the other rules deleted
+        // it.
+        let restored = server(Some(SECRET)).await;
+        let refused = send(&restored, get("/ui/", &cookie)).await;
+        assert_eq!(refused.location.as_deref(), Some("/ui/login"));
+
+        // A server that starts under new rules deletes the sessions it would refuse, read or
+        // not.
+        let login = send(
+            &restored,
+            post("/ui/login", None, &format!("secret={SECRET}")),
+        )
+        .await;
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let other = server(Some("another-secret-0123456789")).await;
+        let page = send(
+            &other,
+            post("/ui/login", None, "secret=another-secret-0123456789"),
+        )
+        .await;
+        assert_eq!(page.status, StatusCode::SEE_OTHER);
+        let back = server(Some(SECRET)).await;
+        let refused = send(&back, get("/ui/", &cookie)).await;
+        assert_eq!(refused.location.as_deref(), Some("/ui/login"));
     }
 );

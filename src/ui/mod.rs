@@ -86,6 +86,9 @@ const FORM_LIMIT: usize = 256 * 1024;
 pub struct UiState {
     /// Login attempts per client IP, shared by every replica.
     login_limit: SharedLimiter,
+    /// Set once this server has deleted the stored sessions its sign-in rules do not accept
+    /// ([`sweep_foreign_sessions`]).
+    swept: tokio::sync::OnceCell<()>,
     /// This server's session cookie name.
     cookie: String,
     /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
@@ -127,6 +130,7 @@ impl UiState {
     pub fn new(cookie: String) -> Self {
         Self {
             login_limit: SharedLimiter::per_minute("ui_login", LOGIN_PER_MINUTE),
+            swept: tokio::sync::OnceCell::new(),
             notice_cookie: format!("{cookie}_notice"),
             scope_cookie: format!("{cookie}_scope"),
             cookie,
@@ -156,6 +160,7 @@ async fn create_session(
         partial: false,
         scope: None,
     };
+    sweep_foreign_sessions(state).await;
     let identity: String = identity.chars().take(IDENTITY_MAX).collect();
     let key = ui_session_key(&ctx.id);
     state
@@ -236,6 +241,29 @@ pub(crate) fn session_realm(state: &AppState, key: &str) -> String {
         .collect()
 }
 
+/// Once per server (its first session read or start): deletes every stored session whose
+/// realm its sign-in rules do not give, so a session revoked by a change of the admin secret,
+/// mode or trusted header stays revoked if the change is undone. A failure is logged and
+/// retried on the next request.
+async fn sweep_foreign_sessions(state: &AppState) {
+    let swept = state
+        .ui
+        .swept
+        .get_or_try_init(|| async {
+            let now = state.clock.now();
+            for (key, realm) in state.store.ui_session_realms(now).await? {
+                if !constant_time_eq(&realm, &session_realm(state, &key)) {
+                    state.store.delete_ui_session(&key).await?;
+                }
+            }
+            Ok::<(), crate::store::StoreError>(())
+        })
+        .await;
+    if let Err(e) = swept {
+        eprintln!("axl: ui sessions of other sign-in rules not swept: {e}");
+    }
+}
+
 /// Whether `value` has the shape of a session cookie (64 lowercase hex digits); anything
 /// else is not looked up.
 fn session_shaped(value: &str) -> bool {
@@ -255,13 +283,19 @@ async fn load_session(
     if !session_shaped(cookie) {
         return Ok(None);
     }
+    sweep_foreign_sessions(state).await;
     let key = ui_session_key(cookie);
     let Some(row) = state.store.ui_session(&key, now).await? else {
         return Ok(None);
     };
     // Started under other sign-in rules (none before a secret was set, another secret or
     // header): not a session here.
+    // A row written by a server with other rules after this one swept: it goes too, so
+    // undoing the change cannot bring it back.
     if !constant_time_eq(&row.realm, &session_realm(state, &key)) {
+        if let Err(e) = state.store.delete_ui_session(&key).await {
+            eprintln!("axl: ui session of other sign-in rules not deleted: {e}");
+        }
         return Ok(None);
     }
     let stale_before = now - LAST_SEEN_EVERY;

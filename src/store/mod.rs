@@ -1834,6 +1834,9 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         stale_before: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// Every UI session live at `now`, as `(id, realm)`: what a server checks against its own
+    /// sign-in rules once at start (`ui::sweep_foreign_sessions`).
+    async fn ui_session_realms(&self, now: OffsetDateTime) -> StoreResult<Vec<(String, String)>>;
     /// Ends the UI session keyed `id` (logout). Returns whether it existed.
     async fn delete_ui_session(&self, id: &str) -> StoreResult<bool>;
     /// Deletes every UI session that expired at or before `now`; returns how many.

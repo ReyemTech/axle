@@ -1446,6 +1446,14 @@ impl Store for PausingStore {
         self.inner.touch_ui_session(id, now, stale_before).await
     }
 
+    async fn ui_session_realms(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<(String, String)>> {
+        self.before("ui_session_realms").await;
+        self.inner.ui_session_realms(now).await
+    }
+
     async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
         self.before("delete_ui_session").await;
         self.maybe_fail("delete_ui_session")?;

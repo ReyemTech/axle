@@ -1833,6 +1833,13 @@ impl Store for PostgresStore {
         PostgresStore::touch_ui_session(self, id, now, stale_before).await
     }
 
+    async fn ui_session_realms(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<(String, String)>> {
+        PostgresStore::ui_session_realms(self, now).await
+    }
+
     async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
         PostgresStore::delete_ui_session(self, id).await
     }

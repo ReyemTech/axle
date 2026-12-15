@@ -1818,6 +1818,13 @@ impl Store for SqliteStore {
         SqliteStore::touch_ui_session(self, id, now, stale_before).await
     }
 
+    async fn ui_session_realms(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<(String, String)>> {
+        SqliteStore::ui_session_realms(self, now).await
+    }
+
     async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
         SqliteStore::delete_ui_session(self, id).await
     }

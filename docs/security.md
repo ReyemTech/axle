@@ -216,7 +216,9 @@ browser carried. Each session is bound to the sign-in rules it started under: an
 mode, the trusted header's name and the session's key, under a key derived from the admin
 secret with 600,000 rounds of PBKDF2-HMAC-SHA256 (once per process), so a copy of the
 database is no fast check of the secret. Setting a secret where there was none, changing
-it, or changing the mode or header signs everyone out.
+it, or changing the mode or header signs everyone out for good: a server deletes the stored
+sessions its rules do not accept when it first serves the UI, so undoing the change does not
+bring them back.
 
 ## GitHub token
 

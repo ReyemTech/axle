@@ -1890,6 +1890,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn ui_session_realms(&self, now: OffsetDateTime) -> StoreResult<Vec<(String, String)>> {
+        self.timed("ui_session_realms", self.inner.ui_session_realms(now))
+            .await
+    }
+
     async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
         self.timed("delete_ui_session", self.inner.delete_ui_session(id))
             .await
