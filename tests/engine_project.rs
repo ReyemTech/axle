@@ -1093,6 +1093,10 @@ store_matrix!(
             notes[0]
         );
         // 13's push is projected first, then 12's.
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("aaaa1111".into(), "bbbb2222".into(), Some(true)),
+            ("pppp2222".into(), "aaaa2222".into(), Some(true)),
+        ]);
         b.change.head_sha = "bbbb2222".into();
         *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
         f.next_drain(&obs).await;
