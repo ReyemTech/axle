@@ -23,6 +23,9 @@ no histogram crate.
   (`target/<profile>/axl` next to the example, or `--axl-bin`) on a free loopback port. It
   never takes a server URL. It refuses to bind port 7420 and refuses a non-loopback
   `--pg-url`.
+  (Update 2026-12-15: a separate remote mode, `--target-url`, now drives an existing staging
+  server under a guard; see [Soak remote mode](2026-12-15-soak-remote-mode-design.md). Local
+  mode is unchanged.)
 - **Its own data only.** SQLite: a file in a new temp directory. Postgres: a new
   `axl_soak_<random>` database on the given server, created with the admin URL and dropped
   (`WITH (FORCE)`) when the step ends. The token comes from `axl token create` run against

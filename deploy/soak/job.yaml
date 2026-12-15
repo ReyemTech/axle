@@ -1,0 +1,100 @@
+# A cluster soak: the load and soak harness (Dockerfile.soak) as a Job in the staging
+# namespace, driving the staging Axle there through its Service. Never point it at
+# production; the harness refuses axle.cac-1.reyem.tech and any host that is not loopback,
+# *.svc, *.svc.cluster.local or a --staging-host, and needs --staging for all but loopback.
+#
+# Before applying (see "Cluster soak" in CONTRIBUTING.md):
+#   - a staging Axle released as `axle` in namespace axle-soak, with its metrics listener on
+#     (metrics.enabled, port 9420), the rate limits lifted and the three work.* settings set;
+#   - the image built by the manual "soak image" workflow: replace <sha> below;
+#   - the bearer token in Secret axle-soak-token, key `token`:
+#       kubectl -n axle-soak create secret generic axle-soak-token --from-literal=token=<token>
+#
+#   kubectl -n axle-soak apply -f deploy/soak/job.yaml
+#   kubectl -n axle-soak logs -f job/axle-soak      # the summary is printed at the end
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: axle-soak
+  namespace: axle-soak
+  labels:
+    app.kubernetes.io/name: axle-soak
+spec:
+  backoffLimit: 0
+  # A full ladder plus a 15-minute soak fits well inside 4 hours.
+  activeDeadlineSeconds: 14400
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: axle-soak
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # distroless `nonroot`; fsGroup makes the emptyDir below writable for it.
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        # Never on the Axle pod's node: the load generator must not steal its CPU.
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: axle
+                  app.kubernetes.io/instance: axle
+      containers:
+        - name: soak
+          image: ghcr.io/reyemtech/axle-soak:<sha>
+          imagePullPolicy: IfNotPresent
+          args:
+            - --target-url=http://axle.axle-soak.svc:7420
+            - --staging
+            - --metrics-url=http://axle-metrics.axle-soak.svc:9420/metrics
+            - --ladder=10,50,100,150
+            - --step-secs=300
+            - --soak-secs=900
+            - --out=/work/soak-out
+          env:
+            - name: AXL_SOAK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: axle-soak-token
+                  key: token
+            # Optional: count the staging database's connections in pg_stat_activity.
+            # - name: AXL_SOAK_PG_STAT_URL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: axle-soak-pg-stat
+            #       key: url
+            # Recorded in summary.json under `machine`, next to this pod's cgroup limits.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: NODE_TYPE
+              value: "<node type, e.g. the Rackspace Spot server class>"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: 1Gi

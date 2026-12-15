@@ -7,7 +7,7 @@
 //!     --pg-url postgres://postgres:x@localhost:55435/postgres --ladder 10,50 --step-secs 120
 //! ```
 //!
-//! Every step starts its own throwaway `axl serve` (built from this tree) on a free loopback
+//! Every step (in the default local mode) starts its own throwaway `axl serve` (built from this tree) on a free loopback
 //! port with a fresh database: a temp SQLite file, or a new database on the given (loopback
 //! only) Postgres that is dropped afterwards. It never talks to any other server. The server
 //! is killed when the step ends, on Ctrl-C or SIGTERM, on a panic, and (through a watchdog
@@ -23,6 +23,15 @@
 //! each step and every minute: each report breaks the server's store time down by `Store`
 //! method (from `axl_store_query_seconds`) and shows the pool, table-size and WAL gauges. See "Load and soak test" in `CONTRIBUTING.md`, and "Supported scale" in
 //! `docs/configuration.md` for the measured numbers.
+//!
+//! Remote mode (`--target-url`) drives a staging server that is already running, such as one
+//! in a cluster, with the token from `AXL_SOAK_TOKEN`: it starts no server and creates no
+//! database, and each step registers fresh projects and sessions under names unique to the
+//! run and step. A guard refuses the production host and any host that is not loopback,
+//! in-cluster (`*.svc`, `*.svc.cluster.local`) or named with `--staging-host`, and every
+//! non-loopback target needs `--staging`. Server memory and descriptors come from the
+//! target's own `/metrics` (`--metrics-url`), Postgres connections from `--pg-stat-url`.
+//! `Dockerfile.soak` packages this example; `deploy/soak/job.yaml` runs it as a Job.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -54,9 +63,15 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 const DIAG_TIMEOUT: Duration = Duration::from_secs(10);
 /// The bridge's heartbeat interval.
 const HEARTBEAT: Duration = Duration::from_secs(30);
+/// Hosts remote mode never drives, whatever the flags say: production.
+const PROD_HOSTS: &[&str] = &["axle.cac-1.reyem.tech"];
+/// The environment variable remote mode reads its bearer token from.
+const TOKEN_ENV: &str = "AXL_SOAK_TOKEN";
+/// The environment variable `--pg-stat-url` falls back to (it can hold a password).
+const PG_STAT_ENV: &str = "AXL_SOAK_PG_STAT_URL";
 
 #[derive(Parser, Clone, Debug)]
-#[command(about = "Load and soak test a throwaway axl server")]
+#[command(about = "Load and soak test a throwaway axl server, or a staging one (--target-url)")]
 struct Args {
     /// `sqlite` or `postgres`.
     #[arg(long, default_value = "sqlite")]
@@ -114,6 +129,83 @@ struct Args {
     /// Judge RSS growth only for windows at least this long (shorter ones are warm-up).
     #[arg(long, default_value_t = 600)]
     rss_judge_secs: u64,
+    /// Remote mode: drive the Axle server already running at this base URL (for example
+    /// `http://axle.axle-soak.svc:7420`) instead of starting one. The token comes from
+    /// `AXL_SOAK_TOKEN`. No server is started and no database is created.
+    #[arg(long)]
+    target_url: Option<String>,
+    /// Confirms that a non-loopback `--target-url`, `--metrics-url` or `--pg-stat-url` is a
+    /// staging server. Required for every non-loopback target.
+    #[arg(long)]
+    staging: bool,
+    /// Remote mode: an extra host name accepted as staging (exact match, repeatable), besides
+    /// loopback, `*.svc` and `*.svc.cluster.local`. The production host is always refused.
+    #[arg(long)]
+    staging_host: Vec<String>,
+    /// Remote mode: the target's `/metrics` URL (its `AXL_METRICS_BIND` listener, for example
+    /// `http://axle-metrics.axle-soak.svc:9420/metrics`), for server memory, descriptors and
+    /// the store profile.
+    #[arg(long)]
+    metrics_url: Option<String>,
+    /// Remote mode: a Postgres URL on the target's database, to count its connections in
+    /// `pg_stat_activity`. Falls back to `AXL_SOAK_PG_STAT_URL`.
+    #[arg(long)]
+    pg_stat_url: Option<String>,
+}
+
+impl Args {
+    /// `remote`, or the local backend.
+    fn mode(&self) -> &str {
+        if self.target_url.is_some() {
+            "remote"
+        } else {
+            &self.backend
+        }
+    }
+}
+
+// ------------------------------------------------------------------ target guard
+
+/// Whether remote mode may drive `url`: never the production host; loopback freely; an
+/// in-cluster service (`*.svc`, `*.svc.cluster.local`) or a `staging_hosts` entry only with
+/// `staging` set. Any other host is refused. `Ok` holds the host.
+fn check_target(
+    what: &str,
+    url: &str,
+    staging: bool,
+    staging_hosts: &[String],
+) -> Result<String, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("{what}: not a URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("{what}: the URL has no host"))?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("{what}: the URL has no host"));
+    }
+    if PROD_HOSTS.contains(&host.as_str()) {
+        return Err(format!("{what}: refusing {host}: it is production"));
+    }
+    if is_loopback(&host) {
+        return Ok(host);
+    }
+    let in_cluster = host.ends_with(".svc") || host.ends_with(".svc.cluster.local");
+    let named = staging_hosts
+        .iter()
+        .any(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&host));
+    if !in_cluster && !named {
+        return Err(format!(
+            "{what}: refusing {host}: only loopback, *.svc, *.svc.cluster.local or a \
+             --staging-host is accepted"
+        ));
+    }
+    if !staging {
+        return Err(format!(
+            "{what}: {host} is not loopback; pass --staging to confirm it is a staging server"
+        ));
+    }
+    Ok(host)
 }
 
 // ------------------------------------------------------------------ cleanup
@@ -528,7 +620,9 @@ impl Server {
             *PG_CLEANUP.lock().unwrap() = None;
         }
     }
+}
 
+impl Target {
     /// Sets `key` to `value` in the owner's defaults, through the web UI's settings form.
     async fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
         let http = reqwest::Client::builder()
@@ -578,19 +672,12 @@ impl Server {
             return Err(format!("setting {key}: HTTP {}", r.status()));
         }
         // Read it back through the API: a 303 alone does not prove it was saved.
-        let got: Value = http
-            .get(format!("{}/v1/settings", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        let now = &got["settings"][key]["value"];
-        let want: Value = serde_json::from_str(value).unwrap_or(Value::String(value.into()));
-        if *now != want {
-            return Err(format!("setting {key} did not stick: {now}"));
+        let got = self.settings().await?;
+        if !setting_matches(&got, key, value) {
+            return Err(format!(
+                "setting {key} did not stick: {}",
+                got["settings"][key]["value"]
+            ));
         }
         Ok(())
     }
@@ -601,7 +688,111 @@ async fn pg_admin(url: &str) -> Result<sqlx::PgPool, String> {
         .max_connections(1)
         .connect(url)
         .await
-        .map_err(|e| format!("connect to --pg-url: {e}"))
+        .map_err(|e| format!("connect to Postgres: {e}"))
+}
+
+/// What a step drives: a server this harness started, or a remote one.
+#[derive(Clone)]
+struct Target {
+    base: String,
+    token: String,
+    /// The server's `/metrics` URL, if it has one.
+    metrics: Option<String>,
+    /// The local server's pid (sampled with `ps` and `lsof`); `None` for a remote target,
+    /// whose memory and descriptors come from its `/metrics`.
+    pid: Option<i32>,
+    /// The SQLite write-ahead log file of a local server.
+    wal: Option<PathBuf>,
+    /// A Postgres URL and the database whose `pg_stat_activity` connections are counted
+    /// (`None`: the URL's own database).
+    pg_stat: Option<(String, Option<String>)>,
+    /// Part of every project key and host name, unique per run and step in remote mode
+    /// (empty locally, where each step has a fresh database).
+    ns: String,
+    remote: bool,
+}
+
+const SETTINGS: [(&str, &str); 3] = [
+    ("work.wake_on_new_task", "true"),
+    ("work.autonomy", "pickup"),
+    ("work.autonomy_idle_minutes", "5"),
+];
+
+impl Target {
+    fn local(server: &Server) -> Target {
+        Target {
+            base: server.base.clone(),
+            token: server.token.clone(),
+            metrics: Some(server.metrics.clone()),
+            pid: Some(server.pid),
+            wal: server.wal.clone(),
+            pg_stat: server
+                .admin_url
+                .clone()
+                .zip(server.db_name.clone())
+                .map(|(u, d)| (u, Some(d))),
+            ns: String::new(),
+            remote: false,
+        }
+    }
+
+    /// The settings the load depends on: set through the web UI on a local server; a remote
+    /// one must already have them (agents cannot write settings), unless its web UI is open
+    /// (`AXL_UI_AUTH=none`).
+    async fn ensure_settings(&self) -> Result<(), String> {
+        if self.remote {
+            let got = self.settings().await?;
+            let missing: Vec<_> = SETTINGS
+                .iter()
+                .filter(|(k, v)| !setting_matches(&got, k, v))
+                .collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for (k, v) in &missing {
+                if self.set_setting(k, v).await.is_err() {
+                    return Err(format!(
+                        "the target's settings are not ready and its web UI did not take them: \
+                         set {} in the owner's settings on the staging server first",
+                        missing
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        for (k, v) in SETTINGS {
+            self.set_setting(k, v).await?;
+        }
+        Ok(())
+    }
+
+    /// `GET /v1/settings`: the effective settings for this token.
+    async fn settings(&self) -> Result<Value, String> {
+        let http = reqwest::Client::builder()
+            .timeout(DIAG_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let r = http
+            .get(format!("{}/v1/settings", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("GET /v1/settings: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("GET /v1/settings: HTTP {}", r.status()));
+        }
+        r.json().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Whether the `/v1/settings` answer holds `key` = `value` (`value` as JSON, else a string).
+fn setting_matches(got: &Value, key: &str, value: &str) -> bool {
+    let want: Value = serde_json::from_str(value).unwrap_or(Value::String(value.into()));
+    got["settings"][key]["value"] == want
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -611,22 +802,41 @@ struct Sample {
     /// The server's CPU use as `ps` reports it (100 = one core).
     cpu_pct: Option<f64>,
     fds: u64,
-    sockets: u64,
+    /// Open sockets (a local server only: `lsof`).
+    sockets: Option<u64>,
     pg_conns: Option<i64>,
     /// The SQLite WAL file's size (SQLite only).
     wal_bytes: Option<u64>,
 }
 
 async fn sample(
-    pid: i32,
+    target: &Target,
+    http: &reqwest::Client,
     t0: Instant,
-    pg: Option<&(sqlx::PgPool, String)>,
-    wal: Option<&Path>,
+    pg: Option<&(sqlx::PgPool, Option<String>)>,
 ) -> Sample {
     let mut s = Sample {
         t_s: t0.elapsed().as_secs_f64(),
-        wal_bytes: wal.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
+        wal_bytes: target
+            .wal
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len()),
         ..Default::default()
+    };
+    if let Some(pg) = pg {
+        s.pg_conns = pg_conns(pg).await;
+    }
+    let Some(pid) = target.pid else {
+        // A remote server: its own process gauges, from its metrics listener.
+        if let Some(url) = &target.metrics
+            && let Ok(m) = scrape(http, url, t0).await
+        {
+            s.rss_kb = m.rss_bytes.map_or(0, |b| (b / 1024.0) as u64);
+            s.fds = m.open_fds.map_or(0, |n| n as u64);
+            s.wal_bytes = m.wal_bytes.map(|b| b as u64);
+        }
+        return s;
     };
     // Each probe is bounded (a stuck `lsof` is killed), so sampling cannot stall a step.
     let run = |cmd: &str, args: &[&str]| {
@@ -650,23 +860,28 @@ async fn sample(
         let text = String::from_utf8_lossy(&o.stdout);
         let lines: Vec<&str> = text.lines().skip(1).collect();
         s.fds = lines.len() as u64;
-        s.sockets = lines
-            .iter()
-            .filter(|l| l.contains("TCP") || l.contains("UDP") || l.contains(" unix "))
-            .count() as u64;
-    }
-    if let Some((pool, db)) = pg {
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = $1",
-        )
-        .bind(db)
-        .fetch_one(pool);
-        s.pg_conns = tokio::time::timeout(DIAG_TIMEOUT, count)
-            .await
-            .ok()
-            .and_then(Result::ok);
+        s.sockets = Some(
+            lines
+                .iter()
+                .filter(|l| l.contains("TCP") || l.contains("UDP") || l.contains(" unix "))
+                .count() as u64,
+        );
     }
     s
+}
+
+/// Connections to the database in `pg_stat_activity`, this probe's own excluded.
+async fn pg_conns((pool, db): &(sqlx::PgPool, Option<String>)) -> Option<i64> {
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE datname = coalesce($1, current_database()) AND pid <> pg_backend_pid()",
+    )
+    .bind(db.as_deref())
+    .fetch_one(pool);
+    tokio::time::timeout(DIAG_TIMEOUT, count)
+        .await
+        .ok()
+        .and_then(Result::ok)
 }
 
 // ------------------------------------------------------------------ agents
@@ -675,6 +890,8 @@ type Mcp = RunningService<RoleClient, ClientConfig>;
 
 struct Shared {
     base: String,
+    /// See `Target::ns`.
+    ns: String,
     token: String,
     http: reqwest::Client,
     stats: Stats,
@@ -742,8 +959,20 @@ fn next_rand(state: &Mutex<u64>) -> u64 {
     z ^ (z >> 31)
 }
 
-fn project_key(p: usize) -> String {
-    format!("github.com/axl-soak/team-{p}")
+fn project_key(ns: &str, p: usize) -> String {
+    if ns.is_empty() {
+        format!("github.com/axl-soak/team-{p}")
+    } else {
+        format!("github.com/axl-soak/{ns}-team-{p}")
+    }
+}
+
+fn host_name(ns: &str, idx: usize) -> String {
+    if ns.is_empty() {
+        format!("soak-{idx}")
+    } else {
+        format!("soak-{ns}-{idx}")
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -918,7 +1147,8 @@ impl Drop for InFlight<'_> {
 async fn connect_agent(sh: &Arc<Shared>, idx: usize, per_project: usize) -> Result<Agent, String> {
     let session = uuid::Uuid::now_v7().to_string();
     let project = idx / per_project.max(1);
-    let host = format!("soak-{idx}");
+    let host = host_name(&sh.ns, idx);
+    let project_key = project_key(&sh.ns, project);
     let r = sh
         .http
         .post(format!("{}/v1/register", sh.base))
@@ -926,7 +1156,7 @@ async fn connect_agent(sh: &Arc<Shared>, idx: usize, per_project: usize) -> Resu
         .timeout(CALL_TIMEOUT)
         .json(
             &json!({"session_id": session, "host": host, "harness": "claude-code",
-                      "project_key": project_key(project)}),
+                      "project_key": project_key}),
         )
         .send()
         .await
@@ -938,7 +1168,7 @@ async fn connect_agent(sh: &Arc<Shared>, idx: usize, per_project: usize) -> Resu
     for (k, v) in [
         ("x-axl-host", host.as_str()),
         ("x-axl-harness", "claude-code"),
-        ("x-axl-project", &project_key(project)),
+        ("x-axl-project", &project_key),
         ("x-axl-session", &session),
     ] {
         headers.insert(
@@ -1320,13 +1550,32 @@ struct StepResult {
     pass: bool,
 }
 
-async fn run_step(args: &Args, n: usize, secs: u64, label: &str) -> Result<StepResult, String> {
+async fn run_step(
+    args: &Args,
+    remote: Option<&Target>,
+    n: usize,
+    secs: u64,
+    label: &str,
+    step: usize,
+) -> Result<StepResult, String> {
+    if let Some(base) = remote {
+        eprintln!("[{label}] driving the remote server with {n} agents");
+        let target = Target {
+            ns: format!("{}-s{step}", base.ns),
+            ..base.clone()
+        };
+        let mut result = drive(args, &target, n, secs, label).await?;
+        // The server's log is the pod's: read it with `kubectl logs`.
+        result.json["server_log"] = Value::Null;
+        result.json["namespace"] = json!(target.ns);
+        return write_step(args, label, result);
+    }
     eprintln!(
         "[{label}] starting a {} server for {n} agents",
         args.backend
     );
     let mut server = Server::start(args, label).await?;
-    let result = drive(args, &server, n, secs, label).await;
+    let result = drive(args, &Target::local(&server), n, secs, label).await;
     server.stop().await;
     let mut result = result?;
     // Busy and locked errors, and internal errors, from the server's log.
@@ -1350,6 +1599,11 @@ async fn run_step(args: &Args, n: usize, secs: u64, label: &str) -> Result<StepR
             )));
         }
     }
+    write_step(args, label, result)
+}
+
+/// Writes a step's `<label>.json` and `<label>.md` and prints its one-line verdict.
+fn write_step(args: &Args, label: &str, result: StepResult) -> Result<StepResult, String> {
     let path = args.out.join(format!("{label}.json"));
     std::fs::write(&path, serde_json::to_string_pretty(&result.json).unwrap())
         .map_err(|e| e.to_string())?;
@@ -1368,18 +1622,15 @@ async fn run_step(args: &Args, n: usize, secs: u64, label: &str) -> Result<StepR
 
 async fn drive(
     args: &Args,
-    server: &Server,
+    server: &Target,
     n: usize,
     secs: u64,
     label: &str,
 ) -> Result<StepResult, String> {
-    server.set_setting("work.wake_on_new_task", "true").await?;
-    server.set_setting("work.autonomy", "pickup").await?;
-    server
-        .set_setting("work.autonomy_idle_minutes", "5")
-        .await?;
+    server.ensure_settings().await?;
     let sh = Arc::new(Shared {
         base: server.base.clone(),
+        ns: server.ns.clone(),
         token: server.token.clone(),
         http: reqwest::Client::builder()
             .pool_max_idle_per_host(256)
@@ -1440,35 +1691,31 @@ async fn drive(
         Duration::from_secs(args.burst_every_secs.max(1)),
         args.burst_size,
     )));
-    let pg = match (&server.admin_url, &server.db_name) {
-        (Some(admin), Some(db)) => Some((pg_admin(admin).await?, db.clone())),
-        _ => None,
+    let pg = match &server.pg_stat {
+        Some((url, db)) => Some((pg_admin(url).await?, db.clone())),
+        None => None,
     };
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_secs(secs);
-    let wal = server.wal.as_deref();
     let mut samples = Vec::new();
     // The store histograms and gauges: at the start, every minute, and at the deadline.
     let mut scrapes = Vec::new();
     let mut scrape_failures = 0u64;
-    let take_scrape = async |scrapes: &mut Vec<Scrape>, failures: &mut u64| match scrape(
-        &sh.http,
-        &server.metrics,
-        t0,
-    )
-    .await
-    {
-        Ok(s) => scrapes.push(s),
-        Err(e) => {
-            *failures += 1;
-            eprintln!("[{label}] metrics scrape failed: {e}");
+    let take_scrape = async |scrapes: &mut Vec<Scrape>, failures: &mut u64| {
+        let Some(url) = &server.metrics else { return };
+        match scrape(&sh.http, url, t0).await {
+            Ok(s) => scrapes.push(s),
+            Err(e) => {
+                *failures += 1;
+                eprintln!("[{label}] metrics scrape failed: {e}");
+            }
         }
     };
     take_scrape(&mut scrapes, &mut scrape_failures).await;
     let scrape_every = Duration::from_secs(args.scrape_secs.max(1));
     let mut next_scrape = t0 + scrape_every;
     while Instant::now() < deadline {
-        samples.push(sample(server.pid, t0, pg.as_ref(), wal).await);
+        samples.push(sample(server, &sh.http, t0, pg.as_ref()).await);
         if Instant::now() >= next_scrape {
             take_scrape(&mut scrapes, &mut scrape_failures).await;
             next_scrape += scrape_every;
@@ -1483,7 +1730,7 @@ async fn drive(
     sh.stop.store(true, Ordering::SeqCst);
     let measured = t0.elapsed().as_secs_f64();
     take_scrape(&mut scrapes, &mut scrape_failures).await;
-    samples.push(sample(server.pid, t0, pg.as_ref(), wal).await);
+    samples.push(sample(server, &sh.http, t0, pg.as_ref()).await);
     // Let the calls in flight finish or time out (each is bounded by CALL_TIMEOUT), so the
     // slowest ones and their timeouts are counted; the event streams stay open meanwhile,
     // so their frames are counted too.
@@ -1626,6 +1873,11 @@ struct Scrape {
     /// `axl_table_rows` by `table`.
     table_rows: BTreeMap<String, f64>,
     wal_bytes: Option<f64>,
+    /// `axl_process_resident_memory_bytes` and `axl_process_open_fds`.
+    rss_bytes: Option<f64>,
+    open_fds: Option<f64>,
+    /// `axl_build_info`'s `version`.
+    version: Option<String>,
 }
 
 /// `name{a="1",b="2"} value` → (`name`, labels, value). `None` for comments and blanks.
@@ -1717,6 +1969,12 @@ fn parse_scrape(body: &str, t_s: f64) -> Scrape {
             }
         } else if name == "axl_sqlite_wal_bytes" {
             s.wal_bytes = Some(v);
+        } else if name == "axl_process_resident_memory_bytes" {
+            s.rss_bytes = Some(v);
+        } else if name == "axl_process_open_fds" {
+            s.open_fds = Some(v);
+        } else if name == "axl_build_info" {
+            s.version = label(&labels, "version");
         }
     }
     for h in s.methods.values_mut().chain(s.acquire.as_mut()) {
@@ -2000,7 +2258,13 @@ fn summarize(
     let slope = rss["slope_pct"].as_f64().unwrap_or(0.0);
     // A fresh server's caches (SQLite pages, connection pools, per-session state) still
     // fill for the first minutes, so growth is only judged over a long enough window.
-    let rss_judged = measured >= args.rss_judge_secs as f64;
+    // Without readings (a remote target without `--metrics-url`, or failed scrapes) the
+    // trend has no start, and growth cannot be judged: that fails a judged window.
+    let rss_measured = !rss["start_mb"].is_null() && rss_covers(&samples, measured);
+    let rss_judged = measured >= args.rss_judge_secs as f64 && rss_measured;
+    if measured >= args.rss_judge_secs as f64 && !rss_measured {
+        fail.push("no RSS readings to judge memory growth (see --metrics-url)".into());
+    }
     let lagged_frames = sh.lagged_frames.load(Ordering::Relaxed);
     let lagged_events = sh.lagged_events.load(Ordering::Relaxed);
     if lagged_frames > 0 {
@@ -2017,7 +2281,7 @@ fn summarize(
     }
     let pass = fail.is_empty();
     let json = json!({
-        "backend": args.backend,
+        "backend": args.mode(),
         "agents": n,
         "projects": n.div_ceil(args.agents_per_project.max(1)),
         "think_ms": args.think_ms,
@@ -2042,7 +2306,7 @@ fn summarize(
         "rss_judged": rss_judged,
         "max_fds": max(|s| s.fds),
         "cpu_pct_mean": cpu_mean,
-        "max_sockets": max(|s| s.sockets),
+        "max_sockets": samples.iter().filter_map(|s| s.sockets).max(),
         "max_pg_connections": pg_max,
         "samples": samples,
         "timeline": timeline,
@@ -2051,6 +2315,23 @@ fn summarize(
         "fail_reasons": fail,
     });
     StepResult { json, pass }
+}
+
+/// Whether the RSS readings cover the window: at least half the samples have one, the first
+/// within its first quarter and the last within its final tenth. Readings from a short
+/// stretch say nothing about growth over the rest.
+fn rss_covers(samples: &[Sample], measured: f64) -> bool {
+    let valid: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.rss_kb > 0)
+        .map(|s| s.t_s)
+        .collect();
+    match (valid.first(), valid.last()) {
+        (Some(first), Some(last)) => {
+            valid.len() * 2 >= samples.len() && *first <= measured * 0.25 && *last >= measured * 0.9
+        }
+        _ => false,
+    }
 }
 
 /// RSS start, end, max and the growth over the window, from a least-squares line over the
@@ -2378,8 +2659,106 @@ fn summary_markdown(backend: &str, steps: &[Value]) -> String {
 
 // ------------------------------------------------------------------ main
 
+/// The remote target from the flags and environment, checked against the guard and ready.
+async fn remote_target(args: &Args, url: &str) -> Result<Target, String> {
+    let ok = |what: &str, u: &str| check_target(what, u, args.staging, &args.staging_host);
+    ok("--target-url", url)?;
+    if let Some(m) = &args.metrics_url {
+        ok("--metrics-url", m)?;
+    }
+    let pg_stat = args
+        .pg_stat_url
+        .clone()
+        .or_else(|| std::env::var(PG_STAT_ENV).ok())
+        .filter(|u| !u.trim().is_empty());
+    if let Some(u) = &pg_stat {
+        ok("--pg-stat-url", u)?;
+    }
+    let token = std::env::var(TOKEN_ENV)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("--target-url needs the bearer token in {TOKEN_ENV}"))?;
+    let base = url.trim_end_matches('/').to_string();
+    let http = reqwest::Client::builder()
+        .timeout(DIAG_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let ready = http
+        .get(format!("{base}/readyz"))
+        .send()
+        .await
+        .map_err(|e| format!("--target-url: {e}"))?;
+    if !ready.status().is_success() {
+        return Err(format!(
+            "--target-url: /readyz answered HTTP {}",
+            ready.status()
+        ));
+    }
+    // The token must be one this server knows (never printed).
+    let probe = http
+        .get(format!("{base}/v1/settings"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("--target-url: {e}"))?;
+    if !probe.status().is_success() {
+        return Err(format!(
+            "--target-url: the {TOKEN_ENV} token was refused (HTTP {})",
+            probe.status()
+        ));
+    }
+    if args.metrics_url.is_none() {
+        eprintln!(
+            "soak: no --metrics-url: no server memory, descriptors or store profile will be recorded"
+        );
+    }
+    Ok(Target {
+        base,
+        token,
+        metrics: args.metrics_url.clone(),
+        pid: None,
+        wal: None,
+        pg_stat: pg_stat.map(|u| (u, None)),
+        // Unique to this run; each step appends its own number.
+        ns: format!("r{}", &rand_hex()[..8]),
+        remote: true,
+    })
+}
+
+/// What the run drove, for the summary: the remote URL and the server's version.
+async fn target_info(target: Option<&Target>) -> Value {
+    let Some(t) = target else {
+        return json!({"mode": "local"});
+    };
+    let version = match &t.metrics {
+        Some(url) => scrape(&reqwest::Client::new(), url, Instant::now())
+            .await
+            .ok()
+            .and_then(|s| s.version),
+        None => None,
+    };
+    json!({
+        "mode": "remote",
+        "url": t.base,
+        "namespace": t.ns,
+        "server_version": version,
+        "metrics": t.metrics.is_some(),
+        "pg_stat": t.pg_stat.is_some(),
+    })
+}
+
 async fn run(args: Args) -> Result<bool, String> {
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
+    // An earlier run's summary must not be printed as this one's.
+    for f in ["summary.md", "summary.json"] {
+        let _ = std::fs::remove_file(args.out.join(f));
+    }
+    let remote = match &args.target_url {
+        Some(url) => Some(remote_target(&args, url).await?),
+        None => None,
+    };
+    let target = target_info(remote.as_ref()).await;
     if let Some(u) = &args.pg_url {
         let host = url::Url::parse(u)
             .map_err(|e| format!("--pg-url: {e}"))?
@@ -2392,14 +2771,14 @@ async fn run(args: Args) -> Result<bool, String> {
     }
     let mut steps = Vec::new();
     let mut best = None;
-    for &n in &args.ladder {
-        let label = format!("{}-n{n}", args.backend);
-        let r = run_step(&args, n, args.step_secs, &label).await?;
+    for (i, &n) in args.ladder.iter().enumerate() {
+        let label = format!("{}-n{n}", args.mode());
+        let r = run_step(&args, remote.as_ref(), n, args.step_secs, &label, i).await?;
         if r.pass {
             best = Some(n);
         }
         steps.push(r.json);
-        write_summary(&args, &steps)?;
+        write_summary(&args, &target, &steps)?;
     }
     let mut ok = steps.iter().all(|s| s["pass"] == json!(true));
     if let Some(secs) = args.soak_secs {
@@ -2409,11 +2788,12 @@ async fn run(args: Args) -> Result<bool, String> {
         } else {
             best.ok_or("no ladder step met the target, so there is no soak level")?
         };
-        let label = format!("{}-soak-n{n}", args.backend);
-        let r = run_step(&args, n, secs, &label).await?;
+        let label = format!("{}-soak-n{n}", args.mode());
+        let step = args.ladder.len();
+        let r = run_step(&args, remote.as_ref(), n, secs, &label, step).await?;
         ok &= r.pass;
         steps.push(r.json);
-        write_summary(&args, &steps)?;
+        write_summary(&args, &target, &steps)?;
     }
     if let Some(n) = best {
         eprintln!("highest N that met the target: {n}");
@@ -2421,7 +2801,18 @@ async fn run(args: Args) -> Result<bool, String> {
     Ok(ok)
 }
 
-fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
+/// The summary on stdout, so a Job's log holds it (`kubectl logs`): whatever steps finished,
+/// however the run ended.
+fn print_summary(out: &Path) {
+    if let Ok(md) = std::fs::read_to_string(out.join("summary.md")) {
+        println!("{md}");
+    }
+    if let Ok(j) = std::fs::read_to_string(out.join("summary.json")) {
+        println!("```json\n{}\n```", j.trim_end());
+    }
+}
+
+fn write_summary(args: &Args, target: &Value, steps: &[Value]) -> Result<(), String> {
     let slim: Vec<Value> = steps
         .iter()
         .map(|s| {
@@ -2439,7 +2830,8 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
     std::fs::write(
         args.out.join("summary.json"),
         serde_json::to_string_pretty(&json!({
-            "backend": args.backend,
+            "backend": args.mode(),
+            "target": target,
             "machine": machine(),
             "steps": slim,
         }))
@@ -2448,7 +2840,7 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     std::fs::write(
         args.out.join("summary.md"),
-        summary_markdown(&args.backend, steps),
+        summary_markdown(args.mode(), steps),
     )
     .map_err(|e| e.to_string())
 }
@@ -2487,12 +2879,95 @@ fn machine() -> Value {
             sysctl("hw.memsize").and_then(|s| s.parse::<u64>().ok()),
         )
     };
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     json!({
         "cpu": cpu,
         "cores": std::thread::available_parallelism().map(|n| n.get()).ok(),
         "mem_bytes": mem_bytes,
         "os": std::env::consts::OS,
+        // In a container: the pod's limits, and the node it runs on (set by the Job).
+        "cgroup": cgroup_limits(Path::new("/sys/fs/cgroup")),
+        "node_type": env("NODE_TYPE"),
+        "node_name": env("NODE_NAME"),
     })
+}
+
+/// The memory and CPU limits of this process's cgroup (v2, else v1) under `root`; `None`
+/// when no cgroup file is readable (not in a container, or not Linux).
+fn cgroup_limits(root: &Path) -> Option<Value> {
+    let read = |p: &str| {
+        std::fs::read_to_string(root.join(p))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    // `max` (or v1's huge sentinel) is no limit.
+    let bytes = |s: String| {
+        s.parse::<u64>()
+            .ok()
+            .filter(|b| *b < (1 << 62))
+            .map(Value::from)
+            .unwrap_or(Value::Null)
+    };
+    let cpus = |quota: i64, period: i64| {
+        if quota > 0 && period > 0 {
+            json!(round3(quota as f64 / period as f64))
+        } else {
+            Value::Null
+        }
+    };
+    if let Some(cpu_max) = read("cpu.max").or_else(|| read("memory.max").map(|_| String::new())) {
+        // cgroup v2: `cpu.max` is `<quota|max> <period>`.
+        let mut parts = cpu_max.split_whitespace();
+        let quota = parts.next().and_then(|q| q.parse().ok()).unwrap_or(-1);
+        let period = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        return Some(json!({
+            "version": 2,
+            "memory_max_bytes": read("memory.max").map_or(Value::Null, bytes),
+            "cpu_limit_cores": cpus(quota, period),
+        }));
+    }
+    let mem = read("memory/memory.limit_in_bytes");
+    let quota = read("cpu/cpu.cfs_quota_us").and_then(|q| q.parse().ok());
+    let period = read("cpu/cpu.cfs_period_us").and_then(|p| p.parse().ok());
+    if mem.is_none() && quota.is_none() {
+        return None;
+    }
+    Some(json!({
+        "version": 1,
+        "memory_max_bytes": mem.map_or(Value::Null, bytes),
+        "cpu_limit_cores": cpus(quota.unwrap_or(-1), period.unwrap_or(0)),
+    }))
+}
+
+/// Flags that do not fit the mode (local or `--target-url`).
+fn check_mode(args: &Args) -> Result<(), String> {
+    if args.target_url.is_some() {
+        for (set, flag) in [
+            (args.pg_url.is_some(), "--pg-url"),
+            (args.axl_bin.is_some(), "--axl-bin"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{flag} is for local mode; --target-url drives an existing server"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    for (set, flag) in [
+        (args.metrics_url.is_some(), "--metrics-url"),
+        (args.pg_stat_url.is_some(), "--pg-stat-url"),
+        (args.staging, "--staging"),
+        (!args.staging_host.is_empty(), "--staging-host"),
+    ] {
+        if set {
+            return Err(format!("{flag} needs --target-url"));
+        }
+    }
+    if args.backend == "postgres" && args.pg_url.is_none() {
+        return Err("--backend postgres needs --pg-url".into());
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -2501,8 +2976,8 @@ fn main() -> ExitCode {
         eprintln!("soak: pass --ladder and/or --soak-secs (with --agents)");
         return ExitCode::from(2);
     }
-    if args.backend == "postgres" && args.pg_url.is_none() {
-        eprintln!("soak: --backend postgres needs --pg-url");
+    if let Err(e) = check_mode(&args) {
+        eprintln!("soak: {e}");
         return ExitCode::from(2);
     }
     raise_nofile();
@@ -2524,6 +2999,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let out = args.out.clone();
     let code = rt.block_on(async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
@@ -2538,6 +3014,7 @@ fn main() -> ExitCode {
         }
     });
     kill_server();
+    print_summary(&out);
     let pending = PG_CLEANUP.lock().unwrap().take();
     if let Some((admin, name)) = pending {
         rt.block_on(async {
@@ -2564,6 +3041,145 @@ mod tests {
             "to_s": to_s,
             "methods": { "m": [calls, secs] },
         })
+    }
+
+    fn guard(url: &str, staging: bool, hosts: &[&str]) -> Result<String, String> {
+        let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+        check_target("--target-url", url, staging, &hosts)
+    }
+
+    #[test]
+    fn the_guard_refuses_production_whatever_the_flags() {
+        for url in [
+            "https://axle.cac-1.reyem.tech",
+            "https://AXLE.cac-1.reyem.tech./mcp",
+            "http://axle.cac-1.reyem.tech:7420",
+        ] {
+            let e = guard(url, true, &["axle.cac-1.reyem.tech"]).unwrap_err();
+            assert!(e.contains("production"), "{url}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_guard_takes_loopback_without_staging() {
+        for url in [
+            "http://127.0.0.1:7420",
+            "http://localhost:7420",
+            "http://[::1]:7420",
+        ] {
+            assert!(guard(url, false, &[]).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_guard_needs_staging_for_in_cluster_and_named_hosts() {
+        for (url, hosts) in [
+            ("http://axle.axle-soak.svc:7420", &[][..]),
+            ("http://axle.axle-soak.svc.cluster.local:7420", &[][..]),
+            (
+                "https://axle-staging.example.com",
+                &["axle-staging.example.com"][..],
+            ),
+        ] {
+            let e = guard(url, false, hosts).unwrap_err();
+            assert!(e.contains("--staging"), "{url}: {e}");
+            assert!(guard(url, true, hosts).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_guard_refuses_other_hosts_even_with_staging() {
+        for url in [
+            "https://example.com",
+            "http://10.0.0.5:7420",
+            "http://axle.svc.example.com",
+            "https://axle-staging.example.com.evil.test",
+            "not a url",
+            "file:///tmp/x",
+        ] {
+            assert!(
+                guard(url, true, &["axle-staging.example.com"]).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_names_are_unique_per_namespace_and_local_ones_unchanged() {
+        assert_eq!(project_key("", 3), "github.com/axl-soak/team-3");
+        assert_eq!(host_name("", 7), "soak-7");
+        assert_eq!(
+            project_key("rabc-s1", 3),
+            "github.com/axl-soak/rabc-s1-team-3"
+        );
+        assert_ne!(project_key("rabc-s1", 3), project_key("rabc-s2", 3));
+        assert_eq!(host_name("rabc-s1", 7), "soak-rabc-s1-7");
+    }
+
+    #[test]
+    fn process_gauges_and_version_are_read_from_a_scrape() {
+        let body = "# TYPE axl_process_resident_memory_bytes gauge\n\
+                    axl_process_resident_memory_bytes 52428800\n\
+                    axl_process_open_fds 42\n\
+                    axl_build_info{version=\"0.2.5\"} 1\n# EOF\n";
+        let s = parse_scrape(body, 0.0);
+        assert_eq!(s.rss_bytes, Some(52_428_800.0));
+        assert_eq!(s.open_fds, Some(42.0));
+        assert_eq!(s.version.as_deref(), Some("0.2.5"));
+    }
+
+    #[test]
+    fn rss_must_cover_the_window_to_be_judged() {
+        let at = |t_s: f64, rss_kb: u64| Sample {
+            t_s,
+            rss_kb,
+            ..Default::default()
+        };
+        let full: Vec<Sample> = (0..=120).map(|i| at(f64::from(i) * 5.0, 50_000)).collect();
+        assert!(rss_covers(&full, 600.0));
+        // Readings only in the first minute.
+        let early: Vec<Sample> = (0..=120)
+            .map(|i| at(f64::from(i) * 5.0, if i < 12 { 50_000 } else { 0 }))
+            .collect();
+        assert!(!rss_covers(&early, 600.0));
+        // Readings at both ends but missing in most of the middle.
+        let gappy: Vec<Sample> = (0..=120)
+            .map(|i| {
+                at(
+                    f64::from(i) * 5.0,
+                    if i < 10 || i > 115 { 50_000 } else { 0 },
+                )
+            })
+            .collect();
+        assert!(!rss_covers(&gappy, 600.0));
+        assert!(!rss_covers(&[], 600.0));
+    }
+
+    #[test]
+    fn cgroup_limits_read_v2_and_v1_files() {
+        let dir = std::env::temp_dir().join(format!("soak-cgroup-{}", rand_hex()));
+        std::fs::create_dir_all(dir.join("v2")).unwrap();
+        std::fs::write(dir.join("v2/memory.max"), "1073741824\n").unwrap();
+        std::fs::write(dir.join("v2/cpu.max"), "150000 100000\n").unwrap();
+        let v2 = cgroup_limits(&dir.join("v2")).unwrap();
+        assert_eq!(v2["memory_max_bytes"], json!(1_073_741_824u64));
+        assert_eq!(v2["cpu_limit_cores"], json!(1.5));
+        std::fs::write(dir.join("v2/memory.max"), "max\n").unwrap();
+        std::fs::write(dir.join("v2/cpu.max"), "max 100000\n").unwrap();
+        let open = cgroup_limits(&dir.join("v2")).unwrap();
+        assert_eq!(open["memory_max_bytes"], Value::Null);
+        assert_eq!(open["cpu_limit_cores"], Value::Null);
+        std::fs::create_dir_all(dir.join("v1/memory")).unwrap();
+        std::fs::create_dir_all(dir.join("v1/cpu")).unwrap();
+        std::fs::write(dir.join("v1/memory/memory.limit_in_bytes"), "536870912").unwrap();
+        std::fs::write(dir.join("v1/cpu/cpu.cfs_quota_us"), "50000").unwrap();
+        std::fs::write(dir.join("v1/cpu/cpu.cfs_period_us"), "100000").unwrap();
+        let v1 = cgroup_limits(&dir.join("v1")).unwrap();
+        assert_eq!(v1["version"], json!(1));
+        assert_eq!(v1["memory_max_bytes"], json!(536_870_912u64));
+        assert_eq!(v1["cpu_limit_cores"], json!(0.5));
+        assert!(cgroup_limits(&dir.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

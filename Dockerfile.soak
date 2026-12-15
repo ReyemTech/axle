@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+# The load and soak harness (examples/soak.rs) as an image, for a remote-mode run inside a
+# cluster against a staging Axle (deploy/soak/job.yaml). It holds only the harness, not `axl`:
+# local mode, which starts its own server, is for a workstation. Built for linux/arm64 by the
+# manual "soak image" workflow (.github/workflows/soak-image.yml):
+#
+#   docker buildx build -f Dockerfile.soak --platform linux/arm64 -t axle-soak .
+FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+# aws-lc-rs (via rustls) builds from source and needs a C toolchain and cmake on some targets.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY migrations ./migrations
+COPY src ./src
+COPY templates ./templates
+COPY static ./static
+COPY examples ./examples
+RUN cargo build --release --locked --example soak \
+    && install -D target/release/examples/soak /out/usr/local/bin/axl-soak
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+COPY --from=builder /out/usr/local/bin/axl-soak /usr/local/bin/axl-soak
+WORKDIR /home/nonroot
+USER nonroot
+ENTRYPOINT ["axl-soak"]

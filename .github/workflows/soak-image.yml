@@ -1,0 +1,58 @@
+name: soak image
+
+# Manual only. Builds the load and soak harness (Dockerfile.soak) for linux/arm64 on an arm64
+# runner and pushes ghcr.io/<owner>/axle-soak:<commit sha>, the image deploy/soak/job.yaml
+# runs against a staging Axle. It is not part of a release and moves no other tag.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve the image name
+        id: meta
+        run: |
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${owner}/axle-soak:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.soak
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          labels: |
+            org.opencontainers.image.title=axle-soak
+            org.opencontainers.image.description=Load and soak harness for Axle (examples/soak.rs), for staging runs only.
+            org.opencontainers.image.source=https://github.com/ReyemTech/axle
+            org.opencontainers.image.licenses=Elastic-2.0
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Name the image in the run summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: echo "Pushed \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
