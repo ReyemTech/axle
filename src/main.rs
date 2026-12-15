@@ -984,14 +984,6 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         );
         axle::settings::set_auto_ack_fallback(days);
     }
-    // Bound before the store opens: while it migrates, `/healthz` answers 200 and
-    // `/readyz` 503, so a liveness probe cannot kill a long migration (`http::starting`).
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let (listener, starting) = axle::http::starting::serve_while_starting(listener)?;
-    eprintln!(
-        "axl: starting on http://{} (/healthz ok, /readyz 503 until the database is ready)",
-        listener.local_addr()?
-    );
     let prices = axle::usage::prices::PriceTable::load(config.prices_file.as_deref())?;
     eprintln!(
         "axl: prices: {}, {} models{}",
@@ -1002,6 +994,16 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             .as_ref()
             .map(|f| format!(" (+ {})", f.display()))
             .unwrap_or_default()
+    );
+    // Every check that needs no database (config, prices) has run, so a bad setting still
+    // exits with its own error before the port is taken. Bound before the store opens:
+    // while it migrates, `/healthz` answers 200 and `/readyz` 503, so a liveness probe
+    // cannot kill a long migration (`http::starting`).
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let (listener, starting) = axle::http::starting::serve_while_starting(listener)?;
+    eprintln!(
+        "axl: starting on http://{} (/healthz ok, /readyz 503 until the database is ready)",
+        listener.local_addr()?
     );
     let storage = axle::store::open_storage_with_options(
         &config.backend,
