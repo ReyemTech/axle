@@ -71,9 +71,9 @@ impl PostgresStore {
     ) -> StoreResult<EngineWork> {
         let mut tx = begin(&self.db).await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again. A queued row
-        // keeps the highest priority (and its origin) asked for; the first enqueue while
-        // leased sets the run after this one's, as the running claim already holds its own.
+        // a nudge lowers it; a leased row only records that it must run again. A row keeps
+        // the highest priority (and its origin) asked for until it is finished, so a leased
+        // item that fails retries at its own priority.
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
                  (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,
@@ -82,15 +82,10 @@ impl PostgresStore {
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
-                 priority = CASE WHEN engine_work.state = 'leased' AND NOT engine_work.requeue
-                                 THEN excluded.priority
-                                 ELSE GREATEST(engine_work.priority, excluded.priority) END,
-                 origin = CASE WHEN (engine_work.state = 'leased' AND NOT engine_work.requeue)
-                                    OR excluded.priority >= engine_work.priority
+                 priority = GREATEST(engine_work.priority, excluded.priority),
+                 origin = CASE WHEN excluded.priority >= engine_work.priority
                                THEN excluded.origin ELSE engine_work.origin END,
-                 origin_detail = CASE WHEN (engine_work.state = 'leased'
-                                            AND NOT engine_work.requeue)
-                                           OR excluded.priority >= engine_work.priority
+                 origin_detail = CASE WHEN excluded.priority >= engine_work.priority
                                       THEN excluded.origin_detail
                                       ELSE engine_work.origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'

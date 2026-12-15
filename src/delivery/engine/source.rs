@@ -30,11 +30,12 @@ impl BudgetClass {
         }
     }
 
-    /// The most of `share` this class may use.
+    /// The most of `share` this class may use: background at least one unit of a share
+    /// that has any, so reconcile still makes progress on a tiny share.
     pub fn cap(self, share: u64) -> u64 {
         match self {
             Self::Priority => share,
-            Self::Background => share * u64::from(BACKGROUND_PERCENT) / 100,
+            Self::Background => (share * u64::from(BACKGROUND_PERCENT) / 100).max(share.min(1)),
         }
     }
 }
@@ -119,5 +120,7 @@ mod tests {
         assert_eq!(c, BudgetClass::Background);
         assert_eq!(BudgetClass::Background.cap(1000), 750);
         assert_eq!(BudgetClass::Priority.cap(1000), 1000);
+        assert_eq!(BudgetClass::Background.cap(1), 1, "at least one unit");
+        assert_eq!(BudgetClass::Background.cap(0), 0);
     }
 }

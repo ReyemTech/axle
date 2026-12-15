@@ -58,7 +58,7 @@
         <tr>
           <th scope="row">{% if let Some(url) = r.pr_url %}<a href="{{ url }}" rel="noopener noreferrer">{{ r.target }}</a>{% else %}{{ r.target }}{% endif %}</th>
           <td>{{ r.reason }}</td>
-          <td class="engine-source-cell"><span class="chip quiet" data-chip="source" title="Why it was queued">{{ r.origin }}</span>{% if let Some(d) = r.origin_detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}</td>
+          <td class="engine-source-cell">{% call ui::chip_quiet("source", r.origin, "Why it was queued") %}{% endcall %}{% if let Some(d) = r.origin_detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}</td>
           <td>{% call ui::chip(self.state_chip(r.state), r.state.label()) %}{% endcall %}</td>
           <td class="num">{{ r.attempts }}</td>
           <td><time datetime="{{ r.not_before }}" title="{{ r.not_before }}">{{ self.when(r) }}</time></td>

@@ -1907,21 +1907,29 @@ store_matrix!(enqueue_keeps_the_highest_priority, |store: Arc<
     );
     let w = enqueue_from(&store, &k, WorkOrigin::Rule, None, T0).await;
     assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
-    // While leased, the first enqueue sets the next run's origin: the claim holds its own.
+    // While leased, a lower one does not lower it either: a failed run retries at its own
+    // priority.
     let claimed = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
     assert_eq!(claimed.origin, WorkOrigin::Manual);
     let w = enqueue_from(&store, &k, WorkOrigin::Reconcile, None, T0).await;
-    assert_eq!((w.priority, w.origin), (0, WorkOrigin::Reconcile));
-    let w = enqueue_from(&store, &k, WorkOrigin::Webhook, Some("pull_request"), T0).await;
-    assert_eq!((w.priority, w.origin), (10, WorkOrigin::Webhook));
+    assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
     store
-        .finish_engine_work(claimed.id, claimed.lease_token.unwrap(), WorkEnd::Done, T0)
+        .finish_engine_work(
+            claimed.id,
+            claimed.lease_token.unwrap(),
+            WorkEnd::Retry {
+                not_before: T0,
+                error_class: "transient",
+                error: "HTTP 502",
+            },
+            T0,
+        )
         .await
         .unwrap();
     let again = store.engine_work(&k).await.unwrap().unwrap();
     assert_eq!(
         (again.state, again.priority, again.origin),
-        (WorkState::Queued, 10, WorkOrigin::Webhook)
+        (WorkState::Queued, 30, WorkOrigin::Manual)
     );
 });
 
