@@ -155,6 +155,17 @@ impl SourceHealth {
         .await
     }
 
+    /// The read token's expiry as the engine last stored it (any replica's engine); none
+    /// while no read token is configured or the engine finds it missing, so a removed token's
+    /// expiry is not shown.
+    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+        let row = self.rows.get(TOKEN_SCOPE)?;
+        if !self.token_configured || row.state == HealthState::Missing {
+            return None;
+        }
+        row.token_expires_at
+    }
+
     /// Whether `project` delivers through the GitHub source (stages on, a repo set).
     pub fn uses_github(&self, project: ProjectId) -> bool {
         self.projects.contains_key(&project)
@@ -591,6 +602,26 @@ mod tests {
         }
     }
 
+    use time::macros::datetime;
+
+    fn health(configured: bool, state: HealthState) -> SourceHealth {
+        let at = datetime!(2026-12-15 9:00 UTC);
+        let row = GithubHealth {
+            scope: TOKEN_SCOPE.into(),
+            state,
+            since: at,
+            until: None,
+            last_ok_at: None,
+            token_expires_at: Some(at),
+        };
+        SourceHealth {
+            token_configured: configured,
+            merge_configured: false,
+            rows: HashMap::from([(TOKEN_SCOPE.to_string(), row)]),
+            projects: HashMap::new(),
+        }
+    }
+
     #[test]
     fn a_re_raised_finding_is_listed_as_not_blocking() {
         let found = [finding(1, Severity::P1), finding(2, Severity::P1)];
@@ -600,5 +631,17 @@ mod tests {
         assert_eq!(f.other.len(), 1);
         assert!(f.other[0].re_raised);
         assert_eq!(f.other[0].title, "Finding 2");
+    }
+
+    #[test]
+    fn a_removed_tokens_expiry_is_not_shown() {
+        assert!(health(true, HealthState::Ok).token_expires().is_some());
+        assert!(
+            health(true, HealthState::Rejected)
+                .token_expires()
+                .is_some()
+        );
+        assert!(health(false, HealthState::Ok).token_expires().is_none());
+        assert!(health(true, HealthState::Missing).token_expires().is_none());
     }
 }

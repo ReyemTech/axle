@@ -251,10 +251,13 @@ impl Store for PausingStore {
         &self,
         secret_hash: &str,
         now: OffsetDateTime,
+        interval: time::Duration,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
         self.before("poll_device").await;
-        self.inner.poll_device(secret_hash, now, token).await
+        self.inner
+            .poll_device(secret_hash, now, interval, token)
+            .await
     }
 
     async fn cancel_enrollment(&self, id: EnrollmentId, now: OffsetDateTime) -> StoreResult<bool> {
@@ -1500,6 +1503,68 @@ impl Store for PausingStore {
         self.before("take_rate_token").await;
         self.maybe_fail("take_rate_token")?;
         self.inner.take_rate_token(take).await
+    }
+
+    async fn create_admin_grant(
+        &self,
+        row: &axle::store::AdminGrantRow,
+        device_hash: &str,
+        user_code_hash: &str,
+    ) -> StoreResult<()> {
+        self.before("create_admin_grant").await;
+        self.maybe_fail("create_admin_grant")?;
+        self.inner
+            .create_admin_grant(row, device_hash, user_code_hash)
+            .await
+    }
+
+    async fn pending_admin_grant(
+        &self,
+        user_code_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<axle::store::AdminGrantRow>> {
+        self.before("pending_admin_grant").await;
+        self.inner.pending_admin_grant(user_code_hash, now).await
+    }
+
+    async fn decide_admin_grant(
+        &self,
+        id: uuid::Uuid,
+        approve: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("decide_admin_grant").await;
+        self.maybe_fail("decide_admin_grant")?;
+        self.inner.decide_admin_grant(id, approve, now).await
+    }
+
+    async fn poll_admin_grant(
+        &self,
+        device_hash: &str,
+        grant_hash: &str,
+        grant_expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::AdminGrantPolled> {
+        self.before("poll_admin_grant").await;
+        self.maybe_fail("poll_admin_grant")?;
+        self.inner
+            .poll_admin_grant(device_hash, grant_hash, grant_expires_at, now)
+            .await
+    }
+
+    async fn admin_grant_purpose(
+        &self,
+        grant_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        self.before("admin_grant_purpose").await;
+        self.inner.admin_grant_purpose(grant_hash, now).await
+    }
+
+    async fn set_github_token_expiry(&self, at: Option<OffsetDateTime>) -> StoreResult<bool> {
+        self.before("set_github_token_expiry").await;
+        self.maybe_fail("set_github_token_expiry")?;
+        self.inner.set_github_token_expiry(at).await
     }
 
     async fn session_billing(

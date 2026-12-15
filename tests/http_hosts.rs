@@ -172,11 +172,14 @@ async fn admin_host_rename_is_owner_only_and_folds_the_machine() {
     // A host-rename grant renames, but cannot export.
     let grants = &app.state.admin_grants;
     let now = app.state.clock.now();
-    let start = grants.start_for(GrantPurpose::HostRename, "Mac", None, now);
-    let card = grants.lookup(&start.user_code, now).unwrap();
+    let start = grants
+        .start_for(GrantPurpose::HostRename, "Mac", None, now)
+        .await
+        .unwrap();
+    let card = grants.lookup(&start.user_code, now).await.unwrap().unwrap();
     assert_eq!(card.purpose, GrantPurpose::HostRename);
-    assert!(grants.decide(card.id, true, now));
-    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now) else {
+    assert!(grants.decide(card.id, true, now).await.unwrap());
+    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now).await.unwrap() else {
         panic!("no grant");
     };
     let bearer = format!("Bearer {grant}");
@@ -304,10 +307,13 @@ async fn admin_host_rename_reclaim_is_owner_only_and_releases_a_renamed_name() {
     // With the owner's approval (a host-rename grant), the name is released and taken.
     let grants = &app.state.admin_grants;
     let now = app.state.clock.now();
-    let start = grants.start_for(GrantPurpose::HostRename, "Studio", None, now);
-    let card = grants.lookup(&start.user_code, now).unwrap();
-    assert!(grants.decide(card.id, true, now));
-    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now) else {
+    let start = grants
+        .start_for(GrantPurpose::HostRename, "Studio", None, now)
+        .await
+        .unwrap();
+    let card = grants.lookup(&start.user_code, now).await.unwrap().unwrap();
+    assert!(grants.decide(card.id, true, now).await.unwrap());
+    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now).await.unwrap() else {
         panic!("no grant");
     };
     let bearer = format!("Bearer {grant}");

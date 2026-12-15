@@ -1,6 +1,6 @@
 //! What the rest of the server may ask of the delivery engine; cheap to clone. **Recheck
 //! now**, UI merges and webhooks nudge or wake it; the task page reads the fallback match's
-//! candidates and the admin page the token's expiry from it.
+//! candidates from it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +22,9 @@ struct Inner {
     wake: tokio::sync::Notify,
     /// Per repo: the tasks several PRs mention, with those PRs (from the last recent read).
     candidates: Mutex<HashMap<String, Candidates>>,
-    /// The read token's expiry, as GitHub last reported it.
-    token_expires: Mutex<Option<OffsetDateTime>>,
+    /// The read token's expiry this engine last stored (`github_health.token_expires_at`;
+    /// outer `None`: nothing stored yet by this process).
+    token_expires: Mutex<Option<Option<OffsetDateTime>>>,
 }
 
 #[derive(Clone, Default)]
@@ -107,15 +108,14 @@ impl EngineHandle {
             .unwrap_or_default()
     }
 
-    /// Records the read token's expiry as the transport last saw it; `None` clears an
-    /// earlier one (the token was replaced by one that does not expire).
+    /// Records the read token's expiry this engine just stored.
     pub fn set_token_expires(&self, at: Option<OffsetDateTime>) {
-        *self.0.token_expires.lock().expect("expiry lock") = at;
+        *self.0.token_expires.lock().expect("expiry lock") = Some(at);
     }
 
-    /// When the read token expires, as GitHub last reported it (`None`: no expiry, or not
-    /// read yet).
-    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+    /// The read token's expiry this engine last stored (`None`: none stored yet, so the
+    /// next one GitHub reports is written even when it says the token does not expire).
+    pub fn token_expires(&self) -> Option<Option<OffsetDateTime>> {
         *self.0.token_expires.lock().expect("expiry lock")
     }
 }
@@ -158,9 +158,10 @@ mod tests {
     fn token_expiry_is_cleared_when_none_is_reported() {
         let h = EngineHandle::new();
         let at = time::macros::datetime!(2027-01-01 0:00 UTC);
-        h.set_token_expires(Some(at));
-        assert_eq!(h.token_expires(), Some(at));
-        h.set_token_expires(None);
         assert_eq!(h.token_expires(), None);
+        h.set_token_expires(Some(at));
+        assert_eq!(h.token_expires(), Some(Some(at)));
+        h.set_token_expires(None);
+        assert_eq!(h.token_expires(), Some(None));
     }
 }

@@ -5,9 +5,8 @@
 //! Secrets (the one-time code, the device code, the user code) are stored only as SHA-256
 //! hashes; the plaintext leaves this service once, in the reply that creates it.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
 
@@ -148,18 +147,11 @@ pub struct EnrollService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     bus: EventBus,
-    /// Last accepted poll per device-code hash (one server instance, so memory is enough).
-    last_poll: Mutex<HashMap<String, OffsetDateTime>>,
 }
 
 impl EnrollService {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, bus: EventBus) -> Self {
-        Self {
-            store,
-            clock,
-            bus,
-            last_poll: Mutex::new(HashMap::new()),
-        }
+        Self { store, clock, bus }
     }
 
     async fn changed(&self, id: EnrollmentId, status: EnrollmentStatus) {
@@ -287,42 +279,29 @@ impl EnrollService {
         Err(EnrollError::Exhausted)
     }
 
-    /// One poll of the device flow. Polling again sooner than `POLL_INTERVAL_SECS` after the
-    /// last accepted poll answers `SlowDown` without touching the store.
+    /// One poll of the device flow. Polling again sooner than `POLL_INTERVAL_SECS` after a
+    /// poll that answered `Pending` answers `SlowDown` (on any replica: the stamp is stored).
     pub async fn poll(&self, device_code: &str) -> Result<PollReply, EnrollError> {
         if !device_code.starts_with(DEVICE_CODE_PREFIX) {
             return Ok(PollReply::Expired);
-        }
-        let hash = auth::hash(device_code);
-        let now = self.clock.now();
-        {
-            let mut last = self.last_poll.lock().expect("poll map");
-            last.retain(|_, t| now - *t < DEVICE_TTL);
-            if let Some(t) = last.get(&hash)
-                && now - *t < Duration::seconds(POLL_INTERVAL_SECS as i64)
-            {
-                return Ok(PollReply::SlowDown);
-            }
         }
         let (token, token_hash) = auth::mint()?;
         let new_token = NewToken {
             id: crate::domain::TokenId::new(),
             hash: &token_hash,
         };
-        let outcome = self.store.poll_device(&hash, now, &new_token).await?;
-        {
-            let mut last = self.last_poll.lock().expect("poll map");
-            match outcome {
-                PollOutcome::Pending => {
-                    last.insert(hash, now);
-                }
-                _ => {
-                    last.remove(&hash);
-                }
-            }
-        }
+        let outcome = self
+            .store
+            .poll_device(
+                &auth::hash(device_code),
+                self.clock.now(),
+                Duration::seconds(POLL_INTERVAL_SECS as i64),
+                &new_token,
+            )
+            .await?;
         Ok(match outcome {
             PollOutcome::Pending => PollReply::Pending,
+            PollOutcome::SlowDown => PollReply::SlowDown,
             PollOutcome::Denied => PollReply::Denied,
             PollOutcome::Expired => PollReply::Expired,
             PollOutcome::Consumed(e) => {

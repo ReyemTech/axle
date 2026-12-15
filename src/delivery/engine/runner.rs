@@ -260,8 +260,19 @@ impl Engine {
         report.finished = finished;
         report.failed = failed;
         report.decided = self.rules.run().await.prs;
-        self.handle
-            .set_token_expires(self.forge.transport().token_expires());
+        // Stored, not only kept here, so every replica's UI shows it; written on a change.
+        if let Some(at) = self.forge.transport().token_expires()
+            && self.handle.token_expires() != Some(at)
+        {
+            match self.store.set_github_token_expiry(at).await {
+                Ok(true) => self.handle.set_token_expires(at),
+                Ok(false) => {}
+                Err(e) => {
+                    errored = true;
+                    (self.log)(format!("engine: store token expiry: {e}"));
+                }
+            }
+        }
         if (report.enqueued, report.finished, report.failed) != (0, 0, 0) {
             let hint = crate::events::Event::EngineActivity {
                 enqueued: report.enqueued,

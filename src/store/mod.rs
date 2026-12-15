@@ -18,6 +18,7 @@ pub mod postgres;
 pub mod rollup;
 pub mod sqlite;
 
+mod admin_grants;
 mod auth;
 mod autonomy;
 mod delegations;
@@ -55,6 +56,7 @@ mod wake_queue;
 mod webhooks;
 mod workspace;
 
+pub use admin_grants::*;
 pub use auth::*;
 pub use autonomy::*;
 pub use delegations::*;
@@ -264,11 +266,13 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Option<Enrollment>>;
     /// The device flow's poll: an `approved`, unexpired enrollment is consumed and `token`
-    /// inserted in one transaction; otherwise the row's state is reported.
+    /// inserted in one transaction; otherwise the row's state is reported. A poll less than
+    /// `interval` after one that answered `Pending` answers `SlowDown` and changes nothing.
     async fn poll_device(
         &self,
         secret_hash: &str,
         now: OffsetDateTime,
+        interval: time::Duration,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome>;
     /// Moves a `pending`, unexpired enrollment to `denied` (the UI's Revoke); `false` if it
@@ -854,6 +858,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Every health row, by scope.
     async fn github_health(&self) -> StoreResult<Vec<GithubHealth>>;
+    /// Records the read token's expiry on the `token` health row (`None`: it does not
+    /// expire). Returns whether that row exists (with none, nothing is written).
+    async fn set_github_token_expiry(&self, at: Option<OffsetDateTime>) -> StoreResult<bool>;
 
     // ---- agents ----
 
@@ -1869,6 +1876,47 @@ pub trait Store: Send + Sync {
     /// racing for the last token, exactly one is granted. A request that finds its bucket full
     /// also deletes the limiter's buckets idle long enough to be full again.
     async fn take_rate_token(&self, take: &RateTake<'_>) -> StoreResult<RateTaken>;
+
+    // ---- owner grants (`store::admin_grants`) ----
+    /// Stores a new pending owner grant request, first deleting every row whose request and
+    /// grant both ended at or before its `created_at`. A `user_code_hash` (or `device_hash`)
+    /// already stored is a unique violation: the caller draws a new code.
+    async fn create_admin_grant(
+        &self,
+        row: &AdminGrantRow,
+        device_hash: &str,
+        user_code_hash: &str,
+    ) -> StoreResult<()>;
+    /// The pending request whose user code hashes to `user_code_hash`, if unexpired at `now`.
+    async fn pending_admin_grant(
+        &self,
+        user_code_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<AdminGrantRow>>;
+    /// Approves or denies a pending request unexpired at `now` (one guarded statement);
+    /// whether it was.
+    async fn decide_admin_grant(
+        &self,
+        id: uuid::Uuid,
+        approve: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The CLI's poll: an approved request unexpired at `now` becomes `issued`, holding
+    /// `grant_hash` until `grant_expires_at` (one guarded statement, so of two racing polls
+    /// exactly one gets the grant); otherwise the request's state is reported.
+    async fn poll_admin_grant(
+        &self,
+        device_hash: &str,
+        grant_hash: &str,
+        grant_expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<AdminGrantPolled>;
+    /// The purpose of the grant hashing to `grant_hash`, if it is live at `now`.
+    async fn admin_grant_purpose(
+        &self,
+        grant_hash: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<String>>;
     /// The billing of each session's newest usage record (by `occurred_at`, then id); a
     /// session with no record is left out.
     async fn session_billing(

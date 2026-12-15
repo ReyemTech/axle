@@ -271,9 +271,20 @@ async fn status_json_with_a_grant_keeps_stdout_json() {
         loop {
             let seen = code.lock().unwrap().clone();
             if let Some(c) = seen {
-                let card = state.admin_grants.lookup(&c, state.clock.now()).unwrap();
+                let card = state
+                    .admin_grants
+                    .lookup(&c, state.clock.now())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(card.purpose, axle::http::admin::GrantPurpose::Github);
-                assert!(state.admin_grants.decide(card.id, true, state.clock.now()));
+                assert!(
+                    state
+                        .admin_grants
+                        .decide(card.id, true, state.clock.now())
+                        .await
+                        .unwrap()
+                );
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

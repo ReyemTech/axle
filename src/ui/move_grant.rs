@@ -86,7 +86,7 @@ pub async fn lookup(
     Form(form): Form<LookupForm>,
 ) -> UiResult<Response> {
     let now = state.clock.now();
-    let Some(card) = state.admin_grants.lookup(&form.user_code, now) else {
+    let Some(card) = state.admin_grants.lookup(&form.user_code, now).await? else {
         let view = View {
             error: Some(
                 "No pending request with that code. Check the code axl move, axl db backup, \
@@ -124,7 +124,10 @@ async fn decide(
     let id: Uuid = id
         .parse()
         .map_err(|_| UiError::NotFound("No such request."))?;
-    let done = state.admin_grants.decide(id, approve, state.clock.now());
+    let done = state
+        .admin_grants
+        .decide(id, approve, state.clock.now())
+        .await?;
     let view = if done {
         View {
             outcome: Some(approve),

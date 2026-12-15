@@ -40,6 +40,7 @@ use scoped_pool::ScopedPool;
 
 #[macro_use]
 mod common;
+mod admin_grants;
 mod agents;
 mod archive;
 mod auth;
@@ -301,9 +302,10 @@ impl Store for PostgresStore {
         &self,
         secret_hash: &str,
         now: OffsetDateTime,
+        interval: time::Duration,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
-        PostgresStore::poll_device(self, secret_hash, now, token).await
+        PostgresStore::poll_device(self, secret_hash, now, interval, token).await
     }
 
     async fn cancel_enrollment(&self, id: EnrollmentId, now: OffsetDateTime) -> StoreResult<bool> {
@@ -1905,6 +1907,54 @@ impl Store for PostgresStore {
         take: &crate::store::RateTake<'_>,
     ) -> StoreResult<crate::store::RateTaken> {
         PostgresStore::take_rate_token(self, take).await
+    }
+
+    async fn create_admin_grant(
+        &self,
+        row: &crate::store::AdminGrantRow,
+        device_hash: &str,
+        user_code_hash: &str,
+    ) -> StoreResult<()> {
+        PostgresStore::create_admin_grant(self, row, device_hash, user_code_hash).await
+    }
+
+    async fn pending_admin_grant(
+        &self,
+        user_code_hash: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::AdminGrantRow>> {
+        PostgresStore::pending_admin_grant(self, user_code_hash, now).await
+    }
+
+    async fn decide_admin_grant(
+        &self,
+        id: uuid::Uuid,
+        approve: bool,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::decide_admin_grant(self, id, approve, now).await
+    }
+
+    async fn poll_admin_grant(
+        &self,
+        device_hash: &str,
+        grant_hash: &str,
+        grant_expires_at: time::OffsetDateTime,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<crate::store::AdminGrantPolled> {
+        PostgresStore::poll_admin_grant(self, device_hash, grant_hash, grant_expires_at, now).await
+    }
+
+    async fn admin_grant_purpose(
+        &self,
+        grant_hash: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<String>> {
+        PostgresStore::admin_grant_purpose(self, grant_hash, now).await
+    }
+
+    async fn set_github_token_expiry(&self, at: Option<time::OffsetDateTime>) -> StoreResult<bool> {
+        PostgresStore::set_github_token_expiry(self, at).await
     }
 
     async fn session_billing(

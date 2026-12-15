@@ -436,9 +436,20 @@ async fn host_rename_with_the_browser_grant() {
         loop {
             let code = seen.lock().unwrap().clone();
             if let Some(code) = code {
-                let card = state.admin_grants.lookup(&code, state.clock.now()).unwrap();
+                let card = state
+                    .admin_grants
+                    .lookup(&code, state.clock.now())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(card.purpose, axle::http::admin::GrantPurpose::HostRename);
-                assert!(state.admin_grants.decide(card.id, true, state.clock.now()));
+                assert!(
+                    state
+                        .admin_grants
+                        .decide(card.id, true, state.clock.now())
+                        .await
+                        .unwrap()
+                );
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

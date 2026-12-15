@@ -241,11 +241,14 @@ async fn a_backup_grant_opens_the_backup_and_nothing_else() {
     let app = app().await;
     let grants = &app.state.admin_grants;
     let now = app.state.clock.now();
-    let start = grants.start_for(GrantPurpose::Backup, "Mac", None, now);
-    let card = grants.lookup(&start.user_code, now).unwrap();
+    let start = grants
+        .start_for(GrantPurpose::Backup, "Mac", None, now)
+        .await
+        .unwrap();
+    let card = grants.lookup(&start.user_code, now).await.unwrap().unwrap();
     assert_eq!(card.purpose, GrantPurpose::Backup);
-    assert!(grants.decide(card.id, true, now));
-    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now) else {
+    assert!(grants.decide(card.id, true, now).await.unwrap());
+    let GrantPoll::Grant(grant) = grants.poll(&start.device_code, now).await.unwrap() else {
         panic!("expected a grant");
     };
     let call = |req| app.router.clone().oneshot(req);

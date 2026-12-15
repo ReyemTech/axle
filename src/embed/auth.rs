@@ -233,13 +233,19 @@ impl Authenticator for AdminAuth {
             (Some(want), Some(got)) => crate::ui::constant_time_eq(want.trim(), got.trim()),
             _ => false,
         };
-        let grant_ok = bearer_value(parts).is_some_and(|t| {
-            self.state.admin_grants.verify_for(
-                t,
-                self.state.clock.now(),
-                &[crate::http::admin::GrantPurpose::Move],
-            )
-        });
+        let grant_ok = match bearer_value(parts) {
+            Some(t) if !secret_ok => {
+                self.state
+                    .admin_grants
+                    .verify_for(
+                        t,
+                        self.state.clock.now(),
+                        &[crate::http::admin::GrantPurpose::Move],
+                    )
+                    .await
+            }
+            _ => false,
+        };
         Ok((secret_ok || grant_ok)
             .then(|| Principal::bearer("admin", vec![Grant::new(self.scope, Role::Owner)])))
     }

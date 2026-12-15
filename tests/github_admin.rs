@@ -88,12 +88,26 @@ async fn server() -> Server {
 }
 
 /// An approved owner grant for `purpose`.
-fn grant(state: &AppState, purpose: GrantPurpose) -> String {
+async fn grant(state: &AppState, purpose: GrantPurpose) -> String {
     let now = time::OffsetDateTime::now_utc();
-    let start = state.admin_grants.start_for(purpose, "mac", None, now);
-    let card = state.admin_grants.lookup(&start.user_code, now).unwrap();
-    assert!(state.admin_grants.decide(card.id, true, now));
-    match state.admin_grants.poll(&start.device_code, now) {
+    let start = state
+        .admin_grants
+        .start_for(purpose, "mac", None, now)
+        .await
+        .unwrap();
+    let card = state
+        .admin_grants
+        .lookup(&start.user_code, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.admin_grants.decide(card.id, true, now).await.unwrap());
+    match state
+        .admin_grants
+        .poll(&start.device_code, now)
+        .await
+        .unwrap()
+    {
         GrantPoll::Grant(g) => g,
         other => panic!("{other:?}"),
     }
@@ -181,7 +195,7 @@ async fn routes_need_owner() {
         .call("GET", "/v1/admin/github", Auth::Bearer(&agent), None)
         .await;
     assert_eq!(status, 403);
-    let backup = grant(&s.state, GrantPurpose::Backup);
+    let backup = grant(&s.state, GrantPurpose::Backup).await;
     let (status, _) = s
         .call("GET", "/v1/admin/github", Auth::Bearer(&backup), None)
         .await;
@@ -189,7 +203,7 @@ async fn routes_need_owner() {
         status, 401,
         "a backup grant does not open the GitHub routes"
     );
-    let github = grant(&s.state, GrantPurpose::Github);
+    let github = grant(&s.state, GrantPurpose::Github).await;
     let (status, body) = s
         .call("GET", "/v1/admin/github", Auth::Bearer(&github), None)
         .await;

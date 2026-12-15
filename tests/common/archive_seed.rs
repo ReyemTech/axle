@@ -689,7 +689,7 @@ pub async fn seed_rollups(raw: &RawDb) {
     }
 }
 
-/// Rows in the webhook tables, the UI sessions and the rate buckets (skipped by the archive,
+/// Rows in the webhook tables, the UI sessions, the rate buckets and the owner grants (skipped by the archive,
 /// so not in `seed_forge`).
 pub async fn seed_webhooks(raw: &RawDb) {
     let stmts = [
@@ -715,6 +715,13 @@ pub async fn seed_webhooks(raw: &RawDb) {
         "INSERT INTO rate_buckets (limiter, key, tokens, at_ms, granted) \
          VALUES ('ui_login', '203.0.113.5', 9.0, 1795770000000, TRUE)"
             .to_string(),
+        format!(
+            "INSERT INTO admin_grants (id, purpose, device_hash, user_code_hash, host, state, \
+             created_at, expires_at) VALUES ('{}', 'move', 'dh', 'uh', 'mac', 'pending', {}, {})",
+            "0190a000-0000-7000-8000-000000000001",
+            ts(30),
+            ts(59)
+        ),
     ];
     for s in stmts {
         raw.execute(&s).await;

@@ -927,7 +927,8 @@ impl PostgresStore {
 
     pub(super) async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
         sqlx::query(
-            "SELECT scope, state, since, until, last_ok_at FROM github_health ORDER BY scope",
+            "SELECT scope, state, since, until, last_ok_at, token_expires_at FROM github_health
+              ORDER BY scope",
         )
         .fetch_all(&mut *self.db.read().await?)
         .await?
@@ -939,9 +940,26 @@ impl PostgresStore {
                 since: row.try_get("since")?,
                 until: row.try_get("until")?,
                 last_ok_at: row.try_get("last_ok_at")?,
+                token_expires_at: row.try_get("token_expires_at")?,
             })
         })
         .collect()
+    }
+
+    pub(super) async fn set_github_token_expiry(
+        &self,
+        at: Option<OffsetDateTime>,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let found =
+            sqlx::query("UPDATE github_health SET token_expires_at = $1 WHERE scope = 'token'")
+                .bind(at)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0;
+        tx.commit().await?;
+        Ok(found)
     }
 
     pub(super) async fn set_pr_stack_parent(

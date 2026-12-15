@@ -245,6 +245,7 @@ backend_matrix!(scope_keys_follow_tokens, |backend: Backend| async move {
         .poll_device(
             "hash-device",
             now,
+            Duration::ZERO,
             &NewToken {
                 id: minted,
                 hash: "hash-minted",
@@ -519,7 +520,7 @@ store_matrix_raw!(
                 assert_eq!(column, 1, "{t} has no scope_id defaulting to the scope");
             }
         }
-        assert_eq!(scoped, 71, "{tables:?}");
+        assert_eq!(scoped, 72, "{tables:?}");
     }
 );
 

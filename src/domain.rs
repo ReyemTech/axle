@@ -1167,6 +1167,8 @@ pub struct GithubHealth {
     /// The end of a pause (a rate-limit reset, the next retry).
     pub until: Option<OffsetDateTime>,
     pub last_ok_at: Option<OffsetDateTime>,
+    /// The `token` row only: the read token's expiry as GitHub last reported it.
+    pub token_expires_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

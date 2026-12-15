@@ -142,7 +142,10 @@ store_matrix!(
 
         let t = tok("h1");
         assert_eq!(
-            store.poll_device("dev", at, &t).await.unwrap(),
+            store
+                .poll_device("dev", at, Duration::ZERO, &t)
+                .await
+                .unwrap(),
             PollOutcome::Pending
         );
         let found = store
@@ -167,7 +170,11 @@ store_matrix!(
         assert!(store.decide_device(id, true, at).await.unwrap().is_none());
 
         let tid = t.id;
-        match store.poll_device("dev", at, &t).await.unwrap() {
+        match store
+            .poll_device("dev", at, Duration::ZERO, &t)
+            .await
+            .unwrap()
+        {
             PollOutcome::Consumed(e) => {
                 assert_eq!(e.status, EnrollmentStatus::Consumed);
                 assert_eq!(e.token_id, Some(tid));
@@ -179,7 +186,10 @@ store_matrix!(
         assert_eq!(tokens[0].label, "laptop (device login)");
 
         assert_eq!(
-            store.poll_device("dev", at, &tok("h2")).await.unwrap(),
+            store
+                .poll_device("dev", at, Duration::ZERO, &tok("h2"))
+                .await
+                .unwrap(),
             PollOutcome::Expired
         );
         assert_eq!(store.list_tokens().await.unwrap().len(), 1);
@@ -194,7 +204,10 @@ store_matrix!(device_denied, |store: Arc<dyn Store>| async move {
     let denied = store.decide_device(id, false, at).await.unwrap().unwrap();
     assert_eq!(denied.status, EnrollmentStatus::Denied);
     assert_eq!(
-        store.poll_device("dev", at, &tok("h1")).await.unwrap(),
+        store
+            .poll_device("dev", at, Duration::ZERO, &tok("h1"))
+            .await
+            .unwrap(),
         PollOutcome::Denied
     );
     assert!(store.list_tokens().await.unwrap().is_empty());
@@ -213,7 +226,12 @@ store_matrix!(
             .unwrap();
         assert_eq!(
             store
-                .poll_device("dev", T0 + Duration::minutes(10), &tok("h1"))
+                .poll_device(
+                    "dev",
+                    T0 + Duration::minutes(10),
+                    Duration::ZERO,
+                    &tok("h1")
+                )
                 .await
                 .unwrap(),
             PollOutcome::Expired
@@ -234,7 +252,10 @@ store_matrix!(
     device_unknown_secret_is_expired,
     |store: Arc<dyn Store>| async move {
         assert_eq!(
-            store.poll_device("nope", T0, &tok("h1")).await.unwrap(),
+            store
+                .poll_device("nope", T0, Duration::ZERO, &tok("h1"))
+                .await
+                .unwrap(),
             PollOutcome::Expired
         );
     }
@@ -253,7 +274,10 @@ store_matrix!(
             let store = store.clone();
             tasks.push(tokio::spawn(async move {
                 let hash = format!("hash-{i}");
-                store.poll_device("dev", at, &tok(&hash)).await.unwrap()
+                store
+                    .poll_device("dev", at, Duration::ZERO, &tok(&hash))
+                    .await
+                    .unwrap()
             }));
         }
         let mut consumed = 0;
@@ -337,4 +361,48 @@ store_matrix!(cleanup_marks_and_deletes_old_rows, |store: Arc<
         .insert_enrollment(&code_row("old", "reused", much_later))
         .await
         .expect("old row was deleted, so its secret hash is reusable");
+});
+
+store_matrix!(device_poll_sooner_than_interval_slows_down, |store: Arc<
+    dyn Store,
+>| async move {
+    let row = device_row("dev", "user", T0);
+    let id = row.id;
+    store.insert_enrollment(&row).await.unwrap();
+    let every = Duration::seconds(7);
+    let at = T0 + Duration::minutes(1);
+    let poll = |at, h: &'static str| {
+        let store = store.clone();
+        async move { store.poll_device("dev", at, every, &tok(h)).await.unwrap() }
+    };
+    assert_eq!(poll(at, "h1").await, PollOutcome::Pending);
+    // The stamp is stored: any store over this database (another replica) sees it.
+    assert_eq!(
+        poll(at + Duration::seconds(6), "h2").await,
+        PollOutcome::SlowDown
+    );
+    assert_eq!(
+        poll(at + Duration::seconds(7), "h3").await,
+        PollOutcome::Pending
+    );
+    // Approved inside the interval still answers SlowDown, then the token.
+    store
+        .decide_device(id, true, at + Duration::seconds(8))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        poll(at + Duration::seconds(9), "h4").await,
+        PollOutcome::SlowDown
+    );
+    assert!(matches!(
+        poll(at + Duration::seconds(14), "h5").await,
+        PollOutcome::Consumed(_)
+    ));
+    // A non-pending answer clears the stamp.
+    assert_eq!(
+        poll(at + Duration::seconds(15), "h6").await,
+        PollOutcome::Expired
+    );
+    assert_eq!(store.list_tokens().await.unwrap().len(), 1);
 });

@@ -376,7 +376,7 @@ impl AppState {
             credentials,
             engine_handle: None,
             merger: None,
-            admin_grants: Arc::new(admin::AdminGrants::default()),
+            admin_grants: Arc::new(admin::AdminGrants::new(store.clone())),
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,

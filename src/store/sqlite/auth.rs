@@ -348,11 +348,50 @@ impl SqliteStore {
         &self,
         secret_hash: &str,
         now: OffsetDateTime,
+        interval: time::Duration,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
         let mut tx = self.db.write().await?;
+        let last: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM enrollments
+              WHERE scope_id = ?1 AND secret_hash = ?2 AND kind = 'device'",
+        )
+        .bind(self.db.scope())
+        .bind(secret_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(Some(t)) = last
+            && ts::dec(&t)? > now - interval
+        {
+            tx.commit().await?;
+            return Ok(PollOutcome::SlowDown);
+        }
+        let outcome = self
+            .poll_device_in(&mut tx, secret_hash, now, token)
+            .await?;
+        // Only a `Pending` answer starts the interval, as the CLI keeps polling after it.
+        sqlx::query(
+            "UPDATE enrollments SET last_polled_at = ?3
+              WHERE scope_id = ?1 AND secret_hash = ?2 AND kind = 'device'",
+        )
+        .bind(self.db.scope())
+        .bind(secret_hash)
+        .bind((outcome == PollOutcome::Pending).then(|| ts::enc(now)))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn poll_device_in(
+        &self,
+        tx: &mut SqliteConnection,
+        secret_hash: &str,
+        now: OffsetDateTime,
+        token: &NewToken<'_>,
+    ) -> StoreResult<PollOutcome> {
         if let Some(e) = consume_row(
-            &mut tx,
+            tx,
             self.db.scope(),
             "device",
             "approved",
@@ -363,7 +402,6 @@ impl SqliteStore {
         )
         .await?
         {
-            tx.commit().await?;
             return Ok(PollOutcome::Consumed(e));
         }
         let row = sqlx::query(concat!(
@@ -375,7 +413,6 @@ impl SqliteStore {
         .bind(secret_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        tx.commit().await?;
         let Some(row) = row else {
             return Ok(PollOutcome::Expired);
         };
