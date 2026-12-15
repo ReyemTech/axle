@@ -11,6 +11,7 @@ the admin and onboarding CLI (`install`, `login`, `status`, `service`, `token`, 
 ## Commands
 
 ```sh
+just lint                                                       # fmt --check + the CI clippy line; run once, at the end
 cargo fmt --check
 cargo clippy --all-targets --features pg-tests -- -D warnings   # CI runs this exact line
 cargo test                                                      # SQLite backend only
@@ -29,6 +30,11 @@ cargo test --test store_tasks                 # one file under tests/
 cargo test --test store_tasks lease_boundary              # filter by name
 cargo test --test store_tasks lease_boundary::sqlite      # one backend
 ```
+
+**No clippy while iterating.** Clippy over every target is slow and pegs the CPU. After each
+edit, check with `cargo check --all-targets` (add `--features pg-tests` when you touched
+pg-gated code) and run only the affected test file (`cargo test --test <file>`). Run
+`just lint` once, at the end of the task, before committing or pushing.
 
 Store tests are written once with `store_matrix!(name, |store| async move { … })`
 (`tests/common/mod.rs`), which expands to `name::sqlite` (always) and `name::postgres` (only
