@@ -1069,7 +1069,7 @@ impl Watched {
 
     fn body(&self) -> Value {
         json!({"path": self.path, "branch": self.branch, "head": self.head,
-               "unpushed": !self.clean})
+               "unpushed": !self.clean, "watched": true})
     }
 
     fn parse(line: &str) -> Option<Self> {

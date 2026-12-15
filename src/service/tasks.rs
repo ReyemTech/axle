@@ -3537,6 +3537,7 @@ impl TaskService {
         branch: &str,
         head: &str,
         unpushed: bool,
+        watched: bool,
     ) -> Result<Vec<TaskId>, TaskError> {
         let ws = WorkspaceInput::new(path, Some(branch))?;
         let Some(branch) = ws.branch else {
@@ -3560,6 +3561,7 @@ impl TaskService {
                 branch: &branch,
                 head: &head.to_ascii_lowercase(),
                 unpushed,
+                watched,
                 now: self.clock.now(),
             })
             .await?)

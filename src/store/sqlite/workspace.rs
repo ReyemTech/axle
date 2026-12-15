@@ -179,7 +179,7 @@ impl SqliteStore {
                     pushed_session = ?2
               WHERE scope_id = ?1 AND owner_session_id = ?2
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
-                AND (NOT ?5 OR pushed_branch IS NULL OR pushed_branch = ?3)
+                AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.scope_id = ?1 AND w.task_id = tasks.id
                                 AND w.branch = ?3 AND w.path = ?7)
@@ -198,6 +198,7 @@ impl SqliteStore {
         .bind(w.unpushed)
         .bind(ts::enc(w.now))
         .bind(w.path)
+        .bind(w.watched)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

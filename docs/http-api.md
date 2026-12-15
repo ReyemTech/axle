@@ -839,9 +839,14 @@ is not a full hex commit id, is `400`.
   "path": "/Users/me/code/web-app",
   "branch": "feat/rotate-keys",
   "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
-  "unpushed": false
+  "unpushed": false,
+  "watched": false
 }
 ```
+
+`watched` (default `false`) marks a report the hook sends for a worktree it watches after
+an earlier push, not a push it just saw. Such a report never replaces a push recorded for
+another branch.
 
 ## `POST /v1/resume`
 

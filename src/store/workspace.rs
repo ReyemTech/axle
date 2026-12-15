@@ -97,6 +97,9 @@ pub struct PushWrite<'a> {
     pub branch: &'a str,
     pub head: &'a str,
     pub unpushed: bool,
+    /// A watch's report (a resend, or a watched push no longer whole), not a push the
+    /// session just ran: it never replaces a push recorded for another branch.
+    pub watched: bool,
     pub now: OffsetDateTime,
 }
 

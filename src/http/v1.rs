@@ -1527,6 +1527,9 @@ pub struct PushRequest {
     pub branch: String,
     pub head: String,
     pub unpushed: bool,
+    /// A watch's report rather than a fresh push (absent: fresh).
+    #[serde(default)]
+    pub watched: bool,
 }
 
 /// A `git push` the PostToolUse hook saw: recorded on the tasks the session holds on that
@@ -1540,7 +1543,14 @@ async fn push(
     let r = session_for(&state, token, req.session_id).await?;
     state
         .tasks
-        .record_push(&r, &req.path, &req.branch, &req.head, req.unpushed)
+        .record_push(
+            &r,
+            &req.path,
+            &req.branch,
+            &req.head,
+            req.unpushed,
+            req.watched,
+        )
         .await
         .map_err(|e| match e {
             e @ crate::service::tasks::TaskError::InvalidField { .. } => {
