@@ -598,18 +598,8 @@ impl EngineApi {
             ),
         };
         let now = self.clock.now();
-        self.store
-            .finish_engine_send(&EngineSendFinish {
-                send_key: &send_key,
-                attempt,
-                state,
-                error_class: error_class.as_deref(),
-                reason: &text,
-                next_attempt_at: None,
-                refund: false,
-                now,
-            })
-            .await?;
+        // The log row first: a ledger row finished without one would lose the audit
+        // trail, while a log row whose ledger stayed `sending` replays from the log.
         let source = Source::new(WorkOrigin::Manual, Some(subject.to_string()));
         let row = self
             .store
@@ -632,6 +622,18 @@ impl EngineApi {
                     "body_sha256": digest,
                 }),
                 source: Some(&source),
+                now,
+            })
+            .await?;
+        self.store
+            .finish_engine_send(&EngineSendFinish {
+                send_key: &send_key,
+                attempt,
+                state,
+                error_class: error_class.as_deref(),
+                reason: &text,
+                next_attempt_at: None,
+                refund: false,
                 now,
             })
             .await?;
