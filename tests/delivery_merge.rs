@@ -146,6 +146,7 @@ impl Fx {
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: Some(mergeable.into()),
+                    opened_at: None,
                 },
                 now,
             )
@@ -1255,6 +1256,7 @@ async fn merge_picks_the_bottom_open_pr_of_the_stack() {
                     merged_at: (state == PrState::Merged).then_some(T0),
                     merge_commit_sha: (state == PrState::Merged).then(|| "m11".to_string()),
                     mergeable: Some("clean".into()),
+                    opened_at: None,
                 },
                 now,
             )
@@ -1336,6 +1338,7 @@ async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             now,
         )

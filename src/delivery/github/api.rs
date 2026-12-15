@@ -17,6 +17,9 @@ pub struct PullRequest {
     #[serde(default)]
     pub html_url: String,
     pub merged_at: Option<String>,
+    /// When the PR was opened.
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub merge_commit_sha: Option<String>,
     pub head: Branch,
     pub base: Base,

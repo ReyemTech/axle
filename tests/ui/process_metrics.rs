@@ -321,3 +321,83 @@ async fn delivery_health_owner_waits() {
     assert!(section.contains("Time waiting for you (p50), last 12 weeks"));
     assert!(section.find("owner-waits") < section.find("Cycle time by stage"));
 }
+
+/// Delivery health: `/v1/metrics` carries `delivery.push_to_deploy` (first push to deployed:
+/// p50, p90 and samples for the period, the one before and 12 weeks) and `/ui/metrics`
+/// shows its table and weekly strip; the stage table gains its average.
+#[tokio::test]
+async fn delivery_health_push_to_deploy() {
+    use super::stage_board::{delivering, set_stages};
+    use axle::domain::DeliveryStage::{InPr, Merged, Released};
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    set_stages(&app, &alice, &[InPr, Merged, Released]).await;
+    // Linked, then merged and released (the last stage) `minutes` later.
+    let ship = |number: u32, minutes: i64| {
+        let (app, alice) = (&app, &alice);
+        async move {
+            let task = delivering(
+                app,
+                alice,
+                "Ship",
+                &format!("https://github.com/acme/platform-infra/pull/{number}"),
+            )
+            .await;
+            app.clock.advance(time::Duration::minutes(minutes / 2));
+            app.state.delivery.advance(task.id).await.unwrap();
+            app.clock
+                .advance(time::Duration::minutes(minutes - minutes / 2));
+            app.state.delivery.advance(task.id).await.unwrap();
+        }
+    };
+    // The previous period: 30 minutes; this one: 1h and 5h.
+    ship(1, 30).await;
+    app.clock.advance(time::Duration::days(40));
+    ship(2, 60).await;
+    ship(3, 300).await;
+    app.clock.advance(time::Duration::minutes(1));
+
+    let (_, token) = app.state.auth.create("metrics reader").await.unwrap();
+    let api = app
+        .send(
+            Request::get("/v1/metrics?days=30")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK, "{}", api.body);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    let d = &data["delivery"]["push_to_deploy"];
+    assert_eq!(d["current"]["samples"], 2);
+    assert_eq!(d["current"]["p50_seconds"], 3600);
+    assert_eq!(d["current"]["p90_seconds"], 18000);
+    assert_eq!(d["previous"]["samples"], 1);
+    assert_eq!(d["previous"]["p50_seconds"], 1800);
+    assert_eq!(d["weeks"].as_array().unwrap().len(), 12);
+    assert_eq!(d["weeks"][11]["samples"], 2);
+    let stage = data["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "push_to_deployed")
+        .unwrap();
+    assert_eq!(stage["completed"]["samples"], 2);
+    assert_eq!(stage["completed"]["mean_seconds"], 10800);
+
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK);
+    let section = &ui.body[ui.body.find("Delivery health").unwrap()..];
+    let table = &section[section.find("data-period=\"current\"").unwrap()..];
+    let row = &table[..table.find("</tr>").unwrap()];
+    for cell in ["Last 30 days", "1h 0m", "5h 0m", ">2<"] {
+        assert!(row.contains(cell), "missing {cell} in {row}");
+    }
+    let table = &section[section.find("data-period=\"previous\"").unwrap()..];
+    let row = &table[..table.find("</tr>").unwrap()];
+    assert!(row.contains("30m 0s"), "{row}");
+    assert!(section.contains("First push to deployed (p50), last 12 weeks"));
+    assert!(section.find("push-to-deploy") < section.find("Cycle time by stage"));
+    assert!(section.contains("First push to deployed</th>"));
+}

@@ -89,6 +89,7 @@ fn snapshot(repo: &str, number: i64, head: &str) -> PrSnapshot {
         merged_at: None,
         merge_commit_sha: None,
         mergeable: None,
+        opened_at: None,
     }
 }
 

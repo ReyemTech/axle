@@ -2,7 +2,10 @@
 //!
 //! - **`task_flow`**: one fact row per task, the marks the stage durations are measured
 //!   between: `created_at`, the first `claimed` event, the task's own (not implied) `in_pr`,
-//!   `merged` and `released` stages, `done_at`, and the task's project.
+//!   `merged` and `released` stages, `done_at`, the task's project, its first push (the
+//!   earlier of its earliest PR's `createdAt` and its earliest PR link) and when it was
+//!   deployed (its `deployed` stage, or its `released` stage when reaching it finished the
+//!   task: `released` was the last stage enabled then).
 //! - **`task_flow_rollup`**: per (UTC hour, project, stage) cell, the completed spans that
 //!   end in that hour: their count and the sum of their durations in microseconds. A span
 //!   counts in the hour its end mark falls in, once both marks are set and the end is not
@@ -28,6 +31,10 @@ pub struct TaskFlowFacts {
     pub merged: Option<OffsetDateTime>,
     pub released: Option<OffsetDateTime>,
     pub done: Option<OffsetDateTime>,
+    /// The first push: the earliest of its PRs' `createdAt` and their `linked_at`.
+    pub first_push: Option<OffsetDateTime>,
+    /// Its own `deployed` stage, or its `released` stage when reaching it finished the task.
+    pub deployed: Option<OffsetDateTime>,
 }
 
 /// One completed span: its stage, its end mark and its duration in microseconds.
@@ -58,6 +65,7 @@ impl TaskFlowFacts {
             span("claimed_to_in_pr", self.claimed, self.in_pr),
             span("in_pr_to_merged", self.in_pr, self.merged),
             span("merged_to_released", self.merged, self.released),
+            span("push_to_deployed", self.first_push, self.deployed),
         ]
         .into_iter()
         .flatten()
@@ -141,6 +149,19 @@ pub fn flow_buckets(old: Option<&TaskFlowFacts>, new: Option<&TaskFlowFacts>) ->
     out
 }
 
+/// One completed first-push-to-deployed span of a task (`task_flow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowSample {
+    pub started_at: OffsetDateTime,
+    pub ended_at: OffsetDateTime,
+}
+
+impl FlowSample {
+    pub fn seconds(&self) -> i64 {
+        (self.ended_at - self.started_at).whole_seconds().max(0)
+    }
+}
+
 /// A partial rebuild touching more tasks than this rebuilds everything instead.
 pub const FLOW_PARTIAL_LIMIT: usize = 2_000;
 
@@ -158,6 +179,8 @@ mod tests {
             merged: None,
             released: None,
             done: Some(datetime!(2026-12-01 10:45 UTC)),
+            first_push: Some(datetime!(2026-12-01 11:00 UTC)),
+            deployed: None,
         }
     }
 
@@ -174,6 +197,11 @@ mod tests {
         let mut back = f.clone();
         back.claimed = Some(datetime!(2026-12-01 09:00 UTC));
         assert!(back.spans().iter().all(|s| s.stage != "open_to_claimed"));
+        let mut deployed = f.clone();
+        deployed.deployed = Some(datetime!(2026-12-02 11:00 UTC));
+        let last = *deployed.spans().last().unwrap();
+        assert_eq!(last.stage, "push_to_deployed");
+        assert_eq!(last.micros, 86_400_000_000);
     }
 
     #[test]

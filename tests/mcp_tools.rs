@@ -3772,6 +3772,7 @@ store_matrix!(
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: None,
+                    opened_at: None,
                 },
                 server.clock.now(),
             )
@@ -3846,6 +3847,7 @@ async fn open_pr(server: &Server, agent: &Client, task: &str, number: i64, head:
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             server.clock.now(),
         )

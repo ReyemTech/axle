@@ -245,6 +245,7 @@ fn rest_snapshot(repo: &RepoRef, pr: &PullRequest) -> crate::store::PrSnapshot {
             .as_deref()
             .map(|s| crate::store::cap_chars(s, 64)),
         mergeable: pr.mergeable_state.as_deref().and_then(word),
+        opened_at: crate::delivery::github::api::parse_time(pr.created_at.as_deref()),
     }
 }
 

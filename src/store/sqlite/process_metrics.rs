@@ -5,7 +5,8 @@ use crate::store::process_metrics::{
     process_metrics_queries, stage_aggregates, stages,
 };
 use crate::store::{
-    CiWrite, ProcessClaimActivity, ProcessMetrics, ProcessMetricsFilter, ReviewWrite, StoreResult,
+    CiWrite, DeliveryWaitFilter, FlowSample, ProcessClaimActivity, ProcessMetrics,
+    ProcessMetricsFilter, ReviewWrite, StoreResult,
 };
 
 use super::SqliteStore;
@@ -53,6 +54,19 @@ macro_rules! bind_filter {
 }
 
 impl SqliteStore {
+    /// The tasks deployed in `filter`'s window, from first push to deployed.
+    pub(super) async fn push_to_deploy_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<FlowSample>> {
+        super::task_flow::push_to_deploy_samples(
+            &mut *self.db.read().await?,
+            self.db.scope(),
+            filter,
+        )
+        .await
+    }
+
     /// The process metrics, the stage durations read through the task-flow rollup (see
     /// `process_metrics_from`).
     pub(super) async fn process_metrics(

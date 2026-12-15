@@ -631,6 +631,7 @@ mod shipping {
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: Some(mergeable.into()),
+                    opened_at: None,
                 },
                 axle::clock::Clock::now(&*app.clock),
             )
@@ -2033,6 +2034,7 @@ async fn a_stuck_stacked_pr_gets_its_own_chip_on_the_card() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             axle::clock::Clock::now(&*app.clock),
         )

@@ -382,9 +382,11 @@ rate (merges reverted or fixed forward within 7 days, per 1,000 merges) with
 its parts, the previous period and a 12-week strip, then **Time waiting for
 you**: the p50, p90 and sample count of waits for your merge (Ready to merge),
 your plan approval and your answer to a block, against the previous period and
-over 12 weeks. Below it, it shows completed cycle times, in-progress ages,
-review rounds by pull request (with their 95th percentile), failing checks,
-observed same-head CI recovery and current stalled work. Select a project or all projects and a 7-, 30- or
+over 12 weeks, and **First push to deployed**: the p50, p90 and sample count of
+the time from a task's first push to its deployment, the same way. Below it, it
+shows completed cycle times, in-progress ages, review rounds by pull request
+(with their 95th percentile), failing checks, observed same-head CI recovery
+and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
 

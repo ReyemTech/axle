@@ -23,16 +23,34 @@ macro_rules! process_metrics_queries {
                     SELECT t.id,
                            MAX(CASE WHEN s.stage = 'in_pr' THEN s.reached_at END) AS in_pr_at,
                            MAX(CASE WHEN s.stage = 'merged' THEN s.reached_at END) AS merged_at,
-                           MAX(CASE WHEN s.stage = 'released' THEN s.reached_at END) AS released_at
+                           MAX(CASE WHEN s.stage = 'released' THEN s.reached_at END) AS released_at,
+                           MAX(CASE WHEN s.stage = 'deployed' THEN s.reached_at END) AS deployed_at
                       FROM selected t CROSS JOIN params p
                       JOIN task_stages s ON s.scope_id = t.scope_id AND s.task_id = t.id
                        AND NOT s.implied AND s.reached_at <= p.snapshot
                      GROUP BY t.id
+                ), pushes AS (
+                    SELECT t.id,
+                           MIN(CASE WHEN r.opened_at < r.linked_at THEN r.opened_at
+                                    ELSE r.linked_at END) AS first_push_at
+                      FROM selected t CROSS JOIN params p
+                      JOIN task_prs r ON r.scope_id = t.scope_id AND r.task_id = t.id
+                       AND r.linked_at <= p.snapshot
+                     GROUP BY t.id
                 ), marks AS (
-                    SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at
+                    SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at,
+                           u.first_push_at,
+                           COALESCE(d.deployed_at,
+                                    CASE WHEN t.done_at = d.released_at THEN d.released_at END)
+                               AS deployed_at,
+                           (CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
+                            OR CAST(pd.stages AS TEXT) LIKE '%\"deployed\"%') AS deploys
                       FROM selected t
                       LEFT JOIN claims c ON c.id = t.id
                       LEFT JOIN delivery d ON d.id = t.id
+                      LEFT JOIN pushes u ON u.id = t.id
+                      LEFT JOIN project_delivery pd ON pd.scope_id = t.scope_id
+                       AND pd.project_id = t.project_id
                 ), spans(stage, start_at, end_at, ongoing) AS (
                     SELECT 'cycle_time', created_at, done_at, status NOT IN ('done', 'cancelled')
                       FROM marks
@@ -50,6 +68,10 @@ macro_rules! process_metrics_queries {
                     UNION ALL
                     SELECT 'merged_to_released', merged_at, released_at,
                            status NOT IN ('done', 'cancelled') AND delivery_stage = 'merged'
+                      FROM marks
+                    UNION ALL
+                    SELECT 'push_to_deployed', first_push_at, deployed_at,
+                           status NOT IN ('done', 'cancelled') AND COALESCE(deploys, FALSE)
                       FROM marks
                 ), samples AS (
                     SELECT stage, start_at, end_at, 0 AS current_sample
@@ -171,7 +193,8 @@ macro_rules! in_progress_query {
         concat!(
             $params,
             ", selected AS (
-                SELECT t.id, t.scope_id, t.created_at, t.done_at, t.status, t.delivery_stage
+                SELECT t.id, t.scope_id, t.project_id, t.created_at, t.done_at, t.status,
+                       t.delivery_stage
                   FROM params p CROSS JOIN tasks t
                  WHERE t.scope_id = p.scope_id ",
             $project,
@@ -188,16 +211,34 @@ macro_rules! in_progress_query {
                 SELECT t.id,
                        MAX(CASE WHEN s.stage = 'in_pr' THEN s.reached_at END) AS in_pr_at,
                        MAX(CASE WHEN s.stage = 'merged' THEN s.reached_at END) AS merged_at,
-                       MAX(CASE WHEN s.stage = 'released' THEN s.reached_at END) AS released_at
+                       MAX(CASE WHEN s.stage = 'released' THEN s.reached_at END) AS released_at,
+                       MAX(CASE WHEN s.stage = 'deployed' THEN s.reached_at END) AS deployed_at
                   FROM selected t CROSS JOIN params p
                   JOIN task_stages s ON s.scope_id = t.scope_id AND s.task_id = t.id
                    AND NOT s.implied AND s.reached_at <= p.snapshot
                  GROUP BY t.id
+            ), pushes AS (
+                SELECT t.id,
+                       MIN(CASE WHEN r.opened_at < r.linked_at THEN r.opened_at
+                                ELSE r.linked_at END) AS first_push_at
+                  FROM selected t CROSS JOIN params p
+                  JOIN task_prs r ON r.scope_id = t.scope_id AND r.task_id = t.id
+                   AND r.linked_at <= p.snapshot
+                 GROUP BY t.id
             ), marks AS (
-                SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at
+                SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at,
+                       u.first_push_at,
+                       COALESCE(d.deployed_at,
+                                CASE WHEN t.done_at = d.released_at THEN d.released_at END)
+                           AS deployed_at,
+                       (CAST(pd.stages AS TEXT) LIKE '%\"released\"%'
+                        OR CAST(pd.stages AS TEXT) LIKE '%\"deployed\"%') AS deploys
                   FROM selected t
                   LEFT JOIN claims c ON c.id = t.id
                   LEFT JOIN delivery d ON d.id = t.id
+                  LEFT JOIN pushes u ON u.id = t.id
+                  LEFT JOIN project_delivery pd ON pd.scope_id = t.scope_id
+                   AND pd.project_id = t.project_id
             ), spans(stage, start_at, end_at, ongoing) AS (
                 SELECT 'cycle_time', created_at, done_at, status NOT IN ('done', 'cancelled')
                   FROM marks
@@ -215,6 +256,10 @@ macro_rules! in_progress_query {
                 UNION ALL
                 SELECT 'merged_to_released', merged_at, released_at,
                        status NOT IN ('done', 'cancelled') AND delivery_stage = 'merged'
+                  FROM marks
+                UNION ALL
+                SELECT 'push_to_deployed', first_push_at, deployed_at,
+                       status NOT IN ('done', 'cancelled') AND COALESCE(deploys, FALSE)
                   FROM marks
             ), samples AS (
                 SELECT stage, start_at, p.snapshot AS end_at

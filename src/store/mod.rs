@@ -1919,6 +1919,12 @@ pub trait Store: Send + Sync {
         &self,
         filter: &ProcessMetricsFilter,
     ) -> StoreResult<ProcessMetrics>;
+    /// The tasks deployed in `filter`'s window, from first push to deployed
+    /// (`task_flow.first_push_at`, `deployed_at`), oldest deployment first.
+    async fn push_to_deploy_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<FlowSample>>;
 
     // ---- delivery merges (see `store::delivery_merges`) ----
 

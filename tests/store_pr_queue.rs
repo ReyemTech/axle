@@ -85,6 +85,7 @@ async fn head(store: &Arc<dyn Store>, repo: &str, sha: &str) {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             T0,
         )

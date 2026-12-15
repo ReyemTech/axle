@@ -100,6 +100,7 @@ async fn review_cap_and_round_cards_are_hidden_when_requests_are_off() {
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: Some("clean".into()),
+                    opened_at: None,
                 },
                 app.clock.now(),
             )
@@ -381,6 +382,7 @@ async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -544,6 +546,7 @@ async fn an_overlap_ends_when_a_pr_closes_and_follows_the_setting() {
         merged_at: None,
         merge_commit_sha: None,
         mergeable: None,
+        opened_at: None,
     };
     app.state
         .store
@@ -599,6 +602,7 @@ async fn read_pr_word(app: &App, n: i64, sha: &str, state: &str, word: Option<&s
         merged_at: None,
         merge_commit_sha: None,
         mergeable: word.map(str::to_string),
+        opened_at: None,
     };
     app.state.delivery.apply_change(&snapshot).await.unwrap();
 }
@@ -935,6 +939,7 @@ pub(super) async fn pr_read(app: &App, n: i64, head: &str, base: &str, merged: O
                 merged_at: merged.map(|m| app.clock.now() + time::Duration::minutes(m)),
                 merge_commit_sha: merged.map(|_| format!("m{n}")),
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -1041,6 +1046,7 @@ async fn stacked_and_default_branch_merges_show_no_card() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -1130,6 +1136,7 @@ async fn a_stuck_stacked_pr_beside_a_direct_merge_is_a_card() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -1177,6 +1184,7 @@ async fn a_stuck_stacked_pr_beside_a_direct_merge_is_a_card() {
                 merged_at: Some(app.clock.now()),
                 merge_commit_sha: Some("m30".into()),
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -2142,6 +2150,7 @@ async fn a_dismissed_card_comes_back_when_its_situation_changes() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             app.clock.now(),
         )

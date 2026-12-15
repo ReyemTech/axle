@@ -81,6 +81,29 @@ On upgrade, plan approvals and blocks on you are backfilled from task history;
 Ready stretches were never recorded, so they start with the next observation.
 A wait counts in the project of its task.
 
+### First push to deployed
+
+Below the waits, **First push to deployed** reports how long a change took from
+its first push until it was deployed: the p50, p90 and number of samples for
+the selected period and the one before it, and a strip with each of the last 12
+weeks' p50 and samples. Each sample is dated by its deployment.
+
+- The **first push** is the earliest of when one of the task's pull requests was
+  opened on GitHub (its `createdAt`) and when one was linked to the task. A pull
+  request opened before it was linked counts from its opening.
+- The change is **deployed** when the task reaches its Deployed stage. A task
+  that reaching Released finished (Released was its project's last enabled
+  stage then) counts as deployed at Released, and keeps that sample if
+  Deployed is enabled later. A project whose stages end before Released has no
+  samples.
+
+The same span is also a row of the cycle-time table
+(averages and in-progress ages). On upgrade, the first push and deployment of
+existing tasks are backfilled from their pull request links, the stored pull
+request reads and their stages; a pull request Axle has not read since it
+started reading `createdAt` counts from its link. A sample counts in the project
+of its task.
+
 ## Cycle time
 
 The page shows the number of samples and the average duration for each interval.
@@ -89,7 +112,7 @@ at the report's snapshot time and can include tasks that started before the
 selected period.
 
 The intervals use task creation, first claim, and recorded In PR, Merged and
-Released milestones. An inferred delivery milestone is excluded
+Released milestones; the last row is [first push to deployed](#first-push-to-deployed). An inferred delivery milestone is excluded
 when calculating durations. The created-to-done row includes tasks that finish
 without a pull request. Each interval uses the task's first traversal of its
 milestones, so a release and reclaim do not start a new sample.

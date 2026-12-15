@@ -55,6 +55,7 @@ async fn read_by_github(app: &App, task: &Task, title: &str, ci: CiState) {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -592,6 +593,7 @@ async fn task_page_and_card_show_the_engine_merge_queue_entry() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             app.clock.now(),
         )
@@ -716,6 +718,7 @@ async fn blocked_passing_pr_keeps_merge_action_and_explains_branch_rules() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("blocked".into()),
+                opened_at: None,
             },
             app.clock.now(),
         )

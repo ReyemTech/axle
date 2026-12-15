@@ -127,6 +127,9 @@ pub struct PrSnapshot {
     pub merge_commit_sha: Option<String>,
     /// `mergeable_state`, only from the single-PR endpoint (`None` keeps the stored word).
     pub mergeable: Option<String>,
+    /// When the PR was opened (GitHub's `createdAt`; `None` keeps the stored time). The
+    /// task's first push is the earlier of it and the link (`task_flow.first_push_at`).
+    pub opened_at: Option<OffsetDateTime>,
 }
 
 /// A merge-queue reading to record on a PR row (see `Store::set_pr_queue`).

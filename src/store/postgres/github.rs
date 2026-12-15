@@ -506,6 +506,22 @@ impl PostgresStore {
         .bind(s.default_branch.as_deref().map(|b| cap_chars(b, 255)))
         .execute(&mut *tx)
         .await?;
+        // The PR's opening time moves the task's first push (`task_flow.first_push_at`).
+        if let Some(opened) = s.opened_at {
+            let task: Option<Uuid> = sqlx::query_scalar(
+                "UPDATE task_prs SET opened_at = $3
+                  WHERE repo = $1 AND number = $2 AND opened_at IS DISTINCT FROM $3
+                  RETURNING task_id",
+            )
+            .bind(&s.repo)
+            .bind(s.number)
+            .bind(opened)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(task) = task {
+                super::task_flow::refresh_task_flow(&mut tx, task.into()).await?;
+            }
+        }
         tx.commit().await?;
         Ok(Some(previous))
     }

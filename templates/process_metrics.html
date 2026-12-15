@@ -132,6 +132,46 @@
       </tbody>
   {% endcall %}
   <p class="muted">Each wait is dated by when you answered it, and the number in brackets is its sample count. <strong>Ready to merge</strong> runs from the start of the last unbroken stretch in which the board showed the PR stack Ready to merge until it merged: a push, red CI or any other blocker starts the stretch again, and PRs Axle auto-merged are left out. <strong>Plan approval</strong> runs from a plan's submission until you approved it or asked for changes. <strong>Blocked on you</strong> runs from a block waiting on you until it was unblocked or its wait changed.</p>
+  {% let d = report.delivery.push_to_deploy %}
+  {% call layout::table("First push to deployed", "push-to-deploy", true) %}
+      <thead>
+        <tr>
+          <th scope="col">Period</th>
+          <th scope="col" class="num">p50</th>
+          <th scope="col" class="num">p90</th>
+          <th scope="col" class="num">Samples</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr data-period="current">
+          <th scope="row">Last {{ report.days }} days</th>
+          <td class="num">{{ self.wait(d.current.p50_seconds) }}</td>
+          <td class="num">{{ self.wait(d.current.p90_seconds) }}</td>
+          <td class="num">{{ d.current.samples }}</td>
+        </tr>
+        <tr data-period="previous">
+          <th scope="row">Previous {{ report.days }} days</th>
+          <td class="num">{{ self.wait(d.previous.p50_seconds) }}</td>
+          <td class="num">{{ self.wait(d.previous.p90_seconds) }}</td>
+          <td class="num">{{ d.previous.samples }}</td>
+        </tr>
+      </tbody>
+  {% endcall %}
+  {% call layout::table("First push to deployed (p50), last 12 weeks", "push-to-deploy-weeks", true) %}
+      <thead>
+        <tr>
+          <th scope="col">Week of</th>
+          {% for wk in d.weeks %}<th scope="col" class="num">{{ wk.start_label() }}</th>{% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">First push to deployed</th>
+          {% for wk in d.weeks %}<td class="num">{{ self.wait(wk.p50_seconds) }} <span class="muted">({{ wk.samples }})</span></td>{% endfor %}
+        </tr>
+      </tbody>
+  {% endcall %}
+  <p class="muted">Runs from a task's first push (when its first pull request was opened or linked, whichever came first) until it was deployed: its Deployed stage, or Released when that was the project's last stage. Each sample is dated by its deployment; the number in brackets is the sample count. Projects whose stages end before Released have no samples.</p>
 </section>
 <section aria-labelledby="metrics-stages">
   <div class="section-head">

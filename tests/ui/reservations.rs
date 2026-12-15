@@ -165,6 +165,7 @@ async fn pr_paths_show_labelled_as_from_the_pr() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             app.state.clock.now(),
         )
