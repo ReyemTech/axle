@@ -1,0 +1,14 @@
+-- The PR snapshots by state. The `delivery_merges` backfill (the next migration,
+-- 202612132230) joins the merged snapshots to the merges it just wrote on
+-- `dm.repo = lower(s.repo_path)`. Without planner statistics SQLite drives that join from
+-- `delivery_merges` and, per merge, reads every snapshot of the scope (no index of
+-- pr_snapshots can take `lower(repo_path)`; an expression index on it is not used either,
+-- because the comparison has text affinity and an expression index column has none):
+-- quadratic, 36 s for the files of 16,000 merges. With an index on `state` SQLite reads the
+-- merged snapshots through it and finds each one's merge by the primary key: 0.5 s.
+-- `scope_id` second, so a per-scope read of one state stays inside its scope. Stamped a
+-- minute before that backfill so a database that has not run it builds the index first;
+-- one that has applies this after it, which only adds the index.
+-- Kept in step with migrations/postgres/202612132229_delivery_merges_backfill_indexes.sql
+-- (Postgres hash-joins the snapshots; its version indexes the `auto_merged` lookup).
+CREATE INDEX pr_snapshots_state_scope ON pr_snapshots (state, scope_id);
