@@ -343,7 +343,8 @@ impl Transport {
             .iter()
             .map(|(r, k)| (r.clone(), k.clone()))
             .collect();
-        let raised = lanes.iter().any(|(key, lane)| {
+        // Not `any`: every lane's `applied` must be updated.
+        let raised = lanes.iter().fold(false, |raised, (key, lane)| {
             let repos = served
                 .iter()
                 .filter(|(_, k)| k == key)
@@ -352,7 +353,7 @@ impl Transport {
             let mut st = lane.state();
             let rose = new > st.applied;
             st.applied = new;
-            rose
+            raised | rose
         });
         *self.percents.lock().unwrap_or_else(|e| e.into_inner()) = percents;
         raised
