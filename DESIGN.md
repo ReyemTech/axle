@@ -375,6 +375,9 @@ A searchable choice (`picker::select` in `templates/components/picker.html`, enh
 
 **The Picker Says Selected Rule.** A selected option carries a check and the word "selected" beside its label, not only a tint, and its state is `aria-selected`. The keyboard's active option is a 2px Focus outline inside the row (The Selected Is An Outline Rule); hover is the Band wash.
 
+### Settings list editor
+A setting whose value is a list of short strings (today the auto-merge risk tiers' globs) is edited as lines, never as JSON. Its row (`setting-wide`) gives the controls the row's full width under the label and help. Each list is a `lines` field (`Field` with `control: "lines"` in `src/ui/settings.rs`): a labelled textarea (`.list-editor`) that says what one line holds ("High-risk paths, one glob per line"), mono 12.5px, `wrap="off"` and `white-space: pre` so an entry is never broken mid-word (a long one scrolls inside the field), sized to its lines (`rows` from the count, 3 to 24, plus `field-sizing: content`). A choice that goes with the lists (Default for unmatched paths) is a native select above them. Under each field a danger-text line (`[data-list-editor-check]`, `aria-live`) names every bad line in words ("Line 3: invalid glob "src/[": has an unclosed [."); `static/settings.js` fills it as you type, the server checks every rule again, and saving works without the script. The server trims lines and drops blanks and duplicates; a refused save names the list and line ("High-risk line 3: …") and never loses what was typed (in place: a warning toast and the field untouched; without script: the section re-rendered as typed with the reason on the row, 422). A **View JSON** disclosure shows the saved value read-only for copying. A new list-valued setting reuses all of this: give its `Kind` `lines` fields and a `*_from_lines` parser in `src/settings.rs` that names lines the same way.
+
 ### Navigation
 Navy top bar, 44px: the reversed logo (`ui::logo("reversed")`) beside the lowercase wordmark in Manrope, text tabs (active has a 2px Signal Orange bottom rule, the bar's own text colour and 600 weight, so it never reads by colour alone), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. The project scope is one searchable `ProjectPicker` that switches on choice (its **Set scope** button shows only without JavaScript). The Key button opens a popover explaining every glyph in words.
 
@@ -421,6 +424,7 @@ state.
 | `DataTable` | `src/ui/components/table.rs` | A table with caption, numeric and mono columns and an empty line |
 | `ConfirmDialog` | `src/ui/components/dialog.rs` | A native `<dialog>` naming the act and its consequence before a destructive POST |
 | `Composer` | `src/ui/components/composer.rs` | A reply or post box with quick replies and importance |
+| Settings list editor | `templates/_setting_row.html` (`lines` fields), `static/settings.js` | A list-valued setting edited one entry per line, checked per line; see Settings list editor |
 
 Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is a
 `.callout` (Warn Soft fill) and carries its glyph and words.

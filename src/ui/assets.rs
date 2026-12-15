@@ -49,7 +49,7 @@ const PNG: &str = "image/png";
 
 /// `(name, content type, bytes)`. A name may sit in a folder (`brand/favicon.svg`); the hash
 /// goes into its file name. Text and images alike are bytes.
-const FILES: [(&str, &str, &[u8]); 18] = [
+const FILES: [(&str, &str, &[u8]); 19] = [
     (
         "htmx.min.js",
         JS,
@@ -67,6 +67,11 @@ const FILES: [(&str, &str, &[u8]); 18] = [
     ),
     ("app.js", JS, include_bytes!("../../static/app.js")),
     ("picker.js", JS, include_bytes!("../../static/picker.js")),
+    (
+        "settings.js",
+        JS,
+        include_bytes!("../../static/settings.js"),
+    ),
     ("app.css", CSS, include_bytes!("../../static/app.css")),
     // Manrope, headings only (SIL OFL 1.1, static/fonts/OFL.txt; vendored by
     // scripts/vendor-static.sh).

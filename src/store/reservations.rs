@@ -106,6 +106,22 @@ fn normalize_one(raw: &str) -> Result<String, PathError> {
     Ok(path)
 }
 
+/// One glob normalised and checked exactly as [`normalize_paths`] does each path, with only
+/// the reason on failure (no `path "…":` prefix), for a caller that names the glob itself,
+/// such as the Settings list editor's "High-risk line 7: …".
+pub fn normalize_glob(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Err("names no path".into());
+    }
+    if p.chars().count() > 4 * MAX_PATH_LEN {
+        return Err(format!("longer than {MAX_PATH_LEN} characters"));
+    }
+    let path = normalize(p);
+    validate(&path)?;
+    Ok(path)
+}
+
 /// The path's normal form: empty and `.` segments dropped (so a leading `./` goes), and a
 /// trailing `/` read as `/**`. A leading `/` is kept, so `validate` still sees an absolute
 /// path. Idempotent.

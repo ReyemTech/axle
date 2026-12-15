@@ -479,8 +479,9 @@ pub static KEYS: [KeySpec; 46] = [
         help: "Which changed paths make a pull request high or low risk; auto-merge only \
                merges low-risk ones. A path matching a high glob is high even when a low glob \
                matches too, a path matching neither takes the default, and a renamed file \
-               counts with both its old and new path. Enter JSON: {\"high\": [globs], \"low\": \
-               [globs], \"default\": \"high\" or \"low\"}, at most 200 globs per list.",
+               counts with both its old and new path. On this page each list is one glob per \
+               line; the value is {\"high\": [globs], \"low\": [globs], \"default\": \"high\" \
+               or \"low\"}, at most 200 globs per list.",
         kind: Kind::RiskTiers,
         per_project: true,
         enforced: true,
@@ -938,6 +939,43 @@ fn risk_tiers(v: &Value) -> Result<Value, String> {
     let default = field(o, "default", RISK_TIERS)?;
     lists.insert("default".to_string(), default);
     Ok(Value::Object(lists))
+}
+
+/// `delivery.auto_merge_tiers` from the Settings list editor: `high` and `low` hold one glob
+/// per line. Lines are trimmed, blank lines and duplicates (after normalising) dropped, and
+/// each glob is checked as the setting checks it. An error names the list and the line,
+/// counted from 1 with blank lines included, as the field shows them:
+/// `High-risk line 7: invalid glob "src/[": …`. The value it returns is what the setting
+/// stores (`check` normalises it again, to the same thing).
+pub fn risk_tiers_from_lines(high: &str, low: &str, default: &str) -> Result<Value, String> {
+    let mut out = Map::new();
+    for (name, label, text) in [("high", "High-risk", high), ("low", "Low-risk", low)] {
+        let mut globs: Vec<String> = Vec::new();
+        for (at, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let glob = crate::store::normalize_glob(line)
+                .map_err(|why| format!("{label} line {}: invalid glob {line:?}: {why}", at + 1))?;
+            if !globs.contains(&glob) {
+                globs.push(glob);
+            }
+        }
+        if globs.len() > MAX_TIER_GLOBS {
+            return Err(format!(
+                "{label} paths may hold at most {MAX_TIER_GLOBS} globs (got {})",
+                globs.len()
+            ));
+        }
+        out.insert(name.to_string(), json!(globs));
+    }
+    let default = default.trim();
+    if !RISK_TIERS.contains(&default) {
+        return Err("the default for unmatched paths must be low or high".into());
+    }
+    out.insert("default".to_string(), json!(default));
+    Ok(Value::Object(out))
 }
 
 fn text(v: &Value, max: usize) -> Result<Value, String> {
@@ -1652,6 +1690,40 @@ mod tests {
         assert_eq!(e.auto_merge(), "on");
         assert!(e.auto_merge_release_prs());
         assert_eq!(Effective::resolve(&user, None).auto_merge(), "shadow");
+    }
+
+    /// The Settings list editor's lines: trimmed, blanks and duplicates dropped, normalised
+    /// as the setting stores them, and a bad line named by list and number.
+    #[test]
+    fn risk_tiers_from_lines_names_the_bad_line() {
+        let v =
+            risk_tiers_from_lines(" src/store/\r\n\r\nsrc/store/**\n", "./docs/**", "low").unwrap();
+        assert_eq!(
+            v,
+            json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "low"})
+        );
+        let (_, stored) = check(SettingScope::User, "delivery.auto_merge_tiers", &v).unwrap();
+        assert_eq!(
+            stored, v,
+            "what the editor builds is what the setting stores"
+        );
+        let err = risk_tiers_from_lines("a/**\n\n src/[ ", "", "high").unwrap_err();
+        assert!(
+            err.starts_with("High-risk line 3: invalid glob \"src/[\": not a valid glob"),
+            "{err}"
+        );
+        let err = risk_tiers_from_lines("", "docs/**\n../x", "high").unwrap_err();
+        assert!(
+            err.starts_with("Low-risk line 2: invalid glob \"../x\""),
+            "{err}"
+        );
+        assert!(risk_tiers_from_lines("", "", "medium").is_err());
+        let many: String = (0..=MAX_TIER_GLOBS).map(|i| format!("d{i}/**\n")).collect();
+        assert!(
+            risk_tiers_from_lines(&many, "", "high")
+                .unwrap_err()
+                .contains("at most 200 globs")
+        );
     }
 
     #[test]
