@@ -107,11 +107,13 @@ impl PostgresStore {
         let issued: Option<String> = sqlx::query_scalar(
             "UPDATE admin_grants SET state = 'issued', grant_hash = $2, grant_expires_at = $3
               WHERE scope_id = axl_current_scope() AND device_hash = $1 AND state = 'approved'
+                AND expires_at > $4
              RETURNING purpose",
         )
         .bind(device_hash)
         .bind(grant_hash)
         .bind(grant_expires_at)
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
         let polled = match issued {

@@ -1901,9 +1901,9 @@ pub trait Store: Send + Sync {
         approve: bool,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
-    /// The CLI's poll: an approved request becomes `issued`, holding `grant_hash` until
-    /// `grant_expires_at` (one guarded statement, so of two racing polls exactly one gets
-    /// the grant); otherwise the request's state is reported.
+    /// The CLI's poll: an approved request unexpired at `now` becomes `issued`, holding
+    /// `grant_hash` until `grant_expires_at` (one guarded statement, so of two racing polls
+    /// exactly one gets the grant); otherwise the request's state is reported.
     async fn poll_admin_grant(
         &self,
         device_hash: &str,

@@ -141,6 +141,25 @@ store_matrix!(
                 .unwrap(),
             AdminGrantPolled::Expired
         );
+        // Approved but never polled before the request expired: no grant.
+        let unpolled = request(T0);
+        store
+            .create_admin_grant(&unpolled, "d5", "u5")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .decide_admin_grant(unpolled.id, true, T0)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .poll_admin_grant("d5", "g5", late + Duration::hours(1), late)
+                .await
+                .unwrap(),
+            AdminGrantPolled::Expired
+        );
         // The next request deletes both ended rows: their user codes are free again.
         store
             .create_admin_grant(&request(late), "d3", "u1")

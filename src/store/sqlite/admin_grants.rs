@@ -114,12 +114,14 @@ impl SqliteStore {
         let issued: Option<String> = sqlx::query_scalar(
             "UPDATE admin_grants SET state = 'issued', grant_hash = ?3, grant_expires_at = ?4
               WHERE scope_id = ?1 AND device_hash = ?2 AND state = 'approved'
+                AND expires_at > ?5
              RETURNING purpose",
         )
         .bind(in_scope)
         .bind(device_hash)
         .bind(grant_hash)
         .bind(ts::enc(grant_expires_at))
+        .bind(ts::enc(now))
         .fetch_optional(&mut *tx)
         .await?;
         let polled = match issued {
