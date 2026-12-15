@@ -1,5 +1,9 @@
 {{- include "axle.validateUi" . }}
 {{- $sqlite := eq .Values.database.mode "sqlite" }}
+{{- $ha := gt (int .Values.replicaCount) 1 }}
+{{- if and $ha (ne .Values.database.mode "postgres") }}
+{{- fail "replicaCount > 1 needs database.mode=postgres: SQLite is one file on one volume, served by one process" }}
+{{- end }}
 {{- $auth := .Values.ui.auth }}
 {{- $extraNames := list }}
 {{- range .Values.extraEnv }}{{- $extraNames = append $extraNames .name }}{{- end }}
@@ -15,11 +19,13 @@ spec:
   strategy:
     type: Recreate
   {{- else }}
+  # The new pod migrates and turns ready before an old one stops; the old release keeps
+  # serving on the new schema (migrations only expand it).
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: 0
   {{- end }}
   selector:
     matchLabels:
@@ -217,6 +223,15 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $ha }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "axle.selectorLabels" . | nindent 14 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

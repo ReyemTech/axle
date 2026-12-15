@@ -1,4 +1,7 @@
-# Axle runs as a single replica in the MVP; the schema rejects anything else.
+# More than 1 needs database.mode=postgres (the schema and the chart refuse it with SQLite)
+# and a direct, session-level connection: no pgbouncer in transaction mode
+# (docs/architecture.md#running-more-than-one-replica). With more than 1 the chart adds a
+# PodDisruptionBudget (minAvailable 1) and spreads pods across nodes (ScheduleAnyway).
 replicaCount: 1
 
 image:
@@ -13,7 +16,8 @@ fullnameOverride: ""
 
 database:
   # sqlite: a PVC mounted at /data, DATABASE_URL=sqlite:///data/axl.db, Recreate strategy.
-  # postgres: the URL is read from an existing Secret; no PVC, RollingUpdate with maxSurge 0.
+  # postgres: the URL is read from an existing Secret; no PVC, RollingUpdate with maxSurge 1,
+  #   maxUnavailable 0.
   mode: sqlite
   # postgres mode only: the Secret holding the connection URL and the key inside it.
   existingSecret: ""
@@ -183,12 +187,13 @@ metrics:
 ingress:
   enabled: false
   className: ""
-  # Axle streams events over SSE, so the proxy must not buffer responses and must keep idle
-  # connections open. Example for ingress-nginx:
-  #   annotations:
+  # Axle streams events over SSE (/v1/events, /ui/live), so the proxy must not buffer
+  # responses and must keep idle connections open. With className empty or an nginx class
+  # the chart sets these ingress-nginx annotations itself; a key set here overrides it:
   #     nginx.ingress.kubernetes.io/proxy-buffering: "off"
   #     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
   #     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  # Other controllers: set the equivalent here.
   annotations: {}
   hosts: []
   #  - host: axle.example.com

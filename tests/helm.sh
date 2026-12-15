@@ -10,6 +10,7 @@ expect() { [ "$1" = "$2" ] || fail "$3: expected '$2', got '$1'"; }
 
 helm lint "$CHART"
 helm lint "$CHART" -f "$CHART/ci/metrics-values.yaml"
+helm lint "$CHART" -f "$CHART/ci/postgres-ha-values.yaml"
 
 # kind of every document, and one document selected by kind
 render() { helm template t "$CHART" "$@"; }
@@ -22,7 +23,7 @@ probes() {
   expect "$(echo "$d" | yq '.spec.template.spec.containers[0].livenessProbe.httpGet.path')" /healthz "$f liveness path"
   expect "$(echo "$d" | yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path')" /readyz "$f readiness path"
   expect "$(echo "$d" | yq '.spec.template.spec.containers[0].livenessProbe.httpGet.port')" 7420 "$f liveness port"
-  expect "$(echo "$d" | yq '.spec.replicas')" 1 "$f replicas"
+  expect "$(echo "$d" | yq '.spec.replicas')" "$(yq '.replicaCount // 1' "$f")" "$f replicas"
   # The startup probe holds liveness off while a long migration runs (10 min by default).
   local c='.spec.template.spec.containers[0]'
   expect "$(echo "$d" | yq "$c.startupProbe.httpGet.path")" /healthz "$f startup path"
@@ -87,11 +88,28 @@ expect "$(doc Deployment -f "$f" | yq '.spec.template.spec.containers[0].env[] |
 expect "$(doc Deployment -f "$f" | yq '.spec.template.spec.securityContext.fsGroup')" 65532 "sqlite fsGroup"
 expect "$(doc Deployment -f "$f" | yq '.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem')" true "readOnlyRootFilesystem"
 
-# postgres: no PVC, RollingUpdate maxSurge 0, URL from the named secret
+# postgres: no PVC, RollingUpdate maxSurge 1 / maxUnavailable 0, URL from the named secret
 f="$CHART/ci/postgres-values.yaml"
 expect "$(count PersistentVolumeClaim -f "$f")" 0 "postgres PVC count"
 expect "$(doc Deployment -f "$f" | yq '.spec.strategy.type')" RollingUpdate "postgres strategy"
-expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxSurge')" 0 "postgres maxSurge"
+expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxSurge')" 1 "postgres maxSurge"
+expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxUnavailable')" 0 "postgres maxUnavailable"
+expect "$(count PodDisruptionBudget -f "$f")" 0 "no PDB with one replica"
+expect "$(doc Deployment -f "$f" | yq '.spec.template.spec.topologySpreadConstraints')" null "no spread with one replica"
+
+# postgres with 3 replicas: PDB, surge rollout, soft spread across nodes
+f="$CHART/ci/postgres-ha-values.yaml"
+expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxSurge')" 1 "ha maxSurge"
+expect "$(doc Deployment -f "$f" | yq '.spec.strategy.rollingUpdate.maxUnavailable')" 0 "ha maxUnavailable"
+pdb="$(doc PodDisruptionBudget -f "$f")"
+expect "$(echo "$pdb" | yq '.spec.minAvailable')" 1 "ha PDB minAvailable"
+expect "$(echo "$pdb" | yq '.spec.selector.matchLabels | to_json(0)')" \
+  "$(doc Deployment -f "$f" | yq '.spec.selector.matchLabels | to_json(0)')" "ha PDB selects the pods"
+spread="$(doc Deployment -f "$f" | yq '.spec.template.spec.topologySpreadConstraints[0]')"
+expect "$(echo "$spread" | yq '.topologyKey')" kubernetes.io/hostname "ha spread key"
+expect "$(echo "$spread" | yq '.whenUnsatisfiable')" ScheduleAnyway "ha spread is soft"
+expect "$(echo "$spread" | yq '.labelSelector.matchLabels | to_json(0)')" \
+  "$(doc Deployment -f "$f" | yq '.spec.selector.matchLabels | to_json(0)')" "ha spread selects the pods"
 url="$(doc Deployment -f "$f" | yq '.spec.template.spec.containers[0].env[] | select(.name == "DATABASE_URL") | .valueFrom.secretKeyRef')"
 expect "$(echo "$url" | yq '.name')" axle-db "postgres secret name"
 expect "$(echo "$url" | yq '.key')" DATABASE_URL "postgres secret key"
@@ -447,8 +465,29 @@ rejects "a bad duration" --set metrics.enabled=true --set $P.rules.down.for=soon
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml")" 0 "ingress off by default"
 expect "$(count Ingress -f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')" 1 "ingress on"
 
-# schema: one replica only, database mode must be known, postgres needs a secret
-if helm template t "$CHART" --set replicaCount=2 >/dev/null 2>&1; then fail "replicaCount=2 was accepted"; fi
+# ingress-nginx (or no class): SSE annotations by default, a value set in ingress.annotations wins
+ING=(-f "$CHART/ci/sqlite-values.yaml" --set ingress.enabled=true --set 'ingress.hosts[0].host=axle.example.com')
+ann() { doc Ingress "${ING[@]}" "$@" | yq '.metadata.annotations'; }
+for cls in "" nginx; do
+  a="$(ann --set "ingress.className=$cls")"
+  expect "$(echo "$a" | yq '."nginx.ingress.kubernetes.io/proxy-buffering"')" off "ingress '$cls' proxy-buffering"
+  expect "$(echo "$a" | yq '."nginx.ingress.kubernetes.io/proxy-read-timeout"')" 3600 "ingress '$cls' proxy-read-timeout"
+  expect "$(echo "$a" | yq '."nginx.ingress.kubernetes.io/proxy-send-timeout"')" 3600 "ingress '$cls' proxy-send-timeout"
+done
+a="$(ann --set ingress.className=nginx --set-string 'ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-read-timeout=7200' \
+  --set 'ingress.annotations.extra=x')"
+expect "$(echo "$a" | yq '."nginx.ingress.kubernetes.io/proxy-read-timeout"')" 7200 "ingress annotation override"
+expect "$(echo "$a" | yq '.extra')" x "ingress extra annotation kept"
+expect "$(ann --set ingress.className=traefik)" null "no nginx annotations for another class"
+
+# schema: replicas > 1 only with postgres, database mode must be known, postgres needs a secret
+if helm template t "$CHART" --set replicaCount=2 >/dev/null 2>&1; then fail "replicaCount=2 was accepted with sqlite"; fi
+if render -f "$CHART/ci/sqlite-values.yaml" --set replicaCount=3 >/dev/null 2>&1; then fail "sqlite with 3 replicas rendered"; fi
+if helm template t "$CHART" --set replicaCount=0 >/dev/null 2>&1; then fail "replicaCount=0 was accepted"; fi
+# the template refuses it too, should schema validation be skipped
+out="$(render -f "$CHART/ci/sqlite-values.yaml" --set replicaCount=3 --skip-schema-validation 2>&1)" \
+  && fail "sqlite with 3 replicas rendered without the schema"
+has "$out" "replicaCount > 1 needs database.mode=postgres" || fail "sqlite replicas message: $out"
 if helm template t "$CHART" --set database.mode=mysql >/dev/null 2>&1; then fail "database.mode=mysql was accepted"; fi
 if helm template t "$CHART" --set database.mode=postgres >/dev/null 2>&1; then fail "postgres without existingSecret was accepted"; fi
 

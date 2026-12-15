@@ -534,17 +534,35 @@ answer 405: the server pushes nothing over MCP. Wakes and live updates travel on
 stdio, and the Claude Code socket wake is written by the bridge on the agent's machine.
 Each tool call is a POST answered with one short SSE stream that carries the result.
 
-## Why a single replica
+## Running more than one replica
 
-The MVP kept three kinds of state in process memory:
+With Postgres, Axle runs as several replicas behind one Service. SQLite stays one replica:
+its database is one file on one volume, served by one process, and the Helm chart refuses
+`replicaCount` above 1 with it (in the schema and in the template).
 
-- the event bus broadcast, which only reaches subscribers in the same process;
-- UI sessions and login rate limits;
-- per-token rate-limit buckets.
+Requirements for more than one replica:
 
-UI sessions, the unauthenticated endpoints' limits, owner grants and the rest of the
-cross-request state below are now in the database (or relayed), so they no longer hold the
-server to one replica:
+- **Postgres, over a direct connection.** `DATABASE_URL` must reach Postgres directly or
+  through a session-mode pooler, never pgbouncer (or another pooler) in transaction mode:
+  the leader lease holds a session-level advisory lock, the event relay `LISTEN`s for the
+  outbox `NOTIFY`, and the migrator holds sqlx's session lock. All three need the same
+  backend session across queries, which transaction pooling does not give.
+- **Synchronised clocks** (NTP): the leader heartbeat compares replica clocks.
+- **Connections:** each replica opens `AXL_DB_POOL_SIZE` plus the leader connection, the
+  relay's listener and up to 6 cluster-lock connections
+  ([configuration](configuration.md#database_url)); count them toward `max_connections`.
+- **Long-lived streams:** `/v1/events` and `/ui/live` are SSE streams that a client keeps
+  open; the proxy in front must not buffer them and must allow hour-long idle reads (the
+  chart sets this for ingress-nginx). Any replica serves any request: no sticky sessions.
+
+What used to hold the server to one replica, and where it lives now:
+
+- **Event bus:** each replica writes events to the outbox and relays every replica's rows
+  to its own subscribers (`LISTEN/NOTIFY`, with a poll as the safety net), so a stream on
+  one replica sees changes made on another.
+- **Background loops** (wake, retention, autonomy, handoff, the GitHub poller) run on one
+  elected leader at a time (the leader lease below).
+- **MCP** is stateless: any replica answers any `/mcp` request.
 
 - **UI sessions** (`ui_sessions`, scoped): one row per session, keyed by the SHA-256 of the
   cookie value (the value itself is never stored), with the CSRF token, who signed in, and
@@ -605,10 +623,16 @@ server to one replica:
   client, not an attacker, and a database write per API call would cost more than they
   protect. An embedder's extension-route limits (`embed::routes`) are per replica too.
 
-The rest of the in-process state is still being moved, so the Helm chart pins
-`replicaCount: 1`, and SQLite mode uses `Recreate` rollouts (Postgres mode uses `RollingUpdate` with `maxSurge: 0`). The outbox table is
-already written so that a Postgres `LISTEN/NOTIFY` relay can fan events out to several
-replicas later; see the [roadmap](../ROADMAP.md#6-later).
+**Rollouts.** The chart rolls Postgres out with `RollingUpdate`, `maxSurge: 1` and
+`maxUnavailable: 0`: each new pod migrates (its `migrate` init container) and turns ready
+before an old one stops, and the old pods keep serving on the new schema because releases
+only expand it (`AGENTS.md`, "Migration versions"). With more than one replica the chart
+adds a PodDisruptionBudget (`minAvailable: 1`) and spreads the pods across nodes
+(`topologySpreadConstraints` on `kubernetes.io/hostname`, `ScheduleAnyway`). SQLite uses
+`Recreate`: the old pod stops before the new one opens the file. **Rollback** (`helm
+rollback`, or an old pod restarting mid-rollout) works across additive migrations when the
+older release is newer than v0.2.6; v0.2.6 and earlier refuse a schema they do not know
+([releasing](releasing.md#schema-changes-across-releases)).
 
 Steady-state database load on Postgres: while the relay's `LISTEN` is connected, `NOTIFY`
 wakes it for each outbox row and its outbox poll is only a 30-second safety net (SQLite, and

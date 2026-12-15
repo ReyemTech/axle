@@ -6,11 +6,32 @@
     "database",
     "ui"
   ],
+  "if": {
+    "required": [
+      "replicaCount"
+    ],
+    "properties": {
+      "replicaCount": {
+        "minimum": 2
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "database": {
+        "properties": {
+          "mode": {
+            "const": "postgres"
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "replicaCount": {
       "type": "integer",
-      "const": 1,
-      "description": "Axle runs as a single replica in the MVP"
+      "minimum": 1,
+      "description": "More than 1 needs database.mode=postgres"
     },
     "database": {
       "type": "object",

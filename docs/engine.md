@@ -128,8 +128,10 @@ no bad signature or unreadable body since), the engine reconciles every
 `github.tokenSecret`, `github.mergeTokenSecret` and `secretKeySecret`. Everything else (the
 App variables, the webhook secret, the intervals) goes in `extraEnv`, with
 `valueFrom.secretKeyRef` for the secret ones
-([values](deploy/kubernetes.md#values-summary)). Run one replica: the engine's runtime
-figures and the event bus live in the process.
+([values](deploy/kubernetes.md#values-summary)). With several (Postgres)
+replicas the engine's loops run on the elected leader, and the Engine page's runtime figures
+are per replica, labelled "this server"
+([several replicas](architecture.md#running-more-than-one-replica)).
 
 ## The rules
 

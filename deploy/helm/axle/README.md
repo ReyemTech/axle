@@ -2,8 +2,8 @@
 
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/axle)](https://artifacthub.io/packages/search?repo=axle)
 
-Installs the Axle coordination server as a single replica, with SQLite on a PVC or an
-external Postgres. The [Kubernetes guide](../../../docs/deploy/kubernetes.md) covers install,
+Installs the Axle coordination server with SQLite on a PVC (one replica) or an external
+Postgres (one or more replicas). The [Kubernetes guide](../../../docs/deploy/kubernetes.md) covers install,
 database modes and ingress; this page covers the `ui` block. Every value is commented in
 [values.yaml](values.yaml) and checked by [values.schema.json](values.schema.json).
 
