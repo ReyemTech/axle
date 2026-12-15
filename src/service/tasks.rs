@@ -3530,6 +3530,7 @@ impl TaskService {
     /// Records a `git push` the caller's hook saw (`POST /v1/push`) on the tasks the session
     /// holds there (`Store::record_push`). The worktree path and branch are checked like a
     /// workspace's, the head must be a hex commit id. Returns the tasks recorded.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_push(
         &self,
         caller: &Resolved,
