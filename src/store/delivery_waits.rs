@@ -251,7 +251,7 @@ pub fn merge_outcome(auto: bool) -> WaitOutcome {
 }
 
 /// Whether an event of `kind` can move a task's status, plan or wait, so the plan and
-/// blocked episodes follow it, or changes its PR stack (an unlink or relink), which drops
+/// blocked episodes follow it, or changes its PR stack (a link, unlink or relink), which drops
 /// an open ready-to-merge stretch (`drops_ready`). Other events leave them alone.
 pub fn follows_event(kind: TaskEventKind) -> bool {
     use TaskEventKind as K;
@@ -277,15 +277,20 @@ pub fn follows_event(kind: TaskEventKind) -> bool {
             | K::RequestApproved
             | K::RequestDeclined
             | K::Delivered
+            | K::PrLinked
             | K::PrUnlinked
             | K::PrRelinked
     )
 }
 
-/// Whether an event of `kind` drops the task's open ready-to-merge stretch: a PR left the
-/// stack, so the stretch the board showed is not the one a later merge ends.
+/// Whether an event of `kind` drops the task's open ready-to-merge stretch: a PR joined or
+/// left the stack, so the stretch the board showed is not the one a later merge ends (a
+/// PR linked to a delivering stack is not judged yet; the next reading opens a new one).
 pub fn drops_ready(kind: TaskEventKind) -> bool {
-    matches!(kind, TaskEventKind::PrUnlinked | TaskEventKind::PrRelinked)
+    matches!(
+        kind,
+        TaskEventKind::PrLinked | TaskEventKind::PrUnlinked | TaskEventKind::PrRelinked
+    )
 }
 
 /// A task row as an event leaves it: `status`, `plan_state` and `waiting_kind` as stored.

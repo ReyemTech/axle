@@ -858,3 +858,29 @@ store_matrix!(
         assert_eq!(f.samples(None).await, [(WaitKind::ReadyToMerge, 10 * 60)]);
     }
 );
+
+store_matrix!(linking_a_pr_drops_the_ready_stretch, |store: Arc<
+    dyn Store,
+>| async move {
+    // A PR joins a delivering stack that read Ready: the new PR is not judged yet, so the
+    // stretch ends, and a merge of the older PR before the next reading answers nothing.
+    let f = fixture(&store).await;
+    let task = f.task_with_pr(7).await;
+    assert!(f.ready(task, min(0), ReadySeen::Ready).await);
+    f.clock.advance(Duration::minutes(15));
+    axle::service::delivery::DeliveryService::new(store.clone(), f.clock.clone())
+        .link_pr(Caller::Human, task, "https://github.com/o/r/pull/8")
+        .await
+        .unwrap();
+    assert!(!f.ready(task, min(20), MERGED).await);
+    assert_eq!(
+        f.waits(task).await.iter().map(shape).collect::<Vec<_>>(),
+        [(
+            WaitKind::ReadyToMerge,
+            T0,
+            Some(min(15)),
+            Some(WaitOutcome::Dropped)
+        )]
+    );
+    assert!(f.samples(None).await.is_empty());
+});
