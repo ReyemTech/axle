@@ -99,15 +99,20 @@ pub fn stack_command(trunk: &str, branches: &[&str], unstack: Option<i64>) -> St
 }
 
 /// What a decision on `s` adds when its direct base PR (`ctx.parents[0]`, on the branch `s`
-/// targets) was found by its head branch alone, linked to no task.
+/// targets) was found by its head branch alone, linked to no task; or, with no direct base,
+/// why open PRs no task links on that branch were not taken (`ctx.unread_bases`).
 pub(super) fn unlinked_base(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
-    let p = ctx
+    match ctx
         .parents
         .first()
-        .filter(|p| p.change.source_branch == s.change.target_branch)?;
-    ctx.unlinked_parents
-        .contains(&p.change.number)
-        .then(|| format!("base is #{} (not linked to a task)", p.change.number))
+        .filter(|p| p.change.source_branch == s.change.target_branch)
+    {
+        Some(p) => ctx
+            .unlinked_parents
+            .contains(&p.change.number)
+            .then(|| format!("base is #{} (not linked to a task)", p.change.number)),
+        None => (!ctx.unread_bases.is_empty()).then(|| ctx.unread_bases.join("; ")),
+    }
 }
 
 /// `d` with `note` after its reason, when there is one.

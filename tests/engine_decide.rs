@@ -11,8 +11,13 @@ use axle::clock::TestClock;
 use axle::delivery::engine::compare::SHADOW_WINDOW;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
+use axle::delivery::engine::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation,
+};
 use axle::delivery::engine::log::LogSink;
-use axle::delivery::engine::model::{Access, Person, PrSnapshot, Review, Verdict};
+use axle::delivery::engine::model::{
+    Access, CrState, ForgeKind, ForgeRepo, Person, PrSnapshot, Review, Verdict,
+};
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
@@ -1361,8 +1366,10 @@ async fn register_rows(store: &Arc<dyn Store>, number: i64) -> Vec<axle::store::
 }
 
 /// The engine snapshot of an open PR `number` (`source` into `target`) linked to no task,
-/// its stack view read and showing no stack.
+/// its stack view read and showing no stack, taken at T0 by a complete repository read
+/// that started a minute before (logged here too).
 async fn unlinked_pr(store: &Arc<dyn Store>, number: i64, source: &str, target: &str) {
+    repo_read(store, T0 - Duration::minutes(1), true, false).await;
     let mut s = snapshot("passing");
     s.change.number = number;
     s.change.source_branch = source.into();
@@ -1451,57 +1458,209 @@ async fn repo_read(store: &Arc<dyn Store>, at: OffsetDateTime, ok: bool, truncat
         .unwrap();
 }
 
-/// Whether the stack rules name unlinked PR #2 as PR #9's base, after a repository read
-/// that starts after #2's snapshot was taken.
-/// `reads`: `(ok, truncated)` of each read, a minute apart.
-async fn named_after_reads(store: Arc<dyn Store>, reads: &[(bool, bool)]) -> bool {
-    let clock = Arc::new(TestClock::new(T0));
-    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
-    unlinked_pr(&store, 2, "feat/b", "main").await;
-    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
-    for (i, (ok, truncated)) in (1..).zip(reads) {
-        repo_read(&store, T0 + Duration::minutes(i), *ok, *truncated).await;
+/// A forge that answers `observe_one` from a script and counts the reads; `observe_repo` is
+/// never called by a rule pass.
+struct Rereads {
+    answers:
+        std::sync::Mutex<std::collections::HashMap<i64, Result<Option<PrSnapshot>, ObserveError>>>,
+    calls: std::sync::Mutex<Vec<i64>>,
+}
+
+impl Rereads {
+    fn new(answers: Vec<(i64, Result<Option<PrSnapshot>, ObserveError>)>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: std::sync::Mutex::new(answers.into_iter().collect()),
+            calls: std::sync::Mutex::default(),
+        })
     }
-    pass(&store, &clock).run().await;
+
+    fn calls(&self) -> Vec<i64> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Forge for Rereads {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        _: &ForgeRepo,
+        _: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        unreachable!("a rule pass reads one PR at a time")
+    }
+    async fn observe_one(
+        &self,
+        _: &ForgeRepo,
+        number: i64,
+        _: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        self.calls.lock().unwrap().push(number);
+        self.answers
+            .lock()
+            .unwrap()
+            .get(&number)
+            .cloned()
+            .unwrap_or(Ok(None))
+    }
+}
+
+/// Unlinked PR #2 (feat/b into main) as a re-read shows it: `state`, read at `at`, with no
+/// stack view (a single read has none).
+fn reread(state: CrState, at: OffsetDateTime) -> PrSnapshot {
+    let mut s = snapshot("passing");
+    s.change.number = 2;
+    s.change.source_branch = "feat/b".into();
+    s.change.state = state;
+    s.change.head_sha = format!("{:0>9}", 2);
+    s.checks.items.clear();
+    s.taken_at = at;
+    s
+}
+
+/// The stack rules' reasons for PR #9 (feat/c into feat/b, the head of unlinked PR #2 stored
+/// open at T0), after the repository reads `reads` (`(ok, truncated)`, a minute apart from
+/// T0 + 1 min), with `forge` re-reading #2 (`None`: no forge).
+async fn after_reads(
+    store: &Arc<dyn Store>,
+    reads: &[(bool, bool)],
+    forge: Option<Arc<Rereads>>,
+) -> Vec<String> {
+    let clock = Arc::new(TestClock::new(T0 + Duration::minutes(10)));
+    let (task, _owner, _tasks, delivery) = linked_with(store, &clock).await;
+    unlinked_pr(store, 2, "feat/b", "main").await;
+    stacked_pr(store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    for (i, (ok, truncated)) in (1..).zip(reads) {
+        repo_read(store, T0 + Duration::minutes(i), *ok, *truncated).await;
+    }
+    let mut p = pass(store, &clock);
+    if let Some(f) = forge {
+        p = p.with_forge(f);
+    }
+    p.run().await;
     [
-        reasons(&store, "stack_register", 9).await,
-        reasons(&store, "stack_retarget", 9).await,
+        reasons(store, "stack_register", 9).await,
+        reasons(store, "stack_retarget", 9).await,
     ]
     .concat()
-    .iter()
-    .any(|r| r.contains("base is #2 (not linked to a task)"))
+}
+
+fn names_base(reasons: &[String]) -> bool {
+    reasons
+        .iter()
+        .any(|r| r.contains("base is #2 (not linked to a task)"))
 }
 
 // The unlinked base's open snapshot is older than the newest complete repository read: it
-// left the open list (merged or closed unseen), so it is no parent.
+// left the open list (merged or closed unseen), so it is no parent, and it is not read.
 store_matrix!(
     pass_drops_an_unlinked_base_the_last_read_missed,
     |store: Arc<dyn Store>| async move {
-        assert!(!named_after_reads(store, &[(true, false)]).await);
+        let forge = Rereads::new(vec![]);
+        let r = after_reads(&store, &[(true, false)], Some(forge.clone())).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(forge.calls().is_empty());
     }
 );
 
-// A failed or truncated newest read proves nothing: the base is still taken.
+// A failed newest read did not refresh the base: it is read again, once for the pass, and
+// taken when it is still open.
 store_matrix!(
-    pass_keeps_an_unlinked_base_after_a_failed_read,
+    pass_rereads_an_unlinked_base_after_a_failed_read,
     |store: Arc<dyn Store>| async move {
-        assert!(named_after_reads(store, &[(false, false)]).await);
+        let forge = Rereads::new(vec![(
+            2,
+            Ok(Some(reread(CrState::Open, T0 + Duration::minutes(10)))),
+        )]);
+        let r = after_reads(&store, &[(false, false)], Some(forge.clone())).await;
+        assert!(names_base(&r), "{r:?}");
+        assert_eq!(forge.calls(), vec![2]);
+        // The fresh read is stored, and keeps the stack view the stored one had.
+        let stored = store
+            .pr_snapshot(&PrKey { number: 2, ..key() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.taken_at, T0 + Duration::minutes(10));
+        assert!(stored.snapshot.get("stack").is_some());
     }
 );
 
+// A repository with more open PRs than one pass reads: every read is truncated (the top
+// pass hits the page cap, the next goes on from its cursor), so none proves the base left
+// the open list. Re-read, the base shows closed and is not taken; the reasons say why.
 store_matrix!(
-    pass_keeps_an_unlinked_base_after_a_truncated_read,
+    pass_does_not_take_a_closed_unlinked_base_in_a_large_repo,
     |store: Arc<dyn Store>| async move {
-        assert!(named_after_reads(store, &[(true, true)]).await);
+        // 120 other open PRs, none on feat/b.
+        for n in 100..220 {
+            unlinked_pr(&store, n, &format!("feat/x{n}"), "main").await;
+        }
+        let forge = Rereads::new(vec![(
+            2,
+            Ok(Some(reread(CrState::Closed, T0 + Duration::minutes(10)))),
+        )]);
+        let r = after_reads(
+            &store,
+            &[(true, true), (true, true), (true, true)],
+            Some(forge.clone()),
+        )
+        .await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter().any(|x| x.contains(
+                "#2 on `feat/b` (not linked to a task) not taken: re-read, it is closed"
+            )),
+            "{r:?}"
+        );
+        assert_eq!(forge.calls(), vec![2], "one read for the pass");
     }
 );
 
-// A failed or truncated read after the complete one that missed the base does not bring
-// it back.
+// Without a forge to read it again, a base the newest read did not refresh is not taken.
+store_matrix!(pass_skips_an_unlinked_base_without_a_forge, |store: Arc<
+    dyn Store,
+>| async move {
+    let r = after_reads(&store, &[(true, true)], None).await;
+    assert!(!names_base(&r), "{r:?}");
+    assert!(
+        r.iter()
+            .any(|x| x.contains("not re-read (no forge read here)")),
+        "{r:?}"
+    );
+});
+
+// A re-read refused for a capped budget is no proof either way: the base is not taken, and
+// the reasons name the cap.
 store_matrix!(
-    pass_keeps_dropping_an_unlinked_base_after_later_failed_reads,
+    pass_skips_an_unlinked_base_it_cannot_reread,
     |store: Arc<dyn Store>| async move {
-        assert!(!named_after_reads(store, &[(true, false), (false, false), (true, true)]).await);
+        let forge = Rereads::new(vec![(
+            2,
+            Err(ObserveError::BudgetCapped {
+                until: T0 + Duration::hours(1),
+            }),
+        )]);
+        let r = after_reads(&store, &[(true, true)], Some(forge)).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter()
+                .any(|x| x.contains("not re-read: request budget capped until")),
+            "{r:?}"
+        );
     }
 );
 

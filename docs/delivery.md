@@ -1302,11 +1302,16 @@ PR whose base is the head branch of an open linked PR, and so on down to the def
 When no linked PR has that head branch (or only a merged or closed one the child does not
 record as its parent, on a reused branch), the open PR whose head it is counts as the parent
 even though no task links it (a repository pass stores every open PR it reads, linked or not).
-Its snapshot must still be current: one the newest complete repository read (one that
+Its snapshot must still be current. One the newest complete repository read (one that
 succeeded and listed every open PR from the top, not cut at the page cap or resumed from
-where an earlier pass stopped) did not refresh left the open list, and is no parent. Other
-open PRs on such a parent's branch count as siblings whether a task links them or not. The chain goes on below it, and the `stack_register` and `stack_retarget` reasons
-end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
+where an earlier pass stopped) did not list has left the open list, and is no parent. One
+the newest repository read of any kind did not refresh (a repository with more open PRs
+than one pass reads, or a failed read) is read again on its own, once a pass, and taken only
+if it is still open; when that read fails (a capped budget, a limit) it is not taken, and
+the reasons say why ("#N on `branch` (not linked to a task) not taken: …"). Other open PRs
+on such a parent's branch count as siblings whether a task links them or not (one that
+cannot be read again still counts). The chain goes on below it, and the `stack_register`
+and `stack_retarget` reasons end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
 under the child PR's task, since the parent has none.
 The engine reads which stack each PR is in once per pass and acts only on what it has read:
 

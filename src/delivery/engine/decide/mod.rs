@@ -858,6 +858,9 @@ pub struct RuleContext<'a> {
     /// The numbers of the `parents` found by their head branch alone: open PRs linked to no
     /// task (`Store::open_snapshots_by_branch`).
     pub unlinked_parents: &'a [i64],
+    /// Why open PRs no task links on the branch this PR targets were not taken as its
+    /// parent (no longer open when read again, or not read again).
+    pub unread_bases: &'a [String],
     /// Stored snapshots of the other open same-repo PRs (linked PRs of any task) whose
     /// target branch is this PR's or one of its parents' (not the default branch): siblings
     /// on one branch of the chain, which a linear stack cannot hold.
@@ -1085,6 +1088,7 @@ pub(crate) mod tests {
             stack: &[],
             parents: &[],
             unlinked_parents: &[],
+            unread_bases: &[],
             siblings: &[],
             stack_members: &[],
             delivery: default_delivery(),
