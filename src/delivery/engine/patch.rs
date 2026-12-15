@@ -201,6 +201,11 @@ pub fn apply(
     if written.contains(SnapField::Base) {
         c.target_branch = fact.target_branch.clone();
         c.base_sha = fact.base_sha.clone();
+        // The cached diff was against the old base: dropped, so the next read lists the
+        // files and computes the patch again instead of reusing it for the new target.
+        c.patch_hash = None;
+        c.patch_failed_at = None;
+        c.files_listed = false;
         staled = staled.union(AFTER_BASE);
     }
     if written.contains(SnapField::Queue)
@@ -254,6 +259,10 @@ fn copy(from: &PrSnapshot, to: &mut PrSnapshot, f: SnapField) {
         SnapField::Base => {
             b.target_branch = a.target_branch.clone();
             b.base_sha = a.base_sha.clone();
+            // The diff cache belongs to the base it was computed against.
+            b.patch_hash = a.patch_hash.clone();
+            b.patch_failed_at = a.patch_failed_at;
+            b.files_listed = a.files_listed;
         }
         SnapField::Queue => {
             if let (Some(t), Some(s)) = (&mut to.merge_queue, &from.merge_queue) {
@@ -690,6 +699,45 @@ mod tests {
             go(&mut s, &other),
             PatchOutcome::Ignored("another change request")
         );
+    }
+
+    #[test]
+    fn a_retarget_drops_the_cached_diff() {
+        let mut s = snap();
+        s.change.files_listed = true;
+        s.change.patch_failed_at = Some(T);
+        let mut f = fact(T + time::Duration::minutes(1));
+        f.target_branch = "release".into();
+        f.base_sha = "base2".into();
+        let PatchOutcome::Applied { written, staled } = go(&mut s, &f) else {
+            panic!()
+        };
+        assert_eq!(written, FieldSet::of(&[SnapField::Base]));
+        assert_eq!(staled, AFTER_BASE);
+        assert_eq!(s.change.head_sha, "aaa", "the head is unchanged");
+        assert_eq!(s.change.target_branch, "release");
+        assert_eq!(s.change.patch_hash, None);
+        assert_eq!(s.change.patch_failed_at, None);
+        assert!(!s.change.files_listed);
+        for f in [
+            SnapField::Files,
+            SnapField::Commits,
+            SnapField::Mergeability,
+        ] {
+            assert!(s.stale.contains(f), "{f:?}");
+        }
+        // A read that started before the retarget keeps it, and the dropped cache with it.
+        let mut read = snapshot("aaa");
+        read.change.updated_at = Some(T);
+        read.change.files_listed = true;
+        read.read_started_at = Some(T + time::Duration::minutes(2));
+        read.taken_at = T + time::Duration::minutes(6);
+        read.mark_full_read(T + time::Duration::minutes(2));
+        rebase(&mut read, &s);
+        assert_eq!(read.change.target_branch, "release");
+        assert_eq!(read.change.patch_hash, None);
+        assert!(!read.change.files_listed);
+        assert!(read.stale.contains(SnapField::Files));
     }
 
     #[test]
