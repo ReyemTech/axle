@@ -310,6 +310,31 @@ impl Observer {
         let Some(p) = &self.projector else { return };
         let mut order: Vec<&PrSnapshot> = cached.iter().chain(snaps).collect();
         order.sort_by_key(|s| s.change.state == CrState::Open);
+
+        // GitHub returns open PRs newest-first. Project open stack bases before their
+        // descendants so a descendant's restack check sees the base head from this batch.
+        let open_at = order
+            .iter()
+            .position(|s| s.change.state == CrState::Open)
+            .unwrap_or(order.len());
+        let mut pending = order.split_off(open_at);
+        while !pending.is_empty() {
+            let ready = pending.iter().position(|snap| {
+                !pending.iter().any(|base| {
+                    base.repo == snap.repo
+                        && base.change.state == CrState::Open
+                        && base.change.number != snap.change.number
+                        && base.change.source_branch == snap.change.target_branch
+                })
+            });
+            let Some(ready) = ready else {
+                // A malformed or cyclic branch graph has no usable topological order; keep
+                // the forge order for the remaining snapshots and let projection retry.
+                order.append(&mut pending);
+                break;
+            };
+            order.push(pending.remove(ready));
+        }
         for s in order {
             self.project_one(s, stored).await;
         }

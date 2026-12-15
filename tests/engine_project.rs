@@ -1216,6 +1216,67 @@ store_matrix!(
 );
 
 store_matrix!(
+    reverse_order_carried_rebases_use_each_current_base,
+    |store| async move {
+        let f = fx(store).await;
+        let (owner, forge, mut parent, mut a, mut b, mut carrier) = f.carried_stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+
+        // Force-pushing 9 tells 18's owner to carry branches 12 and 15.
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![carrier.clone(), b.clone(), a.clone(), parent.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
+
+        // The carrier rebases both ownerless branches and its own branch in one batch. The
+        // forge returns newest-first, opposite the required base-before-descendant order.
+        a.change.head_sha = "aaaa2222".into();
+        b.change.head_sha = "bbbb2222".into();
+        carrier.change.head_sha = "cccc2222".into();
+        *forge.open.lock().unwrap() = vec![carrier, b, a, parent];
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("pppp2222".into(), "aaaa2222".into(), Some(true)),
+            ("aaaa2222".into(), "bbbb2222".into(), Some(true)),
+        ]);
+        f.next_drain(&obs).await;
+
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #12")
+                .await
+                .is_empty()
+        );
+        assert!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #15")
+                .await
+                .is_empty()
+        );
+        let queries = forge.contains_log.lock().unwrap();
+        let a_on_parent = queries
+            .iter()
+            .position(|q| q == &("pppp2222".into(), "aaaa2222".into()))
+            .unwrap();
+        let b_on_a = queries
+            .iter()
+            .position(|q| q == &("aaaa2222".into(), "bbbb2222".into()))
+            .unwrap();
+        assert!(a_on_parent < b_on_a, "{queries:?}");
+    }
+);
+
+store_matrix!(
     restack_after_a_failed_containment_read_is_retried,
     |store| async move {
         // The containment read fails once: the row stays at the old head. The snapshot is
