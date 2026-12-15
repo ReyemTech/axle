@@ -18,8 +18,8 @@ use super::forge::{
 };
 use super::log::LogSink;
 use super::model::{
-    CrState, DeliveryView, DeployState, LandedVia, LandingView, PrSnapshot, StackMembership,
-    StackView,
+    CrState, DeliveryView, DeployState, LandedVia, LandingView, PrSnapshot, SnapField,
+    StackMembership, StackView,
 };
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
@@ -198,6 +198,47 @@ pub(crate) fn carry_stack(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot]) {
             .find(|r| r.key.number == s.change.number)
             .and_then(|r| r.snapshot.get("stack"))
             .and_then(|v| serde_json::from_value::<StackView>(v.clone()).ok());
+    }
+}
+
+/// Keeps the stored snapshot's delivery, landing and stack views on each of `snaps` a PR
+/// item read and that has none of its own: `observe_one` reads no releases, deployments,
+/// landing or stack list, which only a repository pass does. A carried field keeps its
+/// stored freshness stamp and stale mark, not this read's: it is no newer than the read
+/// that wrote it.
+pub(crate) fn carry_repo_pass(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot]) {
+    let missing: Vec<[bool; 3]> = snaps
+        .iter()
+        .map(|s| [s.delivery.is_none(), s.landing.is_none(), s.stack.is_none()])
+        .collect();
+    carry_landing(snaps, stored);
+    carry_stack(snaps, stored);
+    for (s, missing) in snaps.iter_mut().zip(missing) {
+        let Some(row) = stored.iter().find(|r| r.key.number == s.change.number) else {
+            continue;
+        };
+        let old = PrSnapshot::from_stored(row).ok();
+        // Compared for the stored merge commit: carried only while it is still this PR's.
+        if s.delivery.is_none() {
+            s.delivery = old
+                .as_ref()
+                .filter(|o| o.change.merge_commit_sha == s.change.merge_commit_sha)
+                .and_then(|o| o.delivery.clone());
+        }
+        let carried = [
+            (SnapField::Delivery, s.delivery.is_some()),
+            (SnapField::Landing, s.landing.is_some()),
+            (SnapField::Stack, s.stack.is_some()),
+        ];
+        for ((f, has), was_missing) in carried.into_iter().zip(missing) {
+            if was_missing && has {
+                let at = old.as_ref().map_or(row.taken_at, |o| o.fresh_at(f));
+                s.fresh.insert(f, at);
+                if old.as_ref().is_some_and(|o| o.stale.contains(f)) {
+                    s.stale.insert(f);
+                }
+            }
+        }
     }
 }
 
@@ -445,8 +486,7 @@ impl Observer {
                     report.read += 1;
                     snaps.push(s);
                 }
-                carry_landing(&mut snaps, &stored);
-                carry_stack(&mut snaps, &stored);
+                carry_repo_pass(&mut snaps, &stored);
             }
             None => {
                 let known: KnownHeads =
