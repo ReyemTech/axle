@@ -892,6 +892,7 @@ store_matrix_raw!(
         top.reviews
             .items
             .push(axle::delivery::engine::model::Review {
+                id: None,
                 reviewer: axle::delivery::engine::model::Person {
                     login: "rev".into(),
                     bot: false,
@@ -955,6 +956,7 @@ fn clean_snapshot() -> PrSnapshot {
     let mut s = snapshot("passing");
     s.checks.items.clear();
     s.reviews.items.push(Review {
+        id: None,
         reviewer: Person {
             login: "rev".into(),
             bot: false,
@@ -1164,6 +1166,7 @@ store_matrix!(
 /// A Codex review by the bot on `head` with `comments` review comments, at `at`.
 fn codex_review(head: &str, comments: i64, at: OffsetDateTime) -> Review {
     Review {
+        id: None,
         reviewer: Person {
             login: "chatgpt-codex-connector[bot]".into(),
             bot: true,

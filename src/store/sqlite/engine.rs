@@ -312,7 +312,7 @@ impl SqliteStore {
 macro_rules! snapshot_cols {
     () => {
         "forge, host, repo_path, number, head_sha, base_sha, state, draft, ci, merge_state, \
-         patch_hash, snapshot, credential, taken_at"
+         patch_hash, snapshot, credential, taken_at, revision"
     };
 }
 
@@ -336,6 +336,7 @@ fn snapshot_from(r: &SqliteRow) -> StoreResult<StoredSnapshot> {
             .map_err(|e| StoreError::Corrupt(format!("snapshot: {e}")))?,
         credential: r.try_get("credential")?,
         taken_at: ts::dec(r.try_get("taken_at")?)?,
+        revision: r.try_get("revision")?,
     })
 }
 
@@ -344,7 +345,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         // One statement: the `WHERE` on the conflict branch is the rule, so an older
-        // observation never replaces a newer one.
+        // observation never replaces a newer one. Every write bumps `revision`, so a patch
+        // read before it fails its compare-and-swap (`replace_pr_snapshot`).
         let n = sqlx::query(
             "INSERT INTO pr_snapshots
                  (scope_id, forge, host, repo_path, number, head_sha, base_sha, state, draft,
@@ -355,7 +357,7 @@ impl SqliteStore {
                  state = excluded.state, draft = excluded.draft, ci = excluded.ci,
                  merge_state = excluded.merge_state, patch_hash = excluded.patch_hash,
                  snapshot = excluded.snapshot, credential = excluded.credential,
-                 taken_at = excluded.taken_at
+                 taken_at = excluded.taken_at, revision = pr_snapshots.revision + 1
              WHERE excluded.taken_at >= pr_snapshots.taken_at",
         )
         .bind(in_scope)
@@ -373,6 +375,46 @@ impl SqliteStore {
         .bind(s.snapshot.to_string())
         .bind(s.credential)
         .bind(ts::enc(s.taken_at))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn replace_pr_snapshot(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: i64,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // One statement: the `revision` in the `WHERE` is the rule, so of two writers that
+        // read the same revision exactly one wins.
+        let n = sqlx::query(
+            "UPDATE pr_snapshots
+                SET head_sha = ?6, base_sha = ?7, state = ?8, draft = ?9, ci = ?10,
+                    merge_state = ?11, patch_hash = ?12, snapshot = ?13, credential = ?14,
+                    taken_at = ?15, revision = revision + 1
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                AND number = ?5 AND revision = ?16",
+        )
+        .bind(in_scope)
+        .bind(&s.key.forge)
+        .bind(&s.key.host)
+        .bind(&s.key.repo_path)
+        .bind(s.key.number)
+        .bind(s.head_sha)
+        .bind(s.base_sha)
+        .bind(s.state)
+        .bind(i64::from(s.draft))
+        .bind(s.ci)
+        .bind(s.merge_state)
+        .bind(s.patch_hash)
+        .bind(s.snapshot.to_string())
+        .bind(s.credential)
+        .bind(ts::enc(s.taken_at))
+        .bind(expected_revision)
         .execute(&mut *tx)
         .await?
         .rows_affected();

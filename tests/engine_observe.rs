@@ -41,8 +41,13 @@ fn forge_repo(path: &str) -> ForgeRepo {
 
 fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
     PrSnapshot {
+        fresh: Default::default(),
+        stale: Default::default(),
+        patches: Vec::new(),
+        patched_at: None,
         repo: repo(path),
         change: ChangeRequest {
+            updated_at: None,
             number: n,
             state,
             draft: false,

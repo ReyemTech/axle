@@ -281,6 +281,7 @@ store_matrix!(
                 snapshot: json.clone(),
                 credential: "env:AXL_GITHUB_TOKEN".into(),
                 taken_at: T0,
+                revision: 0,
             }
         );
 
@@ -320,8 +321,100 @@ store_matrix!(
         let got = store.pr_snapshot(&k).await.unwrap().unwrap();
         assert_eq!(got.head_sha, "new");
         assert_eq!(got.taken_at, T0 + Duration::minutes(2));
+        // The insert starts at revision 0 and the refused older write left it there.
+        assert_eq!(got.revision, 0);
+        // An accepted write (same `taken_at` included) bumps it.
+        let same = snapshot_json("same");
+        assert!(
+            store
+                .upsert_pr_snapshot(&write(&k, "same", &same, T0 + Duration::minutes(2)))
+                .await
+                .unwrap()
+        );
+        let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+        assert_eq!((got.head_sha.as_str(), got.revision), ("same", 1));
     }
 );
+
+store_matrix!(replace_snapshot_is_a_compare_and_swap, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let json = snapshot_json("aaa");
+    // Nothing stored: a replace never inserts.
+    assert!(
+        !store
+            .replace_pr_snapshot(&write(&k, "aaa", &json, T0), 0)
+            .await
+            .unwrap()
+    );
+    assert!(store.pr_snapshot(&k).await.unwrap().is_none());
+    assert!(
+        store
+            .upsert_pr_snapshot(&write(&k, "aaa", &json, T0))
+            .await
+            .unwrap()
+    );
+    let read = store.pr_snapshot(&k).await.unwrap().unwrap();
+    assert_eq!(read.revision, 0);
+
+    // Two writers that read the same revision: exactly one wins.
+    let (ja, jb) = (snapshot_json("pa"), snapshot_json("pb"));
+    let (wa, wb) = (write(&k, "pa", &ja, T0), write(&k, "pb", &jb, T0));
+    let (a, b) = tokio::join!(
+        store.replace_pr_snapshot(&wa, read.revision),
+        store.replace_pr_snapshot(&wb, read.revision),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a ^ b, "exactly one replace wins: {a} {b}");
+    let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+    assert_eq!(got.revision, 1);
+    let winner = if a { "pa" } else { "pb" };
+    assert_eq!(got.head_sha, winner);
+    assert_eq!(got.snapshot, snapshot_json(winner));
+    assert_eq!(got.taken_at, T0);
+
+    // A stale revision is refused and changes nothing.
+    let late = snapshot_json("late");
+    assert!(
+        !store
+            .replace_pr_snapshot(&write(&k, "late", &late, T0), 0)
+            .await
+            .unwrap()
+    );
+    let unchanged = store.pr_snapshot(&k).await.unwrap().unwrap();
+    assert_eq!(unchanged, got);
+
+    // The current revision is taken, and bumped again.
+    assert!(
+        store
+            .replace_pr_snapshot(&write(&k, "late", &late, T0), 1)
+            .await
+            .unwrap()
+    );
+    let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+    assert_eq!((got.head_sha.as_str(), got.revision), ("late", 2));
+
+    // A full read in between bumps the revision, so a patch read before it is refused.
+    let full = snapshot_json("full");
+    assert!(
+        store
+            .upsert_pr_snapshot(&write(&k, "full", &full, T0 + Duration::minutes(1)))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .replace_pr_snapshot(&write(&k, "patch", &late, T0), 2)
+            .await
+            .unwrap()
+    );
+    let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+    assert_eq!((got.head_sha.as_str(), got.revision), ("full", 3));
+
+    // Another PR's row is untouched.
+    assert!(store.pr_snapshot(&key(8)).await.unwrap().is_none());
+});
 
 store_matrix!(
     repo_snapshots_by_number,

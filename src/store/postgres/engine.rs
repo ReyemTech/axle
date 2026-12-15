@@ -304,7 +304,7 @@ impl PostgresStore {
 macro_rules! snapshot_cols {
     () => {
         "forge, host, repo_path, number, head_sha, base_sha, state, draft, ci, merge_state, \
-         patch_hash, snapshot, credential, taken_at"
+         patch_hash, snapshot, credential, taken_at, revision"
     };
 }
 
@@ -326,6 +326,7 @@ fn snapshot_from(r: &PgRow) -> StoreResult<StoredSnapshot> {
         snapshot: r.try_get("snapshot")?,
         credential: r.try_get("credential")?,
         taken_at: r.try_get("taken_at")?,
+        revision: r.try_get("revision")?,
     })
 }
 
@@ -333,7 +334,8 @@ impl PostgresStore {
     pub(super) async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         // One statement: the `WHERE` on the conflict branch is the rule, so an older
-        // observation never replaces a newer one.
+        // observation never replaces a newer one. Every write bumps `revision`, so a patch
+        // read before it fails its compare-and-swap (`replace_pr_snapshot`).
         let n = sqlx::query(
             "INSERT INTO pr_snapshots
                  (forge, host, repo_path, number, head_sha, base_sha, state, draft, ci,
@@ -344,7 +346,7 @@ impl PostgresStore {
                  state = excluded.state, draft = excluded.draft, ci = excluded.ci,
                  merge_state = excluded.merge_state, patch_hash = excluded.patch_hash,
                  snapshot = excluded.snapshot, credential = excluded.credential,
-                 taken_at = excluded.taken_at
+                 taken_at = excluded.taken_at, revision = pr_snapshots.revision + 1
              WHERE excluded.taken_at >= pr_snapshots.taken_at",
         )
         .bind(&s.key.forge)
@@ -361,6 +363,45 @@ impl PostgresStore {
         .bind(s.snapshot)
         .bind(s.credential)
         .bind(s.taken_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn replace_pr_snapshot(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: i64,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        // One statement: the `revision` in the `WHERE` is the rule, so of two writers that
+        // read the same revision exactly one wins (the loser re-checks it after the
+        // winner's row lock is released, and no longer matches).
+        let n = sqlx::query(
+            "UPDATE pr_snapshots
+                SET head_sha = $5, base_sha = $6, state = $7, draft = $8, ci = $9,
+                    merge_state = $10, patch_hash = $11, snapshot = $12, credential = $13,
+                    taken_at = $14, revision = revision + 1
+              WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
+                AND revision = $15",
+        )
+        .bind(&s.key.forge)
+        .bind(&s.key.host)
+        .bind(&s.key.repo_path)
+        .bind(s.key.number)
+        .bind(s.head_sha)
+        .bind(s.base_sha)
+        .bind(s.state)
+        .bind(s.draft)
+        .bind(s.ci)
+        .bind(s.merge_state)
+        .bind(s.patch_hash)
+        .bind(s.snapshot)
+        .bind(s.credential)
+        .bind(s.taken_at)
+        .bind(expected_revision)
         .execute(&mut *tx)
         .await?
         .rows_affected();

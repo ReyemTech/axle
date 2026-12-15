@@ -2998,6 +2998,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn replace_pr_snapshot(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: i64,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "replace_pr_snapshot",
+            self.inner.replace_pr_snapshot(s, expected_revision),
+        )
+        .await
+    }
+
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
         self.timed("pr_snapshot", self.inner.pr_snapshot(key)).await
     }

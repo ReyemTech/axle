@@ -176,6 +176,9 @@ pub struct StoredSnapshot {
     pub snapshot: serde_json::Value,
     pub credential: String,
     pub taken_at: OffsetDateTime,
+    /// Bumped by every write of the row (a full read's upsert, a `replace_pr_snapshot`): the
+    /// compare-and-swap token a patch writes back under. 0 for a row never rewritten.
+    pub revision: i64,
 }
 
 /// What `Store::prune_engine_log` deleted.
