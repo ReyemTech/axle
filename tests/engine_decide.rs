@@ -1578,7 +1578,8 @@ store_matrix!(
 );
 
 // A failed newest read did not refresh the base: it is read again, once for the pass, and
-// taken when it is still open.
+// taken when it is still open. An open answer is not stored, so the next pass reads it
+// again rather than taking it for a repository read's.
 store_matrix!(
     pass_rereads_an_unlinked_base_after_a_failed_read,
     |store: Arc<dyn Store>| async move {
@@ -1589,20 +1590,21 @@ store_matrix!(
         let r = after_reads(&store, &[(false, false)], Some(forge.clone())).await;
         assert!(names_base(&r), "{r:?}");
         assert_eq!(forge.calls(), vec![2]);
-        // The fresh read is stored, its stack membership unknown until a repository pass
-        // reads the stacks: the stack is not registered on an old view.
-        let stored = store
-            .pr_snapshot(&PrKey { number: 2, ..key() })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.taken_at, T0 + Duration::minutes(10));
-        assert!(stored.snapshot.get("stack").is_none());
+        // The re-read has no stack view: the stack is not registered on an old one.
         assert!(
             r.iter().any(|x| x
                 == "stack membership of PR #2 not read yet; base is #2 (not linked to a task)"),
             "{r:?}"
         );
+        let stored = store
+            .pr_snapshot(&PrKey { number: 2, ..key() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.taken_at, T0);
+        let clock = Arc::new(TestClock::new(T0 + Duration::minutes(20)));
+        pass(&store, &clock).with_forge(forge.clone()).run().await;
+        assert_eq!(forge.calls(), vec![2, 2], "read again on the next pass");
     }
 );
 
@@ -1838,6 +1840,33 @@ store_matrix!(pass_stacks_on_a_same_repo_unlinked_head, |store: Arc<
     assert!(
         r.iter()
             .any(|x| x.contains("base is #2 (not linked to a task)")),
+        "{r:?}"
+    );
+});
+
+// A fork PR targeting the unlinked base's branch is a sibling all the same: its head is
+// elsewhere, its base is here.
+store_matrix!(pass_counts_a_fork_child_as_a_sibling, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    unlinked_pr(&store, 2, "feat/b", "main").await;
+    unlinked_pr(&store, 4, "main", "feat/b").await;
+    let mut fork = store
+        .pr_snapshot(&PrKey { number: 4, ..key() })
+        .await
+        .unwrap()
+        .map(|s| PrSnapshot::from_stored(&s).unwrap())
+        .unwrap();
+    fork.change.cross_repository = Some(true);
+    store_snapshot(&store, &fork).await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let r = reasons(&store, "stack_register", 9).await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(
+        r[0].starts_with("siblings #4, #9 on feat/b: #4 is not linked to a task"),
         "{r:?}"
     );
 });

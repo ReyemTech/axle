@@ -2049,10 +2049,10 @@ pub trait Store: Send + Sync {
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
     /// The stored snapshots of the open PRs in one repo whose `side` branch (head or base)
-    /// is `branch`, linked to a task or not, whose head is in this repository
-    /// (`change.cross_repository` is `false`: a fork's branch of the same name is another
-    /// branch, and a snapshot that does not say is left out until it is read again),
-    /// highest number first. A snapshot taken before
+    /// is `branch`, linked to a task or not, highest number first. By `Head`, only PRs
+    /// whose head is in this repository (`change.cross_repository` is `false`: a fork's
+    /// branch of the same name is another branch, and a snapshot that does not say is left
+    /// out until it is read again); by `Base`, any. A snapshot taken before
     /// the newest complete repository read (`engine_observations`: repo-level, `ok`, not
     /// truncated) started is left out: that read did not list the PR, so it is no longer
     /// open. What a stacked PR whose base PR is linked to no task finds that base (`Head`)

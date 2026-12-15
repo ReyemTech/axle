@@ -377,7 +377,7 @@ impl SqliteStore {
         // Each expression is its index's (`pr_snapshots_open_head`, `pr_snapshots_open_base`),
         // word for word.
         macro_rules! by {
-            ($path:literal) => {
+            ($path:literal, $same:literal) => {
                 concat!(
                     "SELECT ",
                     snapshot_cols!(),
@@ -386,8 +386,9 @@ impl SqliteStore {
                         AND json_extract(snapshot, '",
                     $path,
                     "') = ?5
-                        AND state = 'open'
-                        AND json_extract(snapshot, '$.change.cross_repository') = 0
+                        AND state = 'open'",
+                    $same,
+                    "
                         AND taken_at >= COALESCE((
                             SELECT o.started_at FROM engine_observations o
                              WHERE o.scope_id = ?1 AND o.forge = ?2 AND o.host = ?3
@@ -400,8 +401,13 @@ impl SqliteStore {
             };
         }
         let sql = match side {
-            BranchSide::Head => by!("$.change.source_branch"),
-            BranchSide::Base => by!("$.change.target_branch"),
+            // A parent's head must be in this repository (a fork's branch only shares the
+            // name); a child on a branch here can come from anywhere.
+            BranchSide::Head => by!(
+                "$.change.source_branch",
+                " AND json_extract(snapshot, '$.change.cross_repository') = 0"
+            ),
+            BranchSide::Base => by!("$.change.target_branch", ""),
         };
         let rows = sqlx::query(sql)
             .bind(in_scope)

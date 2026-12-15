@@ -1311,9 +1311,11 @@ where an earlier pass stopped) did not list has left the open list, and is no pa
 the newest repository read of any kind did not refresh (a repository with more open PRs
 than one pass reads, or a failed read) is read again on its own, once a pass, and taken only
 if it is still open (its stack membership then counts as not read until a repository
-pass reads the stacks again); when that read fails (a capped budget, a limit) it is not
+pass reads the stacks again, and it is read again on the next pass until a repository read
+lists it); when that read fails (a capped budget, a limit) it is not
 taken, and the reasons say why ("#N on `branch` (not linked to a task) not taken: …").
-Other open PRs on such a parent's branch count as siblings whether a task links them or not
+Other open PRs on such a parent's branch count as siblings whether a task links them or not, forks
+included
 (one that cannot be read again still counts). Siblings that include a PR no task links get
 no ordering round, since no pass would tell that PR to move: `stack_register` skips with
 "… not linked to a task, so Axle does not order them; the owner decides". The chain goes on below it, and the `stack_register`

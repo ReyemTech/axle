@@ -358,7 +358,7 @@ impl PostgresStore {
         // Each expression is its index's (`pr_snapshots_open_head`, `pr_snapshots_open_base`),
         // word for word.
         macro_rules! by {
-            ($field:literal) => {
+            ($field:literal, $same:literal) => {
                 concat!(
                     "SELECT ",
                     snapshot_cols!(),
@@ -367,8 +367,9 @@ impl PostgresStore {
                         AND (snapshot -> 'change' ->> '",
                     $field,
                     "') = $4
-                        AND state = 'open'
-                        AND (snapshot -> 'change' ->> 'cross_repository') = 'false'
+                        AND state = 'open'",
+                    $same,
+                    "
                         AND taken_at >= COALESCE((
                             SELECT o.started_at FROM engine_observations o
                              WHERE o.forge = $1 AND o.host = $2 AND o.repo_path = $3
@@ -380,8 +381,13 @@ impl PostgresStore {
             };
         }
         let sql = match side {
-            BranchSide::Head => by!("source_branch"),
-            BranchSide::Base => by!("target_branch"),
+            // A parent's head must be in this repository (a fork's branch only shares the
+            // name); a child on a branch here can come from anywhere.
+            BranchSide::Head => by!(
+                "source_branch",
+                " AND (snapshot -> 'change' ->> 'cross_repository') = 'false'"
+            ),
+            BranchSide::Base => by!("target_branch", ""),
         };
         let rows = sqlx::query(sql)
             .bind(forge)

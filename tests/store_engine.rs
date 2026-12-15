@@ -521,8 +521,8 @@ fn elsewhere_repo() -> PrKey {
     }
 }
 
-// A fork's head branch of the same name, or a snapshot that does not say where its head
-// is, is never listed; the same-repository PR is.
+// By head, a fork's head branch of the same name, or a snapshot that does not say where
+// its head is, is never listed; the same-repository PR is. By base, all three are.
 store_matrix!(
     open_snapshots_by_branch_lists_same_repo_heads_only,
     |store: Arc<dyn Store>| async move {
@@ -540,7 +540,10 @@ store_matrix!(
                 .await
                 .unwrap();
         }
-        for side in [BranchSide::Head, BranchSide::Base] {
+        for (side, want) in [
+            (BranchSide::Head, vec![3]),
+            (BranchSide::Base, vec![3, 2, 1]),
+        ] {
             let got: Vec<i64> = store
                 .open_snapshots_by_branch("github", "github.com", "reyemtech/axle", "main", side)
                 .await
@@ -548,7 +551,7 @@ store_matrix!(
                 .iter()
                 .map(|s| s.key.number)
                 .collect();
-            assert_eq!(got, vec![3], "{side:?}");
+            assert_eq!(got, want, "{side:?}");
         }
     }
 );

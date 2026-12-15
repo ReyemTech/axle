@@ -664,7 +664,7 @@ impl RulePass {
                     if last_read.is_none() {
                         last_read = Some(self.last_repo_read(&key).await?);
                     }
-                    match self.confirm_open(s, last_read.flatten()).await? {
+                    match self.confirm_open(s, last_read.flatten(), true).await? {
                         Ok(fresh) if fresh.change.source_branch == branch => {
                             unlinked.push(n);
                             found = Some((fresh, None));
@@ -719,14 +719,19 @@ impl RulePass {
 
     /// `s` (a stored open snapshot of a PR no task links) as it is now: as stored when the
     /// newest repository read (started at `last_read`) refreshed it, else read again with the
-    /// forge, once a pass, and stored. `Err` says why it is not taken: no longer open, or the
-    /// read failed (a capped budget, a limit, no forge).
+    /// forge, once a pass. `Err` says why it is not taken: no longer open, its head not in
+    /// this repository when `same_repo` (a parent: a fork's branch only shares the name), or
+    /// the read failed (a capped budget, a limit, no forge). A re-read that finds the PR
+    /// merged or closed is stored; one that finds it open is not, so the next pass reads it
+    /// again instead of taking it for a repository read's.
     async fn confirm_open(
         &self,
         s: PrSnapshot,
         last_read: Option<time::OffsetDateTime>,
+        same_repo: bool,
     ) -> StoreResult<Result<PrSnapshot, String>> {
-        if s.change.cross_repository != Some(false) {
+        let here = |p: &PrSnapshot| !same_repo || p.change.cross_repository == Some(false);
+        if !here(&s) {
             return Ok(Err(
                 "its head is not known to be in this repository".to_string()
             ));
@@ -735,36 +740,47 @@ impl RulePass {
             return Ok(Ok(s));
         }
         let key = s.key();
-        if let Some(done) = self.rereads.lock().unwrap().get(&key) {
-            return Ok(done.clone());
-        }
-        let answer = match &self.forge {
-            None => Err("not re-read (no forge read here)".to_string()),
-            Some(forge) => match forge.observe_one(&s.repo, s.change.number, None).await {
-                Ok(Some(mut fresh)) => {
-                    // A single read has no stack view, and the stored one may be out of date:
-                    // membership stays unknown until a repository pass reads the stacks.
-                    fresh.stack = None;
-                    self.store_reread(&fresh).await;
-                    if fresh.change.cross_repository != Some(false) {
-                        Err("re-read, its head is not in this repository".to_string())
-                    } else if fresh.change.state == CrState::Open {
-                        Ok(fresh)
-                    } else {
-                        Err(format!("re-read, it is {}", fresh.change.state.as_str()))
-                    }
-                }
-                Ok(None) => Err("re-read, the forge shows no such PR".to_string()),
-                Err(e @ ObserveError::BudgetCapped { .. }) => Err(format!("not re-read: {e}")),
-                Err(e) => Err(format!("not re-read: {}", e.class())),
-            },
+        let cached = self.rereads.lock().unwrap().get(&key).cloned();
+        let answer = match cached {
+            Some(done) => done,
+            None => {
+                let answer = match &self.forge {
+                    None => Err("not re-read (no forge read here)".to_string()),
+                    Some(forge) => match forge.observe_one(&s.repo, s.change.number, None).await {
+                        Ok(Some(mut fresh)) => {
+                            // A single read has no stack view, and the stored one may be out
+                            // of date: membership stays unknown until a repository pass reads
+                            // the stacks.
+                            fresh.stack = None;
+                            if fresh.change.state == CrState::Open {
+                                Ok(fresh)
+                            } else {
+                                self.store_reread(&fresh).await;
+                                Err(format!("re-read, it is {}", fresh.change.state.as_str()))
+                            }
+                        }
+                        Ok(None) => Err("re-read, the forge shows no such PR".to_string()),
+                        Err(e @ ObserveError::BudgetCapped { .. }) => {
+                            Err(format!("not re-read: {e}"))
+                        }
+                        Err(e) => Err(format!("not re-read: {}", e.class())),
+                    },
+                };
+                self.rereads.lock().unwrap().insert(key, answer.clone());
+                answer
+            }
         };
-        self.rereads.lock().unwrap().insert(key, answer.clone());
-        Ok(answer)
+        Ok(match answer {
+            Ok(fresh) if !here(&fresh) => {
+                Err("re-read, its head is not in this repository".to_string())
+            }
+            other => other,
+        })
     }
 
-    /// Stores a PR read again by `confirm_open` as the observer would (its merge recorded
-    /// first), so later passes find it current. A failure is logged: the answer still holds.
+    /// Stores a merged or closed PR read again by `confirm_open` as the observer would (its
+    /// merge recorded first), so later passes no longer list it as open. A failure is
+    /// logged: the answer still holds.
     async fn store_reread(&self, s: &PrSnapshot) {
         let key = s.key();
         let json = s.to_json();
@@ -872,7 +888,10 @@ impl RulePass {
                 }
                 // One that cannot be read again still counts: an unknown sibling holds the
                 // stack back rather than letting a linear stack hide it.
-                let kept = match self.confirm_open(s.clone(), last_read.flatten()).await? {
+                let kept = match self
+                    .confirm_open(s.clone(), last_read.flatten(), false)
+                    .await?
+                {
                     Ok(fresh) if fresh.change.target_branch == branch => Some(fresh),
                     Ok(_) => None,
                     Err(why) if why.starts_with("not re-read") => Some(s),
