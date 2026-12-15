@@ -2824,6 +2824,132 @@ async fn a_bridge_clock_ahead_of_the_server_still_recovers_mail_after_the_delive
     );
 }
 
+/// A server whose one held-open stream sends `events` (SSE frames, in order, 50 ms apart)
+/// and then keep-alives; `/v1/wake/pending` answers one waking message while `after` is
+/// older than the mail (at `mail_ms`). Counts the streams and the reconcile requests.
+async fn lagged_server(
+    events: Vec<String>,
+    mail_ms: u64,
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use std::sync::atomic::Ordering;
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move || {
+                streams.fetch_add(1, Ordering::SeqCst);
+                let events = events.clone();
+                async move {
+                    let body = futures_util::stream::unfold(0usize, move |n| {
+                        let frame = events.get(n).cloned();
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let line = frame.unwrap_or_else(|| ": keep-alive\n\n".to_string());
+                            Some((Ok::<_, std::convert::Infallible>(line), n + 1))
+                        }
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(body),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/wake/pending",
+            post(move |axum::Json(body): axum::Json<Value>| async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let after = body["after"]
+                    .as_str()
+                    .and_then(|a| a.parse::<uuid::Uuid>().ok());
+                let newer = after.is_some_and(|a| uuid_ms(&a) < mail_ms);
+                (
+                    [("content-type", "application/json")],
+                    if newer {
+                        r#"{"wake": true, "count": 1, "newer": 1, "held": 0, "cursor": null}"#
+                    } else {
+                        r#"{"wake": false, "count": 0, "newer": 0, "held": 0, "cursor": null}"#
+                    },
+                )
+            }),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// A `Lagged` frame (the server dropped events, a wake among them) reconciles at once on the
+// open stream: the missed mail is announced once, and a second `Lagged` at the same
+// position does not announce it again.
+#[tokio::test]
+async fn a_lagged_stream_reconciles_and_announces_missed_mail_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let now = unix_ms_now();
+    let events = vec![
+        format!("event: Cursor\ndata: {{\"at\": {now}}}\n\n"),
+        "event: Lagged\ndata: 3\n\n".to_string(),
+        "event: Lagged\ndata: 1\n\n".to_string(),
+    ];
+    let server = lagged_server(events, now - 1_000, streams.clone(), asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id;
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+    wait_for("both reconciles", || asked.load(Ordering::SeqCst) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    looped.abort();
+    let pokes = adapter.pokes.lock().unwrap().clone();
+    assert_eq!(pokes.len(), 1, "{pokes:?}");
+    assert!(pokes[0].contains("1 unread Axle message"), "{pokes:?}");
+    assert_eq!(streams.load(Ordering::SeqCst), 1, "no reconnect needed");
+}
+
+// A mail wake that arrived live before the `Lagged` covers its mail: the reconcile asks
+// only from when the server made that wake, so the mail is not announced twice.
+#[tokio::test]
+async fn a_live_mail_wake_before_a_lag_is_not_announced_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (streams, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let now = unix_ms_now();
+    let session = axle::domain::SessionId::new();
+    let wake = serde_json::json!({
+        "session": session, "task": null, "trigger": "direct_message",
+        "text": "mail wake", "steer_ok": false,
+        "id": format!("wake-{}", uuid::Builder::from_unix_timestamp_millis(now - 500, &[7; 10]).into_uuid()),
+    });
+    let events = vec![
+        format!("event: Cursor\ndata: {{\"at\": {now}}}\n\n"),
+        format!("event: WakeRequested\ndata: {wake}\n\n"),
+        "event: Lagged\ndata: 2\n\n".to_string(),
+    ];
+    let server = lagged_server(events, now - 1_000, streams.clone(), asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    cfg.session_id = session;
+    let adapter = recording();
+    let looped = tokio::spawn(wake_loop(
+        axle::bridge::Bridge::new(cfg),
+        adapter.clone(),
+        session,
+    ));
+    wait_for("the reconcile", || asked.load(Ordering::SeqCst) >= 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    looped.abort();
+    assert_eq!(*adapter.pokes.lock().unwrap(), ["mail wake".to_string()]);
+    assert_eq!(streams.load(Ordering::SeqCst), 1);
+}
+
 // A result report that takes a while: mail sent after the harness had the wake but before
 // the report finished is still announced, as the reconcile does not ask from the end of
 // the report.
