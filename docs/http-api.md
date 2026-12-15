@@ -840,13 +840,17 @@ is not a full hex commit id, is `400`.
   "branch": "feat/rotate-keys",
   "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
   "unpushed": false,
-  "watched": false
+  "watched": false,
+  "observed_at": "2026-12-15T14:01:00Z"
 }
 ```
 
 `watched` (default `false`) marks a report the hook sends for a worktree it watches after
 an earlier push, not a push it just saw. Such a report never replaces a push recorded for
-another branch.
+another branch. `observed_at` (optional, RFC 3339; absent is now, and a time ahead of the
+server's clock counts as now) is when the hook read the worktree: a report observed before
+the push the same session last recorded for the task changes nothing, so a retried or late
+report never moves the record backwards.
 
 ## `POST /v1/resume`
 

@@ -117,7 +117,10 @@ worktree on each later edit or shell call. Once it finds anything else (an edit,
 another branch or head, a push of another branch from that worktree, a worktree git cannot
 read) it reports that push as unpushed, so a clean push never outlives the work that
 follows it. A report that does not reach the server is sent again on a later call. A
-watch's report never replaces a newer push recorded for another branch of the task. When a
+watch's report never replaces a newer push recorded for another branch of the task, and
+every report carries the time the hook read the worktree: one observed before the push the
+same session last recorded is refused, so a retried or late report never moves the record
+backwards. A workspace move counts as observed when it happens. When a
 task's workspace moves to another worktree or branch, its recorded push counts as unpushed
 until the next push.
 
