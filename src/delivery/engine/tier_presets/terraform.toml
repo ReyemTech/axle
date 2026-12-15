@@ -12,7 +12,7 @@ high = [
     ".github/**",
 ]
 low = [
-    "docs/**",
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
     "**/*.md",
 ]
 

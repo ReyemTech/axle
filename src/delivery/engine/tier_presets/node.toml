@@ -24,7 +24,7 @@ high = [
     "**/Dockerfile*",
 ]
 low = [
-    "docs/**",
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
     "**/*.md",
     "test/**",
     "tests/**",

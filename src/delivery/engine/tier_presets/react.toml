@@ -20,7 +20,7 @@ high = [
     "**/Dockerfile*",
 ]
 low = [
-    "docs/**",
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
     "**/*.md",
     "**/__tests__/**",
     "**/*.{test,spec}.{js,jsx,ts,tsx}",
