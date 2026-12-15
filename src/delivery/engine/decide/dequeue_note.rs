@@ -204,6 +204,18 @@ impl crate::delivery::engine::registry::Rule for DequeueNote {
         "Dequeue note"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[
+            State,
+            Head,
+            Base,
+            Queue,
+            QueueRemoval,
+            Stack,
+        ])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,

@@ -6,7 +6,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::model::{CrState, PrSnapshot};
+use super::model::{CrState, FieldSet, PrSnapshot, SnapField};
 use super::registry::RuleRegistry;
 use super::review::ReviewService;
 use crate::domain::{DeliveryStage, DeploySource, ProjectDelivery, ReleaseSource, TaskStatus};
@@ -697,6 +697,9 @@ pub enum Decision {
     Skip {
         rule: RuleId,
         reason: String,
+        /// The skip waits for a fresh read of the PR (a field the rule needs is stale): the
+        /// rule pass queues one.
+        needs_read: bool,
     },
     /// The rule's condition holds but its effect is already there (GitHub or Axle shows
     /// it): nothing to do. Recorded as a skip with `detail.satisfied = true`; the
@@ -732,7 +735,29 @@ impl Decision {
         Self::Skip {
             rule,
             reason: reason.into(),
+            needs_read: false,
         }
+    }
+
+    /// The skip of a rule that reads `fields` of a snapshot that has them stale.
+    pub fn needs_read(rule: RuleId, fields: FieldSet) -> Self {
+        let words: Vec<&str> = fields.iter().map(SnapField::as_str).collect();
+        Self::Skip {
+            rule,
+            reason: format!("needs a fresh read: {}", words.join(", ")),
+            needs_read: true,
+        }
+    }
+
+    /// Whether this is a skip that waits for a fresh read (`needs_read`).
+    pub fn waits_for_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Skip {
+                needs_read: true,
+                ..
+            }
+        )
     }
 
     pub fn satisfied(rule: RuleId, reason: impl Into<String>) -> Self {
@@ -883,6 +908,35 @@ pub struct RuleContext<'a> {
     pub stack_order: &'a stack_order::StackOrderContext,
 }
 
+impl RuleContext<'_> {
+    /// The other PRs' snapshots the context holds (parents, siblings, the stack and its
+    /// parents, auto-merge's candidates, the ordering sets): a rule reads them as it reads
+    /// the PR's own.
+    pub fn snapshots(&self) -> impl Iterator<Item = &PrSnapshot> {
+        let stack = self
+            .stack
+            .iter()
+            .flat_map(|m| m.snapshot.iter().chain(&m.parents));
+        let candidates = self
+            .auto_merge
+            .below
+            .iter()
+            .chain(&self.auto_merge.above)
+            .map(|c| &c.snapshot);
+        let sets = self.stack_order.sets.iter().flat_map(|set| {
+            std::iter::once(&set.parent)
+                .chain(set.members.iter().filter_map(|m| m.snapshot.as_ref()))
+        });
+        self.parents
+            .iter()
+            .chain(self.siblings)
+            .chain(self.stack_members)
+            .chain(stack)
+            .chain(candidates)
+            .chain(sets)
+    }
+}
+
 /// Embedder data for rules, by name.
 pub type Extensions = std::collections::HashMap<String, serde_json::Value>;
 
@@ -1000,7 +1054,10 @@ pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
         .map(|t| format!("task is {}", t.status.as_str()))
 }
 
-/// One decision per rule in `registry`, in its order. The common skip applies to every rule,
+/// One decision per rule in `registry`, in its order. A rule whose `needs` include a stale
+/// field (`PrSnapshot::stale`) of the PR or of another PR the context holds
+/// (`RuleContext::snapshots`), or an action whose guard below reads one, becomes a skip that
+/// waits for a read (`Decision::needs_read`). The common skip applies to every rule,
 /// and so does the open-PR guard: an action about an open PR (`ActionKind::needs_open_pr`)
 /// decided on a merged or closed PR, or for a finished task, becomes the skip `open_skip`
 /// gives, whichever rule returned it.
@@ -1022,7 +1079,30 @@ pub fn decide(
             if let Some(reason) = common_skip(ctx) {
                 return Decision::skip(RuleId(rule.id()), reason);
             }
+            let stale = ctx
+                .snapshots()
+                .fold(s.stale, |n, o| n.union(o.stale))
+                .intersection(rule.needs());
+            if !stale.is_empty() {
+                return Decision::needs_read(RuleId(rule.id()), stale);
+            }
             let mut d = rule.decide(s, marks, ctx, now);
+            // The guards below read the PR's state and queue entry, whatever the rule needs.
+            if let Decision::Act(a) = &d {
+                let mut guards = FieldSet::EMPTY;
+                if a.kind.needs_open_pr() {
+                    guards.insert(SnapField::State);
+                }
+                if queue_pause::paused_while_queued(&a.kind) {
+                    // `queue_skip` reads the queue entry of an open PR.
+                    guards.insert(SnapField::State);
+                    guards.insert(SnapField::Queue);
+                }
+                let stale = guards.intersection(s.stale);
+                if !stale.is_empty() {
+                    return Decision::needs_read(a.rule, stale);
+                }
+            }
             if let Decision::Act(a) = &d
                 && a.kind.needs_open_pr()
                 && let Some(reason) = open_skip(s, ctx)
@@ -1439,5 +1519,383 @@ pub(crate) mod tests {
         assert_eq!(fingerprint(["a", "b"]), fingerprint(["a", "b"]));
         assert_ne!(fingerprint(["a", "b"]), fingerprint(["ab"]));
         assert_eq!(fingerprint(["a"]).len(), 16);
+    }
+
+    fn failing() -> PrSnapshot {
+        let mut s = snapshot("aaaaaaaa1");
+        s.checks.rollup = crate::delivery::engine::model::CheckRollup::Failing;
+        s
+    }
+
+    fn of(registry: &RuleRegistry, s: &PrSnapshot, id: &str) -> Decision {
+        decide(registry, s, &[], &ctx(TaskStatus::Claimed), NOW)
+            .into_iter()
+            .find(|d| d.rule().as_str() == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stale_needed_field_waits_for_a_read() {
+        let registry = RuleRegistry::builtin();
+        let mut s = failing();
+        s.stale.insert(SnapField::Checks);
+        s.stale.insert(SnapField::Main);
+        let d = of(&registry, &s, "ci_note");
+        assert!(d.waits_for_read(), "{d:?}");
+        assert_eq!(d.reason(), "needs a fresh read: checks, main");
+    }
+
+    #[test]
+    fn a_stale_field_the_rule_does_not_need_is_ignored() {
+        let registry = RuleRegistry::builtin();
+        let fresh = of(&registry, &failing(), "ci_note");
+        assert!(matches!(fresh, Decision::Act(_)), "{fresh:?}");
+        let mut s = failing();
+        s.stale.insert(SnapField::Conversation);
+        assert_eq!(of(&registry, &s, "ci_note"), fresh);
+        // The open-PR guard reads the state: a stale state holds the action.
+        s.stale.insert(SnapField::State);
+        let d = of(&registry, &s, "ci_note");
+        assert!(d.waits_for_read(), "{d:?}");
+    }
+
+    #[test]
+    fn a_stale_field_of_a_parent_the_rule_reads_waits_for_a_read() {
+        let registry = RuleRegistry::builtin();
+        let (_, child, mut parents) = pr_writers().remove(4);
+        let retarget = |parents: &[PrSnapshot]| {
+            let c = RuleContext {
+                parents,
+                ..ctx(TaskStatus::Claimed)
+            };
+            decide(&registry, &child, &[], &c, NOW)
+                .into_iter()
+                .find(|d| d.rule() == RuleId::STACK_RETARGET)
+                .unwrap()
+        };
+        let fresh = retarget(&parents);
+        assert!(matches!(fresh, Decision::Act(_)), "{fresh:?}");
+        parents[0].stale.insert(SnapField::Checks);
+        assert_eq!(retarget(&parents), fresh);
+        parents[0].stale.insert(SnapField::State);
+        let d = retarget(&parents);
+        assert!(d.waits_for_read(), "{d:?}");
+        assert_eq!(d.reason(), "needs a fresh read: state");
+    }
+
+    #[test]
+    fn a_custom_rule_needs_every_field() {
+        let registry = RuleRegistry::new()
+            .with(std::sync::Arc::new(Always(ActionKind::AdvanceMerged {
+                sha: None,
+            })))
+            .unwrap();
+        let mut s = snapshot("aaaaaaaa1");
+        s.stale.insert(SnapField::Landing);
+        assert_eq!(
+            decide(&registry, &s, &[], &ctx(TaskStatus::Claimed), NOW)[0],
+            Decision::needs_read(RuleId("acme.always"), FieldSet::of(&[SnapField::Landing]))
+        );
+    }
+
+    /// `s` with field group `f` changed, in two ways.
+    fn perturb(s: &PrSnapshot, f: SnapField) -> [PrSnapshot; 2] {
+        use crate::delivery::engine::merge_queue::{
+            MergeQueueView, QueueEntry, QueueRemoval, QueueState,
+        };
+        use crate::delivery::engine::model::*;
+        use crate::delivery::engine::review::tests::{comment, person, review};
+        let at = datetime!(2026-12-09 11:00 UTC);
+        let (mut a, mut b) = (s.clone(), s.clone());
+        let head = s.change.head_sha.clone();
+        let merge_sha = s.change.merge_commit_sha.clone().unwrap_or("m9".into());
+        let removal = QueueRemoval {
+            id: "R9".into(),
+            at,
+            reason: Some("CI_FAILURE".into()),
+            head_sha: Some(head.clone()),
+            failed_jobs: vec![],
+            failed_test: None,
+        };
+        let thread = Thread {
+            resolved: false,
+            outdated: false,
+            side: None,
+            path: Some("src/b.rs".into()),
+            line: Some(2),
+            first: Some(comment("t9", person("rev", false), "fix this", at)),
+            number: None,
+            repliers: Vec::new(),
+            last: None,
+        };
+        match f {
+            SnapField::State => {
+                a.change.state = CrState::Merged;
+                a.change.merged_at = Some(at);
+                a.change.merge_commit_sha = Some("m9".into());
+                b.change.state = match s.change.state {
+                    CrState::Open => CrState::Closed,
+                    _ => CrState::Open,
+                };
+                b.change.merged_at = None;
+                b.change.merge_commit_sha = None;
+            }
+            SnapField::Draft => {
+                a.change.draft = !s.change.draft;
+                b.change.ready_at = Some(NOW);
+            }
+            SnapField::Head => {
+                a.change.head_sha = "fffffff99".into();
+                a.change.source_branch = "feat/other".into();
+                b.change.patch_hash = Some("hash-9".into());
+                b.change.files_listed = !s.change.files_listed;
+            }
+            SnapField::Base => {
+                a.change.target_branch = "feat/base".into();
+                a.change.base_sha = "base9".into();
+                b.change.default_branch = Some("trunk".into());
+            }
+            SnapField::Meta => {
+                a.change.title = "Other".into();
+                a.change.body = Some("other".into());
+                a.change.author = Some(person("rev", false));
+                b.change.author = None;
+                b.change.opened_at = Some(NOW);
+                b.change.updated_at = Some(at);
+            }
+            SnapField::MergeMethod => {
+                a.change.merge_method = Some(MergeMethod::Squash);
+                b.change.merge_method = Some(MergeMethod::MergeCommit);
+            }
+            SnapField::Commits => {
+                a.change.commits.push(Commit {
+                    sha: "c9".into(),
+                    authors: vec!["rev".into()],
+                });
+                b.change.commits_complete = !s.change.commits_complete;
+            }
+            SnapField::Files => {
+                a.change.files.push(ChangedFile {
+                    path: "src/store/x.rs".into(),
+                    additions: 1,
+                    deletions: 0,
+                    change: "modified".into(),
+                    previous_path: None,
+                });
+                b.change.files_complete = !s.change.files_complete;
+            }
+            SnapField::Checks => {
+                a.checks.rollup = match s.checks.rollup {
+                    CheckRollup::Failing => CheckRollup::Passing,
+                    _ => CheckRollup::Failing,
+                };
+                a.checks.items.push(Check {
+                    name: "lint".into(),
+                    source: None,
+                    state: CheckState::Failing,
+                    required: true,
+                    url: None,
+                });
+                b.checks.rollup = CheckRollup::Pending;
+                b.checks.complete = false;
+            }
+            SnapField::Mergeability => {
+                a.change.merge_state = match s.change.merge_state {
+                    MergeState::Conflict => MergeState::Clean,
+                    _ => MergeState::Conflict,
+                };
+                b.change.mergeable = None;
+                b.change.merge_state = MergeState::Unknown;
+            }
+            SnapField::Reviews => {
+                let mut r = review(person("rev", false), &head, Some(1), at);
+                r.verdict = Verdict::ChangesRequested;
+                a.reviews.items.push(r);
+                b.reviews.items.clear();
+                b.reviews.complete = false;
+            }
+            SnapField::Threads => {
+                a.threads.items.push(thread);
+                b.threads.items.clear();
+                b.threads.complete = false;
+            }
+            SnapField::Conversation => {
+                a.conversation
+                    .comments
+                    .push(comment("c9", person("rev", false), "hello", at));
+                b.conversation.comments.clear();
+                b.conversation.complete = false;
+            }
+            SnapField::Queue => {
+                let removed = s.merge_queue.as_ref().and_then(|q| q.removed.clone());
+                a.merge_queue = Some(MergeQueueView {
+                    entry: Some(QueueEntry {
+                        state: QueueState::AwaitingChecks,
+                        position: 1,
+                        enqueued_at: Some(at),
+                    }),
+                    removed: removed.clone(),
+                });
+                b.merge_queue = Some(MergeQueueView {
+                    entry: None,
+                    removed,
+                });
+            }
+            SnapField::QueueRemoval => {
+                let entry = s.merge_queue.as_ref().and_then(|q| q.entry.clone());
+                a.merge_queue = Some(MergeQueueView {
+                    entry: entry.clone(),
+                    removed: Some(removal),
+                });
+                b.merge_queue = Some(MergeQueueView {
+                    entry,
+                    removed: None,
+                });
+            }
+            SnapField::Main => {
+                a.main = Some(MainView {
+                    branch: "main".into(),
+                    sha: "m0".into(),
+                    checks: Checks {
+                        rollup: CheckRollup::Failing,
+                        items: vec![],
+                        complete: true,
+                    },
+                    required: vec![],
+                });
+                b.main = None;
+            }
+            SnapField::Stack => {
+                a.stack = Some(StackView {
+                    read_at: at,
+                    membership: Some(StackMembership {
+                        number: 3,
+                        position: 1,
+                        size: 2,
+                        open: true,
+                        members: vec![s.change.number, 99],
+                    }),
+                    since: None,
+                });
+                b.stack = None;
+            }
+            SnapField::Delivery => {
+                a.delivery = Some(DeliveryView {
+                    read_at: at,
+                    releases: Some(vec![ReleaseSeen {
+                        id: "release:9".into(),
+                        tag: "v9".into(),
+                        draft: false,
+                        prerelease: false,
+                        published_at: Some(at),
+                        contains: Some(true),
+                    }]),
+                    deployments: Some(vec![]),
+                    releases_error: None,
+                    deployments_error: None,
+                    commit: Some("d9".into()),
+                });
+                b.delivery = None;
+            }
+            SnapField::Landing => {
+                a.landing = Some(LandingView {
+                    read_at: at,
+                    commit: merge_sha,
+                    default_branch: s.change.default_branch.clone().unwrap_or_default(),
+                    contained: Some(true),
+                    via: None,
+                    error: None,
+                });
+                b.landing = None;
+            }
+        }
+        [a, b]
+    }
+
+    /// The needs audit: no built-in rule's decision changes when a field group outside its
+    /// `needs` changes, over the shared fixtures. A rule that reads a field it did not
+    /// declare fails here.
+    #[test]
+    fn rules_read_only_what_they_need() {
+        use crate::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueState};
+        let mut fixtures: Vec<(PrSnapshot, Vec<PrSnapshot>)> = pr_writers()
+            .into_iter()
+            .map(|(_, s, parents)| (s, parents))
+            .collect();
+        let mut merged = snapshot("aaaaaaaa1");
+        merged.change.state = CrState::Merged;
+        merged.change.merged_at = Some(datetime!(2026-12-09 11:00 UTC));
+        merged.change.merge_commit_sha = Some("m1".into());
+        let mut closed = snapshot("aaaaaaaa1");
+        closed.change.state = CrState::Closed;
+        let mut draft = snapshot("aaaaaaaa1");
+        draft.change.draft = true;
+        let mut queued = snapshot("aaaaaaaa1");
+        queued.merge_queue = Some(MergeQueueView {
+            entry: Some(QueueEntry {
+                state: QueueState::Queued,
+                position: 2,
+                enqueued_at: None,
+            }),
+            removed: None,
+        });
+        let mut reviewed = snapshot("aaaaaaaa1");
+        reviewed
+            .reviews
+            .items
+            .push(crate::delivery::engine::review::tests::review(
+                crate::delivery::engine::review::tests::codex(),
+                "aaaaaaaa1",
+                Some(0),
+                datetime!(2026-12-09 11:00 UTC),
+            ));
+        for s in [
+            snapshot("aaaaaaaa1"),
+            merged,
+            closed,
+            draft,
+            queued,
+            reviewed,
+        ] {
+            fixtures.push((s, vec![]));
+        }
+        let all_stages = DeliveryContext {
+            stages: vec![
+                DeliveryStage::InPr,
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+                DeliveryStage::Deployed,
+            ],
+            ..DeliveryContext::default()
+        };
+        let registry = RuleRegistry::builtin();
+        for rule in registry.rules() {
+            let outside = FieldSet::ALL.difference(rule.needs());
+            for (s, parents) in &fixtures {
+                for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+                    for stage in [None, Some(DeliveryStage::Merged)] {
+                        let mut c = RuleContext {
+                            parents,
+                            delivery: &all_stages,
+                            ..ctx(status)
+                        };
+                        if let Some(t) = c.task.as_mut() {
+                            t.stage = stage;
+                        }
+                        let base = rule.decide(s, &[], &c, NOW);
+                        for f in outside.iter() {
+                            for v in perturb(s, f) {
+                                assert_eq!(
+                                    rule.decide(&v, &[], &c, NOW),
+                                    base,
+                                    "{} reads {f:?}, outside its needs",
+                                    rule.id()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

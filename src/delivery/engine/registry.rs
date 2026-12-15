@@ -16,7 +16,7 @@ use super::decide::{
     ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged,
     builtin_kind,
 };
-use super::model::PrSnapshot;
+use super::model::{FieldSet, PrSnapshot};
 use crate::store::{EngineMark, PrKey};
 
 /// One rule. `decide` is pure: the same inputs give the same decision, and it returns an
@@ -30,6 +30,12 @@ pub trait Rule: Send + Sync {
     /// selected by the engine's stage and task rules; custom rules opt in explicitly.
     fn acts_on_terminal(&self) -> bool {
         false
+    }
+    /// The snapshot field groups `decide` reads. While one of them is stale the rule is not
+    /// run: it skips and the PR is queued for a read. `ALL` by default, so a rule that does
+    /// not say waits for any stale field.
+    fn needs(&self) -> FieldSet {
+        FieldSet::ALL
     }
     fn decide(
         &self,

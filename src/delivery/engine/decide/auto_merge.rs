@@ -332,6 +332,11 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     if let Some(why) = p.stale {
         return fail(why.to_string());
     }
+    if patched_since_read(s) {
+        return fail(format!(
+            "PR #{n} was patched by a webhook since its last full read"
+        ));
+    }
     // 2. The task.
     let Some(task) = p.task else {
         return fail(format!(
@@ -531,7 +536,22 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
     }))
 }
 
+/// Whether a webhook patched `s` after its last full read started: a merge is decided only
+/// on what a full read saw, and a patch received while the read ran may not be in it.
+pub fn patched_since_read(s: &PrSnapshot) -> bool {
+    s.patched_at.is_some_and(|at| at >= s.read_from())
+}
+
 pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision {
+    // Off, with no audit owed, it never acts: no read is worth queuing for it.
+    if patched_since_read(s) && (ctx.auto_merge.mode != Mode::Off || audit_owed(s, marks).is_some())
+    {
+        return Decision::Skip {
+            rule: RuleId::AUTO_MERGE,
+            reason: "a webhook patched the PR since its last full read: waiting for one".into(),
+            needs_read: true,
+        };
+    }
     if let Some(owed) = audit_owed(s, marks) {
         return owed;
     }
@@ -917,6 +937,11 @@ impl crate::delivery::engine::registry::Rule for AutoMerge {
 
     fn label(&self) -> &'static str {
         "Auto-merge"
+    }
+
+    /// Every field: a merge is decided on a whole snapshot.
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        crate::delivery::engine::model::FieldSet::ALL
     }
 
     fn decide(
@@ -1639,6 +1664,23 @@ mod tests {
             decide_with(&red, &[], &am(Mode::Shadow, &red)),
             Decision::Skip { .. }
         ));
+    }
+
+    #[test]
+    fn a_patch_since_the_full_read_waits_for_another() {
+        let mut s = pr(7, "feat/a", "main");
+        let a = am(Mode::Shadow, &s);
+        let read = decide_with(&s, &[], &a);
+        assert!(!read.waits_for_read(), "{read:?}");
+        s.read_started_at = Some(s.taken_at - time::Duration::minutes(2));
+        s.patched_at = Some(s.taken_at - time::Duration::minutes(3));
+        assert_eq!(decide_with(&s, &[], &a), read, "a patch before the read");
+        // Received while the read ran: the read may not have seen it.
+        s.patched_at = Some(s.taken_at - time::Duration::minutes(1));
+        assert!(decide_with(&s, &[], &a).waits_for_read());
+        // Off: nothing to merge, no read wanted.
+        let off = decide_with(&s, &[], &am(Mode::Off, &s));
+        assert!(!off.waits_for_read(), "{off:?}");
     }
 
     #[test]

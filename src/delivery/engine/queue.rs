@@ -148,6 +148,26 @@ pub async fn enqueue_reconcile(
     Ok(repos.len())
 }
 
+/// A PR read a rule's needs asked for (a field it needs is stale). Queued as `Reconcile`,
+/// which never pulls a later `not_before` forward: a PR backing off, or waiting for the
+/// budget, is not read again on every rule pass.
+pub async fn enqueue_read(
+    store: &dyn Store,
+    key: &PrKey,
+    now: OffsetDateTime,
+) -> StoreResult<EngineWork> {
+    store
+        .enqueue_engine_work(&NewEngineWork {
+            key,
+            reason: WorkReason::Reconcile,
+            origin: WorkOrigin::Reconcile,
+            origin_detail: None,
+            not_before: now,
+            now,
+        })
+        .await
+}
+
 /// One `Nudge` repo item from `origin`, `not_before = now`.
 pub async fn enqueue_nudge(
     store: &dyn Store,

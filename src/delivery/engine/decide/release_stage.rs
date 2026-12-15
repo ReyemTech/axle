@@ -341,6 +341,11 @@ impl crate::delivery::engine::registry::Rule for ReleaseStage {
         "Released stage"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[State, Delivery])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,
@@ -359,6 +364,11 @@ impl crate::delivery::engine::registry::Rule for DeployStage {
 
     fn label(&self) -> &'static str {
         "Deployed stage"
+    }
+
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[State, Delivery])
     }
 
     fn decide(

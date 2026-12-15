@@ -45,6 +45,11 @@ impl crate::delivery::engine::registry::Rule for CiNote {
         "CI note"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[State, Head, Base, Checks, Main])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,

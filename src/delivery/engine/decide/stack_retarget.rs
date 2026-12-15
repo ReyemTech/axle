@@ -140,6 +140,11 @@ impl crate::delivery::engine::registry::Rule for StackRetarget {
         "Stack retarget"
     }
 
+    fn needs(&self) -> crate::delivery::engine::model::FieldSet {
+        use crate::delivery::engine::model::SnapField::*;
+        crate::delivery::engine::model::FieldSet::of(&[State, Base])
+    }
+
     fn decide(
         &self,
         s: &PrSnapshot,
