@@ -1893,10 +1893,10 @@ async fn token_expiry_follows_the_latest_answer() {
     query(&f, "web").await.unwrap();
     assert_eq!(
         f.transport().token_expires(),
-        Some(datetime!(2026-12-31 0:00 UTC))
+        Some(Some(datetime!(2026-12-31 0:00 UTC)))
     );
     query(&f, "web").await.unwrap();
-    assert_eq!(f.transport().token_expires(), None);
+    assert_eq!(f.transport().token_expires(), Some(None));
 }
 
 /// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most

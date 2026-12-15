@@ -547,16 +547,12 @@ pub async fn render_detail(
             value: super::settings::value_text(e, &all),
         })
         .collect();
-    let token_expiry = state
-        .engine_handle
-        .as_ref()
-        .and_then(|p| p.token_expires())
-        .map(|t| {
-            (
-                format!("GitHub token expires {}", t.date()),
-                t - now < time::Duration::days(7),
-            )
-        });
+    let token_expiry = health.token_expires().map(|t| {
+        (
+            format!("GitHub token expires {}", t.date()),
+            t - now < time::Duration::days(7),
+        )
+    });
     let token = session.csrf.clone();
     let id = p.id.to_string();
     let rename = ConfirmDialog::new(

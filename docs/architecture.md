@@ -528,8 +528,9 @@ The MVP kept three kinds of state in process memory:
 - UI sessions and login rate limits;
 - per-token rate-limit buckets.
 
-UI sessions and the unauthenticated endpoints' limits are now in the database, so they no
-longer hold the server to one replica:
+UI sessions, the unauthenticated endpoints' limits, owner grants and the rest of the
+cross-request state below are now in the database (or relayed), so they no longer hold the
+server to one replica:
 
 - **UI sessions** (`ui_sessions`, scoped): one row per session, keyed by the SHA-256 of the
   cookie value (the value itself is never stored), with the CSRF token, who signed in, and
@@ -563,6 +564,28 @@ longer hold the server to one replica:
   caller per project or task tries the database. On SQLite (one process) the cluster guard
   holds nothing. A busy session's steer is reserved in the database
   (`sessions.steer_until`, `Store::reserve_session_steer`), so replicas steer it once.
+- **Owner grants** (`admin_grants`, scoped): the requests `axl move`, `axl db backup`,
+  `axl host rename` and `axl github` make and the grants they get, as SHA-256 hashes of the
+  device code, the user code and the grant only. A request started on one replica is
+  approved at `/ui/move-grant` on another, polled on a third (the approved row becomes
+  `issued` in one guarded statement, so exactly one poll gets the grant), and the grant
+  opens the owner routes on every replica for its hour. Ended rows are deleted when the next
+  request starts. A store error refuses the grant.
+- **Device login `slow_down`** (`enrollments.last_polled_at`): a poll that answered
+  `pending` stamps the row, so a poll sooner than the interval on any replica answers
+  `slow_down`.
+- **The read token's expiry** (`github_health.token_expires_at`, on the `token` row): the
+  engine runs on the leader only, so it stores the expiry GitHub reports (on a change) and
+  every replica's project page reads it from there.
+- **Already shared through the outbox relay:** engine nudges (Recheck, webhooks) are queued
+  in the store (`enqueue_nudge`, `enqueue_hints`) before their `EngineNudge` hint, and the
+  fallback match's PR candidates reach every replica as `EngineCandidates` events (a replica
+  that starts later shows them after the leader's next read of the repo's recent PRs).
+  Settings caches clear on the relayed `SettingsChanged`, and the top bar's pulse is computed
+  per replica from relayed events.
+- **Per-replica caches with a TTL:** the GitHub credential resolver caches the stored App for
+  up to 5 minutes and accounts, stored tokens and the token policy for 60 seconds; a change
+  made on one replica reaches the others when that runs out.
 - **Per-token API limits stay per replica** (in memory): with N replicas behind a load
   balancer a token may make up to N times `AXL_RATE_LIMIT_PER_SEC`. They bound a runaway
   client, not an attacker, and a database write per API call would cost more than they

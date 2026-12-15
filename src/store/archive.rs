@@ -589,6 +589,10 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "admin_grants",
+        decision: Decision::Skipped("owner grants live an hour; the owner approves a new one"),
+    },
+    TableSpec {
         name: "rate_buckets",
         decision: Decision::Skipped("transient request-limit state, full again within a minute"),
     },

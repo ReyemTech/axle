@@ -300,13 +300,26 @@ async fn owner_grant_is_approved_in_the_ui_and_works_once() {
 async fn denied_grant_is_reported() {
     let app = app().await;
     let now = app.state.clock.now();
-    let start = app.state.admin_grants.start("mac", None, now);
+    let start = app
+        .state
+        .admin_grants
+        .start("mac", None, now)
+        .await
+        .unwrap();
     let card = app
         .state
         .admin_grants
         .lookup(&start.user_code, now)
+        .await
+        .unwrap()
         .unwrap();
-    assert!(app.state.admin_grants.decide(card.id, false, now));
+    assert!(
+        app.state
+            .admin_grants
+            .decide(card.id, false, now)
+            .await
+            .unwrap()
+    );
     let r = app
         .json_post(
             "/v1/admin/grant/poll",

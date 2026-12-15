@@ -282,8 +282,9 @@ pub struct Transport {
     served_by: Mutex<HashMap<String, String>>,
     /// The short name of that credential, for error words.
     served_names: Mutex<HashMap<String, String>>,
-    /// The credential's expiry, from the latest `github-authentication-token-expiration`.
-    token_expires: Mutex<Option<OffsetDateTime>>,
+    /// The credential's expiry, from the latest `github-authentication-token-expiration`
+    /// (outer `None`: no successful answer yet).
+    token_expires: Mutex<Option<Option<OffsetDateTime>>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -357,8 +358,9 @@ impl Transport {
             .for_repos(repos.iter().map(String::as_str))
     }
 
-    /// When the credential expires, as GitHub last said (`None`: no expiry, or not read).
-    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+    /// When the credential expires, as GitHub last said: `Some(None)` for no expiry, `None`
+    /// before any successful answer.
+    pub fn token_expires(&self) -> Option<Option<OffsetDateTime>> {
         *self.token_expires.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -524,9 +526,10 @@ impl Transport {
         // header (a token replaced by one that does not expire) clears what an earlier one
         // reported.
         if status.is_success() {
-            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) =
+            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                 header_str(&headers, "github-authentication-token-expiration")
-                    .and_then(crate::delivery::github::client::expiry_time);
+                    .and_then(crate::delivery::github::client::expiry_time),
+            );
         }
         // GitHub charges quota for every answer, failed or not.
         if matches!(api, Api::Rest) {

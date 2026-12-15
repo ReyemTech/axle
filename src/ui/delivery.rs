@@ -155,6 +155,11 @@ impl SourceHealth {
         .await
     }
 
+    /// The read token's expiry as the engine last stored it (any replica's engine).
+    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+        self.rows.get(TOKEN_SCOPE)?.token_expires_at
+    }
+
     /// Whether `project` delivers through the GitHub source (stages on, a repo set).
     pub fn uses_github(&self, project: ProjectId) -> bool {
         self.projects.contains_key(&project)

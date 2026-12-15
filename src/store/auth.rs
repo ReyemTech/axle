@@ -30,6 +30,8 @@ pub struct NewToken<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollOutcome {
     Pending,
+    /// Polled again sooner than the interval after a `Pending` answer; nothing changed.
+    SlowDown,
     Denied,
     Expired,
     /// The poll that won: the enrollment is now consumed and its token created.

@@ -68,6 +68,29 @@ fn poll_state(e: &Enrollment, now: OffsetDateTime) -> PollOutcome {
 /// caller's transaction (the guarded UPDATE takes the row lock, so a racing request re-checks
 /// the guard after the winner commits and finds nothing). Only when it returns a row is the
 /// token inserted and linked (the label comes from that row), so a lost race creates nothing.
+async fn poll_device_in(
+    tx: &mut PgConnection,
+    secret_hash: &str,
+    now: OffsetDateTime,
+    token: &NewToken<'_>,
+) -> StoreResult<PollOutcome> {
+    if let Some(e) = consume_row(tx, "device", "approved", secret_hash, None, now, token).await? {
+        return Ok(PollOutcome::Consumed(e));
+    }
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        enrollment_cols!(),
+        " FROM enrollments WHERE secret_hash = $1 AND kind = 'device'"
+    ))
+    .bind(secret_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(PollOutcome::Expired);
+    };
+    Ok(poll_state(&enrollment_from(&row)?, now))
+}
+
 async fn consume_row(
     tx: &mut PgConnection,
     kind: &str,
@@ -312,29 +335,37 @@ impl PostgresStore {
         &self,
         secret_hash: &str,
         now: OffsetDateTime,
+        interval: Duration,
         token: &NewToken<'_>,
     ) -> StoreResult<PollOutcome> {
         let mut tx = begin(&self.db).await?;
-        if let Some(e) =
-            consume_row(&mut tx, "device", "approved", secret_hash, None, now, token).await?
-        {
-            tx.commit().await?;
-            return Ok(PollOutcome::Consumed(e));
-        }
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            enrollment_cols!(),
-            " FROM enrollments WHERE secret_hash = $1 AND kind = 'device'"
-        ))
+        // `FOR UPDATE`: concurrent polls of one code (on any replica) take turns, so the
+        // second sees the first's stamp.
+        let last: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM enrollments
+              WHERE secret_hash = $1 AND kind = 'device' FOR UPDATE",
+        )
         .bind(secret_hash)
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(Some(t)) = last
+            && t > now - interval
+        {
+            tx.commit().await?;
+            return Ok(PollOutcome::SlowDown);
+        }
+        let outcome = poll_device_in(&mut tx, secret_hash, now, token).await?;
+        // Only a `Pending` answer starts the interval, as the CLI keeps polling after it.
+        sqlx::query(
+            "UPDATE enrollments SET last_polled_at = $2
+              WHERE secret_hash = $1 AND kind = 'device'",
+        )
+        .bind(secret_hash)
+        .bind((outcome == PollOutcome::Pending).then_some(now))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
-        let Some(row) = row else {
-            return Ok(PollOutcome::Expired);
-        };
-        let e = enrollment_from(&row)?;
-        Ok(poll_state(&e, now))
+        Ok(outcome)
     }
 
     pub(super) async fn cancel_enrollment(

@@ -94,9 +94,14 @@ impl MoveHooks for Hooks {
     fn approve(&self, verify_url: &str, user_code: &str, _no_browser: bool) {
         assert!(verify_url.ends_with("/ui/move-grant"), "{verify_url}");
         let state = self.approver.as_ref().expect("no grant expected");
-        let now = time::OffsetDateTime::now_utc();
-        let card = state.admin_grants.lookup(user_code, now).expect("pending");
-        assert!(state.admin_grants.decide(card.id, true, now));
+        let (state, user_code) = (state.clone(), user_code.to_string());
+        // The CLI keeps polling, so approving on a task shortly after is enough.
+        tokio::spawn(async move {
+            let now = time::OffsetDateTime::now_utc();
+            let card = state.admin_grants.lookup(&user_code, now).await.unwrap();
+            let card = card.expect("pending");
+            assert!(state.admin_grants.decide(card.id, true, now).await.unwrap());
+        });
     }
     fn poll_interval(&self) -> Option<Duration> {
         Some(Duration::from_millis(10))

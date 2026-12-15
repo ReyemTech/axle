@@ -20,10 +20,11 @@
 //!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
-//! (`X-Axl-Admin-Secret`, only when `AXL_ADMIN_SECRET` is set). Grants live in memory, like UI
-//! sessions (one replica), last an hour, and are never stored in the database.
+//! (`X-Axl-Admin-Secret`, only when `AXL_ADMIN_SECRET` is set). Grants last an hour and are
+//! stored as SHA-256 hashes only (`admin_grants`), like the request's codes, so a request
+//! started on one replica is approved, polled and used on any other.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use axum::Extension;
 use axum::Json;
@@ -44,8 +45,8 @@ use super::enroll::{client_ip, no_store};
 use super::{ApiError, AppState};
 use crate::archive::{ArchiveReader, ChannelSink, LineReader};
 use crate::config::Backend;
-use crate::store::StoreError;
 use crate::store::archive::{ArchiveFault, ImportOutcome, ImportPlan, MergeOptions, blocking_rows};
+use crate::store::{AdminGrantPolled, AdminGrantRow, Store, StoreError};
 
 /// The header that carries the admin secret.
 pub const SECRET_HEADER: &str = "x-axl-admin-secret";
@@ -108,15 +109,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestState {
-    Pending,
-    Approved,
-    Denied,
-    /// The grant was handed out; the request is spent.
-    Issued,
-}
-
 /// What an owner grant was asked for, shown on the approval page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantPurpose {
@@ -141,30 +133,16 @@ impl GrantPurpose {
             _ => Self::Move,
         }
     }
-}
 
-struct GrantRequest {
-    id: Uuid,
-    purpose: GrantPurpose,
-    device_hash: String,
-    user_code: String,
-    host: String,
-    ip: Option<String>,
-    created_at: OffsetDateTime,
-    expires_at: OffsetDateTime,
-    state: RequestState,
-}
-
-struct Grant {
-    hash: String,
-    purpose: GrantPurpose,
-    expires_at: OffsetDateTime,
-}
-
-#[derive(Default)]
-struct Inner {
-    requests: Vec<GrantRequest>,
-    grants: Vec<Grant>,
+    /// As stored in `admin_grants.purpose`.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::HostRename => "host-rename",
+            Self::Backup => "backup",
+            Self::Github => "github",
+        }
+    }
 }
 
 /// A pending request as the approval page shows it.
@@ -192,126 +170,129 @@ pub enum GrantPoll {
     Grant(String),
 }
 
-/// Owner grants for `axl move`: requested by the CLI, approved in the UI, held in memory.
-#[derive(Default)]
+/// Owner grants for `axl move`: requested by the CLI, approved in the UI, kept in the
+/// store (`admin_grants`, hashes only) so every replica sees the same requests and grants.
 pub struct AdminGrants {
-    inner: Mutex<Inner>,
+    store: Arc<dyn Store>,
 }
 
 impl AdminGrants {
-    fn lock(&self, now: OffsetDateTime) -> MutexGuard<'_, Inner> {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.requests.retain(|r| r.expires_at > now - REQUEST_TTL);
-        g.grants.retain(|x| x.expires_at > now);
-        g
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self { store }
     }
 
     /// A new `axl move` request from `host`.
-    pub fn start(&self, host: &str, ip: Option<String>, now: OffsetDateTime) -> GrantStart {
-        self.start_for(GrantPurpose::Move, host, ip, now)
+    pub async fn start(
+        &self,
+        host: &str,
+        ip: Option<String>,
+        now: OffsetDateTime,
+    ) -> Result<GrantStart, StoreError> {
+        self.start_for(GrantPurpose::Move, host, ip, now).await
     }
 
     /// A new request from `host` for `purpose`.
-    pub fn start_for(
+    pub async fn start_for(
         &self,
         purpose: GrantPurpose,
         host: &str,
         ip: Option<String>,
         now: OffsetDateTime,
-    ) -> GrantStart {
-        let device_code = random_hex(32);
-        let mut g = self.lock(now);
-        let mut user_code = random_user_code();
-        while g.requests.iter().any(|r| r.user_code == user_code) {
-            user_code = random_user_code();
-        }
-        g.requests.push(GrantRequest {
+    ) -> Result<GrantStart, StoreError> {
+        let row = AdminGrantRow {
             id: Uuid::now_v7(),
-            purpose,
-            device_hash: sha256_hex(&device_code),
-            user_code: user_code.clone(),
+            purpose: purpose.as_str().to_string(),
             host: host.chars().take(64).collect(),
             ip,
             created_at: now,
             expires_at: now + REQUEST_TTL,
-            state: RequestState::Pending,
-        });
-        GrantStart {
-            device_code,
-            user_code,
-            expires_in: REQUEST_TTL.whole_seconds() as u64,
+        };
+        loop {
+            let device_code = random_hex(32);
+            let user_code = random_user_code();
+            match self
+                .store
+                .create_admin_grant(&row, &sha256_hex(&device_code), &sha256_hex(&user_code))
+                .await
+            {
+                Ok(()) => {
+                    return Ok(GrantStart {
+                        device_code,
+                        user_code,
+                        expires_in: REQUEST_TTL.whole_seconds() as u64,
+                    });
+                }
+                // A user code still held by another request: draw again.
+                Err(StoreError::Database(sqlx::Error::Database(d))) if d.is_unique_violation() => {}
+                Err(e) => return Err(e),
+            }
         }
     }
 
     /// The pending, unexpired request with this user code.
-    pub fn lookup(&self, user_code: &str, now: OffsetDateTime) -> Option<GrantCard> {
-        let code = normalise_user_code(user_code);
-        let g = self.lock(now);
-        g.requests
-            .iter()
-            .find(|r| r.user_code == code && r.state == RequestState::Pending && r.expires_at > now)
+    pub async fn lookup(
+        &self,
+        user_code: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<GrantCard>, StoreError> {
+        let hash = sha256_hex(&normalise_user_code(user_code));
+        Ok(self
+            .store
+            .pending_admin_grant(&hash, now)
+            .await?
             .map(|r| GrantCard {
                 id: r.id,
-                purpose: r.purpose,
-                host: r.host.clone(),
-                ip: r.ip.clone(),
+                purpose: GrantPurpose::parse(&r.purpose),
+                host: r.host,
+                ip: r.ip,
                 created_at: r.created_at,
                 expires_at: r.expires_at,
-            })
+            }))
     }
 
     /// Approves or denies a pending, unexpired request; `false` if it is neither.
-    pub fn decide(&self, id: Uuid, approve: bool, now: OffsetDateTime) -> bool {
-        let mut g = self.lock(now);
-        match g
-            .requests
-            .iter_mut()
-            .find(|r| r.id == id && r.state == RequestState::Pending && r.expires_at > now)
-        {
-            Some(r) => {
-                r.state = if approve {
-                    RequestState::Approved
-                } else {
-                    RequestState::Denied
-                };
-                true
-            }
-            None => false,
-        }
+    pub async fn decide(
+        &self,
+        id: Uuid,
+        approve: bool,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        self.store.decide_admin_grant(id, approve, now).await
     }
 
     /// The CLI's poll: once approved, the grant itself, exactly once.
-    pub fn poll(&self, device_code: &str, now: OffsetDateTime) -> GrantPoll {
-        let hash = sha256_hex(device_code);
-        let mut g = self.lock(now);
-        let Some(r) = g.requests.iter_mut().find(|r| r.device_hash == hash) else {
-            return GrantPoll::Expired;
-        };
-        match r.state {
-            RequestState::Pending if r.expires_at > now => GrantPoll::Pending,
-            RequestState::Pending | RequestState::Issued => GrantPoll::Expired,
-            RequestState::Denied => GrantPoll::Denied,
-            RequestState::Approved => {
-                r.state = RequestState::Issued;
-                let purpose = r.purpose;
-                let grant = format!("{GRANT_PREFIX}{}", random_hex(32));
-                g.grants.push(Grant {
-                    hash: sha256_hex(&grant),
-                    purpose,
-                    expires_at: now + GRANT_TTL,
-                });
-                GrantPoll::Grant(grant)
-            }
-        }
+    pub async fn poll(
+        &self,
+        device_code: &str,
+        now: OffsetDateTime,
+    ) -> Result<GrantPoll, StoreError> {
+        let grant = format!("{GRANT_PREFIX}{}", random_hex(32));
+        Ok(
+            match self
+                .store
+                .poll_admin_grant(
+                    &sha256_hex(device_code),
+                    &sha256_hex(&grant),
+                    now + GRANT_TTL,
+                    now,
+                )
+                .await?
+            {
+                AdminGrantPolled::Pending => GrantPoll::Pending,
+                AdminGrantPolled::Denied => GrantPoll::Denied,
+                AdminGrantPolled::Expired => GrantPoll::Expired,
+                AdminGrantPolled::Issued(_) => GrantPoll::Grant(grant),
+            },
+        )
     }
 
     /// Whether `presented` is a live `move` grant (the one that opens every owner route).
-    pub fn verify(&self, presented: &str, now: OffsetDateTime) -> bool {
-        self.verify_for(presented, now, &[GrantPurpose::Move])
+    pub async fn verify(&self, presented: &str, now: OffsetDateTime) -> bool {
+        self.verify_for(presented, now, &[GrantPurpose::Move]).await
     }
 
-    /// Whether `presented` is a live grant for one of `accept`.
-    pub fn verify_for(
+    /// Whether `presented` is a live grant for one of `accept`. A store error refuses it.
+    pub async fn verify_for(
         &self,
         presented: &str,
         now: OffsetDateTime,
@@ -320,11 +301,18 @@ impl AdminGrants {
         if !presented.starts_with(GRANT_PREFIX) {
             return false;
         }
-        let hash = sha256_hex(presented);
-        self.lock(now)
-            .grants
-            .iter()
-            .any(|g| constant_time_eq(&g.hash, &hash) && accept.contains(&g.purpose))
+        match self
+            .store
+            .admin_grant_purpose(&sha256_hex(presented), now)
+            .await
+        {
+            Ok(Some(p)) => accept.contains(&GrantPurpose::parse(&p)),
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("axl: owner grant check failed: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -438,9 +426,10 @@ async fn owner_gate(
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, t)| t.trim().to_string());
-    let grant_ok = bearer
-        .as_deref()
-        .is_some_and(|t| state.admin_grants.verify_for(t, now, accept));
+    let grant_ok = match bearer.as_deref() {
+        Some(t) if !secret_ok => state.admin_grants.verify_for(t, now, accept).await,
+        _ => false,
+    };
     if !(secret_ok || grant_ok) {
         let wrong_kind = bearer.is_some_and(|t| !t.starts_with(GRANT_PREFIX));
         return if wrong_kind {
@@ -680,12 +669,19 @@ async fn grant_start(
             return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
         }
     };
-    let start = state.admin_grants.start_for(
-        GrantPurpose::parse(&req.purpose),
-        &req.host,
-        Some(ip.to_string()),
-        state.clock.now(),
-    );
+    let start = match state
+        .admin_grants
+        .start_for(
+            GrantPurpose::parse(&req.purpose),
+            &req.host,
+            Some(ip.to_string()),
+            state.clock.now(),
+        )
+        .await
+    {
+        Ok(start) => start,
+        Err(e) => return ApiError::internal(e).into_response(),
+    };
     Json(json!({
         "device_code": start.device_code,
         "user_code": start.user_code,
@@ -720,13 +716,18 @@ async fn grant_poll(
     {
         return super::rate_limited(retry_after);
     }
-    match state.admin_grants.poll(&req.device_code, state.clock.now()) {
-        GrantPoll::Grant(grant) => Json(json!({ "grant": grant })).into_response(),
-        GrantPoll::Pending => {
+    match state
+        .admin_grants
+        .poll(&req.device_code, state.clock.now())
+        .await
+    {
+        Err(e) => ApiError::internal(e).into_response(),
+        Ok(GrantPoll::Grant(grant)) => Json(json!({ "grant": grant })).into_response(),
+        Ok(GrantPoll::Pending) => {
             ApiError::new(StatusCode::BAD_REQUEST, "authorization_pending").into_response()
         }
-        GrantPoll::Denied => ApiError::new(StatusCode::BAD_REQUEST, "denied").into_response(),
-        GrantPoll::Expired => ApiError::new(StatusCode::BAD_REQUEST, "expired").into_response(),
+        Ok(GrantPoll::Denied) => ApiError::new(StatusCode::BAD_REQUEST, "denied").into_response(),
+        Ok(GrantPoll::Expired) => ApiError::new(StatusCode::BAD_REQUEST, "expired").into_response(),
     }
 }
 
