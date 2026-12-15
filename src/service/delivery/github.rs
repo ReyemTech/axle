@@ -197,7 +197,7 @@ impl DeliveryService {
         &self,
         task: &Task,
         child_number: i64,
-        branches: &[&str],
+        branches: &[(&str, &str)],
         parent_number: i64,
         parent_ref: &str,
         old_parent_tip: &str,
@@ -206,31 +206,29 @@ impl DeliveryService {
         use crate::delivery::engine::restack::shell_word;
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
-        let Some((child_ref, between)) = branches.split_last() else {
+        let Some(((child_ref, _), between)) = branches.split_last() else {
             return Ok(());
         };
-        // Each branch is rebased onto the (already rebased) one below it, from that base's
-        // old tip; the first onto the new parent from the parent's old tip. `git switch`
-        // creates a local branch from `origin` when the clone has none yet, and the
-        // fast-forward brings a stale local branch up to the fetched tip (it stops on a
-        // diverged one), so the push never drops commits only `origin` had.
+        // Each branch is rebased onto the (already rebased and pushed) one below it, from
+        // that base's old head; the first onto the new parent from the parent's old tip. Each
+        // is pushed before the next one starts, so a conflict higher up never holds back a
+        // branch below it that others wait on. `git switch` creates a local branch from
+        // `origin` when the clone has none yet, and the fast-forward brings a stale local
+        // branch up to the fetched tip (it stops on a diverged one), so a push never drops
+        // commits only `origin` had.
         let mut steps = vec!["git fetch origin".to_string()];
         let mut base = (format!("origin/{parent_ref}"), old_tip.clone());
-        for branch in branches {
+        for (branch, head) in branches {
             steps.push(format!(
-                "git switch {b} && git merge --ff-only {} && git rebase --onto {} {}",
+                "git switch {b} && git merge --ff-only {} && git rebase --onto {} {} && \
+                 git push --force-with-lease origin {b}",
                 shell_word(&format!("origin/{branch}")),
                 shell_word(&base.0),
                 shell_word(&base.1),
                 b = shell_word(branch),
             ));
-            base = (branch.to_string(), format!("origin/{branch}"));
+            base = (branch.to_string(), cap_chars(head, 64));
         }
-        let pushed: Vec<String> = branches.iter().map(|b| shell_word(b)).collect();
-        steps.push(format!(
-            "git push --force-with-lease origin {}",
-            pushed.join(" ")
-        ));
         let command = defuse(&format!("`{}`", steps.join(" && ")));
         let parent_label = defuse(&shell_word(parent_ref));
         let child_label = defuse(&shell_word(child_ref));
@@ -239,7 +237,7 @@ impl DeliveryService {
         } else {
             let labels: Vec<String> = between
                 .iter()
-                .map(|b| format!("`{}`", defuse(&shell_word(b))))
+                .map(|(b, _)| format!("`{}`", defuse(&shell_word(b))))
                 .collect();
             format!(
                 " The PRs on {} between yours and the parent have no owner, so this command \

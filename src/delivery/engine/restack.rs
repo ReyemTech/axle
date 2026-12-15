@@ -29,6 +29,19 @@ pub fn stack_children<'a>(
         .collect()
 }
 
+/// Whether `row`'s task has an owner, or a PR stacked on it (within `depth` levels) has
+/// one: someone who can carry an ownerless branch when its parent is restacked.
+pub fn reaches_owner(rows: &[InFlight], row: &InFlight, depth: usize) -> bool {
+    row.task.owner_session_id.is_some()
+        || row.task.owner_agent_id.is_some()
+        || (depth > 0
+            && row.pr.head_ref.as_deref().is_some_and(|head_ref| {
+                stack_children(rows, row, head_ref)
+                    .into_iter()
+                    .any(|c| reaches_owner(rows, c, depth - 1))
+            }))
+}
+
 /// The literal placeholders a restack command may carry instead of a branch name, left
 /// unquoted; anything else in angle brackets is a real (if odd) branch name and is quoted.
 const PLACEHOLDERS: [&str; 2] = ["<your-branch>", "<child-branch>"];

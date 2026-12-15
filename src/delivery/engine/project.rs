@@ -361,8 +361,9 @@ impl Projector {
             return Ok(true);
         }
         let mut complete = true;
-        // Each child with the ownerless branches below it, between it and the parent.
-        let mut work: Vec<(&InFlight, Vec<String>)> =
+        // Each child with the ownerless branches (and their heads) below it, between it and
+        // the parent.
+        let mut work: Vec<(&InFlight, Vec<(String, String)>)> =
             children.into_iter().map(|c| (c, Vec::new())).collect();
         let mut seen = std::collections::HashSet::new();
         while let Some((child, mut branches)) = work.pop() {
@@ -374,16 +375,19 @@ impl Projector {
             if !seen.insert(child.pr.url.as_str()) {
                 continue;
             }
-            branches.push(child_ref.to_string());
-            // Nobody would push an ownerless branch: exactly one PR above it (the lowest
-            // number) carries it, so no two owners rewrite it; the others are told once it is
-            // pushed. An ownerless branch with nothing above it keeps its note in its own
-            // thread, for whoever claims the task.
+            branches.push((
+                child_ref.to_string(),
+                child.pr.head_sha.clone().unwrap_or_default(),
+            ));
+            // Nobody would push an ownerless branch: exactly one PR above it carries it (the
+            // lowest number among those that reach an owner), so no two owners rewrite it; the
+            // others are told once it is pushed. An ownerless branch with nothing above it
+            // keeps its note in its own thread, for whoever claims the task.
             if child.task.owner_session_id.is_none()
                 && child.task.owner_agent_id.is_none()
                 && let Some(next) = restack::stack_children(rows, child, child_ref)
                     .into_iter()
-                    .min_by_key(|c| c.pr.number)
+                    .min_by_key(|c| (!restack::reaches_owner(rows, c, 16), c.pr.number))
             {
                 work.push((next, branches));
                 continue;
@@ -398,7 +402,10 @@ impl Projector {
             {
                 continue;
             }
-            let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
+            let branches: Vec<(&str, &str)> = branches
+                .iter()
+                .map(|(b, sha)| (b.as_str(), sha.as_str()))
+                .collect();
             self.delivery
                 .notify_restack(
                     &child.task,

@@ -1312,9 +1312,10 @@ child's branch (`git switch <branch> && git merge --ff-only origin/<branch> && g
 conflict in a branch above cannot stop the push. A PR stacked higher up is told once the PR
 below it is pushed again (that push is a rewrite too), so the stack restacks bottom up and no
 owner force-pushes a branch that belongs to another task. The exception is a child whose task
-nobody holds: nobody would push it, so the lowest-numbered PR stacked on it is told instead,
-with a command that restacks and pushes the ownerless branch below its own too (any other PR
-on that branch is told once it moves). An ownerless child with nothing stacked on it keeps
+nobody holds: nobody would push it, so one PR stacked on it is told instead (the
+lowest-numbered one whose task, or a task stacked above it, has an owner), with a command that
+restacks and pushes the ownerless branch first, then its own (any other PR on that branch is
+told once it moves). An ownerless child with nothing stacked on it keeps
 its note in its own thread, for whoever claims the task.
 
 After a parent merges, GitHub may already have changed an open child's base. If it has not,

@@ -847,14 +847,23 @@ store_matrix!(
 store_matrix!(
     force_pushed_parent_passes_an_ownerless_child_up,
     |store| async move {
-        // 9 ← 12 (a task nobody holds) ← 15 (task `grand`): nobody would push 12, so 15's
-        // owner is told at once and restacks 12 with its own branch.
+        // 9 ← 12 (a task nobody holds) ← 15 (task `grand`), and 13 (nobody holds it either)
+        // also on 12: nobody would push 12, so 15's owner is told at once and restacks 12
+        // with its own branch; 13 has the lower number but reaches no owner.
         let f = fx(store).await;
         let middle = f.ownerless_task().await;
         f.delivery
             .link_pr(Caller::Human, middle, "https://github.com/acme/web/pull/12")
             .await
             .unwrap();
+        let side = f.ownerless_task().await;
+        f.delivery
+            .link_pr(Caller::Human, side, "https://github.com/acme/web/pull/13")
+            .await
+            .unwrap();
+        let mut leaf = snap(13, "ssss1111");
+        leaf.change.source_branch = "feat/side".into();
+        leaf.change.target_branch = "feat/child".into();
         let grand = f.unlinked_task("grand").await;
         f.delivery
             .link_pr(Caller::Human, grand, "https://github.com/acme/web/pull/15")
@@ -869,25 +878,27 @@ store_matrix!(
         let mut top = snap(15, "gggg1111");
         top.change.source_branch = "feat/grand".into();
         top.change.target_branch = "feat/child".into();
-        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone()];
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone(), leaf.clone()];
         let obs = f.observer(forge.clone(), EngineHandle::new());
         f.drain(&obs).await;
         parent.change.head_sha = "pppp2222".into();
-        *forge.open.lock().unwrap() = vec![parent, kid, top];
+        *forge.open.lock().unwrap() = vec![parent, kid, top, leaf];
         *forge.contains.lock().unwrap() = Some(false);
         f.next_drain(&obs).await;
         f.next_drain(&obs).await;
         assert!(f.notes_titled(middle, "Restack").await.is_empty());
+        assert!(f.notes_titled(side, "Restack").await.is_empty());
         let notes = f
             .notes_titled(grand, "Restack PR #15 after parent PR #9")
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`git fetch origin && git switch feat/child && git merge --ff-only origin/feat/child && git rebase --onto \
-                 origin/feat/parent pppp1111 && git switch feat/grand && git merge --ff-only origin/feat/grand && git rebase --onto \
-                 feat/child origin/feat/child && git push --force-with-lease origin \
-                 feat/child feat/grand`"
+                "`git fetch origin && git switch feat/child && git merge --ff-only \
+                 origin/feat/child && git rebase --onto origin/feat/parent pppp1111 && git push \
+                 --force-with-lease origin feat/child && git switch feat/grand && git merge \
+                 --ff-only origin/feat/grand && git rebase --onto feat/child kkkk1111 && git \
+                 push --force-with-lease origin feat/grand`"
             ),
             "{}",
             notes[0]
