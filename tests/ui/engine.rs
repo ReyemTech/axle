@@ -790,8 +790,6 @@ async fn health_shows_queue_repos_failures_and_budget() {
                 not_before: NOW + time::Duration::minutes(12),
                 error_class: "missing_permission",
                 error: "<b>pull_requests=read</b> missing",
-                origin: axle::store::WorkOrigin::Reconcile,
-                origin_detail: None,
             },
             NOW,
         )

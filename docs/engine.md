@@ -30,8 +30,10 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   (Recheck now, a merge or auto-merge change from the UI), **rule** (a read the rules ask for,
   such as a task change or a re-read of an unlinked PR), **webhook** (with the event and
   delivery id), then **reconcile**. A queued item keeps the highest priority asked for; a
-  lower one never lowers it. What is queued while an item runs is the run after it; a run
-  that fails retries at the higher of its own priority and that.
+  lower one never lowers it. What is queued while an item runs is the run after it (a lease
+  that runs out is taken over at the running attempt's priority); a run that fails retries
+  at its own priority, or as what was queued meanwhile when that is higher, on that one's
+  schedule.
   Unlinking a PR nudges the task's remaining current PR so its delivery state is refreshed.
 - **Snapshot.** What it read is stored as one forge-neutral snapshot per PR
   (`pr_snapshots`): state, head, CI, reviews, threads, files and, for merged PRs waiting on

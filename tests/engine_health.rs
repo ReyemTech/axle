@@ -272,8 +272,6 @@ store_matrix!(
                         not_before: T0 + Duration::minutes(12),
                         error_class: "missing_permission",
                         error: "the credential lacks a permission",
-                        origin: axle::store::WorkOrigin::Reconcile,
-                        origin_detail: None,
                     },
                     T0 - Duration::minutes(9),
                 )

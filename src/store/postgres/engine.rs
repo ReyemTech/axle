@@ -72,9 +72,9 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
         // a nudge lowers it; a leased row only records that it must run again. A queued row
-        // keeps the highest priority (and its origin) asked for. A leased row holds what was
-        // queued since its claim (the run after this one), from the first such enqueue on;
-        // a failed attempt then takes the higher of that and its own back (`WorkEnd::Retry`).
+        // keeps the highest priority (and its origin) asked for. A leased row keeps the
+        // running attempt's (a lease that runs out is claimed again at it) and gathers the
+        // highest asked for since the claim in `next_*`, which the finish applies.
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
                  (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,
@@ -83,16 +83,28 @@ impl PostgresStore {
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
-                 priority = CASE WHEN engine_work.state = 'leased' AND NOT engine_work.requeue
-                                 THEN excluded.priority
+                 priority = CASE WHEN engine_work.state = 'leased' THEN engine_work.priority
                                  ELSE GREATEST(engine_work.priority, excluded.priority) END,
-                 origin = CASE WHEN (engine_work.state = 'leased' AND NOT engine_work.requeue)
-                                    OR excluded.priority >= engine_work.priority
+                 origin = CASE WHEN engine_work.state = 'queued'
+                                    AND excluded.priority >= engine_work.priority
                                THEN excluded.origin ELSE engine_work.origin END,
-                 origin_detail = CASE WHEN (engine_work.state = 'leased' AND NOT engine_work.requeue)
-                                           OR excluded.priority >= engine_work.priority
+                 origin_detail = CASE WHEN engine_work.state = 'queued'
+                                           AND excluded.priority >= engine_work.priority
                                       THEN excluded.origin_detail
                                       ELSE engine_work.origin_detail END,
+                 next_priority = CASE WHEN engine_work.state = 'leased'
+                                      THEN GREATEST(COALESCE(engine_work.next_priority, -1),
+                                                excluded.priority)
+                                      ELSE engine_work.next_priority END,
+                 next_origin = CASE WHEN engine_work.state = 'leased'
+                                         AND excluded.priority
+                                             >= COALESCE(engine_work.next_priority, -1)
+                                    THEN excluded.origin ELSE engine_work.next_origin END,
+                 next_origin_detail = CASE WHEN engine_work.state = 'leased'
+                                                AND excluded.priority
+                                                    >= COALESCE(engine_work.next_priority, -1)
+                                           THEN excluded.origin_detail
+                                           ELSE engine_work.next_origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'
                                    THEN LEAST(engine_work.not_before, excluded.not_before)
                                    ELSE engine_work.not_before END,
@@ -193,7 +205,14 @@ impl PostgresStore {
                         "UPDATE engine_work
                             SET state = 'queued', requeue = false, attempts = 0,
                                 last_error = NULL, last_error_class = NULL,
-                                lease_token = NULL, lease_until = NULL, updated_at = $3
+                                lease_token = NULL, lease_until = NULL, updated_at = $3,
+                                priority = COALESCE(next_priority, priority),
+                                origin = COALESCE(next_origin, origin),
+                                origin_detail = CASE WHEN next_origin IS NULL
+                                                     THEN origin_detail
+                                                     ELSE next_origin_detail END,
+                                next_priority = NULL, next_origin = NULL,
+                                next_origin_detail = NULL
                           WHERE id = $1 AND state = 'leased' AND lease_token = $2",
                     )
                     .bind(id)
@@ -217,17 +236,21 @@ impl PostgresStore {
                 not_before,
                 error_class,
                 error,
-                origin,
-                origin_detail,
             } => sqlx::query(
+                // Work queued meanwhile at a higher priority than the failed attempt's takes
+                // its place and keeps its own schedule (a nudge's: now).
                 "UPDATE engine_work
                     SET state = 'queued', requeue = false, attempts = attempts + 1,
-                        not_before = $3, last_error_class = $4, last_error = $5,
+                        not_before = CASE WHEN COALESCE(next_priority, -1) > priority
+                                          THEN LEAST(not_before, $3) ELSE $3 END,
+                        last_error_class = $4, last_error = $5,
                         lease_token = NULL, lease_until = NULL, updated_at = $6,
-                        priority = CASE WHEN requeue THEN GREATEST(priority, $7) ELSE $7 END,
-                        origin = CASE WHEN requeue AND priority > $7 THEN origin ELSE $8 END,
-                        origin_detail = CASE WHEN requeue AND priority > $7 THEN origin_detail
-                                             ELSE $9 END
+                        priority = GREATEST(priority, COALESCE(next_priority, -1)),
+                        origin = CASE WHEN COALESCE(next_priority, -1) > priority
+                                      THEN next_origin ELSE origin END,
+                        origin_detail = CASE WHEN COALESCE(next_priority, -1) > priority
+                                             THEN next_origin_detail ELSE origin_detail END,
+                        next_priority = NULL, next_origin = NULL, next_origin_detail = NULL
                   WHERE id = $1 AND state = 'leased' AND lease_token = $2",
             )
             .bind(id)
@@ -236,9 +259,6 @@ impl PostgresStore {
             .bind(error_class)
             .bind(error)
             .bind(now)
-            .bind(int4(origin.priority()))
-            .bind(origin.as_str())
-            .bind(origin_detail)
             .execute(&mut *tx)
             .await?
             .rows_affected(),

@@ -1156,8 +1156,6 @@ impl Observer {
                 not_before: *not_before,
                 error_class: class,
                 error: message,
-                origin: work.origin,
-                origin_detail: work.origin_detail.as_deref(),
             },
         };
         let log = NewEngineObservation {

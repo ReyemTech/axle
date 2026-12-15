@@ -139,8 +139,6 @@ store_matrix!(
                         not_before: backoff,
                         error_class: "rate_limited",
                         error: "slow down",
-                        origin: axle::store::WorkOrigin::Reconcile,
-                        origin_detail: None,
                     },
                     T0,
                 )
@@ -216,8 +214,6 @@ store_matrix!(
                         not_before: retry_at,
                         error_class: "missing_permission",
                         error: "pull_requests=read",
-                        origin: axle::store::WorkOrigin::Reconcile,
-                        origin_detail: None,
                     },
                     T0,
                 )
@@ -629,8 +625,6 @@ store_matrix!(next_due_is_the_earliest_claimable, |store: Arc<
                     not_before: retry_at,
                     error_class: "transient",
                     error: "x",
-                    origin: axle::store::WorkOrigin::Reconcile,
-                    origin_detail: None,
                 },
                 sooner,
             )
@@ -1913,54 +1907,49 @@ store_matrix!(enqueue_keeps_the_highest_priority, |store: Arc<
     );
     let w = enqueue_from(&store, &k, WorkOrigin::Rule, None, T0).await;
     assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
-    // While leased, the row holds what was queued since the claim: a successful run is
-    // followed by that (a reconcile, at its own priority) ...
+    // While leased, the row keeps the running attempt's priority (a lease that runs out is
+    // claimed again at it); what is queued meanwhile is the run after it, at its own.
     let claimed = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
     assert_eq!(claimed.origin, WorkOrigin::Manual);
     let w = enqueue_from(&store, &k, WorkOrigin::Reconcile, None, T0).await;
-    assert_eq!((w.priority, w.origin), (0, WorkOrigin::Reconcile));
+    assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
+    let expired = T0 + LEASE + Duration::seconds(1);
+    let reclaimed = store
+        .claim_engine_work(expired, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reclaimed.priority, reclaimed.origin),
+        (30, WorkOrigin::Manual)
+    );
     store
-        .finish_engine_work(claimed.id, claimed.lease_token.unwrap(), WorkEnd::Done, T0)
+        .finish_engine_work(
+            reclaimed.id,
+            reclaimed.lease_token.unwrap(),
+            WorkEnd::Done,
+            expired,
+        )
         .await
         .unwrap();
     let next = store.engine_work(&k).await.unwrap().unwrap();
     assert_eq!((next.priority, next.origin), (0, WorkOrigin::Reconcile));
-    // ... and a failed one retries at the higher of its own and what was queued.
-    let w = enqueue_from(&store, &k, WorkOrigin::Manual, None, T0).await;
-    assert_eq!(w.priority, 30);
-    let claimed = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
-    enqueue_from(&store, &k, WorkOrigin::Reconcile, None, T0).await;
-    enqueue_from(&store, &k, WorkOrigin::Webhook, Some("push"), T0).await;
-    let retry = |c: &EngineWork| WorkEnd::Retry {
-        not_before: T0,
-        error_class: "transient",
-        error: "HTTP 502",
-        origin: c.origin,
-        origin_detail: None,
+    // A failed attempt retries at its own priority, or as what was queued meanwhile when
+    // that is higher, on that one's schedule (a nudge's: now).
+    let retry = WorkEnd::Retry {
+        not_before: T0 + Duration::hours(1),
+        error_class: "budget_capped",
+        error: "capped",
     };
-    store
-        .finish_engine_work(
-            claimed.id,
-            claimed.lease_token.unwrap(),
-            retry(&claimed),
-            T0,
-        )
+    let c = store
+        .claim_engine_work(expired, LEASE)
         .await
+        .unwrap()
         .unwrap();
-    let again = store.engine_work(&k).await.unwrap().unwrap();
-    assert_eq!(
-        (again.state, again.priority, again.origin),
-        (WorkState::Queued, 30, WorkOrigin::Manual)
-    );
-    // A failed reconcile with a webhook queued meanwhile retries as the webhook.
-    let c = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
-    let low = EngineWork {
-        origin: WorkOrigin::Reconcile,
-        ..c.clone()
-    };
-    enqueue_from(&store, &k, WorkOrigin::Webhook, Some("push d3"), T0).await;
+    assert_eq!(c.origin, WorkOrigin::Reconcile);
+    enqueue_from(&store, &k, WorkOrigin::Webhook, Some("push d3"), expired).await;
     store
-        .finish_engine_work(c.id, c.lease_token.unwrap(), retry(&low), T0)
+        .finish_engine_work(c.id, c.lease_token.unwrap(), retry, expired)
         .await
         .unwrap();
     let w = store.engine_work(&k).await.unwrap().unwrap();
@@ -1968,6 +1957,20 @@ store_matrix!(enqueue_keeps_the_highest_priority, |store: Arc<
         (w.priority, w.origin, w.origin_detail.as_deref()),
         (10, WorkOrigin::Webhook, Some("push d3"))
     );
+    assert!(w.not_before <= expired, "runs now, not at the reset");
+    let c = store
+        .claim_engine_work(expired, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    enqueue_from(&store, &k, WorkOrigin::Reconcile, None, expired).await;
+    store
+        .finish_engine_work(c.id, c.lease_token.unwrap(), retry, expired)
+        .await
+        .unwrap();
+    let w = store.engine_work(&k).await.unwrap().unwrap();
+    assert_eq!((w.priority, w.origin), (10, WorkOrigin::Webhook));
+    assert_eq!(w.not_before, T0 + Duration::hours(1));
 });
 
 store_matrix!(
