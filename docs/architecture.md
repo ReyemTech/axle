@@ -555,8 +555,8 @@ longer hold the server to one replica:
   transaction on a dedicated lock pool of 4 connections per replica
   (`postgres::locks::LOCK_POOL_SIZE`, outside `AXL_DB_POOL_SIZE`, so lock holders and
   waiters never starve the queries they serialise). Dropping the guard rolls the
-  transaction back, so a cancelled request leaks no lock; a wait gives up after 30 seconds
-  (`lock_timeout`) and a holder idle for 5 minutes is ended by the server. The in-process
+  transaction back, so a cancelled request leaks no lock, and a replica that dies loses its
+  locks with its session; a wait gives up after 30 seconds (`lock_timeout`). The in-process
   locks stay in front, so within a replica only one caller per project or task waits on the
   database. On SQLite (one process) the cluster guard holds nothing. A busy session's steer
   is reserved in the database (`sessions.steer_until`, `Store::reserve_session_steer`), so
