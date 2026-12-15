@@ -134,8 +134,10 @@ mcp_request() {
   if [[ "$person" == target ]]; then
     args[${#args[@]}-1]="X-Axl-Session: $TARGET_SESSION"
   fi
+  args+=(-H "MCP-Protocol-Version: $protocol")
+  # A stateless server (0.2.x and later) hands out no session id.
   if [[ -n "$session" ]]; then
-    args+=(-H "Mcp-Session-Id: $session" -H "MCP-Protocol-Version: $protocol")
+    args+=(-H "Mcp-Session-Id: $session")
   fi
   args+=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data "$payload")
   curl "${args[@]}"
@@ -160,7 +162,6 @@ mcp_init() {
   jq -e '.result.protocolVersion == "2025-06-18"' <<<"$response" >/dev/null \
     || die "MCP initialize failed for $person: $response"
   session_id=$(awk 'tolower($1)=="mcp-session-id:" {gsub("\r", "", $2); print $2}' "$headers" | tail -n 1)
-  [[ -n "$session_id" ]] || die "MCP initialize returned no session id for $person"
   if [[ "$person" == main ]]; then MAIN_MCP_SESSION=$session_id; else TARGET_MCP_SESSION=$session_id; fi
   mcp_request "$person" '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 }

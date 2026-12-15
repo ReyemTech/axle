@@ -380,14 +380,15 @@ store_matrix!(
         assert_eq!(me["host"], "unknown");
         assert_eq!(me["harness"], "unknown");
         assert_eq!(me["project"], Value::Null);
-        // The session is derived from the Mcp-Session-Id, so it is stable across calls.
+        // `/mcp` is stateless (no Mcp-Session-Id): the session is derived from the token
+        // and the identity headers, so it is stable across calls...
         let again = ok(&client, "whoami", json!({})).await;
         assert_eq!(me["session"], again["session"]);
-        // ...and each connection is its own session of the same agent.
+        // ...and across connections: without `X-Axl-Session`, one session per agent and token.
         let other = server.connect(&[]).await;
         let other_me = ok(&other, "whoami", json!({})).await;
         assert_eq!(other_me["agent"], me["agent"]);
-        assert_ne!(other_me["session"], me["session"]);
+        assert_eq!(other_me["session"], me["session"]);
         // Without a home project, a project must be named explicitly.
         let (is_error, text) =
             call(&client, "task_create", json!({"title": "t", "body": "b"})).await;

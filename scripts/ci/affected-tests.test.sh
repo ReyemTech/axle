@@ -99,7 +99,7 @@ check "bridge" "filter=($UNIT | binary(bridge*) | binary(adapter*) | binary(driv
 check "hook" "filter=($UNIT | binary(hook*)) - ($NOPG)" "tests=hook hook_hermes hook_rewake hook_upgrade" -- \
   src/hook/claude.rs
 check "install" "filter=($UNIT | binary(install_*) | binary(hook)) - ($NOPG)" -- src/install/codex.rs
-check "mcp" "filter=($UNIT | binary(mcp_*)) - ($NOPG)" "tests=mcp_annotations mcp_tools" 'shards=[1]' -- \
+check "mcp" "filter=($UNIT | binary(mcp_*)) - ($NOPG)" "tests=mcp_annotations mcp_stateless mcp_tools" 'shards=[1]' -- \
   src/mcp/tools.rs
 check "http area" "filter=($UNIT | binary(http_*)) - ($NOPG)" -- src/http/ui_auth.rs
 check "embed" "tests=engine_extend server_builder" -- src/embed/builder.rs

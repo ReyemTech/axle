@@ -22,7 +22,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ServerHandler, tool_handler};
 use serde_json::{Value, json};
@@ -47,7 +47,8 @@ pub const PROJECT_HEADER: &str = "x-axl-project";
 /// The bridge's hash of the session's folder (local projects and adopting a remote).
 pub const FOLDER_HEADER: &str = "x-axl-folder";
 pub const SESSION_HEADER: &str = "x-axl-session";
-/// Set by the Streamable HTTP transport once the client has initialised a session.
+/// A transport session id. `/mcp` is stateless and never issues one; a client that still
+/// sends one (from an older, stateful server) keeps the session it derived.
 pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
 /// Host / harness of a client that does not send `X-Axl-Host` / `X-Axl-Harness`.
 pub const UNKNOWN: &str = "unknown";
@@ -177,12 +178,20 @@ fn match_word(text: &str, mut pos: usize, word: &str) -> Option<usize> {
 
 /// The rmcp service mounted at `/mcp`. It stops (ending open streams) when the server's
 /// `Shutdown` fires.
-pub fn service(state: AppState) -> StreamableHttpService<AxleMcp, LocalSessionManager> {
+///
+/// Stateless: no MCP session is created or kept, for any protocol version. `initialize`
+/// is answered without an `Mcp-Session-Id`, every POST is served on its own from the
+/// request alone (bearer token and `X-Axl-*` headers), a `Mcp-Session-Id` a client still
+/// sends is ignored, and `GET` / `DELETE` answer 405. So any replica behind a load balancer
+/// can serve any request, and a restart never expires a client's session. Axle pushes
+/// nothing over `/mcp`: wakes and live events travel on `/v1/events`.
+pub fn service(state: AppState) -> StreamableHttpService<AxleMcp, NeverSessionManager> {
     // Every request already carries a verified bearer token, which a DNS-rebinding page
     // cannot supply, and in cluster mode the server sits behind an ingress with its own
     // host name: so `Host` is not restricted to loopback.
     let config = StreamableHttpServerConfig::default()
         .disable_allowed_hosts()
+        .with_legacy_session_mode(false)
         .with_max_request_body_bytes(BODY_LIMIT);
     let cancel = config.cancellation_token.clone();
     let shutdown = state.shutdown.clone();
@@ -192,7 +201,7 @@ pub fn service(state: AppState) -> StreamableHttpService<AxleMcp, LocalSessionMa
     });
     StreamableHttpService::new(
         move || Ok(AxleMcp::new(state.clone())),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(NeverSessionManager::default()),
         config,
     )
 }
@@ -339,9 +348,9 @@ impl AxleMcp {
 
 /// What the caller presents, from the `X-Axl-*` headers. Missing host / harness are
 /// `unknown`. The session is `X-Axl-Session` (a UUID, else a UUID v5 of its text); else a
-/// UUID v5 of the transport's `Mcp-Session-Id`; else, for clients with no session at all
-/// (stateless protocol versions), a UUID v5 of the token and the identity headers, so such a
-/// client keeps one session per agent and token.
+/// UUID v5 of the transport's `Mcp-Session-Id` (only a client of an older, stateful server
+/// sends one); else a UUID v5 of the token and the identity headers, so a client without
+/// `X-Axl-Session` keeps one session per agent and token.
 pub fn identity_input(headers: &HeaderMap, token: TokenId) -> IdentityInput {
     let project_key = header(headers, PROJECT_HEADER);
     let host = header(headers, HOST_HEADER).unwrap_or_else(|| UNKNOWN.to_string());
