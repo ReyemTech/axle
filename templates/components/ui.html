@@ -46,6 +46,13 @@
 <span class="chip quiet" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
 {%- endmacro %}
 
+{#- Where an engine row's data came from and why it ran (`store::Source`): the origin and each
+    read path as quiet text chips, the origin's detail (a webhook's event and delivery id)
+    beside them; rows from before sources were recorded say so. -#}
+{% macro source(s) -%}
+{% if let Some(s) = s %}<span class="engine-source"><span class="chip quiet" data-chip="source" title="Why it ran">{{ s.origin }}</span>{% if let Some(d) = s.detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}{% for r in s.reads %} <span class="chip quiet" data-chip="read-path" title="Read through">{{ r }}</span>{% endfor %}</span>{% else %}<span class="muted">not recorded</span>{% endif %}
+{%- endmacro %}
+
 {#- A task's short id (`axl-` and eight hex digits), mono and muted. -#}
 {% macro short_id(id) -%}
 <span class="short-id" title="Task id">{{ id }}</span>

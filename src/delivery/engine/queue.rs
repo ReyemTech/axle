@@ -11,7 +11,9 @@ use super::forge::ObserveError;
 use super::model::{ForgeKind, ForgeRepo};
 use crate::delivery::links::RepoRef;
 use crate::domain::ProjectId;
-use crate::store::{EngineWork, NewEngineWork, PrKey, REPO_WORK, Store, StoreResult, WorkReason};
+use crate::store::{
+    EngineWork, NewEngineWork, PrKey, REPO_WORK, Store, StoreResult, WorkOrigin, WorkReason,
+};
 
 /// How long a worker holds a claimed item.
 pub const WORK_LEASE: time::Duration = time::Duration::minutes(5);
@@ -136,6 +138,8 @@ pub async fn enqueue_reconcile(
             .enqueue_engine_work(&NewEngineWork {
                 key: &key,
                 reason: WorkReason::Reconcile,
+                origin: WorkOrigin::Reconcile,
+                origin_detail: None,
                 not_before: now,
                 now,
             })
@@ -144,10 +148,11 @@ pub async fn enqueue_reconcile(
     Ok(repos.len())
 }
 
-/// One `Nudge` repo item, `not_before = now`.
+/// One `Nudge` repo item from `origin`, `not_before = now`.
 pub async fn enqueue_nudge(
     store: &dyn Store,
     repo: &ForgeRepo,
+    origin: WorkOrigin,
     now: OffsetDateTime,
 ) -> StoreResult<EngineWork> {
     let key = repo.key(REPO_WORK);
@@ -155,6 +160,8 @@ pub async fn enqueue_nudge(
         .enqueue_engine_work(&NewEngineWork {
             key: &key,
             reason: WorkReason::Nudge,
+            origin,
+            origin_detail: None,
             not_before: now,
             now,
         })

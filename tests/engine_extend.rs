@@ -472,7 +472,9 @@ async fn observe(state: &AppState, extensions: ObserverExtensions) -> (usize, us
         host: "github.com".into(),
         path: "acme/web".into(),
     };
-    enqueue_nudge(&*state.store, &repo, T0).await.unwrap();
+    enqueue_nudge(&*state.store, &repo, axle::store::WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     obs.drain(2, time::Duration::minutes(10)).await
 }
 

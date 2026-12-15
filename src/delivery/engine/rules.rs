@@ -746,8 +746,14 @@ impl RulePass {
             None => {
                 let answer = match &self.forge {
                     None => Err("not re-read (no forge read here)".to_string()),
-                    Some(forge) => match forge.observe_one(&s.repo, s.change.number, None).await {
-                        Ok(Some(mut fresh)) => {
+                    Some(forge) => match super::source::run(
+                        crate::store::WorkOrigin::Rule,
+                        Some("re-read of an unlinked PR".into()),
+                        forge.observe_one(&s.repo, s.change.number, None),
+                    )
+                    .await
+                    {
+                        (Ok(Some(mut fresh)), source) => {
                             // A single read has no stack view, and the stored one may be out
                             // of date: membership stays unknown until a repository pass reads
                             // the stacks.
@@ -755,15 +761,15 @@ impl RulePass {
                             if fresh.change.state == CrState::Open {
                                 Ok(fresh)
                             } else {
-                                self.store_reread(&fresh).await;
+                                self.store_reread(&fresh, &source).await;
                                 Err(format!("re-read, it is {}", fresh.change.state.as_str()))
                             }
                         }
-                        Ok(None) => Err("re-read, the forge shows no such PR".to_string()),
-                        Err(e @ ObserveError::BudgetCapped { .. }) => {
+                        (Ok(None), _) => Err("re-read, the forge shows no such PR".to_string()),
+                        (Err(e @ ObserveError::BudgetCapped { .. }), _) => {
                             Err(format!("not re-read: {e}"))
                         }
-                        Err(e) => Err(format!("not re-read: {}", e.class())),
+                        (Err(e), _) => Err(format!("not re-read: {}", e.class())),
                     },
                 };
                 self.rereads.lock().unwrap().insert(key, answer.clone());
@@ -781,9 +787,12 @@ impl RulePass {
     /// Stores a merged or closed PR read again by `confirm_open` as the observer would (its
     /// merge recorded first), so later passes no longer list it as open. A failure is
     /// logged: the answer still holds.
-    async fn store_reread(&self, s: &PrSnapshot) {
+    async fn store_reread(&self, s: &PrSnapshot, source: &crate::store::Source) {
         let key = s.key();
-        let json = s.to_json();
+        let mut json = s.to_json();
+        if let Some(o) = json.as_object_mut() {
+            o.insert("source".into(), source.to_json());
+        }
         let write = async {
             super::merges::record(&*self.store, s).await?;
             self.store
@@ -1706,6 +1715,10 @@ impl RulePass {
         let Some(stored) = self.store.pr_snapshot(&key).await? else {
             return Ok(());
         };
+        let source = stored
+            .snapshot
+            .get("source")
+            .and_then(crate::store::Source::from_json);
         let snap = match PrSnapshot::from_stored(&stored) {
             Ok(s) => s,
             Err(e) => {
@@ -2038,6 +2051,7 @@ impl RulePass {
                     credential: credential.as_deref(),
                     decisions: &decisions,
                     snapshot_taken_at: Some(snap.taken_at),
+                    source: source.as_ref(),
                 },
                 self.live.then_some(&live),
                 now,

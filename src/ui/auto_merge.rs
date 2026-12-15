@@ -636,7 +636,10 @@ pub async fn pause(
         && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
     {
         let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-        state.bus.nudge_engine(&host, &repo).await?;
+        state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await?;
     }
     Ok(Redirect::to(&format!("/ui/tasks/{id}#auto-merge")).into_response())
 }
@@ -698,6 +701,7 @@ mod tests {
             last_seen_at: at,
             seen_count: 1,
             finished_at: None,
+            source: None,
         }
     }
 

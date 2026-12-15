@@ -93,6 +93,9 @@ pub struct PrDecisions<'a> {
     /// row's detail as `snapshot_taken_at` (not a custom action's, whose detail is the
     /// embedder's), so a decision shows what it saw.
     pub snapshot_taken_at: Option<OffsetDateTime>,
+    /// Where that snapshot's data came from (`None`: not recorded on it); recorded on each
+    /// row.
+    pub source: Option<&'a crate::store::Source>,
 }
 
 /// `detail` with the snapshot's time (`PrDecisions::snapshot_taken_at`) added, when known
@@ -291,6 +294,7 @@ impl Executor {
                             error_class: None,
                             credential: d.credential,
                             detail: &detail,
+                            source: d.source,
                             now,
                         })
                         .await
@@ -331,6 +335,7 @@ impl Executor {
                             error_class: None,
                             credential: d.credential,
                             detail: &detail,
+                            source: d.source,
                             now,
                         })
                         .await
@@ -431,6 +436,7 @@ impl Executor {
                             error_class: class.as_deref(),
                             credential: d.credential,
                             detail: &detail,
+                            source: d.source,
                             now,
                         })
                         .await

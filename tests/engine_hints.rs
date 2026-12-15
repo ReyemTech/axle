@@ -105,7 +105,7 @@ impl Fx {
     }
 
     async fn run(&self, hints: &[WebhookHint]) -> HintReport {
-        enqueue_hints(&*self.store, &web(), hints, T0)
+        enqueue_hints(&*self.store, &web(), hints, None, T0)
             .await
             .unwrap()
     }

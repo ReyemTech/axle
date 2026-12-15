@@ -21,7 +21,7 @@ use axle::domain::{DeliveryStage, ProjectDelivery, SessionId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved as Identity};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
-use axle::store::{REPO_WORK, Store, WorkReason, WorkState};
+use axle::store::{REPO_WORK, Store, WorkOrigin, WorkReason, WorkState};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -409,7 +409,9 @@ store_matrix!(
                 snap("acme/web", 2, "b2", CrState::Open),
             ]),
         );
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
         assert!(
             store
@@ -437,12 +439,19 @@ store_matrix!(
             "acme/web".into(),
             Ok(vec![snap("acme/web", 1, "aaa", CrState::Open)]),
         );
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
-        f.obs.drain(1, Duration::minutes(10)).await;
-        f.clock.advance(Duration::minutes(1));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
             .await
             .unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        f.clock.advance(Duration::minutes(1));
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         f.obs.drain(1, Duration::minutes(10)).await;
         let seen = f.forge.known_seen.lock().unwrap();
         let (_, known) = &seen[1];
@@ -465,12 +474,19 @@ store_matrix!(observer_passes_a_failed_patch_read_back, |store: Arc<
         .lock()
         .unwrap()
         .insert("acme/web".into(), Ok(vec![s]));
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
-    f.obs.drain(1, Duration::minutes(10)).await;
-    f.clock.advance(Duration::minutes(1));
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
         .await
         .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    f.clock.advance(Duration::minutes(1));
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     let seen = f.forge.known_seen.lock().unwrap();
     let (_, known) = &seen[1];
@@ -541,7 +557,9 @@ store_matrix_raw!(
             .lock()
             .unwrap()
             .insert(9, snap("acme/web", 9, "z9", CrState::Merged));
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         f.obs.drain(1, Duration::minutes(10)).await;
         assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
         let s = store
@@ -550,7 +568,9 @@ store_matrix_raw!(
             .unwrap()
             .unwrap();
         assert_eq!(s.state, "merged");
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         f.obs.drain(1, Duration::minutes(10)).await;
         assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
     }
@@ -625,7 +645,9 @@ store_matrix!(
             .lock()
             .unwrap()
             .insert(9, ObserveError::NotFound);
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
         assert!(
@@ -673,7 +695,9 @@ store_matrix!(linked_pr_failure_keeps_what_was_read, |store: Arc<
         .lock()
         .unwrap()
         .insert(9, ObserveError::Transient("502 Bad Gateway".into()));
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
     assert!(
         store
@@ -738,8 +762,12 @@ store_matrix!(permission_error_stops_only_that_repo, |store: Arc<
             Ok(vec![snap("acme/b", 1, "b1", CrState::Open)]),
         );
     }
-    enqueue_nudge(&*store, &repo("acme/a"), T0).await.unwrap();
-    enqueue_nudge(&*store, &repo("acme/b"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/a"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
+    enqueue_nudge(&*store, &repo("acme/b"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 1));
     assert!(
         store
@@ -768,7 +796,9 @@ store_matrix!(
                 messages: vec!["boom".into()],
             }),
         );
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         f.obs.drain(1, Duration::minutes(10)).await;
         assert!(
             store
@@ -795,7 +825,9 @@ store_matrix!(observer_stores_a_stopped_pass_then_retries, |store: Arc<
     );
     let until = T0 + Duration::minutes(30);
     *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped { until });
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
     let stored = store
         .repo_pr_snapshots("github", "github.com", "acme/web")
@@ -824,7 +856,9 @@ store_matrix_raw!(
         for t in tables {
             before.push(raw.count(&format!("SELECT count(*) FROM {t}")).await);
         }
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         f.obs.drain(1, Duration::minutes(10)).await;
         for (i, t) in tables.iter().enumerate() {
             assert_eq!(
@@ -839,10 +873,17 @@ store_matrix_raw!(
 store_matrix!(drain_claims_lazily, |store: Arc<dyn Store>| async move {
     let f = fx(store.clone());
     *f.forge.probe.lock().unwrap() = Some((store.clone(), vec!["acme/a".into(), "acme/b".into()]));
-    enqueue_nudge(&*store, &repo("acme/a"), T0).await.unwrap();
-    enqueue_nudge(&*store, &repo("acme/b"), T0 + Duration::seconds(1))
+    enqueue_nudge(&*store, &repo("acme/a"), WorkOrigin::Manual, T0)
         .await
         .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/b"),
+        WorkOrigin::Manual,
+        T0 + Duration::seconds(1),
+    )
+    .await
+    .unwrap();
     f.clock.advance(Duration::seconds(2));
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (2, 0));
     let probed = f.forge.probed.lock().unwrap();
@@ -868,6 +909,8 @@ store_matrix!(unknown_forge_is_retried_not_dropped, |store: Arc<
             reason: WorkReason::Nudge,
             not_before: T0,
             now: T0,
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         })
         .await
         .unwrap();
@@ -889,7 +932,9 @@ store_matrix!(
             "acme/web".into(),
             Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
         );
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert!(
             f.logs
@@ -989,7 +1034,9 @@ store_matrix!(
             .lock()
             .unwrap()
             .insert("v2".to_string(), true);
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         let s = store
             .pr_snapshot(&repo("acme/web").key(9))
@@ -1081,7 +1128,9 @@ store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
         .lock()
         .unwrap()
         .extend([("v2".to_string(), false), ("v3".to_string(), true)]);
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     // Published before the merge: not a candidate; after the first that contains it: not
     // needed.
@@ -1107,9 +1156,14 @@ store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
 
     // The next item reuses the stored compares and does not read the PR again.
     f.clock.advance(Duration::minutes(5));
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-        .await
-        .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     assert_eq!(f.forge.compared.lock().unwrap().len(), 2);
     assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
@@ -1188,7 +1242,9 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         credential: "env:AXL_GITHUB_TOKEN".into(),
         permission: Some("deployments".into()),
     });
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
 
     let stored = store
@@ -1267,7 +1323,9 @@ store_matrix!(
         *f.forge.truncated.lock().unwrap() = true;
         enqueue_reconcile(&*store, "github.com", T0).await.unwrap();
         // No project qualifies, so queue the repo directly.
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
         let rows = store.latest_engine_observations().await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1296,7 +1354,9 @@ store_matrix!(observer_records_failed_observation, |store: Arc<
             permission: Some("pull_requests=read".into()),
         }),
     );
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
     let rows = store.latest_engine_observations().await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -1341,7 +1401,9 @@ store_matrix!(
         *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped {
             until: T0 + Duration::minutes(30),
         });
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
         let rows = store.latest_engine_observations().await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -1357,7 +1419,9 @@ store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<
     // A worker whose lease another worker took over finishes nothing and logs nothing; the
     // one holding the lease logs the item once.
     let f = fx(store.clone());
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     let stale = store
         .claim_engine_work(T0, Duration::minutes(5))
         .await
@@ -1397,7 +1461,9 @@ async fn a_failed_finish_logs_nothing_and_the_retry_logs_once() {
             messages: vec!["boom".into()],
         }),
     );
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     // The finish and its log row commit together: a failed finish leaves neither.
     paused.fail_once("finish_engine_work_logged");
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
@@ -1432,7 +1498,9 @@ async fn an_ok_observe_whose_finish_failed_is_not_counted_finished() {
         "acme/web".into(),
         Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
     );
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     paused.fail_once("finish_engine_work_logged");
     // The observe worked, but the item was not finished: it is not reported as done.
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
@@ -1573,7 +1641,9 @@ store_matrix!(
             .lock()
             .unwrap()
             .insert("v2".to_string(), true);
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         let v = stored_landing(&store, 16).await.expect("a landing view");
         assert_eq!(v.contained, Some(true));
@@ -1593,9 +1663,14 @@ store_matrix!(
 
         // Contained is final: later items never check it again, and keep the view.
         f.clock.advance(Duration::minutes(5));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(*f.forge.landing_asked.lock().unwrap(), vec!["m9"]);
         assert_eq!(f.forge.merged_from_asked.lock().unwrap().len(), 1);
@@ -1611,6 +1686,8 @@ store_matrix!(
                 reason: WorkReason::Nudge,
                 not_before: f.clock_now(),
                 now: f.clock_now(),
+                origin: axle::store::WorkOrigin::Reconcile,
+                origin_detail: None,
             })
             .await
             .unwrap();
@@ -1658,7 +1735,9 @@ store_matrix!(
             ),
             ("c4".to_string(), Ok(false)),
         ]);
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         let three = stored_landing(&store, 3).await.unwrap();
         assert_eq!(three.contained, None);
@@ -1684,9 +1763,14 @@ store_matrix!(
 
         // Within LANDING_RECHECK nothing is read again.
         f.clock.advance(Duration::seconds(30));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(f.forge.landing_asked.lock().unwrap().len(), 2);
 
@@ -1697,9 +1781,14 @@ store_matrix!(
             .unwrap()
             .extend([("c3".to_string(), Ok(false)), ("c4".to_string(), Ok(true))]);
         f.clock.advance(Duration::minutes(2));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(
             stored_landing(&store, 4).await.unwrap().contained,
@@ -1710,9 +1799,14 @@ store_matrix!(
 
         // #4 is final; #3 is read again after the next interval.
         f.clock.advance(Duration::minutes(2));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(
             *f.forge.landing_asked.lock().unwrap(),
@@ -1757,7 +1851,9 @@ store_matrix!(
             a
         };
 
-        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+            .await
+            .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         let first = asked(0..10);
         assert_eq!(first.len(), 10);
@@ -1771,9 +1867,14 @@ store_matrix!(
         // The next reconcile: every earlier check has expired, yet the 5 never checked go
         // first; the rest of the allowance goes to the failures checked longest ago.
         f.clock.advance(Duration::minutes(10));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         assert_eq!(f.forge.landing_asked.lock().unwrap().len(), 20);
         assert_eq!(asked(10..15), left);
@@ -1787,9 +1888,14 @@ store_matrix!(
         // And the pass after: the 5 the second pass left out come before the 10 it read.
         let second_rest = asked(15..20);
         f.clock.advance(Duration::minutes(10));
-        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-            .await
-            .unwrap();
+        enqueue_nudge(
+            &*store,
+            &repo("acme/web"),
+            WorkOrigin::Manual,
+            f.clock_now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
         let mut third_first: Vec<String> = first
             .iter()
@@ -1839,7 +1945,9 @@ store_matrix!(repo_pass_reads_stack_membership_once, |store: Arc<
         ],
         complete: true,
     }));
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     assert_eq!(*f.forge.stacks_asked.lock().unwrap(), 1);
     let two = stored_stack(&store, 2).await.expect("read");
@@ -1886,15 +1994,22 @@ store_matrix!(stack_read_failure_carries_the_stored_view, |store: Arc<
         }],
         complete: true,
     }));
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     // The next pass fails its stack read: the snapshots still store, with the views read
     // at T0, and the failure is logged.
     f.clock.advance(Duration::minutes(5));
     *f.forge.stacks.lock().unwrap() = Some(Err(ObserveError::Transient("reset".into())));
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-        .await
-        .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     let one = stored_stack(&store, 1).await.unwrap();
     assert_eq!(one.read_at, T0);
@@ -1913,9 +2028,14 @@ store_matrix!(stack_read_failure_carries_the_stored_view, |store: Arc<
         stacks: vec![],
         complete: false,
     }));
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-        .await
-        .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     assert_eq!(stored_stack(&store, 1).await.unwrap().read_at, T0);
 });
@@ -1944,24 +2064,36 @@ store_matrix!(stack_view_since_follows_membership_changes, |store: Arc<
         }))
     };
     *f.forge.stacks.lock().unwrap() = list(vec![1, 2]);
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     let two = stored_stack(&store, 2).await.unwrap();
     assert_eq!((two.read_at, two.since()), (T0, T0));
     // Read again, unchanged: a new read time, the same `since`.
     f.clock.advance(Duration::minutes(5));
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-        .await
-        .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     let two = stored_stack(&store, 2).await.unwrap();
     assert_eq!((two.read_at, two.since()), (f.clock_now(), T0));
     // #2 left the stack: a new membership, a new `since`.
     f.clock.advance(Duration::minutes(5));
     *f.forge.stacks.lock().unwrap() = list(vec![1]);
-    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
-        .await
-        .unwrap();
+    enqueue_nudge(
+        &*store,
+        &repo("acme/web"),
+        WorkOrigin::Manual,
+        f.clock_now(),
+    )
+    .await
+    .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     let two = stored_stack(&store, 2).await.unwrap();
     assert_eq!(two.membership, None);
@@ -2118,7 +2250,7 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
         .lock()
         .unwrap()
         .insert(1, snap("hivepipe/saas", 1, "s1", CrState::Open));
-    enqueue_nudge(&*store, &repo("hivepipe/saas"), T0)
+    enqueue_nudge(&*store, &repo("hivepipe/saas"), WorkOrigin::Manual, T0)
         .await
         .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;

@@ -47,6 +47,8 @@ async fn enqueue(
             reason,
             not_before,
             now,
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         })
         .await
         .unwrap()
@@ -691,6 +693,7 @@ async fn record(
             credential: a.credential,
             detail: &detail,
             now,
+            source: None,
         })
         .await
         .unwrap()
@@ -1441,8 +1444,15 @@ fn obs<'a>(
         prs_read: 0,
         written: 0,
         truncated: false,
+        source: &RECONCILED,
     }
 }
+
+static RECONCILED: axle::store::Source = axle::store::Source {
+    origin: axle::store::WorkOrigin::Reconcile,
+    detail: None,
+    reads: Vec::new(),
+};
 
 store_matrix!(observations_record_and_latest_per_repo, |store: Arc<
     dyn Store,
@@ -1515,6 +1525,7 @@ store_matrix!(observation_write_is_once_per_claim, |store: Arc<
         vec![ObservationTally {
             outcome: ObserveOutcome::Ok,
             error_class: None,
+            origin: Some(axle::store::WorkOrigin::Reconcile),
             count: 1
         }]
     );
@@ -1543,6 +1554,7 @@ store_matrix!(
         let t = |outcome, class: Option<&str>, count| ObservationTally {
             outcome,
             error_class: class.map(str::to_string),
+            origin: Some(axle::store::WorkOrigin::Reconcile),
             count,
         };
         assert_eq!(
@@ -1789,5 +1801,271 @@ store_matrix!(
                 .len(),
             1
         );
+    }
+);
+
+async fn enqueue_from(
+    store: &Arc<dyn Store>,
+    key: &PrKey,
+    origin: axle::store::WorkOrigin,
+    detail: Option<&str>,
+    not_before: OffsetDateTime,
+) -> EngineWork {
+    store
+        .enqueue_engine_work(&NewEngineWork {
+            key,
+            reason: WorkReason::Nudge,
+            origin,
+            origin_detail: detail,
+            not_before,
+            now: T0,
+        })
+        .await
+        .unwrap()
+}
+
+store_matrix!(claim_takes_the_highest_priority_first, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::WorkOrigin;
+    // The reconcile row is due longest, yet runs last.
+    enqueue_from(
+        &store,
+        &key(1),
+        WorkOrigin::Reconcile,
+        None,
+        T0 - Duration::minutes(30),
+    )
+    .await;
+    enqueue_from(
+        &store,
+        &key(2),
+        WorkOrigin::Webhook,
+        Some("push"),
+        T0 - Duration::minutes(5),
+    )
+    .await;
+    enqueue_from(&store, &key(3), WorkOrigin::Manual, None, T0).await;
+    enqueue_from(&store, &key(4), WorkOrigin::Rule, None, T0).await;
+    // Not due yet: not claimed whatever its priority.
+    enqueue_from(
+        &store,
+        &key(5),
+        WorkOrigin::Manual,
+        None,
+        T0 + Duration::minutes(1),
+    )
+    .await;
+    let mut order = Vec::new();
+    while let Some(w) = store.claim_engine_work(T0, LEASE).await.unwrap() {
+        order.push((w.key.number, w.origin, w.priority));
+    }
+    assert_eq!(
+        order,
+        vec![
+            (3, WorkOrigin::Manual, 30),
+            (4, WorkOrigin::Rule, 20),
+            (2, WorkOrigin::Webhook, 10),
+            (1, WorkOrigin::Reconcile, 0),
+        ]
+    );
+});
+
+store_matrix!(enqueue_keeps_the_highest_priority, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::WorkOrigin;
+    let k = key(7);
+    let w = enqueue_from(
+        &store,
+        &k,
+        WorkOrigin::Webhook,
+        Some("push delivery d1"),
+        T0,
+    )
+    .await;
+    assert_eq!((w.priority, w.origin), (10, WorkOrigin::Webhook));
+    assert_eq!(w.origin_detail.as_deref(), Some("push delivery d1"));
+    // A lower one never lowers it, nor replaces its origin.
+    let w = enqueue_from(&store, &k, WorkOrigin::Reconcile, None, T0).await;
+    assert_eq!((w.priority, w.origin), (10, WorkOrigin::Webhook));
+    assert_eq!(w.origin_detail.as_deref(), Some("push delivery d1"));
+    // An equal one takes its place (the newer delivery); a higher one raises it.
+    let w = enqueue_from(
+        &store,
+        &k,
+        WorkOrigin::Webhook,
+        Some("push delivery d2"),
+        T0,
+    )
+    .await;
+    assert_eq!(w.origin_detail.as_deref(), Some("push delivery d2"));
+    let w = enqueue_from(&store, &k, WorkOrigin::Manual, None, T0).await;
+    assert_eq!(
+        (w.priority, w.origin, w.origin_detail),
+        (30, WorkOrigin::Manual, None)
+    );
+    let w = enqueue_from(&store, &k, WorkOrigin::Rule, None, T0).await;
+    assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
+    // While leased, the row keeps the running attempt's priority (a lease that runs out is
+    // claimed again at it); what is queued meanwhile is the run after it, at its own.
+    let claimed = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
+    assert_eq!(claimed.origin, WorkOrigin::Manual);
+    let w = enqueue_from(&store, &k, WorkOrigin::Reconcile, None, T0).await;
+    assert_eq!((w.priority, w.origin), (30, WorkOrigin::Manual));
+    let expired = T0 + LEASE + Duration::seconds(1);
+    let reclaimed = store
+        .claim_engine_work(expired, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reclaimed.priority, reclaimed.origin),
+        (30, WorkOrigin::Manual)
+    );
+    store
+        .finish_engine_work(
+            reclaimed.id,
+            reclaimed.lease_token.unwrap(),
+            WorkEnd::Done,
+            expired,
+        )
+        .await
+        .unwrap();
+    let next = store.engine_work(&k).await.unwrap().unwrap();
+    assert_eq!((next.priority, next.origin), (0, WorkOrigin::Reconcile));
+    // A failed attempt retries at its own priority, or as what was queued meanwhile when
+    // that is higher, on that one's schedule (a nudge's: now).
+    let retry = WorkEnd::Retry {
+        not_before: T0 + Duration::hours(1),
+        error_class: "budget_capped",
+        error: "capped",
+    };
+    let c = store
+        .claim_engine_work(expired, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.origin, WorkOrigin::Reconcile);
+    enqueue_from(&store, &k, WorkOrigin::Webhook, Some("push d3"), expired).await;
+    store
+        .finish_engine_work(c.id, c.lease_token.unwrap(), retry, expired)
+        .await
+        .unwrap();
+    let w = store.engine_work(&k).await.unwrap().unwrap();
+    assert_eq!(
+        (w.priority, w.origin, w.origin_detail.as_deref()),
+        (10, WorkOrigin::Webhook, Some("push d3"))
+    );
+    assert!(w.not_before <= expired, "runs now, not at the reset");
+    let c = store
+        .claim_engine_work(expired, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    enqueue_from(&store, &k, WorkOrigin::Reconcile, None, expired).await;
+    store
+        .finish_engine_work(c.id, c.lease_token.unwrap(), retry, expired)
+        .await
+        .unwrap();
+    let w = store.engine_work(&k).await.unwrap().unwrap();
+    assert_eq!((w.priority, w.origin), (10, WorkOrigin::Webhook));
+    assert_eq!(w.not_before, T0 + Duration::hours(1));
+});
+
+store_matrix!(
+    sources_round_trip_and_filter,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{ReadPath, Source, WorkOrigin};
+        let web = repo_key("acme/web", 0);
+        let hook = Source {
+            origin: WorkOrigin::Webhook,
+            detail: Some("pull_request delivery 72d3".into()),
+            reads: vec![ReadPath::Graphql, ReadPath::Rest],
+        };
+        let mut o = obs(&web, T0, None);
+        o.source = &hook;
+        store.record_engine_observation(&o).await.unwrap();
+        let latest = store.latest_engine_observations().await.unwrap();
+        assert_eq!(latest[0].source.as_ref(), Some(&hook));
+        let tally = store
+            .engine_observation_tally(T0 - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(tally[0].origin, Some(WorkOrigin::Webhook));
+
+        let manual = Source {
+            origin: WorkOrigin::Manual,
+            detail: None,
+            reads: vec![ReadPath::Graphql],
+        };
+        let detail = serde_json::json!({});
+        let write = |number: i64, source: Option<&'static Source>| {
+            let store = store.clone();
+            let detail = detail.clone();
+            async move {
+                let k = repo_key("acme/web", number);
+                store
+                    .record_engine_action(&EngineActionWrite {
+                        key: &k,
+                        head_sha: "aaa",
+                        rule: "ci_note",
+                        task_id: None,
+                        decision: DecisionKind::Skip,
+                        action_kind: None,
+                        idempotency_key: None,
+                        reason: "nothing to do",
+                        mode: ActionMode::Shadow,
+                        outcome: ActionOutcome::Skipped,
+                        error_class: None,
+                        credential: None,
+                        detail: &detail,
+                        source,
+                        now: T0,
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let hook: &'static Source = Box::leak(Box::new(hook));
+        let manual: &'static Source = Box::leak(Box::new(manual));
+        assert_eq!(write(1, Some(hook)).await.source.as_ref(), Some(hook));
+        write(2, Some(manual)).await;
+        write(3, None).await;
+        // A repeat records the newest source.
+        assert_eq!(write(2, Some(hook)).await.source.as_ref(), Some(hook));
+        write(2, Some(manual)).await;
+        let numbers = |source: Option<&str>| {
+            let store = store.clone();
+            let source = source.map(str::to_string);
+            async move {
+                let mut n: Vec<i64> = store
+                    .list_engine_actions(&EngineActionFilter {
+                        source,
+                        ..EngineActionFilter::default()
+                    })
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.key.number)
+                    .collect();
+                n.sort();
+                n
+            }
+        };
+        assert_eq!(numbers(None).await, vec![1, 2, 3]);
+        assert_eq!(numbers(Some("webhook")).await, vec![1]);
+        assert_eq!(numbers(Some("manual")).await, vec![2]);
+        assert_eq!(numbers(Some("graphql")).await, vec![1, 2]);
+        assert_eq!(numbers(Some("rest")).await, vec![1]);
+        assert_eq!(numbers(Some("reconcile")).await, Vec::<i64>::new());
+        let unrecorded = store
+            .list_engine_actions(&EngineActionFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.key.number == 3)
+            .unwrap();
+        assert_eq!(unrecorded.source, None);
     }
 );

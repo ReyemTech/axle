@@ -9,11 +9,12 @@ use crate::store::BranchSide;
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
-    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreResult, StoredSnapshot, WorkEnd,
+    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
+    WorkEnd,
 };
 use crate::store::{
     ENGINE_WORK_LIST_MAX, EngineObservation, NewEngineObservation, ObservationTally,
-    RepoSnapshotCount, cut_observation_error,
+    RepoSnapshotCount, Source, cut_observation_error,
 };
 
 use super::PostgresStore;
@@ -21,9 +22,20 @@ use super::common::{begin, parse_text};
 
 macro_rules! work_cols {
     () => {
-        "id, forge, host, repo_path, number, reason, state, not_before, lease_token, \
-         lease_until, attempts, requeue, last_error, last_error_class, created_at, updated_at"
+        "id, forge, host, repo_path, number, reason, priority, origin, origin_detail, state, \
+         not_before, lease_token, lease_until, attempts, requeue, last_error, last_error_class, \
+         created_at, updated_at"
     };
+}
+
+/// The `origin`, `origin_detail` and `reads` columns of an observation or action row.
+fn source_from(r: &PgRow) -> StoreResult<Option<Source>> {
+    Source::from_columns(
+        r.try_get("origin")?,
+        r.try_get("origin_detail")?,
+        r.try_get("reads")?,
+    )
+    .map_err(StoreError::Corrupt)
 }
 
 fn work_from(r: &PgRow) -> StoreResult<EngineWork> {
@@ -36,6 +48,9 @@ fn work_from(r: &PgRow) -> StoreResult<EngineWork> {
             number: r.try_get("number")?,
         },
         reason: parse_text(r.try_get("reason")?)?,
+        priority: i64::from(r.try_get::<i32, _>("priority")?),
+        origin: parse_text(r.try_get("origin")?)?,
+        origin_detail: r.try_get("origin_detail")?,
         state: parse_text(r.try_get("state")?)?,
         not_before: r.try_get("not_before")?,
         lease_token: r.try_get("lease_token")?,
@@ -56,15 +71,40 @@ impl PostgresStore {
     ) -> StoreResult<EngineWork> {
         let mut tx = begin(&self.db).await?;
         // One upsert: the `CASE`s are the dedupe rules. A queued row keeps its backoff unless
-        // a nudge lowers it; a leased row only records that it must run again.
+        // a nudge lowers it; a leased row only records that it must run again. A queued row
+        // keeps the highest priority (and its origin) asked for. A leased row keeps the
+        // running attempt's (a lease that runs out is claimed again at it) and gathers the
+        // highest asked for since the claim in `next_*`, which the finish applies.
         let row = sqlx::query(concat!(
             "INSERT INTO engine_work
-                 (id, forge, host, repo_path, number, reason, state, not_before,
-                  attempts, requeue, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, 0, false, $8, $8)
+                 (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,
+                  state, not_before, attempts, requeue, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $9, $10, $11, 'queued', $7, 0, false, $8, $8)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  reason = CASE WHEN engine_work.state = 'queued' AND excluded.reason = 'nudge'
                                THEN 'nudge' ELSE engine_work.reason END,
+                 priority = CASE WHEN engine_work.state = 'leased' THEN engine_work.priority
+                                 ELSE GREATEST(engine_work.priority, excluded.priority) END,
+                 origin = CASE WHEN engine_work.state = 'queued'
+                                    AND excluded.priority >= engine_work.priority
+                               THEN excluded.origin ELSE engine_work.origin END,
+                 origin_detail = CASE WHEN engine_work.state = 'queued'
+                                           AND excluded.priority >= engine_work.priority
+                                      THEN excluded.origin_detail
+                                      ELSE engine_work.origin_detail END,
+                 next_priority = CASE WHEN engine_work.state = 'leased'
+                                      THEN GREATEST(COALESCE(engine_work.next_priority, -1),
+                                                excluded.priority)
+                                      ELSE engine_work.next_priority END,
+                 next_origin = CASE WHEN engine_work.state = 'leased'
+                                         AND excluded.priority
+                                             >= COALESCE(engine_work.next_priority, -1)
+                                    THEN excluded.origin ELSE engine_work.next_origin END,
+                 next_origin_detail = CASE WHEN engine_work.state = 'leased'
+                                                AND excluded.priority
+                                                    >= COALESCE(engine_work.next_priority, -1)
+                                           THEN excluded.origin_detail
+                                           ELSE engine_work.next_origin_detail END,
                  not_before = CASE WHEN excluded.reason = 'nudge'
                                    THEN LEAST(engine_work.not_before, excluded.not_before)
                                    ELSE engine_work.not_before END,
@@ -83,6 +123,9 @@ impl PostgresStore {
         .bind(w.reason.as_str())
         .bind(w.not_before)
         .bind(w.now)
+        .bind(int4(w.origin.priority()))
+        .bind(w.origin.as_str())
+        .bind(w.origin_detail)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -95,9 +138,9 @@ impl PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<Option<EngineWork>> {
         let mut tx = begin(&self.db).await?;
-        // One guarded statement: the subquery locks the due row with the smallest
-        // `not_before`, skipping rows another worker holds, and the outer `WHERE` re-checks
-        // it on the row it updates.
+        // One guarded statement: the subquery locks the due row with the highest priority,
+        // then the smallest `not_before`, skipping rows another worker holds, and the outer
+        // `WHERE` re-checks it on the row it updates.
         let row = sqlx::query(concat!(
             "UPDATE engine_work
                 SET state = 'leased', lease_token = $1, lease_until = $2, updated_at = $3
@@ -107,7 +150,7 @@ impl PostgresStore {
                     SELECT e.id FROM engine_work e
                      WHERE ((e.state = 'queued' AND e.not_before <= $3)
                             OR (e.state = 'leased' AND e.lease_until < $3))
-                     ORDER BY e.not_before, e.id
+                     ORDER BY e.priority DESC, e.not_before, e.id
                      LIMIT 1
                      FOR UPDATE SKIP LOCKED)
              RETURNING ",
@@ -162,7 +205,14 @@ impl PostgresStore {
                         "UPDATE engine_work
                             SET state = 'queued', requeue = false, attempts = 0,
                                 last_error = NULL, last_error_class = NULL,
-                                lease_token = NULL, lease_until = NULL, updated_at = $3
+                                lease_token = NULL, lease_until = NULL, updated_at = $3,
+                                priority = COALESCE(next_priority, priority),
+                                origin = COALESCE(next_origin, origin),
+                                origin_detail = CASE WHEN next_origin IS NULL
+                                                     THEN origin_detail
+                                                     ELSE next_origin_detail END,
+                                next_priority = NULL, next_origin = NULL,
+                                next_origin_detail = NULL
                           WHERE id = $1 AND state = 'leased' AND lease_token = $2",
                     )
                     .bind(id)
@@ -187,10 +237,20 @@ impl PostgresStore {
                 error_class,
                 error,
             } => sqlx::query(
+                // Work queued meanwhile at a higher priority than the failed attempt's takes
+                // its place and keeps its own schedule (a nudge's: now).
                 "UPDATE engine_work
                     SET state = 'queued', requeue = false, attempts = attempts + 1,
-                        not_before = $3, last_error_class = $4, last_error = $5,
-                        lease_token = NULL, lease_until = NULL, updated_at = $6
+                        not_before = CASE WHEN COALESCE(next_priority, -1) > priority
+                                          THEN LEAST(not_before, $3) ELSE $3 END,
+                        last_error_class = $4, last_error = $5,
+                        lease_token = NULL, lease_until = NULL, updated_at = $6,
+                        priority = GREATEST(priority, COALESCE(next_priority, -1)),
+                        origin = CASE WHEN COALESCE(next_priority, -1) > priority
+                                      THEN next_origin ELSE origin END,
+                        origin_detail = CASE WHEN COALESCE(next_priority, -1) > priority
+                                             THEN next_origin_detail ELSE origin_detail END,
+                        next_priority = NULL, next_origin = NULL, next_origin_detail = NULL
                   WHERE id = $1 AND state = 'leased' AND lease_token = $2",
             )
             .bind(id)
@@ -535,7 +595,7 @@ macro_rules! action_cols {
     () => {
         "id, forge, host, repo_path, number, head_sha, rule, task_id, decision, action_kind, \
          idempotency_key, reason, mode, outcome, error_class, credential, detail, \
-         first_seen_at, last_seen_at, seen_count, finished_at"
+         first_seen_at, last_seen_at, seen_count, finished_at, origin, origin_detail, reads"
     };
 }
 
@@ -568,6 +628,7 @@ fn action_from(r: &PgRow) -> StoreResult<EngineAction> {
         last_seen_at: r.try_get("last_seen_at")?,
         seen_count: i64::from(r.try_get::<i32, _>("seen_count")?),
         finished_at: r.try_get("finished_at")?,
+        source: source_from(r)?,
     })
 }
 
@@ -617,7 +678,11 @@ impl PostgresStore {
             .await?;
         let bumped = sqlx::query(concat!(
             "UPDATE engine_actions
-                SET last_seen_at = $13, seen_count = seen_count + 1
+                SET last_seen_at = $13, seen_count = seen_count + 1,
+                    origin = COALESCE($17::text, origin),
+                    origin_detail = CASE WHEN $17::text IS NULL THEN origin_detail
+                                         ELSE $18::text END,
+                    reads = CASE WHEN $17::text IS NULL THEN reads ELSE $19::text END
               WHERE id = (
                     SELECT e.id FROM engine_actions e
                      WHERE e.forge = $1 AND e.host = $2 AND e.repo_path = $3
@@ -647,6 +712,9 @@ impl PostgresStore {
         .bind(w.error_class)
         .bind(w.credential)
         .bind(w.task_id)
+        .bind(w.source.map(|s| s.origin.as_str()))
+        .bind(w.source.and_then(|s| s.detail.as_deref()))
+        .bind(w.source.map(Source::reads_text))
         .fetch_optional(&mut *tx)
         .await?;
         let row = match bumped {
@@ -658,9 +726,9 @@ impl PostgresStore {
                          (id, forge, host, repo_path, number, head_sha, rule, task_id,
                           decision, action_kind, idempotency_key, reason, mode, outcome,
                           error_class, credential, detail, first_seen_at, last_seen_at,
-                          seen_count, finished_at)
+                          seen_count, finished_at, origin, origin_detail, reads)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                             $15, $16, $17, $18, $18, 1, $19)
+                             $15, $16, $17, $18, $18, 1, $19, $20, $21, $22)
                      RETURNING ",
                     action_cols!()
                 ))
@@ -683,6 +751,9 @@ impl PostgresStore {
                 .bind(w.detail)
                 .bind(w.now)
                 .bind(finished)
+                .bind(w.source.map(|s| s.origin.as_str()))
+                .bind(w.source.and_then(|s| s.detail.as_deref()))
+                .bind(w.source.map(Source::reads_text))
                 .fetch_one(&mut *tx)
                 .await?
             }
@@ -714,6 +785,8 @@ impl PostgresStore {
                 AND ($3::text IS NULL OR head_sha = $3) AND ($4::text IS NULL OR rule = $4)
                 AND ($5::text IS NULL OR outcome = $5) AND ($6::text IS NULL OR credential = $6)
                 AND ($7::uuid IS NULL OR task_id = $7)
+                AND ($10::text IS NULL OR origin = $10
+                     OR (',' || COALESCE(reads, '') || ',') LIKE ('%,' || $10 || ',%'))
                 AND ($8::boolean OR NOT (decision = 'skip' AND
                      (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
                       reason LIKE 'PR was closed without merging%')))
@@ -729,6 +802,7 @@ impl PostgresStore {
         .bind(f.task_id)
         .bind(f.include_terminal_skips)
         .bind(f.row_limit())
+        .bind(f.source.as_deref())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(action_from).collect()
@@ -1097,8 +1171,10 @@ fn observation_insert<'q>(
     sqlx::query(
         "INSERT INTO engine_observations
              (id, forge, host, repo_path, number, reason, attempt, started_at, finished_at,
-              duration_ms, outcome, error_class, error, prs_read, written, truncated)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+              duration_ms, outcome, error_class, error, prs_read, written, truncated, origin,
+              origin_detail, reads)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                 $18, $19)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(o.id)
@@ -1117,12 +1193,16 @@ fn observation_insert<'q>(
     .bind(int4(o.prs_read))
     .bind(int4(o.written))
     .bind(o.truncated)
+    .bind(o.source.origin.as_str())
+    .bind(o.source.detail.as_deref())
+    .bind(o.source.reads_text())
 }
 
 macro_rules! observation_cols {
     () => {
         "id, forge, host, repo_path, number, reason, attempt, started_at, finished_at, \
-         duration_ms, outcome, error_class, error, prs_read, written, truncated"
+         duration_ms, outcome, error_class, error, prs_read, written, truncated, origin, \
+         origin_detail, reads"
     };
 }
 
@@ -1141,6 +1221,7 @@ fn observation_from(r: &PgRow) -> StoreResult<EngineObservation> {
         prs_read: i64::from(r.try_get::<i32, _>("prs_read")?),
         written: i64::from(r.try_get::<i32, _>("written")?),
         truncated: r.try_get("truncated")?,
+        source: source_from(r)?,
     })
 }
 
@@ -1184,20 +1265,21 @@ impl PostgresStore {
         &self,
         since: OffsetDateTime,
     ) -> StoreResult<Vec<ObservationTally>> {
-        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT outcome, error_class, COUNT(*) AS n FROM engine_observations
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT outcome, error_class, origin, COUNT(*) AS n FROM engine_observations
               WHERE finished_at >= $1
-              GROUP BY outcome, error_class
-              ORDER BY n DESC, outcome, COALESCE(error_class, '')",
+              GROUP BY outcome, error_class, origin
+              ORDER BY n DESC, outcome, COALESCE(error_class, ''), COALESCE(origin, '')",
         )
         .bind(since)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.into_iter()
-            .map(|(outcome, error_class, count)| {
+            .map(|(outcome, error_class, origin, count)| {
                 Ok(ObservationTally {
                     outcome: parse_text(&outcome)?,
                     error_class,
+                    origin: origin.as_deref().map(parse_text).transpose()?,
                     count,
                 })
             })
@@ -1209,8 +1291,8 @@ impl PostgresStore {
             "SELECT ",
             work_cols!(),
             " FROM engine_work
-              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, not_before, repo_path,
-                       number, id
+              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, priority DESC, not_before,
+                       repo_path, number, id
               LIMIT $1"
         ))
         .bind(i64::from(limit.min(ENGINE_WORK_LIST_MAX)))

@@ -1054,6 +1054,7 @@ mod shipping {
                 credential: None,
                 detail: &detail,
                 now: at,
+                source: None,
             })
             .await
             .unwrap();
@@ -1193,6 +1194,7 @@ mod shipping {
                         credential: None,
                         detail: &detail,
                         now: axle::clock::Clock::now(&*app.clock),
+                        source: None,
                     })
                     .await
                     .unwrap();
@@ -1310,6 +1312,7 @@ mod shipping {
                 credential: None,
                 detail: &serde_json::Value::Null,
                 now: axle::clock::Clock::now(&*app.clock),
+                source: None,
             })
             .await
             .unwrap();

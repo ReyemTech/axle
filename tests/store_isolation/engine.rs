@@ -19,6 +19,8 @@ pg_scope_matrix!(
             reason: WorkReason::Reconcile,
             not_before: T0,
             now: T0,
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         };
         let row = a.enqueue_engine_work(&new).await.unwrap();
 
@@ -139,6 +141,7 @@ pg_scope_matrix!(
             credential: None,
             detail: &detail,
             now: T0,
+            source: None,
         })
         .await
         .unwrap();
@@ -220,6 +223,8 @@ pg_scope_matrix!(
             reason: WorkReason::Reconcile,
             not_before: T0,
             now: T0,
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
         })
         .await
         .unwrap();
@@ -258,6 +263,7 @@ pg_scope_matrix!(
             prs_read: 0,
             written: 0,
             truncated: false,
+            source: &axle::store::Source::new(axle::store::WorkOrigin::Reconcile, None),
         };
         a.record_engine_observation(&o).await.unwrap();
         // The same id from B neither shows A's row nor changes it.

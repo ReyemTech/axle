@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use super::model::ForgeRepo;
 use super::queue::qualifying_repos;
 use super::webhook::WebhookHint;
-use crate::store::{NewEngineWork, REPO_WORK, Store, StoreResult, WorkReason};
+use crate::store::{NewEngineWork, REPO_WORK, Store, StoreResult, WorkOrigin, WorkReason};
 
 /// What `enqueue_hints` did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -20,7 +20,8 @@ pub struct HintReport {
     pub tracked: bool,
 }
 
-/// Enqueues `hints` for `repo` as `Nudge` work, once per change request:
+/// Enqueues `hints` for `repo` as `Nudge` work from a webhook (`detail`: its event and
+/// delivery id), once per change request:
 /// - `Pr(n)` → `n`;
 /// - `Head(sha)` → every stored change request whose head is `sha`;
 /// - `Branch(b)` → every stored open change request from or into `b`;
@@ -36,6 +37,7 @@ pub async fn enqueue_hints(
     store: &dyn Store,
     repo: &ForgeRepo,
     hints: &[WebhookHint],
+    detail: Option<&str>,
     now: OffsetDateTime,
 ) -> StoreResult<HintReport> {
     let tracked = qualifying_repos(store, &repo.host, now)
@@ -127,6 +129,8 @@ pub async fn enqueue_hints(
             .enqueue_engine_work(&NewEngineWork {
                 key: &key,
                 reason: WorkReason::Nudge,
+                origin: WorkOrigin::Webhook,
+                origin_detail: detail,
                 not_before: now,
                 now,
             })

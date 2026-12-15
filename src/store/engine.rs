@@ -99,6 +99,10 @@ impl FromStr for WorkState {
 pub struct NewEngineWork<'a> {
     pub key: &'a PrKey,
     pub reason: WorkReason,
+    /// What queued it; sets the row's priority (`WorkOrigin::priority`).
+    pub origin: WorkOrigin,
+    /// The origin's detail, shown beside it: a webhook's event and delivery id.
+    pub origin_detail: Option<&'a str>,
     pub not_before: OffsetDateTime,
     pub now: OffsetDateTime,
 }
@@ -109,6 +113,11 @@ pub struct EngineWork {
     pub id: Uuid,
     pub key: PrKey,
     pub reason: WorkReason,
+    /// Claimed highest first: the highest `WorkOrigin::priority` queued since the last claim.
+    pub priority: i64,
+    /// What queued it (at `priority`), and that origin's detail.
+    pub origin: WorkOrigin,
+    pub origin_detail: Option<String>,
     pub state: WorkState,
     pub not_before: OffsetDateTime,
     pub lease_token: Option<Uuid>,
@@ -207,6 +216,8 @@ pub struct NewEngineObservation<'a> {
     pub prs_read: i64,
     pub written: i64,
     pub truncated: bool,
+    /// Why it ran and the read paths it used.
+    pub source: &'a Source,
 }
 
 /// A row of the observe log.
@@ -225,13 +236,18 @@ pub struct EngineObservation {
     pub prs_read: i64,
     pub written: i64,
     pub truncated: bool,
+    /// `None`: logged before sources were recorded.
+    pub source: Option<Source>,
 }
 
-/// Observations since a time, by outcome and error class (`Store::engine_observation_tally`).
+/// Observations since a time, by outcome, error class and origin
+/// (`Store::engine_observation_tally`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationTally {
     pub outcome: ObserveOutcome,
     pub error_class: Option<String>,
+    /// `None`: logged before origins were recorded.
+    pub origin: Option<WorkOrigin>,
     pub count: i64,
 }
 
@@ -278,6 +294,118 @@ macro_rules! stored_word {
             }
         }
     };
+}
+
+stored_word!(
+    /// What queued a work item, and so its priority.
+    WorkOrigin {
+        /// A GitHub webhook's hint.
+        Webhook => "webhook",
+        /// A rule asked for a fresh read (or a task change the rules follow).
+        Rule => "rule",
+        /// The owner asked (**Recheck now**, a merge or auto-merge change in the UI).
+        Manual => "manual",
+        /// The periodic sweep.
+        Reconcile => "reconcile",
+    }
+);
+
+impl WorkOrigin {
+    pub const ALL: [WorkOrigin; 4] = [Self::Webhook, Self::Rule, Self::Manual, Self::Reconcile];
+
+    /// Claimed highest first: manual, then rule, then webhook; reconcile last.
+    pub fn priority(self) -> i64 {
+        match self {
+            Self::Manual => 30,
+            Self::Rule => 20,
+            Self::Webhook => 10,
+            Self::Reconcile => 0,
+        }
+    }
+}
+
+stored_word!(
+    /// How the engine got its data. Later steps add paths here (a webhook patch, a REST 304).
+    ReadPath { Graphql => "graphql", Rest => "rest" }
+);
+
+impl ReadPath {
+    pub const ALL: [ReadPath; 2] = [Self::Graphql, Self::Rest];
+}
+
+/// Where an engine row's data came from and why it ran: the origin of its work, that
+/// origin's detail (a webhook's event and delivery id) and the read paths used, in first-use
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub origin: WorkOrigin,
+    pub detail: Option<String>,
+    pub reads: Vec<ReadPath>,
+}
+
+impl Source {
+    pub fn new(origin: WorkOrigin, detail: Option<String>) -> Self {
+        Self {
+            origin,
+            detail,
+            reads: Vec::new(),
+        }
+    }
+
+    /// The `reads` column: comma-separated words.
+    pub fn reads_text(&self) -> String {
+        self.reads
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// From the stored columns; `None` when `origin` is NULL (not recorded).
+    pub fn from_columns(
+        origin: Option<&str>,
+        detail: Option<String>,
+        reads: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(origin) = origin else {
+            return Ok(None);
+        };
+        let reads = reads
+            .unwrap_or_default()
+            .split(',')
+            .filter(|w| !w.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Self {
+            origin: origin.parse()?,
+            detail,
+            reads,
+        }))
+    }
+
+    /// As kept in a snapshot's JSON (`source`).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "origin": self.origin.as_str(),
+            "detail": self.detail,
+            "reads": self.reads.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Read back from `to_json`; `None` when absent or unreadable.
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let reads = v
+            .get("reads")?
+            .as_array()?
+            .iter()
+            .map(|r| r.as_str()?.parse().ok())
+            .collect::<Option<_>>()?;
+        Some(Self {
+            origin: v.get("origin")?.as_str()?.parse().ok()?,
+            detail: v.get("detail").and_then(|d| d.as_str()).map(str::to_string),
+            reads,
+        })
+    }
 }
 
 stored_word!(
@@ -337,6 +465,8 @@ pub struct EngineActionWrite<'a> {
     pub error_class: Option<&'a str>,
     pub credential: Option<&'a str>,
     pub detail: &'a serde_json::Value,
+    /// Where the decision's snapshot came from (`None`: not recorded on it).
+    pub source: Option<&'a Source>,
     pub now: OffsetDateTime,
 }
 
@@ -363,6 +493,8 @@ pub struct EngineAction {
     pub last_seen_at: OffsetDateTime,
     pub seen_count: i64,
     pub finished_at: Option<OffsetDateTime>,
+    /// Where the latest decision's snapshot came from (`None`: not recorded).
+    pub source: Option<Source>,
 }
 
 /// Which `engine_actions` rows to list (`Store::list_engine_actions`); `None` matches any.
@@ -376,6 +508,8 @@ pub struct EngineActionFilter {
     pub outcome: Option<ActionOutcome>,
     pub credential: Option<String>,
     pub task_id: Option<Uuid>,
+    /// A source word: rows whose origin is it, or whose read paths include it.
+    pub source: Option<String>,
     /// Include skipped decisions whose reason is that the PR is already merged or closed.
     /// The Engine page hides these by default; other callers opt in when needed.
     pub include_terminal_skips: bool,

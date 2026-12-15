@@ -922,6 +922,7 @@ store_matrix!(a_stack_auto_merge_names_every_pr_it_merged, |store: Arc<
             credential: None,
             detail: &detail,
             now: T0,
+            source: None,
         })
         .await
         .unwrap();

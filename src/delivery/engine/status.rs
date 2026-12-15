@@ -21,8 +21,29 @@ pub struct ShareView {
     /// `window_start * percent / 100`.
     pub share: Option<u32>,
     pub spent: u32,
+    /// The part of `spent` charged to background reads (reconcile work and a repository
+    /// pass's secondary reads), which stop at `source::BACKGROUND_PERCENT` of `share`.
+    pub spent_background: u32,
     /// Units held by requests in flight.
     pub reserved: u32,
+}
+
+impl ShareView {
+    /// Where background reads stop (`None`: the window is not known yet).
+    pub fn background_cap(&self) -> Option<u32> {
+        let share = self.share?;
+        Some(
+            u32::try_from(super::source::BudgetClass::Background.cap(u64::from(share)))
+                .unwrap_or(u32::MAX),
+        )
+    }
+
+    /// What only webhook, rule and manual work may still spend: the share above the
+    /// background cap that is not used yet.
+    pub fn reserve_left(&self) -> Option<u32> {
+        let used = self.spent.saturating_add(self.reserved);
+        Some(self.share?.saturating_sub(used.max(self.background_cap()?)))
+    }
 }
 
 /// One credential lane: its label (such as `env:AXL_GITHUB_TOKEN` or

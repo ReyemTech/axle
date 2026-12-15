@@ -23,7 +23,7 @@ use crate::service::engine_health::{
 use crate::service::settings;
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction,
-    EngineActionFilter, PrKey,
+    EngineActionFilter, PrKey, ReadPath, WorkOrigin,
 };
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
@@ -46,8 +46,18 @@ pub(super) struct ActivityQuery {
     rule: Option<String>,
     outcome: Option<String>,
     credential: Option<String>,
+    source: Option<String>,
     #[serde(default)]
     include_terminal_skips: bool,
+}
+
+/// The source filter's words: each origin, then each read path.
+fn source_words() -> Vec<&'static str> {
+    WorkOrigin::ALL
+        .iter()
+        .map(|o| o.as_str())
+        .chain(ReadPath::ALL.iter().map(|r| r.as_str()))
+        .collect()
 }
 
 /// A query value, `None` when absent or blank.
@@ -66,6 +76,7 @@ pub(super) struct ActivityFilters {
     rule: String,
     outcome: String,
     credential: String,
+    source: String,
     include_terminal_skips: bool,
 }
 
@@ -123,6 +134,8 @@ struct EnginePage {
     /// Rule labels by id, for the rows (an id the registry no longer has shows as is).
     labels: std::sync::Arc<crate::delivery::engine::registry::RuleRegistry>,
     outcomes: [ActionOutcome; 4],
+    /// The source filter's words.
+    sources: Vec<&'static str>,
     activity: Option<ActivityView>,
     /// The Health panel, rendered (`HealthPanel`), and its window for the refresh URL.
     health: Option<(String, &'static str)>,
@@ -233,6 +246,7 @@ async fn page(
             .collect(),
         labels: state.engine_rules.clone(),
         outcomes: OUTCOMES,
+        sources: source_words(),
         activity,
         health,
         owners,
@@ -307,6 +321,13 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         })?),
         None => None,
     };
+    let source = given(&q.source);
+    if source
+        .as_deref()
+        .is_some_and(|w| !source_words().contains(&w))
+    {
+        return Err(UiError::BadRequest("Unknown source."));
+    }
     let rule = given(&q.rule);
     if rule
         .as_deref()
@@ -320,6 +341,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         rule: rule.clone(),
         outcome,
         credential: given(&q.credential),
+        source: source.clone(),
         include_terminal_skips: q.include_terminal_skips,
         limit: ENGINE_ACTIONS_LIMIT,
         ..EngineActionFilter::default()
@@ -341,6 +363,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
             rule: rule.unwrap_or_default(),
             outcome: outcome.map(|o| o.as_str().to_string()).unwrap_or_default(),
             credential: given(&q.credential).unwrap_or_default(),
+            source: source.unwrap_or_default(),
             include_terminal_skips: q.include_terminal_skips,
         },
         rows,
@@ -591,6 +614,28 @@ impl HealthPanel {
         match (s.share, s.window_start) {
             (Some(share), Some(start)) => format!("{share} ({}% of {start})", s.percent),
             _ => format!("{}% of a window not known yet", s.percent),
+        }
+    }
+
+    /// What webhook, rule and manual work spent, and what background reads (reconcile and
+    /// a repository pass's secondary reads) spent, with where those stop.
+    fn by_class(&self, s: &ShareView) -> String {
+        let priority = s.spent.saturating_sub(s.spent_background);
+        let cap = s
+            .background_cap()
+            .map_or_else(|| "75%".to_string(), |c| c.to_string());
+        format!(
+            "{priority} webhook, rule and manual · {} reconcile and secondary (stops at {cap})",
+            s.spent_background
+        )
+    }
+
+    /// The share above the background cap still free for webhook, rule and manual work.
+    fn reserve_left(&self, s: &ShareView) -> String {
+        match (s.reserve_left(), s.window_reset) {
+            (Some(_), Some(t)) if t <= self.h.now => "renews".into(),
+            (Some(n), _) => n.to_string(),
+            (None, _) => "none".into(),
         }
     }
 

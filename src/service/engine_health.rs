@@ -17,7 +17,8 @@ use crate::delivery::engine::queue::qualifying_repos;
 use crate::delivery::engine::status::{EngineRuntime, RuntimeView};
 use crate::service::forge_webhooks;
 use crate::store::{
-    EngineObservation, EngineWork, ObserveOutcome, REPO_WORK, Store, WorkReason, WorkState,
+    EngineObservation, EngineWork, ObserveOutcome, REPO_WORK, Store, WorkOrigin, WorkReason,
+    WorkState,
 };
 
 /// The most queue rows the page lists.
@@ -136,6 +137,9 @@ pub struct QueueRow {
     /// The PR on github.com, for a PR item there.
     pub pr_url: Option<String>,
     pub reason: WorkReason,
+    /// What queued it (claimed by its priority), and that origin's detail.
+    pub origin: WorkOrigin,
+    pub origin_detail: Option<String>,
     pub state: QueueState,
     pub attempts: i64,
     pub not_before: OffsetDateTime,
@@ -188,6 +192,9 @@ pub struct FailureView {
     pub observes: i64,
     /// Failed observes by class, most first; a missing class reads `unknown`.
     pub failures: Vec<(String, i64)>,
+    /// All observes by origin, most first; rows from before origins were recorded read
+    /// `not recorded`.
+    pub by_origin: Vec<(String, i64)>,
 }
 
 impl FailureView {
@@ -301,6 +308,8 @@ fn queue_view(rows: Vec<EngineWork>, now: OffsetDateTime) -> QueueView {
                 target,
                 pr_url,
                 reason: w.reason,
+                origin: w.origin,
+                origin_detail: w.origin_detail,
                 state,
                 attempts: w.attempts,
                 not_before: w.not_before,
@@ -385,6 +394,15 @@ async fn failures_view(
     let tally = store.engine_observation_tally(since).await?;
     let observes = tally.iter().map(|t| t.count).sum();
     let mut failures: Vec<(String, i64)> = Vec::new();
+    let mut by_origin: Vec<(String, i64)> = Vec::new();
+    for t in &tally {
+        let origin = t.origin.map_or("not recorded", WorkOrigin::as_str);
+        match by_origin.iter_mut().find(|(o, _)| o == origin) {
+            Some((_, n)) => *n += t.count,
+            None => by_origin.push((origin.to_string(), t.count)),
+        }
+    }
+    by_origin.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     for t in tally
         .into_iter()
         .filter(|t| t.outcome == ObserveOutcome::Failed)
@@ -396,7 +414,11 @@ async fn failures_view(
         }
     }
     failures.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(FailureView { observes, failures })
+    Ok(FailureView {
+        observes,
+        failures,
+        by_origin,
+    })
 }
 
 async fn queue_removals_view(

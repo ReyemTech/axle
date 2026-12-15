@@ -575,7 +575,9 @@ commands say so.
 
 GitHub can tell Axle when something changes instead of waiting for the next read. Webhooks
 feed the delivery engine. A webhook never decides anything; it only queues the PRs to read
-again.
+again, ahead of the reconcile's reads and on a part of the budget share the reconcile
+cannot use ([rate budget](engine.md#guarantees)). Each read it queues records the event and
+delivery id it came from, shown on the Engine page's Activity and Health tabs.
 
 **Endpoint:** `POST <AXL_PUBLIC_URL>/v1/forge/github/webhook`, content type
 `application/json`. No token: each delivery is checked against its

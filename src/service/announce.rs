@@ -166,7 +166,10 @@ impl Notifier {
                 return;
             }
         }
-        if let Err(e) = bus.nudge_engine(&self.engine_host, &repo).await {
+        if let Err(e) = bus
+            .nudge_engine(&self.engine_host, &repo, crate::store::WorkOrigin::Rule)
+            .await
+        {
             eprintln!(
                 "axl: failed to nudge the remaining PR of task {}: {e}",
                 task.id
@@ -201,7 +204,10 @@ impl Notifier {
             }
         }
         for repo in repos {
-            if let Err(e) = bus.nudge_engine(&host, &repo).await {
+            if let Err(e) = bus
+                .nudge_engine(&host, &repo, crate::store::WorkOrigin::Rule)
+                .await
+            {
                 eprintln!(
                     "axl: failed to nudge the delivery engine for {repo} after task {} changed: {e}",
                     task.id
