@@ -478,6 +478,21 @@ impl Projector {
                 .iter()
                 .map(|(b, sha)| (b.as_str(), sha.as_str()))
                 .collect();
+            let Some(old_parent_tip) = self
+                .restack_base_tip(
+                    &snap.repo,
+                    &child.task,
+                    child_number,
+                    number,
+                    parent_ref,
+                    old_head,
+                    branches.first().map_or("", |(_, head)| *head),
+                )
+                .await?
+            else {
+                complete = false;
+                continue;
+            };
             self.delivery
                 .notify_restack(
                     &child.task,
@@ -485,7 +500,7 @@ impl Projector {
                     &branches,
                     number,
                     parent_ref,
-                    old_head,
+                    &old_parent_tip,
                     new_head,
                 )
                 .await?;
@@ -526,6 +541,81 @@ impl Projector {
             store.claim_restack(&child.pr.url, new_head).await?;
         }
         Ok(complete)
+    }
+
+    /// The branch may have received ordinary commits after the last parent rewrite, without
+    /// incorporating that rewrite. Use the newest recorded parent tip that is actually in
+    /// the child's current history as the `--onto` starting point.
+    async fn restack_base_tip(
+        &self,
+        repo: &super::model::ForgeRepo,
+        task: &Task,
+        child_number: i64,
+        parent_number: i64,
+        parent_ref: &str,
+        current_parent_tip: &str,
+        child_head: &str,
+    ) -> Result<Option<String>, DeliveryError> {
+        let Some(forge) = &self.forge else {
+            return Ok(Some(current_parent_tip.to_string()));
+        };
+        if child_head.is_empty() {
+            return Ok(Some(current_parent_tip.to_string()));
+        }
+        let events = self
+            .delivery
+            .store()
+            .task_events_of_kind(&[task.id], TaskEventKind::Restack)
+            .await?;
+        let relevant: Vec<_> = events
+            .iter()
+            .rev()
+            .filter(|event| {
+                event.payload.as_ref().is_some_and(|payload| {
+                    payload["child_number"] == child_number
+                        && payload["parent_ref"] == parent_ref
+                        && (payload["rewrite_parent_number"] == parent_number
+                            || payload["parent_number"] == parent_number)
+                })
+            })
+            .collect();
+        // With no earlier note there is no recorded parent-tip history to disambiguate.
+        if relevant.is_empty() {
+            return Ok(Some(current_parent_tip.to_string()));
+        }
+        // An unchanged child head is the case `notify_restack` already handles from event
+        // history: it reuses the upstream named by the earlier note.
+        if relevant.iter().any(|event| {
+            event.payload.as_ref().is_some_and(|payload| {
+                payload["first_head"]
+                    .as_str()
+                    .is_some_and(|head| head.eq_ignore_ascii_case(child_head))
+            })
+        }) {
+            return Ok(Some(current_parent_tip.to_string()));
+        }
+        let mut candidates = vec![current_parent_tip.to_string()];
+        for event in relevant {
+            let Some(payload) = event.payload.as_ref() else {
+                continue;
+            };
+            for key in ["new_parent_tip", "old_parent_tip"] {
+                if let Some(tip) = payload[key].as_str()
+                    && !candidates.iter().any(|seen| seen.eq_ignore_ascii_case(tip))
+                {
+                    candidates.push(tip.to_string());
+                }
+            }
+        }
+        for tip in candidates {
+            match forge.contains(repo, &tip, child_head).await {
+                Ok(Some(true)) => return Ok(Some(tip)),
+                Ok(Some(false)) => {}
+                Ok(None) => return Ok(None),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// The forge retargeted a stacked PR itself after its parent merged: its owner is told

@@ -875,6 +875,59 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_second_rewrite_uses_the_newest_parent_tip_in_the_child_history,
+    |store| async move {
+        let f = fx(store).await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        *forge.contains.lock().unwrap() = Some(false);
+
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp2222"
+            )
+            .await
+            .len(),
+            1
+        );
+
+        // The child receives an ordinary commit on top of its original base. It has not
+        // incorporated pppp2222, even though that was the latest parent head seen so far.
+        kid.change.head_sha = "kkkk2222".into();
+        parent.change.head_sha = "pppp3333".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("pppp2222".into(), "kkkk2222".into(), Some(false)),
+            ("pppp1111".into(), "kkkk2222".into(), Some(true)),
+        ]);
+        f.next_drain(&obs).await;
+
+        let notes = f
+            .notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp3333",
+            )
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("Parent PR #9 (`feat/parent`) was force-pushed from `pppp1111`"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("git rebase --onto origin/feat/parent pppp1111 &&"),
+            "{}",
+            notes[0]
+        );
+    }
+);
+
+store_matrix!(
     force_pushed_parent_notes_each_child_bottom_up,
     |store| async move {
         // 9 ← 12 (task `child`) ← 15 (task `grand`): a force-push of 9 tells only 12's
