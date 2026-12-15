@@ -32,6 +32,8 @@ use crate::ui::auto_merge::MergeRisk;
 pub const DONE_COLUMN_LIMIT: u32 = 50;
 /// The cookie holding the viewer's card density (`compact` or `detailed`).
 pub const DENSITY_COOKIE: &str = "axl_density";
+/// Replaced with the requesting session's token after reading or rendering a cached fragment.
+const CSRF_PLACEHOLDER: &str = "__AXL_BOARD_CSRF_PLACEHOLDER__";
 /// The overview shows agents seen within this window.
 pub const AGENT_WINDOW: Duration = Duration::hours(24);
 /// The deepest parent chain the live stream walks up to find a card.
@@ -2678,15 +2680,38 @@ pub async fn board_columns(
         priority: board_priority(&q)?,
         all: super::nav::explicit_all(q.project.as_deref()),
     };
-    let mut labels = Labels::load(&*state.store).await?;
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
-    let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
-    html(&ColumnsFragment {
-        csrf: Some(session.csrf),
-        columns,
-        ack_back: board_href(scope, &[]),
-    })
+    let expanded = if expand.all {
+        "all".to_string()
+    } else {
+        expand.statuses.join(",")
+    };
+    let key = super::BoardFragmentKey {
+        generation: state.bus.generation(),
+        time_bucket: state.clock.now().unix_timestamp() / 30,
+        project: scope.project.map(|id| id.to_string()),
+        priority: scope.priority.map(|priority| priority.to_string()),
+        expanded,
+        compact,
+        all_projects: scope.all,
+    };
+    let fragment = state
+        .ui
+        .board_fragments
+        .get_or_render(key, || async {
+            let mut labels = Labels::load(&*state.store).await?;
+            let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
+            ColumnsFragment {
+                csrf: Some(CSRF_PLACEHOLDER.to_string()),
+                columns,
+                ack_back: board_href(scope, &[]),
+            }
+            .render()
+            .map_err(UiError::from)
+        })
+        .await?;
+    Ok(Html(fragment.replace(CSRF_PLACEHOLDER, &session.csrf)).into_response())
 }
 
 // ---------------------------------------------------------------- children
