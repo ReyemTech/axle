@@ -349,7 +349,10 @@ impl DeliveryService {
                 Ok(AsyncMergeResult::Failed { message })
                     if queue_rejects_merge_params(&message) =>
                 {
-                    self.forget_request_uuid(req).await;
+                    // That request ended: closed, so a later merge by someone else at this
+                    // head (should the checks below defer the enqueue) is not read as
+                    // auto-merge's. The enqueue opens a new request mark when it goes.
+                    self.mark_request(req, true).await;
                     via_queue = true;
                 }
                 Ok(result) => {

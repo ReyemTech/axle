@@ -2305,3 +2305,59 @@ store_matrix!(a_request_pending_too_long_is_given_up, |store: Arc<
     f.pass().await;
     assert_eq!(f.stub.requests().len(), before, "given up: nothing more");
 });
+
+store_matrix!(
+    a_queue_refused_request_whose_enqueue_waits_is_closed,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![
+                StubResponse::ok(json!({ "status": "pending" })),
+                StubResponse::ok(
+                    json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } }),
+                ),
+            ],
+        );
+        f.queue(enqueued(1));
+        f.pass().await;
+        // The PR turned draft: the retry learns the request failed, and the enqueue waits.
+        let mut draft = live(9, &head, "draft");
+        draft["draft"] = json!(true);
+        f.stub
+            .get("/repos/acme/web/pulls/9", vec![StubResponse::ok(draft)]);
+        f.clock.advance(time::Duration::minutes(2));
+        f.pass().await;
+        assert_eq!(f.newest(9).await.error_class.as_deref(), Some("not_ready"));
+        assert!(f.enqueues().is_empty());
+        // A human enqueues it at that head: not auto-merge's to audit.
+        let mut queued = snap(9, "feat-a", "main", &head);
+        queued.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&queued).await;
+        f.pass().await;
+        assert!(
+            f.events(f.tasks[0], TaskEventKind::AutoQueued)
+                .await
+                .is_empty(),
+            "{:?}",
+            f.rows(9).await
+        );
+    }
+);
