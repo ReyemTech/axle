@@ -115,6 +115,107 @@ fn new_migrations_use_timestamp_versions() {
     }
 }
 
+/// The newest migration when the expand/contract rule (AGENTS.md, "Expand and contract")
+/// was written; it applies to every later version.
+const LAST_BEFORE_EXPAND_CONTRACT: i64 = 202612150346;
+
+/// What in `sql` an older axl, still serving during a rollout, would break on: a dropped or
+/// renamed table or column, a changed column type, or a new `NOT NULL` without a default
+/// (its inserts leave the column out). Comments are ignored.
+fn breaking_changes(sql: &str) -> Vec<&'static str> {
+    let code: String = sql
+        .lines()
+        .map(|l| l.split_once("--").map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase();
+    let mut found = Vec::new();
+    for statement in code.split(';') {
+        let s = format!(
+            " {} ",
+            statement.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        let checks = [
+            (s.contains(" DROP TABLE "), "DROP TABLE"),
+            (s.contains(" DROP COLUMN "), "DROP COLUMN"),
+            (s.contains(" RENAME "), "RENAME"),
+            (
+                s.contains(" ALTER COLUMN ") && s.contains(" TYPE "),
+                "ALTER COLUMN … TYPE",
+            ),
+            (s.contains(" SET NOT NULL "), "SET NOT NULL"),
+            (
+                // Each added column on its own: one statement may add several.
+                s.split(" ADD COLUMN ")
+                    .skip(1)
+                    .any(|c| c.contains(" NOT NULL ") && !c.contains(" DEFAULT ")),
+                "ADD COLUMN … NOT NULL without DEFAULT",
+            ),
+        ];
+        found.extend(
+            checks
+                .into_iter()
+                .filter(|(hit, _)| *hit)
+                .map(|(_, what)| what),
+        );
+    }
+    found
+}
+
+#[test]
+fn breaking_changes_finds_each_kind() {
+    assert!(breaking_changes("CREATE TABLE t (x TEXT NOT NULL); -- DROP TABLE t").is_empty());
+    assert!(breaking_changes("ALTER TABLE t ADD COLUMN y TEXT NOT NULL DEFAULT ''").is_empty());
+    assert_eq!(
+        breaking_changes(
+            "ALTER TABLE t ADD COLUMN a TEXT NOT NULL DEFAULT '', ADD COLUMN b TEXT NOT NULL"
+        ),
+        ["ADD COLUMN … NOT NULL without DEFAULT"]
+    );
+    assert_eq!(
+        breaking_changes(
+            "DROP TABLE a; ALTER TABLE b DROP COLUMN c;\nALTER TABLE b\n  RENAME TO d;
+             ALTER TABLE e ALTER COLUMN f TYPE BIGINT; ALTER TABLE e ALTER COLUMN g SET NOT NULL;
+             ALTER TABLE e ADD COLUMN h TEXT NOT NULL"
+        ),
+        [
+            "DROP TABLE",
+            "DROP COLUMN",
+            "RENAME",
+            "ALTER COLUMN … TYPE",
+            "SET NOT NULL",
+            "ADD COLUMN … NOT NULL without DEFAULT"
+        ]
+    );
+}
+
+/// Old and new pods share the schema during a rollout, so a new migration only expands it.
+/// A statement the older axl would break on belongs to a contract step (its last reader
+/// shipped a release ago) or a SQLite rebuild that keeps every column, and says so with a
+/// `-- axl:contract` or `-- axl:rebuild` comment and why; review checks the claim.
+#[test]
+fn new_migrations_only_expand_unless_marked() {
+    for dir in ["migrations/sqlite", "migrations/postgres"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+        for (version, name) in versions(dir) {
+            if version <= LAST_BEFORE_EXPAND_CONTRACT {
+                continue;
+            }
+            let sql = std::fs::read_to_string(path.join(&name)).expect("read migration");
+            if sql.contains("-- axl:contract") || sql.contains("-- axl:rebuild") {
+                continue;
+            }
+            let found = breaking_changes(&sql);
+            assert!(
+                found.is_empty(),
+                "{dir}/{name}: {found:?} breaks the axl still serving during a rollout. \
+                 Expand first; drop or rename only one release after the last reader is gone, \
+                 marked `-- axl:contract <why>` (AGENTS.md, \"Expand and contract\")"
+            );
+        }
+    }
+}
+
 /// A fresh scratch directory, removed on drop.
 struct Scratch(PathBuf);
 
@@ -1973,6 +2074,56 @@ async fn migrating_a_database_with_several_scopes_succeeds() {
             .expect("migrates with two scopes");
     })
     .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// Pods starting at once on one Postgres database (each init container's `axl migrate`,
+/// then each server) with a migrate/runtime role split: the migrations run once, and the
+/// runtime grants run under the same lock, so concurrent `GRANT`s never collide
+/// ("tuple concurrently updated"). The later rounds are restarts on a migrated schema,
+/// where only the grants run.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_postgres_migrators_take_turns() {
+    use common::pg::{APP_ROLE, ensure_role};
+    let schema = common::pg_bare_schema().await;
+    let admin = schema.admin_pool().await;
+    ensure_role(&admin, APP_ROLE).await;
+    let backend = schema.backend_as(APP_ROLE);
+    let outcome = common::catch_body({
+        let admin = admin.clone();
+        async move {
+            for round in 0..3 {
+                let runs: Vec<_> = (0..4)
+                    .map(|_| {
+                        let backend = backend.clone();
+                        tokio::spawn(async move { axle::store::run_migrations(&backend).await })
+                    })
+                    .collect();
+                for run in runs {
+                    run.await
+                        .unwrap()
+                        .unwrap_or_else(|e| panic!("round {round}: {e}"));
+                }
+            }
+            let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+            let known = axle::store::migrate::POSTGRES
+                .iter()
+                .filter(|m| !m.migration_type.is_down_migration())
+                .count();
+            assert_eq!(applied as usize, known, "each migration ran once");
+            // The runtime role got its grants.
+            axle::store::open_storage(&backend)
+                .await
+                .expect("serves as the runtime role");
+        }
+    })
+    .await;
+    admin.close().await;
     schema.drop().await;
     common::resume(outcome);
 }

@@ -123,6 +123,25 @@ applied is missing from the source, or when an applied file's checksum changed.
   lock is a no-op) it takes an OS lock on `<database>.migrate.lock`, so `axl token create`
   beside a migrating `axl serve` waits instead of racing it. Scripts wait on `/readyz`:
   `/healthz` answers before the database is migrated.
+- **Expand and contract.** During a rollout the old axl still serves on the schema the new
+  one migrated, so every release's migrations only expand it:
+  - Additive changes ship first: new tables, nullable columns or columns with a `DEFAULT`,
+    new indexes. Never a new `NOT NULL` column without a default, `SET NOT NULL`, or a
+    column type change on a table an older release writes.
+  - No rename in place: add the new column or table, write both, backfill, move the reads,
+    and drop the old one as a contract step.
+  - A drop (a contract step) ships at least one release after the release that removed its
+    last reader and writer, so the release before it never touches what it drops. A unique
+    index an `ON CONFLICT` names counts as a reader.
+  - Backfills are idempotent (`WHERE` the target is still unset, `ON CONFLICT DO NOTHING`):
+    a killed migration rolls back and runs again from the start.
+  - `new_migrations_only_expand_unless_marked` in `tests/migrations.rs` refuses `DROP
+    TABLE`, `DROP COLUMN`, `RENAME`, `ALTER COLUMN … TYPE`, `SET NOT NULL` and an `ADD
+    COLUMN … NOT NULL` without `DEFAULT` in a new migration, unless the file carries
+    `-- axl:contract <why>` (a contract step) or `-- axl:rebuild <why>` (a SQLite rebuild
+    that keeps every column). Review checks the why; the rest of this list is review only.
+  - The runtime `GRANT`s (`postgres/roles.rs`) run under the migration lock, after the
+    migrations; the chart's `migrate` init container needs no pre-upgrade Job.
 - Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
   that writes rows into a scoped table must set the scope for each scope it writes, e.g. a
   loop over `scopes` running `set_config('axl.scope_id', id::text, true)`: the column
