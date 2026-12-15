@@ -275,20 +275,25 @@ impl Rule for PullRequestLabels {
             .map(digest)
             .unwrap_or_else(|| "initial".to_string());
         let to = digest(&desired);
-        let idempotency_key = latest_mark
+        let previous_key = latest_mark
             .and_then(|mark| mark.detail.get("action_key"))
             .and_then(serde_json::Value::as_str)
-            .filter(|_| latest_head_is_current && latest.as_ref() == Some(&desired))
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "pr-labels:{}/{}#{}@{}:{from}:{to}",
-                    snapshot.repo.host,
-                    snapshot.repo.path,
-                    snapshot.change.number,
-                    snapshot.change.head_sha
-                )
-            });
+            .unwrap_or("initial");
+        let idempotency_key = if latest_head_is_current && latest.as_ref() == Some(&desired) {
+            previous_key.to_string()
+        } else {
+            let previous = Sha256::digest(previous_key.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            format!(
+                "pr-labels:{}/{}#{}@{}:{from}:{to}:{previous}",
+                snapshot.repo.host,
+                snapshot.repo.path,
+                snapshot.change.number,
+                snapshot.change.head_sha
+            )
+        };
         let action = Action {
             rule,
             kind: ActionKind::Custom {
@@ -355,13 +360,19 @@ impl ActionHandler for PullRequestLabelHandler {
         match self.client.reconcile_pr_labels(&repo, target.key.number, &labels).await {
             Ok(changed) => {
                 let detail = serde_json::json!({"labels": labels, "action_key": action.idempotency_key});
-                if let Err(error) = self.store.put_engine_mark(&EngineMarkWrite {
+                let mark = EngineMarkWrite {
                     key: target.key,
                     head_sha: target.head_sha,
                     rule: "pr_labels",
                     detail: &detail,
                     now: self.clock.now(),
-                }).await {
+                };
+                let stored = match self.store.put_engine_mark(&mark).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.store.update_engine_mark(&mark).await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = stored {
                     return HandlerOutcome::Failed {
                         class: "store".into(),
                         message: error.to_string(),
@@ -485,14 +496,43 @@ mod tests {
         let second_mark = mark(
             &snapshot,
             second_labels,
-            second_key,
+            second_key.clone(),
             NOW + time::Duration::seconds(1),
         );
 
         snapshot.change.title = "fix: update endpoint".into();
-        let reversed_key =
-            action_key(rule.decide(&snapshot, &[first_mark, second_mark], &context, NOW));
+        let reversed_key = action_key(rule.decide(
+            &snapshot,
+            &[first_mark.clone(), second_mark.clone()],
+            &context,
+            NOW,
+        ));
         assert_ne!(reversed_key, first_key);
+
+        let third_mark = mark(
+            &snapshot,
+            desired_labels(&LabelInputs {
+                title: &snapshot.change.title,
+                commits: &[],
+                files: &[],
+                risk: &context.delivery.risk_tier,
+                harness: None,
+                stacked: false,
+            }),
+            reversed_key,
+            NOW + time::Duration::seconds(2),
+        );
+        snapshot.change.title = "feat: update endpoint".into();
+        let second_cycle_key = action_key(rule.decide(
+            &snapshot,
+            &[first_mark, second_mark, third_mark],
+            &context,
+            NOW + time::Duration::seconds(3),
+        ));
+        assert_ne!(
+            second_cycle_key, second_key,
+            "returning to the same transition must not reuse its send-ledger key"
+        );
     }
 
     #[test]

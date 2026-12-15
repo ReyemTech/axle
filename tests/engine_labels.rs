@@ -4,10 +4,13 @@
 mod common;
 
 use axle::clock::TestClock;
-use axle::delivery::engine::labels::{LabelInputs, desired_labels};
+use axle::delivery::engine::decide::{Action, ActionKind, RuleId};
+use axle::delivery::engine::labels::{LabelInputs, PullRequestLabelHandler, desired_labels};
+use axle::delivery::engine::registry::{ActionHandler, ActionTarget, HandlerOutcome};
 use axle::delivery::github::client::{GhError, GithubClient};
 use axle::delivery::github::credentials::{ByPurpose, GithubProviders, SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
+use axle::store::PrKey;
 use common::github_stub::{GithubStub, StubResponse};
 use std::sync::Arc;
 use time::macros::datetime;
@@ -179,6 +182,78 @@ async fn no_op_reconciliation_checks_labels_without_writing_to_github() {
             .iter()
             .all(|request| { request.method == "GET" })
     );
+}
+
+#[tokio::test]
+async fn successful_same_head_reconciliation_replaces_the_persisted_label_mark() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC)));
+    let client = Arc::new(GithubClient::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("merge-token".into())))),
+        store.clone(),
+        clock.clone(),
+    ));
+    let handler = PullRequestLabelHandler::new(client, store.clone(), clock);
+    let key = PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number: 4,
+    };
+    let head = "same-head";
+    stub.get(
+        "/repos/acme/web/issues/4/labels?per_page=100&page=1",
+        vec![StubResponse::ok(serde_json::json!([]))],
+    );
+    for name in ["axle", "bug", "feature"] {
+        stub.get(
+            &format!("/repos/acme/web/labels/{name}"),
+            vec![StubResponse::ok(serde_json::json!({
+                "name": name,
+                "description": "Managed by Axle (delivery engine)."
+            }))],
+        );
+    }
+    stub.on(
+        "POST",
+        "/repos/acme/web/issues/4/labels",
+        vec![StubResponse::ok(serde_json::json!([]))],
+    );
+
+    for (action_key, labels) in [
+        ("transition-1", vec!["axle", "bug"]),
+        ("transition-2", vec!["axle", "feature"]),
+        ("transition-3", vec!["axle", "bug"]),
+    ] {
+        let action = Action {
+            rule: RuleId("pr_labels"),
+            kind: ActionKind::Custom {
+                kind: "axle.pr_labels".into(),
+                payload: serde_json::json!({"labels": labels}),
+            },
+            idempotency_key: action_key.into(),
+            reason: "regression test".into(),
+        };
+        let outcome = handler
+            .execute(
+                &action,
+                &ActionTarget {
+                    key: &key,
+                    head_sha: head,
+                    task_id: None,
+                },
+            )
+            .await;
+        assert_eq!(outcome, HandlerOutcome::Done);
+
+        let marks = store.engine_marks(&key).await.unwrap();
+        assert_eq!(marks.len(), 1, "same-head writes update one persisted mark");
+        assert_eq!(marks[0].head_sha, head);
+        assert_eq!(marks[0].detail["labels"], serde_json::json!(labels));
+        assert_eq!(marks[0].detail["action_key"], action_key);
+    }
 }
 
 #[tokio::test]
