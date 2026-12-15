@@ -747,23 +747,18 @@ store_matrix!(
             .notes_titled(child, "Restack PR #12 after parent PR #9")
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(
-            notes[0].contains("git rebase --onto origin/feat/parent pppp1111"),
-            "{}",
-            notes[0]
-        );
-        // The restack starts at the immediate child and pushes only it: the rewritten
-        // parent's branch is never rebased or pushed from the child owner's clone.
+        // The restack touches only the immediate child: the rewritten parent's branch and
+        // the branches above are never rebased or pushed from the child owner's clone.
         assert!(
             notes[0].contains(
-                "`gh stack checkout feat/child && gh stack rebase --upstack && \
-                 git push --force-with-lease origin feat/child`"
+                "`git fetch origin && git switch feat/child && git rebase --onto \
+                 origin/feat/parent pppp1111 && git push --force-with-lease origin feat/child`"
             ),
             "{}",
             notes[0]
         );
         assert!(!notes[0].contains("gh stack push"), "{}", notes[0]);
-        assert!(!notes[0].contains("checkout feat/parent"), "{}", notes[0]);
+        assert!(!notes[0].contains("switch feat/parent"), "{}", notes[0]);
         assert_eq!(f.events_of(child, TaskEventKind::Restack).await, 1);
         let row = &f.store.task_prs(&[child]).await.unwrap()[0];
         assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));
@@ -818,14 +813,9 @@ store_matrix!(
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
             notes[0].contains(
-                "`gh stack checkout feat/grand && gh stack rebase --upstack && \
-                 git push --force-with-lease origin feat/grand`"
+                "`git fetch origin && git switch feat/grand && git rebase --onto \
+                 origin/feat/child kkkk1111 && git push --force-with-lease origin feat/grand`"
             ),
-            "{}",
-            notes[0]
-        );
-        assert!(
-            notes[0].contains("git rebase --onto origin/feat/child kkkk1111"),
             "{}",
             notes[0]
         );
@@ -835,6 +825,75 @@ store_matrix!(
             1,
             "12's owner is not told again"
         );
+    }
+);
+
+store_matrix!(
+    force_pushed_parent_passes_an_ownerless_child_up,
+    |store| async move {
+        // 9 ← 12 (a task nobody holds) ← 15 (task `grand`): nobody would push 12, so 15's
+        // owner is told at once and restacks 12 with its own branch.
+        let f = fx(store).await;
+        let middle = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: f.project.id,
+                    title: "ownerless".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        f.delivery
+            .link_pr(Caller::Human, middle, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        let grand = f.unlinked_task("grand").await;
+        f.delivery
+            .link_pr(Caller::Human, grand, "https://github.com/acme/web/pull/15")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut parent = snap(9, "pppp1111");
+        parent.change.source_branch = "feat/parent".into();
+        let mut kid = snap(12, "kkkk1111");
+        kid.change.source_branch = "feat/child".into();
+        kid.change.target_branch = "feat/parent".into();
+        let mut top = snap(15, "gggg1111");
+        top.change.source_branch = "feat/grand".into();
+        top.change.target_branch = "feat/child".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone()];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid, top];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        assert!(f.notes_titled(middle, "Restack").await.is_empty());
+        let notes = f
+            .notes_titled(grand, "Restack PR #15 after parent PR #9")
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(
+                "`git fetch origin && git switch feat/child && git rebase --onto \
+                 origin/feat/parent pppp1111 && git switch feat/grand && git rebase --onto \
+                 feat/child origin/feat/child && git push --force-with-lease origin \
+                 feat/child feat/grand`"
+            ),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("`feat/child` between yours"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 1);
     }
 );
 

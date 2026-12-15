@@ -186,31 +186,64 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// Records the restack marker on the task of child PR `child_number` (stacked directly
-    /// on the force-pushed parent) and one note telling its owner to restack that PR alone.
-    /// The engine advances the restack cursor only after the stable-ID wake is published.
+    /// Records the restack marker on the task of child PR `child_number` and one note
+    /// telling its owner to restack `branches` onto the force-pushed parent: its own branch
+    /// (last), after any ownerless branches stacked between it and the parent. The command
+    /// touches only those branches, so a conflict in a branch above them cannot stop the push
+    /// that tells the next owner. The engine advances the restack cursor only after the
+    /// stable-ID wake is published.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_restack(
         &self,
         task: &Task,
         child_number: i64,
-        child_ref: &str,
+        branches: &[&str],
         parent_number: i64,
         parent_ref: &str,
         old_parent_tip: &str,
         new_parent_tip: &str,
     ) -> Result<(), DeliveryError> {
-        use crate::delivery::engine::restack::{restack_command, shell_word};
+        use crate::delivery::engine::restack::shell_word;
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
-        let onto = defuse(&format!(
-            "{} {}",
-            shell_word(&format!("origin/{parent_ref}")),
-            shell_word(&old_tip)
+        let Some((child_ref, between)) = branches.split_last() else {
+            return Ok(());
+        };
+        // Each branch is rebased onto the (already rebased) one below it, from that base's
+        // old tip; the first onto the new parent from the parent's old tip. `git switch`
+        // creates a local branch from `origin` when the clone has none yet.
+        let mut steps = vec!["git fetch origin".to_string()];
+        let mut base = (format!("origin/{parent_ref}"), old_tip.clone());
+        for branch in branches {
+            steps.push(format!(
+                "git switch {} && git rebase --onto {} {}",
+                shell_word(branch),
+                shell_word(&base.0),
+                shell_word(&base.1)
+            ));
+            base = (branch.to_string(), format!("origin/{branch}"));
+        }
+        let pushed: Vec<String> = branches.iter().map(|b| shell_word(b)).collect();
+        steps.push(format!(
+            "git push --force-with-lease origin {}",
+            pushed.join(" ")
         ));
-        let command = defuse(&restack_command(child_ref, &[child_ref]));
+        let command = defuse(&format!("`{}`", steps.join(" && ")));
         let parent_label = defuse(&shell_word(parent_ref));
         let child_label = defuse(&shell_word(child_ref));
+        let carried = if between.is_empty() {
+            String::new()
+        } else {
+            let labels: Vec<String> = between
+                .iter()
+                .map(|b| format!("`{}`", defuse(&shell_word(b))))
+                .collect();
+            format!(
+                " The PRs on {} between yours and the parent have no owner, so this command \
+                 restacks and pushes them too.",
+                labels.join(", ")
+            )
+        };
         let exists = self.store.task_events(task.id).await?.iter().any(|event| {
             event.kind == TaskEventKind::Restack
                 && event.payload.as_ref().is_some_and(|payload| {
@@ -258,10 +291,10 @@ impl DeliveryService {
                 format!(
                     "Parent PR #{parent_number} (`{parent_label}`) was force-pushed from \
                      `{old_tip}` to `{new_tip}`. Restack your PR #{child_number} \
-                     (`{child_label}`) onto it: run {command}, or `git rebase --onto {onto}` \
-                     on `{child_label}` and push it with `git push --force-with-lease`. Push \
-                     only `{child_label}`, never `{parent_label}`: a PR stacked on yours gets \
-                     its own note once your branch moves."
+                     (`{child_label}`) onto it: run {command}.{carried} Never push \
+                     `{parent_label}`, and leave the branches above yours alone (no \
+                     `gh stack rebase --upstack` here): a PR stacked on yours gets its own \
+                     note once your branch moves."
                 ),
                 true,
             );
