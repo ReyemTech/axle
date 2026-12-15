@@ -211,13 +211,14 @@ impl Engine {
     /// which may have been lower): a share still used up caps it again without a request.
     /// A failed read keeps the percents it had.
     pub async fn refresh_budget_percents(&self) {
-        let percents = match super::budget::BudgetPercents::load(&*self.store).await {
-            Ok(p) => p,
-            Err(e) => {
-                (self.log)(format!("engine: read the GitHub budget share: {e}"));
-                return;
-            }
-        };
+        let percents =
+            match super::budget::BudgetPercents::load(&*self.store, self.clock.now()).await {
+                Ok(p) => p,
+                Err(e) => {
+                    (self.log)(format!("engine: read the GitHub budget share: {e}"));
+                    return;
+                }
+            };
         let raised = self.forge.transport().set_percents(percents);
         let first = !self
             .budget_released

@@ -192,8 +192,10 @@ it when Axle is the only thing using the credential; lower it when other tools s
 A budget belongs to a credential, and one credential (an App installation, a stored or env
 token) serves the repositories of several projects. A credential's percent is the **lowest**
 among the projects whose repositories it served last (each project's own override, else your
-defaults, else 60); a repository no project reads with delivery stages counts with your
-defaults, and so does a credential that has served nothing yet. The lowest wins so a project
+defaults, else 60). A project reads its own repository (with delivery stages) and the
+repositories of PRs its tasks link; a project no App installation sees any more reads
+none. A repository no project reads counts with your defaults, and so does a credential
+that has served nothing yet. The lowest wins so a project
 that asks the engine to leave more of a shared budget gets it, whatever its neighbours set.
 The engine re-reads the setting on each pass (settings are cached for up to 30 seconds) and
 applies it from the next request, mid-window too, without a restart; when a credential's

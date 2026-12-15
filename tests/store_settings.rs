@@ -682,13 +682,13 @@ store_matrix!(
             ids.push(id);
         }
         let shared = ["acme/web", "acme/api"];
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 60);
         assert_eq!(p.for_repos(shared).source, PercentSource::Default);
         settings::set(&*store, t0, SettingScope::User, key, &json!(45))
             .await
             .unwrap();
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 45);
         assert_eq!(p.for_repos(shared).source, PercentSource::Workspace);
         settings::set(&*store, t0, SettingScope::Project(ids[0]), key, &json!(80))
@@ -697,7 +697,7 @@ store_matrix!(
         settings::set(&*store, t0, SettingScope::Project(ids[1]), key, &json!(15))
             .await
             .unwrap();
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         let low = p.for_repos(shared);
         assert_eq!(low.percent, 15, "the lowest of 80 and 15");
         assert_eq!(
@@ -774,17 +774,17 @@ store_matrix!(
             .unwrap();
         }
         let shared = ["acme/web", "acme/api"];
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 10, "both visible: api's 10");
         // The installation stops listing api.
         sync(vec![seen("web", 1)], t0 + Duration::hours(1)).await;
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 50, "api no longer counts");
         // Nor at the workspace value, when that is lower than web's own.
         settings::set(&*store, t0, SettingScope::User, key, &json!(5))
             .await
             .unwrap();
-        let p = BudgetPercents::load(&*store).await.unwrap();
+        let p = BudgetPercents::load(&*store, t0).await.unwrap();
         assert_eq!(p.for_repos(shared).percent, 50, "api is skipped, not 5");
     }
 );

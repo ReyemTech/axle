@@ -98,26 +98,29 @@ impl BudgetPercents {
         }
     }
 
-    /// Each repository the engine reads for a project (delivery stages, GitHub on), at the
-    /// lowest percent among the projects that read it; the owner's value for the rest.
-    pub fn resolve(all: &AllEffective, deliveries: &[ProjectDelivery]) -> Self {
+    /// Each repository the engine reads for a project (its own with delivery stages and
+    /// GitHub on, and those of the PRs it `followed`, as `queue::qualifying_repos` reads
+    /// them), at the lowest percent among the projects that read it; the owner's value for
+    /// the rest.
+    pub fn resolve(
+        all: &AllEffective,
+        deliveries: &[ProjectDelivery],
+        followed: &[(ProjectId, String)],
+    ) -> Self {
+        let own = deliveries
+            .iter()
+            .filter(|d| !d.stages.is_empty() && d.github_enabled)
+            .filter_map(|d| Some((d.project_id, d.repo.as_deref()?)));
+        let followed = followed.iter().map(|(p, r)| (*p, r.as_str()));
         let mut repos: HashMap<String, EffectivePercent> = HashMap::new();
-        for d in deliveries {
-            if d.stages.is_empty() || !d.github_enabled {
-                continue;
-            }
-            let Some(repo) = d
-                .repo
-                .as_deref()
-                .and_then(crate::delivery::links::RepoRef::parse)
-            else {
+        for (project, repo) in own.chain(followed) {
+            let Some(repo) = crate::delivery::links::RepoRef::parse(repo) else {
                 continue;
             };
             let path = repo.to_string();
-            let p = EffectivePercent::of(all.get(Some(d.project_id)), Some((d.project_id, &path)));
-            let key = path.to_ascii_lowercase();
-            let held = repos.remove(&key);
-            repos.insert(key, held.map_or(p.clone(), |h| h.lower(p)));
+            let p = EffectivePercent::of(all.get(Some(project)), Some((project, &path)));
+            let held = repos.remove(&path);
+            repos.insert(path, held.map_or(p.clone(), |h| h.lower(p)));
         }
         Self {
             workspace: EffectivePercent::of(all.get(None), None),
@@ -126,10 +129,14 @@ impl BudgetPercents {
         }
     }
 
-    /// Reads the settings and the projects' delivery and resolves them.
-    pub async fn load(store: &dyn Store) -> StoreResult<Self> {
+    /// Reads the settings, the projects' delivery and the PRs followed at `now`, and resolves
+    /// them.
+    pub async fn load(store: &dyn Store, now: time::OffsetDateTime) -> StoreResult<Self> {
         let all = crate::service::settings::all_effective(store).await?;
         let deliveries = store.list_project_delivery().await?;
+        let followed = store
+            .followed_pr_repos(now - super::compare::SETTLED_FOLLOW)
+            .await?;
         // Like `queue::qualifying_repos`: a project no installation sees any more is not read.
         let gone: std::collections::HashSet<ProjectId> = store
             .list_projects()
@@ -141,8 +148,10 @@ impl BudgetPercents {
         let (hidden, seen): (Vec<_>, Vec<_>) = deliveries
             .into_iter()
             .partition(|d| gone.contains(&d.project_id));
-        let mut out = Self::resolve(&all, &seen);
-        out.gone = Self::resolve(&all, &hidden)
+        let (hidden_followed, seen_followed): (Vec<_>, Vec<_>) =
+            followed.into_iter().partition(|(p, _)| gone.contains(p));
+        let mut out = Self::resolve(&all, &seen, &seen_followed);
+        out.gone = Self::resolve(&all, &hidden, &hidden_followed)
             .repos
             .into_keys()
             .filter(|r| !out.repos.contains_key(r))
@@ -228,17 +237,17 @@ mod tests {
     fn default_then_workspace_then_project() {
         let a = ProjectId::new();
         let d = [delivery(a, "acme/web")];
-        let p = BudgetPercents::resolve(&all(None, &[]), &d);
+        let p = BudgetPercents::resolve(&all(None, &[]), &d, &[]);
         assert_eq!(p.for_repos(["acme/web"]), EffectivePercent::default_of(60));
         assert_eq!(p.for_repos([]), EffectivePercent::default_of(60));
-        let p = BudgetPercents::resolve(&all(Some(80), &[]), &d);
+        let p = BudgetPercents::resolve(&all(Some(80), &[]), &d, &[]);
         let workspace = EffectivePercent {
             percent: 80,
             source: PercentSource::Workspace,
         };
         assert_eq!(p.for_repos(["acme/web"]), workspace);
         assert_eq!(p.for_repos([]), workspace, "served nothing yet");
-        let p = BudgetPercents::resolve(&all(Some(80), &[(a, 90)]), &d);
+        let p = BudgetPercents::resolve(&all(Some(80), &[(a, 90)]), &d, &[]);
         assert_eq!(
             p.for_repos(["acme/web"]),
             EffectivePercent {
@@ -260,7 +269,7 @@ mod tests {
             delivery(b, "Acme/API"),
             delivery(c, "acme/infra"),
         ];
-        let p = BudgetPercents::resolve(&all(Some(70), &[(a, 50), (b, 30)]), &d);
+        let p = BudgetPercents::resolve(&all(Some(70), &[(a, 50), (b, 30)]), &d, &[]);
         // One App installation serves all three: b's 30 is the lowest.
         let shared = p.for_repos(["acme/web", "acme/api", "acme/infra"]);
         assert_eq!(shared.percent, 30);
@@ -275,7 +284,7 @@ mod tests {
         assert_eq!(p.for_repos(["acme/infra"]).percent, 70);
         // A repository no project reads counts with the workspace value.
         assert_eq!(p.for_repos(["acme/web", "other/repo"]).percent, 50);
-        let p = BudgetPercents::resolve(&all(Some(20), &[(a, 50)]), &d);
+        let p = BudgetPercents::resolve(&all(Some(20), &[(a, 50)]), &d, &[]);
         let low = p.for_repos(["acme/web", "acme/api"]);
         assert_eq!(
             (low.percent, low.source),
@@ -288,8 +297,24 @@ mod tests {
     fn two_projects_on_one_repo_take_the_lower() {
         let (a, b) = (ProjectId::new(), ProjectId::new());
         let d = [delivery(a, "acme/web"), delivery(b, "acme/web")];
-        let p = BudgetPercents::resolve(&all(None, &[(a, 40), (b, 25)]), &d);
+        let p = BudgetPercents::resolve(&all(None, &[(a, 40), (b, 25)]), &d, &[]);
         assert_eq!(p.for_repos(["acme/web"]).percent, 25);
+    }
+
+    #[test]
+    fn a_followed_pr_repo_counts_at_its_project_percent() {
+        let a = ProjectId::new();
+        let d = [delivery(a, "acme/web")];
+        let p = BudgetPercents::resolve(
+            &all(Some(70), &[(a, 25)]),
+            &d,
+            &[(a, "Acme/Lib".to_string())],
+        );
+        assert_eq!(
+            p.for_repos(["acme/lib"]).percent,
+            25,
+            "not the workspace's 70"
+        );
     }
 
     #[test]
@@ -298,7 +323,7 @@ mod tests {
         let mut off = delivery(b, "acme/api");
         off.stages.clear();
         let d = [delivery(a, "acme/web"), off];
-        let p = BudgetPercents::resolve(&all(None, &[(b, 5)]), &d);
+        let p = BudgetPercents::resolve(&all(None, &[(b, 5)]), &d, &[]);
         assert_eq!(p.for_repos(["acme/web", "acme/api"]).percent, 60);
     }
 }
