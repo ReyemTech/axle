@@ -10,9 +10,23 @@
   var MAX_LEN = 200;
   var SHOWN = 5;
 
+  // The glob's normal form, as `normalize` in src/store/reservations.rs: empty and `.`
+  // segments dropped, a trailing `/` read as `/**`, a leading `/` kept.
+  function normalize(p) {
+    var segments = p.split('/').filter(function (s) { return s !== '' && s !== '.'; });
+    if (p.charAt(p.length - 1) === '/' && segments.length && segments[segments.length - 1] !== '**') {
+      segments.push('**');
+    }
+    var joined = segments.join('/');
+    return p.charAt(0) === '/' ? '/' + joined : joined;
+  }
+
   // Why one glob would be refused, or '' when it looks fine. Mirrors `validate` in
-  // src/store/reservations.rs, minus the globset parse, approximated by the bracket checks.
-  function why(glob) {
+  // src/store/reservations.rs on the normal form, minus the globset parse, approximated
+  // by the bracket checks.
+  function why(raw) {
+    var glob = normalize(raw);
+    if (!glob) return 'names no path';
     if (/\s/.test(glob)) return 'contains whitespace; use ? or * for a space';
     if (glob.indexOf('\\') >= 0) return 'use / as the separator (no backslashes)';
     if (/^[/~]/.test(glob) || /^[A-Za-z]:/.test(glob)) {
@@ -20,7 +34,8 @@
     }
     var segments = glob.split('/');
     if (segments.indexOf('..') >= 0) return '.. segments are not allowed';
-    if (glob.length > MAX_LEN) return 'longer than ' + MAX_LEN + ' characters';
+    // Characters, as the server counts them, not UTF-16 code units.
+    if (Array.from(glob).length > MAX_LEN) return 'longer than ' + MAX_LEN + ' characters';
     var depth = 0;
     for (var i = 0; i < glob.length; i++) {
       var c = glob.charAt(i);
