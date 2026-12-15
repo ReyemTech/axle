@@ -1711,7 +1711,6 @@ async fn validate_reports_cross_scope_row_as(owner: Option<&str>) {
 }
 
 /// The `delivery_merges` migration's version: its backfill reads every merged PR snapshot.
-#[cfg(feature = "pg-tests")]
 const DELIVERY_MERGES: i64 = 202612132230;
 
 /// Times the `delivery_merges` backfill on Postgres at several sizes (comma-separated
@@ -1767,9 +1766,14 @@ async fn delivery_merges_backfill_is_fast_postgres() {
     }
 }
 
+/// Patched copies that restructure their original's queries, each with a test proving it
+/// writes the same rows as the original (`patched_delivery_merges_writes_identical_rows`).
+const EQUIVALENCE_TESTED: &[(&str, i64)] = &[("sqlite", DELIVERY_MERGES)];
+
 /// The patched copies (`store::migrate::*_PATCHES`) keep their originals' checksums, so a
-/// database that applied the original still matches, and differ from the originals only by
-/// `ANALYZE` lines (and the blank line after them), so their effect is the same.
+/// database that applied the original still matches, and either differ from the originals
+/// only by `ANALYZE` lines (and the blank line after them) or are in `EQUIVALENCE_TESTED`,
+/// so their effect is the same.
 #[test]
 fn patched_migrations_only_add_analyze() {
     use axle::store::migrate::{POSTGRES, POSTGRES_PATCHES, SQLITE, SQLITE_PATCHES};
@@ -1800,6 +1804,7 @@ fn patched_migrations_only_add_analyze() {
                 copy, original,
                 "{backend} {name}: a patch changes something"
             );
+            let restructured = EQUIVALENCE_TESTED.contains(&(backend, patch.version));
             let mut kept = Vec::new();
             let mut lines = copy.lines().peekable();
             while let Some(line) = lines.next() {
@@ -1816,11 +1821,13 @@ fn patched_migrations_only_add_analyze() {
                 }
                 kept.push(line);
             }
-            assert_eq!(
-                kept,
-                original.lines().collect::<Vec<_>>(),
-                "{backend} {name}: the copy only adds ANALYZE lines"
-            );
+            if !restructured {
+                assert_eq!(
+                    kept,
+                    original.lines().collect::<Vec<_>>(),
+                    "{backend} {name}: the copy only adds ANALYZE lines"
+                );
+            }
             let migration = migrator
                 .iter()
                 .find(|m| m.version == patch.version)
@@ -1847,6 +1854,169 @@ fn patched_migrations_only_add_analyze() {
         let shipped = versions(&format!("migrations/{backend}"));
         assert_eq!(migrator.iter().count(), shipped.len(), "{backend}");
     }
+}
+
+/// The SQLite patched `delivery_merges` (an indexed temp table of the `auto_merged` numbers
+/// instead of a scan of the repo's events per merge) writes exactly the rows the shipped
+/// file writes: both run on the same seeded database of two scopes, 300 tasks each, with
+/// auto-merges naming one PR, several (one in another repo, one as text) or a scalar,
+/// merges from the UI, `numbers` on other kinds, a task with PRs in two repos, PRs without
+/// a snapshot and snapshots without a `task_prs` row.
+#[tokio::test]
+async fn patched_delivery_merges_writes_identical_rows() {
+    const SEED: &str = "
+        INSERT INTO scopes (id, name, created_at)
+        VALUES ('00000000-0000-0000-0000-000000000002', 'second', '2026-01-01T00:00:00Z');
+        CREATE TEMP TABLE sc AS SELECT id, row_number() OVER (ORDER BY id) AS k FROM scopes;
+        CREATE TEMP TABLE seq AS WITH RECURSIVE r(i) AS
+            (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300) SELECT i FROM r;
+        INSERT INTO projects (id, key, display_name, created_at, scope_id)
+        SELECT 'proj-' || k || '-' || i, 'p' || k || '-' || i, 'P', '2026-01-01T00:00:00Z', id
+          FROM sc, seq WHERE i <= 4;
+        INSERT INTO project_delivery (project_id, repo, updated_at, scope_id)
+        SELECT 'proj-' || k || '-' || i, 'Org/Repo' || i, '2026-01-01T00:00:00Z', id
+          FROM sc, seq WHERE i <= 3;
+        INSERT INTO tasks (id, project_id, title, created_at, updated_at, status, scope_id)
+        SELECT 'task-' || k || '-' || i, 'proj-' || k || '-' || (i % 4 + 1), 't',
+               '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'done', id
+          FROM sc, seq;
+        INSERT INTO task_events (id, task_id, kind, payload, created_at, scope_id)
+        SELECT 'ev-' || k || '-' || i, 'task-' || k || '-' || i,
+               CASE WHEN i % 3 = 1 THEN 'merged_from_ui' WHEN i % 5 = 2 THEN 'posted'
+                    ELSE 'auto_merged' END,
+               CASE WHEN i % 3 = 1 THEN json_object('number', i)
+                    WHEN i % 11 = 2 THEN NULL
+                    WHEN i % 9 = 0 THEN json_object('numbers',
+                        json_array(i, i + 1, i + 4, CAST(i + 8 AS TEXT)))
+                    WHEN i % 15 = 0 THEN json_object('numbers', i)
+                    ELSE json_object('numbers', json_array(i)) END,
+               '2026-06-01T00:00:00.000000Z', id
+          FROM sc, seq;
+        INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, head_ref,
+                              base_ref, title, state, merged_at, merge_commit_sha, linked_at,
+                              default_branch, scope_id)
+        SELECT 'task-' || k || '-' || i, 'proj-' || k || '-' || (i % 4 + 1),
+               'org/repo' || (i % 4 + 1), i, 'https://x/' || (i % 4 + 1) || '/' || i, 'agent',
+               CASE WHEN i % 50 = 0 THEN 'release-plz-x' ELSE 'b' || i END,
+               CASE WHEN i % 13 = 0 THEN 'master' ELSE 'main' END,
+               CASE WHEN i % 3 = 1 THEN 'fix: thing ' || i ELSE 'feat: thing ' || i END,
+               CASE WHEN i % 17 = 0 THEN 'open' ELSE 'merged' END,
+               strftime('%Y-%m-%dT%H:%M:%f000Z', '2026-01-01', '+' || i || ' hours'), hex(i),
+               '2026-01-01T00:00:00Z', CASE WHEN i % 13 = 0 THEN NULL ELSE 'main' END, id
+          FROM sc, seq WHERE i % 10 <> 7;
+        INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, base_ref,
+                              title, state, merged_at, linked_at, default_branch, scope_id)
+        SELECT 'task-' || k || '-' || i, 'proj-' || k || '-1', 'org/other', i + 1,
+               'https://x/other/' || i, 'agent', 'main', 'feat: other', 'merged',
+               strftime('%Y-%m-%dT%H:%M:%f000Z', '2026-01-01', '+' || i || ' hours'),
+               '2026-01-01T00:00:00Z', 'main', id
+          FROM sc, seq WHERE i % 18 = 0;
+        INSERT INTO pr_snapshots (forge, host, repo_path, number, head_sha, base_sha, state,
+                                  draft, ci, merge_state, snapshot, credential, taken_at,
+                                  scope_id)
+        SELECT 'github', 'github.com', 'Org/Repo' || (i % 4 + 1), i, 'h', 'b', 'merged', 0,
+               'passing', 'clean',
+               json_object('change', json_object(
+                   'title', CASE WHEN i % 3 = 1 THEN 'fix: thing ' || i
+                                 ELSE 'feat: thing ' || i END,
+                   'merge_commit_sha', hex(i),
+                   'merged_at', strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01',
+                                         '+' || i || ' hours'),
+                   'source_branch', CASE WHEN i % 50 = 0 THEN 'release-plz-x' ELSE 'b' || i END,
+                   'target_branch', 'main', 'default_branch', 'main',
+                   'files', json_array(
+                       json_object('path', 'src/m' || ((i * 7) % 40) || '.rs'),
+                       json_object('path', 'src/m' || ((i * 7 + 13) % 40) || '.rs'),
+                       json_object('path', 'Cargo.lock')))),
+               'c', '2026-06-01T00:00:00Z', id
+          FROM sc, seq WHERE i % 4 <> 0;
+    ";
+    let name = versions("migrations/sqlite")
+        .remove(&DELIVERY_MERGES)
+        .expect("delivery_merges");
+    let original = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations/sqlite")
+            .join(name),
+    )
+    .expect("original");
+    let patch = axle::store::migrate::SQLITE_PATCHES
+        .iter()
+        .find(|p| p.version == DELIVERY_MERGES)
+        .expect("patched");
+    let dir = migrations_below("sqlite", DELIVERY_MERGES);
+    let mut written = Vec::new();
+    for sql in [original.as_str(), patch.sql] {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("sqlite");
+        Migrator::new(dir.0.as_path())
+            .await
+            .expect("source")
+            .run(&pool)
+            .await
+            .expect("earlier migrations");
+        sqlx::raw_sql(SEED).execute(&pool).await.expect("seed");
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .expect("delivery_merges");
+        tx.commit().await.expect("commit");
+        let kinds: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT scope_id, merged_by_kind, count(*) FROM delivery_merges GROUP BY 1, 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("kinds");
+        assert_eq!(kinds.len(), 6, "every kind in both scopes: {kinds:?}");
+        // Each database creates its own default scope: compare it by name.
+        let default: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+            .fetch_one(&pool)
+            .await
+            .expect("default scope");
+        let mut rows = Vec::new();
+        for table in ["delivery_merges", "delivery_merge_files"] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT 'quote(' || name || ')' FROM pragma_table_info('{table}') ORDER BY cid"
+            )))
+            .fetch_all(&pool)
+            .await
+            .expect("columns");
+            let row = columns.join(" || ',' || ");
+            let mut written: Vec<String> = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+                format!("SELECT {row} FROM {table}"),
+            ))
+            .fetch_all(&pool)
+            .await
+            .expect("rows")
+            .into_iter()
+            .map(|r| r.replace(&default, "default"))
+            .collect();
+            written.sort();
+            rows.push(written);
+        }
+        pool.close().await;
+        written.push(rows);
+    }
+    let [merges, files] = &written[0][..] else {
+        unreachable!()
+    };
+    assert!(
+        merges
+            .iter()
+            .filter(|r| r.contains("'fix_forward'"))
+            .count()
+            > 10,
+        "fix-forwards linked"
+    );
+    assert!(files.len() > 500, "merge files: {}", files.len());
+    assert_eq!(
+        written[0], written[1],
+        "the patched copy writes the same rows"
+    );
 }
 
 /// One `delivery_merges` run over `n` merged PRs: the time it took and the rows it wrote.

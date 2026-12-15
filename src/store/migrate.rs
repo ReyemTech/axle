@@ -26,8 +26,9 @@ use sqlx::migrate::{Migrate, MigrateError, Migration, Migrator};
 /// a better plan, under the original's checksum: a database that applied the original still
 /// matches, and one where it is pending runs the copy. The copies live in
 /// `migrations/patched/<backend>/` under the original's file name; a test proves each one
-/// differs from its original only by what the patch is allowed to add. This is the one way
-/// to fix a shipped migration's speed (see AGENTS.md, "Migration versions").
+/// differs from its original only by added `ANALYZE` statements, or writes the same rows.
+/// This is the one way to fix a shipped migration's speed (see AGENTS.md, "Migration
+/// versions").
 #[derive(Debug, Clone, Copy)]
 pub struct Patch {
     pub version: i64,
@@ -44,8 +45,15 @@ pub const POSTGRES_PATCHES: &[Patch] = &[Patch {
     sql: include_str!("../../migrations/patched/postgres/202612132230_delivery_merges.sql"),
 }];
 
-/// SQLite's planner picks the indexed plan without statistics: no patch.
-pub const SQLITE_PATCHES: &[Patch] = &[];
+/// `delivery_merges` asked, for each merge, whether an `auto_merged` event of its repo's
+/// tasks names it, reading every such event's `numbers` array: quadratic, about 200 s at
+/// 16,000 merges. The copy expands the numbers once into an indexed temp table and looks
+/// each merge up in it; `patched_delivery_merges_writes_identical_rows` proves the rows
+/// are the same.
+pub const SQLITE_PATCHES: &[Patch] = &[Patch {
+    version: 202612132230,
+    sql: include_str!("../../migrations/patched/sqlite/202612132230_delivery_merges.sql"),
+}];
 
 /// The Postgres migrations, patched, tolerating a newer axl's additive ones.
 pub static POSTGRES: LazyLock<Migrator> = LazyLock::new(|| Migrator {
