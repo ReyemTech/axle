@@ -2109,6 +2109,13 @@ pub trait Store: Send + Sync {
         &self,
         task: uuid::Uuid,
     ) -> StoreResult<Vec<EngineAction>>;
+    /// The newest row (by `last_seen_at`) of rule `rule` on each PR of `keys`, in one read
+    /// (a page that shows several PRs' latest decision, such as the board's merge risk).
+    async fn latest_engine_actions_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineAction>>;
     /// Stores a mark; `false` when (PR, head, rule) has one already (it is kept).
     async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
     /// Replaces the detail of the (PR, head, rule) mark, keeping its `created_at`; `false`

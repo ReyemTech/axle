@@ -1188,7 +1188,7 @@ macro_rules! pr_cols {
          linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch,
          ci_failing_since, closed_at, codex_commits, review_requested_head, review_wanted_head,
          review_cap_reached, review_cap_noted, review_diff_head, review_diff_hash,
-         merge_queue_state, merge_queue_position, merge_queue_head"
+         merge_queue_state, merge_queue_position, merge_queue_head, codex_clean_commits"
     };
 }
 
@@ -1219,6 +1219,9 @@ pub(super) fn pr_from(row: &PgRow) -> StoreResult<TaskPr> {
         review_marks: crate::domain::ReviewMarks {
             codex_commits: crate::domain::ReviewMarks::parse_codex(
                 row.try_get::<&str, _>("codex_commits")?,
+            ),
+            codex_clean_commits: crate::domain::ReviewMarks::parse_codex(
+                row.try_get::<&str, _>("codex_clean_commits")?,
             ),
             requested_head: row.try_get("review_requested_head")?,
             wanted_head: row.try_get("review_wanted_head")?,

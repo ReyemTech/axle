@@ -268,6 +268,7 @@ async fn reviewed(
                 rounds: Some(rounds),
                 repo: "acme/web".into(),
                 codex_commits: vec![],
+                codex_clean_commits: vec![],
                 findings: findings
                     .iter()
                     .map(|(id, s)| NewFinding {
@@ -495,6 +496,7 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
                 rounds: Some(2),
                 repo: "acme/web".into(),
                 codex_commits: vec!["aa1".into()],
+                codex_clean_commits: vec![],
                 findings: vec![],
                 settled: vec![],
                 note: None,

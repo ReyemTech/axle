@@ -26,6 +26,7 @@ use crate::service::delivery::readiness::{Blocker, MergeReason, Readiness};
 use crate::service::settings;
 use crate::service::tasks::Progress;
 use crate::store::{Store, StoreError, StoreResult, TaskFilter, TaskOrder};
+use crate::ui::auto_merge::MergeRisk;
 
 /// The Done column shows at most this many cards (`Ack all` acks exactly these).
 pub const DONE_COLUMN_LIMIT: u32 = 50;
@@ -549,8 +550,9 @@ pub struct CardView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShipTag {
     /// In PR, and every open PR of its stack is ready: CI passing, merge state clean, no
-    /// change request, not queued (`service::delivery::readiness`).
-    ReadyToMerge,
+    /// change request, not queued (`service::delivery::readiness`). With the risk tier
+    /// auto-merge decided for its current PR, when one is known (`with_merge_risk`).
+    ReadyToMerge(Option<MergeRisk>),
     /// In PR (or not yet there): waiting for the owner's merge, with what still stands in
     /// the way when GitHub has read the stack (`None`: nothing to judge by).
     NeedsMerge(Option<MergeReason>),
@@ -601,7 +603,7 @@ impl ShipTag {
             return self;
         }
         match crate::service::delivery::readiness::merge_readiness_with_removals(stack, removals) {
-            Readiness::Ready => Self::ReadyToMerge,
+            Readiness::Ready => Self::ReadyToMerge(None),
             Readiness::NotReady(r) if matches!(r.blocker, Blocker::RemovedFromQueue(_)) => {
                 Self::RemovedFromQueue(r)
             }
@@ -610,11 +612,23 @@ impl ShipTag {
         }
     }
 
+    /// A Ready tag with the risk tier auto-merge decided for the stack's current PR
+    /// (`store::current_pr`), from `risks` (by PR URL, `auto_merge::merge_risks`); any other
+    /// tag, or a PR with no known tier, as it is.
+    pub fn with_merge_risk(self, stack: &[TaskPr], risks: &HashMap<String, MergeRisk>) -> Self {
+        match self {
+            Self::ReadyToMerge(None) => Self::ReadyToMerge(
+                crate::store::current_pr(stack).and_then(|p| risks.get(&p.url).copied()),
+            ),
+            other => other,
+        }
+    }
+
     /// Whether the card waits on the human (its merge).
     pub fn needs_you(&self) -> bool {
         matches!(
             self,
-            Self::ReadyToMerge | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
+            Self::ReadyToMerge(_) | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
         )
     }
 
@@ -622,7 +636,7 @@ impl ShipTag {
     /// stage.
     pub fn order(&self) -> u8 {
         match self {
-            Self::ReadyToMerge => 0,
+            Self::ReadyToMerge(_) => 0,
             Self::NeedsMerge(Some(_)) => 1,
             Self::RemovedFromQueue(_) => 1,
             Self::NeedsMerge(None) => 2,
@@ -636,7 +650,8 @@ impl ShipTag {
 
     pub fn text(&self) -> String {
         match self {
-            Self::ReadyToMerge => "Ready to merge".into(),
+            Self::ReadyToMerge(None) => "Ready to merge".into(),
+            Self::ReadyToMerge(Some(risk)) => format!("Ready to merge · {}", risk.word()),
             Self::NeedsMerge(None) => "needs your merge".into(),
             Self::NeedsMerge(Some(r)) => format!("needs your merge · {}", r.text()),
             Self::RemovedFromQueue(r) => {
@@ -668,7 +683,7 @@ impl ShipTag {
     /// The chip's `data-chip` suffix (`ship-merge`, …).
     pub fn key(&self) -> &'static str {
         match self {
-            Self::ReadyToMerge => "ready",
+            Self::ReadyToMerge(_) => "ready",
             Self::NeedsMerge(_) => "merge",
             Self::RemovedFromQueue(_) => "removed",
             Self::AgentWorking => "working",
@@ -682,10 +697,21 @@ impl ShipTag {
     /// The tag's tooltip.
     pub fn tip(&self) -> String {
         match self {
-            Self::ReadyToMerge => {
-                "Ready to merge: every open pull request of its stack has CI passing, merges \
-                 cleanly, has no change request and is not in the merge queue"
-                    .into()
+            Self::ReadyToMerge(risk) => {
+                let ready = "Ready to merge: every open pull request of its stack has CI \
+                             passing, merges cleanly, has no change request and is not in the \
+                             merge queue";
+                match risk {
+                    None => ready.into(),
+                    Some(MergeRisk::High) => format!(
+                        "{ready}. High risk: auto-merge leaves this merge to you (the task \
+                         page names the high-risk paths)"
+                    ),
+                    Some(MergeRisk::Low) => format!(
+                        "{ready}. Low risk: it cleared every auto-merge gate, so auto-merge \
+                         takes it"
+                    ),
+                }
             }
             Self::NeedsMerge(None) => "In PR: waiting for you to merge the pull request".into(),
             Self::NeedsMerge(Some(_)) => {
@@ -2133,13 +2159,16 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
         }
     }
     // The frame does not know the viewer's layout: the tag shows only in Shipping.
-    let removals = if task.status == TaskStatus::Delivering
+    let (removals, risks) = if task.status == TaskStatus::Delivering
         && delivery.as_ref().is_some_and(|d| d.github_enabled)
     {
         let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-        super::delivery::queue_removals(&*state.store, &host, &stack).await?
+        (
+            super::delivery::queue_removals(&*state.store, &host, &stack).await?,
+            super::auto_merge::merge_risks(&*state.store, &host, [&stack[..]]).await?,
+        )
     } else {
-        HashMap::new()
+        (HashMap::new(), HashMap::new())
     };
     card.ship = ship_tag_one(task, delivery.as_ref(), &stack).map(|tag| {
         tag.with_queue_removals(
@@ -2148,6 +2177,7 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
             delivery.as_ref().is_some_and(|d| d.github_enabled),
             task.status,
         )
+        .with_merge_risk(&stack, &risks)
     });
     Ok(())
 }
@@ -2361,16 +2391,29 @@ impl StageBoard {
         } else {
             super::delivery::queue_removals(&*self.store, &self.engine_host, &removal_rows).await?
         };
+        // The risk tier of each delivering GitHub task's current PR, in one read.
+        let risks = super::auto_merge::merge_risks(
+            &*self.store,
+            &self.engine_host,
+            self.tagged
+                .iter()
+                .filter(|(t, _)| t.status == TaskStatus::Delivering && github_tasks.contains(&t.id))
+                .filter_map(|(t, _)| stacks.get(&t.id).map(Vec::as_slice)),
+        )
+        .await?;
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
-            let tag = tag.clone().with_queue_removals(
-                stack,
-                &removals,
-                self.github.contains(&t.project_id),
-                t.status,
-            );
+            let tag = tag
+                .clone()
+                .with_queue_removals(
+                    stack,
+                    &removals,
+                    self.github.contains(&t.project_id),
+                    t.status,
+                )
+                .with_merge_risk(stack, &risks);
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);

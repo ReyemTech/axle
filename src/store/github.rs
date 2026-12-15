@@ -205,6 +205,10 @@ pub struct ReviewWrite {
     /// Commits this read says Codex reviewed (a review's commit, a receipt in the
     /// conversation): added to the PR's `codex_commits`, each once.
     pub codex_commits: Vec<String>,
+    /// Those of `codex_commits` whose round was clean: added to the PR's
+    /// `codex_clean_commits`, each once; a commit of `codex_commits` not among them leaves
+    /// it (`domain::merge_clean_commits`).
+    pub codex_clean_commits: Vec<String>,
     /// New review comments with a severity badge (one already recorded is left alone).
     pub findings: Vec<NewFinding>,
     /// Findings that are settled now: `(comment id, state)`. Only an open finding moves.

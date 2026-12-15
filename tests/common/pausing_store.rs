@@ -2492,6 +2492,15 @@ impl Store for PausingStore {
         self.inner.engine_marks(key).await
     }
 
+    async fn latest_engine_actions_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineAction>> {
+        self.before("latest_engine_actions_of_rule").await;
+        self.inner.latest_engine_actions_of_rule(rule, keys).await
+    }
+
     async fn engine_marks_of_rule(
         &self,
         rule: &str,

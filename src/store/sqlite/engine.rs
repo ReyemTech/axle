@@ -914,6 +914,46 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) async fn latest_engine_actions_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineAction>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_scope = self.db.scope();
+        // Each PR as a `[forge, host, repo, number]` array, so the read can use the
+        // `engine_actions_pr` index column by column.
+        let wanted = serde_json::Value::from(
+            keys.iter()
+                .map(|k| serde_json::json!([k.forge, k.host, k.repo_path, k.number]))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            action_cols!(),
+            " FROM (SELECT e.*, ROW_NUMBER() OVER (
+                        PARTITION BY e.forge, e.host, e.repo_path, e.number
+                        ORDER BY e.last_seen_at DESC, e.id DESC) AS n_row
+                      FROM engine_actions e
+                     WHERE e.scope_id = ?1 AND e.rule = ?2
+                       AND (e.forge, e.host, e.repo_path, e.number) IN (
+                           SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                                  json_extract(value, '$[2]'), json_extract(value, '$[3]')
+                             FROM json_each(?3)))
+              WHERE n_row = 1
+              ORDER BY forge, host, repo_path, number"
+        ))
+        .bind(in_scope)
+        .bind(rule)
+        .bind(wanted)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
     pub(super) async fn engine_marks_of_rule(
         &self,
         rule: &str,

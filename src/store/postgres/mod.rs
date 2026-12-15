@@ -2203,6 +2203,14 @@ impl Store for PostgresStore {
         PostgresStore::engine_marks(self, key).await
     }
 
+    async fn latest_engine_actions_of_rule(
+        &self,
+        rule: &str,
+        keys: &[super::PrKey],
+    ) -> StoreResult<Vec<super::EngineAction>> {
+        PostgresStore::latest_engine_actions_of_rule(self, rule, keys).await
+    }
+
     async fn engine_marks_of_rule(
         &self,
         rule: &str,

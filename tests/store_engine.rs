@@ -658,6 +658,54 @@ store_matrix!(latest_engine_actions_for_task_one_per_rule, |store: Arc<
     assert_eq!(got, [("ci_note", "new"), ("review_round", "rr")]);
 });
 
+store_matrix!(latest_engine_actions_of_rule_newest_per_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let (a, b, c) = (key(7), on_repo("acme/api", 7), key(8));
+    record(&store, &Act::new(&a, "auto_merge", "old"), T0).await;
+    record(
+        &store,
+        &Act::new(&a, "auto_merge", "new"),
+        T0 + Duration::minutes(2),
+    )
+    .await;
+    // Another rule, newer, on the same PR is not this rule's.
+    record(
+        &store,
+        &Act::new(&a, "ci_note", "ci"),
+        T0 + Duration::minutes(5),
+    )
+    .await;
+    // The same number in another repository is another PR.
+    record(&store, &Act::new(&b, "auto_merge", "api"), T0).await;
+    // A PR not asked for is left out.
+    record(&store, &Act::new(&c, "auto_merge", "unasked"), T0).await;
+
+    assert!(
+        store
+            .latest_engine_actions_of_rule("auto_merge", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let rows = store
+        .latest_engine_actions_of_rule("auto_merge", &[a.clone(), b.clone(), key(9)])
+        .await
+        .unwrap();
+    let mut got: Vec<(String, i64, &str)> = rows
+        .iter()
+        .map(|r| (r.key.repo_path.clone(), r.key.number, r.reason.as_str()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("acme/api".to_string(), 7, "api"),
+            (a.repo_path.clone(), 7, "new"),
+        ]
+    );
+});
+
 store_matrix!(
     latest_engine_actions_for_task_keeps_each_repo,
     |store: Arc<dyn Store>| async move {

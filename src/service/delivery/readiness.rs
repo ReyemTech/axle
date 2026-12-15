@@ -74,8 +74,8 @@ pub enum Blocker {
     /// GitHub's merge state `blocked` (a branch protection rule).
     MergeBlocked,
     CiRunning,
-    /// No review yet, no review on the current head (`review_on_head`), or GitHub's merge
-    /// state `unstable`.
+    /// No review yet (no PR review, no Codex round on the head and none carried to it), no
+    /// review on the current head (`review_on_head`), or GitHub's merge state `unstable`.
     ReviewPending,
     NoCi,
 }
@@ -167,6 +167,25 @@ fn review_on_head(pr: &TaskPr) -> bool {
     marks.codex_commits.is_empty() || rounded || on_head(&marks.diff_head)
 }
 
+/// Whether a review stands for `pr`'s head without a PR review object: a clean Codex round
+/// on the head (Codex can answer with only its summary comment, which GitHub keeps no review
+/// for), or a review carried forward to the head after a rebase-only push. The engine's
+/// clean check accepts both (`by_round`, `carried` in `auto_complete::unclean`), so a PR
+/// whose `review_state` is `None` is reviewed when either holds. A round whose summary
+/// reports findings is not: it may leave no review thread for the engine's Reopen rule, and
+/// a task completed by hand skips the clean check.
+fn reviewed_without_review(pr: &TaskPr) -> bool {
+    let Some(head) = pr.head_sha.as_deref().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let marks = &pr.review_marks;
+    marks.codex_clean(head)
+        || marks
+            .diff_head
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(head))
+}
+
 /// The most important reason open PR `pr` cannot merge yet; `Err(())` when its merge state
 /// is not known (not read, or GitHub still computing it) and nothing else stands.
 fn blocker(pr: &TaskPr, removed: Option<&RemovedFromQueue>) -> Result<Option<Blocker>, ()> {
@@ -193,7 +212,7 @@ fn blocker(pr: &TaskPr, removed: Option<&RemovedFromQueue>) -> Result<Option<Blo
         Some(Blocker::MergeBlocked)
     } else if pr.ci_state == CiState::Pending {
         Some(Blocker::CiRunning)
-    } else if pr.review_state == ReviewState::None
+    } else if (pr.review_state == ReviewState::None && !reviewed_without_review(pr))
         || !review_on_head(pr)
         || word == Some("unstable")
     {
@@ -492,6 +511,42 @@ pub(crate) mod tests {
         let mut other = ready_pr(7);
         other.review_marks.requested_head = Some("0ld00000".into());
         assert_eq!(merge_readiness(&[other]), Readiness::Ready);
+    }
+
+    #[test]
+    fn a_codex_round_on_the_head_counts_without_a_review_object() {
+        // #402: Codex answered with its summary comment only, so GitHub has no PR review
+        // (`review_state` None), but the row records its round on the head.
+        let mut p = ready_pr(7);
+        p.review_state = ReviewState::None;
+        p.review_marks.codex_commits = vec!["aaaaaaa".into()];
+        // A round whose summary reports findings (no review threads) is no review.
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // A clean round on the head is.
+        p.review_marks.codex_clean_commits = vec!["aaaaaaa".into()];
+        assert_eq!(merge_readiness(&[p.clone()]), Readiness::Ready);
+        // A review carried forward to this head after a rebase-only push counts too.
+        let mut carried = ready_pr(7);
+        carried.review_state = ReviewState::None;
+        carried.review_marks.codex_commits = vec!["0ld00000".into()];
+        carried.review_marks.diff_head = Some("aaaaaaaa1".into());
+        assert_eq!(merge_readiness(&[carried]), Readiness::Ready);
+        // A round on an earlier head only is still pending.
+        let mut old = ready_pr(7);
+        old.review_state = ReviewState::None;
+        old.review_marks.codex_commits = vec!["0ld00000".into()];
+        assert_eq!(reason(merge_readiness(&[old])), "review pending");
+        // The rest of `review_on_head` holds: a request for this head that only a carried
+        // review answers is pending.
+        let mut asked = ready_pr(7);
+        asked.review_state = ReviewState::None;
+        asked.review_marks.codex_commits = vec!["0ld00000".into()];
+        asked.review_marks.diff_head = Some("aaaaaaaa1".into());
+        asked.review_marks.requested_head = Some("aaaaaaaa1".into());
+        assert_eq!(reason(merge_readiness(&[asked])), "review pending");
+        // GitHub's merge state still decides: `unstable` waits.
+        p.mergeable = Some("unstable".into());
+        assert_eq!(reason(merge_readiness(&[p])), "review pending");
     }
 
     #[test]

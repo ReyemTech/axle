@@ -181,9 +181,15 @@ pub fn review_facts(s: &PrSnapshot, reviewer: &dyn ReviewService) -> ReviewFacts
             settled.push((id, FindingState::Answered));
         }
     }
+    let rounds = reviewer.rounds(s);
     ReviewFacts {
         state: review_state_of(s),
-        codex_commits: reviewer.rounds(s).into_iter().map(|r| r.sha).collect(),
+        codex_clean_commits: rounds
+            .iter()
+            .filter(|r| r.clean)
+            .map(|r| r.sha.clone())
+            .collect(),
+        codex_commits: rounds.into_iter().map(|r| r.sha).collect(),
         findings,
         settled,
         present: s.threads.complete.then_some(present),
