@@ -1322,6 +1322,15 @@ fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
     }
 }
 
+/// Whether an async merge request's `failed` message says the base branch merges through a
+/// merge queue, which takes no custom merge parameters (`sha`, `merge_method`): GitHub only
+/// enqueues a bare request there, so the PR goes to the queue through GraphQL instead
+/// (`enqueuePullRequest`, which keeps the head guard as `expectedHeadOid`).
+pub fn queue_rejects_merge_params(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("merge queue") && (m.contains("merge params") || m.contains("merge parameters"))
+}
+
 fn parse_async_merge(
     response: AsyncMergeResponse,
     pending_uuid: Option<&str>,
@@ -1479,6 +1488,17 @@ fn classify(status: StatusCode, headers: &HeaderMap, now: OffsetDateTime) -> GhE
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn a_merge_queue_refusing_merge_params_is_recognised() {
+        assert!(queue_rejects_merge_params(
+            "Custom merge params are not supported when merging via a merge queue"
+        ));
+        assert!(!queue_rejects_merge_params("Merge conflict"));
+        assert!(!queue_rejects_merge_params(
+            "The merge queue removed the pull request"
+        ));
+    }
 
     #[test]
     fn next_page_from_link() {

@@ -6,9 +6,12 @@
 //! `review.blocking_severity`. The merge goes out with `sha` set to the head whose CI Axle
 //! read, so a push in between is refused by GitHub (409) instead of merging untested code.
 //!
-//! The async merge API applies branch rules and selects direct merge or the merge queue via
-//! `merge_action: default`. Such a PR may read `blocked` rather than `clean` while ready, so
-//! `blocked` counts as ready when CI and review are otherwise clean.
+//! A PR whose base has a merge queue may read `blocked` rather than `clean` while ready, so
+//! `blocked` counts as ready when CI and review are otherwise clean. A merge queue refuses
+//! custom merge parameters (`sha`, `merge_method`) on the async route, so such a PR is
+//! enqueued through GraphQL (`enqueuePullRequest` with `expectedHeadOid`, the head still
+//! guarded); an async request the queue refused for its parameters is followed by that
+//! enqueue, once.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -17,6 +20,7 @@ use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::{PullRequest, Repository};
 use crate::delivery::github::client::{
     AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod, MergeRefused,
+    queue_rejects_merge_params,
 };
 use crate::delivery::links::RepoRef;
 use crate::domain::{
@@ -367,7 +371,7 @@ impl DeliveryService {
             let method = pending.method;
             (
                 head.clone(),
-                method,
+                Some(method),
                 AsyncMergeResult::Pending {
                     uuid: pending.uuid,
                     merge_method: Some(method),
@@ -396,7 +400,7 @@ impl DeliveryService {
                 if !self.store.start_pr_merge(id, &pending).await? {
                     return Err(MergeError::AlreadyPending);
                 }
-                (head.clone(), method)
+                (head.clone(), Some(method))
             } else {
                 (attempted_head, attempted_method)
             };
@@ -409,7 +413,14 @@ impl DeliveryService {
                     Err(MergeRefused::Gh(GhError::NotFound)) => {
                         return self
                             .reconcile_expired_pending(
-                                &task, &pr, merger, &repo, number, &uuid, &head, method,
+                                &task,
+                                &pr,
+                                merger,
+                                &repo,
+                                number,
+                                &uuid,
+                                &head,
+                                method.unwrap_or(MergeMethod::Merge),
                             )
                             .await;
                     }
@@ -419,11 +430,39 @@ impl DeliveryService {
             }
             result => (result, None),
         };
+        // The base merges through its merge queue, which refused the request's merge
+        // parameters: enqueued instead, once, at the head the request guarded. Should that
+        // fail too, the request is recorded as failed (so the next press starts afresh).
+        let result = match self
+            .enqueue_after_params_refused(merger, &repo, number, &head, &result)
+            .await
+        {
+            None => result,
+            Some(Ok(queued)) => queued,
+            Some(Err(error)) => {
+                let event = TaskEvent {
+                    id: Uuid::now_v7(),
+                    task_id: task.id,
+                    at: self.clock.now(),
+                    actor: Actor::Human,
+                    kind: TaskEventKind::MergeFailedFromUi,
+                    note: Some(format!(
+                        "GitHub's merge queue takes no merge parameters, and PR #{number} \
+                         could not be added to it"
+                    )),
+                    payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
+                };
+                self.record_merge_outcome(&task, &event, None, pending_uuid.as_deref())
+                    .await?;
+                return Err(error);
+            }
+        };
         match result {
             AsyncMergeResult::Merged { sha } => {
                 let merged = Merged {
                     number,
-                    method,
+                    // Only the async route merges, and it always names its method.
+                    method: method.unwrap_or(MergeMethod::Merge),
                     sha: sha.filter(|s| {
                         !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                     }),
@@ -448,14 +487,17 @@ impl DeliveryService {
                 Ok(MergeOutcome::Queued(queued))
             }
             AsyncMergeResult::Pending { uuid, .. } => Ok(MergeOutcome::Pending { number, uuid }),
-            AsyncMergeResult::Failed { .. } => {
+            AsyncMergeResult::Failed { message } => {
                 let event = TaskEvent {
                     id: Uuid::now_v7(),
                     task_id: task.id,
                     at: self.clock.now(),
                     actor: Actor::Human,
                     kind: TaskEventKind::MergeFailedFromUi,
-                    note: Some(format!("GitHub could not merge PR #{number}")),
+                    note: Some(format!(
+                        "GitHub could not merge PR #{number}: {}",
+                        crate::mcp::defuse(&crate::store::cap_chars(&message, 300))
+                    )),
                     payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
                 };
                 self.record_merge_outcome(&task, &event, None, pending_uuid.as_deref())
@@ -548,9 +590,33 @@ impl DeliveryService {
         pr: &TaskPr,
         number: i64,
         cutoff: Severity,
-    ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
-        self.merge_pr(merger, repo, number, MergeCaller::Ui { pr, cutoff })
+    ) -> Result<(String, Option<MergeMethod>, AsyncMergeResult), MergeError> {
+        self.merge_pr(merger, repo, number, MergeCaller::Ui { pr, cutoff }, false)
             .await
+    }
+
+    /// GitHub finished an async request as `failed` because the base merges through its
+    /// merge queue, which takes no custom merge parameters: the PR at `head` is enqueued
+    /// instead, once (GraphQL, the head still guarded). `None`: the failure was another.
+    pub(crate) async fn enqueue_after_params_refused(
+        &self,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        number: i64,
+        head: &str,
+        result: &AsyncMergeResult,
+    ) -> Option<Result<AsyncMergeResult, MergeError>> {
+        let AsyncMergeResult::Failed { message } = result else {
+            return None;
+        };
+        if !queue_rejects_merge_params(message) {
+            return None;
+        }
+        Some(
+            self.merge_pr(merger, repo, number, MergeCaller::Engine { head }, true)
+                .await
+                .map(|(_, _, r)| r),
+        )
     }
 
     /// Requests the merge of PR `number` at the head the caller judged, for **Merge PR** or
@@ -560,17 +626,24 @@ impl DeliveryService {
     /// tries the repository's merge methods in order (`MergeMethod::candidates`), enqueueing
     /// where GitHub says the base requires its merge queue. Never an admin merge.
     ///
-    /// A PR GitHub reads as `blocked`: the UI lets GitHub's async route decide (GHES checks
-    /// for a queue first); the engine merges it only when its base has a merge queue, the one
-    /// block a merge may go through. On a stacked PR (a GitHub stack), the request merges
-    /// every member up to and including `number`.
+    /// A PR GitHub reads as `blocked` is asked about its base's merge queue first: with one,
+    /// it is enqueued through GraphQL (`enqueuePullRequest` with `expectedHeadOid`), since
+    /// GitHub refuses custom merge parameters (`sha`, `merge_method`) on a queue's async
+    /// request. Without one, the UI lets GitHub's async route decide (approvals may still
+    /// clear) and the engine does not merge. `via_queue`: the base is known to merge through
+    /// its queue (an earlier request's parameters were refused for it), so the PR is enqueued
+    /// without asking. On a stacked PR (a GitHub stack), the request merges every member up
+    /// to and including `number`.
+    ///
+    /// The method is `None` for an enqueue through GraphQL: the queue merges with its own.
     pub async fn merge_pr(
         &self,
         merger: &GithubClient,
         repo: &RepoRef,
         number: i64,
         caller: MergeCaller<'_>,
-    ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
+        via_queue: bool,
+    ) -> Result<(String, Option<MergeMethod>, AsyncMergeResult), MergeError> {
         let head = match caller {
             MergeCaller::Ui { pr, cutoff } => {
                 let findings = self.store.review_findings(pr.task_id).await?;
@@ -604,32 +677,35 @@ impl DeliveryService {
         if live.draft {
             return Err(MergeError::GithubNotReady("it is a draft".into()));
         }
+        // The UI on github.com sends a PR whose base has no merge queue (or whose queue
+        // could not be read) to GitHub's async route, which decides; the engine and GHES do
+        // not merge a block they cannot name.
+        let async_decides = !engine && !merger.is_github_enterprise_server();
+        let mut queue = via_queue;
         match live.mergeable_state.as_deref() {
             Some("clean") => {}
-            Some("blocked") if !engine && !merger.is_github_enterprise_server() => {}
-            Some("blocked") => {
-                if merger
-                    .has_merge_queue(repo, &live.base.ref_)
-                    .await
-                    .map_err(MergeError::Read)?
-                {
-                    if merger.is_github_enterprise_server() {
-                        let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
-                        return Ok((head, MergeMethod::Merge, queued));
-                    }
-                    // github.com: the async route's `merge_action: default` enqueues it.
-                } else {
+            Some("blocked") if via_queue => {}
+            Some("blocked") => match merger.has_merge_queue(repo, &live.base.ref_).await {
+                Ok(true) => queue = true,
+                Ok(false) | Err(_) if async_decides => {}
+                Ok(false) => {
                     return Err(MergeError::GithubNotReady(
                         "branch rules block the merge".into(),
                     ));
                 }
-            }
+                Err(e) => return Err(MergeError::Read(e)),
+            },
             other => {
                 return Err(MergeError::GithubNotReady(format!(
                     "mergeable state {}",
                     other.unwrap_or("unknown")
                 )));
             }
+        }
+        // A queue takes a bare enqueue only; GraphQL's keeps the head guard.
+        if queue {
+            let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
+            return Ok((head, None, queued));
         }
         // The merge settings are read with the merge token: GitHub may leave them out for a
         // read-only token.
@@ -645,11 +721,11 @@ impl DeliveryService {
         let candidates = MergeMethod::candidates(&allowed);
         for (index, candidate) in candidates.iter().copied().enumerate() {
             match merger.merge_async(repo, number, &head, candidate).await {
-                Ok(accepted) => return Ok((head, candidate, accepted)),
+                Ok(accepted) => return Ok((head, Some(candidate), accepted)),
                 Err(MergeRefused::MethodNotAllowed) if index + 1 < candidates.len() => continue,
                 Err(MergeRefused::QueueRequired) => {
                     let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
-                    return Ok((head, candidate, queued));
+                    return Ok((head, None, queued));
                 }
                 Err(error) => return Err(MergeError::Refused(error)),
             }

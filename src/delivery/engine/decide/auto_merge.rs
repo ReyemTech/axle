@@ -58,6 +58,14 @@ pub const AUDITED: &str = "audited";
 /// the queue and a resume asked again). Every key derived from the request carries it, so
 /// the later request's recovery is not read as the earlier one's. Older marks lack it.
 pub const REQUEST_ID: &str = "request";
+/// The request mark's async merge request (GitHub's UUID), once GitHub accepted it and it
+/// was still being processed: a retry reads its result before sending again. Removed once
+/// its result is read (or expired).
+pub const REQUEST_UUID: &str = "uuid";
+/// The merge method GitHub accepted for [`REQUEST_UUID`].
+pub const REQUEST_METHOD: &str = "method";
+/// How many times a retry read [`REQUEST_UUID`] still pending.
+pub const PENDING_READS: &str = "pending_reads";
 /// When the request opened the mark (RFC 3339, Axle's clock, whole microseconds): what its
 /// audit wrote is at or after it, so an earlier request's audit at the same heads is not
 /// read as this one's. Older marks lack it.
