@@ -402,31 +402,46 @@ impl Projector {
             {
                 continue;
             }
-            // The owner was told to carry the rewritten ownerless branch (and any ownerless
-            // ones above it, on its path) already: record the marker (it suppresses a conflict
-            // note for the new tip) without a second note or wake, once.
-            // shortcut: any rewrite of a carried branch counts as the carrier's own push; a
-            // third party force-pushing that ownerless branch first goes unnoticed for this
-            // child until its next rewrite. Upgrade by matching the pushed head's ancestry.
+            // The owner was told to carry this ownerless branch and any ownerless branches
+            // above it. Suppress a second note only when the rewritten head includes the
+            // current head of the branch it is based on, as the owner's rebase command does.
+            // The PR author and commit authors do not identify who pushed, so a carried note
+            // alone is not enough to attribute this rewrite to the carrier.
             if let Some(above) = self
                 .delivery
                 .restack_carried(&child.task, child_number, parent_ref)
                 .await?
             {
-                let above: Vec<&str> = above.iter().map(String::as_str).collect();
-                self.delivery
-                    .record_restack_marker(
-                        &child.task,
-                        child_number,
-                        &above,
-                        number,
-                        parent_ref,
-                        old_head,
-                        new_head,
-                    )
-                    .await?;
-                store.claim_restack(&child.pr.url, new_head).await?;
-                continue;
+                let base_pr = rows.iter().find(|row| {
+                    row.pr.url != parent.pr.url
+                        && row.pr.repo == parent.pr.repo
+                        && row.pr.state == PrState::Open
+                        && row.pr.head_ref.as_deref() == Some(snap.change.target_branch.as_str())
+                });
+                if let (Some(base_pr), Some(forge)) = (base_pr, &self.forge)
+                    && let Some(base_sha) = base_pr.pr.head_sha.as_deref()
+                {
+                    match forge.contains(&snap.repo, base_sha, new_head).await {
+                        Ok(Some(true)) => {
+                            let above: Vec<&str> = above.iter().map(String::as_str).collect();
+                            self.delivery
+                                .record_restack_marker(
+                                    &child.task,
+                                    child_number,
+                                    &above,
+                                    number,
+                                    parent_ref,
+                                    old_head,
+                                    new_head,
+                                )
+                                .await?;
+                            store.claim_restack(&child.pr.url, new_head).await?;
+                            continue;
+                        }
+                        Err(_) => return Ok(false),
+                        Ok(Some(false) | None) => {}
+                    }
+                }
             }
             let branches: Vec<(&str, &str)> = branches
                 .iter()

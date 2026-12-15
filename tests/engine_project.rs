@@ -464,6 +464,11 @@ pub struct ScriptedForge {
     pub ones: std::sync::Mutex<Vec<PrSnapshot>>,
     pub recent: std::sync::Mutex<Vec<RecentChange>>,
     pub contains: std::sync::Mutex<Option<bool>>,
+    /// Scoped `contains` results, matched against `(commit, target)`.
+    pub contains_results:
+        std::sync::Mutex<std::collections::VecDeque<(String, String, Option<bool>)>>,
+    /// The ordered arguments passed to `contains`.
+    pub contains_log: std::sync::Mutex<Vec<(String, String)>>,
     /// `contains` fails with a transient error.
     pub contains_fails: std::sync::Mutex<bool>,
     /// `observe_one` of this number fails with a transient error.
@@ -525,11 +530,24 @@ impl Forge for ScriptedForge {
     async fn contains(
         &self,
         _repo: &ForgeRepo,
-        _commit: &str,
-        _target: &str,
+        commit: &str,
+        target: &str,
     ) -> Result<Option<bool>, ObserveError> {
+        self.contains_log
+            .lock()
+            .unwrap()
+            .push((commit.to_string(), target.to_string()));
         if *self.contains_fails.lock().unwrap() {
             return Err(ObserveError::Transient("compare failed".into()));
+        }
+        let mut results = self.contains_results.lock().unwrap();
+        if results
+            .front()
+            .is_some_and(|(expected_commit, expected_target, _)| {
+                expected_commit == commit && expected_target == target
+            })
+        {
+            return Ok(results.pop_front().unwrap().2);
         }
         Ok(*self.contains.lock().unwrap())
     }
@@ -723,6 +741,49 @@ impl Fx {
         kid.change.target_branch = "feat/parent".into();
         *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
         (child, forge, parent, kid)
+    }
+
+    /// PRs 9 → 12 → 15 → 18: two ownerless carried branches between the parent and owner.
+    async fn carried_stack(
+        &self,
+    ) -> (
+        TaskId,
+        Arc<ScriptedForge>,
+        PrSnapshot,
+        PrSnapshot,
+        PrSnapshot,
+        PrSnapshot,
+    ) {
+        let a_task = self.ownerless_task().await;
+        self.delivery
+            .link_pr(Caller::Human, a_task, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        let b_task = self.ownerless_task().await;
+        self.delivery
+            .link_pr(Caller::Human, b_task, "https://github.com/acme/web/pull/15")
+            .await
+            .unwrap();
+        let owner = self.unlinked_task("carrier").await;
+        self.delivery
+            .link_pr(Caller::Human, owner, "https://github.com/acme/web/pull/18")
+            .await
+            .unwrap();
+
+        let mut parent = snap(9, "pppp1111");
+        parent.change.source_branch = "feat/parent".into();
+        let mut a = snap(12, "aaaa1111");
+        a.change.source_branch = "feat/a".into();
+        a.change.target_branch = "feat/parent".into();
+        let mut b = snap(15, "bbbb1111");
+        b.change.source_branch = "feat/b".into();
+        b.change.target_branch = "feat/a".into();
+        let mut carrier = snap(18, "cccc1111");
+        carrier.change.source_branch = "feat/carrier".into();
+        carrier.change.target_branch = "feat/b".into();
+        let forge = Arc::new(ScriptedForge::default());
+        *forge.open.lock().unwrap() = vec![parent.clone(), a.clone(), b.clone(), carrier.clone()];
+        (owner, forge, parent, a, b, carrier)
     }
 
     /// A task nobody holds.
@@ -943,6 +1004,8 @@ store_matrix!(
         // (on 12, nothing above it) gets its note in its own thread.
         kid.change.head_sha = "kkkk2222".into();
         *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone(), leaf.clone()];
+        *forge.contains_results.lock().unwrap() =
+            std::collections::VecDeque::from([("pppp2222".into(), "kkkk2222".into(), Some(true))]);
         f.next_drain(&obs).await;
         f.next_drain(&obs).await;
         assert!(
@@ -1030,6 +1093,10 @@ store_matrix!(
             notes[0]
         );
         // 13's push is projected first, then 12's.
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("aaaa1111".into(), "bbbb2222".into(), Some(true)),
+            ("pppp2222".into(), "aaaa2222".into(), Some(true)),
+        ]);
         b.change.head_sha = "bbbb2222".into();
         *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
         f.next_drain(&obs).await;
@@ -1071,6 +1138,145 @@ store_matrix!(
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(f.events_of(middle, TaskEventKind::Restack).await, 1);
+    }
+);
+
+store_matrix!(
+    third_party_rewrite_of_carried_branch_notifies_its_carrier,
+    |store| async move {
+        let f = fx(store).await;
+        let (owner, forge, mut parent, mut a, b, carrier) = f.carried_stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+
+        // The first note tells 18's owner to carry ownerless branches 12 and 15.
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), a.clone(), b.clone(), carrier.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
+
+        // A third party rewrites branch 12 without rebasing it onto 9's new head.
+        a.change.head_sha = "aaaa3333".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), a.clone(), b.clone(), carrier.clone()];
+        *forge.contains_results.lock().unwrap() =
+            std::collections::VecDeque::from([("pppp2222".into(), "aaaa3333".into(), Some(false))]);
+        f.next_drain(&obs).await;
+
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #12")
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            forge
+                .contains_log
+                .lock()
+                .unwrap()
+                .contains(&("pppp2222".into(), "aaaa3333".into()))
+        );
+    }
+);
+
+store_matrix!(
+    carried_branch_rewrite_on_new_base_suppresses_duplicate_note,
+    |store| async move {
+        let f = fx(store).await;
+        let (owner, forge, mut parent, mut a, b, carrier) = f.carried_stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), a.clone(), b.clone(), carrier.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+
+        // This rewrite of branch 12 does contain the current head of its base, branch 9.
+        a.change.head_sha = "aaaa2222".into();
+        *forge.open.lock().unwrap() = vec![parent, a, b, carrier];
+        *forge.contains_results.lock().unwrap() =
+            std::collections::VecDeque::from([("pppp2222".into(), "aaaa2222".into(), Some(true))]);
+        f.next_drain(&obs).await;
+
+        assert!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #12")
+                .await
+                .is_empty()
+        );
+        assert!(
+            forge
+                .contains_log
+                .lock()
+                .unwrap()
+                .contains(&("pppp2222".into(), "aaaa2222".into()))
+        );
+    }
+);
+
+store_matrix!(
+    reverse_order_carried_rebases_use_each_current_base,
+    |store| async move {
+        let f = fx(store).await;
+        let (owner, forge, mut parent, mut a, mut b, mut carrier) = f.carried_stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+
+        // Force-pushing 9 tells 18's owner to carry branches 12 and 15.
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![carrier.clone(), b.clone(), a.clone(), parent.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
+
+        // The carrier rebases both ownerless branches and its own branch in one batch. The
+        // forge returns newest-first, opposite the required base-before-descendant order.
+        a.change.head_sha = "aaaa2222".into();
+        b.change.head_sha = "bbbb2222".into();
+        carrier.change.head_sha = "cccc2222".into();
+        *forge.open.lock().unwrap() = vec![carrier, b, a, parent];
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("pppp2222".into(), "aaaa2222".into(), Some(true)),
+            ("aaaa2222".into(), "bbbb2222".into(), Some(true)),
+        ]);
+        f.next_drain(&obs).await;
+
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
+        assert!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #12")
+                .await
+                .is_empty()
+        );
+        assert!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #15")
+                .await
+                .is_empty()
+        );
+        let queries = forge.contains_log.lock().unwrap();
+        let a_on_parent = queries
+            .iter()
+            .position(|q| q == &("pppp2222".into(), "aaaa2222".into()))
+            .unwrap();
+        let b_on_a = queries
+            .iter()
+            .position(|q| q == &("aaaa2222".into(), "bbbb2222".into()))
+            .unwrap();
+        assert!(a_on_parent < b_on_a, "{queries:?}");
     }
 );
 
