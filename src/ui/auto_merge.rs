@@ -325,7 +325,15 @@ pub async fn merge_risks<'a>(
         })
         .collect();
     // Every open PR read so far: its head, and the PR (and task) it is stacked on.
-    type Known = HashMap<PrKey, (String, Option<crate::domain::TaskId>)>;
+    type Known = HashMap<
+        PrKey,
+        (
+            String,
+            Option<crate::domain::TaskId>,
+            crate::domain::TaskId,
+            crate::domain::ProjectId,
+        ),
+    >;
     let add = |known: &mut Known, p: &crate::domain::TaskPr| {
         if p.state != PrState::Open || p.merged_at.is_some() {
             return;
@@ -335,7 +343,12 @@ pub async fn merge_risks<'a>(
         {
             known.insert(
                 key_at(&p.repo, n),
-                (head.to_string(), p.stacked_on.map(|(t, _)| t)),
+                (
+                    head.to_string(),
+                    p.stacked_on.map(|(t, _)| t),
+                    p.task_id,
+                    p.project_id,
+                ),
             );
         }
     };
@@ -368,7 +381,7 @@ pub async fn merge_risks<'a>(
         }
         let below: Vec<crate::domain::TaskId> = known
             .values()
-            .filter_map(|(_, t)| *t)
+            .filter_map(|(_, t, _, _)| *t)
             .filter(|t| !loaded.contains(t))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -402,7 +415,7 @@ pub async fn merge_risks<'a>(
             // A deciding PR is judged at its current head: unknown, no tier.
             let Some(h) = head
                 .take()
-                .or_else(|| known.get(&at).map(|(h, _)| h.clone()))
+                .or_else(|| known.get(&at).map(|(h, _, _, _)| h.clone()))
             else {
                 return (None, passed);
             };
@@ -455,8 +468,10 @@ pub async fn merge_risks<'a>(
         .collect();
     // "Low risk" says auto-merge takes it: not while auto-merge is now off, in shadow or
     // paused for the project, nor while any open PR of the stack carries a pause mark (a
-    // decision recorded before the change stands until the next pass). The settings are
-    // read once per project with a low tier to show, the pause marks in one read.
+    // decision recorded before the change stands until the next pass), nor while it is so for
+    // the project of any PR down the stack (a deciding PR may be another project's). The
+    // settings are read once per project with a low tier to show, the pause marks in one
+    // read.
     let low_keys: Vec<PrKey> = tiers
         .iter()
         .filter(|(_, _, t)| *t == MergeRisk::Low)
@@ -482,6 +497,30 @@ pub async fn merge_risks<'a>(
             .collect();
         pause_marked(&own)
     };
+    // The engine judges a PR by its task's project settings: the projects of the other
+    // tasks whose PRs a low stack passes, in one read (none when no stack spans tasks).
+    let other_tasks: Vec<crate::domain::TaskId> = tiers
+        .iter()
+        .filter(|(_, _, t)| *t == MergeRisk::Low)
+        .flat_map(|(current, keys, _)| {
+            keys.iter()
+                .filter_map(|k| known.get(k).map(|(_, _, t, _)| *t))
+                .filter(move |t| *t != current.task_id)
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let task_projects: HashMap<crate::domain::TaskId, crate::domain::ProjectId> =
+        if other_tasks.is_empty() {
+            HashMap::new()
+        } else {
+            store
+                .get_tasks(&other_tasks)
+                .await?
+                .into_iter()
+                .map(|t| (t.id, t.project_id))
+                .collect()
+        };
     let mut acting: std::collections::HashMap<crate::domain::ProjectId, bool> =
         std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
@@ -490,15 +529,46 @@ pub async fn merge_risks<'a>(
             if keys.iter().any(paused) {
                 continue;
             }
-            let on = match acting.get(&current.project_id) {
-                Some(on) => *on,
-                None => {
-                    let e = settings::effective_or_defaults(store, Some(current.project_id)).await;
-                    let on = e.auto_merge() == "on" && !e.auto_merge_paused();
-                    acting.insert(current.project_id, on);
-                    on
+            // The card's project, and for each PR down the stack its project and its task's
+            // (a deciding PR may be another project's task's).
+            let mut projects = vec![current.project_id];
+            let mut on = true;
+            for k in &keys {
+                let Some((_, _, task, pr_project)) = known.get(k) else {
+                    continue;
+                };
+                let task_project = if *task == current.task_id {
+                    None
+                } else if let Some(p) = task_projects.get(task) {
+                    Some(*p)
+                } else {
+                    // A task not read: its settings are unknown, so no tier is claimed.
+                    on = false;
+                    None
+                };
+                for p in std::iter::once(*pr_project).chain(task_project) {
+                    if !projects.contains(&p) {
+                        projects.push(p);
+                    }
                 }
-            };
+            }
+            if on {
+                for project in projects {
+                    let acts = match acting.get(&project) {
+                        Some(on) => *on,
+                        None => {
+                            let e = settings::effective_or_defaults(store, Some(project)).await;
+                            let acts = e.auto_merge() == "on" && !e.auto_merge_paused();
+                            acting.insert(project, acts);
+                            acts
+                        }
+                    };
+                    if !acts {
+                        on = false;
+                        break;
+                    }
+                }
+            }
             if !on {
                 continue;
             }

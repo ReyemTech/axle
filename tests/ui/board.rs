@@ -1439,20 +1439,23 @@ mod shipping {
         let cookie = app.login().await;
         let web = app.agent(WEB, "mac", "claude-code").await;
         set_stages(&app, &web, &[InPr, Merged]).await;
-        let lower = app.task(&web, "lower", None).await;
+        // The bottom PR's task is another project's.
+        let api = app.agent("github.com/acme/api", "mac", "claude-code").await;
+        set_stages(&app, &api, &[InPr, Merged]).await;
+        let lower = app.task(&api, "lower", None).await;
         let upper = app.task(&web, "upper", None).await;
         let top = app.task(&web, "top", None).await;
-        for (task, n) in [(&lower, 70_i64), (&upper, 71), (&top, 72)] {
-            app.claim(&web, task.id).await;
+        for (agent, task, n) in [(&api, &lower, 70_i64), (&web, &upper, 71), (&web, &top, 72)] {
+            app.claim(agent, task.id).await;
             app.state
                 .delivery
-                .link_pr(Caller::Agent(&web), task.id, &pr(n as usize))
+                .link_pr(Caller::Agent(agent), task.id, &pr(n as usize))
                 .await
                 .unwrap();
             app.state
                 .tasks
                 .complete(
-                    &web,
+                    agent,
                     task.id,
                     Completion {
                         summary: "done".into(),
@@ -1487,6 +1490,7 @@ mod shipping {
                 .unwrap()
         );
         auto_merge_mode(&app, &lower, "on").await;
+        auto_merge_mode(&app, &upper, "on").await;
         let tag_of = |page: &Page, title: &str| {
             let (titles, tags) = shipping(page);
             let i = titles.iter().position(|t| t == title).expect("the card");
@@ -1557,6 +1561,13 @@ mod shipping {
         assert_eq!(card_tag(upper.id).await, ["Ready to merge · low risk"]);
         // The card alone reads the tasks below it, two levels down.
         assert_eq!(card_tag(top.id).await, ["Ready to merge · low risk"]);
+        // Auto-merge switched to shadow for the bottom PR's project since: it will not take
+        // the stack, whatever the upper cards' project says.
+        auto_merge_mode(&app, &lower, "shadow").await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge");
+        assert_eq!(card_tag(top.id).await, ["Ready to merge"]);
+        auto_merge_mode(&app, &lower, "on").await;
         // The deciding PR's run stops below the top PR since: the top is not taken.
         auto_merge_decision(
             &app,
