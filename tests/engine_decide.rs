@@ -1453,12 +1453,15 @@ async fn repo_read(store: &Arc<dyn Store>, at: OffsetDateTime, ok: bool, truncat
 
 /// Whether the stack rules name unlinked PR #2 as PR #9's base, after a repository read
 /// that starts after #2's snapshot was taken.
-async fn named_after_read(store: Arc<dyn Store>, ok: bool, truncated: bool) -> bool {
+/// `reads`: `(ok, truncated)` of each read, a minute apart.
+async fn named_after_reads(store: Arc<dyn Store>, reads: &[(bool, bool)]) -> bool {
     let clock = Arc::new(TestClock::new(T0));
     let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
     unlinked_pr(&store, 2, "feat/b", "main").await;
     stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
-    repo_read(&store, T0 + Duration::minutes(1), ok, truncated).await;
+    for (i, (ok, truncated)) in (1..).zip(reads) {
+        repo_read(&store, T0 + Duration::minutes(i), *ok, *truncated).await;
+    }
     pass(&store, &clock).run().await;
     [
         reasons(&store, "stack_register", 9).await,
@@ -1474,7 +1477,7 @@ async fn named_after_read(store: Arc<dyn Store>, ok: bool, truncated: bool) -> b
 store_matrix!(
     pass_drops_an_unlinked_base_the_last_read_missed,
     |store: Arc<dyn Store>| async move {
-        assert!(!named_after_read(store, true, false).await);
+        assert!(!named_after_reads(store, &[(true, false)]).await);
     }
 );
 
@@ -1482,14 +1485,57 @@ store_matrix!(
 store_matrix!(
     pass_keeps_an_unlinked_base_after_a_failed_read,
     |store: Arc<dyn Store>| async move {
-        assert!(named_after_read(store, false, false).await);
+        assert!(named_after_reads(store, &[(false, false)]).await);
     }
 );
 
 store_matrix!(
     pass_keeps_an_unlinked_base_after_a_truncated_read,
     |store: Arc<dyn Store>| async move {
-        assert!(named_after_read(store, true, true).await);
+        assert!(named_after_reads(store, &[(true, true)]).await);
+    }
+);
+
+// A failed or truncated read after the complete one that missed the base does not bring
+// it back.
+store_matrix!(
+    pass_keeps_dropping_an_unlinked_base_after_later_failed_reads,
+    |store: Arc<dyn Store>| async move {
+        assert!(!named_after_reads(store, &[(true, false), (false, false), (true, true)]).await);
+    }
+);
+
+// Two unlinked PRs on the base branch: the higher one left the open list unseen, the lower
+// one is open and was refreshed. The lower one is the parent.
+store_matrix!(
+    pass_finds_the_open_unlinked_base_past_a_stale_one,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        unlinked_pr(&store, 4, "feat/b", "main").await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        repo_read(&store, T0 + Duration::minutes(1), true, false).await;
+        let mut fresh = snapshot("passing");
+        fresh.change.number = 2;
+        fresh.change.source_branch = "feat/b".into();
+        fresh.change.head_sha = format!("{:0>9}", 2);
+        fresh.checks.items.clear();
+        fresh.stack = Some(axle::delivery::engine::model::StackView {
+            read_at: T0 + Duration::minutes(2),
+            since: None,
+            membership: None,
+        });
+        fresh.taken_at = T0 + Duration::minutes(2);
+        store_snapshot(&store, &fresh).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_retarget", 9).await,
+            vec![
+                "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
+        );
     }
 );
 

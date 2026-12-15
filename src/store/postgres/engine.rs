@@ -346,33 +346,36 @@ impl PostgresStore {
         rows.iter().map(snapshot_from).collect()
     }
 
-    pub(super) async fn open_snapshot_by_head(
+    pub(super) async fn open_snapshots_by_head(
         &self,
         forge: &str,
         host: &str,
         repo_path: &str,
         branch: &str,
-    ) -> StoreResult<Option<StoredSnapshot>> {
+    ) -> StoreResult<Vec<StoredSnapshot>> {
         // The expression is the index's (`pr_snapshots_open_head`), word for word.
-        sqlx::query(concat!(
+        let rows = sqlx::query(concat!(
             "SELECT ",
             snapshot_cols!(),
             " FROM pr_snapshots
               WHERE forge = $1 AND host = $2 AND repo_path = $3
                 AND (snapshot -> 'change' ->> 'source_branch') = $4
                 AND state = 'open'
-              ORDER BY number DESC
-              LIMIT 1"
+                AND taken_at >= COALESCE((
+                    SELECT o.started_at FROM engine_observations o
+                     WHERE o.forge = $1 AND o.host = $2 AND o.repo_path = $3 AND o.number = 0
+                       AND o.outcome = 'ok' AND NOT o.truncated
+                     ORDER BY o.finished_at DESC, o.id DESC
+                     LIMIT 1), taken_at)
+              ORDER BY number DESC"
         ))
         .bind(forge)
         .bind(host)
         .bind(repo_path)
         .bind(branch)
-        .fetch_optional(&mut *self.db.read().await?)
-        .await?
-        .as_ref()
-        .map(snapshot_from)
-        .transpose()
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(snapshot_from).collect()
     }
 
     pub(super) async fn prune_engine_log(

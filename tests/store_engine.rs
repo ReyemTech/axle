@@ -350,7 +350,7 @@ fn head_json(source: &str) -> serde_json::Value {
 }
 
 store_matrix!(
-    open_snapshot_by_head_finds_the_open_pr_on_a_branch,
+    open_snapshots_by_head_finds_the_open_pr_on_a_branch,
     |store: Arc<dyn Store>| async move {
         let (b, c, other) = (
             head_json("feat/b"),
@@ -388,45 +388,95 @@ store_matrix!(
             let store = store.clone();
             async move {
                 store
-                    .open_snapshot_by_head("github", "github.com", repo, branch)
+                    .open_snapshots_by_head("github", "github.com", repo, branch)
                     .await
                     .unwrap()
+                    .iter()
                     .map(|s| s.key.number)
+                    .collect::<Vec<_>>()
             }
         };
-        // Several open PRs on one head: the highest number.
-        assert_eq!(by("feat/b", "reyemtech/axle").await, Some(7));
-        assert_eq!(by("feat/c", "reyemtech/axle").await, Some(5));
-        assert_eq!(by("feat/b", "reyemtech/other").await, Some(9));
-        assert_eq!(by("feat/x", "reyemtech/axle").await, None);
+        // Several open PRs on one head: highest number first.
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![7, 3]);
+        assert_eq!(by("feat/c", "reyemtech/axle").await, vec![5]);
+        assert_eq!(by("feat/b", "reyemtech/other").await, vec![9]);
+        assert!(by("feat/x", "reyemtech/axle").await.is_empty());
         // Another forge or host is another repo.
         assert!(
             store
-                .open_snapshot_by_head("gitlab", "github.com", "reyemtech/axle", "feat/b")
+                .open_snapshots_by_head("gitlab", "github.com", "reyemtech/axle", "feat/b")
                 .await
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
-
-        // Once #7 and #3 merge, nothing open is left on feat/b in the repo.
-        for n in [7, 3] {
-            let k = key(n);
-            let mut merged = write(&k, "x", &b, T0 + Duration::minutes(1));
-            merged.state = "merged";
-            store.upsert_pr_snapshot(&merged).await.unwrap();
-        }
-        assert_eq!(by("feat/b", "reyemtech/axle").await, None);
         // The row comes back whole.
         let got = store
-            .open_snapshot_by_head("github", "github.com", "reyemtech/axle", "feat/c")
+            .open_snapshots_by_head("github", "github.com", "reyemtech/axle", "feat/c")
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(got.key, key(5));
-        assert_eq!(got.snapshot, c);
-        assert_eq!(got.state, "open");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].key, key(5));
+        assert_eq!(got[0].snapshot, c);
+        assert_eq!(got[0].state, "open");
+
+        // A complete repo read that started after T0 refreshed #3 only: #7 left the open
+        // list. A PR-level read, or another repo's, proves nothing.
+        let repo = key(0);
+        let k3 = key(3);
+        store
+            .upsert_pr_snapshot(&write(&k3, "x", &b, T0 + Duration::minutes(1)))
+            .await
+            .unwrap();
+        fn read(k: &PrKey, at: OffsetDateTime) -> NewEngineObservation<'_> {
+            NewEngineObservation {
+                started_at: at,
+                ..obs(k, at + Duration::seconds(2), None)
+            }
+        }
+        store
+            .record_engine_observation(&read(&key(7), T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        store
+            .record_engine_observation(&read(&elsewhere_repo(), T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![7, 3]);
+        store
+            .record_engine_observation(&read(&repo, T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![3]);
+        // A later failed or truncated read does not bring #7 back.
+        let failed = NewEngineObservation {
+            started_at: T0 + Duration::minutes(2),
+            ..obs(&repo, T0 + Duration::minutes(3), Some("forge"))
+        };
+        store.record_engine_observation(&failed).await.unwrap();
+        let truncated = NewEngineObservation {
+            truncated: true,
+            ..read(&repo, T0 + Duration::minutes(4))
+        };
+        store.record_engine_observation(&truncated).await.unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![3]);
+        // The other repo's own complete read missed its #9 as well.
+        assert!(by("feat/b", "reyemtech/other").await.is_empty());
+
+        // Once #3 merges, nothing open is left on feat/b in the repo.
+        let mut merged = write(&k3, "x", &b, T0 + Duration::minutes(5));
+        merged.state = "merged";
+        store.upsert_pr_snapshot(&merged).await.unwrap();
+        assert!(by("feat/b", "reyemtech/axle").await.is_empty());
     }
 );
+
+/// Repo-level key of reyemtech/other.
+fn elsewhere_repo() -> PrKey {
+    PrKey {
+        repo_path: "reyemtech/other".into(),
+        ..key(0)
+    }
+}
 
 store_matrix!(
     prune_engine_log_by_age,

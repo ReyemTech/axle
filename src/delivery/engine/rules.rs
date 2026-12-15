@@ -564,7 +564,7 @@ impl RulePass {
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
     /// first: linked PRs of any task, at most `limit`. A branch no linked PR has as its head
     /// falls back to the open PR whose head it is, linked to no task
-    /// (`Store::open_snapshot_by_head`); the second list holds those parents' numbers.
+    /// (`Store::open_snapshots_by_head`); the second list holds those parents' numbers.
     /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
     /// first (`parent_rank`); each parent's own row gives the next level's.
     async fn parents(
@@ -608,20 +608,28 @@ impl RulePass {
             let fallback = found.as_ref().is_none_or(|(f, _)| {
                 f.change.state != CrState::Open && want != Some(f.change.number)
             });
-            if fallback
-                && let Some(s) = self
+            if fallback {
+                // Highest number first, past any the checks turn down (a reused branch).
+                for stored in self
                     .store
-                    .open_snapshot_by_head(&key.forge, &key.host, &key.repo_path, &branch)
+                    .open_snapshots_by_head(&key.forge, &key.host, &key.repo_path, &branch)
                     .await?
-                    .and_then(|s| PrSnapshot::from_stored(&s).ok())
-                && s.change.source_branch == branch
-                && s.change.number != snap.change.number
-                && !linked.contains(&s.change.number)
-                && !out.iter().any(|p| p.change.number == s.change.number)
-                && self.still_open(&s).await?
-            {
-                unlinked.push(s.change.number);
-                found = Some((s, None));
+                {
+                    let Ok(s) = PrSnapshot::from_stored(&stored) else {
+                        continue;
+                    };
+                    let n = s.change.number;
+                    if s.change.source_branch == branch
+                        && n != snap.change.number
+                        && !linked.contains(&n)
+                        && !out.iter().any(|p| p.change.number == n)
+                        && !self.too_old(&s)
+                    {
+                        unlinked.push(n);
+                        found = Some((s, None));
+                        break;
+                    }
+                }
             }
             let Some((parent, next)) = found else { break };
             branch = parent.change.target_branch.clone();
@@ -631,35 +639,14 @@ impl RulePass {
         Ok((out, unlinked))
     }
 
-    /// Whether the stored open snapshot of a PR no task links can still be taken as open.
-    /// Only linked PRs are read one by one once they leave the open list, so an unlinked
-    /// PR that merged or closed keeps its last open snapshot: one the newest complete
-    /// repository read (succeeded, not truncated) did not refresh is gone from the open
-    /// list, and so is one older than `max_snapshot_age`.
-    async fn still_open(&self, s: &PrSnapshot) -> StoreResult<bool> {
-        if self
-            .max_snapshot_age
+    /// Whether a stored open snapshot of a PR no task links is older than
+    /// `max_snapshot_age`. Only linked PRs are read one by one once they leave the open
+    /// list; `Store::open_snapshots_by_head` drops the ones the newest complete repository
+    /// read missed, and this drops the ones no read refreshed for too long.
+    fn too_old(&self, s: &PrSnapshot) -> bool {
+        self.max_snapshot_age
             .and_then(|max| stale_by(s, max, self.clock.now()))
             .is_some()
-        {
-            return Ok(false);
-        }
-        let key = s.key();
-        let newest = self
-            .store
-            .latest_engine_observations()
-            .await?
-            .into_iter()
-            .find(|o| {
-                o.key.forge == key.forge
-                    && o.key.host.eq_ignore_ascii_case(&key.host)
-                    && o.key.repo_path.eq_ignore_ascii_case(&key.repo_path)
-            });
-        Ok(!newest.is_some_and(|o| {
-            o.outcome == crate::store::ObserveOutcome::Ok
-                && !o.truncated
-                && s.taken_at < o.started_at
-        }))
     }
 
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
