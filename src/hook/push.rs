@@ -94,7 +94,20 @@ pub fn push_dir(stdin: &str) -> Option<Push> {
                 // A dry run pushes nothing.
                 "push" => {
                     let rest: Vec<&str> = rest.collect();
-                    if rest.iter().any(|w| *w == "--dry-run" || *w == "-n") {
+                    // A dry run pushes nothing; these push other refs, never just the branch.
+                    if rest.iter().any(|w| {
+                        matches!(
+                            *w,
+                            "--dry-run"
+                                | "-n"
+                                | "--tags"
+                                | "--all"
+                                | "--mirror"
+                                | "--delete"
+                                | "-d"
+                                | "--prune"
+                        )
+                    }) {
                         break;
                     }
                     let args = rest
@@ -202,16 +215,16 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// The `POST /v1/push` body (without the session) for the workspace at `dir`, or `None`
 /// outside git, on a detached head, or with no remote-tracking ref for the branch. The ref
 /// is the branch's same-named upstream, else `origin/<branch>` (a push without `-u` still
-/// updates it).
+/// updates it); with `to_origin` (the push named `origin`), always `origin/<branch>`.
 /// `path` is the worktree root, so the server matches the task working there.
-pub async fn body(dir: &Path) -> Option<Value> {
+pub async fn body(dir: &Path, to_origin: bool) -> Option<Value> {
     let path = crate::bridge::workspace::detect(dir).await.worktree?;
     let status = parse_status(&git(dir, &["status", "--porcelain=v2", "--branch"]).await?);
     let branch = status.branch?;
     // The upstream only when it is the same-named branch: a worktree made from
     // `origin/main` tracks it until a `push -u`, though its pushes go to `origin/<branch>`.
     let remote = match status.upstream {
-        Some(u) if u.ends_with(&format!("/{branch}")) => format!("refs/remotes/{u}"),
+        Some(u) if !to_origin && u.ends_with(&format!("/{branch}")) => format!("refs/remotes/{u}"),
         _ => format!("refs/remotes/origin/{branch}"),
     };
     let head = git(
@@ -308,7 +321,7 @@ mod tests {
 
     #[test]
     fn only_a_push_of_the_checked_out_branch_to_origin_is_reported() {
-        let sends = |c: &str| push_dir(&post(c)).unwrap().sends_branch("feat/a");
+        let sends = |c: &str| push_dir(&post(c)).is_some_and(|p| p.sends_branch("feat/a"));
         for yes in [
             "git push",
             "git push -u origin",
@@ -324,6 +337,8 @@ mod tests {
             "git push fork feat/a",
             "git push origin HEAD:other",
             "git push origin --tags v1",
+            "git push origin --tags",
+            "git push origin --delete other",
         ] {
             assert!(!sends(no), "{no}");
         }
