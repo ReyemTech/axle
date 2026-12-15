@@ -23,8 +23,12 @@ the requesting UI session's own CSRF token.
   contains no session token. The handler substitutes the current session token after reading a
   hit or completing a render.
 - Per-key async render gates coalesce identical concurrent misses while unrelated scopes can
-  render concurrently. Entries from older generations and time buckets are pruned on insertion;
-  the cache has a fixed 128-entry cap and at most 128 distinct active render flights.
+  render concurrently. When the keyed flight map is full, overflow misses use one shared async
+  gate and recheck the cache after acquiring it. While any overflow caller is queued or running,
+  new keys cannot register a keyed flight. The map admits at most 127 keyed flights, leaving one
+  render slot for that serialized overflow path, so no more than 128 renders run concurrently.
+  Entries from older generations and time buckets are pruned on insertion; the cache has a fixed
+  128-entry cap.
 - Store or template errors are returned and never cached.
 
 ## Verification

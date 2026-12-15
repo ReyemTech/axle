@@ -83,6 +83,8 @@ const LIVE_SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs
 const FORM_LIMIT: usize = 256 * 1024;
 /// Maximum number of rendered Board fragments retained by one server.
 const BOARD_FRAGMENT_CACHE_CAP: usize = 128;
+/// Leave one render slot for misses serialized through the overflow gate.
+const MAX_ACTIVE_BOARD_RENDERS: usize = BOARD_FRAGMENT_CACHE_CAP - 1;
 
 /// The rendered Board fragment's inputs, excluding the viewer-specific CSRF token.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -102,12 +104,25 @@ pub(super) struct BoardFragmentKey {
 /// cached strings contain a CSRF placeholder that the request replaces before responding.
 pub(super) struct BoardFragmentCache {
     entries: tokio::sync::Mutex<HashMap<BoardFragmentKey, String>>,
-    in_flight: std::sync::Mutex<HashMap<BoardFragmentKey, std::sync::Arc<BoardRenderFlight>>>,
+    flight_registry: std::sync::Mutex<BoardFlightRegistry>,
+    /// Serializes misses that cannot register a per-key flight because the map is full.
+    overflow_render: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct BoardFlightRegistry {
+    flights: HashMap<BoardFragmentKey, std::sync::Arc<BoardRenderFlight>>,
+    overflow_users: usize,
 }
 
 struct BoardRenderFlight {
     gate: tokio::sync::Mutex<()>,
     users: std::sync::atomic::AtomicUsize,
+}
+
+enum BoardRenderPermit<'a> {
+    Keyed(BoardRenderFlightGuard<'a>),
+    Overflow { _guard: BoardOverflowGuard<'a> },
 }
 
 struct BoardRenderFlightGuard<'a> {
@@ -116,11 +131,26 @@ struct BoardRenderFlightGuard<'a> {
     flight: std::sync::Arc<BoardRenderFlight>,
 }
 
+struct BoardOverflowGuard<'a> {
+    cache: &'a BoardFragmentCache,
+}
+
+impl Drop for BoardOverflowGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self
+            .cache
+            .flight_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.overflow_users -= 1;
+    }
+}
+
 impl Drop for BoardRenderFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut in_flight = self
+        let mut registry = self
             .cache
-            .in_flight
+            .flight_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self
@@ -128,11 +158,12 @@ impl Drop for BoardRenderFlightGuard<'_> {
             .users
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if previous == 1
-            && in_flight
+            && registry
+                .flights
                 .get(&self.key)
                 .is_some_and(|active| std::sync::Arc::ptr_eq(active, &self.flight))
         {
-            in_flight.remove(&self.key);
+            registry.flights.remove(&self.key);
         }
     }
 }
@@ -141,7 +172,8 @@ impl Default for BoardFragmentCache {
     fn default() -> Self {
         Self {
             entries: tokio::sync::Mutex::new(HashMap::new()),
-            in_flight: std::sync::Mutex::new(HashMap::new()),
+            flight_registry: std::sync::Mutex::new(BoardFlightRegistry::default()),
+            overflow_render: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -163,10 +195,10 @@ impl BoardFragmentCache {
         // Each key has its own gate, so identical misses share work without serializing
         // unrelated renders. The active-user count keeps a gate registered until all queued
         // callers have released it, including when a render fails or a future is cancelled.
-        let _flight = self.join_flight(&key);
-        let _gate = match &_flight {
-            Some(flight) => Some(flight.flight.gate.lock().await),
-            None => None,
+        let _permit = self.join_flight(&key);
+        let _gate = match &_permit {
+            BoardRenderPermit::Keyed(flight) => flight.flight.gate.lock().await,
+            BoardRenderPermit::Overflow { .. } => self.overflow_render.lock().await,
         };
         if let Some(hit) = self.entries.lock().await.get(&key).cloned() {
             return Ok(hit);
@@ -185,29 +217,44 @@ impl BoardFragmentCache {
         Ok(rendered)
     }
 
-    fn join_flight(&self, key: &BoardFragmentKey) -> Option<BoardRenderFlightGuard<'_>> {
-        const MAX_ACTIVE_BOARD_RENDERS: usize = 128;
-        let mut in_flight = self
-            .in_flight
+    fn join_flight(&self, key: &BoardFragmentKey) -> BoardRenderPermit<'_> {
+        let mut registry = self
+            .flight_registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let flight = if let Some(flight) = in_flight.get(key) {
-            flight.clone()
-        } else {
-            if in_flight.len() >= MAX_ACTIVE_BOARD_RENDERS {
-                return None;
-            }
-            let flight = std::sync::Arc::new(BoardRenderFlight {
-                gate: tokio::sync::Mutex::new(()),
-                users: std::sync::atomic::AtomicUsize::new(0),
-            });
-            in_flight.insert(key.clone(), flight.clone());
+        if let Some(flight) = registry.flights.get(key).cloned() {
             flight
-        };
+                .users
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return BoardRenderPermit::Keyed(BoardRenderFlightGuard {
+                cache: self,
+                key: key.clone(),
+                flight,
+            });
+        }
+        // Once overflow is queued, do not admit new keyed flights. Otherwise a slot released
+        // while an overflow render holds its gate could let the same key bypass that gate.
+        if registry.overflow_users > 0 {
+            registry.overflow_users += 1;
+            return BoardRenderPermit::Overflow {
+                _guard: BoardOverflowGuard { cache: self },
+            };
+        }
+        if registry.flights.len() >= MAX_ACTIVE_BOARD_RENDERS {
+            registry.overflow_users += 1;
+            return BoardRenderPermit::Overflow {
+                _guard: BoardOverflowGuard { cache: self },
+            };
+        }
+        let flight = std::sync::Arc::new(BoardRenderFlight {
+            gate: tokio::sync::Mutex::new(()),
+            users: std::sync::atomic::AtomicUsize::new(0),
+        });
+        registry.flights.insert(key.clone(), flight.clone());
         flight
             .users
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(BoardRenderFlightGuard {
+        BoardRenderPermit::Keyed(BoardRenderFlightGuard {
             cache: self,
             key: key.clone(),
             flight,
@@ -318,23 +365,130 @@ mod board_fragment_cache_tests {
         assert_eq!(first.await.unwrap(), Err("first render failed"));
         assert_eq!(retry.await.unwrap().unwrap(), "recovered");
         assert_eq!(renders.load(Ordering::SeqCst), 1);
-        assert!(cache.in_flight.lock().unwrap().is_empty());
+        assert!(cache.flight_registry.lock().unwrap().flights.is_empty());
     }
 
     #[tokio::test]
     async fn active_flight_map_is_bounded() {
         let cache = BoardFragmentCache::default();
         let mut active = Vec::new();
-        for index in 0..128 {
-            active.push(
-                cache
-                    .join_flight(&key(1, Some(&index.to_string())))
-                    .unwrap(),
-            );
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
         }
-        assert!(cache.join_flight(&key(1, Some("overflow"))).is_none());
+        assert!(matches!(
+            cache.join_flight(&key(1, Some("overflow"))),
+            BoardRenderPermit::Overflow { .. }
+        ));
         drop(active);
-        assert!(cache.in_flight.lock().unwrap().is_empty());
+        let registry = cache.flight_registry.lock().unwrap();
+        assert!(registry.flights.is_empty());
+        assert_eq!(registry.overflow_users, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_overflow_misses_render_once() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let mut active = Vec::new();
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
+        }
+
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            let start = start.clone();
+            requests.push(tokio::spawn(async move {
+                start.wait().await;
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        Ok::<_, ()>("columns".to_string())
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for request in requests {
+            assert_eq!(request.await.unwrap(), "columns");
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.flight_registry.lock().unwrap().flights.len(),
+            MAX_ACTIVE_BOARD_RENDERS
+        );
+        drop(active);
+        assert!(cache.flight_registry.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn overflow_render_prevents_new_keyed_flights_until_waiters_finish() {
+        let cache = std::sync::Arc::new(BoardFragmentCache::default());
+        let mut active = Vec::new();
+        for index in 0..MAX_ACTIVE_BOARD_RENDERS {
+            active.push(cache.join_flight(&key(1, Some(&index.to_string()))));
+        }
+
+        let renders = std::sync::Arc::new(AtomicUsize::new(0));
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let first = {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok::<_, ()>("columns".to_string())
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        started.notified().await;
+
+        // A keyed flight finishes while the overflow render owns the shared gate.
+        drop(active.pop().unwrap());
+        let second = {
+            let cache = cache.clone();
+            let renders = renders.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_render(key(1, Some("overflow")), || async move {
+                        renders.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, ()>("wrong second render".to_string())
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        for _ in 0..100 {
+            if cache.flight_registry.lock().unwrap().overflow_users == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cache.flight_registry.lock().unwrap().overflow_users, 2);
+        assert!(matches!(
+            cache.join_flight(&key(1, Some("another-key"))),
+            BoardRenderPermit::Overflow { .. }
+        ));
+        release.notify_one();
+
+        assert_eq!(first.await.unwrap(), "columns");
+        assert_eq!(second.await.unwrap(), "columns");
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        drop(active);
+        let registry = cache.flight_registry.lock().unwrap();
+        assert!(registry.flights.is_empty());
+        assert_eq!(registry.overflow_users, 0);
     }
 
     #[test]
