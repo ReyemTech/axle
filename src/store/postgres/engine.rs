@@ -368,6 +368,7 @@ impl PostgresStore {
                     $field,
                     "') = $4
                         AND state = 'open'
+                        AND (snapshot -> 'change' ->> 'cross_repository') = 'false'
                         AND taken_at >= COALESCE((
                             SELECT o.started_at FROM engine_observations o
                              WHERE o.forge = $1 AND o.host = $2 AND o.repo_path = $3

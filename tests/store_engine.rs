@@ -347,7 +347,9 @@ store_matrix!(
 
 /// A snapshot JSON whose change has head branch `source`.
 fn head_json(source: &str) -> serde_json::Value {
-    serde_json::json!({ "change": { "source_branch": source, "target_branch": "main" } })
+    serde_json::json!({ "change": {
+        "source_branch": source, "cross_repository": false, "target_branch": "main"
+    } })
 }
 
 store_matrix!(
@@ -518,6 +520,38 @@ fn elsewhere_repo() -> PrKey {
         ..key(0)
     }
 }
+
+// A fork's head branch of the same name, or a snapshot that does not say where its head
+// is, is never listed; the same-repository PR is.
+store_matrix!(
+    open_snapshots_by_branch_lists_same_repo_heads_only,
+    |store: Arc<dyn Store>| async move {
+        let fork = serde_json::json!({ "change": {
+            "source_branch": "main", "cross_repository": true, "target_branch": "main"
+        } });
+        let unknown = serde_json::json!({ "change": {
+            "source_branch": "main", "target_branch": "main"
+        } });
+        let ours = head_json("main");
+        let (k1, k2, k3) = (key(1), key(2), key(3));
+        for (k, json) in [(&k1, &fork), (&k2, &unknown), (&k3, &ours)] {
+            store
+                .upsert_pr_snapshot(&write(k, "x", json, T0))
+                .await
+                .unwrap();
+        }
+        for side in [BranchSide::Head, BranchSide::Base] {
+            let got: Vec<i64> = store
+                .open_snapshots_by_branch("github", "github.com", "reyemtech/axle", "main", side)
+                .await
+                .unwrap()
+                .iter()
+                .map(|s| s.key.number)
+                .collect();
+            assert_eq!(got, vec![3], "{side:?}");
+        }
+    }
+);
 
 store_matrix!(
     prune_engine_log_by_age,

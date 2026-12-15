@@ -726,6 +726,11 @@ impl RulePass {
         s: PrSnapshot,
         last_read: Option<time::OffsetDateTime>,
     ) -> StoreResult<Result<PrSnapshot, String>> {
+        if s.change.cross_repository != Some(false) {
+            return Ok(Err(
+                "its head is not known to be in this repository".to_string()
+            ));
+        }
         if last_read.is_some_and(|start| s.taken_at >= start) {
             return Ok(Ok(s));
         }
@@ -741,7 +746,9 @@ impl RulePass {
                     // membership stays unknown until a repository pass reads the stacks.
                     fresh.stack = None;
                     self.store_reread(&fresh).await;
-                    if fresh.change.state == CrState::Open {
+                    if fresh.change.cross_repository != Some(false) {
+                        Err("re-read, its head is not in this repository".to_string())
+                    } else if fresh.change.state == CrState::Open {
                         Ok(fresh)
                     } else {
                         Err(format!("re-read, it is {}", fresh.change.state.as_str()))

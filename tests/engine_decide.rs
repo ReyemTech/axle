@@ -292,7 +292,8 @@ fn snapshot(rollup: &str) -> PrSnapshot {
         "change": {
             "number": 9, "state": "open", "draft": false, "title": "t",
             "author": {"login": "octo", "bot": false},
-            "source_branch": "feat", "target_branch": "main", "default_branch": "main",
+            "source_branch": "feat", "cross_repository": false, "target_branch": "main",
+            "default_branch": "main",
             "head_sha": "aaaaaaaa1", "base_sha": "base", "mergeable": true,
             "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
             "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
@@ -1636,6 +1637,24 @@ store_matrix!(
     }
 );
 
+// Re-read, the base turns out to come from a fork (its head branch only shares the name):
+// it is not taken.
+store_matrix!(
+    pass_drops_an_unlinked_base_a_reread_shows_from_a_fork,
+    |store: Arc<dyn Store>| async move {
+        let mut fork = reread(CrState::Open, T0 + Duration::minutes(10));
+        fork.change.cross_repository = Some(true);
+        let forge = Rereads::new(vec![(2, Ok(Some(fork)))]);
+        let r = after_reads(&store, &[(true, true)], Some(forge)).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter()
+                .any(|x| x.contains("not taken: re-read, its head is not in this repository")),
+            "{r:?}"
+        );
+    }
+);
+
 // Without a forge to read it again, a base the newest read did not refresh is not taken.
 store_matrix!(pass_skips_an_unlinked_base_without_a_forge, |store: Arc<
     dyn Store,
@@ -1765,6 +1784,63 @@ store_matrix!(
         assert!(asks.is_empty(), "{asks:?}");
     }
 );
+
+/// The stack rules' reasons for PR #9 (feat/c into `base`), with open unlinked PR #2
+/// whose head is `base` and whose `cross_repository` is `cross`.
+async fn on_head_of(store: &Arc<dyn Store>, base: &str, cross: Option<bool>) -> Vec<String> {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(store, &clock).await;
+    unlinked_pr(store, 2, base, "main").await;
+    let mut s = store
+        .pr_snapshot(&PrKey { number: 2, ..key() })
+        .await
+        .unwrap()
+        .map(|s| PrSnapshot::from_stored(&s).unwrap())
+        .unwrap();
+    s.change.cross_repository = cross;
+    store_snapshot(store, &s).await;
+    stacked_pr(store, &delivery, task, 9, "feat/c", base, None).await;
+    pass(store, &clock).run().await;
+    [
+        reasons(store, "stack_register", 9).await,
+        reasons(store, "stack_retarget", 9).await,
+    ]
+    .concat()
+}
+
+// An open fork PR whose head branch is named `main` (into upstream `main`): a PR targeting
+// `main` is not stacked on it. Nor on one whose snapshot does not say where its head is
+// (read before the field existed).
+store_matrix!(
+    pass_never_stacks_on_a_fork_head_of_the_same_name,
+    |store: Arc<dyn Store>| async move {
+        let r = on_head_of(&store, "main", Some(true)).await;
+        assert!(
+            r.iter().all(|x| !x.contains("not linked to a task")),
+            "{r:?}"
+        );
+    }
+);
+
+store_matrix!(
+    pass_skips_an_unlinked_base_of_unknown_origin,
+    |store: Arc<dyn Store>| async move {
+        let r = on_head_of(&store, "feat/b", None).await;
+        assert!(r.iter().all(|x| !x.contains("base is #2")), "{r:?}");
+    }
+);
+
+// The same PR with its head in the repository itself is the parent.
+store_matrix!(pass_stacks_on_a_same_repo_unlinked_head, |store: Arc<
+    dyn Store,
+>| async move {
+    let r = on_head_of(&store, "feat/b", Some(false)).await;
+    assert!(
+        r.iter()
+            .any(|x| x.contains("base is #2 (not linked to a task)")),
+        "{r:?}"
+    );
+});
 
 // A closed PR on the base branch is no fallback parent, and a linked PR there is never
 // named as unlinked.

@@ -119,6 +119,11 @@ pub struct ChangeRequest {
     pub body: Option<String>,
     pub author: Option<Person>,
     pub source_branch: String,
+    /// Whether the head branch lives in another repository (a fork), as the forge says
+    /// (`None`: not read, an older snapshot). `source_branch` is the branch name alone, so
+    /// a fork's `main` is not this repository's `main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_repository: Option<bool>,
     pub target_branch: String,
     pub default_branch: Option<String>,
     pub head_sha: String,
@@ -936,6 +941,7 @@ mod tests {
                 body: None,
                 author: Some(person("octo", false)),
                 source_branch: "feat/thing".into(),
+                cross_repository: Some(false),
                 target_branch: "main".into(),
                 default_branch: Some("main".into()),
                 head_sha: "aaa".into(),

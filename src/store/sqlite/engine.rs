@@ -387,6 +387,7 @@ impl SqliteStore {
                     $path,
                     "') = ?5
                         AND state = 'open'
+                        AND json_extract(snapshot, '$.change.cross_repository') = 0
                         AND taken_at >= COALESCE((
                             SELECT o.started_at FROM engine_observations o
                              WHERE o.scope_id = ?1 AND o.forge = ?2 AND o.host = ?3

@@ -276,6 +276,7 @@ pub(crate) fn to_snapshot(
         body: pr.body.as_deref().map(clip_body),
         author: pr.author.as_ref().map(person),
         source_branch: pr.head_ref_name.clone(),
+        cross_repository: pr.is_cross_repository,
         target_branch: pr.base_ref_name.clone(),
         default_branch: default_branch.map(str::to_string),
         head_sha: pr.head_ref_oid.clone(),
@@ -534,6 +535,24 @@ mod tests {
             datetime!(2026-12-09 12:00 UTC),
             "lbl",
         )
+    }
+
+    #[test]
+    fn cross_repository_is_kept() {
+        assert_eq!(snap(&pr(json!({}))).change.cross_repository, None);
+        for fork in [true, false] {
+            let s = snap(&pr(json!({ "isCrossRepository": fork })));
+            assert_eq!(s.change.cross_repository, Some(fork));
+        }
+        // Stored and read back: an older snapshot without the field reads as unknown.
+        let s = snap(&pr(json!({ "isCrossRepository": true })));
+        let back: PrSnapshot = serde_json::from_value(s.to_json()).unwrap();
+        assert_eq!(back.change.cross_repository, Some(true));
+        let mut old = snap(&pr(json!({}))).to_json();
+        assert!(old["change"].get("cross_repository").is_none());
+        old["change"]["number"] = json!(8);
+        let back: PrSnapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(back.change.cross_repository, None);
     }
 
     #[test]

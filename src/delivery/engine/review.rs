@@ -389,6 +389,7 @@ pub(crate) mod tests {
                 body: None,
                 author: Some(person("octo", false)),
                 source_branch: "feat/thing".into(),
+                cross_repository: Some(false),
                 target_branch: "main".into(),
                 default_branch: Some("main".into()),
                 head_sha: head.into(),

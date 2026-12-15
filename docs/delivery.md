@@ -1301,7 +1301,10 @@ chain of open PRs as a GitHub stack, so GitHub shows it as one. A chain is an op
 PR whose base is the head branch of an open linked PR, and so on down to the default branch.
 When no linked PR has that head branch (or only a merged or closed one the child does not
 record as its parent, on a reused branch), the open PR whose head it is counts as the parent
-even though no task links it (a repository pass stores every open PR it reads, linked or not).
+even though no task links it (a repository pass stores every open PR it reads, linked or not),
+when its head branch is in the repository itself: a fork's branch of the same name (a fork
+PR from its own `main`) is never a parent, and neither is a PR whose stored snapshot does
+not say yet (read before Axle recorded it) until it is read again.
 Its snapshot must still be current. One the newest complete repository read (one that
 succeeded and listed every open PR from the top, not cut at the page cap or resumed from
 where an earlier pass stopped) did not list has left the open list, and is no parent. One

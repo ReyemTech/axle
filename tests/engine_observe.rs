@@ -50,6 +50,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             body: None,
             author: None,
             source_branch: "feat/x".into(),
+            cross_repository: Some(false),
             target_branch: "main".into(),
             default_branch: Some("main".into()),
             head_sha: sha.into(),
