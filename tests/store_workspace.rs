@@ -647,7 +647,9 @@ store_matrix!(
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(env.store.task_push(task.id).await.unwrap(), push);
+        // Not recorded; the move itself marked the earlier push unpushed.
+        let after = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((after.head.as_str(), after.unpushed), (SHA1, true));
         let other_branch = axle::store::TaskPush {
             branch: "feat/other".into(),
             ..p.clone()
