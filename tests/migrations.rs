@@ -14,6 +14,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use axle::store::migrate::is_breaking_name;
 use sqlx::SqlSafeStr;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -189,6 +190,26 @@ fn breaking_changes_finds_each_kind() {
     );
 }
 
+#[test]
+fn breaking_names_are_words() {
+    for name in [
+        "202612200000_contract_drop_x.sql",
+        "contract drop x",
+        "tasks_rebuild",
+        "Rebuild-it",
+    ] {
+        assert!(is_breaking_name(name), "{name}");
+    }
+    for name in [
+        "202612200000_contracts.sql",
+        "add contractor",
+        "rebuilds",
+        "x",
+    ] {
+        assert!(!is_breaking_name(name), "{name}");
+    }
+}
+
 /// Old and new pods share the schema during a rollout, so a new migration only expands it.
 /// A statement the older axl would break on belongs to a contract step (its last reader
 /// shipped a release ago) or a SQLite rebuild that keeps every column, and says so with a
@@ -202,7 +223,16 @@ fn new_migrations_only_expand_unless_marked() {
                 continue;
             }
             let sql = std::fs::read_to_string(path.join(&name)).expect("read migration");
-            if sql.contains("-- axl:contract") || sql.contains("-- axl:rebuild") {
+            let marked = sql.contains("-- axl:contract") || sql.contains("-- axl:rebuild");
+            assert_eq!(
+                marked,
+                is_breaking_name(&name),
+                "{dir}/{name}: a migration marked `-- axl:contract` or `-- axl:rebuild` has \
+                 `contract` or `rebuild` as a word in its file name, and only such a one: an \
+                 older axl refuses a database with an unknown migration named so, and \
+                 tolerates any other (AGENTS.md, \"Expand and contract\")"
+            );
+            if marked {
                 continue;
             }
             let found = breaking_changes(&sql);
@@ -2164,4 +2194,101 @@ async fn concurrent_sqlite_migrators_take_turns() {
         .expect("goes on once the lock is free")
         .unwrap()
         .expect("migrates");
+}
+
+/// Records `version` as applied under `description` in a store's `_sqlx_migrations`, as a
+/// newer axl would have.
+fn newer_axl_row(version: i64, description: &str) -> String {
+    format!(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES ({version}, '{description}', TRUE, X'00', 0)"
+    )
+}
+
+/// Runs `sql` on `backend`'s database (`X'00'` is a one-byte checksum on either).
+async fn exec(backend: &axle::config::Backend, sql: &str) {
+    match backend {
+        axle::config::Backend::Sqlite(url) => {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(url)
+                .await
+                .expect("sqlite");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&pool)
+                .await
+                .expect(sql);
+            pool.close().await;
+        }
+        axle::config::Backend::Postgres(urls) => {
+            let pool = sqlx::PgPool::connect(&urls.url).await.expect("postgres");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.replace("X'00'", "'\\x00'")))
+                .execute(&pool)
+                .await
+                .expect(sql);
+            pool.close().await;
+        }
+    }
+}
+
+/// Rolling back to an older axl, or an old pod restarting mid-rollout: a database a newer
+/// axl migrated with an additive step still starts; one with a contract (or rebuild) step
+/// refuses, naming it; a known migration whose checksum changed still refuses.
+async fn tolerates_newer_additive_migrations(backend: axle::config::Backend) {
+    axle::store::run_migrations(&backend).await.expect("fresh");
+    exec(&backend, &newer_axl_row(999912312358, "add thing")).await;
+    axle::store::run_migrations(&backend)
+        .await
+        .expect("an unknown additive migration is tolerated");
+
+    exec(
+        &backend,
+        &newer_axl_row(999912312359, "contract drop thing"),
+    )
+    .await;
+    let err = axle::store::run_migrations(&backend)
+        .await
+        .expect_err("an unknown contract step refuses the start")
+        .to_string();
+    assert!(
+        err.contains(
+            "migrated by a newer axl with a breaking step 999912312359 contract drop thing"
+        ) && err.contains("upgrade axl, or restore the database backup"),
+        "{err}"
+    );
+    exec(
+        &backend,
+        "DELETE FROM _sqlx_migrations WHERE version = 999912312359",
+    )
+    .await;
+
+    exec(
+        &backend,
+        "UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1",
+    )
+    .await;
+    let err = axle::store::run_migrations(&backend)
+        .await
+        .expect_err("a changed known migration still refuses the start")
+        .to_string();
+    assert!(
+        err.contains("migration 1 was previously applied but has been modified"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn tolerates_newer_additive_migrations_sqlite() {
+    let dir = Scratch::new();
+    let url = format!("sqlite://{}", dir.0.join("axl.db").display());
+    tolerates_newer_additive_migrations(axle::config::Backend::Sqlite(url)).await;
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn tolerates_newer_additive_migrations_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let outcome = common::catch_body(tolerates_newer_additive_migrations(schema.backend())).await;
+    schema.drop().await;
+    common::resume(outcome);
 }
