@@ -161,7 +161,7 @@ async fn create_session(
     state
         .store
         .create_ui_session(&UiSessionRow {
-            realm: session_realm(&state.config.ui_auth, &key),
+            realm: session_realm(state, &key),
             id: key,
             identity,
             csrf: ctx.csrf.clone(),
@@ -173,17 +173,56 @@ async fn create_session(
     Ok(ctx)
 }
 
+/// PBKDF2-HMAC-SHA256 rounds that turn the admin secret into the key [`session_realm`] signs
+/// with: what an offline guess at the secret costs for someone holding a copy of the database.
+const REALM_KEY_ROUNDS: u32 = 600_000;
+
+/// The key [`session_realm`] signs with: PBKDF2-HMAC-SHA256 of the admin secret
+/// (`REALM_KEY_ROUNDS`, salted with this server's cookie name, which every replica shares).
+/// Derived once per secret per process; empty without a secret.
+fn realm_key(secret: Option<&str>, salt: &str) -> Vec<u8> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    /// Derived keys by (secret, salt).
+    type Keys = Mutex<HashMap<(String, String), Vec<u8>>>;
+    static KEYS: OnceLock<Keys> = OnceLock::new();
+    let Some(secret) = secret else {
+        return Vec::new();
+    };
+    let keys = KEYS.get_or_init(Default::default);
+    let id = (secret.to_string(), salt.to_string());
+    if let Some(key) = keys.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        return key.clone();
+    }
+    let mut key = vec![0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(REALM_KEY_ROUNDS).expect("non-zero"),
+        format!("axl-ui-realm\0{salt}").as_bytes(),
+        secret.as_bytes(),
+        &mut key,
+    );
+    keys.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, key.clone());
+    key
+}
+
 /// The sign-in rules a session started under, for the session stored as `key`: the hex
-/// HMAC-SHA256, keyed by the admin secret (empty without one), of the mode, the trusted header's
-/// name and `key`. A session is accepted only while the server's rules give the same value,
-/// so one started with no sign-in, or under another secret or header, is refused after the
-/// configuration changes (as a restart did when sessions lived in memory). Keyed per session
-/// and never the secret itself, so the table does not hold a fast hash of the secret.
-pub(crate) fn session_realm(auth: &UiAuth, key: &str) -> String {
+/// HMAC-SHA256, under [`realm_key`] (derived from the admin secret; empty without one), of
+/// the mode, the trusted header's name and `key`. A session is accepted only while the
+/// server's rules give the same value, so one started with no sign-in, or under another
+/// secret or header, is refused after the configuration changes (as a restart did when
+/// sessions lived in memory). The stored value is no fast check of the secret: testing a
+/// guess against it costs `REALM_KEY_ROUNDS` rounds of PBKDF2.
+pub(crate) fn session_realm(state: &AppState, key: &str) -> String {
     use hmac::{Hmac, Mac};
-    let mut mac =
-        <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(auth.secret().unwrap_or("").as_bytes())
-            .expect("HMAC takes a key of any length");
+    let auth = &state.config.ui_auth;
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&realm_key(
+        auth.secret(),
+        state.ui.cookie(),
+    ))
+    .expect("HMAC takes a key of any length");
     mac.update(b"axl-ui-realm\0");
     mac.update(auth.name().as_bytes());
     mac.update(b"\0");
@@ -222,7 +261,7 @@ async fn load_session(
     };
     // Started under other sign-in rules (none before a secret was set, another secret or
     // header): not a session here.
-    if !constant_time_eq(&row.realm, &session_realm(&state.config.ui_auth, &key)) {
+    if !constant_time_eq(&row.realm, &session_realm(state, &key)) {
         return Ok(None);
     }
     let stale_before = now - LAST_SEEN_EVERY;

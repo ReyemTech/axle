@@ -212,10 +212,11 @@ reach its limit on each.
 
 UI sessions are stored in the database by the SHA-256 of the cookie value, never the value
 itself, with their CSRF token; a sign-in always starts a fresh session and ends the one the
-browser carried. Each session is bound to the sign-in rules it started under (an HMAC keyed
-by the admin secret over the mode, the trusted header's name and the session's key), so
-setting a secret where there was none, changing it, or changing the mode or header signs
-everyone out.
+browser carried. Each session is bound to the sign-in rules it started under: an HMAC over the
+mode, the trusted header's name and the session's key, under a key derived from the admin
+secret with 600,000 rounds of PBKDF2-HMAC-SHA256 (once per process), so a copy of the
+database is no fast check of the secret. Setting a secret where there was none, changing
+it, or changing the mode or header signs everyone out.
 
 ## GitHub token
 
