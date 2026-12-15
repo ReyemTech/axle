@@ -5,7 +5,6 @@
 {% block content %}
 {% call layout::page_head("Home") %}
   <p class="muted home-lede">What waits on you, what is stuck, and who is working. Scope: <strong data-home-scope>{{ scope_name }}</strong> <span class="home-live">· updated live</span></p>
-  {% if let Some((line, href)) = delivery %}<p class="muted home-delivery">Delivery health, last 30 days: {{ line }} <a href="{{ href }}">Open Metrics →</a></p>{% endif %}
 {% endcall %}
 {% call counters::sink(counters_page) %}{% endcall %}
 {{ attention }}

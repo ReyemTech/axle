@@ -447,4 +447,12 @@ async fn home_delivery_health_line() {
         "{}",
         page.body
     );
+    // The live re-fetch of the panel carries it, so it keeps up while Home stays open.
+    let panel = app.get("/ui/home/panel", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&panel, ".home-delivery").len(),
+        1,
+        "{}",
+        panel.body
+    );
 }

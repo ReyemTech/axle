@@ -715,11 +715,13 @@ async fn store_calls_per_route() {
     budget("ack in place", &ack, 7);
 
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
-    // its agents' sessions and Recent (the shared counts include the unread count).
-    budget("home", &overview, 37);
-    budget("home, boosted", &home_boosted, 16);
+    // its agents' sessions and Recent (the shared counts include the unread count). The
+    // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
+    // waits, first push to deployed).
+    budget("home", &overview, 40);
+    budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
-    budget("home panel re-fetch", &home_panel, 15);
+    budget("home panel re-fetch", &home_panel, 18);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     budget("activity", &activity, 28);
     budget("activity, all messages", &activity_all, 28);

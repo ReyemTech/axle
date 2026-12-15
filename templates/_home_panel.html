@@ -1,5 +1,6 @@
 {% import "components/ui.html" as ui %}
 {#- Home's Projects, Agents and Recent (src/ui/home.rs, Panel), re-fetched on `overview`. -#}
+{% if let Some((line, href)) = delivery %}<p class="muted home-delivery">Delivery health, last 30 days: {{ line }} <a href="{{ href }}">Open Metrics →</a></p>{% endif %}
 <section class="home-section home-projects" aria-labelledby="home-projects-title">
   <div class="section-head"><h2 id="home-projects-title" class="section-title">Projects</h2>
     <span class="muted">tasks by state, live agents, autonomy and delivery; each count opens the Board</span></div>
