@@ -39,10 +39,17 @@ fn config() -> ServerConfig {
 
 /// A second store on `schema`, with a pool of its own, as another replica opens it.
 async fn replica(schema: &TestSchema) -> Arc<dyn Store> {
+    replica_with(schema, schema.options_as(common::APP_ROLE)).await
+}
+
+async fn replica_with(
+    schema: &TestSchema,
+    options: sqlx::postgres::PgConnectOptions,
+) -> Arc<dyn Store> {
     let admin = schema.admin_pool().await;
     let runtime = PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(schema.options_as(common::APP_ROLE))
+        .connect_with(options)
         .await
         .expect("connect the second replica");
     let store = PostgresStore::from_pools(&admin, runtime)
@@ -404,6 +411,40 @@ async fn waiters_do_not_starve_free_locks() {
                 .unwrap()
                 .unwrap();
         }
+    })
+    .await;
+}
+
+/// A server or role that ends idle transactions (`idle_in_transaction_session_timeout`) does
+/// not end a held cluster lock: it lasts as long as its guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_lock_outlives_the_idle_transaction_timeout() {
+    with_schema(|schema, b| async move {
+        let options = schema
+            .options_as(common::APP_ROLE)
+            .options([("idle_in_transaction_session_timeout", "200")]);
+        let a = replica_with(&schema, options).await;
+        let key = [ProjectId::new().to_string()];
+        let held = a
+            .cluster_lock(ClusterLock::WakeRouting, &key)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            b.cluster_lock(ClusterLock::WakeRouting, &key),
+        )
+        .await;
+        assert!(other.is_err(), "the lock is still held");
+        drop(held);
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            b.cluster_lock(ClusterLock::WakeRouting, &key),
+        )
+        .await
+        .expect("released with its guard")
+        .unwrap();
+        drop(again);
     })
     .await;
 }

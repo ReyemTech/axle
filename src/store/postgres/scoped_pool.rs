@@ -114,15 +114,17 @@ impl ScopedPool {
     /// A read-write transaction on the lock pool, bound to the scope, that holds cluster
     /// locks (`locks.rs`) while the work they serialise runs in other transactions. Locks are
     /// only tried, never waited for (`lock_timeout` 30 s bounds anything else that would
-    /// wait). A holder has no idle timeout: the locks must last as long as the work they
-    /// protect, however long it runs; they end with the guard, or with the session if the
-    /// replica dies.
+    /// wait). A holder has no idle timeout, even where the server or role sets
+    /// `idle_in_transaction_session_timeout` (turned off for this transaction): the locks
+    /// must last as long as the work they protect, however long it runs; they end with the
+    /// guard, or with the session if the replica dies.
     pub(super) async fn lock_tx(&self) -> StoreResult<Transaction<'static, Postgres>> {
         Self::begin_on(
             &self.locks,
             self.scope,
             None,
-            "BEGIN; SET LOCAL lock_timeout = '30s'",
+            "BEGIN; SET LOCAL lock_timeout = '30s'; \
+             SET LOCAL idle_in_transaction_session_timeout = 0",
         )
         .await
     }
