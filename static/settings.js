@@ -103,9 +103,21 @@
     ).join('\n');
   }
 
+  // Only the row's own save is guarded, and only while it is in flight: any other request
+  // from inside the row (Reset, Undo) drops the snapshot so its answer always lands, and so
+  // does the end of the save (htmx fires afterRequest once the answer is swapped).
   document.addEventListener('htmx:beforeRequest', function (e) {
-    var row = e.detail && e.detail.elt;
-    if (row && row.matches && row.matches('li.setting')) sent.set(row, values(row));
+    var elt = e.detail && e.detail.elt;
+    if (!elt || !elt.closest) return;
+    var row = elt.closest('li.setting');
+    if (!row) return;
+    if (elt === row) sent.set(row, values(row));
+    else sent.delete(row);
+  });
+
+  document.addEventListener('htmx:afterRequest', function (e) {
+    var elt = e.detail && e.detail.elt;
+    if (elt && elt.matches && elt.matches('li.setting')) sent.delete(elt);
   });
 
   document.addEventListener('htmx:oobBeforeSwap', function (e) {
