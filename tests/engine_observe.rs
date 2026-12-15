@@ -2109,6 +2109,145 @@ store_matrix!(stack_view_since_follows_membership_changes, |store: Arc<
     );
 });
 
+/// A PR item for `n` in `acme/web`, due at `at`.
+async fn enqueue_pr(store: &Arc<dyn Store>, n: i64, at: OffsetDateTime) {
+    store
+        .enqueue_engine_work(&axle::store::NewEngineWork {
+            key: &repo("acme/web").key(n),
+            reason: WorkReason::Nudge,
+            not_before: at,
+            now: at,
+            origin: axle::store::WorkOrigin::Reconcile,
+            origin_detail: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// The stored snapshot of PR `n` in `acme/web`.
+async fn stored_snap(store: &Arc<dyn Store>, n: i64) -> PrSnapshot {
+    let row = store
+        .pr_snapshot(&repo("acme/web").key(n))
+        .await
+        .unwrap()
+        .unwrap();
+    PrSnapshot::from_stored(&row).unwrap()
+}
+
+// A PR item reads no releases, deployments, landing or stack list: a merged PR keeps the
+// stored views, as fresh as the read that wrote them. A read with views of its own (a PR
+// item or a repository pass) replaces them.
+store_matrix!(
+    pr_item_keeps_repo_pass_fields,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        let mut bare = snap("acme/web", 9, "z9", CrState::Merged);
+        bare.change.merge_commit_sha = Some("m9".into());
+        bare.change.merged_at = Some(T0);
+        let views = |at: OffsetDateTime, s: &PrSnapshot| {
+            let mut s = s.clone();
+            s.taken_at = at;
+            s.delivery = Some(DeliveryView {
+                read_at: at,
+                releases: Some(vec![]),
+                deployments: None,
+                releases_error: None,
+                deployments_error: None,
+                commit: Some("m9".into()),
+            });
+            s.landing = Some(LandingView {
+                read_at: at,
+                commit: "m9".into(),
+                default_branch: "main".into(),
+                contained: Some(true),
+                via: None,
+                error: None,
+            });
+            s.stack = Some(StackView {
+                read_at: at,
+                membership: None,
+                since: Some(at),
+            });
+            s.mark_full_read(at);
+            s
+        };
+        let mut first = views(T0, &bare);
+        first.stale = FieldSet::of(&[SnapField::Delivery]);
+        f.forge.ones.lock().unwrap().insert(9, first.clone());
+        enqueue_pr(&store, 9, T0).await;
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+
+        // A PR item reads #9 without them: the stored ones stay, with their old stamps.
+        f.clock.advance(Duration::minutes(5));
+        let now = f.clock_now();
+        let mut again = bare.clone();
+        again.taken_at = now;
+        again.mark_full_read(now);
+        f.forge.ones.lock().unwrap().insert(9, again);
+        enqueue_pr(&store, 9, now).await;
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = stored_snap(&store, 9).await;
+        assert_eq!(s.taken_at, now, "the PR item wrote a new snapshot");
+        assert_eq!(s.delivery, first.delivery);
+        assert_eq!(s.landing, first.landing);
+        assert_eq!(s.stack, first.stack);
+        for field in [SnapField::Delivery, SnapField::Landing, SnapField::Stack] {
+            assert_eq!(s.fresh_at(field), T0, "{field:?}");
+        }
+        assert_eq!(s.fresh_at(SnapField::Checks), now);
+        assert_eq!(s.stale, FieldSet::of(&[SnapField::Delivery]));
+
+        // A PR item with views of its own stores them.
+        f.clock.advance(Duration::minutes(5));
+        let now = f.clock_now();
+        let own = views(now, &bare);
+        f.forge.ones.lock().unwrap().insert(9, own.clone());
+        enqueue_pr(&store, 9, now).await;
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = stored_snap(&store, 9).await;
+        assert_eq!(
+            (&s.delivery, &s.landing, &s.stack),
+            (&own.delivery, &own.landing, &own.stack)
+        );
+        assert_eq!(s.fresh_at(SnapField::Delivery), now);
+
+        // A repository pass replaces them with what it read.
+        f.clock.advance(Duration::minutes(5));
+        let now = f.clock_now();
+        let read = views(now, &bare);
+        f.forge
+            .repos
+            .lock()
+            .unwrap()
+            .insert("acme/web".into(), Ok(vec![read.clone()]));
+        *f.forge.stacks.lock().unwrap() = Some(Ok(StackList {
+            stacks: vec![],
+            complete: true,
+        }));
+        enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, now)
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = stored_snap(&store, 9).await;
+        assert_eq!(s.delivery, read.delivery);
+        assert_eq!(s.stack.as_ref().unwrap().read_at, now);
+        assert_eq!(s.fresh_at(SnapField::Delivery), now);
+
+        // Views compared for another merge commit are not carried.
+        f.clock.advance(Duration::minutes(5));
+        let now = f.clock_now();
+        let mut other = bare.clone();
+        other.change.merge_commit_sha = Some("m10".into());
+        other.taken_at = now;
+        other.mark_full_read(now);
+        f.forge.ones.lock().unwrap().insert(9, other);
+        enqueue_pr(&store, 9, now).await;
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = stored_snap(&store, 9).await;
+        assert_eq!((s.delivery, s.landing), (None, None));
+    }
+);
+
 // A PR linked from another project's repository (a registered project without stages of
 // its own) is read: the reconcile reads its repository, and the repository pass reads the
 // linked PR by its stored repo.
