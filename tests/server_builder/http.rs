@@ -780,3 +780,55 @@ async fn a_worker_mounts_no_extension_route() {
     .await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
+
+/// Routes no forge delivery anywhere: enough to make the server multi-scope.
+struct NoScopes;
+
+#[async_trait::async_trait]
+impl axle::embed::ForgeScopes for NoScopes {
+    async fn for_installation(&self, _: &str, _: &str, _: &str) -> Vec<axle::http::AppState> {
+        Vec::new()
+    }
+    async fn scope(&self, _: ScopeId) -> Option<axle::http::AppState> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn with_forge_scopes_app_installs_bind_only_through_a_signed_state() {
+    const SECRET_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    let callback = "/v1/forge/github/install/callback?installation_id=7";
+    let get = || {
+        Request::builder()
+            .uri(callback)
+            .body(Body::empty())
+            .unwrap()
+    };
+    // Several scopes: an install link without a signed state cannot pick one.
+    let server = ServerBuilder::new(
+        config_with(&[("AXL_SECRET_KEY", SECRET_KEY)]),
+        store().await,
+    )
+    .with_scope_id(scope())
+    .with_forge_scopes(Arc::new(NoScopes))
+    .build()
+    .unwrap();
+    let res = server.router().oneshot(get()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("no signed state"), "{body}");
+
+    // One scope: every installation is this scope's, so the callback does not ask for one.
+    let server = ServerBuilder::new(
+        config_with(&[("AXL_SECRET_KEY", SECRET_KEY)]),
+        store().await,
+    )
+    .with_scope_id(scope())
+    .build()
+    .unwrap();
+    let res = server.router().oneshot(get()).await.unwrap();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!body.contains("no signed state"), "{body}");
+}

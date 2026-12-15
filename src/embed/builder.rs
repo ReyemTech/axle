@@ -10,10 +10,17 @@ use super::job::{JobSpec, Placement, Schedule};
 use super::routes::{Mount, RouteAuth, RouteSpec};
 use super::server::Server;
 use super::subscriber::SubscriberSpec;
+use super::tools::{ExtTool, ExtTools, ToolSet};
 use crate::clock::{Clock, SystemClock};
 use crate::config::ServerConfig;
+use crate::delivery::engine::extend::ObserverExtension;
+use crate::delivery::engine::registry::{
+    ActionHandler, ActionHandlers, RegistryError, Rule, RuleRegistry,
+};
+use crate::delivery::github::credentials::GithubCredentials;
 use crate::domain::ScopeId;
 use crate::http::AppState;
+use crate::http::forge::ForgeScopes;
 use crate::service::lifecycle::LifecyclePolicy;
 use crate::store::{Storage, Store, StoreResult};
 use crate::usage::prices::PriceTable;
@@ -25,7 +32,8 @@ pub enum BuildError {
     /// Two registrations (or one and a built-in) share a name.
     #[error("{kind} name {name:?} is already taken")]
     DuplicateName { kind: &'static str, name: String },
-    /// A name that is empty or not `[a-z0-9_-]`.
+    /// A name that is empty or not `[a-z0-9_-]` (an engine rule id also allows `.`, up to
+    /// 64 bytes).
     #[error("{kind} name {name:?} must be non-empty lowercase letters, digits, '-' or '_'")]
     InvalidName { kind: &'static str, name: String },
     /// `Schedule::Every` with a zero period.
@@ -58,6 +66,16 @@ pub enum BuildError {
     /// id (`ServerBuilder::new` without `with_scope_id`): no caller could be admitted to it.
     #[error("routes {routes:?} need the server's scope id: use for_only_scope or with_scope_id")]
     ScopeRequired { routes: String },
+    /// An MCP tool named like a core tool or another extension tool.
+    #[error("MCP tool {name:?} is already served")]
+    ToolConflict { name: String },
+    /// An MCP tool whose input schema does not describe an object (`"type": "object"`).
+    #[error("MCP tool {name:?}: the input schema must be a JSON object")]
+    InvalidToolSchema { name: String },
+    /// A delivery engine registration the registry refused: a duplicate rule id, a
+    /// duplicate handler or a built-in action kind.
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
 }
 
 /// Builds the server `axl serve` runs, with an embedder's jobs, subscribers and lifecycle
@@ -76,6 +94,25 @@ pub struct ServerBuilder {
     routes: Vec<RouteSpec>,
     authenticators: Option<Vec<Arc<dyn Authenticator>>>,
     policy: Option<Arc<dyn LifecyclePolicy>>,
+    tools: Vec<ExtTool>,
+    rules: Vec<Arc<dyn Rule>>,
+    handlers: Vec<Arc<dyn ActionHandler>>,
+    observers: Vec<Arc<dyn ObserverExtension>>,
+    forge_scopes: Option<Arc<dyn ForgeScopes>>,
+    github: Option<Github>,
+}
+
+/// The GitHub credentials `with_github` gives: read, and merge when the scope may merge.
+type Github = (
+    Arc<dyn GithubCredentials>,
+    Option<Arc<dyn GithubCredentials>>,
+);
+
+/// What `validate` built from the registrations, for `build` to wire.
+struct Checked {
+    tools: ExtTools,
+    rules: Option<RuleRegistry>,
+    handlers: Option<ActionHandlers>,
 }
 
 impl ServerBuilder {
@@ -94,6 +131,12 @@ impl ServerBuilder {
             routes: Vec::new(),
             authenticators: None,
             policy: None,
+            tools: Vec::new(),
+            rules: Vec::new(),
+            handlers: Vec::new(),
+            observers: Vec::new(),
+            forge_scopes: None,
+            github: None,
         }
     }
 
@@ -168,12 +211,64 @@ impl ServerBuilder {
         self
     }
 
+    /// Serves `tools` on `/mcp` after the core tools (and after tools registered before).
+    /// A name a core tool or another extension tool has fails `build()`
+    /// (`BuildError::ToolConflict`).
+    pub fn with_mcp_tools(mut self, tools: ToolSet) -> Self {
+        self.tools.extend(tools.tools);
+        self
+    }
+
+    /// Runs `rule` in the delivery engine after the built-in rules. It only records what it
+    /// would do (`shadow`) until the owner sets it to `engine` in `delivery.engine_rules`.
+    /// A duplicate id fails `build()` (`BuildError::Registry`), and so does one the setting
+    /// cannot name (`BuildError::InvalidName`: lowercase letters, digits, `_`, `.` or `-`, at
+    /// most 64 bytes).
+    pub fn with_engine_rule(mut self, rule: Arc<dyn Rule>) -> Self {
+        self.rules.push(rule);
+        self
+    }
+
+    /// Performs the engine's custom action kind `handler.kind()`. A built-in or duplicate
+    /// kind fails `build()` (`BuildError::Registry`).
+    pub fn with_action_handler(mut self, handler: Arc<dyn ActionHandler>) -> Self {
+        self.handlers.push(handler);
+        self
+    }
+
+    /// Runs `extension` on every PR snapshot the engine observes (its facts land in
+    /// `PrSnapshot::extra` under its key). A duplicate key fails `build()`.
+    pub fn with_observer_extension(mut self, extension: Arc<dyn ObserverExtension>) -> Self {
+        self.observers.push(extension);
+        self
+    }
+
+    /// Hands forge deliveries and install callbacks to the scopes `scopes` names. The
+    /// scope's GitHub App installations then bind only through a signed install state, not
+    /// automatically as on a one-scope server.
+    pub fn with_forge_scopes(mut self, scopes: Arc<dyn ForgeScopes>) -> Self {
+        self.forge_scopes = Some(scopes);
+        self
+    }
+
+    /// Uses `read` (and `merge`, for the Merge PR button and auto-merge) as the scope's
+    /// GitHub credentials instead of the ones the configuration gives. They are kept as
+    /// given: `Server::start` does not add stored credentials (a `None` merge stays `None`).
+    pub fn with_github(
+        mut self,
+        read: Arc<dyn GithubCredentials>,
+        merge: Option<Arc<dyn GithubCredentials>>,
+    ) -> Self {
+        self.github = Some((read, merge));
+        self
+    }
+
     /// Validates every registration, then wires the state. Binds nothing and starts no job
     /// or subscriber (`Server::start` does). Call it inside a Tokio runtime: wiring the
     /// state starts the event bus's outbox relay (`BuildError::NoRuntime` otherwise). On
     /// an error nothing was constructed.
     pub fn build(self) -> Result<Server, BuildError> {
-        self.validate()?;
+        let checked = self.validate()?;
         let mut state = AppState::new(self.store, self.clock, self.config);
         if let Some(prices) = self.prices {
             state = state.with_prices(prices);
@@ -184,8 +279,28 @@ impl ServerBuilder {
         if let Some(policy) = self.policy {
             state = state.with_lifecycle_policy(policy);
         }
-        // The server serves one scope, so every installation of the App is this scope's.
-        if let Some(resolver) = &state.credentials {
+        state = state.with_mcp_tools(checked.tools);
+        if let Some(rules) = checked.rules {
+            state = state.with_engine_rules(rules);
+        }
+        if let Some(handlers) = checked.handlers {
+            state = state.with_action_handlers(handlers);
+        }
+        if !self.observers.is_empty() {
+            state = state.with_observer_extensions(self.observers);
+        }
+        // Without `forge_scopes` the server serves one scope, so every installation of the
+        // App is this scope's. With it, installations bind through the signed install state
+        // the router hands to the named scope (the resolver's default).
+        let one_scope = self.forge_scopes.is_none();
+        let given_github = self.github.is_some();
+        if let Some(scopes) = self.forge_scopes {
+            state = state.with_forge_scopes(scopes);
+        }
+        if let Some((read, merge)) = self.github {
+            state = state.with_github(read, merge);
+        }
+        if one_scope && let Some(resolver) = &state.credentials {
             resolver.set_binding(crate::delivery::github::resolver::Binding::Auto);
         }
         let directory: Arc<dyn ScopeDirectory> = self
@@ -195,10 +310,15 @@ impl ServerBuilder {
         subscribers.extend(self.subscribers);
         let names = self.scope_id.zip(self.scope_name).into_iter().collect();
         let mount = Mount::new(self.routes, self.authenticators, &state.config, names);
-        Ok(Server::new(state, directory, self.jobs, subscribers, mount))
+        let server = Server::new(state, directory, self.jobs, subscribers, mount);
+        Ok(if given_github {
+            server.keep_given_credentials()
+        } else {
+            server
+        })
     }
 
-    fn validate(&self) -> Result<(), BuildError> {
+    fn validate(&self) -> Result<Checked, BuildError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(BuildError::NoRuntime);
         }
@@ -234,6 +354,41 @@ impl ServerBuilder {
         for sub in &self.subscribers {
             claim("subscriber", sub.name)?;
         }
+        let tools = self.check_tools()?;
+        let rules = if self.rules.is_empty() {
+            None
+        } else {
+            let mut rules = RuleRegistry::builtin();
+            for rule in &self.rules {
+                // An id `delivery.engine_rules` cannot name could never be set to `engine`.
+                if !crate::settings::rule_id_ok(rule.id()) {
+                    return Err(BuildError::InvalidName {
+                        kind: "engine rule",
+                        name: rule.id().to_string(),
+                    });
+                }
+                rules.register(rule.clone())?;
+            }
+            Some(rules)
+        };
+        let handlers = if self.handlers.is_empty() {
+            None
+        } else {
+            let mut handlers = ActionHandlers::new();
+            for handler in &self.handlers {
+                handlers.register(handler.clone())?;
+            }
+            Some(handlers)
+        };
+        let mut keys = HashSet::new();
+        for ext in &self.observers {
+            if !keys.insert(ext.key()) {
+                return Err(BuildError::DuplicateName {
+                    kind: "observer extension",
+                    name: ext.key().to_string(),
+                });
+            }
+        }
         super::routes::validate(&self.routes)?;
         if self.scope_id.is_none() {
             let principal: Vec<&str> = self
@@ -248,7 +403,40 @@ impl ServerBuilder {
                 });
             }
         }
-        Ok(())
+        Ok(Checked {
+            tools,
+            rules,
+            handlers,
+        })
+    }
+
+    /// The extension tools, checked: valid names, none a core tool's or another's, object
+    /// schemas.
+    fn check_tools(&self) -> Result<ExtTools, BuildError> {
+        let core: HashSet<String> = crate::mcp::AxleMcp::tool_definitions()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        let mut seen = HashSet::new();
+        for tool in &self.tools {
+            if !valid_name(&tool.name) {
+                return Err(BuildError::InvalidName {
+                    kind: "MCP tool",
+                    name: tool.name.clone(),
+                });
+            }
+            if core.contains(&tool.name) || !seen.insert(tool.name.as_str()) {
+                return Err(BuildError::ToolConflict {
+                    name: tool.name.clone(),
+                });
+            }
+            if tool.input_schema.get("type").and_then(|t| t.as_str()) != Some("object") {
+                return Err(BuildError::InvalidToolSchema {
+                    name: tool.name.clone(),
+                });
+            }
+        }
+        Ok(ExtTools::new(self.tools.clone()))
     }
 }
 

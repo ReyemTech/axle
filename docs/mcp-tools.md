@@ -4,6 +4,10 @@ Axle serves 22 tools over MCP, both through `axl bridge` (stdio) and directly at
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
+A server built as a library can serve more tools after these 22 (`with_mcp_tools`, see
+[embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
+tools, and they follow the same conventions below.
+
 | Area | Tools |
 |---|---|
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |

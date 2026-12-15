@@ -89,6 +89,9 @@ pub struct AppState {
     /// Extensions that attach an embedder's facts to each PR snapshot the engine observes
     /// (`with_observer_extensions`; none by default).
     pub observer_extensions: crate::delivery::engine::extend::ObserverExtensions,
+    /// An embedder's MCP tools, served on `/mcp` after the core's
+    /// (`embed::ServerBuilder::with_mcp_tools`; none by default).
+    pub(crate) mcp_tools: Arc<crate::embed::tools::ExtTools>,
     /// What this process knows about the scope's delivery engine (start, last reconcile,
     /// budget use), attached by `Engine::from_state`; detached when the engine does
     /// not run here. In memory, per state: `with_scope_id` gives a state its own.
@@ -347,6 +350,7 @@ impl AppState {
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),
             observer_extensions: Vec::new(),
+            mcp_tools: Arc::default(),
             engine: crate::delivery::engine::status::EngineRuntime::default(),
             scope_id: None,
             instance_admin: true,
@@ -665,6 +669,12 @@ impl AppState {
         extensions: crate::delivery::engine::extend::ObserverExtensions,
     ) -> Self {
         self.observer_extensions = extensions;
+        self
+    }
+
+    /// Serves `tools` on `/mcp` after the core tools (already validated by the builder).
+    pub(crate) fn with_mcp_tools(mut self, tools: crate::embed::tools::ExtTools) -> Self {
+        self.mcp_tools = Arc::new(tools);
         self
     }
 

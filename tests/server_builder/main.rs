@@ -20,6 +20,7 @@ mod build;
 mod events;
 mod http;
 mod jobs;
+mod mcp;
 mod parity;
 mod policy;
 
