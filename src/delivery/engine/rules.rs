@@ -2002,20 +2002,35 @@ impl RulePass {
         let decisions = narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
             self.lifecycle.may_auto_complete(&f.task, &snap)
         });
-        if decisions.iter().any(Decision::waits_for_read) {
-            // The PR, and every other PR the rules read whose snapshot has a stale field.
-            let mut keys = vec![key.clone()];
-            for o in ctx.snapshots().filter(|o| !o.stale.is_empty()) {
-                let k = o.key();
-                if !keys.contains(&k) {
-                    keys.push(k);
-                }
+        // A rule waiting for a read: the PR, and every other PR the rules read whose snapshot
+        // has a stale field. An auto-merge candidate a webhook patched blocks the merge until
+        // it is read in full, whatever the decisions.
+        let waits = decisions.iter().any(Decision::waits_for_read);
+        let mut keys: Vec<PrKey> = Vec::new();
+        let wanted = waits
+            .then_some(&snap)
+            .into_iter()
+            .chain(ctx.snapshots().filter(|o| waits && !o.stale.is_empty()))
+            .chain(
+                ctx.auto_merge
+                    .below
+                    .iter()
+                    .chain(&ctx.auto_merge.above)
+                    .map(|c| &c.snapshot)
+                    .filter(|o| auto_merge::patched_since_read(o)),
+            );
+        for o in wanted {
+            let k = o.key();
+            if !keys.contains(&k) {
+                keys.push(k);
             }
-            for k in &keys {
-                super::queue::enqueue_read(&*self.store, k, now).await?;
-            }
+        }
+        for k in &keys {
+            super::queue::enqueue_read(&*self.store, k, now).await?;
+        }
+        if !keys.is_empty() {
             (self.log)(format!(
-                "engine: rule pass {repo}#{number}: a rule needs a fresh read, queued {}",
+                "engine: rule pass {repo}#{number}: queued {} read(s) the rules wait for",
                 keys.len()
             ));
         }

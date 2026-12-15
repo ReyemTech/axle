@@ -538,7 +538,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
 
 /// Whether a webhook patched `s` after its last full read started: a merge is decided only
 /// on what a full read saw, and a patch received while the read ran may not be in it.
-fn patched_since_read(s: &PrSnapshot) -> bool {
+pub fn patched_since_read(s: &PrSnapshot) -> bool {
     s.patched_at.is_some_and(|at| at >= s.read_from())
 }
 
