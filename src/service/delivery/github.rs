@@ -336,9 +336,10 @@ impl DeliveryService {
     }
 
     /// When the latest restack note for child PR `child_number` on `task` already told its
-    /// owner to restack and push the ownerless branch `parent_ref` itself, the carried
-    /// branches above `parent_ref` (still to come); `None` otherwise. That push is the
-    /// owner's own step, not a new rewrite to be told about.
+    /// owner to restack and push the ownerless branch `parent_ref` itself, the other carried
+    /// branches whose push is still to be seen; `None` otherwise. That push is the owner's
+    /// own step, not a new rewrite to be told about. Pushes may be observed in any order
+    /// (a newer PR is often projected first), so only `parent_ref` is consumed.
     pub(crate) async fn restack_carried(
         &self,
         task: &Task,
@@ -357,10 +358,13 @@ impl DeliveryService {
             return Ok(None);
         };
         let carried: Vec<&str> = carried.iter().filter_map(|b| b.as_str()).collect();
-        Ok(carried
-            .iter()
-            .position(|b| *b == parent_ref)
-            .map(|at| carried[at + 1..].iter().map(|b| b.to_string()).collect()))
+        Ok(carried.contains(&parent_ref).then(|| {
+            carried
+                .iter()
+                .filter(|b| **b != parent_ref)
+                .map(|b| b.to_string())
+                .collect()
+        }))
     }
 
     pub(crate) async fn wake_restack_owner(

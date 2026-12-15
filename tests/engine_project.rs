@@ -942,6 +942,77 @@ store_matrix!(
 );
 
 store_matrix!(
+    carried_branches_pushed_out_of_order_stay_quiet,
+    |store| async move {
+        // 9 ← 12 (ownerless) ← 13 (ownerless) ← 15 (task `grand`): 15's owner carries 12 and
+        // 13. Its push of 13 is observed before its push of 12; neither is news to it.
+        let f = fx(store).await;
+        for (task, n) in [
+            (f.ownerless_task().await, 12),
+            (f.ownerless_task().await, 13),
+        ] {
+            f.delivery
+                .link_pr(
+                    Caller::Human,
+                    task,
+                    &format!("https://github.com/acme/web/pull/{n}"),
+                )
+                .await
+                .unwrap();
+        }
+        let grand = f.unlinked_task("grand").await;
+        f.delivery
+            .link_pr(Caller::Human, grand, "https://github.com/acme/web/pull/15")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut parent = snap(9, "pppp1111");
+        parent.change.source_branch = "feat/parent".into();
+        let mut a = snap(12, "aaaa1111");
+        a.change.source_branch = "feat/a".into();
+        a.change.target_branch = "feat/parent".into();
+        let mut b = snap(13, "bbbb1111");
+        b.change.source_branch = "feat/b".into();
+        b.change.target_branch = "feat/a".into();
+        let mut top = snap(15, "gggg1111");
+        top.change.source_branch = "feat/grand".into();
+        top.change.target_branch = "feat/b".into();
+        let open = |p: &PrSnapshot, a: &PrSnapshot, b: &PrSnapshot, t: &PrSnapshot| {
+            vec![p.clone(), a.clone(), b.clone(), t.clone()]
+        };
+        *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        let notes = f.notes_titled(grand, "Restack").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("git push --force-with-lease origin feat/a &&"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("git push --force-with-lease origin feat/b &&"),
+            "{}",
+            notes[0]
+        );
+        // 13's push is projected first, then 12's.
+        b.change.head_sha = "bbbb2222".into();
+        *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
+        f.next_drain(&obs).await;
+        a.change.head_sha = "aaaa2222".into();
+        *forge.open.lock().unwrap() = open(&parent, &a, &b, &top);
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        let notes = f.notes_titled(grand, "Restack").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+);
+
+store_matrix!(
     force_pushed_parent_notes_an_ownerless_leaf_in_its_thread,
     |store| async move {
         // 9 ← 12 (a task nobody holds, nothing above it): the note waits in 12's thread
