@@ -440,10 +440,12 @@ impl Observer {
     /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
     /// replaced under its revision (a compare-and-swap) after `patch::rebase`: webhook
     /// patches received after the read started are applied again on top of it, and the
-    /// ones before it are judged for the drift counters. With no stored row (or after
-    /// `patch::CAS_TRIES` lost swaps) it is the plain `taken_at`-guarded upsert.
+    /// ones before it are judged for the drift counters. With no stored row it is the plain
+    /// `taken_at`-guarded upsert. After `patch::CAS_TRIES` lost swaps the item fails as
+    /// transient and is retried, so a patch is never written over.
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
         let key = snap.key();
+        let mut existed = false;
         for _ in 0..super::patch::CAS_TRIES {
             let Some(row) = self
                 .store
@@ -453,6 +455,7 @@ impl Observer {
             else {
                 break;
             };
+            existed = true;
             if row.taken_at > snap.taken_at {
                 return Ok(false);
             }
@@ -474,6 +477,12 @@ impl Observer {
                 super::patch::record_judged(&*self.store, &judged, self.clock.now()).await;
                 return Ok(true);
             }
+        }
+        if existed {
+            return Err(ItemError::Observe(ObserveError::Transient(format!(
+                "PR #{}'s snapshot kept changing while it was written",
+                snap.change.number
+            ))));
         }
         let value = self.stored_value(snap).await?;
         self.store

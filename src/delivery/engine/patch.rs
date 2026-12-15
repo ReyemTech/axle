@@ -148,6 +148,12 @@ pub fn apply(
         _ => (FieldSet::EMPTY, diff.union(queue_written).union(queue_unknown)),
     };
     if written.is_empty() && staled.is_empty() {
+        // Newer, and the same values: only the order moves on, so an older delivery that
+        // arrives later cannot pass the guard.
+        if ordered == Some(std::cmp::Ordering::Greater) {
+            s.change.updated_at = Some(fact.updated_at);
+            return PatchOutcome::Applied { written, staled };
+        }
         return PatchOutcome::Ignored("already in the snapshot");
     }
     let c = &mut s.change;
@@ -437,19 +443,26 @@ pub async fn apply_facts(
                 break;
             };
             let mut snap = previous.clone();
-            let (written, staled) =
-                match apply(&mut snap, fact, p.event, p.delivery, p.received_at) {
-                    PatchOutcome::Ignored(_) => {
+            let written = match apply(&mut snap, fact, p.event, p.delivery, p.received_at) {
+                PatchOutcome::Ignored(_) => {
+                    // Nothing new; a read is still owed while a field is stale.
+                    if snap.stale.is_empty() {
                         report.settled.insert(fact.number);
-                        break;
                     }
-                    PatchOutcome::Applied { written, staled } => (written, staled),
-                };
+                    break;
+                }
+                PatchOutcome::Applied { written, .. } => written,
+            };
             let mut value = snap.to_json();
             if let Some(o) = value.as_object_mut() {
-                o.insert("source".into(), source.to_json());
+                // Only a patch that wrote something is the snapshot's source; else it keeps
+                // the one it had.
+                if !written.is_empty() {
+                    o.insert("source".into(), source.to_json());
+                } else if let Some(src) = row.snapshot.get("source") {
+                    o.insert("source".into(), src.clone());
+                }
             }
-            merges::record(store, &snap).await?;
             if !store
                 .replace_pr_snapshot(&snapshot_write(&snap, &key, &value), row.revision)
                 .await?
@@ -457,9 +470,10 @@ pub async fn apply_facts(
                 continue;
             }
             report.patched += 1;
-            if staled.is_empty() {
-                report.settled.insert(fact.number);
-            }
+            // After the swap, so only a stored snapshot's merge is recorded; a failure leaves
+            // the PR to its read, which records it.
+            let recorded = merges::record(store, &snap).await.is_ok();
+            let mut settled = snap.stale.is_empty() && recorded;
             let day = crate::store::webhook_day(p.received_at);
             let rows: Vec<PatchDriftWrite<'_>> = written
                 .iter()
@@ -475,13 +489,20 @@ pub async fn apply_facts(
             if let Err(e) = store.record_patch_drift(&rows).await {
                 eprintln!("axl: engine: patch drift: {e}");
             }
+            let moved = !written.is_empty() || snap.stale != previous.stale;
             if let Some(projector) = projector
+                && moved
                 && let Err(e) = projector.project(&snap, Some(&previous)).await
             {
+                // The read the hint queues projects it again.
+                settled = false;
                 eprintln!(
                     "axl: engine: project patched {}#{}: {e}",
                     p.repo.path, fact.number
                 );
+            }
+            if settled {
+                report.settled.insert(fact.number);
             }
             break;
         }
@@ -569,10 +590,22 @@ mod tests {
             go(&mut s, &closed),
             PatchOutcome::Ignored("older than the snapshot")
         );
+        // Newer with the same values: only the order moves on, so the older close below
+        // cannot pass the guard any more.
+        assert_eq!(
+            go(&mut s, &fact(T + time::Duration::minutes(1))),
+            PatchOutcome::Applied {
+                written: FieldSet::EMPTY,
+                staled: FieldSet::EMPTY
+            }
+        );
+        assert_eq!(s.change.updated_at, Some(T + time::Duration::minutes(1)));
+        assert!(s.patches.is_empty());
         assert_eq!(
             go(&mut s, &fact(T + time::Duration::minutes(1))),
             PatchOutcome::Ignored("already in the snapshot")
         );
+        s.change.updated_at = Some(T);
         // Same second, other values: stale, not guessed.
         closed.updated_at = T;
         assert_eq!(

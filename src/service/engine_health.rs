@@ -272,7 +272,8 @@ impl EngineHealth {
         let repos = self.repos.as_ref().map_or(true, |r| !r.is_empty());
         let observes = self.failures.as_ref().map_or(true, |f| f.observes > 0);
         let removals = self.queue_removals.as_ref().map_or(true, |r| r.total > 0);
-        queue || repos || observes || removals
+        let drift = self.patch_drift.as_ref().map_or(true, |d| !d.is_empty());
+        queue || repos || observes || removals || drift
     }
 
     /// When the next reconcile is due: the run loop's plan, else the last reconcile plus
