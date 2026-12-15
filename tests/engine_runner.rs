@@ -327,69 +327,8 @@ async fn engine_respects_budget_share() {
         }
     }
     assert_eq!(capped, 1);
-    // A higher share releases the capped repo at once, before GitHub's reset.
-    axle::service::settings::set(
-        &*f.state.store,
-        T0,
-        axle::settings::SettingScope::User,
-        "delivery.github_budget_percent",
-        &json!(100),
-    )
-    .await
-    .unwrap();
-    let r = engine.tick_once(false).await;
-    assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
 }
 
-/// A server that starts with work a share capped before (its share then unknown) reads it
-/// at once instead of waiting for GitHub's reset.
-#[tokio::test]
-async fn a_start_releases_work_capped_before() {
-    use axle::store::{NewEngineWork, WorkEnd, WorkReason};
-    let f = fx(&[], &["acme/web"]).await;
-    f.stub.on("POST", "/graphql", vec![page(vec![], 1000)]);
-    let key = ForgeRepo {
-        forge: ForgeKind::Github,
-        host: host_of(&f),
-        path: "acme/web".into(),
-    }
-    .key(REPO_WORK);
-    f.store
-        .enqueue_engine_work(&NewEngineWork {
-            key: &key,
-            reason: WorkReason::Reconcile,
-            not_before: T0,
-            now: T0,
-        })
-        .await
-        .unwrap();
-    let w = f
-        .store
-        .claim_engine_work(T0, Duration::minutes(5))
-        .await
-        .unwrap()
-        .unwrap();
-    f.store
-        .finish_engine_work(
-            w.id,
-            w.lease_token.unwrap(),
-            WorkEnd::Retry {
-                not_before: T0 + Duration::hours(1),
-                error_class: "budget_capped",
-                error: "request budget capped",
-            },
-            T0,
-        )
-        .await
-        .unwrap();
-    let engine = Engine::from_state(&f.state).unwrap();
-    let r = engine.tick_once(false).await;
-    assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
-    assert!(f.store.engine_work(&key).await.unwrap().is_none());
-}
-
-/// The default share (60 %) reads all three; a lower `delivery.github_budget_percent` saved
-/// while the engine runs caps the next pass, without a restart.
 #[tokio::test]
 async fn a_budget_share_change_applies_mid_run() {
     let f = fx(&[], &["acme/web", "acme/api", "acme/cli"]).await;
@@ -557,58 +496,6 @@ async fn bus_nudge_reaches_the_delivery_engine() {
     .await
     .expect("the bus nudge enqueues work on this engine replica");
 
-    shutdown.trigger();
-    runner.await.unwrap();
-}
-
-/// Raising the budget share wakes an idle engine: the repo the share capped is read at once,
-/// not at GitHub's reset or the next reconcile.
-#[tokio::test]
-async fn a_budget_share_change_wakes_the_engine() {
-    let f = fx(
-        &[("AXL_ENGINE_RECONCILE_SECS", "3600")],
-        &["acme/web", "acme/api", "acme/cli"],
-    )
-    .await;
-    f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
-    let key = "delivery.github_budget_percent";
-    let user = axle::settings::SettingScope::User;
-    axle::service::settings::set(&*f.state.store, T0, user, key, &json!(20))
-        .await
-        .unwrap();
-    let engine = Arc::new(Engine::from_state(&f.state).unwrap());
-    let shutdown = axle::http::Shutdown::new();
-    let runner = tokio::spawn(engine.clone().run(shutdown.clone()));
-    let queued = |f: &Fx| {
-        let store = f.store.clone();
-        async move { store.list_engine_work(10).await.unwrap() }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let rows = queued(&f).await;
-            if rows.len() == 1 && rows[0].last_error_class.as_deref() == Some("budget_capped") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the 20 % share caps one of the three repos");
-    axle::service::settings::set(&*f.state.store, T0, user, key, &json!(100))
-        .await
-        .unwrap();
-    f.state
-        .bus
-        .publish(axle::events::Event::settings_changed(user, key))
-        .await
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !queued(&f).await.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the new share releases the capped repo at once");
     shutdown.trigger();
     runner.await.unwrap();
 }

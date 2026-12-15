@@ -65,8 +65,6 @@ pub struct Engine {
     log: LogSink,
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
-    /// Whether a refresh released `budget_capped` work since this engine started.
-    budget_released: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -153,7 +151,6 @@ impl Engine {
             log,
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
-            budget_released: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -205,32 +202,12 @@ impl Engine {
 
     /// Re-reads `delivery.github_budget_percent` (settings are cached for up to 30 s, and
     /// dropped on a write in this process) and hands it to the transport, so a change
-    /// applies from the next request. The work a share held back until GitHub's reset
-    /// (`budget_capped`) is due again at once when a credential's percent rose, and on the
-    /// first refresh after a start (this process knows nothing of the share that capped it,
-    /// which may have been lower): a share still used up caps it again without a request.
-    /// A failed read keeps the percents it had.
+    /// applies from the next request. Work the share already capped waits for GitHub's
+    /// reset. A failed read keeps the percents it had.
     pub async fn refresh_budget_percents(&self) {
-        let percents =
-            match super::budget::BudgetPercents::load(&*self.store, self.clock.now()).await {
-                Ok(p) => p,
-                Err(e) => {
-                    (self.log)(format!("engine: read the GitHub budget share: {e}"));
-                    return;
-                }
-            };
-        let raised = self.forge.transport().set_percents(percents);
-        let first = !self
-            .budget_released
-            .swap(true, std::sync::atomic::Ordering::SeqCst);
-        if raised || first {
-            let now = self.clock.now();
-            if let Err(e) = self.store.release_engine_work("budget_capped", now).await {
-                (self.log)(format!("engine: release budget-capped work: {e}"));
-                // Try again on the next refresh.
-                self.budget_released
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-            }
+        match super::budget::BudgetPercents::load(&*self.store, self.clock.now()).await {
+            Ok(p) => self.forge.transport().set_percents(p),
+            Err(e) => (self.log)(format!("engine: read the GitHub budget share: {e}")),
         }
     }
 
@@ -433,10 +410,6 @@ impl Engine {
                     () = self.handle.nudged() => break,
                     event = events.recv() => match event {
                         Ok(crate::events::Event::EngineNudge { .. }) => break,
-                        // The budget share changed: apply it, and release what it held back,
-                        // now rather than at the next reconcile.
-                        Ok(crate::events::Event::SettingsChanged { key, .. })
-                            if key == super::budget::KEY => break,
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
                             (self.log)(format!("engine: missed {dropped} bus event(s)"));

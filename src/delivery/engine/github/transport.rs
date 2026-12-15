@@ -136,9 +136,6 @@ struct CredState {
     backoff: Option<ObserveError>,
     graphql: Option<ShareBudget>,
     rest: Option<ShareBudget>,
-    /// The credential's percent as a reserve or `set_percents` last applied it (not a view):
-    /// what `set_percents` compares a new percent against.
-    applied: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -225,7 +222,6 @@ impl Lane {
         {
             return Err(err.clone());
         }
-        st.applied = percent;
         if let Some(b) = Transport::budget_mut(&mut st, api) {
             b.set_percent(percent);
             b.reserve(now)
@@ -317,46 +313,15 @@ impl Transport {
                         backoff: None,
                         graphql: self.budget_percent.map(ShareBudget::new),
                         rest: self.budget_percent.map(ShareBudget::new),
-                        applied: self.budget_percent.unwrap_or(100),
                     }),
                 })
             })
             .clone()
     }
 
-    /// Replaces the percents each lane's share follows, from the next request on. Whether
-    /// some credential that has sent requests now has a higher percent than its share last
-    /// applied (a setting changed, or the repositories it serves did): work held back by its
-    /// share may go on now.
-    pub fn set_percents(&self, percents: BudgetPercents) -> bool {
-        let lanes: Vec<(String, Arc<Lane>)> = self
-            .lanes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let served: Vec<(String, String)> = self
-            .served_by
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(r, k)| (r.clone(), k.clone()))
-            .collect();
-        // Not `any`: every lane's `applied` must be updated.
-        let raised = lanes.iter().fold(false, |raised, (key, lane)| {
-            let repos = served
-                .iter()
-                .filter(|(_, k)| k == key)
-                .map(|(r, _)| r.as_str());
-            let new = percents.for_repos(repos).percent;
-            let mut st = lane.state();
-            let rose = new > st.applied;
-            st.applied = new;
-            raised | rose
-        });
+    /// Replaces the percents each lane's share follows, from the next request on.
+    pub fn set_percents(&self, percents: BudgetPercents) {
         *self.percents.lock().unwrap_or_else(|e| e.into_inner()) = percents;
-        raised
     }
 
     /// The percent of the credential keyed `cred_key`: from the repositories it served last.
@@ -897,7 +862,7 @@ mod tests {
             get().await,
             Err(ObserveError::BudgetCapped { .. })
         ));
-        assert!(t.set_percents(BudgetPercents::uniform(50)), "raised");
+        t.set_percents(BudgetPercents::uniform(50));
         for _ in 0..3 {
             get().await.unwrap();
         }
@@ -911,16 +876,7 @@ mod tests {
         let b = &t.budgets()[0];
         assert_eq!((rest(b).percent, rest(b).share), (50, Some(5)));
         assert_eq!(b.setting.as_ref().map(|s| s.percent), Some(50));
-        assert!(!t.set_percents(BudgetPercents::uniform(30)), "lowered");
-        assert!(!t.set_percents(BudgetPercents::uniform(30)), "unchanged");
-        // The lane's share was last applied at 10 % (say, while it also served a repo whose
-        // project set 10 %): 30 % is a rise from what it ran under.
-        let key = t.budgets()[0].credential.clone();
-        t.lane(&key).state().applied = 10;
-        assert!(
-            t.set_percents(BudgetPercents::uniform(30)),
-            "above the applied share"
-        );
+        t.set_percents(BudgetPercents::uniform(30));
         assert_eq!(rest(&t.budgets()[0]).share, Some(3), "the view follows");
         assert!(matches!(
             get().await,

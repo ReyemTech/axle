@@ -2988,18 +2988,6 @@ impl Store for MeteredStore {
         self.timed("engine_work", self.inner.engine_work(key)).await
     }
 
-    async fn release_engine_work(
-        &self,
-        error_class: &str,
-        now: OffsetDateTime,
-    ) -> StoreResult<u64> {
-        self.timed(
-            "release_engine_work",
-            self.inner.release_engine_work(error_class, now),
-        )
-        .await
-    }
-
     async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         self.timed("next_engine_work_due", self.inner.next_engine_work_due())
             .await

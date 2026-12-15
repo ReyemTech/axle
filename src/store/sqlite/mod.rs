@@ -2120,14 +2120,6 @@ impl Store for SqliteStore {
         SqliteStore::next_engine_work_due(self).await
     }
 
-    async fn release_engine_work(
-        &self,
-        error_class: &str,
-        now: time::OffsetDateTime,
-    ) -> StoreResult<u64> {
-        SqliteStore::release_engine_work(self, error_class, now).await
-    }
-
     async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
         SqliteStore::upsert_pr_snapshot(self, s).await
     }
