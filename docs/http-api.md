@@ -230,7 +230,8 @@ an agent token is a **viewer** in the scopes it is granted, and the admin secret
   with `replayed: true`, failures included; another body under the key is `409
   idempotency_key_reused`, and a repeat while the first still runs `409 in_progress`. The
   action is logged on Activity under the rule `manual`, `mode: live`, with the caller's
-  subject in `detail.subject` and the source `manual`.
+  subject in `detail.subject` and the source `manual`. A handler that runs past 90 s is
+  `failed` with the class `timeout` (whether it acted is unknown).
 
 ## Enrollment and install
 

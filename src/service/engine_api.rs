@@ -38,6 +38,8 @@ use crate::store::{
 pub const MANUAL_RULE: &str = "manual";
 /// The send-ledger key prefix of a manual action: `manual:<Idempotency-Key>`.
 pub const MANUAL_PREFIX: &str = "manual:";
+/// How long a manual action's handler may run: well inside the send's lease (`SEND_LEASE`).
+pub const MANUAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// The longest `Idempotency-Key` accepted.
 pub const MAX_IDEMPOTENCY_KEY: usize = 200;
 /// The setting `PUT /v1/engine/rules/{rule}` writes.
@@ -557,24 +559,32 @@ impl EngineApi {
             }
         };
         let reason = format!("manual action by {subject}");
-        let performed = handler
-            .execute(
-                &Action {
-                    rule: RuleId(MANUAL_RULE),
-                    kind: ActionKind::Custom {
-                        kind: action.kind.clone(),
-                        payload: action.params.clone(),
-                    },
-                    idempotency_key: send_key.clone(),
-                    reason: reason.clone(),
-                },
-                &ActionTarget {
-                    key: &pr,
-                    head_sha: &action.head_sha,
-                    task_id: None,
-                },
-            )
-            .await;
+        let manual = Action {
+            rule: RuleId(MANUAL_RULE),
+            kind: ActionKind::Custom {
+                kind: action.kind.clone(),
+                payload: action.params.clone(),
+            },
+            idempotency_key: send_key.clone(),
+            reason: reason.clone(),
+        };
+        let target = ActionTarget {
+            key: &pr,
+            head_sha: &action.head_sha,
+            task_id: None,
+        };
+        let run = handler.execute(&manual, &target);
+        // The handler must end inside the claim's lease: a repeat after the lease ran out
+        // would report the send as lost while it still ran.
+        let performed = tokio::time::timeout(MANUAL_TIMEOUT, run)
+            .await
+            .unwrap_or_else(|_| HandlerOutcome::Failed {
+                class: "timeout".into(),
+                message: format!(
+                    "the handler did not finish within {}s; whether it acted is unknown",
+                    MANUAL_TIMEOUT.as_secs()
+                ),
+            });
         let (state, outcome, error_class, text) = match performed {
             HandlerOutcome::Done => (SendState::Sent, ActionOutcome::Done, None, reason),
             HandlerOutcome::Skipped { reason } => {
