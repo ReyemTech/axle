@@ -1,15 +1,15 @@
 name: ci
 
-# Pull requests, merge queue groups, main pushes and nightly runs use one workflow; the
-# `changes` job decides which jobs have work to do. `ci-ok` is the one check branch rules
+# Pull requests, merge queue groups and nightly runs use one workflow; the `changes` job
+# decides which jobs have work to do. Main is not built on push: the merge queue already ran
+# the full suite on the exact merge commit, and the nightly run on main keeps the Rust cache
+# that pull requests restore warm. `ci-ok` is the one check branch rules
 # require: it passes when no job failed or was cancelled, so a skipped job (a docs-only PR, a
 # release PR) never leaves a required check waiting. See CONTRIBUTING.md, "Merging".
 on:
   pull_request:
   merge_group:
     types: [checks_requested]
-  push:
-    branches: [main]
   schedule:
     - cron: '15 5 * * *'
 
@@ -172,9 +172,12 @@ jobs:
           tool: nextest
       - run: cargo nextest archive --features pg-tests --archive-file nextest.tar.zst
         if: ${{ needs.changes.outputs.code == 'true' }}
-      # Integration tests use CARGO_BIN_EXE_axl; export the same test-feature binary for smoke.
+      # Integration tests use CARGO_BIN_EXE_axl, so the archive build above already leaves the
+      # pg-tests `target/debug/axl` on disk; smoke uploads that one. A separate build after
+      # the archive would recompile ~40 crates under different feature unification. Only a
+      # docker-only change, which builds no archive, compiles axl here.
       - run: cargo build --locked --features pg-tests --bin axl
-        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
+        if: ${{ needs.changes.outputs.code != 'true' && needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
       - run: ls -l nextest.tar.zst
         if: ${{ needs.changes.outputs.code == 'true' }}
       - run: ls -l target/debug/axl
@@ -324,11 +327,131 @@ jobs:
         with:
           command: check
 
+  # The database upgrade test (tests/upgrade.sh): seed a database with the latest stable
+  # release, then start this commit's binary on it. Like `msrv`, it runs in the merge queue
+  # and nightly, not on pull requests; release-only groups skip it through `changes`.
+  upgrade-previous-release:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve and verify the latest stable Linux release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=""
+          for attempt in {1..5}; do
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" \
+              --json tagName,isDraft,isPrerelease \
+              --jq 'select(.isDraft == false and .isPrerelease == false).tagName // empty') || true
+            [[ -n "$tag" ]] && break
+            sleep "$((attempt * 2))"
+          done
+          [[ -n "$tag" ]] || { echo "No published stable release found" >&2; exit 1; }
+
+          archive=axle-mcp-x86_64-unknown-linux-gnu.tar.xz
+          mkdir -p "$RUNNER_TEMP/previous"
+          for attempt in {1..5}; do
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --dir "$RUNNER_TEMP/previous" --pattern "$archive" \
+              --pattern "$archive.sha256"; then
+              break
+            fi
+            rm -f "$RUNNER_TEMP/previous/$archive" \
+              "$RUNNER_TEMP/previous/$archive.sha256"
+            [[ "$attempt" -lt 5 ]] || exit 1
+            sleep "$((attempt * 2))"
+          done
+          (cd "$RUNNER_TEMP/previous" && sha256sum --check "$archive.sha256")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Verified release $tag ($archive)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: previous-release
+          path: ${{ runner.temp }}/previous/
+          if-no-files-found: error
+          retention-days: 1
+
+  upgrade:
+    name: upgrade (${{ matrix.backend }})
+    needs: [changes, upgrade-previous-release]
+    if: ${{ needs.changes.outputs.code == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: axle
+          POSTGRES_PASSWORD: axle
+          POSTGRES_DB: axle_upgrade
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U axle -d axle_upgrade"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: ${{ matrix.backend == 'sqlite' && 'sqlite:///tmp/axle-upgrade.sqlite?mode=rwc' || 'postgres://axle:axle@127.0.0.1:5432/axle_upgrade' }}
+      AXL_ADMIN_SECRET: upgrade-test-admin-secret
+      BACKEND: ${{ matrix.backend }}
+      PREVIOUS_RELEASE: ${{ needs.upgrade-previous-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: upgrade-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: previous-release
+          path: ${{ runner.temp }}/previous/
+
+      - name: Install the verified previous binary
+        run: |
+          set -euo pipefail
+          archive=axle-mcp-x86_64-unknown-linux-gnu.tar.xz
+          (cd "$RUNNER_TEMP/previous" && sha256sum --check "$archive.sha256")
+          mkdir -p "$RUNNER_TEMP/previous/bin"
+          tar -xJf "$RUNNER_TEMP/previous/$archive" \
+            -C "$RUNNER_TEMP/previous/bin" --strip-components=1
+          install -m 755 \
+            "$RUNNER_TEMP/previous/bin/axl" \
+            "$RUNNER_TEMP/previous/axl"
+          echo "OLD_AXL=$RUNNER_TEMP/previous/axl" >> "$GITHUB_ENV"
+          echo "Previous stable release: $PREVIOUS_RELEASE ($("$RUNNER_TEMP/previous/axl" --version))"
+
+      - name: Build the current binary before seeding
+        run: cargo build --locked --release --bin axl
+
+      - name: Exercise the database upgrade
+        env:
+          NEW_AXL: target/release/axl
+          AXL_BIND: 127.0.0.1:7420
+        run: bash tests/upgrade.sh
+
   # The single required check. Passes when every job above succeeded or was skipped; fails
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, msrv, build-tests, test, helm, smoke, docker, supply-chain]
+    needs: [changes, lint, msrv, build-tests, test, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
     runs-on: ubuntu-latest
     steps:
       - name: Check every job
