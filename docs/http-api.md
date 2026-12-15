@@ -194,6 +194,41 @@ Errors are `{"error": class, "detail": text}`.
 at all, or none that writes for a merge token or App): the new one is used from the next
 start.
 
+## Delivery engine: `/v1/engine/*`
+
+What the Engine page shows, as JSON, plus setting a rule's owner and performing a manual
+action. The page, these routes, `axl engine` and an embedder's `ScopeContext::engine()` all
+call one service (`service::engine_api`). The routes sign their caller in like an
+embedder's `RouteAuth::Principal` routes: with `with_auth`, the host's sign-in; without it,
+an agent token is a **viewer** in the scopes it is granted, and the admin secret
+(`X-Axl-Admin-Secret`) or the UI session (with its CSRF token) is the **owner**. Errors are
+`{"error": "<code>", "detail": "<words>"}`.
+
+| Route | Role | Returns |
+|---|---|---|
+| `GET /v1/engine/health?window=1h\|24h\|7d` | viewer | mode, reconcile, runtime, queue, repositories, failures and queue removals; a section that could not be read is `{"error": …}` |
+| `GET /v1/engine/activity?repo=&pr=&rule=&outcome=&credential=&source=&task=&include_terminal_skips=&cursor=&limit=` | viewer | `{rows, next_cursor}`: the decision log, newest first |
+| `GET /v1/engine/shadow?rule=&repo=&verdict=&cursor=&limit=` | viewer | `{rows, counts, next_cursor}`: an embedder's recorded-only rules against what was done |
+| `GET /v1/engine/rules?project=<key>` | viewer | `{rules: [{id, label, builtin, owner, owner_label, why}]}` under the owner's defaults or that project's settings |
+| `PUT /v1/engine/rules/{rule}` `{"owner": "engine"\|"shadow", "project": "<key>"?}` | owner | writes `delivery.engine_rules` (the defaults, or the project's own); `{changed}` |
+| `POST /v1/engine/actions` `{"kind", "repo", "pr", "head_sha", "params"}` + `Idempotency-Key` | human | the result: `{idempotency_key, kind, outcome, reason, error_class, action_id, replayed}` |
+
+- **Paging.** `limit` defaults to 200 and stops at 500. A full page carries `next_cursor`;
+  pass it as `cursor` for the next one (rows strictly older, so none repeats or is skipped
+  while new rows arrive). Bad filters are `400`.
+- **Rules.** A built-in rule always runs on the engine: `PUT` refuses it (`409
+  builtin_rule`); a rule the engine does not run is `404 unknown_rule`, a project key it
+  does not know `404 unknown_project`. A change is recorded in the setting's history and
+  published like a change made on the Settings page.
+- **Manual actions** perform an embedder's custom action kind through its registered
+  handler (built-in kinds need the rule's snapshot and task: `409 builtin_kind`; a kind no
+  handler performs is `404 unknown_kind`). The send ledger holds `manual:<key>`, so one key
+  acts once: a repeat with the same body (members in any order) returns the first result
+  with `replayed: true`, failures included; another body under the key is `409
+  idempotency_key_reused`, and a repeat while the first still runs `409 in_progress`. The
+  action is logged on Activity under the rule `manual`, `mode: live`, with the caller's
+  subject in `detail.subject` and the source `manual`.
+
 ## Enrollment and install
 
 These endpoints need no token. `/v1/enroll` and `/v1/login/*` share a limit of 10 requests

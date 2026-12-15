@@ -287,6 +287,15 @@ panel ([Health](delivery.md#health)), `axl github status` per repository, and th
 ([metrics](configuration.md#metrics)). The engine logs to stderr, on lines that start
 `axl: github: engine:`.
 
+### Over HTTP and the CLI
+
+Everything the Engine page shows is also served as JSON under `/v1/engine/*`
+([HTTP API](http-api.md#delivery-engine-v1engine)), paged with a cursor, and printed by
+`axl engine activity|shadow|rules` ([CLI](cli.md#axl-engine)). The owner sets an
+embedder's rule to `engine` or `shadow` with `PUT /v1/engine/rules/{rule}` or `axl engine
+set-rule`; built-in rules cannot be changed. `POST /v1/engine/actions` performs an
+embedder's custom action by hand, once per `Idempotency-Key`.
+
 ### Failure classes
 
 The class shows on the Health tab (failed observes), the Activity tab (failed sends) and the

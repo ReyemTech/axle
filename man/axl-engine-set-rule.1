@@ -1,0 +1,36 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-engine-set-rule 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-engine\-set\-rule \- Set who acts for an embedder\*(Aqs rule: engine or shadow (needs AXL_ADMIN_SECRET)
+.SH SYNOPSIS
+\fBaxl engine set\-rule\fR \fIRULE\fR \fIOWNER\fR [\fB\-\-project\fR \fIPROJECT\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Set who acts for an embedder\*(Aqs rule: engine or shadow (needs AXL_ADMIN_SECRET)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+Set it in this project\*(Aqs settings instead of the owner\*(Aqs defaults
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIRULE\fR>
+
+.TP
+<\fIOWNER\fR>
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+engine
+.IP \(bu 2
+shadow
+.RE

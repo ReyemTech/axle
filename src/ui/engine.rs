@@ -18,14 +18,23 @@ use crate::delivery::engine::budget;
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::domain::DeliveryStage;
 use crate::http::AppState;
+use crate::service::engine_api::{self, EngineApiError};
 use crate::service::engine_health::{
-    EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow, health,
+    EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow,
 };
 use crate::service::settings;
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction,
-    EngineActionFilter, PrKey, ReadPath, WorkOrigin,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction, PrKey,
 };
+
+/// The page's error for a service error: the same messages the page always gave.
+fn ui_error(e: EngineApiError) -> UiError {
+    match e {
+        EngineApiError::BadRequest(why) => UiError::BadRequest(why),
+        EngineApiError::Store(e) => e.into(),
+        other => UiError::Invalid(other.to_string()),
+    }
+}
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
@@ -50,15 +59,6 @@ pub(super) struct ActivityQuery {
     source: Option<String>,
     #[serde(default)]
     include_terminal_skips: bool,
-}
-
-/// The source filter's words: each origin, then each read path.
-fn source_words() -> Vec<&'static str> {
-    WorkOrigin::ALL
-        .iter()
-        .map(|o| o.as_str())
-        .chain(ReadPath::ALL.iter().map(|r| r.as_str()))
-        .collect()
 }
 
 /// A query value, `None` when absent or blank.
@@ -255,7 +255,7 @@ async fn page(
             .collect(),
         labels: state.engine_rules.clone(),
         outcomes: OUTCOMES,
-        sources: source_words(),
+        sources: engine_api::source_words(),
         activity,
         health,
         owners,
@@ -304,20 +304,16 @@ async fn owners(
     state: &AppState,
     defaults: &crate::settings::Effective,
 ) -> UiResult<(Vec<OwnerRow>, Vec<OwnerOverride>)> {
-    use crate::delivery::engine::owners::{owner, why};
     let rows = state
-        .engine_rules
-        .rules()
-        .iter()
-        .map(|r| {
-            let o = owner(defaults, r.id());
-            OwnerRow {
-                id: r.id(),
-                label: r.label(),
-                word: o.as_str(),
-                text: o.label(),
-                why: why(defaults, r.id()),
-            }
+        .engine_api()
+        .rule_views(defaults)
+        .into_iter()
+        .map(|r| OwnerRow {
+            id: r.id,
+            label: r.label,
+            word: r.owner,
+            text: r.owner_label,
+            why: r.why,
         })
         .collect();
     let mut overrides = Vec::new();
@@ -351,46 +347,28 @@ async fn owners(
 }
 
 async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<ActivityView> {
-    let number = match given(&q.pr) {
-        Some(pr) => Some(
-            pr.trim_start_matches('#')
-                .parse::<i64>()
-                .map_err(|_| UiError::BadRequest("PR must be a number."))?,
-        ),
-        None => None,
-    };
-    let outcome = match given(&q.outcome) {
-        Some(o) => Some(o.parse::<ActionOutcome>().map_err(|_| {
-            UiError::BadRequest("Outcome must be pending, done, failed or skipped.")
-        })?),
-        None => None,
-    };
-    let source = given(&q.source);
-    if source
-        .as_deref()
-        .is_some_and(|w| !source_words().contains(&w))
-    {
-        return Err(UiError::BadRequest("Unknown source."));
-    }
-    let rule = given(&q.rule);
-    if rule
-        .as_deref()
-        .is_some_and(|r| state.engine_rules.get(r).is_none())
-    {
-        return Err(UiError::BadRequest("Unknown rule."));
-    }
-    let filter = EngineActionFilter {
-        repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
-        number,
-        rule: rule.clone(),
-        outcome,
-        credential: given(&q.credential),
-        source: source.clone(),
-        include_terminal_skips: q.include_terminal_skips,
-        limit: ENGINE_ACTIONS_LIMIT,
-        ..EngineActionFilter::default()
-    };
-    let rows = state.store.list_engine_actions(&filter).await?;
+    let page = state
+        .engine_api()
+        .activity(&engine_api::ActivityQuery {
+            repo: q.repo.clone(),
+            pr: q.pr.clone(),
+            rule: q.rule.clone(),
+            outcome: q.outcome.clone(),
+            credential: q.credential.clone(),
+            source: q.source.clone(),
+            include_terminal_skips: q.include_terminal_skips,
+            limit: Some(ENGINE_ACTIONS_LIMIT),
+            ..engine_api::ActivityQuery::default()
+        })
+        .await
+        .map_err(ui_error)?;
+    let rows = page.rows;
+    let (number, rule, outcome, source) = (
+        page.filter.number,
+        page.filter.rule,
+        page.filter.outcome,
+        page.filter.source,
+    );
     let repos = super::options::repo_choices(&given(&q.repo).unwrap_or_default());
     let labels: Vec<&str> = rows
         .iter()
@@ -457,15 +435,7 @@ fn health_window(q: &HealthQuery) -> UiResult<HealthWindow> {
 }
 
 async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<String> {
-    let h = health(
-        &*state.store,
-        &state.config,
-        state.github.is_some(),
-        &state.engine,
-        window,
-        state.clock.now(),
-    )
-    .await;
+    let h = state.engine_api().health(window).await;
     let app_settings = state.app_drift.summary().map(|(_, missing)| match missing {
         0 => "in sync".to_string(),
         n => format!("{n} missing (run axl github app sync)"),

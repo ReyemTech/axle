@@ -516,6 +516,11 @@ pub struct EngineActionFilter {
     /// Include skipped decisions whose reason is that the PR is already merged or closed.
     /// The Engine page hides these by default; other callers opt in when needed.
     pub include_terminal_skips: bool,
+    /// Rows recorded under this idempotency key only.
+    pub idempotency_key: Option<String>,
+    /// Keyset cursor: only rows strictly after `(first_seen_at, id)` in the list's order
+    /// (newest first), i.e. older than it.
+    pub before: Option<(OffsetDateTime, Uuid)>,
     pub limit: u32,
 }
 
@@ -626,6 +631,9 @@ pub struct ShadowDiffFilter {
     /// A rule id; it also matches that rule's sub-comparisons (`<rule>:<part>`, such as
     /// `auto_complete:reopen`).
     pub rule: Option<String>,
+    /// Keyset cursor: only rows strictly after `(last_seen_at, id)` in the list's order
+    /// (newest first).
+    pub before: Option<(OffsetDateTime, Uuid)>,
     pub limit: u32,
 }
 

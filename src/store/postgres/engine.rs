@@ -831,6 +831,8 @@ impl PostgresStore {
                 AND ($8::boolean OR NOT (decision = 'skip' AND
                      (reason LIKE 'PR is merged%' OR reason LIKE 'PR is closed%' OR
                       reason LIKE 'PR was closed without merging%')))
+                AND ($11::text IS NULL OR idempotency_key = $11)
+                AND ($12::timestamptz IS NULL OR (first_seen_at, id) < ($12, $13::uuid))
               ORDER BY first_seen_at DESC, id DESC
               LIMIT $9"
         ))
@@ -844,6 +846,9 @@ impl PostgresStore {
         .bind(f.include_terminal_skips)
         .bind(f.row_limit())
         .bind(f.source.as_deref())
+        .bind(f.idempotency_key.as_deref())
+        .bind(f.before.map(|(t, _)| t))
+        .bind(f.before.map(|(_, id)| id))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(action_from).collect()
@@ -1168,6 +1173,7 @@ impl PostgresStore {
                FROM engine_shadow_diffs
               WHERE ($1::text IS NULL OR verdict = $1) AND ($2::text IS NULL OR repo_path = $2)
                 AND ($3::text IS NULL OR rule = $3 OR starts_with(rule, $3 || ':'))
+                AND ($5::timestamptz IS NULL OR (last_seen_at, id) < ($5, $6::uuid))
               ORDER BY last_seen_at DESC, id DESC
               LIMIT $4"
         ))
@@ -1175,6 +1181,8 @@ impl PostgresStore {
         .bind(f.repo_path.as_deref())
         .bind(f.rule.as_deref())
         .bind(f.row_limit())
+        .bind(f.before.map(|(t, _)| t))
+        .bind(f.before.map(|(_, id)| id))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()

@@ -2162,3 +2162,92 @@ store_matrix!(
         assert_eq!(unrecorded.source, None);
     }
 );
+
+store_matrix!(engine_action_cursor_pages_without_gaps, |store: Arc<
+    dyn Store,
+>| async move {
+    // Five rows, two sharing a first sighting: the (first_seen_at, id) cursor walks all of
+    // them in list order, two at a time, with no row twice and none skipped.
+    let keys: Vec<PrKey> = (1..=5).map(key).collect();
+    let mut ids = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let at = T0 + Duration::minutes(i.min(3) as i64);
+        ids.push(record(&store, &Act::new(k, "ci_note", "r"), at).await.id);
+    }
+    let all = store
+        .list_engine_actions(&EngineActionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 5);
+    let mut walked = Vec::new();
+    let mut before = None;
+    loop {
+        let page = store
+            .list_engine_actions(&EngineActionFilter {
+                before,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        walked.extend(page.iter().map(|r| r.id));
+        if page.len() < 2 {
+            break;
+        }
+        let last = page.last().unwrap();
+        before = Some((last.first_seen_at, last.id));
+    }
+    assert_eq!(walked, all.iter().map(|r| r.id).collect::<Vec<_>>());
+    // The idempotency-key filter finds one row.
+    let mut a = Act::new(&keys[0], "manual", "by hand");
+    a.idem = Some("manual:k1");
+    let manual = record(&store, &a, T0 + Duration::hours(1)).await;
+    let found = store
+        .list_engine_actions(&EngineActionFilter {
+            idempotency_key: Some("manual:k1".into()),
+            include_terminal_skips: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        found.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![manual.id]
+    );
+});
+
+store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
+    dyn Store,
+>| async move {
+    for n in 1..=5 {
+        let at = T0 + Duration::minutes(n.min(3));
+        store
+            .upsert_shadow_diff(&diff(&key(n), ShadowVerdict::Match, "skip", at))
+            .await
+            .unwrap();
+    }
+    let all = store
+        .list_shadow_diffs(&ShadowDiffFilter::default())
+        .await
+        .unwrap();
+    let mut walked = Vec::new();
+    let mut before = None;
+    loop {
+        let page = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                before,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        walked.extend(page.iter().map(|r| r.id));
+        if page.len() < 2 {
+            break;
+        }
+        let last = page.last().unwrap();
+        before = Some((last.last_seen_at, last.id));
+    }
+    assert_eq!(walked.len(), 5);
+    assert_eq!(walked, all.iter().map(|r| r.id).collect::<Vec<_>>());
+});
