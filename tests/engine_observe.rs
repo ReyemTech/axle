@@ -1231,6 +1231,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         register_stacks: true,
         stack: &[],
         parents: &[],
+        unlinked_parents: &[],
         siblings: &[],
         stack_members: &[],
         delivery: &dc,

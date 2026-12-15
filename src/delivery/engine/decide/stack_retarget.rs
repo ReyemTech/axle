@@ -8,6 +8,7 @@
 //! PR of its own task's stack merged into, earlier in the stack (`Satisfied`). A retarget
 //! across tasks that already happened is not recognised and shows as a plain skip.
 
+use super::stack_register::{noting, unlinked_base};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, open_skip, pr_label};
 use crate::delivery::engine::model::{CrState, PrSnapshot};
 use crate::store::EngineMark;
@@ -28,6 +29,10 @@ pub fn landing_branch(parents: &[PrSnapshot]) -> String {
 }
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
+    noting(retarget(s, ctx), unlinked_base(s, ctx))
+}
+
+fn retarget(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::STACK_RETARGET, reason);
     if let Some(reason) = open_skip(s, ctx) {
         return skip(reason);
@@ -272,6 +277,35 @@ mod tests {
         assert_eq!(
             rule(&child(), &ctx(TaskStatus::Claimed)).reason(),
             "PR targets `feat/parent`, which is no linked PR's branch: not stacked"
+        );
+    }
+
+    #[test]
+    fn retarget_names_an_unlinked_base() {
+        let parents = [pr(5, "feat/parent", "main", CrState::Open)];
+        let c = RuleContext {
+            parents: &parents,
+            unlinked_parents: &[5],
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&child(), &c).reason(),
+            "parent PR #5 is open; nothing to retarget yet; base is #5 (not linked to a task)"
+        );
+        // A merged unlinked base (read before it merged) still retargets, named.
+        let parents = [pr(5, "feat/parent", "main", CrState::Merged)];
+        let c = RuleContext {
+            parents: &parents,
+            unlinked_parents: &[5],
+            ..ctx(TaskStatus::Claimed)
+        };
+        let Decision::Act(a) = rule(&child(), &c) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.reason,
+            "parent PR #5 merged: retarget PR #8 from `feat/parent` to `main`; base is #5 (not \
+             linked to a task)"
         );
     }
 

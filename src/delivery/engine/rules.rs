@@ -546,6 +546,7 @@ impl RulePass {
                 Some(s) if s.change.state == CrState::Merged => {
                     self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p), MAX_PARENTS)
                         .await?
+                        .0
                 }
                 _ => Vec::new(),
             };
@@ -561,7 +562,9 @@ impl RulePass {
     }
 
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
-    /// first: linked PRs of any task, at most `limit`.
+    /// first: linked PRs of any task, at most `limit`. A branch no linked PR has as its head
+    /// falls back to the open PR whose head it is, linked to no task
+    /// (`Store::open_snapshot_by_head`); the second list holds those parents' numbers.
     /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
     /// first (`parent_rank`); each parent's own row gives the next level's.
     async fn parents(
@@ -570,9 +573,10 @@ impl RulePass {
         snap: &PrSnapshot,
         recorded: Option<i64>,
         limit: usize,
-    ) -> StoreResult<Vec<PrSnapshot>> {
+    ) -> StoreResult<(Vec<PrSnapshot>, Vec<i64>)> {
         let key = snap.key();
         let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut unlinked: Vec<i64> = Vec::new();
         let mut branch = snap.change.target_branch.clone();
         let mut want = recorded;
         while out.len() < limit {
@@ -580,6 +584,8 @@ impl RulePass {
                 .store
                 .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
                 .await?;
+            // A PR a row links, unread yet, is not taken for an unlinked one below.
+            let linked: Vec<i64> = rows.iter().filter_map(|r| r.number).collect();
             let mut found: Option<(PrSnapshot, Option<i64>)> = None;
             for pr in rows {
                 let Some(n) = pr.number else { continue };
@@ -597,12 +603,26 @@ impl RulePass {
                     }
                 }
             }
+            if found.is_none()
+                && let Some(s) = self
+                    .store
+                    .open_snapshot_by_head(&key.forge, &key.host, &key.repo_path, &branch)
+                    .await?
+                    .and_then(|s| PrSnapshot::from_stored(&s).ok())
+                && s.change.source_branch == branch
+                && s.change.number != snap.change.number
+                && !linked.contains(&s.change.number)
+                && !out.iter().any(|p| p.change.number == s.change.number)
+            {
+                unlinked.push(s.change.number);
+                found = Some((s, None));
+            }
             let Some((parent, next)) = found else { break };
             branch = parent.change.target_branch.clone();
             want = next;
             out.push(parent);
         }
-        Ok(out)
+        Ok((out, unlinked))
     }
 
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
@@ -1631,7 +1651,7 @@ impl RulePass {
             .find(|e| completes_into_delivering(e))
             .map(|e| e.at);
         let stack = self.stack(f, &key, now).await?;
-        let parents = self
+        let (parents, unlinked_parents) = self
             .parents(
                 &repo,
                 &snap,
@@ -1687,6 +1707,7 @@ impl RulePass {
             register_stacks: settings.register_stacks(),
             stack: &stack,
             parents: &parents,
+            unlinked_parents: &unlinked_parents,
             siblings: &siblings,
             stack_members: &stack_members,
             delivery: &delivery,

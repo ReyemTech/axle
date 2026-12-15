@@ -1360,6 +1360,96 @@ async fn register_rows(store: &Arc<dyn Store>, number: i64) -> Vec<axle::store::
         .collect()
 }
 
+/// The engine snapshot of an open PR `number` (`source` into `target`) linked to no task,
+/// its stack view read and showing no stack.
+async fn unlinked_pr(store: &Arc<dyn Store>, number: i64, source: &str, target: &str) {
+    let mut s = snapshot("passing");
+    s.change.number = number;
+    s.change.source_branch = source.into();
+    s.change.target_branch = target.into();
+    s.change.head_sha = format!("{number:0>9}");
+    s.checks.items.clear();
+    s.stack = Some(axle::delivery::engine::model::StackView {
+        read_at: s.taken_at,
+        since: None,
+        membership: None,
+    });
+    store_snapshot(store, &s).await;
+}
+
+/// The reasons rule `rule` recorded for PR `number`.
+async fn reasons(store: &Arc<dyn Store>, rule: &str, number: i64) -> Vec<String> {
+    store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some(rule.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.key.number == number)
+        .map(|r| r.reason)
+        .collect()
+}
+
+// PR #9 (feat/c) targets feat/b, the head of open PR #2 that no task links: the pass finds
+// #2 by its head branch, and the stack rules name it as an unlinked base.
+store_matrix!(pass_stacks_on_an_unlinked_open_base, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    unlinked_pr(&store, 2, "feat/b", "main").await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let rows = register_rows(&store, 9).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // No write credential in the pass: the create is the `gh stack` command note.
+    assert_eq!(
+        rows[0].action_kind.as_deref(),
+        Some("note_stack_command"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows[0].reason,
+        "register PRs #2, #9 as a stack on `main`; no write credential: tell the owner the gh \
+         stack commands; base is #2 (not linked to a task)"
+    );
+    assert_eq!(
+        reasons(&store, "stack_retarget", 9).await,
+        vec![
+            "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                .to_string()
+        ]
+    );
+});
+
+// A closed PR on the base branch is no fallback parent, and a linked PR there is never
+// named as unlinked.
+store_matrix!(pass_ignores_a_closed_unlinked_base, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    let mut closed = snapshot("passing");
+    closed.change.number = 2;
+    closed.change.source_branch = "feat/b".into();
+    closed.change.state = axle::delivery::engine::model::CrState::Closed;
+    store_snapshot(&store, &closed).await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let all: Vec<String> = [
+        reasons(&store, "stack_register", 9).await,
+        reasons(&store, "stack_retarget", 9).await,
+    ]
+    .concat();
+    assert!(!all.is_empty());
+    assert!(
+        all.iter().all(|r| !r.contains("not linked to a task")),
+        "{all:?}"
+    );
+});
+
 // A→main, B→A, D→A (another task's PRs), C→B (PR #9): the pass hands the rule B's sibling D,
 // so C does not register [A, B, C].
 store_matrix!(pass_finds_siblings_throughout_the_chain, |store: Arc<

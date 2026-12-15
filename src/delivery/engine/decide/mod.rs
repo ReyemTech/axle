@@ -855,6 +855,9 @@ pub struct RuleContext<'a> {
     /// Stored snapshots of same-repo PRs whose source branch is this PR's target, then
     /// theirs, nearest first (at most `MAX_STACK_PARENTS`).
     pub parents: &'a [PrSnapshot],
+    /// The numbers of the `parents` found by their head branch alone: open PRs linked to no
+    /// task (`Store::open_snapshot_by_head`).
+    pub unlinked_parents: &'a [i64],
     /// Stored snapshots of the other open same-repo PRs (linked PRs of any task) whose
     /// target branch is this PR's or one of its parents' (not the default branch): siblings
     /// on one branch of the chain, which a linear stack cannot hold.
@@ -1081,6 +1084,7 @@ pub(crate) mod tests {
             register_stacks: true,
             stack: &[],
             parents: &[],
+            unlinked_parents: &[],
             siblings: &[],
             stack_members: &[],
             delivery: default_delivery(),
