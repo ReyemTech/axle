@@ -1246,8 +1246,8 @@ impl SqliteStore {
               WHERE scope_id = ?1 AND (?2 IS NULL OR verdict = ?2)
                 AND (?3 IS NULL OR repo_path = ?3)
                 AND (?4 IS NULL OR rule = ?4 OR substr(rule, 1, length(?4) + 1) = ?4 || ':')
-                AND (?6 IS NULL OR last_seen_at < ?6 OR (last_seen_at = ?6 AND id < ?7))
-              ORDER BY last_seen_at DESC, id DESC
+                AND (?6 IS NULL OR id < ?6)
+              ORDER BY CASE WHEN ?7 THEN id END DESC, last_seen_at DESC, id DESC
               LIMIT ?5"
         ))
         .bind(in_scope)
@@ -1255,8 +1255,8 @@ impl SqliteStore {
         .bind(f.repo_path.as_deref())
         .bind(f.rule.as_deref())
         .bind(f.row_limit())
-        .bind(f.before.map(|(t, _)| ts::enc(t)))
-        .bind(f.before.map(|(_, id)| id.to_string()))
+        .bind(f.before_id.map(|id| id.to_string()))
+        .bind(f.by_id)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()

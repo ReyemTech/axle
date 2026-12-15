@@ -1903,6 +1903,21 @@ impl Store for PausingStore {
         self.inner.put_setting(scope, key, value, by, now).await
     }
 
+    async fn put_setting_if(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
+        self.before("put_setting_if").await;
+        self.inner
+            .put_setting_if(scope, key, expected, value, by, now)
+            .await
+    }
+
     async fn setting_events(
         &self,
         scope: SettingScope,

@@ -215,9 +215,12 @@ an agent token is a **viewer** in the scopes it is granted, and the admin secret
 
 - **Paging.** `limit` defaults to 200 and stops at 500. A full page carries `next_cursor`;
   pass it as `cursor` for the next one (rows strictly older, so none repeats or is skipped
-  while new rows arrive). Bad filters are `400`.
-- **Rules.** A built-in rule always runs on the engine: `PUT` refuses it (`409
-  builtin_rule`); a rule the engine does not run is `404 unknown_rule`, a project key it
+  while new rows arrive). Activity is ordered by when a decision was first reached; shadow
+  by when a comparison was first written (a rule pass rewrites them, which would move them
+  between pages). Bad filters are `400`.
+- **Rules.** `PUT` changes one rule and keeps the others (a project's first value starts
+  from the defaults', since a project's value replaces them whole). A built-in rule always
+  runs on the engine: `PUT` refuses it (`409 builtin_rule`); a rule the engine does not run is `404 unknown_rule`, a project key it
   does not know `404 unknown_project`. A change is recorded in the setting's history and
   published like a change made on the Settings page.
 - **Manual actions** perform an embedder's custom action kind through its registered

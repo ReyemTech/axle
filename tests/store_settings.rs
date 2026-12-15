@@ -788,3 +788,46 @@ store_matrix!(
         assert_eq!(p.for_repos(shared).percent, 50, "api is skipped, not 5");
     }
 );
+
+store_matrix!(put_setting_if_is_a_compare_and_swap, |store: Arc<
+    dyn Store,
+>| async move {
+    let now = datetime!(2026-12-15 9:00 UTC);
+    let key = "delivery.engine_rules";
+    let a = json!({"acme.a": "engine"});
+    let b = json!({"acme.b": "engine"});
+    // Expecting it unset: written.
+    let put = |expected: Option<serde_json::Value>, value: serde_json::Value| {
+        let store = store.clone();
+        async move {
+            store
+                .put_setting_if(
+                    SettingScope::User,
+                    key,
+                    expected.as_ref(),
+                    Some(&value),
+                    "human",
+                    now,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(put(None, a.clone()).await, Some(true));
+    // A writer that read before that write loses, and writes nothing.
+    assert_eq!(put(None, b.clone()).await, None);
+    assert_eq!(
+        put(Some(a.clone()), a.clone()).await,
+        Some(false),
+        "same value"
+    );
+    assert_eq!(put(Some(a.clone()), b.clone()).await, Some(true));
+    let own = store.list_settings(SettingScope::User).await.unwrap();
+    assert_eq!(own.iter().find(|r| r.key == key).unwrap().value, b);
+    let history = store.setting_events(SettingScope::User, 10).await.unwrap();
+    assert_eq!(
+        history.len(),
+        2,
+        "each write is in the history, the refusals are not"
+    );
+});

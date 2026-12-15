@@ -1107,6 +1107,18 @@ pub trait Store: Send + Sync {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+    /// `put_setting`, only while the scope's own value of `key` is `expected` (`None`: it
+    /// sets none), checked under the same lock as the write: a compare-and-swap. `Ok(None)`
+    /// when the value was something else (nothing written).
+    async fn put_setting_if(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>>;
     /// The newest `limit` changes recorded in `scope`, newest first.
     async fn setting_events(
         &self,

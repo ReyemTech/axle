@@ -100,6 +100,22 @@ pub async fn set(
         .await?)
 }
 
+/// `set`, only while the scope's own value of `key` is still `expected` (`None`: unset).
+/// `Ok(None)`: it changed meanwhile, nothing was written; read it again and retry.
+pub async fn set_if(
+    store: &dyn Store,
+    now: OffsetDateTime,
+    scope: SettingScope,
+    key: &str,
+    expected: Option<&Value>,
+    value: &Value,
+) -> Result<Option<bool>, SettingsError> {
+    let (spec, value) = check(scope, key, value)?;
+    Ok(store
+        .put_setting_if(scope, spec.key, expected, Some(&value), HUMAN, now)
+        .await?)
+}
+
 /// Clears `key` in `scope`, so it inherits again. Returns whether it changed.
 pub async fn reset(
     store: &dyn Store,

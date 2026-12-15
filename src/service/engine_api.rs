@@ -42,6 +42,8 @@ pub const MANUAL_PREFIX: &str = "manual:";
 pub const MAX_IDEMPOTENCY_KEY: usize = 200;
 /// The setting `PUT /v1/engine/rules/{rule}` writes.
 const RULES_KEY: &str = "delivery.engine_rules";
+/// How often `set_rule_owner` retries a lost compare-and-swap.
+const RULES_CAS_TRIES: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineApiError {
@@ -322,8 +324,9 @@ impl EngineApi {
         })
     }
 
-    /// One page of shadow comparisons, most recently compared first, with the counts by
-    /// verdict over all of them.
+    /// One page of shadow comparisons, newest first by when each was first written (a rule
+    /// pass rewrites them, so the newest comparison would move between pages), with the
+    /// counts by verdict over all of them.
     pub async fn shadow(&self, q: &ShadowQuery) -> Result<ShadowPage> {
         let verdict = match given(&q.verdict) {
             Some(v) => Some(v.parse::<ShadowVerdict>().map_err(|_| {
@@ -337,13 +340,14 @@ impl EngineApi {
             verdict,
             repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
             rule: given(&q.rule),
-            before: cursor_of(&q.cursor)?,
+            by_id: true,
+            before_id: cursor_of(&q.cursor)?.map(|(_, id)| id),
             limit: q.limit.filter(|n| *n > 0).unwrap_or(ENGINE_ACTIONS_LIMIT),
         };
         let rows = self.store.list_shadow_diffs(&filter).await?;
         let counts = self.store.shadow_diff_counts().await?;
         let next_cursor = (rows.len() as i64 >= filter.row_limit())
-            .then(|| rows.last().map(|r| encode_cursor(r.last_seen_at, r.id)))
+            .then(|| rows.last().map(|r| encode_cursor(r.first_seen_at, r.id)))
             .flatten();
         Ok(ShadowPage {
             rows,
@@ -426,18 +430,48 @@ impl EngineApi {
             Some(p) => SettingScope::Project(p.id),
             None => SettingScope::User,
         };
-        let mut value = self
-            .store
-            .list_settings(scope)
-            .await?
-            .into_iter()
-            .find(|r| r.key == RULES_KEY)
-            .map(|r| r.value)
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        value[rule] = Value::String(owner.to_string());
-        let changed =
-            settings::set(&*self.store, self.clock.now(), scope, RULES_KEY, &value).await?;
+        let own = |scope| async move {
+            Ok::<_, StoreError>(
+                self.store
+                    .list_settings(scope)
+                    .await?
+                    .into_iter()
+                    .find(|r| r.key == RULES_KEY)
+                    .map(|r| r.value),
+            )
+        };
+        // A compare-and-swap on the scope's own value, so two owners setting different
+        // rules at once both land; a lost race reads again.
+        let mut changed = None;
+        for _ in 0..RULES_CAS_TRIES {
+            let current = own(scope).await?;
+            // A project's value replaces the defaults' as a whole: its first one starts from
+            // the defaults, so the rules they set keep their owner there.
+            let base = match (&current, scope) {
+                (None, SettingScope::Project(_)) => own(SettingScope::User).await?,
+                _ => current.clone(),
+            };
+            let mut value = base.filter(Value::is_object).unwrap_or_else(|| json!({}));
+            value[rule] = Value::String(owner.to_string());
+            changed = settings::set_if(
+                &*self.store,
+                self.clock.now(),
+                scope,
+                RULES_KEY,
+                current.as_ref(),
+                &value,
+            )
+            .await?;
+            if changed.is_some() {
+                break;
+            }
+        }
+        let Some(changed) = changed else {
+            return Err(EngineApiError::Conflict {
+                code: "busy",
+                detail: "delivery.engine_rules kept changing; try again".into(),
+            });
+        };
         if changed {
             self.bus
                 .emit(Event::settings_changed(scope, RULES_KEY))
@@ -495,7 +529,7 @@ impl EngineApi {
             .claim_engine_send(&EngineSendClaim {
                 key: &pr,
                 head_sha: &action.head_sha,
-                rule: MANUAL_RULE,
+                rule: &send_rule(&digest),
                 action_kind: &action.kind,
                 task_id: None,
                 send_key: &send_key,
@@ -508,7 +542,7 @@ impl EngineApi {
         let attempt = match claim {
             SendClaim::Claimed { attempt, .. } => attempt,
             SendClaim::Busy(send) => {
-                return Err(if same_send(&send, &action) {
+                return Err(if same_send(&send, &action, &digest) {
                     EngineApiError::Conflict {
                         code: "in_progress",
                         detail: "the first request with this Idempotency-Key is still running"
@@ -641,7 +675,7 @@ impl EngineApi {
             // Finished in the ledger but never recorded (the server stopped in between):
             // the ledger's own fields are all there is to compare and report.
             None => {
-                if !same_send(send, action) {
+                if !same_send(send, action, digest) {
                     return Err(reused());
                 }
                 let outcome = match send.state {
@@ -664,8 +698,14 @@ impl EngineApi {
     }
 }
 
-fn same_send(send: &EngineSend, a: &ManualAction) -> bool {
-    send.rule == MANUAL_RULE
+/// The ledger row's `rule` for a manual send: `manual@<body digest>`, so the claim itself
+/// records which body made it, before any log row exists (and after one is pruned).
+fn send_rule(digest: &str) -> String {
+    format!("{MANUAL_RULE}@{digest}")
+}
+
+fn same_send(send: &EngineSend, a: &ManualAction, digest: &str) -> bool {
+    send.rule == send_rule(digest)
         && send.action_kind == a.kind
         && send.key.repo_path == a.repo
         && send.key.number == a.pr

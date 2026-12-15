@@ -439,3 +439,62 @@ async fn the_default_sign_in_reads_with_nothing_and_writes_with_the_admin_secret
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changed"], true);
 }
+
+#[tokio::test]
+async fn a_projects_first_rule_owner_keeps_the_defaults_other_rules() {
+    let app = app(true).await;
+    // The defaults set another embedder rule to engine.
+    app.store
+        .put_setting(
+            SettingScope::User,
+            "delivery.engine_rules",
+            Some(&json!({"acme.other": "engine"})),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    let project = axle::service::identity::IdentityService::resolve(
+        &*app.store,
+        &axle::clock::TestClock::new(T0),
+        axle::service::identity::IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: axle::domain::SessionId::new(),
+            token: {
+                let id = axle::domain::TokenId::new();
+                app.store.insert_token(id, "t", "t-hash", T0).await.unwrap();
+                id
+            },
+        },
+    )
+    .await
+    .unwrap()
+    .project
+    .unwrap()
+    .id;
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/v1/engine/rules/acme.ping",
+        Some("owner"),
+        &[],
+        Some(json!({"owner": "engine", "project": "github.com/acme/web"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let own = app
+        .store
+        .list_settings(SettingScope::Project(project))
+        .await
+        .unwrap();
+    assert_eq!(
+        own.iter()
+            .find(|r| r.key == "delivery.engine_rules")
+            .unwrap()
+            .value,
+        json!({"acme.other": "engine", "acme.ping": "engine"})
+    );
+}

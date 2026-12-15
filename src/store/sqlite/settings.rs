@@ -94,6 +94,35 @@ impl SqliteStore {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        Ok(self
+            .put_setting_guarded(scope, key, None, value, by, now)
+            .await?
+            .unwrap_or(false))
+    }
+
+    pub(super) async fn put_setting_if(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
+        self.put_setting_guarded(scope, key, Some(expected), value, by, now)
+            .await
+    }
+
+    /// The write behind both: `guard` is the own value the scope must hold now, if any.
+    async fn put_setting_guarded(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        guard: Option<Option<&serde_json::Value>>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let scope = setting_scope(&mut tx, in_scope, scope)
@@ -108,8 +137,11 @@ impl SqliteStore {
         .fetch_optional(&mut *tx)
         .await?;
         let before = previous.as_deref().map(json_of).transpose()?;
+        if guard.is_some_and(|want| before.as_ref() != want) {
+            return Ok(None);
+        }
         if before.as_ref() == value {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let text = value.map(serde_json::Value::to_string);
         match &text {
@@ -154,7 +186,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(true))
     }
 
     pub(super) async fn setting_events(
