@@ -2,8 +2,9 @@
 // `textarea[data-list-editor]` as you type and names every bad line, in words, in the
 // `[data-list-editor-check]` line under it. It only catches the usual slips early: the save
 // checks every rule again on the server (src/store/reservations.rs, `normalize_glob`), and
-// saving works the same without this script. No library; one delegated listener, so rows
-// that htmx swaps in later are covered too.
+// saving works the same without this script. It also keeps a settings row's newer typing
+// from being replaced by an earlier save's answer (below). No library; delegated
+// listeners, so rows that htmx swaps in later are covered too.
 (function () {
   'use strict';
 
@@ -86,5 +87,41 @@
   document.addEventListener('input', function (e) {
     var t = e.target;
     if (t && t.matches && t.matches('textarea[data-list-editor]')) check(t);
+  });
+
+  // A settings row saves itself on change and comes back out of band with the saved value.
+  // A row with several fields (the list editor's two lists) may be edited again while that
+  // save is in flight: then the answer must not replace the row and drop the newer typing.
+  // So each save remembers the row's values as sent, and the answer replaces the row only
+  // if they are unchanged (the newer edit's own save brings the row back); focus stays put.
+  var sent = new WeakMap();
+
+  function values(row) {
+    return Array.prototype.map.call(
+      row.querySelectorAll('input[name], select[name], textarea[name]'),
+      function (f) { return f.name + '=' + (f.type === 'checkbox' ? f.checked : f.value); }
+    ).join('\n');
+  }
+
+  document.addEventListener('htmx:beforeRequest', function (e) {
+    var row = e.detail && e.detail.elt;
+    if (row && row.matches && row.matches('li.setting')) sent.set(row, values(row));
+  });
+
+  document.addEventListener('htmx:oobBeforeSwap', function (e) {
+    var row = e.detail && e.detail.target;
+    if (!row || !row.matches || !row.matches('li.setting')) return;
+    if (sent.has(row) && sent.get(row) !== values(row)) {
+      e.detail.shouldSwap = false;
+      return;
+    }
+    var active = document.activeElement;
+    if (active && active.id && row.contains(active)) {
+      var id = active.id;
+      setTimeout(function () {
+        var again = document.getElementById(id);
+        if (again) again.focus();
+      }, 0);
+    }
   });
 })();
