@@ -2,30 +2,38 @@
 //! a transaction on the store's lock pool (`ScopedPool::lock_tx`) for as long as the guard
 //! lives. Dropping the guard drops the transaction; sqlx sends its `ROLLBACK` with the check
 //! it runs when the connection goes back to the pool, and the rollback releases the locks.
-//! So a request cancelled while it holds them (or while it waits for them) leaks nothing,
-//! and a replica that dies loses them with its session.
+//! So a request cancelled while it holds them leaks nothing, and a replica that dies loses
+//! them with its session.
 //!
 //! Keys are hashed in SQL to the second key of the two-key form, `(class, hashtext(schema
-//! ':' scope ':' key))`, and taken in ascending hash order, the order every caller uses, so
-//! two callers that want overlapping sets never deadlock. Two keys that hash alike are one
-//! lock (taken once): at worst unrelated work serialises.
+//! ':' scope ':' key))` and tried all at once with `pg_try_advisory_xact_lock`: a caller
+//! that misses one releases what it got and retries, so nobody waits while holding a lock
+//! (no deadlock) or a pooled connection (no starvation). Two keys that hash alike are one
+//! lock: at worst unrelated work serialises.
 //!
 //! The classes differ from every other two-key class (`TASK_LOCK` "axlw", `MERGE_LOCK`
 //! "axlm", the settings, limits, rollup, forge, delivery-merges and import locks, and the
 //! delegation lock "dlgs"). The leader lease uses the one-key form, which Postgres keeps
 //! apart from two-key locks (`objsubid` 1 against 2), so it never meets these either.
 
-use crate::store::{ClusterGuard, ClusterLock, StoreResult};
+use crate::store::{ClusterGuard, ClusterLock, StoreError, StoreResult};
 
 use super::PostgresStore;
 
 /// Connections in the lock pool, apart from the runtime pool (`AXL_DB_POOL_SIZE`), so a
-/// holder or waiter never takes a connection the queries it serialises need. Each routing
-/// or merge in progress on a replica holds one for its duration; the in-process locks in
-/// front of it (`WakeService`, `DeliveryService`) queue a second caller for the same
-/// project or task inside the replica, so only distinct projects or tasks use more. The
-/// pool connects lazily and counts toward the database's `max_connections` per replica.
+/// holder never takes a connection the queries it serialises need. Each routing or merge in
+/// progress on a replica holds one for its duration (a caller waiting for a lock holds one
+/// only for each short try); the in-process locks in front (`WakeService`,
+/// `DeliveryService`) queue a second caller for the same project or task inside the
+/// replica. The pool connects lazily and counts toward the database's `max_connections`
+/// per replica.
 pub const LOCK_POOL_SIZE: u32 = 4;
+
+/// How long `cluster_lock` keeps trying before it gives up with `StoreError::LockTimedOut`.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The first pause between tries; it doubles up to [`MAX_PAUSE`].
+const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Wake routing per project ("axlq").
 const WAKE_ROUTING_LOCK: i32 = 0x6178_6c71;
@@ -40,28 +48,42 @@ fn class(kind: ClusterLock) -> i32 {
 }
 
 impl PostgresStore {
+    /// Tries every key at once and keeps the transaction only when it got them all; else it
+    /// rolls back (returning its connection and any lock it did get) and tries again after a
+    /// short, growing pause, for up to [`LOCK_WAIT`]. No connection is held while waiting,
+    /// so callers waiting on another replica never take the lock pool from callers whose
+    /// locks are free, and with nobody waiting while holding, no two callers deadlock.
     pub(super) async fn cluster_lock(
         &self,
         kind: ClusterLock,
         keys: &[String],
     ) -> StoreResult<ClusterGuard> {
-        let mut tx = self.db.lock_tx().await?;
-        let hashes: Vec<i32> = sqlx::query_scalar(
-            "SELECT DISTINCT hashtext(current_schema() || ':' || current_setting('axl.scope_id')
-                                      || ':' || k) AS h
-               FROM unnest($1::text[]) AS k
-              ORDER BY h",
-        )
-        .bind(keys)
-        .fetch_all(&mut *tx)
-        .await?;
-        for h in hashes {
-            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
-                .bind(class(kind))
-                .bind(h)
-                .execute(&mut *tx)
-                .await?;
+        let started = std::time::Instant::now();
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let mut tx = self.db.lock_tx().await?;
+            let missed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FILTER (WHERE NOT pg_try_advisory_xact_lock($1, h))
+                   FROM (SELECT DISTINCT hashtext(current_schema() || ':'
+                                                  || current_setting('axl.scope_id')
+                                                  || ':' || k) AS h
+                           FROM unnest($2::text[]) AS k) keys",
+            )
+            .bind(class(kind))
+            .bind(keys)
+            .fetch_one(&mut *tx)
+            .await?;
+            if missed == 0 {
+                return Ok(ClusterGuard::holding(tx));
+            }
+            tx.rollback().await?;
+            if started.elapsed() >= LOCK_WAIT {
+                return Err(StoreError::LockTimedOut);
+            }
+            // A little jitter, so two replicas retrying in step do not keep colliding.
+            let jitter = std::time::Duration::from_micros(getrandom::u64().unwrap_or(0) % 4096);
+            tokio::time::sleep(pause + jitter).await;
+            pause = (pause * 2).min(MAX_PAUSE);
         }
-        Ok(ClusterGuard::holding(tx))
     }
 }

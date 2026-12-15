@@ -361,3 +361,49 @@ async fn cluster_locks_exclude_across_replicas_and_release_on_drop() {
     })
     .await;
 }
+
+/// Callers waiting on locks another replica holds do not keep lock-pool connections: with
+/// more waiters than the pool has connections, a caller whose lock is free still gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_do_not_starve_free_locks() {
+    with_schema(|schema, a| async move {
+        let b = replica(&schema).await;
+        let held: Vec<String> = (0..6).map(|_| ProjectId::new().to_string()).collect();
+        let guard = a
+            .cluster_lock(ClusterLock::WakeRouting, &held)
+            .await
+            .unwrap();
+        let waiters: Vec<_> = held
+            .iter()
+            .map(|k| {
+                let (b, k) = (b.clone(), k.clone());
+                // Each lets go as soon as it has its lock: six guards held at once would need
+                // more connections than the pool has.
+                tokio::spawn(async move {
+                    b.cluster_lock(ClusterLock::WakeRouting, &[k])
+                        .await
+                        .map(drop)
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let free = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            b.cluster_lock(ClusterLock::UiMerge, &[TaskId::new().to_string()]),
+        )
+        .await
+        .expect("a free lock is taken while six callers wait")
+        .unwrap();
+        drop(free);
+        assert!(waiters.iter().all(|w| !w.is_finished()), "they still wait");
+        drop(guard);
+        for w in waiters {
+            tokio::time::timeout(std::time::Duration::from_secs(10), w)
+                .await
+                .expect("each waiter gets its lock once released")
+                .unwrap()
+                .unwrap();
+        }
+    })
+    .await;
+}

@@ -119,6 +119,10 @@ pub enum StoreError {
     Database(#[from] sqlx::Error),
     #[error("migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    /// `Store::cluster_lock` could not take its locks within the wait it allows: another
+    /// replica held one throughout.
+    #[error("timed out waiting for a cluster lock")]
+    LockTimedOut,
     /// A stored value could not be decoded (bad uuid / timestamp text).
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
