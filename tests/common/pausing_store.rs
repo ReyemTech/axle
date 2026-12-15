@@ -808,6 +808,15 @@ impl Store for PausingStore {
         self.inner.clear_session_steer(session).await
     }
 
+    async fn cluster_lock(
+        &self,
+        kind: axle::store::ClusterLock,
+        keys: &[String],
+    ) -> StoreResult<axle::store::ClusterGuard> {
+        self.before("cluster_lock").await;
+        self.inner.cluster_lock(kind, keys).await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         self.before("clear_task_reservations").await;
         self.inner.clear_task_reservations(task).await

@@ -23,6 +23,9 @@ use crate::store::{AcquireObserver, AcquireSlot, StoreResult};
 
 pub(super) struct ScopedPool {
     pool: PgPool,
+    /// The cluster-lock pool (`locks::LOCK_POOL_SIZE` connections, opened lazily with the
+    /// runtime pool's connect options), shared by every handle on this pool.
+    locks: PgPool,
     scope: ScopeId,
     /// Shared by every handle on this pool (`rebound`).
     acquire: Arc<AcquireSlot>,
@@ -30,7 +33,11 @@ pub(super) struct ScopedPool {
 
 impl ScopedPool {
     pub(super) fn new(pool: PgPool, scope: ScopeId) -> Self {
+        let locks = PgPoolOptions::new()
+            .max_connections(super::locks::LOCK_POOL_SIZE)
+            .connect_lazy_with((*pool.connect_options()).clone());
         Self {
+            locks,
             pool,
             scope,
             acquire: Arc::default(),
@@ -41,6 +48,7 @@ impl ScopedPool {
     pub(super) fn rebound(&self, scope: ScopeId) -> Self {
         Self {
             pool: self.pool.clone(),
+            locks: self.locks.clone(),
             scope,
             acquire: self.acquire.clone(),
         }
@@ -103,18 +111,45 @@ impl ScopedPool {
         self.begin("BEGIN").await
     }
 
+    /// A read-write transaction on the lock pool, bound to the scope, that holds cluster
+    /// locks (`locks.rs`) while the work they serialise runs in other transactions. A wait
+    /// for a lock gives up after `lock_timeout` (30 s) with an error instead of queueing
+    /// forever, and a holder idle for 5 minutes is ended by the server
+    /// (`idle_in_transaction_session_timeout`), so a stuck guard cannot hold a lock for good.
+    pub(super) async fn lock_tx(&self) -> StoreResult<Transaction<'static, Postgres>> {
+        Self::begin_on(
+            &self.locks,
+            self.scope,
+            None,
+            "BEGIN; SET LOCAL lock_timeout = '30s'; \
+             SET LOCAL idle_in_transaction_session_timeout = '5min'",
+        )
+        .await
+    }
+
     async fn begin(&self, begin: &str) -> StoreResult<Transaction<'static, Postgres>> {
         // `set_config` takes no bind parameter in a simple-protocol batch, so the scope is
         // formatted in. It comes from the typed `ScopeId` (a UUID, hex and dashes only),
         // never from caller text.
+        Self::begin_on(&self.pool, self.scope, Some(&self.acquire), begin).await
+    }
+
+    async fn begin_on(
+        pool: &PgPool,
+        scope: ScopeId,
+        acquire: Option<&AcquireSlot>,
+        begin: &str,
+    ) -> StoreResult<Transaction<'static, Postgres>> {
         let batch = format!(
             "{begin}; SELECT set_config('axl.scope_id', '{}', true)",
-            self.scope.as_uuid().hyphenated()
+            scope.as_uuid().hyphenated()
         );
         // `Pool::begin_with`, with the checkout timed on its own.
         let started = Instant::now();
-        let conn = self.pool.acquire().await;
-        self.acquire.observe(started.elapsed());
+        let conn = pool.acquire().await;
+        if let Some(acquire) = acquire {
+            acquire.observe(started.elapsed());
+        }
         Ok(Transaction::begin(conn?, Some(AssertSqlSafe(batch).into_sql_str())).await?)
     }
 }

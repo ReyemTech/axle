@@ -34,7 +34,7 @@ const GHES_REPO: &str = "/api/v3/repos/acme/web";
 struct Fx {
     stub: GithubStub,
     store: Arc<dyn Store>,
-    _db: common::TempDb,
+    _db: Option<common::TempDb>,
     state: AppState,
     owner: Resolved,
     project: Project,
@@ -45,25 +45,44 @@ async fn fx_with(merge_token: Option<&str>) -> Fx {
 }
 
 async fn fx_with_api(merge_token: Option<&str>, ghes: bool) -> Fx {
-    let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
-    let clock = Arc::new(TestClock::new(T0));
-    let url = if ghes {
-        format!("{}/api/v3", stub.url)
-    } else {
-        stub.url.clone()
-    };
+    fx_on(store, Some(db), merge_token, ghes).await
+}
+
+/// The server's `AppState` on `store`, reading GitHub at `url`.
+fn state_on(
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    url: &str,
+    merge_token: Option<&str>,
+) -> AppState {
     let merge_token = merge_token.map(str::to_string);
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
         "AXL_GITHUB_TOKEN" => Some("r0k".into()),
         "AXL_GITHUB_MERGE_TOKEN" => merge_token.clone(),
-        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        "AXL_GITHUB_API_URL" => Some(url.to_string()),
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store, clock.clone(), config);
+    AppState::new(store, clock, config)
+}
+
+async fn fx_on(
+    store: Arc<dyn Store>,
+    db: Option<common::TempDb>,
+    merge_token: Option<&str>,
+    ghes: bool,
+) -> Fx {
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let url = if ghes {
+        format!("{}/api/v3", stub.url)
+    } else {
+        stub.url.clone()
+    };
+    let state = state_on(store, clock.clone(), &url, merge_token);
     // The server's own store, so the tests' writes reach its settings cache.
     let store = state.store.clone();
     let (tok, _) = state.auth.create("test").await.unwrap();
@@ -689,7 +708,7 @@ async fn pending_merge_survives_restart_and_checks_the_same_request() {
     let config = state.config.as_ref().clone();
     let clock = state.clock.clone();
     drop(state);
-    let store = axle::store::open_store(&common::sqlite_backend(&_db))
+    let store = axle::store::open_store(&common::sqlite_backend(_db.as_ref().unwrap()))
         .await
         .unwrap();
     let restarted = AppState::new(store, clock, config);
@@ -1411,4 +1430,69 @@ async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
         prs.iter().all(|p| p.state == axle::domain::PrState::Merged),
         "{prs:?}"
     );
+}
+
+/// Two replicas on one Postgres database get **Merge PR** for one task at once: GitHub is
+/// asked to merge once. The second waits on the task's cluster lock, then finds the task
+/// merged instead of submitting again.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_replicas_merge_one_pr_once() {
+    let (store, schema) = common::pg_store().await;
+    let admin = schema.admin_pool().await;
+    let runtime = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(schema.options_as(common::APP_ROLE))
+        .await
+        .unwrap();
+    let other: Arc<dyn Store> = Arc::new(
+        axle::store::postgres::PostgresStore::from_pools(&admin, runtime)
+            .await
+            .unwrap(),
+    );
+    admin.close().await;
+    let outcome = common::catch_body(async move {
+        let f = fx_on(store, None, Some("w0k"), false).await;
+        let t = f.linked("clean", CiState::Passing).await;
+        f.allow(true).await;
+        // The merge answer is slow, so the two requests overlap.
+        f.github("aa1", "clean", merged().delay(400));
+        // GitHub reads the PR open, then merged once the merge went through.
+        f.stub.get(
+            PULL,
+            vec![
+                StubResponse::ok(live("aa1", "clean")),
+                StubResponse::ok(live_merged()),
+            ],
+        );
+        let b = state_on(
+            other,
+            Arc::new(TestClock::new(T0)),
+            &f.stub.url,
+            Some("w0k"),
+        );
+        let (one, two) = tokio::join!(
+            f.submit(&t),
+            b.delivery.merge_from_ui(t.id, b.merger.as_deref())
+        );
+        let merged_count = [&one, &two]
+            .iter()
+            .filter(|r| matches!(r, Ok(MergeOutcome::Merged(_))))
+            .count();
+        assert_eq!(f.puts().len(), 1, "GitHub was asked to merge once");
+        assert_eq!(
+            f.stub.max_in_flight(),
+            1,
+            "the second replica reached GitHub only after the first finished"
+        );
+        assert_eq!(merged_count, 1, "{one:?} / {two:?}");
+        let refused = if one.is_ok() { two } else { one };
+        assert!(
+            matches!(refused, Err(MergeError::NoPr | MergeError::Finished)),
+            "the second finds the PR merged: {refused:?}"
+        );
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
 }

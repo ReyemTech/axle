@@ -96,7 +96,7 @@ impl WakeService {
         project_ids.dedup();
         let _routing = self
             .lock_projects(project_ids.iter().copied().map(Some))
-            .await;
+            .await?;
         let now = self.clock.now();
         let exclude = Exclusion {
             agent: None,
@@ -310,7 +310,7 @@ impl WakeService {
         if let Some(session) = session {
             projects.push(self.project_for_session(session).await?);
         }
-        let _routing = self.lock_projects(projects).await;
+        let _routing = self.lock_projects(projects).await?;
         let now = self.clock.now();
         let refusal = if lineage.depth > self.max_depth {
             Some(GuardError::DepthLimit(self.max_depth).to_string())
@@ -353,7 +353,7 @@ impl WakeService {
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         self.wake_session_locked(session, trigger, None, self.clock.now())
             .await
     }

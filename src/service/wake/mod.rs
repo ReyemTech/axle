@@ -30,7 +30,8 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
 use crate::store::{
-    AttemptQuery, Claimant, PendingWake, Reservation, Store, StoreResult, TaskFilter, eligible,
+    AttemptQuery, Claimant, ClusterGuard, ClusterLock, PendingWake, Reservation, Store,
+    StoreResult, TaskFilter, eligible,
 };
 use guards::{
     GuardError, PEER_WAKES_PER_PAIR_HOUR, PEER_WAKES_PER_SESSION_HOUR, SESSION_WAKES_PER_HOUR,
@@ -271,6 +272,13 @@ impl SettledTurns {
     }
 }
 
+/// Held while routing (`WakeService::lock_projects`). Fields drop in order: the cluster
+/// locks go first, then this process's.
+pub(super) struct RoutingGuard {
+    _cluster: ClusterGuard,
+    _local: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 #[derive(Default)]
 struct RoutingLocks(StdMutex<HashMap<Option<ProjectId>, Arc<Mutex<()>>>>);
 
@@ -351,12 +359,31 @@ impl WakeService {
     }
 
     /// Serializes routing that can contend for sessions in `projects`, without holding a
-    /// server-wide lock while database queries and wake delivery run.
+    /// server-wide lock while database queries and wake delivery run: first this process's
+    /// lock per project (so one caller per project waits on the database at a time), then
+    /// the store's cluster lock per project (`ClusterLock::WakeRouting`), which every
+    /// replica on a Postgres database shares. Both are taken in sorted order. On SQLite the
+    /// cluster guard holds nothing.
     pub(super) async fn lock_projects(
         &self,
         projects: impl IntoIterator<Item = Option<ProjectId>>,
-    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-        self.routing.lock_projects(projects).await
+    ) -> StoreResult<RoutingGuard> {
+        let mut projects: Vec<_> = projects.into_iter().collect();
+        projects.sort_unstable();
+        projects.dedup();
+        let keys: Vec<String> = projects
+            .iter()
+            .map(|p| p.map_or_else(|| "-".to_string(), |p| p.to_string()))
+            .collect();
+        let local = self.routing.lock_projects(projects).await;
+        let cluster = self
+            .store
+            .cluster_lock(ClusterLock::WakeRouting, &keys)
+            .await?;
+        Ok(RoutingGuard {
+            _cluster: cluster,
+            _local: local,
+        })
     }
 
     pub(super) async fn project_for_session(
@@ -412,7 +439,7 @@ impl WakeService {
             .lock_projects(
                 std::iter::once(Some(task.project_id)).chain(extra.iter().copied().map(Some)),
             )
-            .await;
+            .await?;
         let now = self.clock.now();
         if let Some((session, agent)) = self.reserved_for(task.id, now).await? {
             return Ok(RouteOutcome::Routed { session, agent });
@@ -579,7 +606,7 @@ impl WakeService {
             return Ok(None);
         }
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
         self.wake_owner_locked(task, session, trigger, from, self.clock.now(), None)
             .await
     }
@@ -592,7 +619,7 @@ impl WakeService {
             return Ok(false);
         };
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
         let now = self.clock.now();
         let existing = self.store.last_wake_sent(session).await?;
         if existing.is_some_and(|attempt| {
@@ -669,7 +696,7 @@ impl WakeService {
             refusal = Some(GuardError::Loop(key).to_string());
         }
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
         let now = self.clock.now();
         if refusal.is_none() {
             refusal = self.peer_budget_spent(session, owner, poster, now).await?;
@@ -808,7 +835,7 @@ impl WakeService {
             return Ok(NudgeOutcome::Held("no owner session"));
         };
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([Some(task.project_id), project]).await;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await?;
         let now = self.clock.now();
         if self.store.server_settings().await?.wake_paused {
             return Ok(NudgeOutcome::Held("wake-ups paused"));
@@ -1117,7 +1144,7 @@ impl WakeService {
     /// `wake_sent` history event. Returns the session when it was woken.
     pub async fn fire_pending(&self, session: SessionId) -> StoreResult<Option<SessionId>> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         self.fire_pending_locked(session, self.clock.now()).await
     }
 
@@ -1454,7 +1481,7 @@ impl WakeService {
             .get_agent(agent)
             .await?
             .and_then(|a| a.project_id);
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         self.wake_agent_locked(agent, trigger, None, self.clock.now(), None)
             .await
     }
@@ -1468,7 +1495,7 @@ impl WakeService {
             .get_agent(agent)
             .await?
             .and_then(|a| a.project_id);
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         let now = self.clock.now();
         for (owner, session) in self.store.list_sessions(project).await? {
             if owner.id != agent
@@ -1773,7 +1800,7 @@ impl WakeService {
         text: String,
     ) -> StoreResult<Option<SessionId>> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         let now = self.clock.now();
         // A continue prompt is retried by the handoff ticker, so nothing that holds it back is
         // logged: its only `skipped` row is `skip_continue`'s, which ends the retries.
@@ -1881,7 +1908,7 @@ impl WakeService {
         task: TaskId,
     ) -> StoreResult<bool> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         let same = self
             .store
             .get_session(session)
@@ -1925,7 +1952,7 @@ impl WakeService {
         wake_id: &str,
     ) -> StoreResult<bool> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         let Some(wake_id) = wake_id
             .strip_prefix("wake-")
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
@@ -2363,7 +2390,7 @@ impl WakeService {
         detail: Option<String>,
     ) -> StoreResult<bool> {
         let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await;
+        let _routing = self.lock_projects([project]).await?;
         let now = self.clock.now();
         if let Some(t) = task {
             let reserved = self

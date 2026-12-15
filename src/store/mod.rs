@@ -33,6 +33,7 @@ mod hosts;
 mod leader;
 mod limits;
 mod links;
+mod locks;
 mod messages;
 mod metrics;
 mod needs_you;
@@ -69,6 +70,7 @@ pub use hosts::*;
 pub use leader::*;
 pub use limits::*;
 pub use links::*;
+pub use locks::*;
 pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
@@ -1240,6 +1242,12 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Clears the outstanding steer after the session's bridge reports its result.
     async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool>;
+    /// Takes the cluster locks `kind` for each of `keys` (in the store's own sorted order,
+    /// so two callers never deadlock) and holds them until the guard drops. On Postgres they
+    /// are transaction-level advisory locks shared by every replica on the database, taken
+    /// on the small lock pool (`postgres::locks::LOCK_POOL_SIZE`); on SQLite the guard is
+    /// empty (one process; the caller's in-process lock serialises).
+    async fn cluster_lock(&self, kind: ClusterLock, keys: &[String]) -> StoreResult<ClusterGuard>;
     /// Clears every reservation pointing at `task` and returns those sessions.
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>>;
     /// Clears `session`'s own reservation when it carries no task or carries `task`, with one

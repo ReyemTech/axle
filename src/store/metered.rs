@@ -1168,6 +1168,15 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn cluster_lock(
+        &self,
+        kind: crate::store::ClusterLock,
+        keys: &[String],
+    ) -> StoreResult<crate::store::ClusterGuard> {
+        self.timed("cluster_lock", self.inner.cluster_lock(kind, keys))
+            .await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         self.timed(
             "clear_task_reservations",
