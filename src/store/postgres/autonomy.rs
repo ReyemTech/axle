@@ -45,6 +45,20 @@ impl PostgresStore {
         {
             return Ok(None);
         }
+        // A parent whose subtask was taken on after the pass read it progresses through it.
+        // A subtask's claim or transition locks this row too, so it is seen or waits.
+        let live_child: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks
+              WHERE parent_id = $1
+                AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
+              LIMIT 1",
+        )
+        .bind(guard.task.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live_child.is_some() {
+            return Ok(None);
+        }
         // The owner must still be between turns: not busy, and not reserved for a wake that
         // is about to start one. `FOR SHARE` holds a turn report (an UPDATE of the row) until
         // this transaction ends, so it cannot slip in between this read and the transition.

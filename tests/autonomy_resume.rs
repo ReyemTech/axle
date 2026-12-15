@@ -1036,7 +1036,16 @@ store_matrix!(a_parent_with_live_children_is_not_nudged, |store: Arc<
         env.at(minute, &s).await;
     }
     assert_eq!(env.nudges(parent.id).await, 0);
-    assert_eq!(env.get(parent.id).await.status, TaskStatus::Claimed);
+    let p = env.get(parent.id).await;
+    assert_eq!(p.status, TaskStatus::Claimed);
+    // A stop decided before the child was taken on loses to it in the write.
+    assert_eq!(
+        env.tasks
+            .block_for_autonomy(parent.id, s.session.id, p.version, 3, T0)
+            .await
+            .unwrap(),
+        None
+    );
     // An open child does not count: the holder is nudged to start it.
     env.tasks.force_release(child.id).await.unwrap();
     assert_eq!(env.at(301, &s).await.nudged, 1);
