@@ -1081,7 +1081,10 @@ async fn risk_tiers_presets_save_and_merge() {
     );
     assert_eq!(
         select_texts(&page, &format!("{} .setting-value", row(TIERS))),
-        ["presets custom:mine, docs · 1 high-risk glob · 0 low-risk globs · other paths low"]
+        [
+            "presets custom:mine, docs · plus 1 high-risk glob · 0 low-risk globs · own default \
+          low, the strictest default applies"
+        ]
     );
     // A name that is not a preset name is refused, and nothing changes.
     let body = form(

@@ -37,7 +37,10 @@ the human applies in one click. Agents never write settings.
 - A release that edits a built-in preset changes live projects: golden tests and a changelog
   line per change.
 - An older binary refuses a tiers value with `presets` (an unknown field), so on a rollback
-  the project falls back to your defaults' tiers, high by default. Safe but silent.
+  the project falls back to your defaults' tiers. That is only as strict as your defaults:
+  with the built-in default (high) it is safe, but defaults with a low default or fewer high
+  globs can let a rollback merge what the project's presets held back. Pause auto-merge
+  (`delivery.auto_merge_paused`) before rolling back past this release.
 - A deleted custom preset still named by a project makes it all high (step 3 will refuse
   the delete and name the projects).
 

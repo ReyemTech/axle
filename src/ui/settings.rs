@@ -621,17 +621,23 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{n} {name}-risk glob{}", if n == 1 { "" } else { "s" })
             };
             let presets = presets_text(v);
-            let presets = if presets.is_empty() {
-                String::new()
+            let default = str_at(v, "default").unwrap_or("high");
+            if presets.is_empty() {
+                format!(
+                    "{} · {} · other paths {default}",
+                    globs("high"),
+                    globs("low")
+                )
             } else {
-                format!("presets {presets} · ")
-            };
-            format!(
-                "{presets}{} · {} · other paths {}",
-                globs("high"),
-                globs("low"),
-                str_at(v, "default").unwrap_or("high")
-            )
+                // The presets' defaults count too (the strictest wins), so this layer's
+                // default is not the whole answer.
+                format!(
+                    "presets {presets} · plus {} · {} · own default {default}, the strictest \
+                     default applies",
+                    globs("high"),
+                    globs("low")
+                )
+            }
         }
         Kind::RiskPresets => match v.as_object().map_or(0, |o| o.len()) {
             0 => "None".into(),

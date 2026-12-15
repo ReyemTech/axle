@@ -188,7 +188,9 @@ layers merge when the engine reads them: every layer's `high` globs and `low` gl
 high glob still beats a low one), and the default is `high` if any layer's default is. A
 project's own lines can only add to a preset; to loosen one, make your own copy. A name that
 does not exist (a deleted custom preset, a typo) makes **every** path high risk, and the
-auto-merge decision says which name. A value names at most 20 presets.
+auto-merge decision says which name. A value names at most 20 presets. An Axle release older than presets
+refuses a value that names them and uses your defaults' tiers instead, so pause auto-merge
+(`delivery.auto_merge_paused`) before rolling back past it.
 
 The built-in presets ship with Axle (`src/delivery/engine/tier_presets/*.toml`); each is high
 by default, so only what it lists as low can be merged:
