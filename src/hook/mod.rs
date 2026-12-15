@@ -1048,6 +1048,9 @@ struct Watched {
     head: String,
     clean: bool,
     sent: bool,
+    /// Its report is a watch's (an invalidation of a push the server took), not the fresh
+    /// push itself: kept apart from `sent`, so a retried invalidation stays one.
+    watch: bool,
 }
 
 impl Watched {
@@ -1059,6 +1062,7 @@ impl Watched {
             head: text("head")?,
             clean: body["unpushed"] == json!(false),
             sent,
+            watch: false,
         })
     }
 
@@ -1067,11 +1071,10 @@ impl Watched {
         self.path == other.path && self.branch == other.branch
     }
 
-    /// The report. `watched`: a watch's report on a push the server already took; a push
-    /// whose own report never reached it is sent again as the fresh push it was.
-    fn body(&self, watched: bool) -> Value {
+    /// The report: a watch's (`watch`), or the fresh push's own, sent again as it was.
+    fn body(&self) -> Value {
         json!({"path": self.path, "branch": self.branch, "head": self.head,
-               "unpushed": !self.clean, "watched": watched})
+               "unpushed": !self.clean, "watched": self.watch})
     }
 
     fn parse(line: &str) -> Option<Self> {
@@ -1083,18 +1086,20 @@ impl Watched {
             head: head.into(),
             clean: f.next()? == "1",
             sent: f.next()? == "1",
+            watch: f.next()? == "1",
         })
     }
 
     fn line(&self) -> String {
         let flag = |b: bool| if b { "1" } else { "0" };
         format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
             self.path,
             self.branch,
             self.head,
             flag(self.clean),
-            flag(self.sent)
+            flag(self.sent),
+            flag(self.watch)
         )
     }
 }
@@ -1162,7 +1167,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
                 && let Some(mut w) = Watched::of(&body, false)
                 && pushed.sends_branch(&w.branch)
                 && (!pushed.args.is_empty()
-                    || push::default_remote(&pushed.dir, &w.branch).await == "origin")
+                    || push::bare_push_is_origin_branch(&pushed.dir, &w.branch).await)
             {
                 // Keyed by worktree and branch: a watch on another branch of this worktree stays
                 // for the loop below, which reports it no longer whole. Saved as unsent first,
@@ -1203,7 +1208,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             .and_then(|b| Watched::of(&b, false))
             .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
         if e.clean && unchanged {
-            if !e.sent && send(e.body(false)).await {
+            if !e.sent && send(e.body()).await {
                 watched[i].sent = true;
                 save_watched(&marker, &watched);
             }
@@ -1212,12 +1217,15 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         // Anything else (an edit, a commit, another branch or head, unreadable): the
         // watched push no longer holds all the work. Never reported as a new push: only a
         // push the session ran is one.
+        // A watch's report once the push it watches reached the server; until then, still
+        // that fresh push.
         let gone = Watched {
             clean: false,
             sent: false,
+            watch: e.watch || e.sent,
             ..e
         };
-        if send(gone.body(e.sent)).await {
+        if send(gone.body()).await {
             watched.remove(i);
         } else {
             watched[i] = gone;

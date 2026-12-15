@@ -21,9 +21,10 @@ pub struct Push {
 
 impl Push {
     /// Whether this push sent the checked-out `branch` to `origin` and nothing else: no
-    /// arguments (the caller checks `default_remote`), `origin`, or `origin` with refspecs that each name that branch (`HEAD`,
-    /// `<branch>`, `HEAD:<branch>`, `<branch>:<branch>`, a leading `+` and `refs/heads/`
-    /// allowed). Anything else is not reported: the head read would be another ref's.
+    /// arguments (the caller checks `bare_push_is_origin_branch`), `origin`, or `origin`
+    /// with refspecs that each name that branch (`HEAD`, `<branch>`, `HEAD:<branch>`,
+    /// `<branch>:<branch>`, a leading `+` and `refs/heads/` allowed). Anything else is not
+    /// reported: the head read would be another ref's.
     pub fn sends_branch(&self, branch: &str) -> bool {
         let Some((remote, refs)) = self.args.split_first() else {
             return true;
@@ -208,22 +209,34 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The remote a `git push` without arguments sends `branch` to: its `pushRemote`, else
-/// `remote.pushDefault`, else its upstream's remote, else `origin`.
-pub async fn default_remote(dir: &Path, branch: &str) -> String {
+/// Whether a `git push` without arguments sends `branch` to `origin` under its own name:
+/// the push remote (`branch.<b>.pushRemote`, else `remote.pushDefault`, else the
+/// upstream's remote, else `origin`) is `origin`, no `remote.origin.push` refspec
+/// redirects it, and `push.default` is not `upstream`/`tracking` (which push to the
+/// upstream's name) or `nothing`.
+pub async fn bare_push_is_origin_branch(dir: &Path, branch: &str) -> bool {
+    let get = |key: String| async move {
+        git(dir, &["config", "--get", &key])
+            .await
+            .filter(|v| !v.is_empty())
+    };
+    let mut remote = None;
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_string(),
         format!("branch.{branch}.remote"),
     ] {
-        if let Some(r) = git(dir, &["config", "--get", &key])
-            .await
-            .filter(|r| !r.is_empty())
-        {
-            return r;
+        remote = get(key).await;
+        if remote.is_some() {
+            break;
         }
     }
-    "origin".to_string()
+    remote.as_deref().unwrap_or("origin") == "origin"
+        && get("remote.origin.push".into()).await.is_none()
+        && !matches!(
+            get("push.default".into()).await.as_deref(),
+            Some("upstream" | "tracking" | "nothing")
+        )
 }
 
 /// The `POST /v1/push` body (without the session) for the workspace at `dir`, or `None`

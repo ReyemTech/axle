@@ -5352,6 +5352,30 @@ store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
             .unpushed
     );
     git(&work, &["config", "--unset", "branch.feat/a.pushRemote"]);
+    git(&work, &["config", "push.default", "upstream"]);
+    run("cd work && git push").await.unwrap();
+    assert!(
+        l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    git(&work, &["config", "--unset", "push.default"]);
+    git(&work, &["config", "push.default", "upstream"]);
+    run("cd work && git push").await.unwrap();
+    assert!(
+        l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    git(&work, &["config", "--unset", "push.default"]);
     run("cd work && git push").await.unwrap();
     assert!(
         !l.state
