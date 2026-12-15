@@ -109,6 +109,20 @@ applied is missing from the source, or when an applied file's checksum changed.
   re-stamp it (rename the file) before it merges, never after.
 - `cargo test --test migrations` fails if the two directories hold different versions or
   names, or if a migration after `0015` uses a short sequential number.
+- A shipped migration that is too slow is fixed by a patched copy, never by editing it:
+  `migrations/patched/<backend>/<same file name>` holds the copy, and
+  `store::migrate::{POSTGRES,SQLITE}_PATCHES` runs it in place of the original under the
+  original's checksum, so databases that applied the original still match and pending ones
+  run the copy. A copy may only add `ANALYZE` statements (the effect stays the same);
+  `patched_migrations_only_add_analyze` checks it. Example: `202612132230_delivery_merges`
+  (#429), whose new tables had no statistics when its `UPDATE` was planned.
+- Migrations run through `store::migrate::run_logged` (progress lines on stderr). On
+  Postgres a migrator takes sqlx's advisory lock with `pg_try_advisory_lock` and retries
+  with backoff instead of queueing, and sets `client_connection_check_interval`, so a
+  killed migrator's session ends instead of running on with the lock. On SQLite (whose sqlx
+  lock is a no-op) it takes an OS lock on `<database>.migrate.lock`, so `axl token create`
+  beside a migrating `axl serve` waits instead of racing it. Scripts wait on `/readyz`:
+  `/healthz` answers before the database is migrated.
 - Every data table has `scope_id NOT NULL` (see `docs/architecture.md`). A Postgres migration
   that writes rows into a scoped table must set the scope for each scope it writes, e.g. a
   loop over `scopes` running `set_config('axl.scope_id', id::text, true)`: the column

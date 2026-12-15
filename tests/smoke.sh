@@ -31,12 +31,16 @@ docker run -d --name "$NAME" -p "127.0.0.1:$PORT:7420" \
 base="http://127.0.0.1:$PORT"
 code() { curl -s -o /dev/null -w '%{http_code}' "$@" || true; }
 
+# /healthz answers as soon as the port is open, before the database is migrated; /readyz
+# answers 200 only once the server is up, so wait on it before using the database.
 ready=""
 for _ in $(seq 1 60); do
-  if [ "$(code "$base/healthz")" = "200" ]; then ready=1; break; fi
+  if [ "$(code "$base/readyz")" = "200" ]; then ready=1; break; fi
   sleep 0.5
 done
-[ -n "$ready" ] || fail "/healthz never returned 200"
+[ -n "$ready" ] || fail "/readyz never returned 200"
+echo "ok /readyz 200"
+[ "$(code "$base/healthz")" = "200" ] || fail "/healthz did not return 200"
 echo "ok /healthz 200"
 
 token="$(docker exec "$NAME" axl token create --label smoke)" \

@@ -13,6 +13,7 @@
 pub mod archive;
 pub mod cache;
 pub mod metered;
+pub mod migrate;
 pub mod postgres;
 pub mod rollup;
 pub mod sqlite;
@@ -2325,6 +2326,16 @@ pub async fn open_storage_with_options(
         return Err(StoreError::IsolationBypassed { role });
     }
     Ok(storage)
+}
+
+/// Connects to `backend` and runs its pending migrations, nothing else: `axl migrate` (the
+/// chart's init container), which must succeed whatever scopes the database holds.
+pub async fn run_migrations(backend: &Backend) -> StoreResult<()> {
+    match backend {
+        Backend::Sqlite(url) => drop(sqlite::SqliteStore::connect(url).await?),
+        Backend::Postgres(urls) => drop(postgres::PostgresStore::connect(urls).await?),
+    }
+    Ok(())
 }
 
 /// The store of the database's only scope. `StoreError::SeveralScopes` when it holds more.

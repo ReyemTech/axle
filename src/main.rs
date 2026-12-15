@@ -995,6 +995,16 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             .map(|f| format!(" (+ {})", f.display()))
             .unwrap_or_default()
     );
+    // Every check that needs no database (config, prices) has run, so a bad setting still
+    // exits with its own error before the port is taken. Bound before the store opens:
+    // while it migrates, `/healthz` answers 200 and `/readyz` 503, so a liveness probe
+    // cannot kill a long migration (`http::starting`).
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let (listener, starting) = axle::http::starting::serve_while_starting(listener)?;
+    eprintln!(
+        "axl: starting on http://{} (/healthz ok, /readyz 503 until the database is ready)",
+        listener.local_addr()?
+    );
     let storage = axle::store::open_storage_with_options(
         &config.backend,
         axle::store::DatabasePoolOptions {
@@ -1015,7 +1025,6 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
              NOBYPASSRLS role and migrate with AXL_MIGRATE_DATABASE_URL (docs/configuration.md)"
         );
     }
-    let addr = config.bind;
     let metrics_bind = config.metrics_bind;
     let server = axle::embed::ServerBuilder::for_only_scope(config, storage.as_ref())
         .await?
@@ -1025,7 +1034,16 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
     };
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let (serving, served) = tokio::sync::oneshot::channel();
+    let server = server.notify_serving(serving);
+    tokio::spawn(async move {
+        // Unsent when `serve` fails first: dropping `starting` then aborts it.
+        if served.await.is_ok()
+            && let Err(e) = starting.stop().await
+        {
+            eprintln!("axl: stopping the startup listener: {e}");
+        }
+    });
     eprintln!("axl: listening on http://{}", listener.local_addr()?);
     let server = match metrics {
         Some(metrics) => {
@@ -1777,7 +1795,7 @@ fn project(command: ProjectCommand) -> CliResult {
 }
 
 async fn migrate() -> CliResult {
-    open_store(&backend_from_env()?).await?;
+    axle::store::run_migrations(&backend_from_env()?).await?;
     eprintln!("axl: migrations applied");
     Ok(())
 }

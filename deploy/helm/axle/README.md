@@ -24,6 +24,23 @@ none. The header is trusted as sent, so use it only when your ingress overwrites
 
 An `extraEnv` entry named `AXL_PUBLIC_URL` or `AXL_TRUSTED_PROXY_HEADER` overrides the chart's own value (no duplicate env entry is rendered).
 
+## Migrations and probes (`migrations`, `probes`)
+
+| Value | Default | Meaning |
+|---|---|---|
+| `migrations.initContainer.enabled` | `true` | Postgres only: an init container `migrate` runs `axl migrate` before the server (`kubectl logs <pod> -c migrate`). |
+| `probes.startup.periodSeconds` / `.failureThreshold` | `10` / `60` | `GET /healthz` until it answers, for up to 10 min. Liveness and readiness start only after it passes. |
+| `probes.liveness.periodSeconds` / `.failureThreshold` | `10` / `3` | `GET /healthz`: restarts the container after 3 failures. |
+| `probes.readiness.periodSeconds` / `.failureThreshold` | `5` / `3` | `GET /readyz`: the database answers. |
+
+Every start runs the pending database migrations, and one that backfills a large table can
+take minutes. A container killed halfway rolls its migration back and starts it over, so a
+liveness probe that gives up first restarts the pod forever. On Postgres the `migrate` init
+container runs the migrations, and init containers are never probed. The server also answers
+`/healthz` while it migrates (and `/readyz` 503), and the startup probe holds the liveness
+probe off for 10 min besides; raise `probes.startup.failureThreshold` for a very large database. See
+[probes and long migrations](../../../docs/deploy/kubernetes.md#probes-and-long-migrations).
+
 ## Metrics (`metrics`)
 
 | Value | Default | Meaning |

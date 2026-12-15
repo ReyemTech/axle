@@ -129,7 +129,7 @@ impl PostgresStore {
     /// Wraps an existing pool (e.g. one with a test `search_path`), runs migrations on it and
     /// binds the database's `default` scope.
     pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
-        sqlx::migrate!("migrations/postgres").run(&pool).await?;
+        migrate(&pool).await?;
         Self::bind_default(pool).await
     }
 
@@ -137,7 +137,7 @@ impl PostgresStore {
     /// (`roles::grant_runtime`), and binds the `default` scope on `runtime`, which never
     /// migrates.
     pub async fn from_pools(migrate: &PgPool, runtime: PgPool) -> StoreResult<Self> {
-        sqlx::migrate!("migrations/postgres").run(migrate).await?;
+        self::migrate(migrate).await?;
         let role: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&runtime)
             .await?;
@@ -164,6 +164,31 @@ impl PostgresStore {
             db: self.db.rebound(scope),
         }
     }
+}
+
+/// Runs the pending migrations on `pool`, with progress lines on standard error, under the
+/// migrator's advisory lock taken without queueing (`migrate::lock_postgres`). A failed run
+/// closes its connection rather than return it to the pool: the session would keep the lock.
+async fn migrate(pool: &PgPool) -> StoreResult<()> {
+    use super::migrate::{MigrationLock, lock_postgres, run_logged, to_stderr, unlock_postgres};
+    let mut conn = pool.acquire().await?;
+    let run = async {
+        let id = lock_postgres(&mut conn, to_stderr).await?;
+        run_logged(
+            &super::migrate::POSTGRES,
+            &mut *conn,
+            MigrationLock::Held,
+            to_stderr,
+        )
+        .await?;
+        unlock_postgres(&mut conn, id).await?;
+        Ok::<(), super::StoreError>(())
+    }
+    .await;
+    if run.is_err() {
+        let _ = conn.close().await;
+    }
+    run
 }
 
 fn pg_pool_options(max_connections: Option<u32>) -> PgPoolOptions {

@@ -88,6 +88,12 @@ curl -s http://127.0.0.1:7420/readyz    # ok, or 503 "store unavailable"
 `/healthz` answers whenever the process is up. `/readyz` also runs a trivial database query.
 The Helm chart wires both into the pod's probes.
 
+`axl serve` opens its port before the database: while it migrates and starts, `/healthz`
+answers 200 `ok`, and `/readyz` and every other route answer 503 `starting`. A liveness probe
+therefore does not kill a long migration ([probes and long
+migrations](deploy/kubernetes.md#probes-and-long-migrations)). A script that starts a server
+and then uses it, or its database, waits on `/readyz`, not `/healthz`.
+
 ## Versions
 
 Every response, the probes included, carries two headers:

@@ -27,6 +27,8 @@ pub struct Server {
     subscribers: Vec<SubscriberSpec>,
     routes: Mount,
     metrics_listener: Option<tokio::net::TcpListener>,
+    /// Told when `serve` has started and begins accepting (`notify_serving`).
+    serving: Option<tokio::sync::oneshot::Sender<()>>,
     /// Whether `start` fills in GitHub credentials from the store: not when the embedder
     /// gave its own (`ServerBuilder::with_github`).
     adopt_credentials: bool,
@@ -48,6 +50,7 @@ impl Server {
             subscribers,
             routes,
             metrics_listener: None,
+            serving: None,
             adopt_credentials: true,
             started: false,
         }
@@ -70,6 +73,14 @@ impl Server {
     /// Serves `GET /metrics` on `listener` once started (`AXL_METRICS_BIND` in `axl serve`).
     pub fn with_metrics_listener(mut self, listener: tokio::net::TcpListener) -> Self {
         self.metrics_listener = Some(listener);
+        self
+    }
+
+    /// Sends on `serving` once `serve` has started and is about to accept on its listener:
+    /// `axl serve` then stops the placeholder that answered on the port while the store
+    /// migrated (`http::starting`). Dropped unsent when `serve` fails first.
+    pub fn notify_serving(mut self, serving: tokio::sync::oneshot::Sender<()>) -> Self {
+        self.serving = Some(serving);
         self
     }
 
@@ -141,6 +152,9 @@ impl Server {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let running = self.start().await.map_err(std::io::Error::other)?;
+        if let Some(serving) = self.serving.take() {
+            let _ = serving.send(());
+        }
         let shutdown = self.state.shutdown.clone();
         let http = {
             let shutdown = shutdown.clone();

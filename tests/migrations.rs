@@ -14,6 +14,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use sqlx::SqlSafeStr;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
 
@@ -188,6 +189,97 @@ async fn a_pending_lower_version_is_still_applied() {
         .run(&pool)
         .await
         .expect_err("a missing applied version is an error");
+    assert!(
+        matches!(
+            err,
+            sqlx::migrate::MigrateError::VersionMissing(202611281500)
+        ),
+        "{err}"
+    );
+}
+
+/// `store::migrate::run_logged` (what the stores run at every start) keeps `Migrator::run`'s
+/// rules (a lower pending version is applied, a missing or changed applied one is an
+/// error) and says which migration it is in, and how long each took; with nothing pending
+/// it says nothing.
+#[tokio::test]
+async fn run_logged_keeps_the_rules_and_logs_each_migration() {
+    use axle::store::migrate::{MigrationLock, run_logged};
+    let dir = Scratch::new();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    let run = |pool: sqlx::SqlitePool, path: PathBuf| async move {
+        let migrator = Migrator::new(path.as_path()).await.expect("source");
+        let mut conn = pool.acquire().await.expect("conn");
+        let mut lines = Vec::new();
+        let report = run_logged(&migrator, &mut *conn, MigrationLock::Take, |l| {
+            lines.push(l.to_string())
+        })
+        .await;
+        (report, lines)
+    };
+
+    dir.write("0001_a.sql", "CREATE TABLE a (x INTEGER);");
+    dir.write("202611282100_c.sql", "CREATE TABLE c (x INTEGER);");
+    let (report, lines) = run(pool.clone(), dir.0.clone()).await;
+    let report = report.expect("first run");
+    assert_eq!(applied(&pool).await, [1, 202611282100]);
+    let versions: Vec<i64> = report.applied.iter().map(|m| m.version).collect();
+    assert_eq!(versions, [1, 202611282100]);
+    assert_eq!(report.applied[1].description, "c");
+    assert_eq!(
+        lines[0],
+        "axl: migrating the database: 2 pending, 0 already applied"
+    );
+    assert_eq!(lines[1], "axl: migration 1 a…");
+    assert!(
+        lines[2].starts_with("axl: migration 1 a done in "),
+        "{lines:?}"
+    );
+    assert_eq!(lines[3], "axl: migration 202611282100 c…");
+    assert!(
+        lines[5].starts_with("axl: migrations done in ") && lines[5].ends_with("s (2 applied)"),
+        "{lines:?}"
+    );
+    assert_eq!(lines.len(), 6, "{lines:?}");
+
+    // Nothing pending: no line at all, so CLI commands that open the store stay quiet.
+    let (report, lines) = run(pool.clone(), dir.0.clone()).await;
+    assert!(report.expect("second run").applied.is_empty());
+    assert!(lines.is_empty(), "{lines:?}");
+
+    // A lower pending version is applied, not skipped.
+    dir.write("202611281500_b.sql", "CREATE TABLE b (x INTEGER);");
+    let (report, lines) = run(pool.clone(), dir.0.clone()).await;
+    assert_eq!(report.expect("lower version").applied.len(), 1);
+    assert_eq!(
+        lines[0],
+        "axl: migrating the database: 1 pending, 2 already applied"
+    );
+    assert_eq!(applied(&pool).await, [1, 202611281500, 202611282100]);
+
+    // An applied migration whose file changed is an error.
+    dir.write(
+        "202611281500_b.sql",
+        "CREATE TABLE b (x INTEGER, y INTEGER);",
+    );
+    let (report, _) = run(pool.clone(), dir.0.clone()).await;
+    let err = report.expect_err("a changed applied migration is an error");
+    assert!(
+        matches!(
+            err,
+            sqlx::migrate::MigrateError::VersionMismatch(202611281500)
+        ),
+        "{err}"
+    );
+
+    // A version recorded as applied that the source no longer has is an error.
+    std::fs::remove_file(dir.0.join("202611281500_b.sql")).expect("remove");
+    let (report, _) = run(pool.clone(), dir.0.clone()).await;
+    let err = report.expect_err("a missing applied version is an error");
     assert!(
         matches!(
             err,
@@ -1485,4 +1577,440 @@ async fn validate_reports_cross_scope_row_as(owner: Option<&str>) {
     drop(dir);
     schema.drop().await;
     common::resume(outcome);
+}
+
+/// The `delivery_merges` migration's version: its backfill reads every merged PR snapshot.
+#[cfg(feature = "pg-tests")]
+const DELIVERY_MERGES: i64 = 202612132230;
+
+/// Times the `delivery_merges` backfill on Postgres at several sizes (comma-separated
+/// `AXL_BENCH_SNAPSHOTS`, default `1000,2000,4000,8000` merged PRs, each with a snapshot of
+/// eight changed files, a `task_prs` row and six task events), migrating once as the
+/// superuser (no row-level security) and once as a role row-level security applies to,
+/// as a deployment with a separate owner runs it.
+///
+/// `AXL_TEST_PG_URL=… cargo test --features pg-tests --test migrations
+///  delivery_merges_backfill_timing -- --ignored --nocapture`
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+#[ignore = "a timing run, not a check"]
+async fn delivery_merges_backfill_timing() {
+    let sizes: Vec<i64> = std::env::var("AXL_BENCH_SNAPSHOTS")
+        .unwrap_or_else(|_| "1000,2000,4000,8000".into())
+        .split(',')
+        .map(|n| n.trim().parse().expect("AXL_BENCH_SNAPSHOTS: numbers"))
+        .collect();
+    for n in sizes {
+        for rls in [false, true] {
+            let (took, merges, files, followups) = time_delivery_merges(n, rls).await;
+            println!(
+                "delivery_merges backfill: {n} snapshots, {}: {:.2}s ({merges} merges, \
+                 {files} merge files, {followups} fix-forwards)",
+                if rls {
+                    "row-level security"
+                } else {
+                    "superuser"
+                },
+                took.as_secs_f64()
+            );
+        }
+    }
+}
+
+/// #429: the shipped `delivery_merges` linked fix-forwards with a plan that read every file
+/// of the repo for every pair (the new tables had no statistics), more than 16 minutes for
+/// a production database of 257 merges. The patched copy the server runs analyzes them
+/// first. 1,000 merges and 8,000 files must migrate in seconds, as superuser and under
+/// row-level security.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn delivery_merges_backfill_is_fast_postgres() {
+    for rls in [false, true] {
+        let (took, merges, files, followups) = time_delivery_merges(1000, rls).await;
+        assert_eq!((merges, files), (1000, 8000), "rls {rls}");
+        assert!(followups > 100, "fix-forwards linked: {followups}");
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "delivery_merges took {took:?} (rls {rls})"
+        );
+    }
+}
+
+/// The patched copies (`store::migrate::*_PATCHES`) keep their originals' checksums, so a
+/// database that applied the original still matches, and differ from the originals only by
+/// `ANALYZE` lines (and the blank line after them), so their effect is the same.
+#[test]
+fn patched_migrations_only_add_analyze() {
+    use axle::store::migrate::{POSTGRES, POSTGRES_PATCHES, SQLITE, SQLITE_PATCHES};
+    for (backend, migrator, patches) in [
+        ("postgres", &*POSTGRES, POSTGRES_PATCHES),
+        ("sqlite", &*SQLITE, SQLITE_PATCHES),
+    ] {
+        for patch in patches {
+            let name = versions(&format!("migrations/{backend}"))
+                .remove(&patch.version)
+                .expect("the patched version is shipped");
+            let original = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migrations")
+                    .join(backend)
+                    .join(&name),
+            )
+            .expect("original");
+            let copy = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("migrations/patched")
+                    .join(backend)
+                    .join(&name),
+            )
+            .expect("patched copy under the same name");
+            assert_eq!(copy, patch.sql, "{backend} {name}: the embedded copy");
+            assert_ne!(
+                copy, original,
+                "{backend} {name}: a patch changes something"
+            );
+            let mut kept = Vec::new();
+            let mut lines = copy.lines().peekable();
+            while let Some(line) = lines.next() {
+                if line.trim_start().starts_with("ANALYZE ") {
+                    // An added ANALYZE block may end with one blank line.
+                    if !lines
+                        .peek()
+                        .is_some_and(|l| l.trim_start().starts_with("ANALYZE "))
+                        && lines.peek().is_some_and(|l| l.trim().is_empty())
+                    {
+                        lines.next();
+                    }
+                    continue;
+                }
+                kept.push(line);
+            }
+            assert_eq!(
+                kept,
+                original.lines().collect::<Vec<_>>(),
+                "{backend} {name}: the copy only adds ANALYZE lines"
+            );
+            let migration = migrator
+                .iter()
+                .find(|m| m.version == patch.version)
+                .expect("patched migration");
+            assert_eq!(
+                migration.sql.as_str(),
+                copy,
+                "{backend} {name}: runs the copy"
+            );
+            assert_eq!(
+                &*migration.checksum,
+                &*sqlx::migrate::Migration::new(
+                    0,
+                    "".into(),
+                    sqlx::migrate::MigrationType::Simple,
+                    sqlx::AssertSqlSafe(original).into_sql_str(),
+                    false
+                )
+                .checksum,
+                "{backend} {name}: keeps the shipped file's checksum"
+            );
+        }
+        // Every other migration is the shipped file, unchanged.
+        let shipped = versions(&format!("migrations/{backend}"));
+        assert_eq!(migrator.iter().count(), shipped.len(), "{backend}");
+    }
+}
+
+/// One `delivery_merges` run over `n` merged PRs: the time it took and the rows it wrote.
+#[cfg(feature = "pg-tests")]
+async fn time_delivery_merges(n: i64, rls: bool) -> (std::time::Duration, i64, i64, i64) {
+    const BENCH_ROLE: &str = "axl_bench_rls";
+    let schema = common::pg_bare_schema().await;
+    let dir = migrations_below("postgres", DELIVERY_MERGES);
+    let path = dir.0.clone();
+    let name = schema.name().to_string();
+    let admin = schema.admin_pool().await;
+    Migrator::new(path.as_path())
+        .await
+        .expect("source")
+        .run(&admin)
+        .await
+        .expect("earlier migrations");
+    // A fresh pool: its connections bind the default scope now that `scopes` exists.
+    let pool = schema.pool().await;
+    let project = uuid::Uuid::now_v7();
+    let seed = [
+        "INSERT INTO projects (id, key, display_name, created_at)
+         VALUES ($1, 'bench', 'bench', '2026-09-01T00:00:00Z')",
+        "INSERT INTO project_delivery (project_id, repo, updated_at)
+         VALUES ($1, 'acme/r0', '2026-09-01T00:00:00Z')",
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at)
+         SELECT md5('t' || i)::uuid, $1, 'task ' || i, 'done', ts, ts
+           FROM generate_series(1, $2) i,
+                LATERAL (SELECT timestamptz '2026-09-01' + i * interval '13 minutes' ts) x",
+        "INSERT INTO task_prs (task_id, project_id, repo, number, url, linked_by, head_ref,
+                               base_ref, default_branch, title, state, merged_at,
+                               merge_commit_sha, linked_at)
+         SELECT md5('t' || i)::uuid, $1, 'acme/r' || (i % 5), i,
+                'https://github.com/acme/r' || (i % 5) || '/pull/' || i, 'agent',
+                CASE WHEN i % 50 = 0 THEN 'release-plz-' || i ELSE 'feat/' || i END,
+                'main', 'main',
+                CASE WHEN i % 5 = 0 THEN 'fix: thing ' || i
+                     WHEN i % 97 = 0 THEN 'Revert \"thing\"' ELSE 'feat: thing ' || i END,
+                'merged', ts, md5('s' || i), ts
+           FROM generate_series(1, $2) i,
+                LATERAL (SELECT timestamptz '2026-09-01' + i * interval '13 minutes' ts) x",
+        "INSERT INTO task_events (id, task_id, kind, payload, created_at)
+         SELECT md5('e' || i || '-' || k)::uuid, md5('t' || i)::uuid,
+                CASE k WHEN 1 THEN 'created' WHEN 2 THEN 'claimed' WHEN 3 THEN 'posted'
+                       WHEN 4 THEN 'pr_linked' WHEN 5 THEN 'completed'
+                       ELSE CASE WHEN i % 10 < 3 THEN 'auto_merged'
+                                 WHEN i % 10 = 3 THEN 'merged_from_ui' ELSE 'posted' END END,
+                CASE WHEN k = 6 AND i % 10 < 3 THEN jsonb_build_object('numbers', jsonb_build_array(i))
+                     WHEN k = 6 AND i % 10 = 3 THEN jsonb_build_object('number', i)
+                     ELSE NULL END,
+                ts
+           FROM generate_series(1, $2) i, generate_series(1, 6) k,
+                LATERAL (SELECT timestamptz '2026-09-01' + i * interval '13 minutes' ts) x",
+        "INSERT INTO pr_snapshots (forge, host, repo_path, number, head_sha, base_sha, state,
+                                   draft, ci, merge_state, snapshot, credential, taken_at)
+         SELECT 'github', 'github.com', 'Acme/r' || (i % 5), i, md5('h' || i), md5('b' || i),
+                'merged', false, 'passing', 'clean',
+                jsonb_build_object(
+                    'change', jsonb_build_object(
+                        'title', CASE WHEN i % 5 = 0 THEN 'fix: thing ' || i
+                                      WHEN i % 97 = 0 THEN 'Revert \"thing\"'
+                                      ELSE 'feat: thing ' || i END,
+                        'merge_commit_sha', md5('s' || i),
+                        'merged_at', ts,
+                        'source_branch', CASE WHEN i % 50 = 0 THEN 'release-plz-' || i
+                                              ELSE 'feat/' || i END,
+                        'target_branch', 'main',
+                        'default_branch', 'main',
+                        'files', (SELECT jsonb_agg(jsonb_build_object(
+                                      'path', 'src/f' || ((i * 7 + j * 13) % 200) || '.rs'))
+                                    FROM generate_series(1, 8) j),
+                        'pad', repeat(md5(i::text), 64))),
+                'read', ts
+           FROM generate_series(1, $2) i,
+                LATERAL (SELECT timestamptz '2026-09-01' + i * interval '13 minutes' ts) x",
+    ];
+    for sql in seed {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(project)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("seed: {e}\n{sql}"));
+    }
+    sqlx::query("ANALYZE")
+        .execute(&admin)
+        .await
+        .expect("analyze");
+    add_migration(&dir, "postgres", DELIVERY_MERGES);
+    let runner = if rls {
+        common::ensure_role(&admin, BENCH_ROLE).await;
+        for grant in [
+            format!("GRANT USAGE, CREATE ON SCHEMA \"{name}\" TO {BENCH_ROLE}"),
+            format!("GRANT ALL ON ALL TABLES IN SCHEMA \"{name}\" TO {BENCH_ROLE}"),
+            format!("GRANT ALL ON ALL SEQUENCES IN SCHEMA \"{name}\" TO {BENCH_ROLE}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(grant))
+                .execute(&admin)
+                .await
+                .expect("grant");
+        }
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(schema.options_as(BENCH_ROLE))
+            .await
+            .expect("bench role pool")
+    } else {
+        schema.admin_pool().await
+    };
+    // As the server runs it: with the patched copy (`store::migrate::POSTGRES_PATCHES`),
+    // unless `AXL_BENCH_PATCHED=0` asks for the shipped file.
+    let source = Migrator::new(path.as_path()).await.expect("source");
+    let mut migrator = if std::env::var("AXL_BENCH_PATCHED").as_deref() == Ok("0") {
+        source
+    } else {
+        axle::store::migrate::patched(&source, axle::store::migrate::POSTGRES_PATCHES)
+    };
+    // The schema is this test's own: time the migration, not a wait for the per-database
+    // lock behind other tests' migrations.
+    migrator.set_locking(false);
+    let started = std::time::Instant::now();
+    migrator
+        .run(&runner)
+        .await
+        .expect("delivery_merges migration");
+    let took = started.elapsed();
+    let merges: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_merges")
+        .fetch_one(&pool)
+        .await
+        .expect("merges");
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_merge_files")
+        .fetch_one(&pool)
+        .await
+        .expect("files");
+    let followups: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM delivery_merges WHERE followup_kind = 'fix_forward'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fix-forwards");
+    runner.close().await;
+    pool.close().await;
+    admin.close().await;
+    drop(dir);
+    if std::env::var_os("AXL_BENCH_KEEP").is_some() {
+        // For EXPLAIN by hand; drop it yourself.
+        println!("kept schema {}", schema.name());
+    } else {
+        schema.drop().await;
+    }
+    (took, merges, files, followups)
+}
+
+/// #429: a migrator never queues inside Postgres behind the migration lock. While another
+/// session holds it, `lock_postgres` logs who holds it and retries from the client (its
+/// session is never an ungranted waiter, so a killed migrator leaves nothing behind), and
+/// its session checks for a dead client every 5 s; once the lock is free it takes it.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn migration_lock_is_tried_not_queued() {
+    use axle::store::migrate::{lock_postgres, postgres_lock_id, unlock_postgres};
+    use std::sync::{Arc, Mutex};
+    let schema = common::pg_bare_schema().await;
+    let admin = schema.admin_pool().await;
+    let options = schema.options();
+    let outcome = common::catch_body({
+        let admin = admin.clone();
+        async move {
+            let database: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+            let id = postgres_lock_id(&database);
+            // Its own connection: a panic below closes it, and the lock with it.
+            let mut holder = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+                .await
+                .unwrap();
+            // Another migrator (a parallel test) may hold it for a moment: wait our turn.
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(id)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let mut waiter = admin.acquire().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *waiter)
+                .await
+                .unwrap();
+            let task = tokio::spawn({
+                let lines = lines.clone();
+                async move {
+                    let got =
+                        lock_postgres(&mut waiter, |l| lines.lock().unwrap().push(l.to_string()))
+                            .await
+                            .expect("lock");
+                    (got, waiter)
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let queued: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted")
+                    .bind(pid)
+                    .fetch_one(&admin)
+                    .await
+                    .unwrap();
+            assert_eq!(queued, 0, "the migrator never waits inside Postgres");
+            {
+                let lines = lines.lock().unwrap();
+                assert!(!lines.is_empty(), "it says it waits");
+                assert!(
+                    lines[0].starts_with(
+                        "axl: waiting for another migrator: the migration lock is held by backend "
+                    ),
+                    "{lines:?}"
+                );
+            }
+            assert!(!task.is_finished(), "it does not take a held lock");
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(id)
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            // Other tests migrate under the same per-database lock and may take it first.
+            let (got, mut waiter) = tokio::time::timeout(std::time::Duration::from_secs(120), task)
+                .await
+                .expect("takes the lock once free")
+                .unwrap();
+            assert_eq!(got, id);
+            let interval: String = sqlx::query_scalar("SHOW client_connection_check_interval")
+                .fetch_one(&mut *waiter)
+                .await
+                .unwrap();
+            assert_eq!(interval, "5s", "a dead client is noticed");
+            unlock_postgres(&mut waiter, id).await.unwrap();
+        }
+    })
+    .await;
+    admin.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// `axl migrate` (the chart's init container) migrates a database whatever scopes it holds:
+/// `open_store` refuses one with several, which would keep the pod from ever starting.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn migrating_a_database_with_several_scopes_succeeds() {
+    let (storage, _a, _b, schema) = common::pg_two_scopes_storage().await;
+    drop(storage);
+    let backend = schema.backend();
+    let outcome = common::catch_body(async move {
+        axle::store::run_migrations(&backend)
+            .await
+            .expect("migrates with two scopes");
+    })
+    .await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// Two processes opening one fresh SQLite file at once (`axl serve` migrating while
+/// `axl token create` starts) take turns on the migration lock: both succeed, and the
+/// second finds nothing pending instead of racing the first ("table already exists").
+#[tokio::test]
+async fn concurrent_sqlite_migrators_take_turns() {
+    let dir = Scratch::new();
+    let url = format!("sqlite://{}", dir.0.join("axl.db").display());
+    for round in 0..3 {
+        let path = dir.0.join(format!("axl-{round}.db"));
+        let url = format!("sqlite://{}", path.display());
+        let backend = axle::config::Backend::Sqlite(url);
+        let (a, b) = tokio::join!(
+            axle::store::run_migrations(&backend),
+            axle::store::run_migrations(&backend),
+        );
+        a.expect("first migrator");
+        b.expect("second migrator");
+    }
+    // And a lock held elsewhere makes a migrator wait, then go on.
+    let path = dir.0.join("axl.db");
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".migrate.lock");
+    let held = std::fs::File::create(&lock).expect("lock file");
+    held.lock().expect("hold the lock");
+    let migrating = tokio::spawn({
+        let url = url.clone();
+        async move { axle::store::run_migrations(&axle::config::Backend::Sqlite(url)).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!migrating.is_finished(), "waits while the lock is held");
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), migrating)
+        .await
+        .expect("goes on once the lock is free")
+        .unwrap()
+        .expect("migrates");
 }
