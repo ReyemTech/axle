@@ -1206,7 +1206,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 | `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | `shadow`: records "would merge #A, #B" and sends nothing. `on`: merges the bottom PR's cleared run (see [Auto-merge](#auto-merge)), and notes once per reason why a delivering PR waits |
-| `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
+| `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch (or an open unlinked PR's, when no linked PR has that head; the reason then names it: "base is #N (not linked to a task)"), in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
 | `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and (unless every other PR is a draft, when the one ready PR goes at the bottom without a question; drafts are never offered) asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (without a write credential, once every other PR targets the bottom PR's branch: registering the stack is then `stack_register`'s own note) (cancels it once the set breaks, including when the parent PR merges or closes; refuses a changed bottom once part of the order is carried out) |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
@@ -1299,6 +1299,28 @@ origin <branch>` or `git rebase --onto`.
 With [`delivery.register_stacks`](web-ui.md#settings) on (the default), the engine registers a
 chain of open PRs as a GitHub stack, so GitHub shows it as one. A chain is an open, non-draft
 PR whose base is the head branch of an open linked PR, and so on down to the default branch.
+When no linked PR has that head branch (or only a merged or closed one the child does not
+record as its parent, on a reused branch), the open PR whose head it is counts as the parent
+even though no task links it (a repository pass stores every open PR it reads, linked or not),
+when its head branch is in the repository itself: a fork's branch of the same name (a fork
+PR from its own `main`) is never a parent, and neither is a PR whose stored snapshot does
+not say yet (read before Axle recorded it) until it is read again.
+Its snapshot must still be current. One the newest complete repository read (one that
+succeeded and listed every open PR from the top, not cut at the page cap or resumed from
+where an earlier pass stopped) did not list has left the open list, and is no parent. One
+the newest repository read of any kind did not refresh (a repository with more open PRs
+than one pass reads, or a failed read) is read again on its own, once a pass, and taken only
+if it is still open (its stack membership then counts as not read until a repository
+pass reads the stacks again, and it is read again on the next pass until a repository read
+lists it); when that read fails (a capped budget, a limit) it is not
+taken, and the reasons say why ("#N on `branch` (not linked to a task) not taken: …").
+Other open PRs on such a parent's branch count as siblings whether a task links them or not, forks
+included
+(one that cannot be read again still counts). Siblings that include a PR no task links get
+no ordering round, since no pass would tell that PR to move: `stack_register` skips with
+"… not linked to a task, so Axle does not order them; the owner decides". The chain goes on below it, and the `stack_register`
+and `stack_retarget` reasons end with "base is #N (not linked to a task)". A sibling order under such a parent is filed
+under the child PR's task, since the parent has none.
 The engine reads which stack each PR is in once per pass and acts only on what it has read:
 
 - **Nothing of the chain is stacked:** it creates a stack, bottom to top.

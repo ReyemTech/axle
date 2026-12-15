@@ -30,6 +30,7 @@ use super::decide::{
     RuleContext, RuleId, StackMember, TaskLink, decide, no_extensions,
 };
 use super::execute::{Executor, LivePr, PrDecisions};
+use super::forge::ObserveError;
 use super::log::LogSink;
 use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
 use super::owners::{Owner, owner};
@@ -200,6 +201,21 @@ pub struct RulePass {
     /// The lifecycle policy: may hold an auto-complete back (`with_lifecycle`).
     lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
     log: LogSink,
+    /// Reads a PR no task links again before it is taken as an open stack parent or
+    /// sibling (`with_forge`); `None`: such a PR is taken only when the newest repository
+    /// read refreshed it.
+    forge: Option<Arc<dyn super::forge::Forge>>,
+    /// This pass's answers of `confirm_open`, by PR, so each PR costs one read a pass.
+    rereads: std::sync::Mutex<HashMap<PrKey, Result<PrSnapshot, String>>>,
+}
+
+/// What `RulePass::parents` found: the parents nearest first, the numbers of those no task
+/// links, and why open PRs no task links on the branch the child targets were not taken.
+#[derive(Default)]
+struct Parents {
+    prs: Vec<PrSnapshot>,
+    unlinked: Vec<i64>,
+    unread: Vec<String>,
 }
 
 /// The old poller's review marks on `pr` as in-memory engine marks: the commits Codex
@@ -422,6 +438,8 @@ impl RulePass {
             max_snapshot_age: None,
             ancestry: None,
             lifecycle: Arc::default(),
+            forge: None,
+            rereads: std::sync::Mutex::default(),
             store,
             clock,
             host,
@@ -429,6 +447,15 @@ impl RulePass {
             reviewer,
             log,
         }
+    }
+
+    /// Reads a stacked PR's open parent (or sibling) that no task links again with `forge`
+    /// when the newest repository read did not refresh it: only linked PRs are read one by
+    /// one once they leave the open list, and a repository with more open PRs than one pass
+    /// reads may never have a read that lists them all.
+    pub fn with_forge(mut self, forge: Arc<dyn super::forge::Forge>) -> Self {
+        self.forge = Some(forge);
+        self
     }
 
     /// Runs the rules in `registry` instead of the built-in ones.
@@ -546,6 +573,7 @@ impl RulePass {
                 Some(s) if s.change.state == CrState::Merged => {
                     self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p), MAX_PARENTS)
                         .await?
+                        .prs
                 }
                 _ => Vec::new(),
             };
@@ -561,7 +589,9 @@ impl RulePass {
     }
 
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
-    /// first: linked PRs of any task, at most `limit`.
+    /// first: linked PRs of any task, at most `limit`. A branch no linked PR has as its head
+    /// falls back to the open PR whose head it is, linked to no task
+    /// (`Store::open_snapshots_by_branch`), confirmed open (`confirm_open`).
     /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
     /// first (`parent_rank`); each parent's own row gives the next level's.
     async fn parents(
@@ -570,9 +600,12 @@ impl RulePass {
         snap: &PrSnapshot,
         recorded: Option<i64>,
         limit: usize,
-    ) -> StoreResult<Vec<PrSnapshot>> {
+    ) -> StoreResult<Parents> {
         let key = snap.key();
         let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut unlinked: Vec<i64> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        let mut last_read: Option<Option<time::OffsetDateTime>> = None;
         let mut branch = snap.change.target_branch.clone();
         let mut want = recorded;
         while out.len() < limit {
@@ -580,6 +613,8 @@ impl RulePass {
                 .store
                 .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
                 .await?;
+            // A PR a row links, unread yet, is not taken for an unlinked one below.
+            let linked: Vec<i64> = rows.iter().filter_map(|r| r.number).collect();
             let mut found: Option<(PrSnapshot, Option<i64>)> = None;
             for pr in rows {
                 let Some(n) = pr.number else { continue };
@@ -597,23 +632,196 @@ impl RulePass {
                     }
                 }
             }
+            // No linked parent, or only a merged or closed one the child's row does not
+            // record (a reused branch): an open PR no task links on that head is the parent.
+            let fallback = found.as_ref().is_none_or(|(f, _)| {
+                f.change.state != CrState::Open && want != Some(f.change.number)
+            });
+            if fallback {
+                // Highest number first, past any the checks turn down (a reused branch).
+                for stored in self
+                    .store
+                    .open_snapshots_by_branch(
+                        &key.forge,
+                        &key.host,
+                        &key.repo_path,
+                        &branch,
+                        BranchSide::Head,
+                    )
+                    .await?
+                {
+                    let Ok(s) = PrSnapshot::from_stored(&stored) else {
+                        continue;
+                    };
+                    let n = s.change.number;
+                    if s.change.source_branch != branch
+                        || n == snap.change.number
+                        || linked.contains(&n)
+                        || out.iter().any(|p| p.change.number == n)
+                    {
+                        continue;
+                    }
+                    if last_read.is_none() {
+                        last_read = Some(self.last_repo_read(&key).await?);
+                    }
+                    match self.confirm_open(s, last_read.flatten(), true).await? {
+                        Ok(fresh) if fresh.change.source_branch == branch => {
+                            unlinked.push(n);
+                            found = Some((fresh, None));
+                            break;
+                        }
+                        Ok(fresh) => {
+                            if out.is_empty() {
+                                unread.push(format!(
+                                    "#{n} (not linked to a task) is no longer on `{branch}` \
+                                     (now `{}`)",
+                                    fresh.change.source_branch
+                                ));
+                            }
+                        }
+                        Err(why) => {
+                            if out.is_empty() {
+                                unread.push(format!(
+                                    "#{n} on `{branch}` (not linked to a task) not taken: {why}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             let Some((parent, next)) = found else { break };
             branch = parent.change.target_branch.clone();
             want = next;
             out.push(parent);
         }
-        Ok(out)
+        Ok(Parents {
+            prs: out,
+            unlinked,
+            unread,
+        })
+    }
+
+    /// When the newest repository-level read of `key`'s repository started (any outcome),
+    /// if one is logged.
+    async fn last_repo_read(&self, key: &PrKey) -> StoreResult<Option<time::OffsetDateTime>> {
+        Ok(self
+            .store
+            .latest_engine_observations()
+            .await?
+            .into_iter()
+            .find(|o| {
+                o.key.forge == key.forge
+                    && o.key.host.eq_ignore_ascii_case(&key.host)
+                    && o.key.repo_path.eq_ignore_ascii_case(&key.repo_path)
+            })
+            .map(|o| o.started_at))
+    }
+
+    /// `s` (a stored open snapshot of a PR no task links) as it is now: as stored when the
+    /// newest repository read (started at `last_read`) refreshed it, else read again with the
+    /// forge, once a pass. `Err` says why it is not taken: no longer open, its head not in
+    /// this repository when `same_repo` (a parent: a fork's branch only shares the name), or
+    /// the read failed (a capped budget, a limit, no forge). A re-read that finds the PR
+    /// merged or closed is stored; one that finds it open is not, so the next pass reads it
+    /// again instead of taking it for a repository read's.
+    async fn confirm_open(
+        &self,
+        s: PrSnapshot,
+        last_read: Option<time::OffsetDateTime>,
+        same_repo: bool,
+    ) -> StoreResult<Result<PrSnapshot, String>> {
+        let here = |p: &PrSnapshot| !same_repo || p.change.cross_repository == Some(false);
+        if !here(&s) {
+            return Ok(Err(
+                "its head is not known to be in this repository".to_string()
+            ));
+        }
+        if last_read.is_some_and(|start| s.taken_at >= start) {
+            return Ok(Ok(s));
+        }
+        let key = s.key();
+        let cached = self.rereads.lock().unwrap().get(&key).cloned();
+        let answer = match cached {
+            Some(done) => done,
+            None => {
+                let answer = match &self.forge {
+                    None => Err("not re-read (no forge read here)".to_string()),
+                    Some(forge) => match forge.observe_one(&s.repo, s.change.number, None).await {
+                        Ok(Some(mut fresh)) => {
+                            // A single read has no stack view, and the stored one may be out
+                            // of date: membership stays unknown until a repository pass reads
+                            // the stacks.
+                            fresh.stack = None;
+                            if fresh.change.state == CrState::Open {
+                                Ok(fresh)
+                            } else {
+                                self.store_reread(&fresh).await;
+                                Err(format!("re-read, it is {}", fresh.change.state.as_str()))
+                            }
+                        }
+                        Ok(None) => Err("re-read, the forge shows no such PR".to_string()),
+                        Err(e @ ObserveError::BudgetCapped { .. }) => {
+                            Err(format!("not re-read: {e}"))
+                        }
+                        Err(e) => Err(format!("not re-read: {}", e.class())),
+                    },
+                };
+                self.rereads.lock().unwrap().insert(key, answer.clone());
+                answer
+            }
+        };
+        Ok(match answer {
+            Ok(fresh) if !here(&fresh) => {
+                Err("re-read, its head is not in this repository".to_string())
+            }
+            other => other,
+        })
+    }
+
+    /// Stores a merged or closed PR read again by `confirm_open` as the observer would (its
+    /// merge recorded first), so later passes no longer list it as open. A failure is
+    /// logged: the answer still holds.
+    async fn store_reread(&self, s: &PrSnapshot) {
+        let key = s.key();
+        let json = s.to_json();
+        let write = async {
+            super::merges::record(&*self.store, s).await?;
+            self.store
+                .upsert_pr_snapshot(&crate::store::SnapshotWrite {
+                    key: &key,
+                    head_sha: &s.change.head_sha,
+                    base_sha: &s.change.base_sha,
+                    state: s.change.state.as_str(),
+                    draft: s.change.draft,
+                    ci: s.checks.rollup.as_str(),
+                    merge_state: s.change.merge_state.as_str(),
+                    patch_hash: s.change.patch_hash.as_deref(),
+                    snapshot: &json,
+                    credential: &s.observed_with,
+                    taken_at: s.taken_at,
+                })
+                .await
+        };
+        if let Err(e) = write.await {
+            (self.log)(format!(
+                "engine: rule pass: storing re-read PR #{}: {e}",
+                s.change.number
+            ));
+        }
     }
 
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
     /// `snap`'s or one of `parents'`, when that is not the default branch: siblings on a
-    /// branch of the chain `stack_register` would register.
+    /// branch of the chain `stack_register` would register. On the head branch of a parent
+    /// no task links (`unlinked`), open PRs no task links count too
+    /// (`Store::open_snapshots_by_branch`); the second list holds their numbers.
     async fn siblings(
         &self,
         repo: &RepoRef,
         snap: &PrSnapshot,
         parents: &[PrSnapshot],
-    ) -> StoreResult<Vec<PrSnapshot>> {
+        unlinked: &[i64],
+    ) -> StoreResult<(Vec<PrSnapshot>, Vec<i64>)> {
         let key = snap.key();
         let chain: Vec<i64> = std::iter::once(snap.change.number)
             .chain(parents.iter().map(|p| p.change.number))
@@ -628,6 +836,8 @@ impl RulePass {
             }
         }
         let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut unlinked_out: Vec<i64> = Vec::new();
+        let mut last_read: Option<Option<time::OffsetDateTime>> = None;
         for branch in branches {
             for pr in self
                 .store
@@ -645,8 +855,55 @@ impl RulePass {
                     out.push(s);
                 }
             }
+            // The other children of a parent no task links need not be linked either.
+            let under_unlinked = parents
+                .iter()
+                .any(|p| p.change.source_branch == branch && unlinked.contains(&p.change.number));
+            if !under_unlinked {
+                continue;
+            }
+            for stored in self
+                .store
+                .open_snapshots_by_branch(
+                    &key.forge,
+                    &key.host,
+                    &key.repo_path,
+                    branch,
+                    BranchSide::Base,
+                )
+                .await?
+            {
+                let Ok(s) = PrSnapshot::from_stored(&stored) else {
+                    continue;
+                };
+                let n = s.change.number;
+                if chain.contains(&n)
+                    || out.iter().any(|p| p.change.number == n)
+                    || s.change.target_branch != branch
+                {
+                    continue;
+                }
+                if last_read.is_none() {
+                    last_read = Some(self.last_repo_read(&key).await?);
+                }
+                // One that cannot be read again still counts: an unknown sibling holds the
+                // stack back rather than letting a linear stack hide it.
+                let kept = match self
+                    .confirm_open(s.clone(), last_read.flatten(), false)
+                    .await?
+                {
+                    Ok(fresh) if fresh.change.target_branch == branch => Some(fresh),
+                    Ok(_) => None,
+                    Err(why) if why.starts_with("not re-read") => Some(s),
+                    Err(_) => None,
+                };
+                if let Some(k) = kept {
+                    unlinked_out.push(k.change.number);
+                    out.push(k);
+                }
+            }
         }
-        Ok(out)
+        Ok((out, unlinked_out))
     }
 
     /// Stored snapshots of the other members of the forge stack `snap` is in, by its stack
@@ -743,6 +1000,7 @@ impl RulePass {
         snap: &PrSnapshot,
         parents: &[PrSnapshot],
         siblings: &[PrSnapshot],
+        unlinked_siblings: &[i64],
         settings: &crate::settings::Effective,
     ) -> StoreResult<StackOrderContext> {
         let mut out = StackOrderContext {
@@ -790,7 +1048,11 @@ impl RulePass {
                 .filter(|x| x.change.target_branch == snap.change.target_branch)
                 .map(|x| x.change.number)
                 .collect();
-            if !prs.is_empty() {
+            // No round with a PR no task links: no pass runs for it, so it could never be
+            // told to move and the round would never close. `stack_register` leaves that set
+            // to the owner.
+            let unlinked_member = prs.iter().any(|n| unlinked_siblings.contains(n));
+            if !prs.is_empty() && !unlinked_member {
                 prs.push(number);
                 prs.sort_unstable();
                 prs.dedup();
@@ -1254,6 +1516,7 @@ impl RulePass {
 
     async fn pass(&self, act: bool) -> PassReport {
         let mut report = PassReport::default();
+        self.rereads.lock().unwrap().clear();
         let mut in_flight = match self.store.delivery_in_flight().await {
             Ok(rows) => rows,
             Err(e) => {
@@ -1631,7 +1894,11 @@ impl RulePass {
             .find(|e| completes_into_delivering(e))
             .map(|e| e.at);
         let stack = self.stack(f, &key, now).await?;
-        let parents = self
+        let Parents {
+            prs: parents,
+            unlinked: unlinked_parents,
+            unread: unread_bases,
+        } = self
             .parents(
                 &repo,
                 &snap,
@@ -1639,10 +1906,19 @@ impl RulePass {
                 MAX_STACK_PARENTS,
             )
             .await?;
-        let siblings = self.siblings(&repo, &snap, &parents).await?;
+        let (siblings, unlinked_siblings) = self
+            .siblings(&repo, &snap, &parents, &unlinked_parents)
+            .await?;
         let stack_members = self.stack_members(&snap).await?;
         let stack_order = self
-            .stack_order(&repo, &snap, &parents, &siblings, &settings)
+            .stack_order(
+                &repo,
+                &snap,
+                &parents,
+                &siblings,
+                &unlinked_siblings,
+                &settings,
+            )
             .await?;
         let credential = self.write_key(&repo).await;
         if !terminal || snap.change.state != CrState::Merged {
@@ -1687,7 +1963,10 @@ impl RulePass {
             register_stacks: settings.register_stacks(),
             stack: &stack,
             parents: &parents,
+            unlinked_parents: &unlinked_parents,
+            unread_bases: &unread_bases,
             siblings: &siblings,
+            unlinked_siblings: &unlinked_siblings,
             stack_members: &stack_members,
             delivery: &delivery,
             extensions: &self.extensions,

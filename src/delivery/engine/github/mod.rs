@@ -634,8 +634,11 @@ impl Forge for GithubForge {
     /// Reads up to `MAX_PAGES` pages of open PRs, newest first. A pass that stops at the cap
     /// is `truncated` and keeps its end cursor, so the next pass of the repository goes on
     /// from there; a pass that reaches the last page clears it, so the next one starts at
-    /// the top. Over a few passes every open PR is read. A kept cursor GitHub rejects is
-    /// dropped and the pass starts at the top.
+    /// the top. Over a few passes every open PR is read. A pass that went on from a kept
+    /// cursor is `truncated` too, even when it reaches the last page: it did not list the
+    /// PRs before the cursor, so it is no proof that a PR it did not list has left the open
+    /// list (`Store::open_snapshots_by_branch`). A kept cursor GitHub rejects is dropped and
+    /// the pass starts at the top.
     ///
     /// A pass that fails part-way (a limit, the budget, a failed page) returns the PRs it
     /// finished with the error in `stopped`, and keeps the cursor past the last page it
@@ -653,6 +656,8 @@ impl Forge for GithubForge {
         let mut done = cursor.clone();
         let mut snapshots = Vec::new();
         let mut truncated = false;
+        // Whether the pass went on from a kept cursor GitHub accepted.
+        let mut resumed = cursor.is_some();
         let pass: Result<(), ObserveError> = async {
             let mut from_kept = cursor.is_some();
             let mut page = 1;
@@ -673,6 +678,7 @@ impl Forge for GithubForge {
                     // A stale kept cursor: start this pass at the top instead.
                     Err(ObserveError::Query { .. }) if from_kept => {
                         from_kept = false;
+                        resumed = false;
                         cursor = None;
                         done = None;
                         continue;
@@ -720,7 +726,7 @@ impl Forge for GithubForge {
         match pass {
             Ok(()) => Ok(RepoObservation {
                 snapshots,
-                truncated,
+                truncated: truncated || resumed,
                 stopped: None,
             }),
             Err(e) if snapshots.is_empty() => Err(e),

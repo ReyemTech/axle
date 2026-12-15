@@ -11,8 +11,13 @@ use axle::clock::TestClock;
 use axle::delivery::engine::compare::SHADOW_WINDOW;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
+use axle::delivery::engine::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation,
+};
 use axle::delivery::engine::log::LogSink;
-use axle::delivery::engine::model::{Access, Person, PrSnapshot, Review, Verdict};
+use axle::delivery::engine::model::{
+    Access, CrState, ForgeKind, ForgeRepo, Person, PrSnapshot, Review, Verdict,
+};
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
@@ -287,7 +292,8 @@ fn snapshot(rollup: &str) -> PrSnapshot {
         "change": {
             "number": 9, "state": "open", "draft": false, "title": "t",
             "author": {"login": "octo", "bot": false},
-            "source_branch": "feat", "target_branch": "main", "default_branch": "main",
+            "source_branch": "feat", "cross_repository": false, "target_branch": "main",
+            "default_branch": "main",
             "head_sha": "aaaaaaaa1", "base_sha": "base", "mergeable": true,
             "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
             "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
@@ -1359,6 +1365,537 @@ async fn register_rows(store: &Arc<dyn Store>, number: i64) -> Vec<axle::store::
         .filter(|r| r.key.number == number)
         .collect()
 }
+
+/// The engine snapshot of an open PR `number` (`source` into `target`) linked to no task,
+/// its stack view read and showing no stack, taken at T0 by a complete repository read
+/// that started a minute before (logged here too).
+async fn unlinked_pr(store: &Arc<dyn Store>, number: i64, source: &str, target: &str) {
+    repo_read(store, T0 - Duration::minutes(1), true, false).await;
+    let mut s = snapshot("passing");
+    s.change.number = number;
+    s.change.source_branch = source.into();
+    s.change.target_branch = target.into();
+    s.change.head_sha = format!("{number:0>9}");
+    s.checks.items.clear();
+    s.stack = Some(axle::delivery::engine::model::StackView {
+        read_at: s.taken_at,
+        since: None,
+        membership: None,
+    });
+    store_snapshot(store, &s).await;
+}
+
+/// The reasons rule `rule` recorded for PR `number`.
+async fn reasons(store: &Arc<dyn Store>, rule: &str, number: i64) -> Vec<String> {
+    store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some(rule.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.key.number == number)
+        .map(|r| r.reason)
+        .collect()
+}
+
+// PR #9 (feat/c) targets feat/b, the head of open PR #2 that no task links: the pass finds
+// #2 by its head branch, and the stack rules name it as an unlinked base.
+store_matrix!(pass_stacks_on_an_unlinked_open_base, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    unlinked_pr(&store, 2, "feat/b", "main").await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let rows = register_rows(&store, 9).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // No write credential in the pass: the create is the `gh stack` command note.
+    assert_eq!(
+        rows[0].action_kind.as_deref(),
+        Some("note_stack_command"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows[0].reason,
+        "register PRs #2, #9 as a stack on `main`; no write credential: tell the owner the gh \
+         stack commands; base is #2 (not linked to a task)"
+    );
+    assert_eq!(
+        reasons(&store, "stack_retarget", 9).await,
+        vec![
+            "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                .to_string()
+        ]
+    );
+});
+
+/// A repository-level observation of acme/web starting at `at`.
+async fn repo_read(store: &Arc<dyn Store>, at: OffsetDateTime, ok: bool, truncated: bool) {
+    let k = PrKey { number: 0, ..key() };
+    store
+        .record_engine_observation(&axle::store::NewEngineObservation {
+            id: uuid::Uuid::now_v7(),
+            key: &k,
+            reason: axle::store::WorkReason::Reconcile,
+            attempt: 0,
+            started_at: at,
+            finished_at: at,
+            duration_ms: 1,
+            outcome: if ok {
+                axle::store::ObserveOutcome::Ok
+            } else {
+                axle::store::ObserveOutcome::Failed
+            },
+            error_class: (!ok).then_some("forge"),
+            error: (!ok).then_some("boom"),
+            prs_read: 1,
+            written: 1,
+            truncated,
+        })
+        .await
+        .unwrap();
+}
+
+/// A forge that answers `observe_one` from a script and counts the reads; `observe_repo` is
+/// never called by a rule pass.
+struct Rereads {
+    answers:
+        std::sync::Mutex<std::collections::HashMap<i64, Result<Option<PrSnapshot>, ObserveError>>>,
+    calls: std::sync::Mutex<Vec<i64>>,
+}
+
+impl Rereads {
+    fn new(answers: Vec<(i64, Result<Option<PrSnapshot>, ObserveError>)>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: std::sync::Mutex::new(answers.into_iter().collect()),
+            calls: std::sync::Mutex::default(),
+        })
+    }
+
+    fn calls(&self) -> Vec<i64> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Forge for Rereads {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        _: &ForgeRepo,
+        _: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        unreachable!("a rule pass reads one PR at a time")
+    }
+    async fn observe_one(
+        &self,
+        _: &ForgeRepo,
+        number: i64,
+        _: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        self.calls.lock().unwrap().push(number);
+        self.answers
+            .lock()
+            .unwrap()
+            .get(&number)
+            .cloned()
+            .unwrap_or(Ok(None))
+    }
+}
+
+/// Unlinked PR #2 (feat/b into main) as a re-read shows it: `state`, read at `at`, with no
+/// stack view (a single read has none).
+fn reread(state: CrState, at: OffsetDateTime) -> PrSnapshot {
+    let mut s = snapshot("passing");
+    s.change.number = 2;
+    s.change.source_branch = "feat/b".into();
+    s.change.state = state;
+    s.change.head_sha = format!("{:0>9}", 2);
+    s.checks.items.clear();
+    s.taken_at = at;
+    s
+}
+
+/// The stack rules' reasons for PR #9 (feat/c into feat/b, the head of unlinked PR #2 stored
+/// open at T0), after the repository reads `reads` (`(ok, truncated)`, a minute apart from
+/// T0 + 1 min), with `forge` re-reading #2 (`None`: no forge).
+async fn after_reads(
+    store: &Arc<dyn Store>,
+    reads: &[(bool, bool)],
+    forge: Option<Arc<Rereads>>,
+) -> Vec<String> {
+    let clock = Arc::new(TestClock::new(T0 + Duration::minutes(10)));
+    let (task, _owner, _tasks, delivery) = linked_with(store, &clock).await;
+    unlinked_pr(store, 2, "feat/b", "main").await;
+    stacked_pr(store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    for (i, (ok, truncated)) in (1..).zip(reads) {
+        repo_read(store, T0 + Duration::minutes(i), *ok, *truncated).await;
+    }
+    let mut p = pass(store, &clock);
+    if let Some(f) = forge {
+        p = p.with_forge(f);
+    }
+    p.run().await;
+    [
+        reasons(store, "stack_register", 9).await,
+        reasons(store, "stack_retarget", 9).await,
+    ]
+    .concat()
+}
+
+fn names_base(reasons: &[String]) -> bool {
+    reasons
+        .iter()
+        .any(|r| r.contains("base is #2 (not linked to a task)"))
+}
+
+// The unlinked base's open snapshot is older than the newest complete repository read: it
+// left the open list (merged or closed unseen), so it is no parent, and it is not read.
+store_matrix!(
+    pass_drops_an_unlinked_base_the_last_read_missed,
+    |store: Arc<dyn Store>| async move {
+        let forge = Rereads::new(vec![]);
+        let r = after_reads(&store, &[(true, false)], Some(forge.clone())).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(forge.calls().is_empty());
+    }
+);
+
+// A failed newest read did not refresh the base: it is read again, once for the pass, and
+// taken when it is still open. An open answer is not stored, so the next pass reads it
+// again rather than taking it for a repository read's.
+store_matrix!(
+    pass_rereads_an_unlinked_base_after_a_failed_read,
+    |store: Arc<dyn Store>| async move {
+        let forge = Rereads::new(vec![(
+            2,
+            Ok(Some(reread(CrState::Open, T0 + Duration::minutes(10)))),
+        )]);
+        let r = after_reads(&store, &[(false, false)], Some(forge.clone())).await;
+        assert!(names_base(&r), "{r:?}");
+        assert_eq!(forge.calls(), vec![2]);
+        // The re-read has no stack view: the stack is not registered on an old one.
+        assert!(
+            r.iter().any(|x| x
+                == "stack membership of PR #2 not read yet; base is #2 (not linked to a task)"),
+            "{r:?}"
+        );
+        let stored = store
+            .pr_snapshot(&PrKey { number: 2, ..key() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.taken_at, T0);
+        let clock = Arc::new(TestClock::new(T0 + Duration::minutes(20)));
+        pass(&store, &clock).with_forge(forge.clone()).run().await;
+        assert_eq!(forge.calls(), vec![2, 2], "read again on the next pass");
+    }
+);
+
+// A repository with more open PRs than one pass reads: every read is truncated (the top
+// pass hits the page cap, the next goes on from its cursor), so none proves the base left
+// the open list. Re-read, the base shows closed and is not taken; the reasons say why.
+store_matrix!(
+    pass_does_not_take_a_closed_unlinked_base_in_a_large_repo,
+    |store: Arc<dyn Store>| async move {
+        // 120 other open PRs, none on feat/b.
+        for n in 100..220 {
+            unlinked_pr(&store, n, &format!("feat/x{n}"), "main").await;
+        }
+        let forge = Rereads::new(vec![(
+            2,
+            Ok(Some(reread(CrState::Closed, T0 + Duration::minutes(10)))),
+        )]);
+        let r = after_reads(
+            &store,
+            &[(true, true), (true, true), (true, true)],
+            Some(forge.clone()),
+        )
+        .await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter().any(|x| x.contains(
+                "#2 on `feat/b` (not linked to a task) not taken: re-read, it is closed"
+            )),
+            "{r:?}"
+        );
+        assert_eq!(forge.calls(), vec![2], "one read for the pass");
+    }
+);
+
+// Re-read, the base turns out to come from a fork (its head branch only shares the name):
+// it is not taken.
+store_matrix!(
+    pass_drops_an_unlinked_base_a_reread_shows_from_a_fork,
+    |store: Arc<dyn Store>| async move {
+        let mut fork = reread(CrState::Open, T0 + Duration::minutes(10));
+        fork.change.cross_repository = Some(true);
+        let forge = Rereads::new(vec![(2, Ok(Some(fork)))]);
+        let r = after_reads(&store, &[(true, true)], Some(forge)).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter()
+                .any(|x| x.contains("not taken: re-read, its head is not in this repository")),
+            "{r:?}"
+        );
+    }
+);
+
+// Without a forge to read it again, a base the newest read did not refresh is not taken.
+store_matrix!(pass_skips_an_unlinked_base_without_a_forge, |store: Arc<
+    dyn Store,
+>| async move {
+    let r = after_reads(&store, &[(true, true)], None).await;
+    assert!(!names_base(&r), "{r:?}");
+    assert!(
+        r.iter()
+            .any(|x| x.contains("not re-read (no forge read here)")),
+        "{r:?}"
+    );
+});
+
+// A re-read refused for a capped budget is no proof either way: the base is not taken, and
+// the reasons name the cap.
+store_matrix!(
+    pass_skips_an_unlinked_base_it_cannot_reread,
+    |store: Arc<dyn Store>| async move {
+        let forge = Rereads::new(vec![(
+            2,
+            Err(ObserveError::BudgetCapped {
+                until: T0 + Duration::hours(1),
+            }),
+        )]);
+        let r = after_reads(&store, &[(true, true)], Some(forge)).await;
+        assert!(!names_base(&r), "{r:?}");
+        assert!(
+            r.iter()
+                .any(|x| x.contains("not re-read: request budget capped until")),
+            "{r:?}"
+        );
+    }
+);
+
+// Two unlinked PRs on the base branch: the higher one left the open list unseen, the lower
+// one is open and was refreshed. The lower one is the parent.
+store_matrix!(
+    pass_finds_the_open_unlinked_base_past_a_stale_one,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        unlinked_pr(&store, 4, "feat/b", "main").await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        repo_read(&store, T0 + Duration::minutes(1), true, false).await;
+        let mut fresh = snapshot("passing");
+        fresh.change.number = 2;
+        fresh.change.source_branch = "feat/b".into();
+        fresh.change.head_sha = format!("{:0>9}", 2);
+        fresh.checks.items.clear();
+        fresh.stack = Some(axle::delivery::engine::model::StackView {
+            read_at: T0 + Duration::minutes(2),
+            since: None,
+            membership: None,
+        });
+        fresh.taken_at = T0 + Duration::minutes(2);
+        store_snapshot(&store, &fresh).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_retarget", 9).await,
+            vec![
+                "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
+        );
+    }
+);
+
+// The linked PR on the base branch merged and the branch was reused by an open PR no task
+// links: the open one is the parent.
+store_matrix!(
+    pass_prefers_an_open_unlinked_base_over_a_merged_linked_one,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        let other = other_task(&tasks, &owner).await;
+        stacked_pr(&store, &delivery, other, 1, "feat/b", "main", None).await;
+        let mut merged = snapshot("passing");
+        merged.change.number = 1;
+        merged.change.source_branch = "feat/b".into();
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.taken_at = T0 + Duration::seconds(1);
+        store_snapshot(&store, &merged).await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_retarget", 9).await,
+            vec![
+                "parent PR #2 is open; nothing to retarget yet; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
+        );
+    }
+);
+
+// The unlinked base #2 (feat/b) has another open child no task links (#4): the two are
+// siblings a linear stack cannot hold, so #9 is not registered on #2.
+store_matrix!(
+    pass_sees_unlinked_siblings_under_an_unlinked_base,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        unlinked_pr(&store, 2, "feat/b", "main").await;
+        unlinked_pr(&store, 4, "feat/d", "feat/b").await;
+        stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+        pass(&store, &clock).run().await;
+        assert_eq!(
+            reasons(&store, "stack_register", 9).await,
+            vec![
+                "siblings #4, #9 on feat/b: #4 is not linked to a task, so Axle does not order \
+             them; the owner decides; base is #2 (not linked to a task)"
+                    .to_string()
+            ]
+        );
+        // No ordering round: no pass would ever tell #4 to move.
+        let asks: Vec<_> = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("stack_order".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action_kind.is_some())
+            .collect();
+        assert!(asks.is_empty(), "{asks:?}");
+    }
+);
+
+/// The stack rules' reasons for PR #9 (feat/c into `base`), with open unlinked PR #2
+/// whose head is `base` and whose `cross_repository` is `cross`.
+async fn on_head_of(store: &Arc<dyn Store>, base: &str, cross: Option<bool>) -> Vec<String> {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(store, &clock).await;
+    unlinked_pr(store, 2, base, "main").await;
+    let mut s = store
+        .pr_snapshot(&PrKey { number: 2, ..key() })
+        .await
+        .unwrap()
+        .map(|s| PrSnapshot::from_stored(&s).unwrap())
+        .unwrap();
+    s.change.cross_repository = cross;
+    store_snapshot(store, &s).await;
+    stacked_pr(store, &delivery, task, 9, "feat/c", base, None).await;
+    pass(store, &clock).run().await;
+    [
+        reasons(store, "stack_register", 9).await,
+        reasons(store, "stack_retarget", 9).await,
+    ]
+    .concat()
+}
+
+// An open fork PR whose head branch is named `main` (into upstream `main`): a PR targeting
+// `main` is not stacked on it. Nor on one whose snapshot does not say where its head is
+// (read before the field existed).
+store_matrix!(
+    pass_never_stacks_on_a_fork_head_of_the_same_name,
+    |store: Arc<dyn Store>| async move {
+        let r = on_head_of(&store, "main", Some(true)).await;
+        assert!(
+            r.iter().all(|x| !x.contains("not linked to a task")),
+            "{r:?}"
+        );
+    }
+);
+
+store_matrix!(
+    pass_skips_an_unlinked_base_of_unknown_origin,
+    |store: Arc<dyn Store>| async move {
+        let r = on_head_of(&store, "feat/b", None).await;
+        assert!(r.iter().all(|x| !x.contains("base is #2")), "{r:?}");
+    }
+);
+
+// The same PR with its head in the repository itself is the parent.
+store_matrix!(pass_stacks_on_a_same_repo_unlinked_head, |store: Arc<
+    dyn Store,
+>| async move {
+    let r = on_head_of(&store, "feat/b", Some(false)).await;
+    assert!(
+        r.iter()
+            .any(|x| x.contains("base is #2 (not linked to a task)")),
+        "{r:?}"
+    );
+});
+
+// A fork PR targeting the unlinked base's branch is a sibling all the same: its head is
+// elsewhere, its base is here.
+store_matrix!(pass_counts_a_fork_child_as_a_sibling, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    unlinked_pr(&store, 2, "feat/b", "main").await;
+    unlinked_pr(&store, 4, "main", "feat/b").await;
+    let mut fork = store
+        .pr_snapshot(&PrKey { number: 4, ..key() })
+        .await
+        .unwrap()
+        .map(|s| PrSnapshot::from_stored(&s).unwrap())
+        .unwrap();
+    fork.change.cross_repository = Some(true);
+    store_snapshot(&store, &fork).await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let r = reasons(&store, "stack_register", 9).await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(
+        r[0].starts_with("siblings #4, #9 on feat/b: #4 is not linked to a task"),
+        "{r:?}"
+    );
+});
+
+// A closed PR on the base branch is no fallback parent, and a linked PR there is never
+// named as unlinked.
+store_matrix!(pass_ignores_a_closed_unlinked_base, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+    let mut closed = snapshot("passing");
+    closed.change.number = 2;
+    closed.change.source_branch = "feat/b".into();
+    closed.change.state = axle::delivery::engine::model::CrState::Closed;
+    store_snapshot(&store, &closed).await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let all: Vec<String> = [
+        reasons(&store, "stack_register", 9).await,
+        reasons(&store, "stack_retarget", 9).await,
+    ]
+    .concat();
+    assert!(!all.is_empty());
+    assert!(
+        all.iter().all(|r| !r.contains("not linked to a task")),
+        "{all:?}"
+    );
+});
 
 // A→main, B→A, D→A (another task's PRs), C→B (PR #9): the pass hands the rule B's sibling D,
 // so C does not register [A, B, C].

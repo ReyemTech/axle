@@ -32,7 +32,7 @@ macro_rules! fragment {
     () => {
         concat!(
     "fragment Cr on PullRequest { id number title body state isDraft url createdAt updatedAt ",
-    "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
+    "author { __typename login } headRefName headRefOid isCrossRepository baseRefName baseRefOid ",
     "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
     "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
     "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { nodes { user { login } email } } } } } ",
@@ -348,6 +348,9 @@ pub(crate) struct GqlPr {
     pub head_ref_name: String,
     #[serde(default)]
     pub head_ref_oid: String,
+    /// Whether the head branch is in another repository (a fork).
+    #[serde(default)]
+    pub is_cross_repository: Option<bool>,
     #[serde(default)]
     pub base_ref_name: String,
     #[serde(default)]

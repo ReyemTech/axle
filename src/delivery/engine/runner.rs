@@ -121,7 +121,9 @@ impl Engine {
         .with_live(performer)
         .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile))
         // Compare reads (the read credential) for `stack_order`'s rebase proof.
-        .with_ancestry(writer);
+        .with_ancestry(writer)
+        // Re-reads an unlinked stack parent the newest repository read did not refresh.
+        .with_forge(forge.clone());
         let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
             .with_forge(forge.clone())
             .with_handle(handle.clone())

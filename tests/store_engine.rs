@@ -7,6 +7,7 @@ mod common;
 
 use std::sync::Arc;
 
+use axle::store::BranchSide;
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_PRUNE_BATCH, EngineActionFilter,
     EngineActionWrite, EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey,
@@ -341,6 +342,217 @@ store_matrix!(
             .unwrap();
         let numbers: Vec<i64> = got.iter().map(|s| s.key.number).collect();
         assert_eq!(numbers, vec![3, 7]);
+    }
+);
+
+/// A snapshot JSON whose change has head branch `source`.
+fn head_json(source: &str) -> serde_json::Value {
+    serde_json::json!({ "change": {
+        "source_branch": source, "cross_repository": false, "target_branch": "main"
+    } })
+}
+
+store_matrix!(
+    open_snapshots_by_branch_finds_the_open_prs_on_a_branch,
+    |store: Arc<dyn Store>| async move {
+        let (b, c, other) = (
+            head_json("feat/b"),
+            head_json("feat/c"),
+            head_json("feat/b"),
+        );
+        // #3 and #7 have head feat/b, #5 feat/c; #4 on feat/b is closed; #9 on feat/b is
+        // in another repo.
+        store
+            .upsert_pr_snapshot(&write(&key(3), "x", &b, T0))
+            .await
+            .unwrap();
+        store
+            .upsert_pr_snapshot(&write(&key(7), "x", &b, T0))
+            .await
+            .unwrap();
+        store
+            .upsert_pr_snapshot(&write(&key(5), "x", &c, T0))
+            .await
+            .unwrap();
+        let k4 = key(4);
+        let mut closed = write(&k4, "x", &b, T0);
+        closed.state = "closed";
+        store.upsert_pr_snapshot(&closed).await.unwrap();
+        let elsewhere = PrKey {
+            repo_path: "reyemtech/other".into(),
+            ..key(9)
+        };
+        store
+            .upsert_pr_snapshot(&write(&elsewhere, "x", &other, T0))
+            .await
+            .unwrap();
+
+        let by = |branch: &'static str, repo: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .open_snapshots_by_branch(
+                        "github",
+                        "github.com",
+                        repo,
+                        branch,
+                        BranchSide::Head,
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.key.number)
+                    .collect::<Vec<_>>()
+            }
+        };
+        // Several open PRs on one head: highest number first.
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![7, 3]);
+        assert_eq!(by("feat/c", "reyemtech/axle").await, vec![5]);
+        assert_eq!(by("feat/b", "reyemtech/other").await, vec![9]);
+        assert!(by("feat/x", "reyemtech/axle").await.is_empty());
+        // Another forge or host is another repo.
+        assert!(
+            store
+                .open_snapshots_by_branch(
+                    "gitlab",
+                    "github.com",
+                    "reyemtech/axle",
+                    "feat/b",
+                    BranchSide::Head,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The row comes back whole.
+        let got = store
+            .open_snapshots_by_branch(
+                "github",
+                "github.com",
+                "reyemtech/axle",
+                "feat/c",
+                BranchSide::Head,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].key, key(5));
+        assert_eq!(got[0].snapshot, c);
+        assert_eq!(got[0].state, "open");
+        // By base: every open PR targeting main here, whatever its head.
+        let base = |branch: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .open_snapshots_by_branch(
+                        "github",
+                        "github.com",
+                        "reyemtech/axle",
+                        branch,
+                        BranchSide::Base,
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.key.number)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(base("main").await, vec![7, 5, 3]);
+        assert!(base("feat/b").await.is_empty());
+
+        // A complete repo read that started after T0 refreshed #3 only (taken the moment it
+        // started): #7 left the open list. A PR-level read, or another repo's, proves
+        // nothing.
+        let repo = key(0);
+        let k3 = key(3);
+        store
+            .upsert_pr_snapshot(&write(&k3, "x", &b, T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        fn read(k: &PrKey, at: OffsetDateTime) -> NewEngineObservation<'_> {
+            NewEngineObservation {
+                started_at: at,
+                ..obs(k, at + Duration::seconds(2), None)
+            }
+        }
+        store
+            .record_engine_observation(&read(&key(7), T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        store
+            .record_engine_observation(&read(&elsewhere_repo(), T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![7, 3]);
+        store
+            .record_engine_observation(&read(&repo, T0 + Duration::seconds(30)))
+            .await
+            .unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![3]);
+        // A later failed or truncated read does not bring #7 back.
+        let failed = NewEngineObservation {
+            started_at: T0 + Duration::minutes(2),
+            ..obs(&repo, T0 + Duration::minutes(3), Some("forge"))
+        };
+        store.record_engine_observation(&failed).await.unwrap();
+        let truncated = NewEngineObservation {
+            truncated: true,
+            ..read(&repo, T0 + Duration::minutes(4))
+        };
+        store.record_engine_observation(&truncated).await.unwrap();
+        assert_eq!(by("feat/b", "reyemtech/axle").await, vec![3]);
+        // The other repo's own complete read missed its #9 as well.
+        assert!(by("feat/b", "reyemtech/other").await.is_empty());
+
+        // Once #3 merges, nothing open is left on feat/b in the repo.
+        let mut merged = write(&k3, "x", &b, T0 + Duration::minutes(5));
+        merged.state = "merged";
+        store.upsert_pr_snapshot(&merged).await.unwrap();
+        assert!(by("feat/b", "reyemtech/axle").await.is_empty());
+    }
+);
+
+/// Repo-level key of reyemtech/other.
+fn elsewhere_repo() -> PrKey {
+    PrKey {
+        repo_path: "reyemtech/other".into(),
+        ..key(0)
+    }
+}
+
+// By head, a fork's head branch of the same name, or a snapshot that does not say where
+// its head is, is never listed; the same-repository PR is. By base, all three are.
+store_matrix!(
+    open_snapshots_by_branch_lists_same_repo_heads_only,
+    |store: Arc<dyn Store>| async move {
+        let fork = serde_json::json!({ "change": {
+            "source_branch": "main", "cross_repository": true, "target_branch": "main"
+        } });
+        let unknown = serde_json::json!({ "change": {
+            "source_branch": "main", "target_branch": "main"
+        } });
+        let ours = head_json("main");
+        let (k1, k2, k3) = (key(1), key(2), key(3));
+        for (k, json) in [(&k1, &fork), (&k2, &unknown), (&k3, &ours)] {
+            store
+                .upsert_pr_snapshot(&write(k, "x", json, T0))
+                .await
+                .unwrap();
+        }
+        for (side, want) in [
+            (BranchSide::Head, vec![3]),
+            (BranchSide::Base, vec![3, 2, 1]),
+        ] {
+            let got: Vec<i64> = store
+                .open_snapshots_by_branch("github", "github.com", "reyemtech/axle", "main", side)
+                .await
+                .unwrap()
+                .iter()
+                .map(|s| s.key.number)
+                .collect();
+            assert_eq!(got, want, "{side:?}");
+        }
     }
 );
 

@@ -589,7 +589,8 @@ async fn observe_repo_rotates_past_the_page_cap() {
 
     stub.clear();
     let second = f.observe_repo(&repo, &known).await.unwrap();
-    assert!(!second.truncated, "the pass reached the last page");
+    // It reached the last page, but from the kept cursor: it did not list #1-#100.
+    assert!(second.truncated, "the pass went on from a kept cursor");
     assert_eq!(numbers(&second), (101..=120).collect::<Vec<_>>());
     let bodies = post_bodies(&stub);
     assert_eq!(bodies.len(), 1);
@@ -659,6 +660,7 @@ async fn observe_repo_keeps_finished_pages_when_a_page_fails() {
     let second = f.observe_repo(&repo, &known).await.unwrap();
     assert_eq!(numbers(&second), (41..=120).collect::<Vec<_>>());
     assert_eq!(second.stopped, None);
+    assert!(second.truncated, "it did not list #1-#40");
     assert!(post_bodies(&stub)[0].contains("\"after\":\"c2\""));
 }
 

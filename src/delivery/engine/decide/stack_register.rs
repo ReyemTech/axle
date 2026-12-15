@@ -61,9 +61,26 @@ fn siblings_on(ctx: &RuleContext, branch: &str, member: i64) -> Option<String> {
     if on.is_empty() {
         return None;
     }
+    let unlinked: Vec<i64> = on
+        .iter()
+        .copied()
+        .filter(|n| ctx.unlinked_siblings.contains(n))
+        .collect();
     on.push(member);
     on.sort_unstable();
     on.dedup();
+    if !unlinked.is_empty() {
+        return Some(format!(
+            "siblings {} on {branch}: {} not linked to a task, so Axle does not order them; \
+             the owner decides",
+            hashes(&on),
+            if unlinked.len() == 1 {
+                format!("#{} is", unlinked[0])
+            } else {
+                format!("{} are", hashes(&unlinked))
+            }
+        ));
+    }
     let task = ctx
         .stack_order
         .sets
@@ -98,7 +115,41 @@ pub fn stack_command(trunk: &str, branches: &[&str], unstack: Option<i64>) -> St
     }
 }
 
+/// What a decision on `s` adds when its direct base PR (`ctx.parents[0]`, on the branch `s`
+/// targets) was found by its head branch alone, linked to no task; or, with no direct base,
+/// why open PRs no task links on that branch were not taken (`ctx.unread_bases`).
+pub(super) fn unlinked_base(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
+    match ctx
+        .parents
+        .first()
+        .filter(|p| p.change.source_branch == s.change.target_branch)
+    {
+        Some(p) => ctx
+            .unlinked_parents
+            .contains(&p.change.number)
+            .then(|| format!("base is #{} (not linked to a task)", p.change.number)),
+        None => (!ctx.unread_bases.is_empty()).then(|| ctx.unread_bases.join("; ")),
+    }
+}
+
+/// `d` with `note` after its reason, when there is one.
+pub(super) fn noting(mut d: Decision, note: Option<String>) -> Decision {
+    if let Some(note) = note {
+        let reason = match &mut d {
+            Decision::Act(a) => &mut a.reason,
+            Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => reason,
+        };
+        reason.push_str("; ");
+        reason.push_str(&note);
+    }
+    d
+}
+
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
+    noting(register(s, ctx), unlinked_base(s, ctx))
+}
+
+fn register(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::STACK_REGISTER, reason);
     if let Some(reason) = open_skip(s, ctx) {
         return skip(reason);
@@ -433,6 +484,45 @@ pub(crate) mod tests {
             Decision::Act(a) => a,
             d => panic!("expected an action, got {d:?}"),
         }
+    }
+
+    #[test]
+    fn an_unlinked_base_is_named() {
+        // main <- #3 (feat/a, linked to no task) <- #8 (feat/c)
+        let parents = [pr(3, "feat/a", "main", None)];
+        let c = RuleContext {
+            unlinked_parents: &[3],
+            ..on(&parents)
+        };
+        let a = acted(rule(&pr(8, "feat/c", "feat/a", None), &c));
+        assert_eq!(a.kind, ActionKind::CreateStack { prs: vec![3, 8] });
+        assert_eq!(
+            a.reason,
+            "register PRs #3, #8 as a stack on `main`; base is #3 (not linked to a task)"
+        );
+        // The same key as for a linked base: only the reason says it.
+        assert_eq!(
+            a.idempotency_key,
+            acted(rule(&pr(8, "feat/c", "feat/a", None), &on(&parents))).idempotency_key
+        );
+        // A skip names it too.
+        let mut draft = pr(8, "feat/c", "feat/a", None);
+        draft.change.draft = true;
+        assert_eq!(
+            rule(&draft, &c).reason(),
+            "PR is a draft; base is #3 (not linked to a task)"
+        );
+        // An unlinked grandparent is not the base: nothing to name.
+        let parents = [
+            pr(5, "feat/b", "feat/a", None),
+            pr(3, "feat/a", "main", None),
+        ];
+        let c = RuleContext {
+            unlinked_parents: &[3],
+            ..on(&parents)
+        };
+        let a = acted(rule(&pr(8, "feat/c", "feat/b", None), &c));
+        assert_eq!(a.reason, "register PRs #3, #5, #8 as a stack on `main`");
     }
 
     #[test]
