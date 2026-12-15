@@ -327,6 +327,18 @@ async fn engine_respects_budget_share() {
         }
     }
     assert_eq!(capped, 1);
+    // A higher share releases the capped repo at once, before GitHub's reset.
+    axle::service::settings::set(
+        &*f.state.store,
+        T0,
+        axle::settings::SettingScope::User,
+        "delivery.github_budget_percent",
+        &json!(100),
+    )
+    .await
+    .unwrap();
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (1, 0), "{r:?}");
 }
 
 /// The default share (60 %) reads all three; a lower `delivery.github_budget_percent` saved

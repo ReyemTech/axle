@@ -319,9 +319,37 @@ impl Transport {
             .clone()
     }
 
-    /// Replaces the percents each lane's share follows, from the next request on.
-    pub fn set_percents(&self, percents: BudgetPercents) {
-        *self.percents.lock().unwrap_or_else(|e| e.into_inner()) = percents;
+    /// Replaces the percents each lane's share follows, from the next request on. Whether
+    /// some credential that has sent requests now has a higher percent than before (work
+    /// held back by its share may go on now).
+    pub fn set_percents(&self, percents: BudgetPercents) -> bool {
+        let keys: Vec<String> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let served: Vec<(String, String)> = self
+            .served_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(r, k)| (r.clone(), k.clone()))
+            .collect();
+        let repos_of = |key: &str| {
+            served
+                .iter()
+                .filter(|(_, k)| k == key)
+                .map(|(r, _)| r.as_str())
+                .collect::<Vec<_>>()
+        };
+        let mut held = self.percents.lock().unwrap_or_else(|e| e.into_inner());
+        let raised = keys
+            .iter()
+            .any(|k| percents.for_repos(repos_of(k)).percent > held.for_repos(repos_of(k)).percent);
+        *held = percents;
+        raised
     }
 
     /// The percent of the credential keyed `cred_key`: from the repositories it served last.
@@ -463,12 +491,14 @@ impl Transport {
                 .insert(key, name.clone());
         }
         let lane = self.lane(&cred_key);
-        let percent = self.percent_for(&cred_key).percent;
         let _permit = lane
             .permits
             .acquire()
             .await
             .map_err(|_| ObserveError::Transient("transport closed".into()))?;
+        // Resolved once the permit is held, so a request that waited for it does not apply
+        // a percent from before a change made meanwhile.
+        let percent = self.percent_for(&cred_key).percent;
         let reservation = lane.precheck(api, self.clock.now(), percent)?;
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", resolved.token.expose()))
             .map_err(|_| ObserveError::InvalidCredential {
@@ -860,7 +890,7 @@ mod tests {
             get().await,
             Err(ObserveError::BudgetCapped { .. })
         ));
-        t.set_percents(BudgetPercents::uniform(50));
+        assert!(t.set_percents(BudgetPercents::uniform(50)), "raised");
         for _ in 0..3 {
             get().await.unwrap();
         }
@@ -874,7 +904,8 @@ mod tests {
         let b = &t.budgets()[0];
         assert_eq!((rest(b).percent, rest(b).share), (50, Some(5)));
         assert_eq!(b.setting.as_ref().map(|s| s.percent), Some(50));
-        t.set_percents(BudgetPercents::uniform(30));
+        assert!(!t.set_percents(BudgetPercents::uniform(30)), "lowered");
+        assert!(!t.set_percents(BudgetPercents::uniform(30)), "unchanged");
         assert_eq!(rest(&t.budgets()[0]).share, Some(3), "the view follows");
         assert!(matches!(
             get().await,

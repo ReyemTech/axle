@@ -202,11 +202,51 @@ impl Engine {
 
     /// Re-reads `delivery.github_budget_percent` (settings are cached for up to 30 s, and
     /// dropped on a write in this process) and hands it to the transport, so a change
-    /// applies from the next request. A failed read keeps the percents it had.
+    /// applies from the next request. When a credential's percent rose, the work its share
+    /// held back until GitHub's reset (`budget_capped`) is due again now: a share still used
+    /// up caps it again without a request. A failed read keeps the percents it had.
     pub async fn refresh_budget_percents(&self) {
-        match super::budget::BudgetPercents::load(&*self.store).await {
-            Ok(p) => self.forge.transport().set_percents(p),
-            Err(e) => (self.log)(format!("engine: read the GitHub budget share: {e}")),
+        let percents = match super::budget::BudgetPercents::load(&*self.store).await {
+            Ok(p) => p,
+            Err(e) => {
+                (self.log)(format!("engine: read the GitHub budget share: {e}"));
+                return;
+            }
+        };
+        if self.forge.transport().set_percents(percents) {
+            self.release_budget_capped().await;
+        }
+    }
+
+    /// Nudges each queued item whose last attempt stopped at the budget share, so it runs
+    /// at once instead of at the window's reset.
+    async fn release_budget_capped(&self) {
+        let rows = match self
+            .store
+            .list_engine_work(crate::store::ENGINE_WORK_LIST_MAX)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                (self.log)(format!("engine: read the queue after a budget change: {e}"));
+                return;
+            }
+        };
+        let now = self.clock.now();
+        for w in rows.into_iter().filter(|w| {
+            w.state == crate::store::WorkState::Queued
+                && w.last_error_class.as_deref() == Some("budget_capped")
+                && w.not_before > now
+        }) {
+            let nudge = crate::store::NewEngineWork {
+                key: &w.key,
+                reason: crate::store::WorkReason::Nudge,
+                not_before: now,
+                now,
+            };
+            if let Err(e) = self.store.enqueue_engine_work(&nudge).await {
+                (self.log)(format!("engine: release budget-capped work: {e}"));
+            }
         }
     }
 
