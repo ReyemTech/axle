@@ -1024,14 +1024,30 @@ GitHub stack still holds a PR below it that is not merged waits until that one i
 **How it merges.** Like Merge PR: with the merge credential (`delivery.write_credential`),
 after reading every head from GitHub again (a moved head sends nothing; the next pass decides
 on the new head) and the top PR's GitHub stack (a request that would also merge a PR outside
-the decided run, the stack having changed, waits), with the head pinned in the request, through GitHub's async merge route
-(which adds the PR to the merge queue when the base has one). Never as an admin. Each run of
-heads is requested once; a refusal that can clear without a push (GitHub not reading the PR
-as ready yet, a draft, a request still being processed), or a GitHub that could not be
+the decided run, the stack having changed, waits), with the head pinned in the request, through GitHub's async merge route.
+Never as an admin. Each run of heads is requested once; a refusal that can clear without a
+push (GitHub not reading the PR as ready yet, a draft), or a GitHub that could not be
 reached, is tried again with the engine's backoff (doubling up to an hour) for as long as the
 gates still pass, without a cap on attempts; a retry that finds the merge done records it.
 Any other refusal (forbidden, a merge method or queue GitHub refuses) is not tried again at
 those heads.
+
+**Merge queues.** A merge queue takes no custom merge parameters: GitHub fails an async
+request that carries `sha` or `merge_method` with "Custom merge params are not supported when
+merging via a merge queue". So a PR GitHub reads as `blocked` whose base branch has a merge
+queue is added to the queue through GraphQL (`enqueuePullRequest` with `expectedHeadOid`, so a
+push in between is still refused), and an async request GitHub fails with that message (a
+`clean` PR whose base turned out to have a queue) is followed by that enqueue, once. The
+audit then records the method as `queue` ("with the merge queue's method"); the queue merges
+with its own configured method.
+
+**A request GitHub is still processing.** The async route answers with a request UUID, which
+Axle keeps on the request. A retry reads that request's result first and sends nothing new
+while it is pending: merged or enqueued is recorded as usual; `failed` is final at those heads,
+with GitHub's message on the Engine page ("GitHub could not merge PR #437: …"). After 10 reads
+still pending (some hours, with the backoff) auto-merge stops waiting on it; should GitHub
+still finish it, the observer records the audit. A result GitHub no longer has (it keeps them
+for 24 hours) is no answer: the PR is read again and a new request may go.
 
 **What it records.** A comment on each merged PR (tagged `<!-- axl:auto-merge -->`), a note
 in the task's thread listing the heads, CI, the review rounds relied on, the risk verdict
@@ -1090,8 +1106,12 @@ GitHub returns an unrecognized PR state, Axle keeps the UUID so a later click ca
 without submitting another merge request.
 On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
 refreshes the merged PR immediately, with the engine's next read as a fallback if that refresh fails.
-An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`.
-The page also reports refusals.
+An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`
+with GitHub's message. A PR GitHub reads as `blocked` whose base branch has a merge queue is
+added to the queue through GraphQL (`enqueuePullRequest` with `expectedHeadOid`) instead of
+the async route, since a queue takes no custom merge parameters; an async request GitHub
+fails because the queue refused its parameters is followed by that enqueue, once (see
+[Auto-merge](#auto-merge)). The page also reports refusals.
 
 | GitHub answers | What the page says |
 |---|---|

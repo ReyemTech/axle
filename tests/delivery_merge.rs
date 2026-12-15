@@ -1496,3 +1496,202 @@ async fn two_replicas_merge_one_pr_once() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+const QUEUE_PARAMS: &str = "Custom merge params are not supported when merging via a merge queue";
+
+impl Fx {
+    /// A merge queue on `main`, and GitHub's answer to an enqueue (queued at `position`).
+    fn queue(&self, position: i64) {
+        self.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"mergeQueue": {"id": "MQ_main"}}}
+            }))],
+        );
+        self.stub.on_body(
+            "POST",
+            "/graphql",
+            "enqueuePullRequest",
+            vec![StubResponse::ok(json!({
+                "data": {"enqueuePullRequest": {"mergeQueueEntry": {
+                    "id": "MQE_1", "position": position, "state": "QUEUED"
+                }}}
+            }))],
+        );
+    }
+
+    fn enqueues(&self) -> Vec<Value> {
+        self.posts()
+            .into_iter()
+            .filter(|r| r.body.contains("enqueuePullRequest"))
+            .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["variables"].clone())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_merge_queue_base_is_enqueued_without_merge_params() {
+    let f = fx().await;
+    let t = f.linked("blocked", CiState::Passing).await;
+    f.allow(true).await;
+    f.github("aa1", "blocked", merged());
+    f.queue(2);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Queued(q) if q.number == 12 && q.position == Some(2)
+    ));
+    assert!(
+        f.puts().is_empty(),
+        "no async request: the queue takes no merge parameters"
+    );
+    assert_eq!(
+        f.enqueues(),
+        [json!({ "id": "PR_kwDOacme12", "head": "aa1" })]
+    );
+    assert!(
+        f.store
+            .task_events(t.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == TaskEventKind::QueuedFromUi)
+    );
+}
+
+#[tokio::test]
+async fn a_queue_refusing_merge_params_from_the_ui_is_followed_by_one_enqueue() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000437";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![StubResponse::ok(
+            json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } }),
+        )],
+    );
+    f.queue(1);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Queued(q) if q.number == 12 && q.position == Some(1)
+    ));
+    assert_eq!(f.puts().len(), 1);
+    assert_eq!(
+        f.enqueues(),
+        [json!({ "id": "PR_kwDOacme12", "head": "aa1" })]
+    );
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_ui_request_records_githubs_words() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000438";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![StubResponse::ok(
+            json!({ "status": "failed", "details": { "message": "Base branch was modified" } }),
+        )],
+    );
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Failed { number: 12 }
+    ));
+    assert!(f.enqueues().is_empty(), "another failure is not a queue's");
+    let events = f.store.task_events(t.id).await.unwrap();
+    let e = events
+        .iter()
+        .find(|e| e.kind == TaskEventKind::MergeFailedFromUi)
+        .unwrap();
+    assert_eq!(
+        e.note.as_deref(),
+        Some("GitHub could not merge PR #12: Base branch was modified")
+    );
+}
+
+#[tokio::test]
+async fn the_queue_fallback_checks_the_ui_gates_again() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000439";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } })),
+        ],
+    );
+    f.queue(1);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    // CI went red at the same head while the request was pending.
+    f.store
+        .set_ci(&CiWrite {
+            task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
+            head_sha: "aa1".into(),
+            state: CiState::Failing,
+            failing: vec![],
+            note: None,
+            now: f.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(f.submit(&t).await, Err(MergeError::NotReady(_))));
+    assert!(f.enqueues().is_empty(), "nothing enqueued past a red CI");
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_queue_fallback_sends_nothing_for_a_cancelled_task() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000440";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } })),
+        ],
+    );
+    f.queue(1);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.state.tasks.cancel(Caller::Human, t.id).await.unwrap();
+    assert!(matches!(f.submit(&t).await, Err(MergeError::Finished)));
+    assert!(
+        f.enqueues().is_empty(),
+        "nothing enqueued for a cancelled task"
+    );
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}

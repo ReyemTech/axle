@@ -7,20 +7,29 @@
 //!
 //! Safe to run again after a lost attempt: every head is read live first (a merged PR, a
 //! moved head or a draft sends nothing), and so is the top PR's GitHub stack (a request that
-//! would merge a PR outside the decided run waits), GitHub answers a second request for the same head
-//! with the one already made (`409`), which is read to its end, and the audit note is not
-//! written twice. A request still being processed, or a PR GitHub does not read as ready
-//! (yet), is tried again with the executor's backoff.
+//! would merge a PR outside the decided run waits), a request GitHub accepted keeps its UUID
+//! on the request mark, so a retry reads that request's result before sending another (a
+//! `failed` result is final, with GitHub's words; reads are bounded by `MAX_PENDING_READS`),
+//! GitHub answers a second request for the same head with the one already made (`409`), and
+//! the audit note is not written twice. A request still being processed, or a PR GitHub does
+//! not read as ready (yet), is tried again with the executor's backoff.
+//!
+//! A base branch with a merge queue takes no custom merge parameters (`sha`,
+//! `merge_method`): such a PR is enqueued through GraphQL (`enqueuePullRequest` with
+//! `expectedHeadOid`, so the head stays guarded), and a request whose parameters the queue
+//! refused anyway is followed by that enqueue, once.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::merge::{MergeCaller, MergeError};
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::auto_merge::{PENDING_READS, REQUEST_METHOD, REQUEST_UUID};
 use crate::delivery::engine::perform::gh_class;
 use crate::delivery::github::api::PullRequest;
 use crate::delivery::github::client::{
     AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod, MergeRefused,
+    queue_rejects_merge_params,
 };
 use crate::delivery::links::RepoRef;
 use crate::domain::{Actor, Task, TaskEvent, TaskEventKind, TaskPr};
@@ -85,6 +94,22 @@ fn numbers(heads: &[(i64, String)]) -> String {
 fn other_run(d: &serde_json::Value, req: &AutoMergeRequest<'_>) -> bool {
     d.get("up_to").and_then(|v| v.as_i64()) == Some(req.up_to)
         && d.get("heads").and_then(|v| v.as_array()).map(|a| a.len()) != Some(req.heads.len())
+}
+
+/// Reads of a request GitHub still processes after which auto-merge stops waiting on it
+/// (with the engine's backoff, some hours).
+pub const MAX_PENDING_READS: i64 = 10;
+
+/// A request GitHub is still processing: tried again with the executor's backoff.
+fn still_pending(uuid: &str, req: &AutoMergeRequest<'_>) -> MergeEffect {
+    MergeEffect::Failed {
+        class: "merge_pending".into(),
+        message: format!(
+            "GitHub is still processing the merge request {uuid} for PR #{}",
+            req.up_to
+        ),
+        retry: true,
+    }
 }
 
 /// How a refused or failed merge reads in the engine's records.
@@ -285,6 +310,77 @@ impl DeliveryService {
                 };
             }
         }
+        // The earlier request's own result first (its UUID is on the request mark): a request
+        // GitHub still processes is not sent again, and one it finished is recorded as it
+        // ended. Its failure is final, unless it was the merge queue refusing the request's
+        // merge parameters: then the PR is enqueued instead, below, after the same checks.
+        let mut via_queue = false;
+        if let Some(d) = self.unfinished_request(req).await
+            && !other_run(&d, req)
+            && let Some(uuid) = d.get(REQUEST_UUID).and_then(|v| v.as_str())
+        {
+            let uuid = uuid.to_string();
+            let method = d
+                .get(REQUEST_METHOD)
+                .and_then(|v| v.as_str())
+                .and_then(|m| m.parse::<MergeMethod>().ok());
+            match client.async_merge_result(&repo, req.up_to, &uuid).await {
+                Ok(AsyncMergeResult::Pending { .. }) => {
+                    let reads = d.get(PENDING_READS).and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                    self.patch_request(req, |d| {
+                        d.insert(PENDING_READS.into(), serde_json::json!(reads));
+                    })
+                    .await;
+                    if reads >= MAX_PENDING_READS {
+                        // The mark stays open: should GitHub still finish it, the observer
+                        // reads the PR merged or queued at this head and records the audit.
+                        return MergeEffect::Failed {
+                            class: "merge_pending".into(),
+                            message: format!(
+                                "GitHub has not finished the merge request {uuid} for PR #{} \
+                                 after {reads} checks; auto-merge stops waiting on it",
+                                req.up_to
+                            ),
+                            retry: false,
+                        };
+                    }
+                    return still_pending(&uuid, req);
+                }
+                Ok(AsyncMergeResult::Failed { message })
+                    if queue_rejects_merge_params(&message) =>
+                {
+                    // That request ended: closed, so a later merge by someone else at this
+                    // head (should the checks below defer the enqueue) is not read as
+                    // auto-merge's. The enqueue opens a new request mark when it goes.
+                    self.mark_request(req, true).await;
+                    via_queue = true;
+                }
+                Ok(result) => {
+                    return self
+                        .finish_request(client, &repo, task, pr, req, method, result)
+                        .await;
+                }
+                // GitHub keeps a result for 24 hours: an expired one is no answer, so the PR's
+                // live state decides below, and a new request may go.
+                Err(MergeRefused::Gh(GhError::NotFound)) => {
+                    self.forget_request_uuid(req).await;
+                }
+                Err(e) => {
+                    return MergeEffect::Failed {
+                        class: match &e {
+                            MergeRefused::Gh(g) => gh_class(g),
+                            _ => "merge_pending".into(),
+                        },
+                        message: format!(
+                            "GitHub's merge request {uuid} for PR #{} could not be read ({e}); \
+                             nothing new was sent",
+                            req.up_to
+                        ),
+                        retry: true,
+                    };
+                }
+            }
+        }
         // Every PR of the run at the head the decision read, still open and not a draft (the
         // request on the top merges the ones below it too).
         for (n, head) in req.heads {
@@ -336,7 +432,8 @@ impl DeliveryService {
         }
         // An earlier request at this head still unfinished (its answer was pending, or lost):
         // this attempt's failure does not show that one was refused, so it stays open.
-        let earlier = self.unfinished_request(req).await.is_some();
+        // (Not the one whose merge parameters the queue refused: that one ended.)
+        let earlier = !via_queue && self.unfinished_request(req).await.is_some();
         // The request, recorded before it is sent: should its result arrive only through a
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
@@ -347,22 +444,12 @@ impl DeliveryService {
                 &repo,
                 req.up_to,
                 MergeCaller::Engine { head: top_head },
+                via_queue,
             )
             .await
         {
             Ok(done) => done,
-            Err(e) => {
-                // Refused before GitHub could have taken it: nothing is owed, so a later
-                // merge by someone else at this head is not read as auto-merge's. A forge
-                // error while sending leaves it open (the request may have landed), and so
-                // does any failure while an earlier request is unfinished: a failed read
-                // sends nothing, and a refusal of this request (the PR already queued by the
-                // earlier one, say) does not refuse that one, which may still complete.
-                if !earlier && !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
-                    self.mark_request(req, true).await;
-                }
-                return failed(e);
-            }
+            Err(e) => return self.refused(req, earlier, e).await,
         };
         // A request GitHub already had (`409`) is auto-merge's only when it is for the decided
         // head; then its method is the one GitHub took. Another head's request is someone
@@ -386,41 +473,94 @@ impl DeliveryService {
                 ));
             }
             if let Some(m) = merge_method {
-                method = *m;
+                method = Some(*m);
             }
         }
-        // A request GitHub accepted (or already had: `409`) is read once more.
+        // A request GitHub accepted (or already had: `409`) is read once more. Its UUID goes
+        // on the request mark first, so a retry reads this request's result before sending.
         let result = match result {
             AsyncMergeResult::Pending { uuid, .. } => {
+                self.patch_request(req, |d| {
+                    d.insert(REQUEST_UUID.into(), serde_json::json!(uuid));
+                    d.insert(
+                        REQUEST_METHOD.into(),
+                        serde_json::json!(method.map(|m| m.as_str())),
+                    );
+                    d.remove(PENDING_READS);
+                })
+                .await;
                 match client.async_merge_result(&repo, req.up_to, &uuid).await {
                     Ok(r) => r,
                     Err(_) => AsyncMergeResult::Pending {
                         uuid,
-                        merge_method: Some(method),
+                        merge_method: method,
                         expected_head_sha: Some(head.clone()),
                     },
                 }
             }
             r => r,
         };
+        // The base merges through its merge queue, which refused the request's merge
+        // parameters: the PR is enqueued instead, once (GraphQL, the head still guarded).
+        let (method, result) = match self
+            .enqueue_after_params_refused(client, &repo, req.up_to, top_head, &result, None)
+            .await
+        {
+            None => (method, result),
+            Some(Ok(queued)) => {
+                self.forget_request_uuid(req).await;
+                (None, queued)
+            }
+            Some(Err(e)) => {
+                self.forget_request_uuid(req).await;
+                return self.refused(req, false, e).await;
+            }
+        };
+        self.finish_request(client, &repo, task, pr, req, method, result)
+            .await
+    }
+
+    /// A merge `merge_pr` refused or could not send. Refused before GitHub could have taken
+    /// it: nothing is owed, so a later merge by someone else at this head is not read as
+    /// auto-merge's. A forge error while sending leaves the request mark open (the request
+    /// may have landed), and so does any failure while an `earlier` request is unfinished:
+    /// a failed read sends nothing, and a refusal of this request (the PR already queued by
+    /// the earlier one, say) does not refuse that one, which may still complete.
+    async fn refused(
+        &self,
+        req: &AutoMergeRequest<'_>,
+        earlier: bool,
+        e: MergeError,
+    ) -> MergeEffect {
+        if !earlier && !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
+            self.mark_request(req, true).await;
+        }
+        failed(e)
+    }
+
+    /// What a request's result means: merged or queued is recorded (comments, note, event)
+    /// and closes the request mark; still pending is tried again; failed is final, with
+    /// GitHub's words.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_request(
+        &self,
+        client: &GithubClient,
+        repo: &RepoRef,
+        task: &Task,
+        pr: &TaskPr,
+        req: &AutoMergeRequest<'_>,
+        method: Option<MergeMethod>,
+        result: AsyncMergeResult,
+    ) -> MergeEffect {
         let outcome = match &result {
             AsyncMergeResult::Merged { sha } => Outcome::Merged(sha.clone()),
             AsyncMergeResult::Enqueued { state, position } => Outcome::Queued {
                 position: position.filter(|p| *p > 0),
                 state: state.clone(),
             },
-            // Still being processed: tried again shortly; GitHub answers the same head's
-            // request with that request (`409`), which is then read to its end.
-            AsyncMergeResult::Pending { uuid, .. } => {
-                return MergeEffect::Failed {
-                    class: "merge_pending".into(),
-                    message: format!(
-                        "GitHub is still processing the merge request {uuid} for PR #{}",
-                        req.up_to
-                    ),
-                    retry: true,
-                };
-            }
+            // Still being processed: tried again shortly, and the retry reads this request's
+            // result (its UUID is on the request mark) before sending anything.
+            AsyncMergeResult::Pending { uuid, .. } => return still_pending(uuid, req),
             AsyncMergeResult::Failed { message } => {
                 self.mark_request(req, true).await;
                 return MergeEffect::Failed {
@@ -439,16 +579,14 @@ impl DeliveryService {
         // while the PR reads queued, and that audit tries the dequeue again.
         let mut dequeue_failed = None;
         let extra = match outcome {
-            Outcome::Queued { .. } => {
-                match self.dequeue_if_paused_since(client, &repo, req).await {
-                    Some(Ok(words)) => words,
-                    Some(Err(why)) => {
-                        dequeue_failed = Some(why.clone());
-                        why
-                    }
-                    None => String::new(),
+            Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, repo, req).await {
+                Some(Ok(words)) => words,
+                Some(Err(why)) => {
+                    dequeue_failed = Some(why.clone());
+                    why
                 }
-            }
+                None => String::new(),
+            },
             Outcome::Merged(_) => String::new(),
         };
         let words = format!("{}{extra}", outcome.words(req));
@@ -465,7 +603,7 @@ impl DeliveryService {
         if let Some(why) = dequeue_failed {
             // The audit says what happened (it was queued); the mark stays open.
             let recorded = self
-                .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
+                .record_auto_merge(client, repo, task, pr, req, method, &outcome)
                 .await;
             return MergeEffect::Failed {
                 class: "dequeue_failed".into(),
@@ -480,7 +618,7 @@ impl DeliveryService {
             };
         }
         match self
-            .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
+            .record_auto_merge(client, repo, task, pr, req, method, &outcome)
             .await
         {
             Ok(()) => self.mark_request(req, true).await,
@@ -493,6 +631,51 @@ impl DeliveryService {
             }
         }
         MergeEffect::Done(words)
+    }
+
+    /// Changes the unfinished request mark on `req`'s top PR at its head (`edit` gets its
+    /// detail). A failed write is not a failed merge: at worst a retry sends a request again,
+    /// which GitHub answers with the one it has (`409`).
+    async fn patch_request(
+        &self,
+        req: &AutoMergeRequest<'_>,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        use crate::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE;
+        let Some(mut detail) = self.unfinished_request(req).await else {
+            return;
+        };
+        let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
+            return;
+        };
+        let Some(map) = detail.as_object_mut() else {
+            return;
+        };
+        edit(map);
+        let top = PrKey {
+            number: req.up_to,
+            ..req.key.clone()
+        };
+        let _ = self
+            .store
+            .update_engine_mark(&EngineMarkWrite {
+                key: &top,
+                head_sha: head,
+                rule: REQUEST_MARK_RULE,
+                detail: &detail,
+                now: self.clock.now(),
+            })
+            .await;
+    }
+
+    /// Drops the request mark's UUID: its result is read (or expired), so a retry asks again.
+    async fn forget_request_uuid(&self, req: &AutoMergeRequest<'_>) {
+        self.patch_request(req, |d| {
+            d.remove(REQUEST_UUID);
+            d.remove(REQUEST_METHOD);
+            d.remove(PENDING_READS);
+        })
+        .await;
     }
 
     /// Records (or updates) the request mark on the deciding PR's head: the run, its
@@ -674,11 +857,18 @@ impl DeliveryService {
         if noted && evented {
             return Ok(());
         }
-        let how = match method {
-            Some(MergeMethod::Merge) => "a merge commit",
-            Some(MergeMethod::Squash) => "squash",
-            Some(MergeMethod::Rebase) => "rebase",
-            None => "the method GitHub took",
+        let how = match (method, outcome) {
+            (Some(MergeMethod::Merge), _) => "a merge commit",
+            (Some(MergeMethod::Squash), _) => "squash",
+            (Some(MergeMethod::Rebase), _) => "rebase",
+            // Enqueued without merge parameters: the queue merges with its own method.
+            (None, Outcome::Queued { .. }) => "the merge queue's method",
+            (None, Outcome::Merged(_)) => "the method GitHub took",
+        };
+        let method_word = match (method, outcome) {
+            (Some(m), _) => Some(m.as_str()),
+            (None, Outcome::Queued { .. }) => Some("queue"),
+            (None, Outcome::Merged(_)) => None,
         };
         let range = if req.stack {
             format!(
@@ -735,7 +925,7 @@ impl DeliveryService {
                 "heads": req.heads.iter().map(|(_, h)| h.clone()).collect::<Vec<_>>(),
                 "up_to": req.up_to,
                 "stack": req.stack,
-                "method": method.map(|m| m.as_str()),
+                "method": method_word,
                 "pr": pr.url,
                 "sha": match outcome { Outcome::Merged(sha) => sha.clone(), _ => None },
                 "position": match outcome { Outcome::Queued { position, .. } => *position, _ => None },
