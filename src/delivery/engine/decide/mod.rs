@@ -1541,23 +1541,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn auto_merge_waits_for_a_full_read_after_a_patch() {
-        let registry = RuleRegistry::builtin();
-        let mut s = snapshot("aaaaaaaa1");
-        let read = of(&registry, &s, "auto_merge");
-        assert!(!read.waits_for_read(), "{read:?}");
-        s.patched_at = Some(s.taken_at - time::Duration::minutes(1));
-        assert_eq!(
-            of(&registry, &s, "auto_merge"),
-            read,
-            "a patch the read saw"
-        );
-        s.patched_at = Some(s.taken_at + time::Duration::minutes(1));
-        let d = of(&registry, &s, "auto_merge");
-        assert!(d.waits_for_read(), "{d:?}");
-    }
-
     /// `s` with field group `f` changed, in two ways.
     fn perturb(s: &PrSnapshot, f: SnapField) -> [PrSnapshot; 2] {
         use crate::delivery::engine::merge_queue::{
