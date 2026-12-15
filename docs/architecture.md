@@ -172,7 +172,11 @@ flake rate read **rollups** (`src/store/rollup.rs`, `<backend>/rollup.rs`,
   `axl stats rebuild` runs a rebuild by hand.
 - **Task flow** (`store/process_metrics/flow.rs`): `task_flow` holds one row per task with
   the marks its stage durations run between (created, first claim, its own In PR, Merged
-  and Released stages, done) and its project. `task_flow_rollup` holds, per UTC hour,
+  and Released stages, done, first push and deployed) and its project. The first push is
+  the earliest of its PRs' `task_prs.opened_at` (GitHub's `createdAt`, written by the
+  projector, which refreshes the task's marks when it changes) and `linked_at`; deployed
+  is its Deployed stage, or Released while the project's stages end there, so a stage
+  settings change (or a project merge) refreshes the project's released tasks. `task_flow_rollup` holds, per UTC hour,
   project and stage, the count and microsecond sum of the completed spans that end in that
   hour. `insert_event` and the stage inserts recompute the task's marks from the raw rows in
   their transaction and add the difference (old spans out, new ones in), so a reopen that

@@ -91,6 +91,7 @@ pub fn row_snapshot(s: &PrSnapshot) -> crate::store::PrSnapshot {
         merged_at: c.merged_at,
         merge_commit_sha: c.merge_commit_sha.as_deref().map(|m| cap_chars(m, 64)),
         mergeable: Some(row_mergeable(c).to_string()),
+        opened_at: c.opened_at,
     }
 }
 

@@ -28,7 +28,7 @@ use super::{
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome};
-use super::{DeliveryWait, DeliveryWaitFilter, ReadyWaitWrite, WaitSample};
+use super::{DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, WaitSample};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
@@ -1868,6 +1868,13 @@ impl Store for SqliteStore {
         filter: &ProcessMetricsFilter,
     ) -> StoreResult<ProcessMetrics> {
         SqliteStore::process_metrics_raw(self, filter).await
+    }
+
+    async fn push_to_deploy_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<FlowSample>> {
+        SqliteStore::push_to_deploy_samples(self, filter).await
     }
 
     async fn metrics_counts(

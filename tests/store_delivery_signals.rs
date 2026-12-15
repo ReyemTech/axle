@@ -109,6 +109,7 @@ impl Sx {
                     merged_at: Some(T1),
                     merge_commit_sha: Some(sha.into()),
                     mergeable: None,
+                    opened_at: None,
                 },
                 T1,
             )

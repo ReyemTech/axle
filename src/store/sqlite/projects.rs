@@ -404,6 +404,8 @@ async fn merge_project(
         .execute(&mut *c)
         .await?;
     merge_delivery(&mut *c, in_scope, src, dst).await?;
+    // The moved tasks' deployed marks follow the survivor's stages.
+    super::task_flow::refresh_project_flow(&mut *c, in_scope, dst).await?;
     run("UPDATE projects SET merged_into = ?3 WHERE scope_id = ?1 AND merged_into = ?2")
         .execute(&mut *c)
         .await?;

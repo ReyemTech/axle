@@ -3930,6 +3930,7 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
                 merged_at: Some(T2),
                 merge_commit_sha: Some("abcdef1234".into()),
                 mergeable: None,
+                opened_at: None,
             },
             T2,
         )

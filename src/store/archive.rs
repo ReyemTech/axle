@@ -358,7 +358,7 @@ pub const TABLES: &[TableSpec] = &[
         "closed_at" => Ts, "codex_commits" => Text, "review_requested_head" => Text,
         "review_wanted_head" => Text, "review_cap_reached" => Bool, "review_cap_noted" => Bool, "review_diff_head" => Text,
         "review_diff_hash" => Text, "merge_queue_state" => Text, "merge_queue_position" => Int,
-        "merge_queue_head" => Text, "merge_queue_at" => Ts,
+        "merge_queue_head" => Text, "merge_queue_at" => Ts, "opened_at" => Ts,
     ]),
     export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [
@@ -430,8 +430,8 @@ pub const TABLES: &[TableSpec] = &[
     TableSpec {
         name: "task_flow",
         decision: Decision::Rebuilt(
-            "each task's flow marks, from tasks, task_events and task_stages; the import \
-             recomputes them",
+            "each task's flow marks, from tasks, task_events, task_stages, task_prs and \
+             project_delivery; the import recomputes them",
         ),
     },
     TableSpec {

@@ -516,6 +516,8 @@ impl PostgresStore {
         // other and each recomputes against its own stages.
         upsert_delivery(&mut tx, d).await?;
         let applied = apply_project_delivery(&mut tx, d, token, unblock).await?;
+        // A released task's deployed mark follows whether `released` is the last stage.
+        super::task_flow::refresh_project_flow(&mut tx, d.project_id.as_uuid()).await?;
         tx.commit().await?;
         Ok(applied)
     }

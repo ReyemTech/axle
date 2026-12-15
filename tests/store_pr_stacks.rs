@@ -114,6 +114,7 @@ impl Sx {
                     merged_at: (state == PrState::Merged).then_some(T0),
                     merge_commit_sha: None,
                     mergeable: None,
+                    opened_at: None,
                 },
                 T0,
             )
@@ -759,6 +760,7 @@ store_matrix!(
                     merged_at: Some(T0),
                     merge_commit_sha: None,
                     mergeable: None,
+                    opened_at: None,
                 },
                 T0,
             )

@@ -120,6 +120,7 @@ store_matrix!(
             merged_at: None,
             merge_commit_sha: None,
             mergeable: None,
+            opened_at: None,
         };
         let ci = |head: &str, state, names: &[&str], now| CiWrite {
             task: task.id,

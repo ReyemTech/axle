@@ -1215,3 +1215,8 @@ projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
   each with `current`, `previous` (the period before) and `weeks` (the last 12,
   oldest first). Each has `start`, `end`, `samples`, and `p50_seconds` and
   `p90_seconds` (nearest rank; `null` without samples).
+- `delivery.push_to_deploy`, first push to deployed
+  ([definitions](process-metrics.md#first-push-to-deployed)): `current`,
+  `previous` (the period before) and `weeks` (the last 12, oldest first), each
+  shaped like an owner wait: `start`, `end`, `samples`, `p50_seconds` and
+  `p90_seconds`. `stages` also carries it as `push_to_deployed`.

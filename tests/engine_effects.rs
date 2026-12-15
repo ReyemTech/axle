@@ -123,6 +123,7 @@ async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             T0,
         )
@@ -850,6 +851,7 @@ async fn row_at(f: &Fx, head: &str) {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             f.clock.now(),
         )
@@ -1178,6 +1180,7 @@ store_matrix!(engine_merged_records_the_landing_commit, |store: Arc<
                 merged_at: Some(T0),
                 merge_commit_sha: Some("c0ffee01".into()),
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             T0,
         )

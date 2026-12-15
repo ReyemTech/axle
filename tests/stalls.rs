@@ -539,6 +539,7 @@ store_matrix!(a_delegation_whose_pr_merged_is_not_a_stall, |store: Arc<
                 merged_at: Some(merged_at),
                 merge_commit_sha: Some("bb2".into()),
                 mergeable: None,
+                opened_at: None,
             },
             merged_at,
         )

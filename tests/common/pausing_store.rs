@@ -1496,6 +1496,14 @@ impl Store for PausingStore {
         self.inner.delivery_wait_samples(filter).await
     }
 
+    async fn push_to_deploy_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<FlowSample>> {
+        self.before("push_to_deploy_samples").await;
+        self.inner.push_to_deploy_samples(filter).await
+    }
+
     async fn process_metrics_raw(
         &self,
         filter: &ProcessMetricsFilter,

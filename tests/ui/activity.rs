@@ -754,6 +754,7 @@ async fn finished_rows_show_the_replacement_pr_not_the_superseded_one() {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: None,
+                opened_at: None,
             },
             axle::clock::Clock::now(&*app.clock),
         )

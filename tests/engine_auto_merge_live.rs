@@ -147,6 +147,7 @@ async fn row(state: &AppState, n: i64, head_ref: &str, base_ref: &str, head: &st
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             state.clock.now(),
         )

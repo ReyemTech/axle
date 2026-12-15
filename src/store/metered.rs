@@ -1968,6 +1968,17 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn push_to_deploy_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<FlowSample>> {
+        self.timed(
+            "push_to_deploy_samples",
+            self.inner.push_to_deploy_samples(filter),
+        )
+        .await
+    }
+
     async fn process_metrics_raw(
         &self,
         filter: &ProcessMetricsFilter,

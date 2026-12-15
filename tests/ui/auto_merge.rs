@@ -56,6 +56,7 @@ async fn fx(stub: &GithubStub, mode: Option<&str>, extra: &[i64]) -> (App, Strin
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: Some("clean".into()),
+                    opened_at: None,
                 },
                 app.clock.now(),
             )

@@ -66,13 +66,16 @@ pub fn p95(values: impl IntoIterator<Item = i64>) -> Option<i64> {
 /// Weeks the follow-up strip shows.
 pub const FOLLOWUP_WEEKS: usize = 12;
 
-/// Delivery health: what happened after merges (see `delivery::followups`) and how long
-/// work waited on the owner (see `store::delivery_waits`).
+/// Delivery health: what happened after merges (see `delivery::followups`), how long work
+/// waited on the owner (see `store::delivery_waits`) and how long a change took from its
+/// first push to deployed.
 #[derive(Debug, Serialize)]
 pub struct DeliveryHealth {
     pub followups: FollowupReport,
     /// One entry per kind of wait, in `WaitKind::ALL` order.
     pub owner_waits: Vec<OwnerWaitReport>,
+    /// From a task's first push to its deployment (see `store::process_metrics::flow`).
+    pub push_to_deploy: PushToDeployReport,
 }
 
 /// How long one kind of wait on the owner took: the episodes answered in the selected
@@ -112,10 +115,25 @@ impl WaitStats {
         start: OffsetDateTime,
         end: OffsetDateTime,
     ) -> Self {
+        Self::over(
+            samples
+                .iter()
+                .filter(|s| s.kind == kind)
+                .map(|s| (s.ended_at, s.seconds())),
+            start,
+            end,
+        )
+    }
+
+    /// The stats of the `(ended_at, seconds)` samples that ended in `[start, end)`.
+    fn over(
+        samples: impl Iterator<Item = (OffsetDateTime, i64)>,
+        start: OffsetDateTime,
+        end: OffsetDateTime,
+    ) -> Self {
         let mut secs: Vec<i64> = samples
-            .iter()
-            .filter(|s| s.kind == kind && s.ended_at >= start && s.ended_at < end)
-            .map(WaitSample::seconds)
+            .filter(|(ended, _)| *ended >= start && *ended < end)
+            .map(|(_, secs)| secs)
             .collect();
         secs.sort_unstable();
         Self {
@@ -133,6 +151,47 @@ impl WaitStats {
             .map(|t| format!("{} {}", month_abbr(t.month()), t.day()))
             .unwrap_or_default()
     }
+}
+
+/// First push to deployed: the tasks deployed in the selected period, the one before it
+/// and each of the last `FOLLOWUP_WEEKS` weeks (dated by when they were deployed).
+#[derive(Debug, Serialize)]
+pub struct PushToDeployReport {
+    pub current: WaitStats,
+    pub previous: WaitStats,
+    /// Oldest first; the last one ends at the snapshot.
+    pub weeks: Vec<WaitStats>,
+}
+
+async fn push_to_deploy(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    days: u8,
+    now: OffsetDateTime,
+) -> Result<PushToDeployReport, StoreError> {
+    let period = Duration::days(i64::from(days));
+    let week = Duration::days(7);
+    let since = now - period;
+    let weeks_start = now - week * FOLLOWUP_WEEKS as i32;
+    let samples: Vec<(OffsetDateTime, i64)> = store
+        .push_to_deploy_samples(&DeliveryWaitFilter {
+            project,
+            since: (since - period).min(weeks_start),
+            until: now,
+        })
+        .await?
+        .iter()
+        .map(|s| (s.ended_at, s.seconds()))
+        .collect();
+    let stats = |start, end| WaitStats::over(samples.iter().copied(), start, end);
+    Ok(PushToDeployReport {
+        current: stats(since, now),
+        previous: stats(since - period, since),
+        weeks: (0..FOLLOWUP_WEEKS as i32)
+            .rev()
+            .map(|i| stats(now - week * (i + 1), now - week * i))
+            .collect(),
+    })
 }
 
 async fn owner_waits(
@@ -377,6 +436,7 @@ pub async fn report(
         .collect();
     let followups = followups(store, project_id, days, now).await?;
     let owner_waits = owner_waits(store, project_id, days, now).await?;
+    let push_to_deploy = push_to_deploy(store, project_id, days, now).await?;
     let flake_rate = (metrics.flakes.failure_episodes > 0)
         .then(|| metrics.flakes.recovered as f64 / metrics.flakes.failure_episodes as f64);
 
@@ -397,6 +457,7 @@ pub async fn report(
         delivery: DeliveryHealth {
             followups,
             owner_waits,
+            push_to_deploy,
         },
     })
 }

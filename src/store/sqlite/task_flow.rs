@@ -11,20 +11,27 @@ use time::{Duration, OffsetDateTime};
 use crate::domain::TaskId;
 use crate::store::rollup::{RollupDomain, RollupRebuilt, split_range};
 use crate::store::{
-    FLOW_PARTIAL_LIMIT, FlowDelta, ProcessMetricsFilter, StoreResult, TaskFlowFacts, flow_buckets,
-    flow_change,
+    DeliveryWaitFilter, FLOW_PARTIAL_LIMIT, FlowDelta, FlowSample, ProcessMetricsFilter,
+    StoreResult, TaskFlowFacts, flow_buckets, flow_change,
 };
 
 use super::common::{ts, uuid_of};
 use super::rollup::bucket_start;
 
 /// Every task's marks as the raw stage query reads them (binds: scope; the per-task form
-/// also the task). `$ev`, `$st` and `$t` narrow the events, stages and tasks.
+/// also the task). `$ev`, `$st` and `$t` narrow the events, stages and PR links, and tasks.
+/// The first push is the earliest of the PRs' `createdAt` (`opened_at`) and `linked_at`;
+/// the deployed mark is the `deployed` stage, or the `released` stage when the project's
+/// enabled stages end at `released`.
 macro_rules! facts_sql {
     ($ev:literal, $st:literal, $t:literal) => {
         concat!(
             "SELECT t.id, t.project_id, t.created_at, c.claimed_at, s.in_pr_at, s.merged_at,
-                    s.released_at, t.done_at
+                    s.released_at, t.done_at, u.first_push_at,
+                    COALESCE(s.deployed_at,
+                             CASE WHEN d.stages LIKE '%\"released\"%'
+                                   AND d.stages NOT LIKE '%\"deployed\"%'
+                                  THEN s.released_at END) AS deployed_at
                FROM tasks t
                LEFT JOIN (SELECT task_id, MIN(created_at) AS claimed_at FROM task_events
                            WHERE scope_id = ?1 AND kind = 'claimed' ",
@@ -34,10 +41,19 @@ macro_rules! facts_sql {
                                  MAX(CASE WHEN stage = 'in_pr' THEN reached_at END) AS in_pr_at,
                                  MAX(CASE WHEN stage = 'merged' THEN reached_at END) AS merged_at,
                                  MAX(CASE WHEN stage = 'released' THEN reached_at END)
-                                     AS released_at
+                                     AS released_at,
+                                 MAX(CASE WHEN stage = 'deployed' THEN reached_at END)
+                                     AS deployed_at
                             FROM task_stages WHERE scope_id = ?1 AND NOT implied ",
             $st,
             " GROUP BY task_id) s ON s.task_id = t.id
+               LEFT JOIN (SELECT task_id,
+                                 MIN(CASE WHEN opened_at < linked_at THEN opened_at
+                                          ELSE linked_at END) AS first_push_at
+                            FROM task_prs WHERE scope_id = ?1 ",
+            $st,
+            " GROUP BY task_id) u ON u.task_id = t.id
+               LEFT JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
               WHERE t.scope_id = ?1 ",
             $t
         )
@@ -49,7 +65,7 @@ const FACTS_ONE: &str = facts_sql!("AND task_id = ?2", "AND task_id = ?2", "AND 
 /// The full rebuild's (and the migration's) fact rows.
 const FACTS_ALL: &str = concat!(
     "INSERT INTO task_flow (scope_id, task_id, project_id, created_at, claimed_at, in_pr_at,
-                            merged_at, released_at, done_at)
+                            merged_at, released_at, done_at, first_push_at, deployed_at)
      SELECT ?1, f.* FROM (",
     facts_sql!("", "", ""),
     ") f"
@@ -108,7 +124,9 @@ macro_rules! spans_sql {
             " UNION ALL ",
             span_sql!("in_pr_to_merged", "in_pr_at", "merged_at", $p),
             " UNION ALL ",
-            span_sql!("merged_to_released", "merged_at", "released_at", $p)
+            span_sql!("merged_to_released", "merged_at", "released_at", $p),
+            " UNION ALL ",
+            span_sql!("push_to_deployed", "first_push_at", "deployed_at", $p)
         )
     };
 }
@@ -166,6 +184,8 @@ fn facts_from(row: &SqliteRow) -> StoreResult<TaskFlowFacts> {
         merged: opt_ts(row, "merged_at")?,
         released: opt_ts(row, "released_at")?,
         done: opt_ts(row, "done_at")?,
+        first_push: opt_ts(row, "first_push_at")?,
+        deployed: opt_ts(row, "deployed_at")?,
     })
 }
 
@@ -176,7 +196,8 @@ async fn stored(
     task: &str,
 ) -> StoreResult<Option<TaskFlowFacts>> {
     sqlx::query(
-        "SELECT project_id, created_at, claimed_at, in_pr_at, merged_at, released_at, done_at
+        "SELECT project_id, created_at, claimed_at, in_pr_at, merged_at, released_at, done_at,
+                first_push_at, deployed_at
            FROM task_flow WHERE scope_id = ?1 AND task_id = ?2",
     )
     .bind(in_scope)
@@ -221,13 +242,14 @@ async fn store_facts(
     };
     sqlx::query(
         "INSERT INTO task_flow (scope_id, task_id, project_id, created_at, claimed_at, in_pr_at,
-                                merged_at, released_at, done_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                merged_at, released_at, done_at, first_push_at, deployed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (scope_id, task_id) DO UPDATE SET
              project_id = excluded.project_id, created_at = excluded.created_at,
              claimed_at = excluded.claimed_at, in_pr_at = excluded.in_pr_at,
              merged_at = excluded.merged_at, released_at = excluded.released_at,
-             done_at = excluded.done_at",
+             done_at = excluded.done_at, first_push_at = excluded.first_push_at,
+             deployed_at = excluded.deployed_at",
     )
     .bind(in_scope)
     .bind(task)
@@ -238,6 +260,8 @@ async fn store_facts(
     .bind(f.merged.map(ts::enc))
     .bind(f.released.map(ts::enc))
     .bind(f.done.map(ts::enc))
+    .bind(f.first_push.map(ts::enc))
+    .bind(f.deployed.map(ts::enc))
     .execute(&mut *c)
     .await?;
     Ok(())
@@ -279,14 +303,68 @@ pub(super) async fn refresh_task_flow(
     in_scope: &str,
     task: TaskId,
 ) -> StoreResult<()> {
-    let id = task.to_string();
-    let old = stored(c, in_scope, &id).await?;
-    let new = computed(c, in_scope, &id).await?;
+    refresh_id(c, in_scope, &task.to_string()).await
+}
+
+async fn refresh_id(c: &mut SqliteConnection, in_scope: &str, id: &str) -> StoreResult<()> {
+    let old = stored(c, in_scope, id).await?;
+    let new = computed(c, in_scope, id).await?;
     if old == new {
         return Ok(());
     }
-    store_facts(c, in_scope, &id, new.as_ref()).await?;
+    store_facts(c, in_scope, id, new.as_ref()).await?;
     apply_deltas(c, in_scope, &flow_change(old.as_ref(), new.as_ref())).await
+}
+
+/// `project`'s delivery stages changed (its settings, or a project merge): refreshes its
+/// tasks whose deployed mark can follow them, the ones with a `released` stage.
+pub(super) async fn refresh_project_flow(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    project: &str,
+) -> StoreResult<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT task_id FROM task_flow
+          WHERE scope_id = ?1 AND project_id = ?2 AND released_at IS NOT NULL
+          ORDER BY task_id",
+    )
+    .bind(in_scope)
+    .bind(project)
+    .fetch_all(&mut *c)
+    .await?;
+    for id in &ids {
+        refresh_id(c, in_scope, id).await?;
+    }
+    Ok(())
+}
+
+/// The first-push-to-deployed samples deployed in `[since, until)`, of every project or of
+/// one: `(first_push_at, deployed_at)`, oldest deployment first.
+pub(super) async fn push_to_deploy_samples(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    filter: &DeliveryWaitFilter,
+) -> StoreResult<Vec<FlowSample>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT first_push_at, deployed_at FROM task_flow
+          WHERE scope_id = ?1 AND deployed_at >= ?2 AND deployed_at < ?3
+            AND deployed_at >= first_push_at AND (?4 IS NULL OR project_id = ?4)
+          ORDER BY deployed_at, task_id",
+    )
+    .bind(in_scope)
+    .bind(ts::enc(filter.since))
+    .bind(ts::enc(filter.until))
+    .bind(filter.project.map(|p| p.to_string()))
+    .fetch_all(&mut *c)
+    .await?;
+    rows.iter()
+        .map(|(s, e)| {
+            Ok(FlowSample {
+                started_at: ts::dec(s)?,
+                ended_at: ts::dec(e)?,
+            })
+        })
+        .collect()
 }
 
 /// A project merge moved `src`'s tasks to `dst`: their facts follow, and both projects'

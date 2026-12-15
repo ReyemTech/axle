@@ -126,12 +126,13 @@ pub(super) fn stage_aggregates(
         .collect()
 }
 
-pub(super) const STAGES: [(&str, &str); 5] = [
+pub(super) const STAGES: [(&str, &str); 6] = [
     ("cycle_time", "Created to done"),
     ("open_to_claimed", "Open to claimed"),
     ("claimed_to_in_pr", "Claimed to In PR"),
     ("in_pr_to_merged", "In PR to Merged"),
     ("merged_to_released", "Merged to Released"),
+    ("push_to_deployed", "First push to deployed"),
 ];
 
 pub(super) fn stages(rows: Vec<StageAggregate>) -> Vec<ProcessStageMetrics> {

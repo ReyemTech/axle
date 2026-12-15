@@ -562,6 +562,7 @@ store_matrix!(
                     merged_at: None,
                     merge_commit_sha: None,
                     mergeable: None,
+                    opened_at: None,
                 },
                 T0,
             )

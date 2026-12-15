@@ -95,6 +95,7 @@ async fn project(f: &Fx, repo: &str) -> TaskId {
                 merged_at: None,
                 merge_commit_sha: None,
                 mergeable: Some("clean".into()),
+                opened_at: None,
             },
             T0,
         )

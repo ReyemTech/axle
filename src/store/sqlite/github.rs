@@ -515,6 +515,23 @@ impl SqliteStore {
         .bind(s.default_branch.as_deref().map(|b| cap_chars(b, 255)))
         .execute(&mut *tx)
         .await?;
+        // The PR's opening time moves the task's first push (`task_flow.first_push_at`).
+        if let Some(opened) = s.opened_at {
+            let task: Option<String> = sqlx::query_scalar(
+                "UPDATE task_prs SET opened_at = ?4
+                  WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 AND opened_at IS NOT ?4
+                  RETURNING task_id",
+            )
+            .bind(in_scope)
+            .bind(&s.repo)
+            .bind(s.number)
+            .bind(ts::enc(opened))
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(task) = task {
+                super::task_flow::refresh_task_flow(&mut tx, in_scope, uuid_of(&task)?).await?;
+            }
+        }
         tx.commit().await?;
         Ok(Some(previous))
     }

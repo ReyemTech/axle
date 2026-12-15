@@ -61,7 +61,9 @@ async fn facts(raw: &RawDb) -> Vec<String> {
                 || ' ' || COALESCE(CAST(in_pr_at AS TEXT), '-') || ' '
                 || COALESCE(CAST(merged_at AS TEXT), '-') || ' '
                 || COALESCE(CAST(released_at AS TEXT), '-') || ' '
-                || COALESCE(CAST(done_at AS TEXT), '-')
+                || COALESCE(CAST(done_at AS TEXT), '-') || ' '
+                || COALESCE(CAST(first_push_at AS TEXT), '-') || ' '
+                || COALESCE(CAST(deployed_at AS TEXT), '-')
            FROM task_flow ORDER BY 1",
     )
     .await
@@ -432,6 +434,165 @@ store_matrix!(reopen_and_regression_subtract_the_old_span, |store: Arc<
     assert_flow_matches_raw(&*store, &f.filters(), "after an unlink").await;
 });
 
+/// The first-push-to-deployed samples of every project over all of the scenario.
+async fn deploy_samples(f: &Flow) -> Vec<i64> {
+    f.store
+        .push_to_deploy_samples(&axle::store::DeliveryWaitFilter {
+            project: None,
+            since: T0 - Duration::days(1),
+            until: f.clock.now() + Duration::seconds(1),
+        })
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.seconds())
+        .collect()
+}
+
+/// One task of the git project claimed, its PR `number` linked and the task finished, then
+/// moved through `steps` stages; the time its PR was linked.
+async fn shipped(f: &Flow, number: i64, steps: usize) -> (axle::domain::TaskId, OffsetDateTime) {
+    let task = f
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: f.pa(),
+                title: format!("ship {number}"),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.tasks.claim(&f.a, task.id).await.unwrap();
+    f.clock.advance(Duration::minutes(10));
+    let linked = f.clock.now();
+    f.delivery
+        .link_pr(
+            Caller::Human,
+            task.id,
+            &format!("https://github.com/acme/flow/pull/{number}"),
+        )
+        .await
+        .unwrap();
+    f.clock.advance(Duration::minutes(20));
+    f.tasks
+        .complete(
+            &f.a,
+            task.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..steps {
+        f.clock.advance(Duration::hours(1));
+        f.delivery.advance(task.id).await.unwrap();
+    }
+    (task.id, linked)
+}
+
+// First push to deployed: the first push is the earlier of the PR's opening (GitHub's
+// `createdAt`) and its link; a task is deployed at its Deployed stage, or at Released while
+// that is the project's last stage, and a stage change re-reads the released tasks.
+store_matrix!(
+    first_push_to_deployed_follows_prs_and_stages,
+    |store: Arc<dyn Store>| async move {
+        let f = Flow::new(store.clone()).await;
+        // In PR, then merged and released: the last stage.
+        let (task, linked) = shipped(&f, 1, 0).await;
+        let opened = linked - Duration::hours(2);
+        let snap = |opened_at| axle::store::PrSnapshot {
+            repo: "acme/flow".into(),
+            number: 1,
+            state: axle::domain::PrState::Open,
+            title: "ship".into(),
+            head_ref: "feat/x".into(),
+            head_sha: "abc".into(),
+            base_ref: "main".into(),
+            default_branch: Some("main".into()),
+            merged_at: None,
+            merge_commit_sha: None,
+            mergeable: None,
+            opened_at,
+        };
+        assert!(
+            store
+                .update_pr_snapshot(&snap(Some(opened)), f.clock.now())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for _ in 0..2 {
+            f.clock.advance(Duration::hours(1));
+            f.delivery.advance(task).await.unwrap();
+        }
+        let released = f.clock.now();
+        assert_eq!(
+            deploy_samples(&f).await,
+            [(released - opened).whole_seconds()]
+        );
+        // An opening time after the link leaves the first push at the link.
+        store
+            .update_pr_snapshot(&snap(Some(linked + Duration::minutes(5))), f.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(
+            deploy_samples(&f).await,
+            [(released - linked).whole_seconds()]
+        );
+        // No opening time keeps the stored one.
+        store
+            .update_pr_snapshot(&snap(None), f.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(
+            deploy_samples(&f).await,
+            [(released - linked).whole_seconds()]
+        );
+        assert_flow_matches_raw(&*store, &f.filters(), "released is the last stage").await;
+
+        // Deployed enabled: a released task is not deployed yet.
+        let project = f.a.project.as_ref().unwrap();
+        let all = vec![
+            DeliveryStage::InPr,
+            DeliveryStage::Merged,
+            DeliveryStage::Released,
+            DeliveryStage::Deployed,
+        ];
+        f.delivery.set_stages(project, all.clone()).await.unwrap();
+        assert!(deploy_samples(&f).await.is_empty());
+        assert_flow_matches_raw(&*store, &f.filters(), "deployed enabled").await;
+        // A task deployed: from its link to its Deployed stage, three stages on.
+        let (_, linked2) = shipped(&f, 2, 3).await;
+        let deployed = f.clock.now();
+        assert_eq!(
+            deploy_samples(&f).await,
+            [(deployed - linked2).whole_seconds()]
+        );
+        // One still in progress counts as such.
+        shipped(&f, 3, 1).await;
+        let m = store.process_metrics(&f.filters()[0]).await.unwrap();
+        let stage = m
+            .stages
+            .iter()
+            .find(|s| s.stage == "push_to_deployed")
+            .unwrap();
+        assert_eq!((stage.completed.samples, stage.in_progress.samples), (1, 1));
+        assert_flow_matches_raw(&*store, &f.filters(), "deployed").await;
+
+        // Deployed turned off again: the released task counts once more.
+        f.delivery
+            .set_stages(project, all[..3].to_vec())
+            .await
+            .unwrap();
+        assert_eq!(deploy_samples(&f).await.len(), 2);
+        assert_flow_matches_raw(&*store, &f.filters(), "deployed turned off").await;
+    }
+);
+
 store_matrix_raw!(
     a_damaged_flow_rollup_is_repaired_by_a_rebuild,
     |store: Arc<dyn Store>, raw: RawDb| async move {
@@ -604,6 +765,20 @@ mod backfill {
         assert!(state.cursor.is_some());
         let (backfilled, backfilled_facts) = (cells(&raw).await, facts(&raw).await);
         assert!(!backfilled.is_empty());
+        assert!(
+            backfilled.iter().any(|c| c.contains("|push_to_deployed ")),
+            "the backfill adds first push to deployed"
+        );
+        // The PR's opening time, read from its stored snapshot, is its task's first push.
+        let opened = raw
+            .texts(
+                "SELECT CAST(f.first_push_at AS TEXT) FROM task_flow f
+                   JOIN task_prs p ON p.scope_id = f.scope_id AND p.task_id = f.task_id
+                  WHERE p.number = 7",
+            )
+            .await;
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].starts_with("2020-01-02"), "{opened:?}");
         let mut filters = Vec::new();
         for project in [None, Some(common::bench::id_of(1, 2).into())] {
             for (since, at) in [
@@ -638,9 +813,46 @@ mod backfill {
         ))
         .await
         .unwrap();
-        let s = Seeder::new(raw, token, Sizes::at(0.004)).await;
+        let s = Seeder::new(raw.clone(), token, Sizes::at(0.004)).await;
         s.base().await;
         s.tasks().await;
+        // First push to deployed: every project's stages end at `released`, each merged task
+        // is released when it merged, and each task in a PR has its PR linked then. One PR
+        // has a stored snapshot that says it was opened long before.
+        let stages = if raw.is_sqlite() {
+            "'[\"in_pr\",\"merged\",\"released\"]'"
+        } else {
+            "CAST('[\"in_pr\",\"merged\",\"released\"]' AS jsonb)"
+        };
+        for sql in [
+            format!(
+                "INSERT INTO project_delivery (scope_id, project_id, stages, updated_at)
+                 SELECT scope_id, id, {stages}, created_at FROM projects"
+            ),
+            "INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied)
+             SELECT scope_id, task_id, 'released', reached_at, FALSE FROM task_stages
+              WHERE stage = 'merged'"
+                .to_string(),
+            "INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url, linked_by,
+                                   linked_at)
+             SELECT s.scope_id, s.task_id, t.project_id, 'acme/flow', NULL,
+                    'https://example.com/' || CAST(s.task_id AS TEXT), 'agent', s.reached_at
+               FROM task_stages s JOIN tasks t ON t.scope_id = s.scope_id AND t.id = s.task_id
+              WHERE s.stage = 'in_pr'"
+                .to_string(),
+            "UPDATE task_prs SET number = 7 WHERE url = (SELECT MIN(url) FROM task_prs)"
+                .to_string(),
+            "INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha,
+                                       base_sha, state, draft, ci, merge_state, snapshot,
+                                       credential, taken_at)
+             VALUES ((SELECT scope_id FROM tasks LIMIT 1), 'github', 'github.com', 'Acme/Flow',
+                     7, 'h', 'b', 'open', FALSE, 'none', 'clean',
+                     '{\"change\": {\"opened_at\": \"2020-01-02T03:04:05Z\"}}', 'c',
+                     '2026-01-01T00:00:00.000000Z')"
+                .to_string(),
+        ] {
+            raw.execute_raw(&sql).await.unwrap();
+        }
         s.now
     }
 
