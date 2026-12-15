@@ -1947,6 +1947,27 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
+        self.timed("record_ready_wait", self.inner.record_ready_wait(w))
+            .await
+    }
+
+    async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
+        self.timed("task_delivery_waits", self.inner.task_delivery_waits(task))
+            .await
+    }
+
+    async fn delivery_wait_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<WaitSample>> {
+        self.timed(
+            "delivery_wait_samples",
+            self.inner.delivery_wait_samples(filter),
+        )
+        .await
+    }
+
     async fn process_metrics_raw(
         &self,
         filter: &ProcessMetricsFilter,

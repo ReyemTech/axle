@@ -265,6 +265,80 @@ pub fn merge_readiness_with_removals(
     }
 }
 
+/// Current-head merge-queue removals for the PRs on `stack`, for `merge_readiness_with_removals`
+/// (the board and the ready-to-merge wait read them alike). The snapshot is structured forge
+/// state; `note_dequeued`'s ledger detail supplies the lower-PR attribution added by the rule.
+pub async fn queue_removals(
+    store: &dyn crate::store::Store,
+    host: &str,
+    stack: &[TaskPr],
+) -> crate::store::StoreResult<std::collections::HashMap<String, RemovedFromQueue>> {
+    use crate::delivery::engine::model::PrSnapshot;
+    use crate::store::{ActionOutcome, EngineActionFilter, PrKey};
+
+    let mut removals = std::collections::HashMap::new();
+    for pr in stack
+        .iter()
+        .filter(|p| p.state == crate::domain::PrState::Open)
+    {
+        let (Some(number), Some(head)) = (pr.number, pr.head_sha.as_deref()) else {
+            continue;
+        };
+        let key = PrKey {
+            forge: "github".into(),
+            host: host.to_string(),
+            repo_path: pr.repo.to_ascii_lowercase(),
+            number,
+        };
+        let Some(stored) = store.pr_snapshot(&key).await? else {
+            continue;
+        };
+        let Ok(snapshot) = serde_json::from_value::<PrSnapshot>(stored.snapshot) else {
+            continue;
+        };
+        let Some(removed) = snapshot.dequeued() else {
+            continue;
+        };
+
+        let actions = store
+            .list_engine_actions(&EngineActionFilter {
+                repo_path: Some(pr.repo.to_ascii_lowercase()),
+                number: Some(number),
+                head_sha: Some(head.to_string()),
+                rule: Some("dequeue_note".into()),
+                outcome: Some(ActionOutcome::Done),
+                limit: 100,
+                ..EngineActionFilter::default()
+            })
+            .await?;
+        let removed_at = removed
+            .at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let failed_lower_pr = actions
+            .iter()
+            .find(|action| {
+                action.key.host == host
+                    && action.key.forge == "github"
+                    && action.action_kind.as_deref() == Some("note_dequeued")
+                    && action.detail.get("at").and_then(serde_json::Value::as_str)
+                        == Some(removed_at.as_str())
+            })
+            .and_then(|action| action.detail.get("failed_lower_pr"))
+            .and_then(serde_json::Value::as_i64);
+        if let Some(removed) = current_queue_removal(
+            head,
+            &snapshot.change.head_sha,
+            snapshot.queued().is_some(),
+            Some(removed),
+            failed_lower_pr,
+        ) {
+            removals.insert(pr.url.clone(), removed);
+        }
+    }
+    Ok(removals)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use time::macros::datetime;

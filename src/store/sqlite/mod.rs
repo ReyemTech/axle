@@ -28,6 +28,7 @@ use super::{
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome};
+use super::{DeliveryWait, DeliveryWaitFilter, ReadyWaitWrite, WaitSample};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
@@ -50,6 +51,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod delivery_merges;
+mod delivery_waits;
 mod done_ack;
 mod engine;
 mod engine_sends;
@@ -1844,6 +1846,21 @@ impl Store for SqliteStore {
 
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         SqliteStore::process_metrics(self, filter).await
+    }
+
+    async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
+        SqliteStore::record_ready_wait(self, w).await
+    }
+
+    async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
+        SqliteStore::task_delivery_waits(self, task).await
+    }
+
+    async fn delivery_wait_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<WaitSample>> {
+        SqliteStore::delivery_wait_samples(self, filter).await
     }
 
     async fn process_metrics_raw(

@@ -7,8 +7,8 @@ use super::settings;
 use crate::delivery::followups::{FOLLOWUP_WINDOW, FollowupCounts, MergeOutcome, count};
 use crate::domain::{ProjectId, TaskId};
 use crate::store::{
-    DeliveryMergeFilter, ProcessCiCause, ProcessFlakes, ProcessMetricsFilter, ProcessReviewRounds,
-    ProcessStageMetrics, Store, StoreError,
+    DeliveryMergeFilter, DeliveryWaitFilter, ProcessCiCause, ProcessFlakes, ProcessMetricsFilter,
+    ProcessReviewRounds, ProcessStageMetrics, Store, StoreError, WaitKind, WaitSample,
 };
 
 pub const PERIODS: [u8; 3] = [7, 30, 90];
@@ -51,10 +51,105 @@ pub struct ProcessMetricsReport {
 /// Weeks the follow-up strip shows.
 pub const FOLLOWUP_WEEKS: usize = 12;
 
-/// Delivery health: what happened after merges (see `delivery::followups`).
+/// Delivery health: what happened after merges (see `delivery::followups`) and how long
+/// work waited on the owner (see `store::delivery_waits`).
 #[derive(Debug, Serialize)]
 pub struct DeliveryHealth {
     pub followups: FollowupReport,
+    /// One entry per kind of wait, in `WaitKind::ALL` order.
+    pub owner_waits: Vec<OwnerWaitReport>,
+}
+
+/// How long one kind of wait on the owner took: the episodes answered in the selected
+/// period, the one before it and each of the last `FOLLOWUP_WEEKS` weeks (dated by when
+/// the owner answered).
+#[derive(Debug, Serialize)]
+pub struct OwnerWaitReport {
+    pub kind: WaitKind,
+    #[serde(skip)]
+    pub label: &'static str,
+    pub current: WaitStats,
+    pub previous: WaitStats,
+    /// Oldest first; the last one ends at the snapshot.
+    pub weeks: Vec<WaitStats>,
+}
+
+/// The p50 and p90 (nearest rank) of the waits answered in `[start, end)`, in seconds.
+#[derive(Debug, Serialize)]
+pub struct WaitStats {
+    pub start: String,
+    pub end: String,
+    pub samples: i64,
+    pub p50_seconds: Option<i64>,
+    pub p90_seconds: Option<i64>,
+}
+
+/// The value at percentile `p` (0 < p <= 1) of `sorted` by nearest rank; `None` when empty.
+pub fn nearest_rank(sorted: &[i64], p: f64) -> Option<i64> {
+    let n = sorted.len();
+    (n > 0).then(|| sorted[((p * n as f64).ceil() as usize).clamp(1, n) - 1])
+}
+
+impl WaitStats {
+    fn of(
+        samples: &[WaitSample],
+        kind: WaitKind,
+        start: OffsetDateTime,
+        end: OffsetDateTime,
+    ) -> Self {
+        let mut secs: Vec<i64> = samples
+            .iter()
+            .filter(|s| s.kind == kind && s.ended_at >= start && s.ended_at < end)
+            .map(WaitSample::seconds)
+            .collect();
+        secs.sort_unstable();
+        Self {
+            start: timestamp(start),
+            end: timestamp(end),
+            samples: secs.len() as i64,
+            p50_seconds: nearest_rank(&secs, 0.5),
+            p90_seconds: nearest_rank(&secs, 0.9),
+        }
+    }
+
+    /// The week's first day, as the strip labels it (`Dec 7`).
+    pub fn start_label(&self) -> String {
+        OffsetDateTime::parse(&self.start, &Rfc3339)
+            .map(|t| format!("{} {}", month_abbr(t.month()), t.day()))
+            .unwrap_or_default()
+    }
+}
+
+async fn owner_waits(
+    store: &dyn Store,
+    project: Option<ProjectId>,
+    days: u8,
+    now: OffsetDateTime,
+) -> Result<Vec<OwnerWaitReport>, StoreError> {
+    let period = Duration::days(i64::from(days));
+    let week = Duration::days(7);
+    let since = now - period;
+    let weeks_start = now - week * FOLLOWUP_WEEKS as i32;
+    let samples = store
+        .delivery_wait_samples(&DeliveryWaitFilter {
+            project,
+            since: (since - period).min(weeks_start),
+            until: now,
+        })
+        .await?;
+    Ok(WaitKind::ALL
+        .into_iter()
+        .map(|kind| OwnerWaitReport {
+            kind,
+            label: kind.label(),
+            current: WaitStats::of(&samples, kind, since, now),
+            previous: WaitStats::of(&samples, kind, since - period, since),
+            weeks: (0..FOLLOWUP_WEEKS as i32)
+                .rev()
+                .map(|i| WaitStats::of(&samples, kind, now - week * (i + 1), now - week * i))
+                .collect(),
+        })
+        .collect())
 }
 
 /// The follow-up rate of the selected period, the one before it and the last
@@ -266,6 +361,7 @@ pub async fn report(
         })
         .collect();
     let followups = followups(store, project_id, days, now).await?;
+    let owner_waits = owner_waits(store, project_id, days, now).await?;
     let flake_rate = (metrics.flakes.failure_episodes > 0)
         .then(|| metrics.flakes.recovered as f64 / metrics.flakes.failure_episodes as f64);
 
@@ -282,6 +378,25 @@ pub async fn report(
         flake_rate,
         stalled_tasks,
         refused_wakes: metrics.refused_wakes,
-        delivery: DeliveryHealth { followups },
+        delivery: DeliveryHealth {
+            followups,
+            owner_waits,
+        },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest_rank;
+
+    #[test]
+    fn nearest_rank_percentiles() {
+        assert_eq!(nearest_rank(&[], 0.5), None);
+        assert_eq!(nearest_rank(&[7], 0.9), Some(7));
+        let ten: Vec<i64> = (1..=10).collect();
+        assert_eq!(nearest_rank(&ten, 0.5), Some(5));
+        assert_eq!(nearest_rank(&ten, 0.9), Some(9));
+        assert_eq!(nearest_rank(&[1, 2, 3], 0.5), Some(2));
+        assert_eq!(nearest_rank(&[1, 2, 3], 0.9), Some(3));
+    }
 }

@@ -201,6 +201,10 @@ impl DeliveryService {
         &self.store
     }
 
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     /// Publishes `TaskChanged` on `bus` after every change this service makes.
     pub fn with_events(mut self, bus: EventBus) -> Self {
         self.events = Some(bus);

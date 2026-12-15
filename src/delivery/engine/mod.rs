@@ -28,6 +28,7 @@ pub mod risk_tiers;
 pub mod rules;
 pub mod runner;
 pub mod status;
+pub mod waits;
 pub mod webhook;
 
 pub use extend::{ExtensionError, ObserverExtension};

@@ -569,7 +569,34 @@ impl Projector {
     ///   list (`files_listed`) and the reservations at this head were recorded from a
     ///   stand-in (the query's first page, kept when the files read failed). A listed list
     ///   is applied once at its head, however incomplete (an oversized PR) it is.
+    ///
+    /// Once an open PR's rows are written, the task's wait on the owner's merge follows the
+    /// stack as the board badge judges it (`super::waits::reading`); a merged or closed PR
+    /// ends it in `DeliveryService::apply_change`, before its row moves.
     pub async fn project(
+        &self,
+        snap: &PrSnapshot,
+        previous: Option<&PrSnapshot>,
+    ) -> Result<Option<Task>, DeliveryError> {
+        let task = self.project_rows(snap, previous).await?;
+        if snap.change.state == CrState::Open
+            && let Some(task) = &task
+        {
+            let github_host = (snap.repo.forge == super::model::ForgeKind::Github)
+                .then_some(snap.repo.host.as_str());
+            super::waits::reading(
+                &**self.delivery.store(),
+                task.id,
+                &**self.delivery.clock(),
+                github_host,
+            )
+            .await?;
+        }
+        Ok(task)
+    }
+
+    /// `project` without the wait step.
+    async fn project_rows(
         &self,
         snap: &PrSnapshot,
         previous: Option<&PrSnapshot>,

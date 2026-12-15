@@ -606,8 +606,21 @@ pub async fn seed_all(raw: &RawDb) {
     seed_delivery_merges(raw).await;
 }
 
-/// Two merges of `acme/web` (one reverting the other) and a counted file of the first.
+/// Two merges of `acme/web` (one reverting the other), a counted file of the first, and
+/// two wait episodes of task `K1` (a ready stretch the owner merged, a plan still waiting).
 pub async fn seed_delivery_merges(raw: &RawDb) {
+    raw.execute(&format!(
+        "INSERT INTO delivery_waits
+           (id, task_id, kind, started_at, ended_at, outcome, repo, number)
+           VALUES ('01900000-0000-7000-8000-000000002301', '{K1}', 'ready_to_merge', {}, {},
+                   'answered', 'acme/web', 7),
+                  ('01900000-0000-7000-8000-000000002302', '{K1}', 'plan_approval', {}, NULL,
+                   NULL, NULL, NULL)",
+        ts(20),
+        ts(28),
+        ts(21)
+    ))
+    .await;
     raw.execute(&format!(
         r#"INSERT INTO delivery_merges
            (project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,

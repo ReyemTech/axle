@@ -1478,6 +1478,24 @@ impl Store for PausingStore {
         self.inner.process_metrics(filter).await
     }
 
+    async fn record_ready_wait(&self, w: &ReadyWaitWrite<'_>) -> StoreResult<bool> {
+        self.before("record_ready_wait").await;
+        self.inner.record_ready_wait(w).await
+    }
+
+    async fn task_delivery_waits(&self, task: TaskId) -> StoreResult<Vec<DeliveryWait>> {
+        self.before("task_delivery_waits").await;
+        self.inner.task_delivery_waits(task).await
+    }
+
+    async fn delivery_wait_samples(
+        &self,
+        filter: &DeliveryWaitFilter,
+    ) -> StoreResult<Vec<WaitSample>> {
+        self.before("delivery_wait_samples").await;
+        self.inner.delivery_wait_samples(filter).await
+    }
+
     async fn process_metrics_raw(
         &self,
         filter: &ProcessMetricsFilter,

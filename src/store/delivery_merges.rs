@@ -149,8 +149,9 @@ pub fn merged_row(
     }
 }
 
-/// Who merged a PR by Axle's records: an `auto_merged` event (or a live auto-merge action)
-/// naming it is `auto`, a `merged_from_ui` event (or a pending task-page merge) is `ui`.
+/// Who merged a PR by Axle's records: an `auto_merged` event (or a live auto-merge action:
+/// a `merge_pr` on it, or a `merge_stack` whose `heads` list it, as an upper PR of the stack
+/// is not the row's own number) naming it is `auto`, a `merged_from_ui` event (or a pending task-page merge) is `ui`.
 pub fn axle_merged_by(auto: bool, ui: bool) -> MergedByKind {
     if auto {
         MergedByKind::Auto

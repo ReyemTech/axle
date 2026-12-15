@@ -36,6 +36,11 @@ impl MetricsPage {
         count_change_words(*current, *previous)
     }
 
+    /// A wait as the page shows it: `3h 5m`, or `No samples`.
+    fn wait(&self, seconds: &Option<i64>) -> String {
+        seconds.map_or_else(|| "No samples".to_string(), |s| self.age(&s))
+    }
+
     fn age(&self, seconds: &i64) -> String {
         match *seconds {
             86_400.. => format!("{}d {}h", seconds / 86_400, seconds / 3_600 % 24),

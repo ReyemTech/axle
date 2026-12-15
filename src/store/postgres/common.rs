@@ -229,6 +229,9 @@ pub(super) async fn insert_event(
     .execute(&mut *conn)
     .await?;
     close_task_delegations(&mut *conn, event.task_id, event.at).await?;
+    // A status, plan or wait change records an event after it: the plan and blocked
+    // episodes follow the row in this transaction.
+    super::delivery_waits::follow_task_event(&mut *conn, event).await?;
     // Every change to a task's flow marks (created, claimed, done, reopened, a stage)
     // records an event after it: the task-flow rollup follows in this transaction.
     super::task_flow::refresh_task_flow(conn, event.task_id).await

@@ -51,6 +51,36 @@ counts in the task's project. Fix-forwards compare up
 to 300 changed file paths per pull request; a larger pull request is compared
 on its first 300.
 
+### Time waiting for you
+
+Below the follow-up rate, **Time waiting for you** reports how long work waited
+on the owner, as the median (p50), the 90th percentile (p90) and the number of
+samples, for the selected period and the one before it. A strip shows each
+kind's p50 and samples for the last 12 weeks. Percentiles use the nearest rank:
+p90 of three waits is the longest. Each wait is dated by when it was answered.
+
+- **Ready to merge** runs from the start of the last unbroken stretch in which
+  the board showed the task's pull request stack **Ready to merge** until a
+  pull request of the stack merged. Axle uses the badge's own rule: the task is
+  delivering, and every open pull request of the stack has passing CI, a review
+  on its current head, no change request, merge state clean and is not in the
+  merge queue. A push, red CI, a conflict or any other blocker ends the stretch
+  with no sample; the next Ready reading starts a new one. A pull request that
+  Axle auto-merged is left out, and so is one closed without merging.
+- **Plan approval** runs from a plan's submission until you approved it or
+  asked for changes. A plan resubmitted after changes is a new sample. A plan
+  still waiting when its task is cancelled or done is not a sample.
+- **Blocked on you** runs from a block waiting on you until the task was
+  unblocked, resumed, finished or cancelled, or its wait moved to a task or to
+  something outside Axle. Updating the block's reason keeps the wait.
+
+The delivery engine reads the stack each time it observes one of its pull
+requests, so a Ready stretch starts at the first observation that reads it
+Ready, and a blocker that comes and goes between two observations is not seen.
+On upgrade, plan approvals and blocks on you are backfilled from task history;
+Ready stretches were never recorded, so they start with the next observation.
+A wait counts in the project of its task.
+
 ## Cycle time
 
 The page shows the number of samples and the average duration for each interval.
