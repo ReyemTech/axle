@@ -67,10 +67,10 @@ cargo run --release --example soak -- --backend postgres \
 cargo run --release --example soak -- --soak-secs 900 --agents 100
 ```
 
-Each step starts its own `axl serve` on a free loopback port, with a temp SQLite file or a
+In the default local mode each step starts its own `axl serve` on a free loopback port, with a temp SQLite file or a
 new database on the given Postgres (which must be on loopback; the database is dropped
-afterwards). The harness never contacts another server and refuses port 7420 and a
-non-loopback `--pg-url`. It kills its server when the step ends, on Ctrl-C, on a panic, and
+afterwards). Locally the harness never contacts another server and refuses port 7420 and a
+non-loopback `--pg-url` (remote mode, below, is the one way to drive another server). It kills its server when the step ends, on Ctrl-C, on a panic, and
 through a watchdog process if the harness itself is killed. The server's token limit is
 lifted, since one token stands in for every simulated machine.
 
@@ -111,6 +111,72 @@ is divided by the time its scrapes cover, so a missed scrape or another `--scrap
 leaves it unchanged.
 On SQLite the WAL file size is also sampled every 5 s with RSS, and on every backend the
 server's CPU use as `ps` reports it.
+
+The run also prints `summary.md` and `summary.json` on stdout when it ends. `summary.json`
+records the machine the harness ran on: CPU, cores and memory, the cgroup's memory and CPU
+limits when it runs in a container, and `NODE_TYPE` and `NODE_NAME` when they are set.
+
+#### Remote mode: a staging server
+
+`--target-url URL` drives a server that is already running instead of starting one, so a run
+can measure a staging deployment on the hardware it will have in production. It starts no
+server and creates no database; each step registers new projects and sessions under names
+unique to the run and step (`github.com/axl-soak/r<run>-s<step>-team-<n>`, hosts
+`soak-r<run>-s<step>-<n>`), so steps do not share state even though they share the
+database. The database therefore keeps every step's rows: run the soak against a staging
+database you can throw away.
+
+```sh
+export AXL_SOAK_TOKEN=...                 # a token of the staging server; never printed
+cargo run --release --example soak -- --target-url http://axle.axle-soak.svc:7420 --staging \
+  --metrics-url http://axle-metrics.axle-soak.svc:9420/metrics \
+  --ladder 10,50,100 --step-secs 300
+```
+
+- **The guard.** The harness refuses `axle.cac-1.reyem.tech` whatever the flags say, and
+  any host that is not loopback, an in-cluster service (`*.svc`, `*.svc.cluster.local`) or a
+  host named with `--staging-host` (exact match, repeatable). Every target but loopback also
+  needs `--staging`, which confirms it is a staging server. The same guard applies to
+  `--metrics-url` and `--pg-stat-url`.
+- **The token** comes only from `AXL_SOAK_TOKEN`, is checked against `GET /v1/settings`
+  before the first step, and is never printed or written to the output.
+- **Settings.** Agents cannot write settings, so the staging owner's settings must already
+  have `work.wake_on_new_task = true`, `work.autonomy = pickup` and
+  `work.autonomy_idle_minutes = 5`; the harness reads them back and stops if they differ
+  (a staging server with `AXL_UI_AUTH=none` gets them through its web UI, as locally). Lift
+  the server's per-token rate limit too (`AXL_RATE_LIMIT_PER_SEC` and
+  `AXL_RATE_LIMIT_BURST`, for example `1000000`), since one token stands in for every
+  simulated machine.
+- **Server resources** come from the server's own metrics listener (`AXL_METRICS_BIND`):
+  `axl_process_resident_memory_bytes` and `axl_process_open_fds` every 5 s, plus the store
+  profile as locally. No Prometheus is needed. Without `--metrics-url` the reports have no
+  memory, descriptors or store profile. Sockets and CPU are not sampled remotely.
+- **Postgres connections**: `--pg-stat-url` (or `AXL_SOAK_PG_STAT_URL`, better for a URL
+  with a password) on the staging database counts its connections in `pg_stat_activity`.
+- **The server's log** is not read: check the pod's log (`kubectl logs`) for busy, locked,
+  internal and pool-timeout errors yourself. `summary.json` names the target URL, the run's
+  name prefix and the server's version (from `axl_build_info`).
+
+#### Cluster soak
+
+`Dockerfile.soak` builds a linux/arm64 image that holds only the harness (as
+`/usr/local/bin/axl-soak`), and the manual **soak image** workflow
+(`.github/workflows/soak-image.yml`, run it from the Actions tab) pushes it as
+`ghcr.io/reyemtech/axle-soak:<commit sha>`. `deploy/soak/job.yaml` runs it as a Job in the
+staging namespace `axle-soak` against `http://axle.axle-soak.svc:7420`:
+
+1. Deploy a staging Axle as release `axle` in namespace `axle-soak` with the metrics
+   listener on, the rate limits lifted and the settings above.
+2. Store a token of that server:
+   `kubectl -n axle-soak create secret generic axle-soak-token --from-literal=token=<token>`.
+3. Put the image's commit sha and the node type in `deploy/soak/job.yaml`, then
+   `kubectl -n axle-soak apply -f deploy/soak/job.yaml`.
+4. Follow it with `kubectl -n axle-soak logs -f job/axle-soak`; the summary is the end of
+   the log. Delete the Job before the next run.
+
+The Job keeps off the Axle pod's node (pod anti-affinity on its labels), so the load
+generator does not compete with the server for CPU, sets its own requests and limits
+(recorded in `summary.json`), and writes its per-step files to an `emptyDir`.
 
 ## Merging
 

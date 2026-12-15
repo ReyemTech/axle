@@ -705,6 +705,8 @@ async fn pool_table_and_wal_gauges_appear_in_the_scrape() {
         ("axl_db_pool_acquire_seconds", "histogram"),
         ("axl_table_rows", "gauge"),
         ("axl_sqlite_wal_bytes", "gauge"),
+        ("axl_process_resident_memory_bytes", "gauge"),
+        ("axl_process_open_fds", "gauge"),
     ] {
         assert!(
             families.iter().any(|(f, t)| f == family && t == ty),

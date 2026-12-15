@@ -312,7 +312,7 @@ number of series stays small. The one exception is `axl_account_limit_used_perce
 The leader exposes the gauges for stored state (tasks, the wake queue, sessions, handoffs,
 delegations, rate limits, the owner's unread messages) and the table row counts. Prometheus
 scrapes reuse the stored-state readings for 15 seconds and the table counts for 50 seconds.
-Every replica exposes process metrics, including pool connections and the SQLite WAL size,
+Every replica exposes process metrics, including pool connections, the SQLite WAL size, and the process's resident memory and open descriptors,
 which are read at every scrape without a query. If a database read fails, the scrape still
 answers `200` with its last readings and `axl_scrape_errors_total` goes up by one.
 
@@ -347,6 +347,8 @@ answers `200` with its last readings and `axl_scrape_errors_total` goes up by on
 | `axl_db_pool_acquire_seconds` | histogram, buckets 0.1 ms, 0.5 ms, 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 1 s, 5 s | | How long each database operation waited for a pool connection, before its first statement. It does not include a transaction's `BEGIN`, nor SQLite's wait for its write lock (that shows in `axl_store_query_seconds`). |
 | `axl_table_rows` | gauge | `table` (`outbox`, `messages`, `message_recipients`, `task_events`, `wake_attempts`) | Rows in the tables that grow with use. Counted at scrape time at most once every 50 seconds. SQLite counts them; on PostgreSQL it is the statistics collector's live-row estimate (`pg_stat_user_tables.n_live_tup`, every scope, no table scan), which trails writes by a few seconds. |
 | `axl_sqlite_wal_bytes` | gauge | | SQLite only: the size of the database's write-ahead log file (`<database>-wal`), read at every scrape. SQLite reuses the file after a checkpoint instead of shrinking it, so it shows the high-water mark; steady growth means checkpoints cannot finish (a long-lived reader). Absent on PostgreSQL and for an in-memory database. |
+| `axl_process_resident_memory_bytes` | gauge | | Resident memory (RSS) of this server process, read at every scrape: `/proc/self/statm` on Linux, `proc_pidinfo` on macOS. In a container it is the pod's server process, so the load and soak harness reads it from here. Absent on other systems. |
+| `axl_process_open_fds` | gauge | | Open file descriptors of this server process (sockets included), read at every scrape from `/proc/self/fd` on Linux or `/dev/fd` on macOS. Absent on other systems. |
 
 Counters start at zero when the server starts. Example queries:
 
@@ -600,7 +602,8 @@ AXL_UI_AUTH=none AXL_ALLOWED_HOSTS=axle.internal.example.com axl serve --bind 0.
 ## Supported scale
 
 What one server carries, measured with the load and soak harness (`examples/soak.rs`, see
-[Load and soak test](../CONTRIBUTING.md#load-and-soak-test)). Each simulated agent is a
+[Load and soak test](../CONTRIBUTING.md#load-and-soak-test); it can also drive a staging
+server in a cluster, see its remote mode). Each simulated agent is a
 session that heartbeats like a bridge, holds an MCP session and an event stream, and makes a
 tool call every 1 to 3 seconds (`whoami`, `fetch_inbox`, `ack_messages`, `send_message`, and
 `task_create` → `task_claim` → `task_renew` → `task_complete`), which is several times busier

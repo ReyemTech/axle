@@ -382,6 +382,8 @@ pub struct Metrics {
     db_pool_acquire: Histogram,
     table_rows: Family<TableLabels, Gauge>,
     sqlite_wal_bytes: Family<Unlabelled, Gauge>,
+    process_resident_memory: Family<Unlabelled, Gauge>,
+    process_open_fds: Family<Unlabelled, Gauge>,
     /// The last hour of readings for `/ui/admin/health`, fed from the same calls as the
     /// series above (see `crate::health`).
     health: crate::health::HealthWindow,
@@ -632,6 +634,18 @@ impl Metrics {
             "Size of the SQLite write-ahead log file (SQLite only)",
             sqlite_wal_bytes.clone(),
         );
+        let process_resident_memory = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "process_resident_memory_bytes",
+            "Resident memory of this server process, read at every scrape (Linux and macOS)",
+            process_resident_memory.clone(),
+        );
+        let process_open_fds = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "process_open_fds",
+            "Open file descriptors of this server process, read at every scrape (Linux and macOS)",
+            process_open_fds.clone(),
+        );
         Self {
             registry,
             stored_state,
@@ -663,6 +677,8 @@ impl Metrics {
             db_pool_acquire,
             table_rows,
             sqlite_wal_bytes,
+            process_resident_memory,
+            process_open_fds,
             health: crate::health::HealthWindow::new(clock),
             refreshed: tokio::sync::Mutex::new(ScrapeCache::default()),
         }
@@ -743,6 +759,20 @@ impl Metrics {
         }
         if tables_due {
             cache.tables_at = Some(now);
+        }
+        self.set_process_stats();
+    }
+
+    /// The process's resident memory and open descriptors; a reading the OS does not give
+    /// leaves its gauge out of the output.
+    fn set_process_stats(&self) {
+        if let Some(bytes) = process::resident_bytes() {
+            self.process_resident_memory
+                .get_or_create(&[])
+                .set(gauge_value(bytes));
+        }
+        if let Some(n) = process::open_fds() {
+            self.process_open_fds.get_or_create(&[]).set(gauge_value(n));
         }
     }
 
@@ -1014,6 +1044,59 @@ impl Metrics {
     }
 }
 
+/// Process readings without a dependency: `/proc` on Linux, `proc_pidinfo` and `/dev/fd`
+/// on macOS. `None` where neither applies.
+mod process {
+    #[cfg(target_os = "linux")]
+    pub(super) fn resident_bytes() -> Option<u64> {
+        // `/proc/self/statm`: size, resident, shared, … in pages.
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(pages * u64::try_from(page).ok().filter(|p| *p > 0)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn resident_bytes() -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, a buffer of that size.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n != size {
+            return None;
+        }
+        // SAFETY: proc_pidinfo filled the whole struct (checked above).
+        Some(unsafe { info.assume_init() }.pti_resident_size)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn resident_bytes() -> Option<u64> {
+        None
+    }
+
+    /// Entries of the descriptor directory, less the one listing it.
+    pub(super) fn open_fds() -> Option<u64> {
+        let dir = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else if cfg!(target_os = "macos") {
+            "/dev/fd"
+        } else {
+            return None;
+        };
+        let n = std::fs::read_dir(dir).ok()?.count() as u64;
+        Some(n.saturating_sub(1))
+    }
+}
+
 fn gauge_value(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -1072,5 +1155,23 @@ mod tests {
         assert!(text.ends_with("# EOF\n"));
         drop(guard);
         assert!(m.encode().contains("axl_sse_subscribers{stream=\"ui\"} 0"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_gauges_read_this_process() {
+        let m = Metrics::new();
+        assert!(!m.encode().contains("axl_process_resident_memory_bytes "));
+        m.set_process_stats();
+        let text = m.encode();
+        let value = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} ")))
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("{name} missing:\n{text}"))
+        };
+        // More than a megabyte resident, and at least stdin, stdout and stderr open.
+        assert!(value("axl_process_resident_memory_bytes") > 1_048_576.0);
+        assert!(value("axl_process_open_fds") >= 3.0);
     }
 }
