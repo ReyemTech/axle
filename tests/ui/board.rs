@@ -1547,7 +1547,7 @@ mod shipping {
             70,
             "0000070",
             Some("merge_stack"),
-            "merge #70, #71 (up to #71) as one GitHub stack",
+            "merge #70, #71, #72 (up to #72) as one GitHub stack",
         )
         .await;
         let page = app.get("/ui/board", Some(&cookie)).await;
@@ -1557,6 +1557,20 @@ mod shipping {
         assert_eq!(card_tag(upper.id).await, ["Ready to merge · low risk"]);
         // The card alone reads the tasks below it, two levels down.
         assert_eq!(card_tag(top.id).await, ["Ready to merge · low risk"]);
+        // The deciding PR's run stops below the top PR since: the top is not taken.
+        auto_merge_decision(
+            &app,
+            lower.id,
+            70,
+            "0000070",
+            Some("merge_stack"),
+            "merge #70, #71 (up to #71) as one GitHub stack",
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge · low risk");
+        assert_eq!(tag_of(&page, "top"), "Ready to merge");
+        assert_eq!(card_tag(top.id).await, ["Ready to merge"]);
         // The deciding PR's decision is about an older head: not this head's, no tier.
         auto_merge_decision(
             &app,

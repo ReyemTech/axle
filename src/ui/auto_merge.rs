@@ -216,7 +216,8 @@ impl MergeRisk {
 /// stacked PR that is ready). `None` for a decision at another head (a push since), one
 /// that stopped at an earlier gate, so the tier was never reached, one at a later gate that
 /// leaves the merge to the owner anyway (a release PR, no write credential), or a shadow
-/// "would merge", which sends nothing.
+/// decision ("would merge", or a merge recorded while the rule is shadow-owned), which
+/// sends nothing.
 pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     if a.rule != "auto_merge" || !a.head_sha.eq_ignore_ascii_case(head) {
         return None;
@@ -228,8 +229,35 @@ pub fn risk_of(a: &EngineAction, head: &str) -> Option<MergeRisk> {
     if own.contains(" is high risk: ") {
         return Some(MergeRisk::High);
     }
-    // A shadow "would merge" sends nothing: the owner still merges, so no tier is claimed.
-    matches!(state, "merged" | "queued" | "ready").then_some(MergeRisk::Low)
+    // A shadow decision sends nothing: the owner still merges, so no tier is claimed.
+    (a.mode == crate::store::ActionMode::Live && matches!(state, "merged" | "queued" | "ready"))
+        .then_some(MergeRisk::Low)
+}
+
+/// The PRs a bottom PR's merge decision takes: `#8, #9` of "merge #8, #9 (up to #9) as one
+/// GitHub stack", or `#8` and its followers of "merge PR #8; #9, #10 follow as each one
+/// below lands". Empty for any other decision.
+fn merge_run(text: &str) -> Vec<i64> {
+    let own = text.split("; stops below PR #").next().unwrap_or_default();
+    let list = |l: &str| -> Vec<i64> {
+        l.split(", ")
+            .filter_map(|n| n.trim().strip_prefix('#')?.parse().ok())
+            .collect()
+    };
+    if let Some(rest) = own.strip_prefix("merge PR #") {
+        let (first, follows) = rest.split_once("; ").unwrap_or((rest, ""));
+        let mut run: Vec<i64> = first.parse().into_iter().collect();
+        if let Some((l, _)) = follows.split_once(" follow") {
+            run.extend(list(l));
+        }
+        run
+    } else if let Some(rest) = own.strip_prefix("merge ") {
+        rest.split_once(" (up to ")
+            .map(|(l, _)| list(l))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The PR a stacked PR's "ready" decision leaves the merge to: `N` of "ready: covered by PR
@@ -386,7 +414,16 @@ pub async fn merge_risks<'a>(
                 return (tier, passed);
             }
             match deciding_pr(&a.reason) {
-                None => return (tier, passed),
+                // The PR that merges: its run must take the PR asked about and every PR
+                // passed on the way down to it, or auto-merge does not take this one.
+                None if passed.is_empty() => return (tier, passed),
+                None => {
+                    let run = merge_run(&row_of(Some(a)).2);
+                    let covered = std::iter::once(k.number)
+                        .chain(passed[..passed.len() - 1].iter().map(|p| p.number))
+                        .all(|n| run.contains(&n));
+                    return (tier.filter(|_| covered), passed);
+                }
                 Some(n) if n == at.number => return (None, passed),
                 Some(n) => {
                     at = PrKey { number: n, ..at };
@@ -592,6 +629,36 @@ mod tests {
             seen_count: 1,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn a_merge_decision_names_the_prs_it_takes() {
+        assert_eq!(
+            merge_run("merge #8, #9 (up to #9) as one GitHub stack"),
+            [8, 9]
+        );
+        assert_eq!(
+            merge_run(
+                "merge #8, #9 (up to #9) as one GitHub stack; stops below PR #10: PR #10 is \
+                 high risk: `a` matches `a`"
+            ),
+            [8, 9]
+        );
+        assert_eq!(merge_run("merge PR #8"), [8]);
+        assert_eq!(
+            merge_run("merge PR #8; #9, #10 follow as each one below lands"),
+            [8, 9, 10]
+        );
+        assert!(merge_run("PR #8 is in the merge queue already").is_empty());
+        assert!(merge_run("ready: covered by PR #8's decision, which merges").is_empty());
+    }
+
+    #[test]
+    fn a_shadow_merge_claims_no_tier() {
+        let mut merge = decision(Some("merge_pr"), "merge PR #9", serde_json::Value::Null);
+        assert_eq!(risk_of(&merge, "aaaaaaaa1"), Some(MergeRisk::Low));
+        merge.mode = crate::store::ActionMode::Shadow;
+        assert_eq!(risk_of(&merge, "aaaaaaaa1"), None);
     }
 
     #[test]
