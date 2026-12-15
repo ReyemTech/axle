@@ -402,6 +402,29 @@ impl Projector {
             {
                 continue;
             }
+            // The owner already restacks this branch as part of the ownerless one below it
+            // it was told to carry: record the marker (it suppresses a conflict note for the
+            // new tip) without a second note or wake, once.
+            if branches.len() == 1
+                && self
+                    .delivery
+                    .restack_carried(&child.task, child_number, parent_ref)
+                    .await?
+            {
+                self.delivery
+                    .record_restack_marker(
+                        &child.task,
+                        child_number,
+                        &[],
+                        number,
+                        parent_ref,
+                        old_head,
+                        new_head,
+                    )
+                    .await?;
+                store.claim_restack(&child.pr.url, new_head).await?;
+                continue;
+            }
             let branches: Vec<(&str, &str)> = branches
                 .iter()
                 .map(|(b, sha)| (b.as_str(), sha.as_str()))

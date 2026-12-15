@@ -232,7 +232,7 @@ impl DeliveryService {
         let command = defuse(&format!("`{}`", steps.join(" && ")));
         let parent_label = defuse(&shell_word(parent_ref));
         let child_label = defuse(&shell_word(child_ref));
-        let carried = if between.is_empty() {
+        let carried_note = if between.is_empty() {
             String::new()
         } else {
             let labels: Vec<String> = between
@@ -245,6 +245,62 @@ impl DeliveryService {
                 labels.join(", ")
             )
         };
+        let carried: Vec<&str> = between.iter().map(|(b, _)| *b).collect();
+        self.record_restack_marker(
+            task,
+            child_number,
+            &carried,
+            parent_number,
+            parent_ref,
+            old_parent_tip,
+            new_parent_tip,
+        )
+        .await?;
+        let subject = format!(
+            "Restack PR #{child_number} after parent PR #{parent_number} was force-pushed to \
+             {new_tip}"
+        );
+        let exists = self
+            .store
+            .task_thread(task.id)
+            .await?
+            .iter()
+            .any(|message| message.subject.as_deref() == Some(subject.as_str()));
+        if !exists {
+            let note = self.system_note(
+                task,
+                subject,
+                format!(
+                    "Parent PR #{parent_number} (`{parent_label}`) was force-pushed from \
+                     `{old_tip}` to `{new_tip}`. Restack your PR #{child_number} \
+                     (`{child_label}`) onto it: run {command}.{carried_note} Never push \
+                     `{parent_label}`, and leave the branches above yours alone (no \
+                     `gh stack rebase --upstack` here): a PR stacked on yours gets its own \
+                     note once your branch moves."
+                ),
+                true,
+            );
+            let note = self.store.insert_message(&note, None).await?;
+            self.notifier().message_created(&note).await;
+            self.notifier().changed(task, TaskEventKind::Restack).await;
+        }
+        Ok(())
+    }
+
+    /// The restack marker on `task` for child PR `child_number` after `parent_ref` (PR
+    /// `parent_number`) moved to `new_parent_tip`, once. `carried`: the ownerless branches
+    /// below it that its owner was told to restack and push too ([`Self::restack_carried`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_restack_marker(
+        &self,
+        task: &Task,
+        child_number: i64,
+        carried: &[&str],
+        parent_number: i64,
+        parent_ref: &str,
+        old_parent_tip: &str,
+        new_parent_tip: &str,
+    ) -> Result<(), DeliveryError> {
         let exists = self.store.task_events(task.id).await?.iter().any(|event| {
             event.kind == TaskEventKind::Restack
                 && event.payload.as_ref().is_some_and(|payload| {
@@ -271,39 +327,34 @@ impl DeliveryService {
                         "rewrite_parent_number": parent_number,
                         "rewrite_parent_tip": new_parent_tip,
                         "chain": [parent_number, child_number],
+                        "carried": carried,
                     })),
                 })
                 .await?;
         }
-        let subject = format!(
-            "Restack PR #{child_number} after parent PR #{parent_number} was force-pushed to \
-             {new_tip}"
-        );
-        let exists = self
+        Ok(())
+    }
+
+    /// Whether the latest restack note for child PR `child_number` on `task` already told
+    /// its owner to restack and push the ownerless branch `parent_ref` itself: that push is
+    /// the owner's own step, not a new rewrite to be told about.
+    pub(crate) async fn restack_carried(
+        &self,
+        task: &Task,
+        child_number: i64,
+        parent_ref: &str,
+    ) -> Result<bool, DeliveryError> {
+        Ok(self
             .store
-            .task_thread(task.id)
+            .task_events(task.id)
             .await?
             .iter()
-            .any(|message| message.subject.as_deref() == Some(subject.as_str()));
-        if !exists {
-            let note = self.system_note(
-                task,
-                subject,
-                format!(
-                    "Parent PR #{parent_number} (`{parent_label}`) was force-pushed from \
-                     `{old_tip}` to `{new_tip}`. Restack your PR #{child_number} \
-                     (`{child_label}`) onto it: run {command}.{carried} Never push \
-                     `{parent_label}`, and leave the branches above yours alone (no \
-                     `gh stack rebase --upstack` here): a PR stacked on yours gets its own \
-                     note once your branch moves."
-                ),
-                true,
-            );
-            let note = self.store.insert_message(&note, None).await?;
-            self.notifier().message_created(&note).await;
-            self.notifier().changed(task, TaskEventKind::Restack).await;
-        }
-        Ok(())
+            .rev()
+            .filter(|event| event.kind == TaskEventKind::Restack)
+            .filter_map(|event| event.payload.as_ref())
+            .find(|payload| payload["child_number"] == child_number)
+            .and_then(|payload| payload["carried"].as_array())
+            .is_some_and(|carried| carried.iter().any(|b| b == parent_ref)))
     }
 
     pub(crate) async fn wake_restack_owner(

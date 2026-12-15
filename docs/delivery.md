@@ -1315,7 +1315,8 @@ owner force-pushes a branch that belongs to another task. The exception is a chi
 nobody holds: nobody would push it, so one PR stacked on it is told instead (the
 lowest-numbered one whose task, or a task stacked above it, has an owner), with a command that
 restacks and pushes the ownerless branch first, then its own (any other PR on that branch is
-told once it moves). An ownerless child with nothing stacked on it keeps
+told once it moves; that push is not news to the PR that carried it, so it gets no second
+note for it). An ownerless child with nothing stacked on it keeps
 its note in its own thread, for whoever claims the task.
 
 After a parent merges, GitHub may already have changed an open child's base. If it has not,

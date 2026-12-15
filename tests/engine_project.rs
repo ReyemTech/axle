@@ -882,7 +882,7 @@ store_matrix!(
         let obs = f.observer(forge.clone(), EngineHandle::new());
         f.drain(&obs).await;
         parent.change.head_sha = "pppp2222".into();
-        *forge.open.lock().unwrap() = vec![parent, kid, top, leaf];
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone(), leaf.clone()];
         *forge.contains.lock().unwrap() = Some(false);
         f.next_drain(&obs).await;
         f.next_drain(&obs).await;
@@ -909,6 +909,35 @@ store_matrix!(
             notes[0]
         );
         assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 1);
+        // 15's owner pushes 12 as told: 15 is not told again about its own step, but 13
+        // (on 12, nothing above it) gets its note in its own thread.
+        kid.change.head_sha = "kkkk2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone(), top.clone(), leaf.clone()];
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        assert!(
+            f.notes_titled(grand, "Restack PR #15 after parent PR #12")
+                .await
+                .is_empty()
+        );
+        assert_eq!(f.events_of(grand, TaskEventKind::Restack).await, 2);
+        assert_eq!(
+            f.notes_titled(side, "Restack PR #13 after parent PR #12")
+                .await
+                .len(),
+            1
+        );
+        // Only once: a later rewrite of 12 is news to 15's owner.
+        kid.change.head_sha = "kkkk3333".into();
+        *forge.open.lock().unwrap() = vec![parent, kid, top, leaf];
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(grand, "Restack PR #15 after parent PR #12")
+                .await
+                .len(),
+            1
+        );
     }
 );
 
