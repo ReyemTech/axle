@@ -38,20 +38,24 @@ async fn stored_workspace(
 }
 
 /// A task whose work moved (another path or branch) no longer has its recorded push hold
-/// all of it: the push is marked unpushed (`handoff_ready` is false) until the next one.
+/// all of it: the push is marked unpushed (`handoff_ready` is false) until the next one,
+/// and its time moves to the move's, so a late report observed before it cannot undo it.
 async fn invalidate_push(
     c: &mut PgConnection,
     task: TaskId,
     stored: Option<&StoredWorkspace>,
     next: &StoredWorkspace,
+    now: time::OffsetDateTime,
 ) -> StoreResult<()> {
     if stored.is_some_and(|s| s.path == next.path && s.branch == next.branch) {
         return Ok(());
     }
     sqlx::query(
-        "UPDATE tasks SET pushed_unpushed = true WHERE id = $1 AND pushed_head IS NOT NULL",
+        "UPDATE tasks SET pushed_unpushed = true, pushed_at = GREATEST(pushed_at, $2)
+          WHERE id = $1 AND pushed_head IS NOT NULL",
     )
     .bind(task.as_uuid())
+    .bind(now)
     .execute(&mut *c)
     .await?;
     Ok(())
@@ -123,7 +127,7 @@ impl PostgresStore {
             .bind(w.now)
             .execute(&mut *tx)
             .await?;
-            invalidate_push(&mut tx, task.id, stored.as_ref(), &next).await?;
+            invalidate_push(&mut tx, task.id, stored.as_ref(), &next, w.now).await?;
             let event = TaskEvent {
                 id: Uuid::now_v7(),
                 task_id: task.id,

@@ -833,5 +833,31 @@ store_matrix!(
             .unwrap();
         let push = env.store.task_push(task.id).await.unwrap().unwrap();
         assert_eq!((push.unpushed, push.at), (false, env.clock.now()));
+
+        // A workspace move marks the push unpushed at the move's time: a clean report
+        // observed before the move, retried after it, cannot undo that.
+        let before_move = env.clock.now();
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w/moved", Some("feat/b")))
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(
+                    &a,
+                    "/w/moved",
+                    "feat/b",
+                    SHA2,
+                    false,
+                    false,
+                    Some(before_move)
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.unpushed, push.at), (true, env.clock.now()));
     }
 );

@@ -1070,6 +1070,24 @@ impl Watched {
         })
     }
 
+    /// This watch's push reported as no longer whole. Never a new push: only a push the
+    /// session ran is one. A watch's report once the push reached the server, observed now;
+    /// a report that never reached it (an unsent push, a retried invalidation) stays what
+    /// it was and keeps the time it was observed.
+    fn gone(&self) -> Self {
+        Self {
+            clean: false,
+            sent: false,
+            watch: self.watch || self.sent,
+            at: if self.sent {
+                push::observed_now()
+            } else {
+                self.at.clone()
+            },
+            ..self.clone()
+        }
+    }
+
     /// The same watch: one worktree on one branch.
     fn same(&self, other: &Self) -> bool {
         self.path == other.path && self.branch == other.branch
@@ -1181,10 +1199,14 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
                 watched.retain(|e| !e.same(&w));
                 fresh = Some(w.clone());
                 watched.push(w.clone());
-                if watched.len() > PUSH_WATCH_MAX {
-                    watched.drain(..watched.len() - PUSH_WATCH_MAX);
-                }
+                // Over the cap, the oldest watches go, each reported no longer whole first
+                // (best effort): an unwatched clean push must not stay recorded.
+                let over = watched.len().saturating_sub(PUSH_WATCH_MAX);
+                let evicted: Vec<Watched> = watched.drain(..over).collect();
                 save_watched(&marker, &watched);
+                for e in &evicted {
+                    send(e.gone().body()).await;
+                }
                 w.sent = send(body).await;
                 watched.retain(|e| !e.same(&w));
                 // Unpushed work that reached the server needs no watching.
@@ -1204,9 +1226,12 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             }
         }
     }
-    for i in (0..watched.len()).rev() {
-        let e = watched[i].clone();
+    // Oldest first, and each watch checked moves to the back: a pass cut off by the budget
+    // leaves the next one to start where it stopped, so no watch starves.
+    for _ in 0..watched.len() {
+        let e = watched.remove(0);
         if fresh.as_ref().is_some_and(|f| f.same(&e)) {
+            watched.push(e);
             continue;
         }
         let unchanged = push::body(Path::new(&e.path))
@@ -1214,34 +1239,15 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             .and_then(|b| Watched::of(&b, false))
             .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
         if e.clean && unchanged {
-            if !e.sent && send(e.body()).await {
-                watched[i].sent = true;
-                save_watched(&marker, &watched);
-            }
-            continue;
-        }
-        // Anything else (an edit, a commit, another branch or head, unreadable): the
-        // watched push no longer holds all the work. Never reported as a new push: only a
-        // push the session ran is one.
-        // A watch's report once the push it watches reached the server; until then, still
-        // that fresh push.
-        let gone = Watched {
-            clean: false,
-            sent: false,
-            watch: e.watch || e.sent,
-            // A new observation of a push the server took; a report that never reached it
-            // (an unsent push, or a retried invalidation) keeps the time it was observed.
-            at: if e.sent {
-                push::observed_now()
-            } else {
-                e.at.clone()
-            },
-            ..e
-        };
-        if send(gone.body()).await {
-            watched.remove(i);
+            let sent = e.sent || send(e.body()).await;
+            watched.push(Watched { sent, ..e });
         } else {
-            watched[i] = gone;
+            // Anything else (an edit, a commit, another branch or head, unreadable): the
+            // watched push no longer holds all the work.
+            let gone = e.gone();
+            if !send(gone.body()).await {
+                watched.push(gone);
+            }
         }
         save_watched(&marker, &watched);
     }
