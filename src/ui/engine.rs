@@ -579,7 +579,7 @@ impl HealthPanel {
         match &self.h.mode {
             EngineMode::Off => "off: no GitHub credential".into(),
             EngineMode::NotRunning { reason } => format!("not running: {reason}"),
-            EngineMode::Running => "running · acts for every delivery rule".into(),
+            EngineMode::Running => "running · acts for every applicable delivery rule".into(),
         }
     }
 

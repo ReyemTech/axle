@@ -478,7 +478,7 @@ It has two tabs:
   Repos, Failures, Observes by origin, Queue removals, Budget, and (when applicable) **Stage
   rules not used** sections.
   - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
-    this process`; or `running · acts for every delivery rule`), **Reconcile** (the interval in use and
+    this process`; or `running · acts for every applicable delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
