@@ -1155,8 +1155,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             // A push git cannot read (no remote-tracking ref yet), or one that sent anything
             // but the checked-out branch to origin, is not reported; the watches are still
             // checked.
-            let to_origin = pushed.args.first().is_some_and(|r| r == "origin");
-            let read = push::body(&pushed.dir, to_origin).await;
+            let read = push::body(&pushed.dir).await;
             if let Some(body) = read
                 && let Some(mut w) = Watched::of(&body, false)
                 && pushed.sends_branch(&w.branch)
@@ -1195,7 +1194,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         if fresh.as_ref().is_some_and(|f| f.same(&e)) {
             continue;
         }
-        let unchanged = push::body(Path::new(&e.path), false)
+        let unchanged = push::body(Path::new(&e.path))
             .await
             .and_then(|b| Watched::of(&b, false))
             .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);

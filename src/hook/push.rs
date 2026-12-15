@@ -163,13 +163,12 @@ fn segments(command: &str) -> Vec<Vec<String>> {
 }
 
 /// What `git status --porcelain=v2 --branch` says: the branch (`None` when detached), its
-/// upstream, and whether the tree has any change (untracked files included).
+/// and whether the tree has any change (untracked files included).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
     /// The checked-out commit; `None` before the first commit.
     pub oid: Option<String>,
     pub branch: Option<String>,
-    pub upstream: Option<String>,
     pub dirty: bool,
 }
 
@@ -177,7 +176,6 @@ pub fn parse_status(out: &str) -> Status {
     let mut s = Status {
         oid: None,
         branch: None,
-        upstream: None,
         dirty: false,
     };
     for line in out.lines() {
@@ -185,8 +183,6 @@ pub fn parse_status(out: &str) -> Status {
             s.oid = (o != "(initial)").then(|| o.to_string());
         } else if let Some(b) = line.strip_prefix("# branch.head ") {
             s.branch = (b != "(detached)").then(|| b.to_string());
-        } else if let Some(u) = line.strip_prefix("# branch.upstream ") {
-            s.upstream = Some(u.to_string());
         } else if !line.starts_with('#') && !line.is_empty() {
             s.dirty = true;
         }
@@ -213,20 +209,14 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// The `POST /v1/push` body (without the session) for the workspace at `dir`, or `None`
-/// outside git, on a detached head, or with no remote-tracking ref for the branch. The ref
-/// is the branch's same-named upstream, else `origin/<branch>` (a push without `-u` still
-/// updates it); with `to_origin` (the push named `origin`), always `origin/<branch>`.
+/// outside git, on a detached head, or with no `origin/<branch>` ref. The head is always
+/// origin's, the remote the task's PR lives on, whichever remote the branch tracks.
 /// `path` is the worktree root, so the server matches the task working there.
-pub async fn body(dir: &Path, to_origin: bool) -> Option<Value> {
+pub async fn body(dir: &Path) -> Option<Value> {
     let path = crate::bridge::workspace::detect(dir).await.worktree?;
     let status = parse_status(&git(dir, &["status", "--porcelain=v2", "--branch"]).await?);
     let branch = status.branch?;
-    // The upstream only when it is the same-named branch: a worktree made from
-    // `origin/main` tracks it until a `push -u`, though its pushes go to `origin/<branch>`.
-    let remote = match status.upstream {
-        Some(u) if !to_origin && u.ends_with(&format!("/{branch}")) => format!("refs/remotes/{u}"),
-        _ => format!("refs/remotes/origin/{branch}"),
-    };
+    let remote = format!("refs/remotes/origin/{branch}");
     let head = git(
         dir,
         &[
@@ -362,20 +352,18 @@ mod tests {
     }
 
     #[test]
-    fn status_reads_branch_upstream_and_dirt() {
+    fn status_reads_head_branch_and_dirt() {
         let clean = "# branch.oid abc\n# branch.head feat/x\n# branch.upstream origin/feat/x\n# branch.ab +0 -0\n";
         assert_eq!(
             parse_status(clean),
             Status {
                 oid: Some("abc".into()),
                 branch: Some("feat/x".into()),
-                upstream: Some("origin/feat/x".into()),
                 dirty: false
             }
         );
         let s = parse_status("# branch.oid abc\n# branch.head (detached)\n? new.txt\n");
         assert_eq!(s.branch, None);
-        assert_eq!(s.upstream, None);
         assert_eq!(parse_status("# branch.oid (initial)\n").oid, None);
         assert!(s.dirty);
     }

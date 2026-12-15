@@ -105,8 +105,7 @@ push`; only a push of the checked-out branch to `origin`, not a dry run), the
 [`POST /v1/push`](http-api.md#post-v1push):
 
 - the worktree root and the checked-out branch;
-- the head its remote-tracking ref holds after the push (the branch's upstream when it is
-  the same-named branch, else `origin/<branch>`);
+- the head `origin/<branch>` holds after the push (always origin's, where the PR lives);
 - whether anything was left unpushed: the checked-out commit is not that head (commits
   ahead, a reset, a rebase), or the tree is dirty (untracked files included).
 
