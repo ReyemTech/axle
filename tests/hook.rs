@@ -5303,6 +5303,27 @@ store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
     assert_eq!((p.branch.as_str(), p.unpushed), ("feat/a", true));
     git(&work, &["checkout", "-q", "feat/a"]);
 
+    // One call that moves the worktree to another branch and pushes it: the push watched on
+    // `feat/a` is reported no longer whole, not dropped.
+    run("cd work && git push").await.unwrap();
+    assert!(
+        !l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    git(&work, &["checkout", "-q", "-b", "feat/c"]);
+    git(&work, &["push", "-q", "-u", "origin", "feat/c"]);
+    run("cd work && git checkout -b feat/c && git push -u origin feat/c")
+        .await
+        .unwrap();
+    let p = l.state.store.task_push(task).await.unwrap().unwrap();
+    assert_eq!((p.branch.as_str(), p.unpushed), ("feat/a", true));
+    git(&work, &["checkout", "-q", "feat/a"]);
+
     // A commit the push did not carry, and a dirty tree: unpushed.
     let pushed = head(&work);
     git(&work, &["commit", "--allow-empty", "-m", "two"]);

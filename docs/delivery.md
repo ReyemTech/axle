@@ -114,7 +114,8 @@ delivering) whose workspace is that worktree on that branch, or that has a linke
 that head branch and no workspace on the same branch in another worktree; the push replaces
 the task's previous one. After a push that left nothing unpushed, the hook re-reads that
 worktree on each later edit or shell call. Once it finds anything else (an edit, a commit,
-another branch or head, a worktree git cannot read) it reports that push as unpushed, so a
+another branch or head, a push of another branch from that worktree, a worktree git cannot
+read) it reports that push as unpushed, so a
 clean push never outlives the work that follows it. A report that does not reach the
 server is sent again on a later call.
 

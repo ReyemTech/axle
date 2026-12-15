@@ -141,10 +141,11 @@ pub fn nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.nudged"))
 }
 
-/// `<pid>.clean-push`: the worktrees pushes from this harness left clean, or whose push
-/// report has not reached the server yet; work tool calls re-read them (`hook::report_push`).
-pub fn clean_push_path(session_file: &Path) -> PathBuf {
-    session_file.with_extension("clean-push")
+/// `<pid>.<session>.clean-push`: the worktrees (and branches) this session's pushes left
+/// clean, or whose push report has not reached the server yet; work tool calls re-read them
+/// (`hook::report_push`).
+pub fn clean_push_path(session_file: &Path, session: SessionId) -> PathBuf {
+    session_file.with_extension(format!("{session}.clean-push"))
 }
 
 /// `<pid>.<session>.watch-nudged`: an Antigravity hook asked this session to start its
@@ -611,7 +612,7 @@ impl SessionFile {
         }
         for companion in [
             seen_path(&self.path),
-            clean_push_path(&self.path),
+            clean_push_path(&self.path, self.session_id),
             nudged_path(&self.path, self.session_id),
             watch_nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),

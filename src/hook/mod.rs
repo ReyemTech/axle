@@ -987,6 +987,22 @@ fn codex_activity_session(stdin: &str, home: &Path, pid: u32) -> Option<SessionI
     crate::bridge::codex_binding::bound_session(home, pid, &thread)
 }
 
+/// The session a report from this hook belongs to: the session file's, or for Codex the
+/// session its thread is bound to (`codex_activity_session`; `None` while unbound).
+fn report_session(
+    harness: Harness,
+    stdin: &str,
+    home: &Path,
+    pid: u32,
+    info: &SessionInfo,
+) -> Option<SessionId> {
+    if harness == Harness::Codex {
+        codex_activity_session(stdin, home, pid)
+    } else {
+        Some(info.session_id)
+    }
+}
+
 /// Sends `body` to `POST /v1/<path>` (the activity report, or the push report) for this
 /// harness's session, best effort under the network budget: every failure (no session, no
 /// token, server down or older) is dropped silently. `true` when the server took it.
@@ -1006,13 +1022,8 @@ async fn report_activity(
     let Some((pid, info)) = find_session(home, harness) else {
         return false;
     };
-    let session = if harness == Harness::Codex {
-        match codex_activity_session(stdin, home, pid) {
-            Some(s) => s,
-            None => return false,
-        }
-    } else {
-        info.session_id
+    let Some(session) = report_session(harness, stdin, home, pid, &info) else {
+        return false;
     };
     let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
         return false;
@@ -1028,7 +1039,7 @@ async fn report_activity(
 /// At most this many worktrees are watched after pushes; the oldest is dropped.
 const PUSH_WATCH_MAX: usize = 16;
 
-/// One watched worktree (a line of `clean_push_path`, tab-separated): the push last
+/// One watched worktree on one branch (a line of `clean_push_path`, tab-separated): the push last
 /// reported from it, whether that push left it clean, and whether the server took it.
 #[derive(Debug, Clone, PartialEq)]
 struct Watched {
@@ -1049,6 +1060,11 @@ impl Watched {
             clean: body["unpushed"] == json!(false),
             sent,
         })
+    }
+
+    /// The same watch: one worktree on one branch.
+    fn same(&self, other: &Self) -> bool {
+        self.path == other.path && self.branch == other.branch
     }
 
     fn body(&self) -> Value {
@@ -1101,17 +1117,21 @@ fn save_watched(marker: &Path, watched: &[Watched]) {
 /// follows it. The fresh push goes first, and the watch list is saved after each change.
 async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_token: Option<&str>) {
     let Some(home_dir) = home else { return };
-    let Some((pid, _)) = find_session(home_dir, harness) else {
+    let Some((pid, info)) = find_session(home_dir, harness) else {
         return;
     };
-    let marker = session_file::clean_push_path(&session_file::path(home_dir, pid));
+    // Per session: Codex threads under one daemon share the pid, not the session.
+    let Some(session) = report_session(harness, stdin, home_dir, pid, &info) else {
+        return;
+    };
+    let marker = session_file::clean_push_path(&session_file::path(home_dir, pid), session);
     let mut watched: Vec<Watched> = std::fs::read_to_string(&marker)
         .unwrap_or_default()
         .lines()
         .filter_map(Watched::parse)
         .collect();
     let send = |body: Value| report_activity(harness, stdin, home, env_token, "push", Some(body));
-    let mut fresh_path = None;
+    let mut fresh = None;
     match push::push_dir(stdin) {
         Some(dir) => {
             let Some(body) = push::body(&dir).await else {
@@ -1120,16 +1140,18 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             let Some(mut w) = Watched::of(&body, false) else {
                 return;
             };
-            // Saved as unsent first, so a report cut off by the budget is retried.
-            watched.retain(|e| e.path != w.path);
-            fresh_path = Some(w.path.clone());
+            // Keyed by worktree and branch: a watch on another branch of this worktree stays
+            // for the loop below, which reports it no longer whole. Saved as unsent first,
+            // so a report cut off by the budget is retried.
+            watched.retain(|e| !e.same(&w));
+            fresh = Some(w.clone());
             watched.push(w.clone());
             if watched.len() > PUSH_WATCH_MAX {
                 watched.drain(..watched.len() - PUSH_WATCH_MAX);
             }
             save_watched(&marker, &watched);
             w.sent = send(body).await;
-            watched.retain(|e| e.path != w.path);
+            watched.retain(|e| !e.same(&w));
             // Unpushed work that reached the server needs no watching.
             if w.clean || !w.sent {
                 watched.push(w);
@@ -1148,7 +1170,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
     }
     for i in (0..watched.len()).rev() {
         let e = watched[i].clone();
-        if fresh_path.as_deref() == Some(e.path.as_str()) {
+        if fresh.as_ref().is_some_and(|f| f.same(&e)) {
             continue;
         }
         let unchanged = push::body(Path::new(&e.path))
