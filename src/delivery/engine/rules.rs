@@ -2002,15 +2002,15 @@ impl RulePass {
         let decisions = narrow_auto_complete(decide(&registry, &snap, &marks, &ctx, now), || {
             self.lifecycle.may_auto_complete(&f.task, &snap)
         });
-        // A rule waiting for a read: the PR, and every other PR the rules read whose snapshot
-        // has a stale field. An auto-merge candidate a webhook patched blocks the merge until
-        // it is read in full, whatever the decisions.
+        // A rule waiting for a read: each PR the rules read (this one included) whose
+        // snapshot has a stale field, or that a webhook patched since its full read (what
+        // auto-merge waits for). An auto-merge candidate a webhook patched blocks the merge
+        // until it is read in full, whatever the decisions.
         let waits = decisions.iter().any(Decision::waits_for_read);
         let mut keys: Vec<PrKey> = Vec::new();
-        let wanted = waits
-            .then_some(&snap)
-            .into_iter()
-            .chain(ctx.snapshots().filter(|o| waits && !o.stale.is_empty()))
+        let wanted = std::iter::once(&snap)
+            .chain(ctx.snapshots())
+            .filter(|o| waits && (!o.stale.is_empty() || auto_merge::patched_since_read(o)))
             .chain(
                 ctx.auto_merge
                     .below
