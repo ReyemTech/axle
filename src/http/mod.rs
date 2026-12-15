@@ -31,7 +31,7 @@ use crate::clock::Clock;
 use crate::config::{ServerConfig, ServerRole};
 use crate::domain::{SessionId, TokenId};
 use crate::events::EventBus;
-use crate::http::rate_limit::RateLimiter;
+use crate::http::rate_limit::{RateLimiter, SharedLimiter};
 use crate::service::auth::AuthService;
 use crate::service::delivery::DeliveryService;
 use crate::service::enroll::EnrollService;
@@ -71,13 +71,16 @@ pub struct AppState {
     pub usage: Arc<UsageService>,
     /// Fired when the server starts shutting down; long-lived responses (SSE) end on it.
     pub shutdown: Shutdown,
+    /// Per-token API limit, in this process's memory (per replica; see `rate_limit`).
     pub rate_limit: Arc<RateLimiter>,
-    /// Per-client-IP limit on the unauthenticated `/v1/enroll` and `/v1/login/*` endpoints.
-    pub enroll_limit: Arc<RateLimiter<std::net::IpAddr>>,
-    /// Per-hook limit on the signed delivery webhook (60 a minute).
-    pub hook_limit: Arc<RateLimiter<String>>,
-    /// Per-App and per-hook limit on the forge webhook (`forge::FORGE_HOOK_PER_MINUTE`).
-    pub forge_hook_limit: Arc<RateLimiter<String>>,
+    /// Per-client-IP limit on the unauthenticated `/v1/enroll` and `/v1/login/*` endpoints,
+    /// shared by every replica (`rate_buckets`).
+    pub enroll_limit: Arc<SharedLimiter>,
+    /// Per-hook limit on the signed delivery webhook (60 a minute), shared by every replica.
+    pub hook_limit: Arc<SharedLimiter>,
+    /// Per-App and per-hook limit on the forge webhook (`forge::FORGE_HOOK_PER_MINUTE`),
+    /// shared by every replica.
+    pub forge_hook_limit: Arc<SharedLimiter>,
     /// How a server that serves several scopes hands forge deliveries and install callbacks
     /// to them (`forge::ForgeScopes`); `None`: this scope only.
     pub forge_scopes: Option<Arc<dyn forge::ForgeScopes>>,
@@ -343,9 +346,18 @@ impl AppState {
                 config.rate_limit_per_sec,
                 config.rate_limit_burst,
             )),
-            enroll_limit: Arc::new(RateLimiter::per_minute(enroll::ENROLL_PER_MINUTE)),
-            hook_limit: Arc::new(RateLimiter::per_minute(delivery::HOOK_PER_MINUTE)),
-            forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
+            enroll_limit: Arc::new(SharedLimiter::per_minute(
+                "enroll",
+                enroll::ENROLL_PER_MINUTE,
+            )),
+            hook_limit: Arc::new(SharedLimiter::per_minute(
+                "delivery_hook",
+                delivery::HOOK_PER_MINUTE,
+            )),
+            forge_hook_limit: Arc::new(SharedLimiter::per_minute(
+                "forge_hook",
+                forge::FORGE_HOOK_PER_MINUTE,
+            )),
             forge_scopes: None,
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),

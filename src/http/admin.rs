@@ -666,7 +666,11 @@ async fn grant_start(
         &extensions,
         state.config.trusted_proxy_header.as_deref(),
     );
-    if let Err(retry_after) = state.enroll_limit.check(ip, state.clock.now()) {
+    if let Err(retry_after) = state
+        .enroll_limit
+        .check(state.store.as_ref(), &ip.to_string(), state.clock.now())
+        .await
+    {
         return super::rate_limited(retry_after);
     }
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -709,7 +713,11 @@ async fn grant_poll(
         &extensions,
         state.config.trusted_proxy_header.as_deref(),
     );
-    if let Err(retry_after) = state.enroll_limit.check(ip, state.clock.now()) {
+    if let Err(retry_after) = state
+        .enroll_limit
+        .check(state.store.as_ref(), &ip.to_string(), state.clock.now())
+        .await
+    {
         return super::rate_limited(retry_after);
     }
     match state.admin_grants.poll(&req.device_code, state.clock.now()) {

@@ -4,9 +4,9 @@
 //! the human's actions, and a live SSE stream that re-renders changed cards.
 //!
 //! UI routes do not use bearer tokens. A request is signed in by the `axl_ui_<suffix>` cookie
-//! (an in-memory session; the MVP runs one replica; the suffix is per server, see
-//! [`cookie_name`]) or, in trusted-header mode, by the header an
-//! auth proxy sets, or, with no sign-in, by an anonymous session started on first visit (which
+//! (a session stored in the database, `ui_sessions`, keyed by the SHA-256 of the cookie value,
+//! so every replica knows it; the suffix is per server, see [`cookie_name`]) or, in
+//! trusted-header mode, by the header an auth proxy sets, or, with no sign-in, by an anonymous session started on first visit (which
 //! only serves allowlisted `Host` headers, against DNS rebinding). Every non-GET request must carry the session's CSRF token, as the form
 //! field `csrf` or the `X-CSRF-Token` header (what htmx requests send). A non-GET request
 //! whose session this server does not know (another server on the same host overwrote the
@@ -41,10 +41,8 @@ pub mod transport;
 pub mod usage;
 pub mod views;
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 
 use axum::body::Body;
 use axum::extract::{Form, Query, Request, State};
@@ -63,7 +61,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::config::UiAuth;
 use crate::http::AppState;
 use crate::http::enroll::client_ip;
-use crate::http::rate_limit::RateLimiter;
+use crate::http::rate_limit::SharedLimiter;
+use crate::store::{StoreResult, UiSessionRow, ui_session_key};
 
 /// The session cookie's name prefix; each server appends its own suffix ([`cookie_name`]).
 pub const COOKIE_PREFIX: &str = "axl_ui";
@@ -73,15 +72,20 @@ pub const SESSION_REFRESHED: &str = "Your session was refreshed, please try agai
 pub const SESSION_TTL: Duration = Duration::hours(12);
 /// Login attempts allowed per client IP per minute.
 pub const LOGIN_PER_MINUTE: u32 = 10;
+/// How stale a session's `last_seen` may get before a request writes it again.
+const LAST_SEEN_EVERY: Duration = Duration::minutes(5);
+/// The longest `identity` a session stores (a trusted header's value is cut to this).
+const IDENTITY_MAX: usize = 256;
 /// How often an idle live stream re-checks that its session is still signed in.
 const LIVE_SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 /// Largest form body a UI POST may send.
 const FORM_LIMIT: usize = 256 * 1024;
 
-/// Server-side UI sessions and the login rate limit.
+/// The UI's cookie names, the login rate limit and the top bar's shared counts. Sessions
+/// themselves live in the database (`Store::ui_session`), so every replica knows them.
 pub struct UiState {
-    sessions: Mutex<HashMap<String, UiSession>>,
-    login_limit: RateLimiter<std::net::IpAddr>,
+    /// Login attempts per client IP, shared by every replica.
+    login_limit: SharedLimiter,
     /// This server's session cookie name.
     cookie: String,
     /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
@@ -90,12 +94,6 @@ pub struct UiState {
     pub(crate) scope_cookie: String,
     /// The top bar's counts, computed once per burst of events for every open tab.
     pub pulse: transport::PulseHub,
-}
-
-#[derive(Debug, Clone)]
-struct UiSession {
-    csrf: String,
-    expires_at: OffsetDateTime,
 }
 
 /// The signed-in request's session, for handlers (the CSRF token goes into every page).
@@ -128,8 +126,7 @@ impl UiState {
     /// Sessions under the cookie `cookie` (see [`cookie_name`]).
     pub fn new(cookie: String) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
-            login_limit: RateLimiter::per_minute(LOGIN_PER_MINUTE),
+            login_limit: SharedLimiter::per_minute("ui_login", LOGIN_PER_MINUTE),
             notice_cookie: format!("{cookie}_notice"),
             scope_cookie: format!("{cookie}_scope"),
             cookie,
@@ -141,56 +138,85 @@ impl UiState {
     pub fn cookie(&self) -> &str {
         &self.cookie
     }
+}
 
-    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, UiSession>> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
-    }
+/// Starts a session for `identity` expiring `SESSION_TTL` after `now` (the store drops the
+/// expired ones first). The cookie value is fresh randomness, never one the client chose, and
+/// only its hash is stored.
+async fn create_session(
+    state: &AppState,
+    identity: &str,
+    now: OffsetDateTime,
+) -> StoreResult<SessionCtx> {
+    let ctx = SessionCtx {
+        id: random_hex(),
+        csrf: random_hex(),
+        logout: true,
+        notice: None,
+        partial: false,
+        scope: None,
+    };
+    let identity: String = identity.chars().take(IDENTITY_MAX).collect();
+    state
+        .store
+        .create_ui_session(&UiSessionRow {
+            id: ui_session_key(&ctx.id),
+            identity,
+            csrf: ctx.csrf.clone(),
+            created_at: now,
+            last_seen: now,
+            expires_at: now + SESSION_TTL,
+        })
+        .await?;
+    Ok(ctx)
+}
 
-    /// Starts a session expiring `SESSION_TTL` after `now` (dropping expired ones).
-    fn create(&self, now: OffsetDateTime) -> SessionCtx {
-        let ctx = SessionCtx {
-            id: random_hex(),
-            csrf: random_hex(),
-            logout: true,
-            notice: None,
-            partial: false,
-            scope: None,
-        };
-        let mut sessions = self.sessions();
-        sessions.retain(|_, s| s.expires_at > now);
-        sessions.insert(
-            ctx.id.clone(),
-            UiSession {
-                csrf: ctx.csrf.clone(),
-                expires_at: now + SESSION_TTL,
-            },
-        );
-        ctx
-    }
+/// Whether `value` has the shape of a session cookie (64 lowercase hex digits); anything
+/// else is not looked up.
+fn session_shaped(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
-    /// The live session `id`, if any.
-    fn get(&self, id: &str, now: OffsetDateTime) -> Option<SessionCtx> {
-        let mut sessions = self.sessions();
-        match sessions.get(id) {
-            Some(s) if s.expires_at > now => Some(SessionCtx {
-                id: id.to_string(),
-                csrf: s.csrf.clone(),
-                logout: true,
-                notice: None,
-                partial: false,
-                scope: None,
-            }),
-            Some(_) => {
-                sessions.remove(id);
-                None
-            }
-            None => None,
-        }
+/// The live session whose cookie value is `cookie`, if any. Its `last_seen` is written when
+/// it is more than `LAST_SEEN_EVERY` old (a failed write is only logged).
+async fn load_session(
+    state: &AppState,
+    cookie: &str,
+    now: OffsetDateTime,
+) -> StoreResult<Option<SessionCtx>> {
+    if !session_shaped(cookie) {
+        return Ok(None);
     }
+    let key = ui_session_key(cookie);
+    let Some(row) = state.store.ui_session(&key, now).await? else {
+        return Ok(None);
+    };
+    let stale_before = now - LAST_SEEN_EVERY;
+    if row.last_seen < stale_before
+        && let Err(e) = state.store.touch_ui_session(&key, now, stale_before).await
+    {
+        eprintln!("axl: ui session last_seen not written: {e}");
+    }
+    Ok(Some(SessionCtx {
+        id: cookie.to_string(),
+        csrf: row.csrf,
+        logout: true,
+        notice: None,
+        partial: false,
+        scope: None,
+    }))
+}
 
-    fn remove(&self, id: &str) {
-        self.sessions().remove(id);
-    }
+/// Whether the session with cookie value `id` is still live (a live stream's recheck). A
+/// store error counts as live: the stream's own reads fail meanwhile, and a blip must not
+/// end every open page's stream.
+async fn still_live(state: &AppState, id: &str) -> bool {
+    load_session(state, id, state.clock.now())
+        .await
+        .map_or(true, |s| s.is_some())
 }
 
 /// 32 random bytes as hex.
@@ -441,8 +467,37 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// The live UI session the request's cookie names, if any (never starts one): what
 /// `embed::auth` maps to an ambient principal.
-pub(crate) fn live_session(state: &AppState, headers: &HeaderMap) -> Option<SessionCtx> {
-    session_cookie(state, headers).and_then(|id| state.ui.get(id, state.clock.now()))
+pub(crate) async fn live_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> StoreResult<Option<SessionCtx>> {
+    match session_cookie(state, headers) {
+        Some(id) => load_session(state, id, state.clock.now()).await,
+        None => Ok(None),
+    }
+}
+
+/// The identity a session started by this request records: the trusted header's user, or
+/// `anonymous` when the UI has no sign-in.
+fn started_identity(state: &AppState, headers: &HeaderMap) -> String {
+    state
+        .config
+        .ui_auth
+        .trusted_header()
+        .and_then(|name| headers.get(name))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("anonymous")
+        .to_string()
+}
+
+/// The page for a request whose session could not be read or written.
+fn session_unavailable() -> Response {
+    views::error_page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Sessions are unavailable right now (the database did not answer). Try again shortly.",
+    )
 }
 
 /// This server's session cookie's value, if sent.
@@ -491,11 +546,27 @@ fn trusted(state: &AppState, headers: &HeaderMap) -> bool {
 /// A live stream that started a session tells its page to reload ([`SessionRenewed`]).
 async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let now = state.clock.now();
-    let mut session = session_cookie(&state, req.headers()).and_then(|id| state.ui.get(id, now));
+    let mut session = match session_cookie(&state, req.headers()) {
+        Some(id) => match load_session(&state, id, now).await {
+            Ok(session) => session,
+            Err(e) => {
+                eprintln!("axl: ui session not read: {e}");
+                return session_unavailable();
+            }
+        },
+        None => None,
+    };
     let mut new_cookie = None;
     let open = state.config.ui_auth == UiAuth::None;
     if session.is_none() && (open || trusted(&state, req.headers())) {
-        let ctx = state.ui.create(now);
+        let identity = started_identity(&state, req.headers());
+        let ctx = match create_session(&state, &identity, now).await {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                eprintln!("axl: ui session not started: {e}");
+                return session_unavailable();
+            }
+        };
         new_cookie = Some(session_set_cookie(&state, &ctx.id));
         session = Some(ctx);
     }
@@ -727,9 +798,11 @@ async fn login_page(
 ) -> Response {
     let now = state.clock.now();
     let next = safe_next(&query.next);
-    if state.config.ui_auth == UiAuth::None
-        || session_cookie(&state, &headers).is_some_and(|id| state.ui.get(id, now).is_some())
-    {
+    let signed_in = match session_cookie(&state, &headers) {
+        Some(id) => matches!(load_session(&state, id, now).await, Ok(Some(_))),
+        None => false,
+    };
+    if state.config.ui_auth == UiAuth::None || signed_in {
         return Redirect::to(next.unwrap_or("/ui")).into_response();
     }
     views::login_page(StatusCode::OK, None, next)
@@ -759,7 +832,12 @@ async fn login(
         &extensions,
         state.config.trusted_proxy_header.as_deref(),
     );
-    if let Err(retry_after) = state.ui.login_limit.check(ip, now) {
+    if let Err(retry_after) = state
+        .ui
+        .login_limit
+        .check(state.store.as_ref(), &ip.to_string(), now)
+        .await
+    {
         let mut res = views::login_page(
             StatusCode::TOO_MANY_REQUESTS,
             Some("Too many login attempts. Wait a minute and try again."),
@@ -779,7 +857,20 @@ async fn login(
     if !constant_time_eq(&form.secret, secret) {
         return views::login_page(StatusCode::UNAUTHORIZED, Some("Wrong admin secret."), next);
     }
-    let ctx = state.ui.create(now);
+    // A fresh session id on every sign-in; a session the browser already carried ends, so a
+    // cookie planted before the sign-in never becomes a signed-in one.
+    if let Some(old) = session_cookie(&state, &headers).filter(|v| session_shaped(v))
+        && let Err(e) = state.store.delete_ui_session(&ui_session_key(old)).await
+    {
+        eprintln!("axl: previous ui session not ended at sign-in: {e}");
+    }
+    let ctx = match create_session(&state, "admin", now).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("axl: ui session not started: {e}");
+            return session_unavailable();
+        }
+    };
     let mut res = Redirect::to(next.unwrap_or("/ui")).into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, session_set_cookie(&state, &ctx.id));
@@ -790,7 +881,15 @@ async fn logout(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
 ) -> Response {
-    state.ui.remove(&session.id);
+    if let Err(e) = state
+        .store
+        .delete_ui_session(&ui_session_key(&session.id))
+        .await
+    {
+        // The session is still live on the server: say so rather than pretend.
+        eprintln!("axl: ui session not ended at logout: {e}");
+        return session_unavailable();
+    }
     let mut res = Redirect::to("/ui/login").into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, clear_cookie(&state));
@@ -850,20 +949,26 @@ async fn live(
                                 if changed.is_err() {
                                     continue;
                                 }
-                                state.ui.get(&id, state.clock.now())?;
+                                if !still_live(&state, &id).await {
+                                    return None;
+                                }
                                 let push = pulse_rx.borrow_and_update().clone();
                                 let frames = push.map(|p| (*p).clone()).unwrap_or_default();
                                 return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
                             }
                             _ = recheck.tick() => {
                                 // Ends the stream once the session is gone.
-                                state.ui.get(&id, state.clock.now())?;
+                                if !still_live(&state, &id).await {
+                                    return None;
+                                }
                                 continue;
                             }
                             () = shutdown.wait() => return None,
                         };
                         // Logged out or expired since the stream opened: send nothing more.
-                        state.ui.get(&id, state.clock.now())?;
+                        if !still_live(&state, &id).await {
+                            return None;
+                        }
                         let frames = match received {
                             Ok(event) => views::live_frames(&state, &event).await,
                             Err(RecvError::Lagged(_)) => views::refresh_frames(),
@@ -955,17 +1060,11 @@ mod tests {
     }
 
     #[test]
-    fn sessions_expire() {
-        let ui = UiState::new("axl_ui_test".into());
-        let t0 = time::macros::datetime!(2026-11-27 9:00 UTC);
-        let ctx = ui.create(t0);
-        assert_eq!(ctx.id.len(), 64);
-        assert_ne!(ctx.id, ctx.csrf);
-        assert!(
-            ui.get(&ctx.id, t0 + SESSION_TTL - Duration::SECOND)
-                .is_some()
-        );
-        assert!(ui.get(&ctx.id, t0 + SESSION_TTL).is_none());
-        assert!(ui.get(&ctx.id, t0).is_none(), "an expired session is gone");
+    fn only_session_shaped_cookies_are_looked_up() {
+        assert!(session_shaped(&random_hex()));
+        assert!(!session_shaped(""));
+        assert!(!session_shaped(&"A".repeat(64)));
+        assert!(!session_shaped(&"a".repeat(63)));
+        assert!(!session_shaped(&"g".repeat(64)));
     }
 }

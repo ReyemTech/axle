@@ -145,8 +145,8 @@ breaks them. Turn buffering off and raise the read timeout to an hour; see
 ## I am logged out right after signing in
 
 Over https, set `AXL_COOKIE_SECURE=true`. Over plain http, leave it off: a `Secure` cookie
-is not sent over http. UI sessions are kept in memory, so restarting the server signs
-everyone out.
+is not sent over http. UI sessions are kept in the database, so a restart keeps you signed
+in; a session ends 12 hours after login.
 
 ## 429 `rate_limited`
 

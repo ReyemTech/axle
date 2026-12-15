@@ -57,7 +57,7 @@ pub fn client_ip(headers: &HeaderMap, extensions: &Extensions, trusted: Option<&
 }
 
 /// Takes one request from the caller's per-IP bucket; the 429 response when it is empty.
-fn limit(
+async fn limit(
     state: &AppState,
     headers: &HeaderMap,
     extensions: &Extensions,
@@ -67,7 +67,11 @@ fn limit(
         extensions,
         state.config.trusted_proxy_header.as_deref(),
     );
-    match state.enroll_limit.check(ip, state.clock.now()) {
+    match state
+        .enroll_limit
+        .check(state.store.as_ref(), &ip.to_string(), state.clock.now())
+        .await
+    {
         Ok(()) => Ok(ip),
         Err(retry_after) => Err(Box::new(super::rate_limited(retry_after))),
     }
@@ -157,7 +161,7 @@ async fn enroll(
     extensions: Extensions,
     Json(req): Json<EnrollRequest>,
 ) -> Response {
-    let ip = match limit(&state, &headers, &extensions) {
+    let ip = match limit(&state, &headers, &extensions).await {
         Ok(ip) => ip,
         Err(res) => return *res,
     };
@@ -197,7 +201,7 @@ async fn login_start(
     extensions: Extensions,
     Json(req): Json<StartRequest>,
 ) -> Response {
-    let ip = match limit(&state, &headers, &extensions) {
+    let ip = match limit(&state, &headers, &extensions).await {
         Ok(ip) => ip,
         Err(res) => return *res,
     };
@@ -237,7 +241,7 @@ async fn login_poll(
     extensions: Extensions,
     Json(req): Json<PollRequest>,
 ) -> Response {
-    if let Err(res) = limit(&state, &headers, &extensions) {
+    if let Err(res) = limit(&state, &headers, &extensions).await {
         return *res;
     }
     let server_url = match advertised(&state, &headers) {

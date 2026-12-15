@@ -65,6 +65,7 @@ mod needs_you;
 mod notices;
 mod options;
 mod process_metrics;
+mod ui_sessions;
 /// The process-metrics statements, for the stats benches only.
 #[doc(hidden)]
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
@@ -1809,6 +1810,42 @@ impl Store for PostgresStore {
 
     async fn leader_heartbeat(&self) -> StoreResult<Option<crate::store::LeaderHeartbeat>> {
         PostgresStore::leader_heartbeat(self).await
+    }
+
+    async fn create_ui_session(&self, session: &crate::store::UiSessionRow) -> StoreResult<()> {
+        PostgresStore::create_ui_session(self, session).await
+    }
+
+    async fn ui_session(
+        &self,
+        id: &str,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Option<crate::store::UiSessionRow>> {
+        PostgresStore::ui_session(self, id, now).await
+    }
+
+    async fn touch_ui_session(
+        &self,
+        id: &str,
+        now: time::OffsetDateTime,
+        stale_before: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::touch_ui_session(self, id, now, stale_before).await
+    }
+
+    async fn delete_ui_session(&self, id: &str) -> StoreResult<bool> {
+        PostgresStore::delete_ui_session(self, id).await
+    }
+
+    async fn prune_ui_sessions(&self, now: time::OffsetDateTime) -> StoreResult<u64> {
+        PostgresStore::prune_ui_sessions(self, now).await
+    }
+
+    async fn take_rate_token(
+        &self,
+        take: &crate::store::RateTake<'_>,
+    ) -> StoreResult<crate::store::RateTaken> {
+        PostgresStore::take_rate_token(self, take).await
     }
 
     async fn session_billing(

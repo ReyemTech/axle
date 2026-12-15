@@ -402,7 +402,8 @@ async fn open_tabs_share_one_computation_of_the_counts() {
         .await
         .expect("first push");
     let (h, _) = get("/ui/pulse").await;
-    assert_eq!(store_calls(&h), "0");
+    // Only the request's session read (UI sessions live in the database).
+    assert_eq!(store_calls(&h), "1");
     // A change: the next request computes again, and the tab is told the cards changed.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     one_need(&app).await;
@@ -460,7 +461,8 @@ async fn open_tabs_share_one_computation_of_the_counts() {
     );
     assert!(done.body.len() < 2048, "{} bytes", done.body.len());
     let calls: u32 = store_calls(&h).parse().unwrap();
-    assert!(calls <= 4, "snooze made {calls} store calls");
+    // Its own four, plus the request's session read.
+    assert!(calls <= 5, "snooze made {calls} store calls");
     pulse_needing(&mut tab, "0").await;
 }
 

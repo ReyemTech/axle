@@ -582,6 +582,16 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("operational log, rebuilt by the next shadow pass"),
     },
     TableSpec {
+        name: "ui_sessions",
+        decision: Decision::Skipped(
+            "web UI sign-ins bound to the source server's cookie; the owner signs in again",
+        ),
+    },
+    TableSpec {
+        name: "rate_buckets",
+        decision: Decision::Skipped("transient request-limit state, full again within a minute"),
+    },
+    TableSpec {
         name: "forge_webhook_deliveries",
         decision: Decision::Skipped("operational log, not task history (call 7)"),
     },

@@ -202,7 +202,17 @@ Axle session id and server URL, never the token, and never leave the machine. `A
 - Message and task bodies are capped at 64 KB, subjects and titles at 200 characters,
   `/mcp` requests at 1 MB and UI forms at 256 KB. Every list is paged.
 
-Limits are kept in process memory, which is complete because Axle runs a single replica.
+- UI login, enroll, device login and backup requests are limited to 10 a minute per client
+  IP, the delivery webhook to 60 a minute per hook and the forge webhook to 600 a minute per
+  App or hook. These buckets are kept in the database (`rate_buckets`), so every replica
+  counts against the same one; if the database cannot count a request, it is refused.
+
+The per-token limits are kept in each replica's memory: with several replicas a token can
+reach its limit on each.
+
+UI sessions are stored in the database by the SHA-256 of the cookie value, never the value
+itself, with their CSRF token; a sign-in always starts a fresh session and ends the one the
+browser carried.
 
 ## GitHub token
 

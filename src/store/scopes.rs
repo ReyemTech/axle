@@ -54,10 +54,10 @@ pub struct PurgeProgress {
     pub done: bool,
 }
 
-/// The order a purge empties the 69 scoped tables in: every table comes before the tables
+/// The order a purge empties the 71 scoped tables in: every table comes before the tables
 /// it references (read from the foreign-key graph; `tests/pg_rls.rs` pins it), so no
 /// delete waits on a child row or fires an `ON DELETE` action.
-pub const PURGE_ORDER: [&str; 69] = [
+pub const PURGE_ORDER: [&str; 71] = [
     // Derived rollups and snapshots: they reference nothing and nothing references them.
     "autonomy_snapshots",
     "rollup_state",
@@ -99,6 +99,7 @@ pub const PURGE_ORDER: [&str; 69] = [
     "pending_wakes",
     "pr_snapshots",
     "process_observations",
+    "rate_buckets",
     "project_aliases",
     "project_delivery",
     "project_forge_repos",
@@ -117,6 +118,7 @@ pub const PURGE_ORDER: [&str; 69] = [
     "task_projects",
     "task_stages",
     "task_workspaces",
+    "ui_sessions",
     "untracked_prs",
     "usage_allocations",
     "wake_attempts",

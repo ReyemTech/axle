@@ -29,8 +29,10 @@ for either.
 
 ## Can I run more than one replica?
 
-Not yet. Events, UI sessions and rate limits live in process memory, so Axle runs as a
-single replica. See [architecture](architecture.md#why-a-single-replica).
+Not yet. UI sessions and the login, enroll and webhook limits are kept in the database, so
+they already work across replicas, but the rest of the work to run several is still under
+way, so Axle runs as a single replica. See
+[architecture](architecture.md#why-a-single-replica).
 
 ## What happens when an agent crashes mid-task?
 

@@ -518,15 +518,35 @@ inboxes and tasks.
 
 ## Why a single replica
 
-The MVP keeps three kinds of state in process memory:
+The MVP kept three kinds of state in process memory:
 
 - the event bus broadcast, which only reaches subscribers in the same process;
 - UI sessions and login rate limits;
 - per-token rate-limit buckets.
 
-A second replica would miss events published by the first and would not know its UI
-sessions. The Helm chart therefore pins `replicaCount: 1`, and SQLite mode uses `Recreate`
-rollouts (Postgres mode uses `RollingUpdate` with `maxSurge: 0`). The outbox table is
+UI sessions and the unauthenticated endpoints' limits are now in the database, so they no
+longer hold the server to one replica:
+
+- **UI sessions** (`ui_sessions`, scoped): one row per session, keyed by the SHA-256 of the
+  cookie value (the value itself is never stored), with the CSRF token, who signed in, and
+  `created_at`, `last_seen` and `expires_at` (12 hours after login, never extended). Every
+  `/ui` request reads its session (one primary-key read; `last_seen` is written at most every
+  5 minutes), so a login on one replica works on every other and a logout ends the session
+  everywhere. Starting a session deletes the expired ones. The cookie and CSRF rules are
+  unchanged ([web UI](web-ui.md#sessions)).
+- **Login, enroll and webhook limits** (`rate_buckets`, scoped): the same token buckets as
+  before (10 a minute per client IP for UI login, enroll, device login and backup; 60 a
+  minute per delivery hook; 600 a minute per forge App or hook), one row per limiter and
+  key, taken with one guarded upsert so concurrent requests on any replica each see the one
+  before. A request that finds its bucket full deletes the limiter's buckets idle for a whole
+  refill. A store error refuses the request (429, retry after 1 second).
+- **Per-token API limits stay per replica** (in memory): with N replicas behind a load
+  balancer a token may make up to N times `AXL_RATE_LIMIT_PER_SEC`. They bound a runaway
+  client, not an attacker, and a database write per API call would cost more than they
+  protect. An embedder's extension-route limits (`embed::routes`) are per replica too.
+
+The rest of the in-process state is still being moved, so the Helm chart pins
+`replicaCount: 1`, and SQLite mode uses `Recreate` rollouts (Postgres mode uses `RollingUpdate` with `maxSurge: 0`). The outbox table is
 already written so that a Postgres `LISTEN/NOTIFY` relay can fan events out to several
 replicas later; see the [roadmap](../ROADMAP.md#6-later).
 

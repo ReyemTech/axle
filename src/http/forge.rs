@@ -160,7 +160,11 @@ async fn webhook_inner(
         .await
         .map_err(|_| bare(StatusCode::PAYLOAD_TOO_LARGE))?;
     let now = state.clock.now();
-    if let Err(retry) = state.forge_hook_limit.check(limit_key, now) {
+    if let Err(retry) = state
+        .forge_hook_limit
+        .check(state.store.as_ref(), &limit_key, now)
+        .await
+    {
         return Err(super::rate_limited(retry));
     }
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
