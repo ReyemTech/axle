@@ -63,6 +63,7 @@ mod hosts;
 mod leader;
 mod limits;
 mod links;
+mod locks;
 mod messages;
 mod metrics;
 mod needs_you;
@@ -1211,6 +1212,14 @@ impl Store for SqliteStore {
 
     async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
         SqliteStore::clear_session_steer(self, session).await
+    }
+
+    async fn cluster_lock(
+        &self,
+        kind: crate::store::ClusterLock,
+        keys: &[String],
+    ) -> StoreResult<crate::store::ClusterGuard> {
+        SqliteStore::cluster_lock(self, kind, keys).await
     }
 
     async fn clear_session_reservation(

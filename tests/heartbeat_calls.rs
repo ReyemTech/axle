@@ -201,6 +201,8 @@ store_matrix!(
         let full = |extra: &[(&str, u64)]| {
             let mut c = counts(&[
                 ("check_token_scopes", 20),
+                // Idle routing takes the routing lock (a no-op guard on SQLite).
+                ("cluster_lock", 20),
                 ("get_agent", 20),
                 ("get_project", 20),
                 ("get_session", 60),
@@ -259,6 +261,7 @@ store_matrix!(
             let rewrite = |c: &mut BTreeMap<String, u64>| {
                 for (k, n) in [
                     ("report_turn_at", 2),
+                    ("cluster_lock", 2),
                     ("live_handoff", 2),
                     ("pending_wakes", 2),
                     ("list_queued", 2),

@@ -132,7 +132,8 @@ pub struct DeliveryService {
     secret_key: Option<crate::delivery::seal::SecretKey>,
     /// The address webhook URLs start with (`ServerConfig::advertised_url`).
     base_url: Option<String>,
-    /// Serializes submissions for the same task on the single server replica.
+    /// Serializes submissions for the same task in this process (32 stripes); the store's
+    /// `ClusterLock::UiMerge`, taken under the stripe, serializes them across replicas.
     merge_locks: [tokio::sync::Mutex<()>; 32],
     /// The request path's renewal throttle, reset for a session a change hands a lease.
     throttle: Option<Arc<crate::service::throttle::SessionThrottle>>,

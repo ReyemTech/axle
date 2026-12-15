@@ -334,6 +334,12 @@ impl DeliveryService {
     ) -> Result<MergeOutcome, MergeError> {
         let lock = id.as_uuid().as_u128() as usize % self.merge_locks.len();
         let _guard = self.merge_locks[lock].lock().await;
+        // Every replica on the database: one submission per task at a time, so two clicks
+        // on two replicas cannot both see no pending request and both merge.
+        let _cluster = self
+            .store
+            .cluster_lock(crate::store::ClusterLock::UiMerge, &[id.to_string()])
+            .await?;
         let task = self.store.get_task(id).await?.ok_or(DeliveryError::from(
             crate::service::tasks::TaskError::NotFound,
         ))?;
