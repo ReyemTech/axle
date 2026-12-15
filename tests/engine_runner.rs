@@ -194,7 +194,8 @@ async fn engine_tick_observes_projects_and_decides() {
     assert_eq!(r.decided, 1);
     assert_eq!(
         f.raw.count("SELECT count(*) FROM engine_actions").await,
-        axle::delivery::engine::owners::BUILTIN_RULES.len() as i64
+        // This fixture ends at Merged, so Released and Deployed are inapplicable.
+        (axle::delivery::engine::owners::BUILTIN_RULES.len() - 2) as i64
     );
     assert!(
         f.store

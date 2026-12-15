@@ -248,7 +248,8 @@ async fn custom_rule_and_handler_through_public_api() {
     linked_open_pr(&state.store, &clock).await;
 
     let report = pass(&state).run().await;
-    assert_eq!(report.decisions, RuleRegistry::builtin().len() + 1);
+    // The fixture ends at Merged, so Released and Deployed are inapplicable.
+    assert_eq!(report.decisions, RuleRegistry::builtin().len() - 2 + 1);
     let rows = ping_rows(&state.store).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].action_kind.as_deref(), Some("acme.ping"));
