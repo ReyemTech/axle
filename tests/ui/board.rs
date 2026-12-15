@@ -1441,7 +1441,8 @@ mod shipping {
         set_stages(&app, &web, &[InPr, Merged]).await;
         let lower = app.task(&web, "lower", None).await;
         let upper = app.task(&web, "upper", None).await;
-        for (task, n) in [(&lower, 70_i64), (&upper, 71)] {
+        let top = app.task(&web, "top", None).await;
+        for (task, n) in [(&lower, 70_i64), (&upper, 71), (&top, 72)] {
             app.claim(&web, task.id).await;
             app.state
                 .delivery
@@ -1478,6 +1479,13 @@ mod shipping {
                 .await
                 .unwrap()
         );
+        assert!(
+            app.state
+                .store
+                .set_pr_stack_parent(&pr(72), upper.id, 71)
+                .await
+                .unwrap()
+        );
         auto_merge_mode(&app, &lower, "on").await;
         let tag_of = |page: &Page, title: &str| {
             let (titles, tags) = shipping(page);
@@ -1501,6 +1509,16 @@ mod shipping {
             upper.id,
             71,
             "0000071",
+            None,
+            "ready: covered by PR #70's decision, which merges the stack up to here",
+        )
+        .await;
+        // Two tasks up, the top PR is covered by the same bottom PR.
+        auto_merge_decision(
+            &app,
+            top.id,
+            72,
+            "0000072",
             None,
             "ready: covered by PR #70's decision, which merges the stack up to here",
         )
@@ -1535,7 +1553,23 @@ mod shipping {
         let page = app.get("/ui/board", Some(&cookie)).await;
         assert_eq!(tag_of(&page, "upper"), "Ready to merge · low risk");
         assert_eq!(tag_of(&page, "lower"), "Ready to merge · low risk");
+        assert_eq!(tag_of(&page, "top"), "Ready to merge · low risk");
         assert_eq!(card_tag(upper.id).await, ["Ready to merge · low risk"]);
+        // The card alone reads the tasks below it, two levels down.
+        assert_eq!(card_tag(top.id).await, ["Ready to merge · low risk"]);
+        // The deciding PR's decision is about an older head: not this head's, no tier.
+        auto_merge_decision(
+            &app,
+            lower.id,
+            70,
+            "0000999",
+            Some("merge_stack"),
+            "merge #70, #71 (up to #71) as one GitHub stack",
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(tag_of(&page, "upper"), "Ready to merge");
+        assert_eq!(card_tag(top.id).await, ["Ready to merge"]);
         // The deciding PR is high risk: so is the stack above it.
         auto_merge_decision(
             &app,
@@ -1549,6 +1583,7 @@ mod shipping {
         let page = app.get("/ui/board", Some(&cookie)).await;
         assert_eq!(tag_of(&page, "upper"), "Ready to merge · high risk");
         assert_eq!(card_tag(upper.id).await, ["Ready to merge · high risk"]);
+        assert_eq!(card_tag(top.id).await, ["Ready to merge · high risk"]);
     }
 
     /// Review threads are not on the PR rows: only a delivering task (past the engine's

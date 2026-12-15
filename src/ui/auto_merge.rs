@@ -253,28 +253,33 @@ const MAX_DECIDING_HOPS: usize = 8;
 /// decision cleared the gates, `None` otherwise.
 ///
 /// A stacked PR's "ready" decision leaves the merge to a PR below it ("covered by PR #N's
-/// decision", where #N may be another task's PR): it is `Low` only when #N's own newest
-/// decision is an actionable low-risk one (a merge sent or about to be, which needs a write
-/// credential and live auto-merge), `High` when #N's is high risk, and has no tier otherwise
-/// (no write credential, shadow, #N's decision not read). The deciding PRs are read in the
-/// same batch: each open PR's recorded parent (`stacked_on`) is asked for with it, so a
-/// stack spanning tasks resolves without another read. Only open PRs with a number and a
-/// head are asked for.
+/// decision", where #N may be another task's PR, several tasks down): it is `Low` only when
+/// #N's own newest decision, at #N's current head, is an actionable low-risk one (a merge
+/// sent or about to be, which needs a write credential and live auto-merge), `High` when
+/// #N's is high risk, and has no tier otherwise (no write credential, shadow, a push since,
+/// #N not read). The PRs below come from each open PR's recorded parent (`stacked_on`):
+/// those already among `stacks` cost nothing more, and the rest are read in one batch per
+/// level down (their tasks' PRs, then their decisions), never per card. Only open PRs with
+/// a number and a head are asked for.
 pub async fn merge_risks<'a>(
     store: &dyn crate::store::Store,
     host: &str,
     stacks: impl IntoIterator<Item = &'a [crate::domain::TaskPr]>,
 ) -> crate::store::StoreResult<std::collections::HashMap<String, MergeRisk>> {
+    use std::collections::{HashMap, HashSet};
     let key_at = |repo: &str, number: i64| PrKey {
         forge: "github".into(),
         host: host.to_string(),
         repo_path: repo.to_ascii_lowercase(),
         number,
     };
-    // Each stack with an open current PR, and its open PRs with their keys, heads and the
-    // PR each is stacked on (another task's).
-    type Open<'p> = (PrKey, &'p str, Option<PrKey>);
-    let judged: Vec<(&crate::domain::TaskPr, Vec<Open<'_>>)> = stacks
+    // Each stack with an open current PR, and its open PRs with their keys and heads.
+    type Judged<'s> = (
+        &'s crate::domain::TaskPr,
+        &'s [crate::domain::TaskPr],
+        Vec<(PrKey, &'s str)>,
+    );
+    let judged: Vec<Judged<'_>> = stacks
         .into_iter()
         .filter_map(|stack| {
             let current = crate::store::current_pr(stack).filter(|p| p.state == PrState::Open)?;
@@ -285,32 +290,72 @@ pub async fn merge_risks<'a>(
                     Some((
                         key_at(&p.repo, p.number?),
                         p.head_sha.as_deref().filter(|h| !h.is_empty())?,
-                        p.stacked_on.map(|(_, n)| key_at(&p.repo, n)),
                     ))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            Some((current, open))
+            Some((current, stack, open))
         })
         .collect();
-    // The heads read from the stacks, so a deciding PR among them is judged at its head.
-    let heads: std::collections::HashMap<&PrKey, &str> = judged
-        .iter()
-        .flat_map(|(_, open)| open.iter().map(|(k, h, _)| (k, *h)))
-        .collect();
-    let mut keys: Vec<PrKey> = Vec::new();
-    for (k, _, parent) in judged.iter().flat_map(|(_, open)| open) {
-        for k in std::iter::once(k).chain(parent) {
-            if !keys.contains(k) {
-                keys.push(k.clone());
-            }
+    // Every open PR read so far: its head, and the PR (and task) it is stacked on.
+    type Known = HashMap<PrKey, (String, Option<crate::domain::TaskId>)>;
+    let add = |known: &mut Known, p: &crate::domain::TaskPr| {
+        if p.state != PrState::Open || p.merged_at.is_some() {
+            return;
+        }
+        if let (Some(n), Some(head)) = (p.number, p.head_sha.as_deref())
+            && !head.is_empty()
+        {
+            known.insert(
+                key_at(&p.repo, n),
+                (head.to_string(), p.stacked_on.map(|(t, _)| t)),
+            );
+        }
+    };
+    let mut known = Known::new();
+    let mut loaded: HashSet<crate::domain::TaskId> = HashSet::new();
+    for (_, stack, _) in &judged {
+        for p in *stack {
+            loaded.insert(p.task_id);
+            add(&mut known, p);
         }
     }
-    if keys.is_empty() {
-        return Ok(std::collections::HashMap::new());
+    // Read the decisions of every known PR, then the PRs of the tasks below them that are
+    // not read yet, level by level: one batch per level, none past the stacks given when no
+    // PR is stacked on another task's.
+    let mut actions: Vec<EngineAction> = Vec::new();
+    let mut asked: HashSet<PrKey> = HashSet::new();
+    for _ in 0..=MAX_DECIDING_HOPS {
+        let keys: Vec<PrKey> = known
+            .keys()
+            .filter(|k| !asked.contains(*k))
+            .cloned()
+            .collect();
+        if !keys.is_empty() {
+            actions.extend(
+                store
+                    .latest_engine_actions_of_rule("auto_merge", &keys)
+                    .await?,
+            );
+            asked.extend(keys);
+        }
+        let below: Vec<crate::domain::TaskId> = known
+            .values()
+            .filter_map(|(_, t)| *t)
+            .filter(|t| !loaded.contains(t))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if below.is_empty() {
+            break;
+        }
+        for p in store.task_prs(&below).await? {
+            add(&mut known, &p);
+        }
+        loaded.extend(below);
     }
-    let actions = store
-        .latest_engine_actions_of_rule("auto_merge", &keys)
-        .await?;
+    if actions.is_empty() {
+        return Ok(HashMap::new());
+    }
     let newest = |k: &PrKey| {
         actions.iter().find(|a| {
             a.key.number == k.number
@@ -324,15 +369,19 @@ pub async fn merge_risks<'a>(
     let risk = |k: &PrKey, head: &str| -> (Option<MergeRisk>, Vec<PrKey>) {
         let mut passed = Vec::new();
         let mut at = k.clone();
-        let mut head = Some(head);
+        let mut head = Some(head.to_string());
         for _ in 0..MAX_DECIDING_HOPS {
+            // A deciding PR is judged at its current head: unknown, no tier.
+            let Some(h) = head
+                .take()
+                .or_else(|| known.get(&at).map(|(h, _)| h.clone()))
+            else {
+                return (None, passed);
+            };
             let Some(a) = newest(&at) else {
                 return (None, passed);
             };
-            // A deciding PR is judged at its head when the board read it, else by its
-            // newest decision.
-            let head = head.take().or_else(|| heads.get(&at).copied());
-            let tier = risk_of(a, head.unwrap_or(&a.head_sha));
+            let tier = risk_of(a, &h);
             if tier != Some(MergeRisk::Low) {
                 return (tier, passed);
             }
@@ -349,10 +398,10 @@ pub async fn merge_risks<'a>(
     };
     let tiers: Vec<(&crate::domain::TaskPr, Vec<PrKey>, MergeRisk)> = judged
         .iter()
-        .filter_map(|(current, open)| {
-            let mut keys: Vec<PrKey> = open.iter().map(|(k, _, _)| k.clone()).collect();
+        .filter_map(|(current, _, open)| {
+            let mut keys: Vec<PrKey> = open.iter().map(|(k, _)| k.clone()).collect();
             let mut tiers = Vec::new();
-            for (k, h, _) in open {
+            for (k, h) in open {
                 let (tier, passed) = risk(k, h);
                 tiers.push(tier);
                 keys.extend(passed);
