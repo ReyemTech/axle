@@ -1793,7 +1793,7 @@ fn project(command: ProjectCommand) -> CliResult {
 }
 
 async fn migrate() -> CliResult {
-    open_store(&backend_from_env()?).await?;
+    axle::store::run_migrations(&backend_from_env()?).await?;
     eprintln!("axl: migrations applied");
     Ok(())
 }

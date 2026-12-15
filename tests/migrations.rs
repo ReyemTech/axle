@@ -1877,6 +1877,7 @@ async fn migration_lock_is_tried_not_queued() {
     use std::sync::{Arc, Mutex};
     let schema = common::pg_bare_schema().await;
     let admin = schema.admin_pool().await;
+    let options = schema.options();
     let outcome = common::catch_body({
         let admin = admin.clone();
         async move {
@@ -1885,11 +1886,14 @@ async fn migration_lock_is_tried_not_queued() {
                 .await
                 .unwrap();
             let id = postgres_lock_id(&database);
-            let mut holder = admin.acquire().await.unwrap();
+            // Its own connection: a panic below closes it, and the lock with it.
+            let mut holder = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+                .await
+                .unwrap();
             // Another migrator (a parallel test) may hold it for a moment: wait our turn.
             sqlx::query("SELECT pg_advisory_lock($1)")
                 .bind(id)
-                .execute(&mut *holder)
+                .execute(&mut holder)
                 .await
                 .unwrap();
             let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1929,7 +1933,7 @@ async fn migration_lock_is_tried_not_queued() {
             assert!(!task.is_finished(), "it does not take a held lock");
             sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(id)
-                .execute(&mut *holder)
+                .execute(&mut holder)
                 .await
                 .unwrap();
             let (got, mut waiter) = tokio::time::timeout(std::time::Duration::from_secs(15), task)
@@ -1947,6 +1951,24 @@ async fn migration_lock_is_tried_not_queued() {
     })
     .await;
     admin.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+/// `axl migrate` (the chart's init container) migrates a database whatever scopes it holds:
+/// `open_store` refuses one with several, which would keep the pod from ever starting.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn migrating_a_database_with_several_scopes_succeeds() {
+    let (storage, _a, _b, schema) = common::pg_two_scopes_storage().await;
+    drop(storage);
+    let backend = schema.backend();
+    let outcome = common::catch_body(async move {
+        axle::store::run_migrations(&backend)
+            .await
+            .expect("migrates with two scopes");
+    })
+    .await;
     schema.drop().await;
     common::resume(outcome);
 }

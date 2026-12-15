@@ -2322,6 +2322,16 @@ pub async fn open_storage_with_options(
     Ok(storage)
 }
 
+/// Connects to `backend` and runs its pending migrations, nothing else: `axl migrate` (the
+/// chart's init container), which must succeed whatever scopes the database holds.
+pub async fn run_migrations(backend: &Backend) -> StoreResult<()> {
+    match backend {
+        Backend::Sqlite(url) => drop(sqlite::SqliteStore::connect(url).await?),
+        Backend::Postgres(urls) => drop(postgres::PostgresStore::connect(urls).await?),
+    }
+    Ok(())
+}
+
 /// The store of the database's only scope. `StoreError::SeveralScopes` when it holds more.
 pub async fn open_store(backend: &Backend) -> StoreResult<Arc<dyn Store>> {
     only_store(open_storage(backend).await?.as_ref()).await
