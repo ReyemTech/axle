@@ -142,6 +142,11 @@ async fn send(args: &EngineArgs, env: &EngineEnv) -> Result<Value, String> {
             .map_err(|e| format!("no agent token ({e}); run `axl login`"))?;
         req.bearer_auth(token)
     };
+    // The scope `axl scope use` selected, for a token granted several.
+    let req = match crate::client::target_or_default(&dir, None).0.scope {
+        Some(scope) => req.header(crate::http::scope::SCOPE_HEADER, scope),
+        None => req,
+    };
     let res = req
         .send()
         .await

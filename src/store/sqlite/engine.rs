@@ -1247,7 +1247,8 @@ impl SqliteStore {
                 AND (?3 IS NULL OR repo_path = ?3)
                 AND (?4 IS NULL OR rule = ?4 OR substr(rule, 1, length(?4) + 1) = ?4 || ':')
                 AND (?6 IS NULL OR first_seen_at < ?6 OR (first_seen_at = ?6 AND id < ?7))
-              ORDER BY CASE WHEN ?8 THEN first_seen_at END DESC, last_seen_at DESC, id DESC
+              ORDER BY CASE WHEN ?8 THEN first_seen_at END DESC, CASE WHEN ?8 THEN id END DESC,
+                       last_seen_at DESC, id DESC
               LIMIT ?5"
         ))
         .bind(in_scope)

@@ -1174,8 +1174,8 @@ impl PostgresStore {
               WHERE ($1::text IS NULL OR verdict = $1) AND ($2::text IS NULL OR repo_path = $2)
                 AND ($3::text IS NULL OR rule = $3 OR starts_with(rule, $3 || ':'))
                 AND ($5::timestamptz IS NULL OR (first_seen_at, id) < ($5, $6::uuid))
-              ORDER BY CASE WHEN $7::boolean THEN first_seen_at END DESC, last_seen_at DESC,
-                       id DESC
+              ORDER BY CASE WHEN $7::boolean THEN first_seen_at END DESC,
+                       CASE WHEN $7::boolean THEN id END DESC, last_seen_at DESC, id DESC
               LIMIT $4"
         ))
         .bind(f.verdict.map(|v| v.as_str()))
