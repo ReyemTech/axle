@@ -548,10 +548,11 @@ impl Observer {
                     for n in wanted {
                         let known = stored.iter().find(|s| s.key.number == n).map(known_of);
                         report.observed_one += 1;
-                        // An owner's Recheck reads its linked PRs (one just merged or closed)
-                        // on the whole share; any other item's, in the background.
+                        // An owner's Recheck or a task change reads its linked PRs (one just
+                        // merged or closed) on the whole share; any other item, in the
+                        // background.
                         let class = match work.origin {
-                            crate::store::WorkOrigin::Manual => {
+                            crate::store::WorkOrigin::Manual | crate::store::WorkOrigin::Rule => {
                                 super::source::BudgetClass::Priority
                             }
                             _ => super::source::BudgetClass::Background,

@@ -201,7 +201,7 @@ at the start of each rate window, for GraphQL and REST separately. When the shar
 the lane waits for the reset (`budget_capped`), so the engine never eats the budget your
 agents' own `gh` calls use. Within the share, **background** reads stop at 75 %: reconcile
 work, and a repository pass's secondary reads whatever queued it (stacks, recent changes,
-linked PRs read one by one, except on an owner's Recheck, landing checks, releases and
+linked PRs read one by one, except on an owner's Recheck or a task change, landing checks, releases and
 deployments). The last 25 % stays
 for webhook, rule and manual work, so a busy reconcile never holds back a webhook or a
 **Recheck now**.

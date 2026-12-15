@@ -781,19 +781,38 @@ async fn a_webhook_item_runs_on_the_reserve_reconcile_cannot_use() {
         host: host_of(&f),
         path: "acme/web".into(),
     };
-    // Linking PR 7 queued acme/web: its read opens the window, and the linked PR's
-    // one-by-one read (a secondary, background read) spends one unit.
+    // Linking PR 7 queued acme/web (a task change: rule): its read opens the window, and
+    // the linked PR's one-by-one read spends one unit, on the whole share.
     let r = engine.tick_once(false).await;
     assert_eq!((r.finished, r.failed), (1, 0));
     let spent = |f: &Fx| f.state.engine.view().unwrap().budgets[0].shares[0].clone();
-    assert_eq!((spent(&f).spent, spent(&f).spent_background), (1, 1));
-    // 20 % of 10 is a share of 2: reconcile stops at the 1 already spent.
+    assert_eq!((spent(&f).spent, spent(&f).spent_background), (1, 0));
+    // A reconcile item alone spends one more, in the background.
+    f.store
+        .enqueue_engine_work(&axle::store::NewEngineWork {
+            key: &ForgeRepo {
+                path: "acme/api".into(),
+                ..web.clone()
+            }
+            .key(REPO_WORK),
+            reason: axle::store::WorkReason::Reconcile,
+            origin: WorkOrigin::Reconcile,
+            origin_detail: None,
+            not_before: T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (1, 0));
+    assert_eq!((spent(&f).spent, spent(&f).spent_background), (2, 1));
+    // 30 % of 10 is a share of 3: reconcile stops at the 2 already spent.
     axle::service::settings::set(
         &*f.state.store,
         T0,
         axle::settings::SettingScope::User,
         "delivery.github_budget_percent",
-        &json!(20),
+        &json!(30),
     )
     .await
     .unwrap();
@@ -810,7 +829,7 @@ async fn a_webhook_item_runs_on_the_reserve_reconcile_cannot_use() {
     // The webhook's PR item and the three repositories' reconcile items are due.
     let r = engine.tick_once(true).await;
     assert_eq!((r.finished, r.failed), (1, 3));
-    assert_eq!(spent(&f).spent, 2, "the webhook item spent the reserve");
+    assert_eq!(spent(&f).spent, 3, "the webhook item spent the reserve");
     assert!(
         f.store.engine_work(&web.key(7)).await.unwrap().is_none(),
         "finished"
