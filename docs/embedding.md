@@ -299,10 +299,11 @@ let server = builder.with_mcp_tools(tools).build()?;
 - **Errors.** `ToolError::invalid` shows its message; `ToolError::coded` adds a stable code
   in `_meta["ai.axle/errorCode"]`; `ToolError::internal` logs its detail and shows
   `internal error`. A panic in a handler is caught and shown as `internal error`.
-- **Bridge listing.** `axl bridge` answers `tools/list` from its compiled catalog, which
-  knows only the core tools, while the server is unreachable and in sessions that enrol on
-  their first call (`codex exec`, `codex review`): those clients do not see extension
-  tools.
+- **Bridge listing.** `axl bridge` forwards `tools/list` to the server, so clients see
+  extension tools, including one-shot runs (`codex exec`, `codex review`): listing enrols no
+  session. It answers from its compiled catalog, which knows only the core tools, while the
+  server is unreachable (a one-shot run waits at most 3 s for it) and with
+  `AXL_SESSION=off`.
 
 ## Delivery engine
 
