@@ -103,9 +103,12 @@
     ).join('\n');
   }
 
-  // Only the row's own save is guarded, and only while it is in flight: any other request
-  // from inside the row (Reset, Undo) drops the snapshot so its answer always lands, and so
-  // does the end of the save (htmx fires afterRequest once the answer is swapped).
+  // Only the answer to the row's own save is guarded: htmx fires beforeSwap on the request's
+  // element (`detail.elt`) just before it swaps that answer's out-of-band rows, so a
+  // Reset, or an Undo from the toast (outside the row), always lands. A request from inside
+  // the row other than its save also drops the snapshot, and so does the end of the save.
+  var answering = null;
+
   document.addEventListener('htmx:beforeRequest', function (e) {
     var elt = e.detail && e.detail.elt;
     if (!elt || !elt.closest) return;
@@ -115,15 +118,20 @@
     else sent.delete(row);
   });
 
+  document.addEventListener('htmx:beforeSwap', function (e) {
+    answering = (e.detail && e.detail.elt) || null;
+  });
+
   document.addEventListener('htmx:afterRequest', function (e) {
     var elt = e.detail && e.detail.elt;
+    if (elt === answering) answering = null;
     if (elt && elt.matches && elt.matches('li.setting')) sent.delete(elt);
   });
 
   document.addEventListener('htmx:oobBeforeSwap', function (e) {
     var row = e.detail && e.detail.target;
     if (!row || !row.matches || !row.matches('li.setting')) return;
-    if (sent.has(row) && sent.get(row) !== values(row)) {
+    if (answering === row && sent.has(row) && sent.get(row) !== values(row)) {
       e.detail.shouldSwap = false;
       return;
     }

@@ -1094,3 +1094,20 @@ async fn without_script_the_list_editor_saves_with_its_section() {
         ["high", "high"]
     );
 }
+
+/// The stale-save guard in `static/settings.js` holds back only the answer to the row's own
+/// save (the element htmx is answering, set on `htmx:beforeSwap`), so Reset and the toast's
+/// Undo (whose form sits outside the row) always replace the row.
+#[test]
+fn settings_js_guards_only_the_rows_own_save() {
+    let js = include_str!("../../static/settings.js");
+    assert!(
+        js.contains("'htmx:beforeSwap'"),
+        "tracks which request is answered"
+    );
+    assert!(
+        js.contains("answering === row && sent.has(row)"),
+        "the guard needs the answer to be the row's own save"
+    );
+    assert_eq!(js.matches("e.detail.shouldSwap = false").count(), 1);
+}
