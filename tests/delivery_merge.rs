@@ -1663,3 +1663,35 @@ async fn the_queue_fallback_checks_the_ui_gates_again() {
     assert!(f.enqueues().is_empty(), "nothing enqueued past a red CI");
     assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn the_queue_fallback_sends_nothing_for_a_cancelled_task() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000440";
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &format!("{MERGE}/{uuid}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "failed", "details": { "message": QUEUE_PARAMS } })),
+        ],
+    );
+    f.queue(1);
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.state.tasks.cancel(Caller::Human, t.id).await.unwrap();
+    assert!(matches!(f.submit(&t).await, Err(MergeError::Finished)));
+    assert!(
+        f.enqueues().is_empty(),
+        "nothing enqueued for a cancelled task"
+    );
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}

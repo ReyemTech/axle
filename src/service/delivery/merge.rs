@@ -440,7 +440,7 @@ impl DeliveryService {
                 number,
                 &head,
                 &result,
-                Some((&pr, effective.blocking_severity())),
+                Some((&task, &pr, effective.blocking_severity())),
             )
             .await
         {
@@ -605,8 +605,9 @@ impl DeliveryService {
     /// GitHub finished an async request as `failed` because the base merges through its
     /// merge queue, which takes no custom merge parameters: the PR at `head` is enqueued
     /// instead, once (GraphQL, the head still guarded). `None`: the failure was another.
-    /// `ui`: a **Merge PR** request, whose PR row must still be ready at `head` (CI or a
-    /// review finding can change while a request is pending) before a new request goes.
+    /// `ui`: a **Merge PR** request, whose task must still be open and whose PR row must
+    /// still be ready at `head` (the task, CI or a review finding can change while a request
+    /// is pending) before a new request goes.
     pub(crate) async fn enqueue_after_params_refused(
         &self,
         merger: &GithubClient,
@@ -614,7 +615,7 @@ impl DeliveryService {
         number: i64,
         head: &str,
         result: &AsyncMergeResult,
-        ui: Option<(&TaskPr, Severity)>,
+        ui: Option<(&Task, &TaskPr, Severity)>,
     ) -> Option<Result<AsyncMergeResult, MergeError>> {
         let AsyncMergeResult::Failed { message } = result else {
             return None;
@@ -622,7 +623,10 @@ impl DeliveryService {
         if !queue_rejects_merge_params(message) {
             return None;
         }
-        if let Some((pr, cutoff)) = ui {
+        if let Some((task, pr, cutoff)) = ui {
+            if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                return Some(Err(MergeError::Finished));
+            }
             if pr.head_sha.as_deref() != Some(head) {
                 return Some(Err(MergeError::Stale));
             }
