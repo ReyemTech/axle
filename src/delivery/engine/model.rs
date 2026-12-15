@@ -168,6 +168,14 @@ pub struct ChangeRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub ready_at: Option<OffsetDateTime>,
+    /// When the forge last changed the change request (GitHub's `updatedAt`): the order a
+    /// webhook patch is checked against (`None` in a snapshot stored before it was read).
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_at: Option<OffsetDateTime>,
 }
 
 impl ChangeRequest {
@@ -231,6 +239,10 @@ word_enum!(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
+    /// The forge's id for the review (GitHub's node id), which a review webhook names
+    /// (`None` in a snapshot stored before it was read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub reviewer: Person,
     pub access: Access,
     pub verdict: Verdict,
@@ -454,6 +466,30 @@ pub struct PrSnapshot {
     /// forge has no stacks). See `StackView`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackView>,
+    /// The moment each field group is known to be at least as new as. A full read stamps
+    /// every field with its start (`mark_full_read`); a webhook patch moves only the fields
+    /// it wrote. A field absent here is as fresh as the full read (`fresh_at`).
+    #[serde(
+        default,
+        with = "fresh_serde",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub fresh: BTreeMap<SnapField, OffsetDateTime>,
+    /// Fields known to be out of date (an ordering conflict, a patch its payload could not
+    /// fill): a rule that needs one waits for a read.
+    #[serde(default, skip_serializing_if = "FieldSet::is_empty")]
+    pub stale: FieldSet,
+    /// The patches applied since the last full read, oldest first, at most
+    /// `PATCH_HISTORY_MAX` (`record_patch`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<AppliedPatch>,
+    /// When the last patch was applied (`None`: none since the last full read).
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub patched_at: Option<OffsetDateTime>,
 }
 
 /// What the forge's stack list said about one change request when it was read. Kept in the
@@ -835,6 +871,37 @@ impl PrSnapshot {
             .map_or(self.taken_at, |r| r.min(self.taken_at))
     }
 
+    /// When field group `f` is known to be at least as new as: its `fresh` stamp, else
+    /// `read_from()` (the full read's start; `taken_at` on a snapshot without one), so a
+    /// snapshot stored before freshness was kept is fresh everywhere as of its read.
+    pub fn fresh_at(&self, f: SnapField) -> OffsetDateTime {
+        self.fresh
+            .get(&f)
+            .copied()
+            .unwrap_or_else(|| self.read_from())
+    }
+
+    /// Marks this snapshot as a full read that started at `started`: every field fresh at
+    /// `started`, nothing stale, no patches.
+    pub fn mark_full_read(&mut self, started: OffsetDateTime) {
+        self.fresh = FieldSet::ALL.iter().map(|f| (f, started)).collect();
+        self.stale = FieldSet::EMPTY;
+        self.patches.clear();
+        self.patched_at = None;
+    }
+
+    /// Records patch `p` as applied: `patched_at` moves to its `received_at`, and only the
+    /// newest `PATCH_HISTORY_MAX` patches are kept.
+    pub fn record_patch(&mut self, p: AppliedPatch) {
+        self.patched_at = Some(
+            self.patched_at
+                .map_or(p.received_at, |t| t.max(p.received_at)),
+        );
+        self.patches.push(p);
+        let over = self.patches.len().saturating_sub(PATCH_HISTORY_MAX);
+        self.patches.drain(..over);
+    }
+
     /// The landing view that describes this snapshot (`LandingView::describes`).
     pub fn current_landing(&self) -> Option<&LandingView> {
         self.landing.as_ref().filter(|v| v.describes(self))
@@ -862,6 +929,264 @@ impl PrSnapshot {
     }
 }
 
+/// One group of snapshot fields: the unit a webhook patch writes, freshness is kept in and a
+/// rule declares it needs (see the webhook-first engine design,
+/// `docs/superpowers/specs/2026-12-15-webhook-first-engine-design.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapField {
+    /// `change.state`, `merged_at`, `merge_commit_sha`.
+    State,
+    /// `change.draft`, `ready_at`.
+    Draft,
+    /// `change.head_sha`, `source_branch`, `patch_hash`, `files_listed`.
+    Head,
+    /// `change.base_sha`, `target_branch`, `default_branch`.
+    Base,
+    /// `change.title`, `body`, `author`, `opened_at`, `updated_at`.
+    Meta,
+    /// `change.merge_method`.
+    MergeMethod,
+    /// `change.commits`, `commits_complete`.
+    Commits,
+    /// `change.files`, `files_complete`.
+    Files,
+    /// `checks`.
+    Checks,
+    /// `change.mergeable`, `merge_state`.
+    Mergeability,
+    /// `reviews`.
+    Reviews,
+    /// `threads`.
+    Threads,
+    /// `conversation`.
+    Conversation,
+    /// `merge_queue`: the entry and its position.
+    Queue,
+    /// `merge_queue`: the last removal and its reason.
+    QueueRemoval,
+    /// `main`.
+    Main,
+    /// `stack`.
+    Stack,
+    /// `delivery` (releases and deployments).
+    Delivery,
+    /// `landing`.
+    Landing,
+}
+
+impl SnapField {
+    /// Every field group, in bit order.
+    pub const ALL: [SnapField; 19] = [
+        Self::State,
+        Self::Draft,
+        Self::Head,
+        Self::Base,
+        Self::Meta,
+        Self::MergeMethod,
+        Self::Commits,
+        Self::Files,
+        Self::Checks,
+        Self::Mergeability,
+        Self::Reviews,
+        Self::Threads,
+        Self::Conversation,
+        Self::Queue,
+        Self::QueueRemoval,
+        Self::Main,
+        Self::Stack,
+        Self::Delivery,
+        Self::Landing,
+    ];
+
+    /// The word serde writes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::Draft => "draft",
+            Self::Head => "head",
+            Self::Base => "base",
+            Self::Meta => "meta",
+            Self::MergeMethod => "merge_method",
+            Self::Commits => "commits",
+            Self::Files => "files",
+            Self::Checks => "checks",
+            Self::Mergeability => "mergeability",
+            Self::Reviews => "reviews",
+            Self::Threads => "threads",
+            Self::Conversation => "conversation",
+            Self::Queue => "queue",
+            Self::QueueRemoval => "queue_removal",
+            Self::Main => "main",
+            Self::Stack => "stack",
+            Self::Delivery => "delivery",
+            Self::Landing => "landing",
+        }
+    }
+
+    /// The field group of `word`; `None` for a word this server does not know (one a newer
+    /// server wrote).
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == word)
+    }
+
+    const fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+}
+
+/// A set of `SnapField`s, as a bitset. Serialized as the list of its words in bit order; a
+/// word this server does not know is ignored when read, so a rolled-back server still reads
+/// a newer snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FieldSet(u32);
+
+impl FieldSet {
+    pub const EMPTY: FieldSet = FieldSet(0);
+    pub const ALL: FieldSet = FieldSet((1 << SnapField::ALL.len()) - 1);
+
+    pub const fn of(fields: &[SnapField]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < fields.len() {
+            bits |= fields[i].bit();
+            i += 1;
+        }
+        FieldSet(bits)
+    }
+
+    pub const fn contains(self, f: SnapField) -> bool {
+        self.0 & f.bit() != 0
+    }
+
+    pub fn insert(&mut self, f: SnapField) {
+        self.0 |= f.bit();
+    }
+
+    pub fn remove(&mut self, f: SnapField) {
+        self.0 &= !f.bit();
+    }
+
+    pub const fn union(self, other: FieldSet) -> FieldSet {
+        FieldSet(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: FieldSet) -> FieldSet {
+        FieldSet(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: FieldSet) -> FieldSet {
+        FieldSet(self.0 & !other.0)
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn len(&self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// The fields in the set, in bit order.
+    pub fn iter(self) -> impl Iterator<Item = SnapField> {
+        SnapField::ALL
+            .into_iter()
+            .filter(move |f| self.contains(*f))
+    }
+}
+
+impl FromIterator<SnapField> for FieldSet {
+    fn from_iter<I: IntoIterator<Item = SnapField>>(iter: I) -> Self {
+        let mut set = FieldSet::EMPTY;
+        for f in iter {
+            set.insert(f);
+        }
+        set
+    }
+}
+
+impl Serialize for FieldSet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldSet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let words = Vec::<String>::deserialize(d)?;
+        Ok(words
+            .iter()
+            .filter_map(|w| SnapField::from_word(w))
+            .collect())
+    }
+}
+
+/// The `fresh` map as JSON: field words to RFC 3339 times. A word this server does not know
+/// is skipped when read (see `FieldSet`).
+mod fresh_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    use super::SnapField;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<SnapField, OffsetDateTime>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let mut out = BTreeMap::new();
+        for (f, at) in map {
+            out.insert(f.as_str(), at.format(&Rfc3339).map_err(S::Error::custom)?);
+        }
+        s.collect_map(out)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<SnapField, OffsetDateTime>, D::Error> {
+        use serde::de::Error;
+        let raw = BTreeMap::<String, String>::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (word, at) in raw {
+            let Some(f) = SnapField::from_word(&word) else {
+                continue;
+            };
+            out.insert(
+                f,
+                OffsetDateTime::parse(&at, &Rfc3339).map_err(D::Error::custom)?,
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// How many applied patches a snapshot keeps (`PrSnapshot::record_patch`).
+pub const PATCH_HISTORY_MAX: usize = 20;
+
+/// A webhook patch applied to a stored snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedPatch {
+    /// The forge's event name (`pull_request`, `check_run`).
+    pub event: String,
+    /// The delivery id (`X-GitHub-Delivery`), when the forge sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub received_at: OffsetDateTime,
+    /// The payload's `updated_at`, when it carried one.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub updated_at: Option<OffsetDateTime>,
+    /// The field groups it wrote.
+    pub fields: FieldSet,
+}
+
 #[cfg(test)]
 mod tests {
     use time::macros::datetime;
@@ -877,6 +1202,7 @@ mod tests {
 
     fn review(login: &str, verdict: Verdict, minute: u8) -> Review {
         Review {
+            id: None,
             reviewer: person(login, false),
             access: Access::Unknown,
             verdict,
@@ -928,12 +1254,17 @@ mod tests {
 
     fn snapshot() -> PrSnapshot {
         PrSnapshot {
+            fresh: Default::default(),
+            stale: Default::default(),
+            patches: Vec::new(),
+            patched_at: None,
             repo: ForgeRepo {
                 forge: ForgeKind::Github,
                 host: "github.com".into(),
                 path: "acme/web".into(),
             },
             change: ChangeRequest {
+                updated_at: None,
                 number: 7,
                 state: CrState::Merged,
                 draft: false,
@@ -983,6 +1314,7 @@ mod tests {
             },
             reviews: Reviews {
                 items: vec![Review {
+                    id: None,
                     reviewer: person("rev", false),
                     access: Access::Collaborator,
                     verdict: Verdict::Approved,
@@ -1046,8 +1378,116 @@ mod tests {
             snapshot: s.to_json(),
             credential: "env:AXL_GITHUB_TOKEN".into(),
             taken_at: s.taken_at,
+            revision: 0,
         };
         assert_eq!(PrSnapshot::from_stored(&stored).unwrap(), s);
+    }
+
+    #[test]
+    fn old_snapshot_is_fresh_everywhere_at_taken_at() {
+        let mut v = snapshot().to_json();
+        let obj = v.as_object_mut().unwrap();
+        for k in ["fresh", "stale", "patches", "patched_at"] {
+            assert!(!obj.contains_key(k), "an empty {k} is not written");
+        }
+        obj.remove("read_started_at");
+        obj["change"].as_object_mut().unwrap().remove("updated_at");
+        obj["reviews"]["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        let s: PrSnapshot = serde_json::from_value(v).unwrap();
+        assert!(s.fresh.is_empty() && s.stale.is_empty() && s.patches.is_empty());
+        assert_eq!(s.patched_at, None);
+        assert_eq!(s.change.updated_at, None);
+        assert_eq!(s.reviews.items[0].id, None);
+        for f in SnapField::ALL {
+            assert_eq!(s.fresh_at(f), s.taken_at, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_read_stamps_every_field_and_patches_are_bounded() {
+        let mut s = snapshot();
+        let started = datetime!(2026-12-09 11:59 UTC);
+        s.read_started_at = Some(started);
+        s.stale = FieldSet::of(&[SnapField::Checks]);
+        s.mark_full_read(started);
+        assert_eq!(s.fresh.len(), SnapField::ALL.len());
+        assert!(SnapField::ALL.into_iter().all(|f| s.fresh_at(f) == started));
+        assert!(s.stale.is_empty());
+        for i in 0..(PATCH_HISTORY_MAX as i64 + 5) {
+            s.record_patch(AppliedPatch {
+                event: "check_run".into(),
+                delivery: Some(format!("d{i}")),
+                received_at: started + time::Duration::seconds(i),
+                updated_at: None,
+                fields: FieldSet::of(&[SnapField::Checks]),
+            });
+        }
+        assert_eq!(s.patches.len(), PATCH_HISTORY_MAX);
+        assert_eq!(s.patches[0].delivery.as_deref(), Some("d5"));
+        assert_eq!(
+            s.patched_at,
+            Some(started + time::Duration::seconds(PATCH_HISTORY_MAX as i64 + 4))
+        );
+        s.fresh
+            .insert(SnapField::Checks, datetime!(2026-12-09 12:30 UTC));
+        let back: PrSnapshot = serde_json::from_value(s.to_json()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(
+            back.fresh_at(SnapField::Checks),
+            datetime!(2026-12-09 12:30 UTC)
+        );
+        // A full read starts over.
+        s.mark_full_read(datetime!(2026-12-09 13:00 UTC));
+        assert!(s.patches.is_empty() && s.patched_at.is_none());
+    }
+
+    #[test]
+    fn field_set_serde_round_trip() {
+        let set = FieldSet::of(&[
+            SnapField::Reviews,
+            SnapField::State,
+            SnapField::QueueRemoval,
+        ]);
+        let json = serde_json::to_value(set).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!(["state", "reviews", "queue_removal"])
+        );
+        assert_eq!(serde_json::from_value::<FieldSet>(json).unwrap(), set);
+        let all = serde_json::to_value(FieldSet::ALL).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), SnapField::ALL.len());
+        assert_eq!(
+            serde_json::from_value::<FieldSet>(all).unwrap(),
+            FieldSet::ALL
+        );
+        assert_eq!(FieldSet::ALL.iter().collect::<Vec<_>>(), SnapField::ALL);
+        assert_eq!(FieldSet::ALL.len(), SnapField::ALL.len());
+        // A word from a newer server is skipped, not an error.
+        let newer: FieldSet =
+            serde_json::from_value(serde_json::json!(["checks", "later"])).unwrap();
+        assert_eq!(newer, FieldSet::of(&[SnapField::Checks]));
+        // Each field's word is serde's word.
+        for f in SnapField::ALL {
+            assert_eq!(
+                serde_json::to_value(f).unwrap(),
+                serde_json::json!(f.as_str())
+            );
+            assert_eq!(SnapField::from_word(f.as_str()), Some(f));
+        }
+        let mut s = FieldSet::EMPTY;
+        s.insert(SnapField::Main);
+        assert!(s.contains(SnapField::Main) && !s.contains(SnapField::Stack));
+        s.remove(SnapField::Main);
+        assert!(s.is_empty());
+        assert_eq!(
+            FieldSet::ALL
+                .difference(FieldSet::of(&[SnapField::State]))
+                .len(),
+            SnapField::ALL.len() - 1
+        );
     }
 
     #[test]

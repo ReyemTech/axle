@@ -1262,6 +1262,7 @@ store_matrix!(ready_to_merge_wait_follows_projection, |store| async move {
         s.checks.rollup = CheckRollup::Passing;
         s.checks.items = vec![check("test", CheckState::Passing)];
         s.reviews.items = vec![Review {
+            id: None,
             reviewer: Person {
                 login: "owner".into(),
                 bot: false,
@@ -1352,6 +1353,7 @@ store_matrix!(
             s.checks.rollup = CheckRollup::Passing;
             s.checks.items = vec![check("test", CheckState::Passing)];
             s.reviews.items = vec![Review {
+                id: None,
                 reviewer: Person {
                     login: "owner".into(),
                     bot: false,

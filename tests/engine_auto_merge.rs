@@ -142,6 +142,7 @@ fn snapshot(number: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
         previous_path: None,
     }];
     s.reviews.items.push(Review {
+        id: None,
         reviewer: Person {
             login: "chatgpt-codex-connector[bot]".into(),
             bot: true,

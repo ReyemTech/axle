@@ -40,7 +40,7 @@ macro_rules! fragment {
     "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
     "... on StatusContext { context state targetUrl } } } } } } } ",
-    "reviews(last: 100) { totalCount nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
+    "reviews(last: 100) { totalCount nodes { id author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { ", thread_page!(), "} ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
     "readyEvents: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) { nodes { ... on ReadyForReviewEvent { createdAt } } } ",
@@ -340,6 +340,9 @@ pub(crate) struct GqlPr {
     pub is_draft: bool,
     #[serde(default)]
     pub created_at: Option<String>,
+    /// When GitHub last changed the PR: the order a webhook patch is checked against.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     /// The last `ReadyForReviewEvent`: when the PR was last marked ready for review.
     #[serde(default)]
     pub ready_events: Conn<GqlCreated>,
@@ -524,6 +527,9 @@ pub(crate) struct GqlApp {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GqlReview {
+    /// The review's node id.
+    #[serde(default)]
+    pub id: Option<String>,
     pub author: Option<GqlActor>,
     pub author_association: Option<String>,
     pub state: String,

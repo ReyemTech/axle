@@ -735,6 +735,7 @@ mod tests {
 
     fn review(who: &str, verdict: Verdict, min: u8) -> Review {
         Review {
+            id: None,
             reviewer: person(who, false),
             access: Access::Member,
             verdict,

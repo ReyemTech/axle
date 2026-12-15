@@ -700,6 +700,7 @@ impl Forge for GithubForge {
                         .await?;
                     snap.main = main.clone();
                     snap.read_started_at = Some(started);
+                    snap.mark_full_read(started);
                     snapshots.push(snap);
                 }
                 if !page_info.has_next_page {
@@ -768,6 +769,7 @@ impl Forge for GithubForge {
                     .await?;
                 snap.main = main;
                 snap.read_started_at = Some(started);
+                snap.mark_full_read(started);
                 Ok(Some(snap))
             }
         }

@@ -122,6 +122,7 @@ fn snapshot_on(
         return s;
     }
     s.reviews.items.push(Review {
+        id: None,
         reviewer: Person {
             login: "chatgpt-codex-connector[bot]".into(),
             bot: true,

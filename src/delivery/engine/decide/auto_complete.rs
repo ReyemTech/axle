@@ -841,6 +841,7 @@ mod tests {
     fn clean() -> PrSnapshot {
         let mut s = snapshot("aaaaaaaa1");
         s.reviews.items.push(Review {
+            id: None,
             reviewer: person("rev", false),
             access: Access::Collaborator,
             verdict: Verdict::Approved,
@@ -888,6 +889,7 @@ mod tests {
         s.reviews.items.insert(
             0,
             Review {
+                id: None,
                 reviewer: person("rev", false),
                 access: Access::Collaborator,
                 verdict: Verdict::ChangesRequested,
@@ -953,6 +955,7 @@ mod tests {
     fn a_request_is_pending_only_for_this_head_until_it_is_reviewed_or_carried() {
         // Head aaaaaaaa1 is current; 0ld00000 the earlier head.
         let codex = |sha: &str, at: OffsetDateTime| Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1039,6 +1042,7 @@ mod tests {
         // there, then pushes moved the head to aaaaaaaa1 and nobody asked again.
         let t = |m| datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(m);
         let codex_on = |sha: &str, at| Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1194,6 +1198,7 @@ mod tests {
             datetime!(2026-12-09 10:05 UTC),
         ));
         s.reviews.items.push(Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1242,6 +1247,7 @@ mod tests {
             created_at: NOW,
         };
         let codex_on = |sha: &str| Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1668,6 +1674,7 @@ mod tests {
             datetime!(2026-12-09 10:10 UTC),
         ));
         s.reviews.items.push(Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1977,6 +1984,7 @@ mod tests {
             created_at: NOW,
         };
         let codex_on = |sha: &str, at: OffsetDateTime| Review {
+            id: None,
             reviewer: person("chatgpt-codex-connector[bot]", true),
             access: Access::None,
             verdict: Verdict::Commented,
@@ -1992,6 +2000,7 @@ mod tests {
         over.reviews.items.insert(
             0,
             Review {
+                id: None,
                 reviewer: person("rev", false),
                 access: Access::Collaborator,
                 verdict: Verdict::ChangesRequested,

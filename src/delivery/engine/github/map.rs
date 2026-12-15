@@ -325,6 +325,8 @@ pub(crate) fn to_snapshot(
             .items()
             .filter_map(|e| parse_time(e.created_at.as_deref()))
             .max(),
+
+        updated_at: parse_time(pr.updated_at.as_deref()),
     };
     let reviews = Reviews {
         items: pr
@@ -339,6 +341,7 @@ pub(crate) fn to_snapshot(
                     _ => return None,
                 };
                 Some(Review {
+                    id: r.id.clone(),
                     reviewer: r.author.as_ref().map_or_else(
                         || Person {
                             login: crate::delivery::engine::model::GHOST_LOGIN.into(),
@@ -395,6 +398,10 @@ pub(crate) fn to_snapshot(
         complete: pr.comments.is_complete() && !dropped,
     };
     PrSnapshot {
+        fresh: Default::default(),
+        stale: Default::default(),
+        patches: Vec::new(),
+        patched_at: None,
         repo: repo.clone(),
         change,
         checks: checks(pr),
@@ -723,6 +730,24 @@ mod tests {
             COMMENT_BODY_MAX
         );
         assert!(s.conversation.comments[0].author.as_ref().unwrap().bot);
+    }
+
+    #[test]
+    fn updated_at_and_review_ids_are_read() {
+        let p = pr(
+            json!({"updatedAt": "2026-12-09T11:30:05Z", "reviews": {"nodes": [
+            {"id": "PRR_kw1", "author": {"__typename": "User", "login": "r"}, "state": "APPROVED"},
+            {"author": {"__typename": "User", "login": "q"}, "state": "COMMENTED"}]}}),
+        );
+        let s = snap(&p);
+        assert_eq!(
+            s.change.updated_at,
+            Some(datetime!(2026-12-09 11:30:05 UTC))
+        );
+        assert_eq!(s.reviews.items[0].id.as_deref(), Some("PRR_kw1"));
+        assert_eq!(s.reviews.items[1].id, None);
+        // Not sent (an older query, a fake): unknown, not an error.
+        assert_eq!(snap(&pr(json!({}))).change.updated_at, None);
     }
 
     #[test]

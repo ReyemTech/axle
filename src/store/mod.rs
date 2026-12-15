@@ -2037,8 +2037,18 @@ pub trait Store: Send + Sync {
     /// queued row or `lease_until` of a leased one. `None` when the queue is empty.
     async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>>;
     /// Upserts the one snapshot row per PR, only when `s.taken_at` is at least the stored
-    /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`). Whether it wrote.
+    /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`), bumping `revision` on an update.
+    /// Whether it wrote.
     async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;
+    /// Replaces the snapshot row of `s.key` only while its `revision` is still
+    /// `expected_revision`, and bumps it: a compare-and-swap, so of two writers that read the
+    /// same revision exactly one wins. Writes every column as given (`s.taken_at` included,
+    /// which a patch keeps at the last full read's). Never inserts. Whether it wrote.
+    async fn replace_pr_snapshot(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: i64,
+    ) -> StoreResult<bool>;
     /// The stored snapshot of `key`, if any.
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>>;
     /// Every stored snapshot of one repo, by number.

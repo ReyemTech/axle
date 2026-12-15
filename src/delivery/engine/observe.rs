@@ -1301,6 +1301,7 @@ mod known_tests {
             snapshot: json!({ "change": change }),
             credential: "token".into(),
             taken_at: datetime!(2026-12-09 10:00 UTC),
+            revision: 0,
         }
     }
 

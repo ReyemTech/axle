@@ -2071,6 +2071,14 @@ impl Store for SqliteStore {
         SqliteStore::upsert_pr_snapshot(self, s).await
     }
 
+    async fn replace_pr_snapshot(
+        &self,
+        s: &super::SnapshotWrite<'_>,
+        expected_revision: i64,
+    ) -> StoreResult<bool> {
+        SqliteStore::replace_pr_snapshot(self, s, expected_revision).await
+    }
+
     async fn pr_snapshot(&self, key: &super::PrKey) -> StoreResult<Option<super::StoredSnapshot>> {
         SqliteStore::pr_snapshot(self, key).await
     }

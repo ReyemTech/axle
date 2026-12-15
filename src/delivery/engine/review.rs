@@ -364,6 +364,7 @@ pub(crate) mod tests {
         at: OffsetDateTime,
     ) -> Review {
         Review {
+            id: None,
             reviewer: who,
             access: Access::None,
             verdict: Verdict::Commented,
@@ -376,12 +377,17 @@ pub(crate) mod tests {
     /// An open PR on `head` with passing CI and nothing else.
     pub(crate) fn snapshot(head: &str) -> PrSnapshot {
         PrSnapshot {
+            fresh: Default::default(),
+            stale: Default::default(),
+            patches: Vec::new(),
+            patched_at: None,
             repo: ForgeRepo {
                 forge: ForgeKind::Github,
                 host: "github.com".into(),
                 path: "acme/web".into(),
             },
             change: ChangeRequest {
+                updated_at: None,
                 number: 7,
                 state: CrState::Open,
                 draft: false,
