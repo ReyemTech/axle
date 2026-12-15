@@ -620,14 +620,38 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 let n = v.get(name).and_then(Value::as_array).map_or(0, Vec::len);
                 format!("{n} {name}-risk glob{}", if n == 1 { "" } else { "s" })
             };
+            let presets = presets_text(v);
+            let presets = if presets.is_empty() {
+                String::new()
+            } else {
+                format!("presets {presets} · ")
+            };
             format!(
-                "{} · {} · other paths {}",
+                "{presets}{} · {} · other paths {}",
                 globs("high"),
                 globs("low"),
                 str_at(v, "default").unwrap_or("high")
             )
         }
+        Kind::RiskPresets => match v.as_object().map_or(0, |o| o.len()) {
+            0 => "None".into(),
+            1 => "1 preset".into(),
+            n => format!("{n} presets"),
+        },
     }
+}
+
+/// The presets a `delivery.auto_merge_tiers` value names, comma-separated.
+fn presets_text(v: &Value) -> String {
+    v.get("presets")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
 }
 
 /// `delivery.engine_rules` as `rule=owner` pairs, in rule order.
@@ -827,10 +851,35 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                         str_at(v, "default"),
                     ),
                 ),
+                Field {
+                    name: "presets",
+                    label: "Presets, comma-separated (rust, node, react, nextjs, laravel, \
+                            helm, terraform, docs, custom:name)",
+                    control: "text",
+                    options: vec![],
+                    value: presets_text(v),
+                    min: 0,
+                    max: 0,
+                    checked: false,
+                    placeholder: "rust, docs",
+                    rows: 0,
+                },
                 list("high", "High-risk paths, one glob per line", "src/store/**"),
                 list("low", "Low-risk paths, one glob per line", "docs/**"),
             ]
         }
+        Kind::RiskPresets => vec![Field {
+            name: "value",
+            label: "Your presets as JSON",
+            control: "textarea",
+            options: vec![],
+            value: serde_json::to_string_pretty(v).unwrap_or_default(),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: r#"{"mine": {"description": "", "high": [], "low": ["docs/**"], "default": "high"}}"#,
+            rows: 0,
+        }],
     }
 }
 
@@ -955,8 +1004,8 @@ fn row(
         fields: if editable { fields(e, all) } else { vec![] },
         overridden_in: overridden_in.get(e.spec.key).cloned().unwrap_or_default(),
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
-        wide: matches!(e.spec.kind, Kind::RiskTiers),
-        json: if matches!(e.spec.kind, Kind::RiskTiers) {
+        wide: matches!(e.spec.kind, Kind::RiskTiers | Kind::RiskPresets),
+        json: if matches!(e.spec.kind, Kind::RiskTiers | Kind::RiskPresets) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
             String::new()
@@ -1002,9 +1051,12 @@ fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> O
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
-            "value"
-        }
+        Kind::Bool
+        | Kind::Int { .. }
+        | Kind::Choice(_)
+        | Kind::Text { .. }
+        | Kind::Login
+        | Kind::RiskPresets => "value",
         Kind::RiskTiers => "default",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
@@ -1084,13 +1136,21 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                         .or_else(|| form.get(name))
                         .map_or("", String::as_str)
                 };
-                crate::settings::risk_tiers_from_lines(lines("high"), lines("low"), default)
-                    .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+                crate::settings::risk_tiers_from_lines(
+                    get("presets"),
+                    lines("high"),
+                    lines("low"),
+                    default,
+                )
+                .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
             }
             None => serde_json::from_str(get("value")).map_err(|e| {
                 UiError::Invalid(format!("Not saved: the tiers are not valid JSON ({e})."))
             })?,
         },
+        Kind::RiskPresets => serde_json::from_str(get("value")).map_err(|e| {
+            UiError::Invalid(format!("Not saved: the presets are not valid JSON ({e})."))
+        })?,
     })
 }
 

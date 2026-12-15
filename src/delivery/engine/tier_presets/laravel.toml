@@ -1,0 +1,36 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Laravel"
+description = "A Laravel app: migrations, config, routes, middleware, providers, auth, manifests, lockfiles, env files and CI are high risk; docs, tests and translations are low."
+default = "high"
+high = [
+    "database/migrations/**",
+    "config/**",
+    "routes/**",
+    "bootstrap/**",
+    "app/Http/Middleware/**",
+    "app/Http/Kernel.php",
+    "app/Providers/**",
+    "app/Policies/**",
+    "**/Auth/**",
+    "composer.json",
+    "composer.lock",
+    "package.json",
+    "package-lock.json",
+    "artisan",
+    "public/index.php",
+    "public/.htaccess",
+    ".env*",
+    ".github/**",
+    "Dockerfile*",
+]
+low = [
+    "docs/**",
+    "**/*.md",
+    "tests/**",
+    "lang/**",
+    "resources/lang/**",
+]
+
+[[detect]]
+file = "artisan"

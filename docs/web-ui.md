@@ -1440,7 +1440,8 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 
 **Lists of globs.** Auto-merge risk tiers (`delivery.auto_merge_tiers`) is not typed as
 JSON. Its row takes the full width: **Default for unmatched paths** (Low risk or High risk),
-then **High-risk paths** and **Low-risk paths**, each one glob per line (`src/store/**`,
+**Presets** (names separated by commas, such as `rust, docs` or `custom:mine`; see
+[Configuration](configuration.md#settings-in-the-database)), then **High-risk paths** and **Low-risk paths**, each one glob per line (`src/store/**`,
 `docs/**`) in a monospace field that never wraps a glob (a long one scrolls sideways) and
 grows with its lines. Spaces around a line, blank lines and repeated globs are dropped, and a
 glob is stored in its normal form (`src/store/` becomes `src/store/**`). As you type, a line
@@ -1486,7 +1487,8 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
 | `delivery.github_budget_percent` | 1 to 100; default 60 | GitHub budget share: the percent of each GitHub credential's rate budget the delivery engine may spend per rate-limit window. Projects whose repositories share a credential share its budget, and the lowest value among them applies. A change applies from the engine's next request. See [GitHub budget share](configuration.md#github-budget-share). |
 | `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Auto-merge: merge a PR by itself once every gate passes (on), or record what it would merge (shadow). See [Auto-merge](delivery.md#auto-merge). |
-| `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as lists, see [Lists of globs](#lists-of-globs). |
+| `delivery.auto_merge_tiers` | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Presets merge in their globs (the strictest default wins). Edited as lists, see [Lists of globs](#lists-of-globs). |
+| `delivery.auto_merge_presets` | JSON `{"<name>": {"description", "high", "low", "default"}}` | Auto-merge: your own presets, named `custom:<name>` in risk tiers. Edited as JSON in a full-width field. Your defaults only. |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |

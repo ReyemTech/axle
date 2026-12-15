@@ -1,0 +1,38 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Node/TS"
+description = "A Node.js or TypeScript package: manifests, lockfiles, migrations, auth, env files and CI are high risk; docs and tests are low."
+default = "high"
+high = [
+    "package.json",
+    "**/package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "bun.lock",
+    "bun.lockb",
+    ".npmrc",
+    ".nvmrc",
+    ".yarnrc*",
+    "**/migrations/**",
+    "prisma/**",
+    "**/auth/**",
+    "**/*secret*",
+    ".env*",
+    ".github/**",
+    "Dockerfile*",
+    "**/Dockerfile*",
+]
+low = [
+    "docs/**",
+    "**/*.md",
+    "test/**",
+    "tests/**",
+    "**/__tests__/**",
+    "**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs}",
+]
+
+[[detect]]
+file = "package.json"

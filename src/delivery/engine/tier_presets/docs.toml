@@ -1,0 +1,34 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Docs site"
+description = "A documentation site: its build config, manifests, lockfiles, hosting config and CI are high risk; pages and images are low."
+default = "high"
+high = [
+    "**/mkdocs.yml",
+    "**/docusaurus.config.*",
+    "**/book.toml",
+    "**/conf.py",
+    "**/package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "netlify.toml",
+    "vercel.json",
+    "CNAME",
+    ".github/**",
+]
+low = [
+    "docs/**",
+    "blog/**",
+    "**/*.{md,mdx,rst}",
+    "**/*.{png,jpg,jpeg,gif,webp}",
+]
+
+[[detect]]
+file = "mkdocs.yml"
+
+[[detect]]
+file = "docusaurus.config.{js,ts}"
+
+[[detect]]
+file = "book.toml"

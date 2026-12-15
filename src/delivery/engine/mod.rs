@@ -30,6 +30,7 @@ pub mod rules;
 pub mod runner;
 pub mod source;
 pub mod status;
+pub mod tier_presets;
 pub mod waits;
 pub mod webhook;
 

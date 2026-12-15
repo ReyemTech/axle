@@ -58,7 +58,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Work and wake-ups 7",
             "Autonomy 6",
             "Review 9",
-            "Delivery 11",
+            "Delivery 12",
             "Needs you 3",
             "Handoff 5",
             "Done 1",
@@ -895,6 +895,8 @@ async fn risk_tiers_render_as_a_list_editor() {
             select_texts(&page, &format!("{r} label")),
             [
                 "Default for unmatched paths",
+                "Presets, comma-separated (rust, node, react, nextjs, laravel, helm, terraform, \
+                 docs, custom:name)",
                 "High-risk paths, one glob per line",
                 "Low-risk paths, one glob per line"
             ]
@@ -1000,6 +1002,118 @@ async fn risk_tiers_save_from_the_list_editor() {
     assert_eq!(
         select_texts(&page, &format!("{} .setting-value", row(TIERS))),
         ["2 high-risk globs · 1 low-risk glob · other paths low"]
+    );
+}
+
+/// Presets named in the list editor are stored with the tiers and merged in when the engine
+/// reads them; your own presets are saved as JSON in your defaults and named `custom:`.
+#[tokio::test]
+async fn risk_tiers_presets_save_and_merge() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    const PRESETS: &str = "delivery.auto_merge_presets";
+    let value = format!("{PRESETS}:value");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", PRESETS),
+            (
+                value.as_str(),
+                r#"{"mine": {"description": "Ours", "high": ["db/**"], "low": ["site/**"],
+                    "default": "low"}}"#,
+            ),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let presets = format!("{TIERS}:presets");
+    let default = format!("{TIERS}:default");
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (presets.as_str(), "custom:mine, docs"),
+            (default.as_str(), "low"),
+            (high.as_str(), "secrets/**"),
+            (low.as_str(), ""),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), TIERS).await,
+        Some(
+            json!({"presets": ["custom:mine", "docs"], "high": ["secrets/**"], "low": [],
+                    "default": "low"})
+        )
+    );
+    // `docs` is high by default, so unmatched paths are high; each layer's globs count.
+    assert_eq!(
+        engine_tiers(
+            &app,
+            Some(id),
+            &[
+                "site/a.html",
+                "docs/a.md",
+                "db/x.sql",
+                "mkdocs.yml",
+                "secrets/k",
+                "src/x"
+            ]
+        )
+        .await,
+        ["low", "low", "high", "high", "high", "high"]
+    );
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        page.attrs(&format!("{} input[name='{presets}']", row(TIERS)), "value"),
+        ["custom:mine, docs"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{} .setting-value", row(TIERS))),
+        ["presets custom:mine, docs · 1 high-risk glob · 0 low-risk globs · other paths low"]
+    );
+    // A name that is not a preset name is refused, and nothing changes.
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (presets.as_str(), "Rust!"),
+            (default.as_str(), "low"),
+            (high.as_str(), ""),
+            (low.as_str(), ""),
+        ],
+    );
+    let (_, headers, _) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("not a preset name"), "{trigger}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), TIERS)
+            .await
+            .unwrap()["presets"],
+        json!(["custom:mine", "docs"])
+    );
+    // Deleting the custom preset makes every path high, rather than dropping its globs.
+    let body = form(
+        &csrf,
+        &[("scope", "user"), ("key", PRESETS), (value.as_str(), "{}")],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        engine_tiers(&app, Some(id), &["site/a.html", "docs/a.md"]).await,
+        ["high", "high"]
     );
 }
 

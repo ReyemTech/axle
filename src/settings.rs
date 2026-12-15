@@ -119,8 +119,12 @@ pub enum Kind {
     /// A GitHub account login (`octo`, `chatgpt-codex-connector[bot]`).
     Login,
     /// `{"high": [globs], "low": [globs], "default": "high" | "low"}`: which changed paths
-    /// make a pull request high or low risk for auto-merge.
+    /// make a pull request high or low risk for auto-merge, plus an optional `"presets":
+    /// [names]` merged in when read (`delivery::engine::tier_presets`).
     RiskTiers,
+    /// `{"<name>": {"description", "high", "low", "default"}}`: the owner's own auto-merge
+    /// presets.
+    RiskPresets,
 }
 
 /// One registered key.
@@ -175,6 +179,7 @@ impl KeySpec {
             Kind::Text { max } => text(v, max),
             Kind::Login => login(v),
             Kind::RiskTiers => risk_tiers(v),
+            Kind::RiskPresets => risk_presets(v),
         }
     }
 }
@@ -208,6 +213,14 @@ pub const AUTO_MERGE_MODES: &[&str] = &["off", "shadow", "on"];
 pub const RISK_TIERS: &[&str] = &["high", "low"];
 /// The most globs one `delivery.auto_merge_tiers` list may hold.
 pub const MAX_TIER_GLOBS: usize = 200;
+/// The most presets one `delivery.auto_merge_tiers` value may name.
+pub const MAX_TIER_PRESETS: usize = 20;
+/// The most custom presets `delivery.auto_merge_presets` may hold.
+pub const MAX_CUSTOM_PRESETS: usize = 50;
+/// The longest preset name (past `custom:`).
+const MAX_PRESET_NAME: usize = 40;
+/// The longest custom preset description.
+const MAX_PRESET_DESCRIPTION: usize = 300;
 /// The `high` globs of `delivery.auto_merge_tiers` when nothing sets it: schema, store,
 /// credentials, auth, CI, dependencies, release and deployment.
 pub const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
@@ -240,7 +253,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 47] = [
+pub static KEYS: [KeySpec; 48] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -494,13 +507,31 @@ pub static KEYS: [KeySpec; 47] = [
         help: "Which changed paths make a pull request high or low risk; auto-merge only \
                merges low-risk ones. A path matching a high glob is high even when a low glob \
                matches too, a path matching neither takes the default, and a renamed file \
-               counts with both its old and new path. On this page each list is one glob per \
-               line; the value is {\"high\": [globs], \"low\": [globs], \"default\": \"high\" \
-               or \"low\"}, at most 200 globs per list.",
+               counts with both its old and new path. Presets add their globs: built-in \
+               (rust, node, react, nextjs, laravel, helm, terraform, docs) or yours \
+               (custom:name, from Auto-merge presets). Several merge into one: every glob \
+               counts, and the default is high if any of them says high. On this page each \
+               list is one glob per line; the value is {\"presets\": [names], \"high\": \
+               [globs], \"low\": [globs], \"default\": \"high\" or \"low\"}, at most 200 globs \
+               per list.",
         kind: Kind::RiskTiers,
         per_project: true,
         enforced: true,
         default: || json!({"high": DEFAULT_HIGH_RISK_GLOBS, "low": [], "default": "high"}),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_presets",
+        label: "Auto-merge presets",
+        help: "Your own auto-merge risk-tier presets, which a project's risk tiers name as \
+               custom:name next to the built-in ones. The value is {\"name\": \
+               {\"description\": text, \"high\": [globs], \"low\": [globs], \"default\": \
+               \"high\" or \"low\"}}, at most 50 presets; a name is lowercase letters, digits, \
+               - and _. A project naming a preset that no longer exists treats every path as \
+               high risk.",
+        kind: Kind::RiskPresets,
+        per_project: false,
+        enforced: true,
+        default: || json!({}),
     },
     KeySpec {
         key: "delivery.auto_merge_release_prs",
@@ -925,7 +956,16 @@ fn engine_rules(v: &Value) -> Result<Value, String> {
 /// `delivery.auto_merge_tiers`: both lists of globs normalised as task paths are
 /// (`store::reservations`), duplicates dropped, order kept.
 fn risk_tiers(v: &Value) -> Result<Value, String> {
-    let o = object(v, &["high", "low", "default"])?;
+    // `presets` is optional: checked apart, then the rest must be exactly the three fields.
+    let presets = match v.get("presets") {
+        Some(p) => preset_names(p)?,
+        None => vec![],
+    };
+    let mut rest = v.clone();
+    if let Some(o) = rest.as_object_mut() {
+        o.remove("presets");
+    }
+    let o = object(&rest, &["high", "low", "default"])?;
     let mut lists = Map::new();
     for name in ["high", "low"] {
         let globs = o[name]
@@ -953,7 +993,96 @@ fn risk_tiers(v: &Value) -> Result<Value, String> {
     }
     let default = field(o, "default", RISK_TIERS)?;
     lists.insert("default".to_string(), default);
+    // Kept out when empty, so a value without presets reads as it always has.
+    if !presets.is_empty() {
+        lists.insert("presets".to_string(), json!(presets));
+    }
     Ok(Value::Object(lists))
+}
+
+/// A preset name: lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+fn preset_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PRESET_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !name.starts_with(['-', '_'])
+}
+
+/// The `presets` of a `delivery.auto_merge_tiers` value: built-in names or `custom:<name>`,
+/// duplicates dropped, order kept. Whether each exists is decided when read (a missing one
+/// makes every path high risk), since a release or a delete can remove one later.
+fn preset_names(v: &Value) -> Result<Vec<String>, String> {
+    let names = v
+        .as_array()
+        .ok_or_else(|| "presets must be a list of preset names".to_string())?;
+    let mut out: Vec<String> = vec![];
+    for n in names {
+        let n = n
+            .as_str()
+            .map(str::trim)
+            .ok_or_else(|| format!("presets must hold only names, not {n}"))?;
+        let bare = n
+            .strip_prefix(crate::delivery::engine::tier_presets::CUSTOM_PREFIX)
+            .unwrap_or(n);
+        if !preset_name_ok(bare) {
+            return Err(format!(
+                "presets has {n:?}, which is not a preset name (lowercase letters, digits, - \
+                 and _, or custom: before one)"
+            ));
+        }
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    if out.len() > MAX_TIER_PRESETS {
+        return Err(format!(
+            "presets may name at most {MAX_TIER_PRESETS} presets (got {})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// `delivery.auto_merge_presets`: each preset's globs checked as `delivery.auto_merge_tiers`
+/// checks them.
+fn risk_presets(v: &Value) -> Result<Value, String> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| "must be an object of preset names to presets".to_string())?;
+    if o.len() > MAX_CUSTOM_PRESETS {
+        return Err(format!("may hold at most {MAX_CUSTOM_PRESETS} presets"));
+    }
+    let mut out = Map::new();
+    for (name, p) in o {
+        if !preset_name_ok(name) {
+            return Err(format!(
+                "has {name:?}, which is not a preset name (lowercase letters, digits, - and _)"
+            ));
+        }
+        let f = object(p, &["description", "high", "low", "default"])
+            .map_err(|why| format!("preset {name} {why}"))?;
+        let description = f["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|d| {
+                d.chars().count() <= MAX_PRESET_DESCRIPTION && !d.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "preset {name} description must be one line of at most \
+                     {MAX_PRESET_DESCRIPTION} characters"
+                )
+            })?;
+        let mut tiers = risk_tiers(&json!({
+            "high": f["high"], "low": f["low"], "default": f["default"]
+        }))
+        .map_err(|why| format!("preset {name}: {why}"))?;
+        tiers["description"] = json!(description);
+        out.insert(name.clone(), tiers);
+    }
+    Ok(Value::Object(out))
 }
 
 /// `delivery.auto_merge_tiers` from the Settings list editor: `high` and `low` hold one glob
@@ -962,8 +1091,21 @@ fn risk_tiers(v: &Value) -> Result<Value, String> {
 /// counted from 1 with blank lines included, as the field shows them:
 /// `High-risk line 7: invalid glob "src/[": …`. The value it returns is what the setting
 /// stores (`check` normalises it again, to the same thing).
-pub fn risk_tiers_from_lines(high: &str, low: &str, default: &str) -> Result<Value, String> {
+pub fn risk_tiers_from_lines(
+    presets: &str,
+    high: &str,
+    low: &str,
+    default: &str,
+) -> Result<Value, String> {
     let mut out = Map::new();
+    // Presets: names separated by commas or spaces.
+    let names: Vec<&str> = presets
+        .split([',', ' ', '\n', '\r', '\t'])
+        .filter(|n| !n.is_empty())
+        .collect();
+    if !names.is_empty() {
+        out.insert("presets".to_string(), json!(preset_names(&json!(names))?));
+    }
     for (name, label, text) in [("high", "High-risk", high), ("low", "Low-risk", low)] {
         let mut globs: Vec<String> = Vec::new();
         for (at, line) in text.lines().enumerate() {
@@ -1352,10 +1494,17 @@ impl Effective {
     }
 
     /// `delivery.auto_merge_tiers`, compiled for `delivery::engine::risk_tiers::classify`.
+    /// The presets it names are merged in (`tier_presets::resolve`); one that does not
+    /// exist makes every path high risk.
     pub fn auto_merge_tiers(&self) -> crate::delivery::engine::risk_tiers::RiskTiers {
-        crate::delivery::engine::risk_tiers::RiskTiers::from_setting(
+        use crate::delivery::engine::{risk_tiers::RiskTiers, tier_presets};
+        match tier_presets::resolve(
             &self.value("delivery.auto_merge_tiers"),
-        )
+            &self.value("delivery.auto_merge_presets"),
+        ) {
+            Ok(r) => RiskTiers::new(&r.high, &r.low, r.default),
+            Err(why) => RiskTiers::all_high_because(why),
+        }
     }
 
     /// `delivery.auto_merge_release_prs`.
@@ -1749,8 +1898,8 @@ mod tests {
     /// as the setting stores them, and a bad line named by list and number.
     #[test]
     fn risk_tiers_from_lines_names_the_bad_line() {
-        let v =
-            risk_tiers_from_lines(" src/store/\r\n\r\nsrc/store/**\n", "./docs/**", "low").unwrap();
+        let v = risk_tiers_from_lines("", " src/store/\r\n\r\nsrc/store/**\n", "./docs/**", "low")
+            .unwrap();
         assert_eq!(
             v,
             json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "low"})
@@ -1760,23 +1909,91 @@ mod tests {
             stored, v,
             "what the editor builds is what the setting stores"
         );
-        let err = risk_tiers_from_lines("a/**\n\n src/[ ", "", "high").unwrap_err();
+        let err = risk_tiers_from_lines("", "a/**\n\n src/[ ", "", "high").unwrap_err();
         assert!(
             err.starts_with("High-risk line 3: invalid glob \"src/[\": not a valid glob"),
             "{err}"
         );
-        let err = risk_tiers_from_lines("", "docs/**\n../x", "high").unwrap_err();
+        let err = risk_tiers_from_lines("", "", "docs/**\n../x", "high").unwrap_err();
         assert!(
             err.starts_with("Low-risk line 2: invalid glob \"../x\""),
             "{err}"
         );
-        assert!(risk_tiers_from_lines("", "", "medium").is_err());
+        assert!(risk_tiers_from_lines("", "", "", "medium").is_err());
         let many: String = (0..=MAX_TIER_GLOBS).map(|i| format!("d{i}/**\n")).collect();
         assert!(
-            risk_tiers_from_lines(&many, "", "high")
+            risk_tiers_from_lines("", &many, "", "high")
                 .unwrap_err()
                 .contains("at most 200 globs")
         );
+    }
+
+    #[test]
+    fn auto_merge_tiers_presets_field() {
+        let key = "delivery.auto_merge_tiers";
+        let (_, v) = check(
+            SettingScope::User,
+            key,
+            &json!({"presets": [" rust", "custom:mine", "rust"], "high": [], "low": [],
+                    "default": "high"}),
+        )
+        .unwrap();
+        assert_eq!(v["presets"], json!(["rust", "custom:mine"]));
+        // An empty list is kept out, so the value reads as before.
+        let (_, v) = check(
+            SettingScope::User,
+            key,
+            &json!({"presets": [], "high": [], "low": [], "default": "high"}),
+        )
+        .unwrap();
+        assert!(v.get("presets").is_none());
+        for bad in [
+            json!("rust"),
+            json!(["Rust"]),
+            json!(["custom:"]),
+            json!(["a b"]),
+        ] {
+            let v = json!({"presets": bad, "high": [], "low": [], "default": "high"});
+            assert!(check(SettingScope::User, key, &v).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..=MAX_TIER_PRESETS).map(|i| format!("p{i}")).collect();
+        let v = json!({"presets": many, "high": [], "low": [], "default": "high"});
+        assert!(check(SettingScope::User, key, &v).is_err());
+        // The list editor's presets field: commas or spaces.
+        let v = risk_tiers_from_lines("rust, docs custom:x", "", "", "high").unwrap();
+        assert_eq!(v["presets"], json!(["rust", "docs", "custom:x"]));
+        assert!(risk_tiers_from_lines("Rust!", "", "", "high").is_err());
+    }
+
+    #[test]
+    fn auto_merge_presets_setting() {
+        let key = "delivery.auto_merge_presets";
+        assert_eq!(spec(key).unwrap().default_value(), json!({}));
+        // Owner-level only.
+        assert!(check(SettingScope::Project(ProjectId::new()), key, &json!({})).is_err());
+        let (_, v) = check(
+            SettingScope::User,
+            key,
+            &json!({"mine": {"description": " Ours ", "high": ["./db/"], "low": ["docs/**"],
+                             "default": "low"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"mine": {"description": "Ours", "high": ["db/**"], "low": ["docs/**"],
+                            "default": "low"}})
+        );
+        for bad in [
+            json!({"Mine": {"description": "", "high": [], "low": [], "default": "low"}}),
+            json!({"mine": {"high": [], "low": [], "default": "low"}}),
+            json!({"mine": {"description": "", "high": ["../x"], "low": [], "default": "low"}}),
+            json!({"mine": {"description": "", "high": [], "low": [], "default": "mid"}}),
+            json!({"mine": {"description": "a\nb", "high": [], "low": [], "default": "low"}}),
+            json!({"mine": {"description": "", "high": [], "low": [], "default": "low",
+                            "presets": ["rust"]}}),
+        ] {
+            assert!(check(SettingScope::User, key, &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

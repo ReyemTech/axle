@@ -1,0 +1,35 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Rust"
+description = "A Rust crate or workspace: manifests, lockfile, build scripts, migrations, auth and CI are high risk; docs, tests, benches and examples are low."
+default = "high"
+high = [
+    "Cargo.toml",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "**/build.rs",
+    "rust-toolchain*",
+    ".cargo/**",
+    "deny.toml",
+    "release-plz.toml",
+    "**/migrations/**",
+    "**/auth*/**",
+    "**/*secret*",
+    ".env*",
+    ".github/**",
+    "Dockerfile*",
+    "**/Dockerfile*",
+    "deploy/**",
+]
+low = [
+    "docs/**",
+    "**/*.md",
+    "tests/**",
+    "**/tests/**",
+    "benches/**",
+    "examples/**",
+]
+
+[[detect]]
+file = "Cargo.toml"

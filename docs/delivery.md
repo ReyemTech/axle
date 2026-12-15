@@ -1008,7 +1008,7 @@ subtasks; the PR is open, not a draft and at the head Axle's row shows; the conf
 reviewer (`review.reviewer_login`) has a clean round on that head and the PR is otherwise
 clean (no unresolved threads, no change request, no unanswered request); CI is green; no
 "main is red" hold and main is not red; every changed path is low risk under
-`delivery.auto_merge_tiers` (a renamed file counts with both paths, an incomplete file list is
+`delivery.auto_merge_tiers` with the presets it names merged in (a renamed file counts with both paths, an incomplete file list is
 high risk); it is not a release PR (`release-plz-*`) unless
 `delivery.auto_merge_release_prs`; and GitHub's merge state is clean, or blocked only because
 the base has a merge queue.
