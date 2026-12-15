@@ -42,7 +42,9 @@ formula = "axle"
 checksum = "sha256"
 install-path = "CARGO_HOME"
 install-updater = false
-pr-run-mode = "plan"
+# No release.yml run on pull requests: `dist generate` then leaves out the pull_request
+# trigger, and ci.yml already builds every PR. Tag pushes run the full release as before.
+pr-run-mode = "skip"
 # Supply chain: SLSA build provenance for every archive (`gh attestation verify`), a
 # CycloneDX SBOM (`*.cdx.xml`) per archive, and the dependency list embedded in the binary
 # (`cargo audit bin`). See docs/security.md#verifying-a-release.

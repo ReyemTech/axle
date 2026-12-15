@@ -179,10 +179,10 @@ Ubuntu 22.04 runners (glibc 2.35, see above).
   (the linker). Each release installs dist and cargo-auditable into that user's
   `~/.cargo/bin`, overwriting the previous copies.
 - **Runner group.** The runner is in the **Home** group, which only the `ReyemTech/axle`
-  repository may use. `release.yml` also runs on pull requests, but with
-  `pr-run-mode = "plan"` only the hosted `plan` job runs there; keep fork pull requests
-  behind "Require approval for all external contributors" (Settings, Actions), since a fork
-  could otherwise edit a workflow to run on the runner.
+  repository may use. `release.yml` runs only on tag pushes (`pr-run-mode = "skip"`, so it
+  has no `pull_request` trigger); still keep fork pull requests behind "Require approval for
+  all external contributors" (Settings, Actions), since a fork could otherwise edit a
+  workflow to run on the runner.
 - **Fall back to hosted runners** (MacMini offline, or a release must not wait on it): delete
   the `aarch64-apple-darwin` and `x86_64-apple-darwin` lines from
   `[dist.github-custom-runners]`. dist then picks `macos-15` and `macos-15-intel` again;
@@ -205,32 +205,38 @@ the binary twice.
 
 ## CI
 
-`ci.yml` runs on every pull request, every merge queue group and every push to `main`. Its
+`ci.yml` runs on every pull request, every merge queue group and nightly on `main`; it does
+not run on pushes to `main`, since the merge queue already tested the exact merge commit. Its
 `changes` job (`scripts/ci/affected-tests.sh`) picks the work: docs-only changes run nothing,
-a pull request runs the test binaries its paths affect, and the merge queue and `main` run
-everything. Tests compile once (`build-tests`, a nextest archive) and run in four shards with
+a pull request runs the test binaries its paths affect, and the merge queue and the nightly
+run run everything. Tests compile once (`build-tests`, a nextest archive) and run in four shards with
 Postgres. Its `supply-chain` job runs `cargo deny check` (`deny.toml`) on pull requests that
 change `Cargo.toml`, `Cargo.lock` or `deny.toml`; `cargo-deny-advisories.yml` runs
 `cargo deny check advisories` every day and opens (or comments on) an issue titled
-"cargo-deny: advisory check failing" when it fails. `ci-ok` is the one required check; see
+"cargo-deny: advisory check failing" when it fails. The database upgrade test
+(`upgrade-previous-release` and `upgrade`, `tests/upgrade.sh` against the latest stable
+release on SQLite and Postgres) runs in the merge queue and nightly, not on pull requests.
+`ci-ok` is the one required check; see
 [CONTRIBUTING.md](../CONTRIBUTING.md#merging).
 
 Release PRs (branches starting with `release-plz-`) skip every job on the pull request, so
 `ci-ok` passes at once; they get the full run when they enter the merge queue, like any
 other PR. The queue merges into `main` as a normal push, so `release-plz.yml` tags exactly as
-before. Rust builds share a cache saved from `main`; the smoke test builds its image with a
+before. Rust builds share a cache saved by the nightly run on `main` (and by each pull
+request for its own later pushes); the smoke test builds its image with a
 GitHub Actions layer cache.
 
 ### Static analysis
 
-`codeql.yml` analyzes Rust and GitHub Actions workflow files on pull requests, merge-queue
-checks, pushes to `main`, and weekly. Rust uses CodeQL's `none` build mode, which avoids a
-full project build; its extractor can still compile and run `build.rs` files and compile
-macro code. Pull requests from another repository use a read-only analysis job with no
-secrets or write permissions, and that job does not upload SARIF. Trusted runs upload SARIF
-to code scanning.
+`codeql.yml` analyzes Rust and GitHub Actions workflow files on pushes to `main` that touch
+`src/`, `tests/`, `.github/`, `.cargo/`, `Cargo.*`, `build.rs` or `rust-toolchain*`, and
+weekly; it does not run on pull requests. Rust uses CodeQL's `none` build mode, which avoids
+a full project build; its extractor can still compile and run `build.rs` files and compile
+macro code. Every run uploads SARIF to code scanning.
 
-`zizmor.yml` audits the repository's GitHub Actions workflows on the same events. Trusted
+`zizmor.yml` audits the repository's GitHub Actions workflows on pull requests and pushes to
+`main` that touch `.github/`, and weekly. A newer push to a pull request cancels its older
+run. Trusted
 runs upload SARIF to code scanning. Pull requests from forks and other repositories use a
 separate read-only audit that reports workflow annotations instead; that job has no
 `security-events: write` permission and does not upload SARIF. Both workflows pin their

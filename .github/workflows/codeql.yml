@@ -1,7 +1,10 @@
 name: CodeQL
 
+# Not on pull requests: each main push of a change to these paths, and the weekly run, scan
+# what landed. Code scanning alerts on main are where findings are triaged anyway.
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - 'src/**'
       - 'tests/**'
@@ -10,8 +13,6 @@ on:
       - 'Cargo.*'
       - 'build.rs'
       - 'rust-toolchain*'
-  push:
-    branches: [main]
   schedule:
     - cron: "38 5 * * 1"
 
@@ -21,7 +22,6 @@ permissions:
 jobs:
   analyze:
     name: Analyze Rust and Actions
-    if: ${{ !startsWith(github.head_ref, 'release-plz-') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,27 +42,3 @@ jobs:
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           upload: always
-
-  analyze-fork:
-    name: Analyze external PR without upload
-    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-plz-') && github.event.pull_request.head.repo.full_name != github.repository }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          languages: rust, actions
-          build-mode: none
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          upload: never
-          upload-database: false
