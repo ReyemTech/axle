@@ -2258,7 +2258,13 @@ fn summarize(
     let slope = rss["slope_pct"].as_f64().unwrap_or(0.0);
     // A fresh server's caches (SQLite pages, connection pools, per-session state) still
     // fill for the first minutes, so growth is only judged over a long enough window.
-    let rss_judged = measured >= args.rss_judge_secs as f64;
+    // Without readings (a remote target without `--metrics-url`, or failed scrapes) the
+    // trend has no start, and growth cannot be judged: that fails a judged window.
+    let rss_measured = !rss["start_mb"].is_null();
+    let rss_judged = measured >= args.rss_judge_secs as f64 && rss_measured;
+    if measured >= args.rss_judge_secs as f64 && !rss_measured {
+        fail.push("no RSS readings to judge memory growth (see --metrics-url)".into());
+    }
     let lagged_frames = sh.lagged_frames.load(Ordering::Relaxed);
     let lagged_events = sh.lagged_events.load(Ordering::Relaxed);
     if lagged_frames > 0 {

@@ -94,7 +94,7 @@ finish or time out (at most 35 s) before the numbers are read, so the slowest ar
 there are no errors or timeouts, no event stream overflowed (a `Lagged` frame: its lost
 frames are counted, and they would be missing from the lag numbers), the new-task wake lag
 p95 is under 2 s, and (for windows of
-10 minutes or more, `--rss-judge-secs`) RSS grew under 5% after the warm-up. Wake lag counts
+10 minutes or more, `--rss-judge-secs`) RSS grew under 5% after the warm-up (such a window with no RSS readings fails). Wake lag counts
 only wakes the router should have sent at once; wakes the per-session caps held back are
 reported apart. The load generator uses at most half the cores (`--workers`).
 
