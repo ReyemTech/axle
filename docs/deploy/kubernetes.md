@@ -111,7 +111,8 @@ Three things prevent that:
   and tries again with backoff (up to every 10 s), instead of waiting inside Postgres. Its
   session also sets `client_connection_check_interval`, so the session of a migrator that
   was killed ends within seconds and gives the lock back: restarts no longer pile up
-  sessions waiting on the lock.
+  sessions waiting on the lock. With `database.migrateUrlKey` the runtime role's grants run
+  under the same lock, after the migrations, so pods starting together never collide.
 
 - **The server answers while it migrates.** `axl serve` opens its port before it opens the
   database. Until the database is migrated and the server is up, `/healthz` answers 200 and

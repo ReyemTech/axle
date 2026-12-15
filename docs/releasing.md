@@ -27,6 +27,23 @@ Renovate writes with these types), not the PR title. See
 Versions come from git tags (`git_only = true`), not from crates.io. Before 1.0, a breaking
 change bumps the minor version and everything else bumps the patch.
 
+### Schema changes across releases
+
+Migrations follow expand and contract (`AGENTS.md`, "Migration versions"): a release only
+adds to the schema, and a drop or rename ships at least one release after the last code
+that used it, so the previous release keeps working on the new schema. Before tagging,
+check the release's migrations: an `-- axl:contract` file must drop only what the previous
+release no longer reads.
+
+- **Rollouts.** On Postgres the chart's `migrate` init container migrates each new pod
+  before its server starts. Migrators take turns on one advisory lock, and the runtime
+  role's `GRANT`s run under it too, so pods starting together are safe without a
+  pre-upgrade Job. The chart runs one replica with `maxSurge: 0`, so the old pod stops
+  before the new one migrates.
+- **Rollback.** An older axl refuses a database that has a migration it does not know
+  (`VersionMissing`) and does not start. After a release that migrated, fix forward with a
+  new release, or restore the database backup taken before the upgrade.
+
 ### Refresh the price table
 
 Before a release, check the model pricing pages against `src/usage/prices.toml`: edit the

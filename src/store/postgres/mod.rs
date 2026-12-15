@@ -131,7 +131,7 @@ impl PostgresStore {
     /// Wraps an existing pool (e.g. one with a test `search_path`), runs migrations on it and
     /// binds the database's `default` scope.
     pub async fn from_pool(pool: PgPool) -> StoreResult<Self> {
-        migrate(&pool).await?;
+        migrate(&pool, None).await?;
         Self::bind_default(pool).await
     }
 
@@ -139,11 +139,10 @@ impl PostgresStore {
     /// (`roles::grant_runtime`), and binds the `default` scope on `runtime`, which never
     /// migrates.
     pub async fn from_pools(migrate: &PgPool, runtime: PgPool) -> StoreResult<Self> {
-        self::migrate(migrate).await?;
         let role: String = sqlx::query_scalar("SELECT current_user::text")
             .fetch_one(&runtime)
             .await?;
-        roles::grant_runtime(migrate, &role).await?;
+        self::migrate(migrate, Some(&role)).await?;
         Self::bind_default(runtime).await
     }
 
@@ -168,10 +167,11 @@ impl PostgresStore {
     }
 }
 
-/// Runs the pending migrations on `pool`, with progress lines on standard error, under the
-/// migrator's advisory lock taken without queueing (`migrate::lock_postgres`). A failed run
-/// closes its connection rather than return it to the pool: the session would keep the lock.
-async fn migrate(pool: &PgPool) -> StoreResult<()> {
+/// Runs the pending migrations on `pool`, with progress lines on standard error, then grants
+/// `grant` the runtime role's rights (`roles::grant_runtime`), both under the migrator's
+/// advisory lock taken without queueing (`migrate::lock_postgres`). A failed run closes its
+/// connection rather than return it to the pool: the session would keep the lock.
+async fn migrate(pool: &PgPool, grant: Option<&str>) -> StoreResult<()> {
     use super::migrate::{MigrationLock, lock_postgres, run_logged, to_stderr, unlock_postgres};
     let mut conn = pool.acquire().await?;
     let run = async {
@@ -183,6 +183,9 @@ async fn migrate(pool: &PgPool) -> StoreResult<()> {
             to_stderr,
         )
         .await?;
+        if let Some(role) = grant {
+            roles::grant_runtime(&mut conn, role).await?;
+        }
         unlock_postgres(&mut conn, id).await?;
         Ok::<(), super::StoreError>(())
     }

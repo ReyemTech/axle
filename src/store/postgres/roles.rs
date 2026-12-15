@@ -9,15 +9,16 @@
 //!
 //! Grants are not in a migration because role names differ per deployment. They are
 //! re-issued at every start (each `GRANT` is idempotent), so tables a new migration adds are
-//! covered before the server serves.
+//! covered before the server serves. They run under the migration lock, on the migrator's
+//! connection: two replicas granting at once fail with "tuple concurrently updated".
 
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::store::StoreResult;
 
 /// Grants `role` what the server needs on the current schema of `migrate` (the owner's
-/// connection). Nothing when `role` is the owner itself.
-pub async fn grant_runtime(migrate: &PgPool, role: &str) -> StoreResult<()> {
+/// connection, holding the migration lock). Nothing when `role` is the owner itself.
+pub async fn grant_runtime(migrate: &mut PgConnection, role: &str) -> StoreResult<()> {
     let mut tx = migrate.begin().await?;
     let (owner, schema, grantee): (String, String, String) = sqlx::query_as(
         "SELECT current_user::text, quote_ident(current_schema()), quote_ident($1::text)",
