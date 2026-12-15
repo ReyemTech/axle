@@ -18,7 +18,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/receiver` | bearer token | Claim or renew a session's receiver lease (for `axl watch`) |
 | `DELETE /v1/receiver` | bearer token | Give a session's receiver lease up (`axl watch` exiting) |
 | `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
-| `POST /v1/wake/pending` | bearer token | The same answer for a bridge after an in-place switch or a reconnect, without a receiver lease |
+| `POST /v1/wake/pending` | bearer token | The same answer for a bridge after an in-place switch, a reconnect or a `Lagged` event, without a receiver lease |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
@@ -522,7 +522,7 @@ when there is none), which the watcher stores once it has printed.
 ## `POST /v1/wake/pending`
 
 What a bridge asks once after it switched binaries in place, and after its event stream
-reconnects, since events are hints and a wake whose outbox row was missed by the replay (or
+reconnects or gets a `Lagged` event, since events are hints and a wake whose outbox row was missed by the replay (or
 published while no stream was open) is not sent again. Body: `{"session_id", "after"}`. Only
 the token that registered the session is answered (another token's session is 403, an
 unknown one 404); no receiver lease is needed, since the bridge delivers its own wakes. It

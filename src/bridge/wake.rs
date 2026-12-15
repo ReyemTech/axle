@@ -653,9 +653,9 @@ async fn wake_round(
     // The durable reconcile this stream owes (after a switch or a reconnect), read before
     // this stream's own positions replace the last one. Only with a wake channel to use.
     let mut reconcile = usable.then(|| busy.reconcile_for(session)).flatten();
-    // The mail wakes (by id) this stream handed to a lane before its first position: once
-    // one reaches the harness, the session reads its whole inbox, so the reconcile has
-    // nothing to add.
+    // The mail wakes (by id) this stream handed to a lane since its last position (before
+    // its first, for the reconcile it owes): once one reaches the harness, the session reads
+    // its whole inbox, so a reconcile has nothing to add.
     let mut mail_wakes: Vec<Option<String>> = Vec::new();
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
@@ -763,9 +763,9 @@ async fn wake_round(
                     {
                         busy.cursor(session, at);
                     }
+                    // Consulted only here or at a `Lagged`: not kept past the position.
+                    let covering = std::mem::take(&mut mail_wakes);
                     if let Some(r) = reconcile.take() {
-                        // Consulted only here: not kept for the rest of the stream.
-                        let covering = std::mem::take(&mut mail_wakes);
                         spawn_reconcile(bridge, lanes, session, r, covering);
                     }
                     continue;
@@ -782,14 +782,23 @@ async fn wake_round(
                 }
                 match event.as_str() {
                     "WakeRequested" | "AutonomyWakeRequested" if usable => {
-                        if reconcile.is_some()
-                            && event == "WakeRequested"
+                        if event == "WakeRequested"
                             && let Ok(w) = serde_json::from_str::<WakeData>(&data)
                             && w.is_mail()
                         {
                             mail_wakes.push(w.id);
                         }
                         lanes.send(data);
+                    }
+                    // The server dropped events for this stream: a wake among them is not
+                    // sent again, so reconcile from the last position now, as after a
+                    // reconnect. One still owed (no position yet) runs at the first `Cursor`.
+                    "Lagged" if usable && reconcile.is_none() => {
+                        busy.reconnected(session, opened_ms);
+                        if let Some(r) = busy.reconcile_for(session) {
+                            let covering = std::mem::take(&mut mail_wakes);
+                            spawn_reconcile(bridge, lanes, session, r, covering);
+                        }
                     }
                     "WakeCancelled" => lanes.cancel(data),
                     "ResetRequested" => {
