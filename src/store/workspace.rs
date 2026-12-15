@@ -100,7 +100,10 @@ pub struct PushWrite<'a> {
     /// A watch's report (a resend, or a watched push no longer whole), not a push the
     /// session just ran: it never replaces a push recorded for another branch.
     pub watched: bool,
-    pub now: OffsetDateTime,
+    /// When the hook read the worktree (the server's clock caps it). A report observed
+    /// before the task's recorded push never replaces it, so a retry or a late report can
+    /// never move the record backwards.
+    pub observed: OffsetDateTime,
 }
 
 /// A task's last recorded push.

@@ -537,7 +537,7 @@ store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
 
     let got = env
         .svc
-        .record_push(&a, "/w/a", "feat/a", SHA1, true, false)
+        .record_push(&a, "/w/a", "feat/a", SHA1, true, false, None)
         .await
         .unwrap();
     assert_eq!(got, vec![mine.id], "only the session's task on that branch");
@@ -560,7 +560,7 @@ store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
     env.clock.advance(Duration::minutes(1));
     let upper = SHA2.to_uppercase();
     env.svc
-        .record_push(&a, "/w/a", "feat/a", &upper, false, false)
+        .record_push(&a, "/w/a", "feat/a", &upper, false, false, None)
         .await
         .unwrap();
     let p = env.store.task_push(mine.id).await.unwrap().unwrap();
@@ -582,7 +582,7 @@ store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
     // Nothing held on that branch: nothing recorded, no error.
     assert!(
         env.svc
-            .record_push(&a, "/w/a", "feat/none", SHA1, false, false)
+            .record_push(&a, "/w/a", "feat/none", SHA1, false, false, None)
             .await
             .unwrap()
             .is_empty()
@@ -598,7 +598,7 @@ store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
         assert!(
             matches!(
                 env.svc
-                    .record_push(&a, path, branch, head, false, false)
+                    .record_push(&a, path, branch, head, false, false, None)
                     .await,
                 Err(TaskError::InvalidField { .. })
             ),
@@ -621,7 +621,7 @@ store_matrix!(
         // No workspace branch: the PR's head branch matches.
         let got = env
             .svc
-            .record_push(&a, "/w/pr", "feat/pr", SHA1, true, false)
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, true, false, None)
             .await
             .unwrap();
         assert_eq!(got, vec![task.id]);
@@ -632,7 +632,7 @@ store_matrix!(
         );
 
         env.svc
-            .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false)
+            .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None)
             .await
             .unwrap();
         let push = env.store.task_push(task.id).await.unwrap();
@@ -642,7 +642,7 @@ store_matrix!(
         );
 
         env.svc
-            .record_push(&a, "/w/pr", "feat/pr", SHA1, false, false)
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, false, false, None)
             .await
             .unwrap();
         let push = env.store.task_push(task.id).await.unwrap();
@@ -657,7 +657,7 @@ store_matrix!(
             .unwrap();
         assert!(
             env.svc
-                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false)
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -704,7 +704,7 @@ store_matrix!(
         assert_eq!(done.status, TaskStatus::Done);
         assert!(
             env.svc
-                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false)
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -723,19 +723,19 @@ store_matrix!(
         open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
         let pr_b = open_pr_n(&env, &a, &task, 8, "feat/b", SHA2).await;
         env.svc
-            .record_push(&a, "/w", "feat/a", SHA1, false, false)
+            .record_push(&a, "/w", "feat/a", SHA1, false, false, None)
             .await
             .unwrap();
         // One call switches the worktree to `feat/b` and pushes it: B's clean report lands
         // first, then the invalidation of A's watch.
         env.clock.advance(Duration::minutes(1));
         env.svc
-            .record_push(&a, "/w", "feat/b", SHA2, false, false)
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, None)
             .await
             .unwrap();
         assert!(
             env.svc
-                .record_push(&a, "/w", "feat/a", SHA1, true, true)
+                .record_push(&a, "/w", "feat/a", SHA1, true, true, None)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -751,18 +751,18 @@ store_matrix!(
         // A fresh push of another branch that left work behind replaces it: only a watch's
         // report is held back.
         env.svc
-            .record_push(&a, "/w", "feat/a", SHA1, true, false)
+            .record_push(&a, "/w", "feat/a", SHA1, true, false, None)
             .await
             .unwrap();
         let push = env.store.task_push(task.id).await.unwrap().unwrap();
         assert_eq!((push.branch.as_str(), push.unpushed), ("feat/a", true));
         env.svc
-            .record_push(&a, "/w", "feat/b", SHA2, false, false)
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, None)
             .await
             .unwrap();
         // Unpushed work on the recorded branch still lands.
         env.svc
-            .record_push(&a, "/w", "feat/b", SHA2, true, false)
+            .record_push(&a, "/w", "feat/b", SHA2, true, false, None)
             .await
             .unwrap();
         assert!(
@@ -773,5 +773,65 @@ store_matrix!(
                 .unwrap()
                 .unpushed
         );
+    }
+);
+
+store_matrix!(
+    a_report_observed_before_the_recorded_push_never_replaces_it,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        open_pr_n(&env, &a, &task, 8, "feat/b", SHA2).await;
+        env.clock.advance(Duration::minutes(10));
+        let (t1, t2) = (T0 + Duration::minutes(1), T0 + Duration::minutes(2));
+        // A's report failed in an outage; B's push, observed later, reached the server.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(t2))
+            .await
+            .unwrap();
+        // A's fresh report, retried late: older than B's, so it changes nothing.
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/a", SHA1, true, false, Some(t1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Nor does an older report on the recorded branch itself.
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/b", SHA2, true, false, Some(t1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            (push.branch.as_str(), push.unpushed, push.at),
+            ("feat/b", false, t2)
+        );
+        // A report observed at the same time or later still lands.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, true, true, Some(t2))
+            .await
+            .unwrap();
+        assert!(
+            env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
+        // A hook clock ahead of the server's is capped at the server's now.
+        let future = env.clock.now() + Duration::hours(1);
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(future))
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.unpushed, push.at), (false, env.clock.now()));
     }
 );

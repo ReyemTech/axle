@@ -239,6 +239,13 @@ pub async fn bare_push_is_origin_branch(dir: &Path, branch: &str) -> bool {
         )
 }
 
+/// Now, as the `observed_at` a report carries: when the hook read the worktree.
+pub fn observed_now() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// The `POST /v1/push` body (without the session) for the workspace at `dir`, or `None`
 /// outside git, on a detached head, or with no `origin/<branch>` ref. The head is always
 /// origin's, the remote the task's PR lives on, whichever remote the branch tracks.
@@ -260,11 +267,13 @@ pub async fn body(dir: &Path) -> Option<Value> {
     .await?;
     // Anything but HEAD at the pushed head (commits ahead, a reset, a rebase) is unpushed.
     let moved = status.oid.as_deref() != Some(head.as_str());
+    let observed_at = observed_now();
     Some(json!({
         "path": path,
         "branch": branch,
         "head": head,
         "unpushed": moved || status.dirty,
+        "observed_at": observed_at,
     }))
 }
 

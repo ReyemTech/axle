@@ -3538,8 +3538,10 @@ impl TaskService {
         head: &str,
         unpushed: bool,
         watched: bool,
+        observed_at: Option<time::OffsetDateTime>,
     ) -> Result<Vec<TaskId>, TaskError> {
         let ws = WorkspaceInput::new(path, Some(branch))?;
+        let now = self.clock.now();
         let Some(branch) = ws.branch else {
             return Err(TaskError::InvalidField {
                 field: "branch",
@@ -3562,7 +3564,9 @@ impl TaskService {
                 head: &head.to_ascii_lowercase(),
                 unpushed,
                 watched,
-                now: self.clock.now(),
+                // A hook clock ahead of the server's is capped, so it cannot lock out later
+                // reports; absent (an older hook) is now.
+                observed: observed_at.map_or(now, |t| t.min(now)),
             })
             .await?)
     }

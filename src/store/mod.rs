@@ -1507,7 +1507,8 @@ pub trait Store: Send + Sync {
     /// that has a linked PR with head branch `w.branch` and no workspace on that branch
     /// elsewhere, replacing the task's previous push. A watch's report (`w.watched`) never
     /// replaces a push recorded for another branch: it is an older branch's, and the newer
-    /// push stands. Returns those tasks' ids.
+    /// push stands. Nor does any report observed before the task's recorded push
+    /// (`w.observed` earlier than `pushed_at`). Returns those tasks' ids.
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>>;
     /// The task's last recorded push, if any.
     async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>>;

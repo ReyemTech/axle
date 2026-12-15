@@ -1051,6 +1051,9 @@ struct Watched {
     /// Its report is a watch's (an invalidation of a push the server took), not the fresh
     /// push itself: kept apart from `sent`, so a retried invalidation stays one.
     watch: bool,
+    /// When the hook read the worktree for this report (RFC 3339). A retry keeps it, so the
+    /// server refuses a report older than the push it recorded since.
+    at: String,
 }
 
 impl Watched {
@@ -1063,6 +1066,7 @@ impl Watched {
             clean: body["unpushed"] == json!(false),
             sent,
             watch: false,
+            at: text("observed_at")?,
         })
     }
 
@@ -1074,7 +1078,7 @@ impl Watched {
     /// The report: a watch's (`watch`), or the fresh push's own, sent again as it was.
     fn body(&self) -> Value {
         json!({"path": self.path, "branch": self.branch, "head": self.head,
-               "unpushed": !self.clean, "watched": self.watch})
+               "unpushed": !self.clean, "watched": self.watch, "observed_at": self.at})
     }
 
     fn parse(line: &str) -> Option<Self> {
@@ -1087,19 +1091,21 @@ impl Watched {
             clean: f.next()? == "1",
             sent: f.next()? == "1",
             watch: f.next()? == "1",
+            at: f.next()?.into(),
         })
     }
 
     fn line(&self) -> String {
         let flag = |b: bool| if b { "1" } else { "0" };
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.path,
             self.branch,
             self.head,
             flag(self.clean),
             flag(self.sent),
-            flag(self.watch)
+            flag(self.watch),
+            self.at
         )
     }
 }
@@ -1223,6 +1229,13 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             clean: false,
             sent: false,
             watch: e.watch || e.sent,
+            // A new observation of a push the server took; a report that never reached it
+            // (an unsent push, or a retried invalidation) keeps the time it was observed.
+            at: if e.sent {
+                push::observed_now()
+            } else {
+                e.at.clone()
+            },
             ..e
         };
         if send(gone.body()).await {

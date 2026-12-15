@@ -175,6 +175,7 @@ impl PostgresStore {
               WHERE owner_session_id = $1
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT $7 OR pushed_branch IS NULL OR pushed_branch = $2)
+                AND (pushed_at IS NULL OR pushed_at <= $5)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.task_id = tasks.id AND w.branch = $2 AND w.path = $6)
                      OR (EXISTS (SELECT 1 FROM task_prs p
@@ -188,7 +189,7 @@ impl PostgresStore {
         .bind(w.branch)
         .bind(w.head)
         .bind(w.unpushed)
-        .bind(w.now)
+        .bind(w.observed)
         .bind(w.path)
         .bind(w.watched)
         .fetch_all(&mut *tx)

@@ -1530,6 +1530,9 @@ pub struct PushRequest {
     /// A watch's report rather than a fresh push (absent: fresh).
     #[serde(default)]
     pub watched: bool,
+    /// When the hook read the worktree (RFC 3339); absent: now.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub observed_at: Option<time::OffsetDateTime>,
 }
 
 /// A `git push` the PostToolUse hook saw: recorded on the tasks the session holds on that
@@ -1550,6 +1553,7 @@ async fn push(
             &req.head,
             req.unpushed,
             req.watched,
+            req.observed_at,
         )
         .await
         .map_err(|e| match e {
