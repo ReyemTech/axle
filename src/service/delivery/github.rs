@@ -206,9 +206,31 @@ impl DeliveryService {
         use crate::delivery::engine::restack::shell_word;
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
-        let Some(((child_ref, _), between)) = branches.split_last() else {
+        let (Some(((child_ref, _), between)), Some((_, first_head))) =
+            (branches.split_last(), branches.first())
+        else {
             return Ok(());
         };
+        // The first branch is still based where it was when an earlier note named this
+        // parent's previous rewrite (it has not moved since): restack it from that note's
+        // upstream, not from the intermediate tip it never contained.
+        let upstream = self
+            .store
+            .task_events(task.id)
+            .await?
+            .iter()
+            .rev()
+            .filter(|event| event.kind == TaskEventKind::Restack)
+            .filter_map(|event| event.payload.as_ref())
+            .find(|payload| {
+                payload["child_number"] == child_number
+                    && payload["parent_ref"] == parent_ref
+                    && payload["new_parent_tip"] == old_parent_tip
+                    && payload["first_head"] == *first_head
+            })
+            .and_then(|payload| payload["old_parent_tip"].as_str())
+            .unwrap_or(old_parent_tip)
+            .to_string();
         // Each branch is rebased onto the (already rebased and pushed) one below it, from
         // that base's old head; the first onto the new parent from the parent's old tip. Each
         // is pushed before the next one starts, so a conflict higher up never holds back a
@@ -217,7 +239,7 @@ impl DeliveryService {
         // branch up to the fetched tip (it stops on a diverged one), so a push never drops
         // commits only `origin` had.
         let mut steps = vec!["git fetch origin".to_string()];
-        let mut base = (format!("origin/{parent_ref}"), old_tip.clone());
+        let mut base = (format!("origin/{parent_ref}"), cap_chars(&upstream, 64));
         for (branch, head) in branches {
             steps.push(format!(
                 "git switch {b} && git merge --ff-only {} && git rebase --onto {} {} && \
@@ -246,14 +268,14 @@ impl DeliveryService {
             )
         };
         let carried: Vec<&str> = between.iter().map(|(b, _)| *b).collect();
-        self.record_restack_marker(
+        self.restack_marker(
             task,
             child_number,
             &carried,
             parent_number,
             parent_ref,
-            old_parent_tip,
-            new_parent_tip,
+            (&upstream, new_parent_tip),
+            Some(first_head),
         )
         .await?;
         let subject = format!(
@@ -301,6 +323,31 @@ impl DeliveryService {
         old_parent_tip: &str,
         new_parent_tip: &str,
     ) -> Result<(), DeliveryError> {
+        self.restack_marker(
+            task,
+            child_number,
+            carried,
+            parent_number,
+            parent_ref,
+            (old_parent_tip, new_parent_tip),
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::record_restack_marker`], plus `first_head`: the head of the first branch the
+    /// note restacks, so a later rewrite of the same parent can tell it has not moved since.
+    #[allow(clippy::too_many_arguments)]
+    async fn restack_marker(
+        &self,
+        task: &Task,
+        child_number: i64,
+        carried: &[&str],
+        parent_number: i64,
+        parent_ref: &str,
+        (old_parent_tip, new_parent_tip): (&str, &str),
+        first_head: Option<&str>,
+    ) -> Result<(), DeliveryError> {
         let exists = self.store.task_events(task.id).await?.iter().any(|event| {
             event.kind == TaskEventKind::Restack
                 && event.payload.as_ref().is_some_and(|payload| {
@@ -328,6 +375,7 @@ impl DeliveryService {
                         "rewrite_parent_tip": new_parent_tip,
                         "chain": [parent_number, child_number],
                         "carried": carried,
+                        "first_head": first_head,
                     })),
                 })
                 .await?;

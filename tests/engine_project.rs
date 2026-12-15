@@ -784,6 +784,36 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_second_rewrite_before_the_child_moves_keeps_its_upstream,
+    |store| async move {
+        // 9 is force-pushed twice while 12 still sits on 9's first head: the second note
+        // restacks 12 from that head, not from the intermediate one it never contained.
+        let f = fx(store).await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        *forge.contains.lock().unwrap() = Some(false);
+        for head in ["pppp2222", "pppp3333"] {
+            parent.change.head_sha = head.into();
+            *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+            f.next_drain(&obs).await;
+        }
+        let notes = f
+            .notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp3333",
+            )
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("git rebase --onto origin/feat/parent pppp1111 &&"),
+            "{}",
+            notes[0]
+        );
+    }
+);
+
+store_matrix!(
     force_pushed_parent_notes_each_child_bottom_up,
     |store| async move {
         // 9 ← 12 (task `child`) ← 15 (task `grand`): a force-push of 9 tells only 12's
