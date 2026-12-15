@@ -832,7 +832,7 @@ async fn no_progress_card_leaves_when_the_children_finish() {
     let app = app().await;
     let (a, parent) = holding(&app, "Wrap the subtasks").await;
     let child = app.task(&a, "the subtask", Some(parent.id)).await;
-    app.claim(&a, child.id).await;
+    // Stopped while its subtask sat open; then the subtask is taken on.
     let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();
     app.state
         .tasks
@@ -840,6 +840,7 @@ async fn no_progress_card_leaves_when_the_children_finish() {
         .await
         .unwrap()
         .expect("autonomy blocks it");
+    app.claim(&a, child.id).await;
     let cookie = app.login().await;
     let needs = |board: &Page| -> Vec<String> {
         board

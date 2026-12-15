@@ -3562,6 +3562,22 @@ impl Fx {
             .expect("autonomy blocks it");
         assert_eq!(blocked.status, TaskStatus::Blocked);
     }
+
+    /// A subtask of `parent`, left open.
+    async fn open_child(&self, title: &str, parent: TaskId) -> Task {
+        self.svc
+            .create(
+                Caller::Agent(&self.owner),
+                NewTask {
+                    project_id: self.project.id,
+                    parent_id: Some(parent),
+                    title: title.into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
 }
 
 store_matrix!(autonomy_blocked_auto_parent_finishes, |store: Arc<
@@ -3573,10 +3589,12 @@ store_matrix!(autonomy_blocked_auto_parent_finishes, |store: Arc<
     let x = fx.claimed("build the api", None).await;
     fx.link(x.id, 44).await;
     let (c, p) = fx.split(&x).await;
-    fx.autonomy_block(p).await;
-
     fx.complete(x.id, T1).await;
     fx.deliver(x.id, T1).await;
+    // Autonomy stops the parent while its last subtask sits open; then it is taken on.
+    fx.svc.force_release(c.id).await.unwrap();
+    fx.autonomy_block(p).await;
+    fx.svc.claim(&fx.owner, c.id).await.unwrap();
     assert_eq!(fx.get(p).await.status, TaskStatus::Blocked);
     fx.complete(c.id, T2).await;
     // The last child closed: autonomy's block is lifted and the parent finishes on its own.
@@ -3590,8 +3608,9 @@ store_matrix!(autonomy_blocked_parent_goes_to_review, |store: Arc<
 >| async move {
     let fx = Fx::new(store).await;
     let parent = fx.claimed("parent", None).await;
-    let child = fx.claimed("child", Some(parent.id)).await;
+    let child = fx.open_child("child", parent.id).await;
     fx.autonomy_block(parent.id).await;
+    fx.svc.claim(&fx.owner, child.id).await.unwrap();
 
     fx.complete(child.id, T1).await;
     let parent = fx.get(parent.id).await;
@@ -3617,8 +3636,9 @@ store_matrix!(
             .unwrap();
         // Blocked by autonomy, then the block was edited.
         let edited = fx.claimed("edited", None).await;
-        let e_child = fx.claimed("child e", Some(edited.id)).await;
+        let e_child = fx.open_child("child e", edited.id).await;
         fx.autonomy_block(edited.id).await;
+        fx.svc.claim(&fx.owner, e_child.id).await.unwrap();
         fx.svc
             .block(&fx.owner, edited.id, "waiting on the owner")
             .await
