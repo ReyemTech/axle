@@ -94,7 +94,7 @@ Three things prevent that:
 - **Postgres: an init container migrates first.** With `database.mode: postgres` the pod
   has an init container named `migrate` (on by default, `migrations.initContainer.enabled`)
   that runs `axl migrate` with the server's image, database Secret (and
-  `database.migrateUrlKey`, when set) and security context. Kubernetes never probes init
+  `database.migrateUrlKey`, when set), `extraEnv` and security context. Kubernetes never probes init
   containers, so a migration of any length runs to the end; the server container starts
   after it and finds nothing pending. Follow it with:
 

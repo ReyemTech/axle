@@ -71,6 +71,9 @@ expect "$(doc Deployment -f "$P" | yq "$init[0].env[] | select(.name == \"AXL_MI
   "" "init container has no owner URL without migrateUrlKey"
 expect "$(doc Deployment -f "$P" --set resources.limits.memory=256Mi | yq "$init[0].resources.limits.memory")" \
   256Mi "init container resources follow the server's"
+expect "$(doc Deployment -f "$P" --set 'extraEnv[0].name=AXL_MIGRATE_DATABASE_URL' --set 'extraEnv[0].value=postgres://owner@db/axle' \
+  | yq "$init[0].env[] | select(.name == \"AXL_MIGRATE_DATABASE_URL\") | .value")" \
+  postgres://owner@db/axle "init container gets extraEnv (a migration URL set there)"
 expect "$(doc Deployment -f "$P" --set migrations.initContainer.enabled=false | yq "$init")" null \
   "no init container when disabled"
 expect "$(doc Deployment -f "$CHART/ci/sqlite-values.yaml" | yq "$init")" null "no init container with sqlite"

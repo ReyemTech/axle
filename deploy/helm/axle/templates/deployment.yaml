@@ -64,6 +64,10 @@ spec:
                   name: {{ .Values.database.existingSecret | quote }}
                   key: {{ .Values.database.migrateUrlKey | quote }}
             {{- end }}
+            {{- /* The server's extra settings too: AXL_MIGRATE_DATABASE_URL may be set here. */}}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
