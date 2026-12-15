@@ -94,6 +94,7 @@ pub(super) struct BoardFragmentKey {
     pub time_bucket: i64,
     pub project: Option<String>,
     pub priority: Option<String>,
+    pub expanded_all: bool,
     pub expanded: String,
     pub compact: bool,
     /// Preserve links for an explicitly selected All projects scope.
@@ -208,10 +209,10 @@ impl BoardFragmentCache {
         entries.retain(|cached, _| {
             cached.generation == key.generation && cached.time_bucket == key.time_bucket
         });
-        if entries.len() >= BOARD_FRAGMENT_CACHE_CAP {
-            if let Some(oldest) = entries.keys().next().cloned() {
-                entries.remove(&oldest);
-            }
+        if entries.len() >= BOARD_FRAGMENT_CACHE_CAP
+            && let Some(oldest) = entries.keys().next().cloned()
+        {
+            entries.remove(&oldest);
         }
         entries.insert(key.clone(), rendered.clone());
         Ok(rendered)
@@ -273,6 +274,7 @@ mod board_fragment_cache_tests {
             time_bucket: 0,
             project: project.map(str::to_owned),
             priority: None,
+            expanded_all: false,
             expanded: String::new(),
             compact: false,
             all_projects: false,
@@ -499,6 +501,9 @@ mod board_fragment_cache_tests {
         value.priority = Some("high".into());
         variants.push(value);
         let mut value = base.clone();
+        value.expanded_all = true;
+        variants.push(value);
+        let mut value = base.clone();
         value.expanded = "open".into();
         variants.push(value);
         let mut value = base.clone();
@@ -517,6 +522,18 @@ mod board_fragment_cache_tests {
         value.time_bucket += 1;
         variants.push(value);
         assert!(variants.into_iter().all(|variant| variant != base));
+
+        let all_open = BoardFragmentKey {
+            expanded_all: true,
+            expanded: "open".into(),
+            ..base.clone()
+        };
+        let all_delivering = BoardFragmentKey {
+            expanded_all: true,
+            expanded: "delivering".into(),
+            ..base
+        };
+        assert_ne!(all_open, all_delivering);
     }
 
     #[tokio::test]

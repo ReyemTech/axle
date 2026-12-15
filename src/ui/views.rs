@@ -2682,17 +2682,13 @@ pub async fn board_columns(
     };
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
-    let expanded = if expand.all {
-        "all".to_string()
-    } else {
-        expand.statuses.join(",")
-    };
     let key = super::BoardFragmentKey {
         generation: state.bus.generation(),
         time_bucket: state.clock.now().unix_timestamp() / 30,
         project: scope.project.map(|id| id.to_string()),
         priority: scope.priority.map(|priority| priority.to_string()),
-        expanded,
+        expanded_all: expand.all,
+        expanded: expand.statuses.join(","),
         compact,
         all_projects: scope.all,
     };
