@@ -1067,9 +1067,11 @@ impl Watched {
         self.path == other.path && self.branch == other.branch
     }
 
-    fn body(&self) -> Value {
+    /// The report. `watched`: a watch's report on a push the server already took; a push
+    /// whose own report never reached it is sent again as the fresh push it was.
+    fn body(&self, watched: bool) -> Value {
         json!({"path": self.path, "branch": self.branch, "head": self.head,
-               "unpushed": !self.clean, "watched": true})
+               "unpushed": !self.clean, "watched": watched})
     }
 
     fn parse(line: &str) -> Option<Self> {
@@ -1159,6 +1161,8 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             if let Some(body) = read
                 && let Some(mut w) = Watched::of(&body, false)
                 && pushed.sends_branch(&w.branch)
+                && (!pushed.args.is_empty()
+                    || push::default_remote(&pushed.dir, &w.branch).await == "origin")
             {
                 // Keyed by worktree and branch: a watch on another branch of this worktree stays
                 // for the loop below, which reports it no longer whole. Saved as unsent first,
@@ -1199,7 +1203,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             .and_then(|b| Watched::of(&b, false))
             .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
         if e.clean && unchanged {
-            if !e.sent && send(e.body()).await {
+            if !e.sent && send(e.body(false)).await {
                 watched[i].sent = true;
                 save_watched(&marker, &watched);
             }
@@ -1213,7 +1217,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             sent: false,
             ..e
         };
-        if send(gone.body()).await {
+        if send(gone.body(e.sent)).await {
             watched.remove(i);
         } else {
             watched[i] = gone;

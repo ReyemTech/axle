@@ -21,7 +21,7 @@ pub struct Push {
 
 impl Push {
     /// Whether this push sent the checked-out `branch` to `origin` and nothing else: no
-    /// arguments, `origin`, or `origin` with refspecs that each name that branch (`HEAD`,
+    /// arguments (the caller checks `default_remote`), `origin`, or `origin` with refspecs that each name that branch (`HEAD`,
     /// `<branch>`, `HEAD:<branch>`, `<branch>:<branch>`, a leading `+` and `refs/heads/`
     /// allowed). Anything else is not reported: the head read would be another ref's.
     pub fn sends_branch(&self, branch: &str) -> bool {
@@ -206,6 +206,24 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The remote a `git push` without arguments sends `branch` to: its `pushRemote`, else
+/// `remote.pushDefault`, else its upstream's remote, else `origin`.
+pub async fn default_remote(dir: &Path, branch: &str) -> String {
+    for key in [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+        format!("branch.{branch}.remote"),
+    ] {
+        if let Some(r) = git(dir, &["config", "--get", &key])
+            .await
+            .filter(|r| !r.is_empty())
+        {
+            return r;
+        }
+    }
+    "origin".to_string()
 }
 
 /// The `POST /v1/push` body (without the session) for the workspace at `dir`, or `None`
