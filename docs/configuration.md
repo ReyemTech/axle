@@ -160,7 +160,8 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | Key | Scope | Values | Default | What it does |
 |---|---|---|---|---|
 | `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges (or enqueues, where the base branch has a merge queue) with the merge credential, never as an admin. |
-| `delivery.auto_merge_tiers` | per project | JSON `{"high": [globs], "low": [globs], "default": "high" \| "low"}` | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
+| `delivery.auto_merge_tiers` | per project | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" \| "low"}` (`presets` optional) | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
+| `delivery.auto_merge_presets` | your defaults only | JSON `{"<name>": {"description": text, "high": [globs], "low": [globs], "default": "high" \| "low"}}` | `{}` | Your own presets, which risk tiers name as `custom:<name>`. At most 50. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
 
@@ -179,6 +180,40 @@ default:
  "low": [],
  "default": "high"}
 ```
+
+**Presets.** Risk tiers can name presets instead of spelling every glob out:
+`{"presets": ["laravel", "react", "helm"], "high": [], "low": [], "default": "high"}`. Each
+preset is a layer, and the value's own `high`, `low` and `default` are the last one. The
+layers merge when the engine reads them: every layer's `high` globs and `low` globs count (a
+high glob still beats a low one), and the default is `high` if any layer's default is. A
+project's own lines can only add to a preset; to loosen one, make your own copy. A name that
+does not exist (a deleted custom preset, a typo) makes **every** path high risk, and the
+auto-merge decision says which name. A value names at most 20 presets. An Axle release older than presets
+refuses a value that names them and uses your defaults' tiers instead, so pause auto-merge
+(`delivery.auto_merge_paused`) before rolling back past it.
+
+The built-in presets ship with Axle (`src/delivery/engine/tier_presets/*.toml`); each is high
+by default, so only what it lists as low can be merged:
+
+| Name | For | Low risk |
+|---|---|---|
+| `rust` | a Rust crate or workspace | Markdown, images under `docs/`, tests, benches, examples |
+| `node` | a Node.js or TypeScript package | Markdown, images under `docs/`, test files and directories |
+| `react` | a React front end | Markdown, images, tests, stories, translation data (JSON, YAML, PO) |
+| `nextjs` | a Next.js app | Markdown, images under `docs/` and `public/`, tests, stories, translation data (JSON, YAML, PO) |
+| `laravel` | a Laravel app | Markdown, images under `docs/`, tests, JSON translations |
+| `helm` | Kubernetes manifests and Helm charts (every YAML file is high) | Markdown, images under `docs/` |
+| `terraform` | Terraform or OpenTofu | Markdown, images under `docs/` |
+| `docs` | a documentation site | Markdown, reStructuredText, images (not MDX, which runs code, nor the site's code, hooks or templates) |
+
+Each also lists high-risk globs (manifests, lockfiles, migrations, auth, env files, CI,
+deployment), which win over any layer's low globs. A release that changes a built-in preset
+changes every project that names it; the changelog says so.
+
+Your own presets live in `delivery.auto_merge_presets` (your defaults only) and are named
+`custom:<name>` in risk tiers. A name is lowercase letters, digits, `-` and `_` (up to 40
+characters); a description is one line of up to 300 characters; the lists follow the same
+glob rules as risk tiers.
 
 ### GitHub budget share
 

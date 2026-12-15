@@ -1,0 +1,34 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Next.js"
+description = "A Next.js app: its config, middleware, API routes, manifests, lockfiles, auth, env files and CI are high risk; docs, tests, stories, translations and images are low."
+default = "high"
+high = [
+    "**/next.config.*",
+    "**/middleware.{js,ts}",
+    "**/api/**",
+    "**/package.json",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/vercel.json",
+    "**/auth/**",
+    "**/*secret*",
+    "**/.env*",
+    ".github/**",
+    "**/Dockerfile*",
+]
+low = [
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
+    "**/*.md",
+    "**/__tests__/**",
+    "**/*.{test,spec}.{js,jsx,ts,tsx}",
+    "**/*.stories.{js,jsx,ts,tsx,mdx}",
+    "**/locales/**/*.{json,yaml,yml,po}",
+    "public/**/*.{png,jpg,jpeg,gif,webp,ico}",
+]
+
+[[detect]]
+file = "next.config.{js,mjs,ts}"

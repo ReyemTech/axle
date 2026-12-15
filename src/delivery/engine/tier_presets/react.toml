@@ -1,0 +1,35 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "React"
+description = "A React front end: manifests, lockfiles, build config, auth, env files and CI are high risk; docs, tests, stories, translations and images are low."
+default = "high"
+high = [
+    "**/package.json",
+    "**/package-lock.json",
+    "**/yarn.lock",
+    "**/pnpm-lock.yaml",
+    "**/bun.lock",
+    "**/bun.lockb",
+    "**/.npmrc",
+    "**/vite.config.*",
+    "**/webpack.config.*",
+    "**/auth/**",
+    "**/*secret*",
+    "**/.env*",
+    ".github/**",
+    "**/Dockerfile*",
+]
+low = [
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
+    "**/*.md",
+    "**/__tests__/**",
+    "**/*.{test,spec}.{js,jsx,ts,tsx}",
+    "**/*.stories.{js,jsx,ts,tsx,mdx}",
+    "**/locales/**/*.{json,yaml,yml,po}",
+    "**/i18n/**/*.{json,yaml,yml,po}",
+    "**/*.{png,jpg,jpeg,gif,webp,ico}",
+]
+
+[[detect]]
+file = "package.json"
+contains = "\"react\""

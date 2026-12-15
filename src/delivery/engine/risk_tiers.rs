@@ -67,6 +67,8 @@ pub struct RiskTiers {
     high: Vec<TierGlob>,
     low: Vec<TierGlob>,
     default: Tier,
+    /// Why every path is high risk regardless of the globs (a preset that does not exist).
+    broken: Option<String>,
 }
 
 impl RiskTiers {
@@ -78,6 +80,7 @@ impl RiskTiers {
             high: compile(high),
             low: compile(low),
             default,
+            broken: None,
         }
     }
 
@@ -109,6 +112,14 @@ impl RiskTiers {
 
     fn all_high() -> Self {
         Self::new::<&str>(&[], &[], Tier::High)
+    }
+
+    /// Tiers that make every pull request high risk, for `why`.
+    pub fn all_high_because(why: String) -> Self {
+        Self {
+            broken: Some(why),
+            ..Self::all_high()
+        }
     }
 
     /// The tier of one path and the glob that decided it (`None`: the default).
@@ -156,7 +167,9 @@ pub fn classify(tiers: &RiskTiers, files: &[ChangedFile], files_complete: bool) 
             });
         }
     }
-    let reason = if !files_complete {
+    let reason = if let Some(why) = &tiers.broken {
+        Some(why.clone())
+    } else if !files_complete {
         Some("the changed-file list is incomplete, so unlisted files could be high risk".into())
     } else if files.is_empty() {
         Some("no changed files are listed".into())

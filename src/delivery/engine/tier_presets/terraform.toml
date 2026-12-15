@@ -1,0 +1,20 @@
+# Built-in auto-merge preset. A wrong low glob means an unsafe auto-merge: change one only
+# with its golden test (src/delivery/engine/tier_presets.rs) and a changelog line.
+name = "Terraform"
+description = "Terraform or OpenTofu infrastructure: everything is high risk except docs."
+default = "high"
+high = [
+    "**/*.tf",
+    "**/*.tfvars",
+    "**/*.tf.json",
+    "**/*.hcl",
+    "**/.terraform.lock.hcl",
+    ".github/**",
+]
+low = [
+    "docs/**/*.{png,jpg,jpeg,gif,webp}",
+    "**/*.md",
+]
+
+[[detect]]
+file = "**/*.tf"
