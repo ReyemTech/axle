@@ -2,7 +2,7 @@
 //! `delivery_merges` fact when it merged into its repo's default branch (see
 //! `store::delivery_merges` and `delivery::followups`).
 
-use super::model::{CrState, PrSnapshot};
+use super::model::{CrState, PrSnapshot, SnapField};
 use super::project::{files_of, row_repo};
 use crate::delivery::followups::{is_release_branch, revert_marks};
 use crate::store::{DeliveryMergeWrite, Store, StoreResult};
@@ -18,7 +18,12 @@ fn default_branch(snap: &PrSnapshot) -> Option<&str> {
 
 /// Records `snap` when it is a merge into its repo's default branch; anything else is left
 /// alone. The forge does not say who merged yet, so the merger comes from Axle's records.
+/// A snapshot whose files are stale (a webhook patch after a push) waits for the full read
+/// that lists them.
 pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
+    if snap.stale.contains(SnapField::Files) {
+        return Ok(false);
+    }
     let c = &snap.change;
     let Some(merged_at) = c.merged_at else {
         return Ok(false);

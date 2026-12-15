@@ -1453,3 +1453,41 @@ async fn health_shows_origins_and_the_budget_split() {
         chips_have_words(&page);
     }
 }
+
+#[tokio::test]
+async fn health_shows_webhook_patch_drift_by_field_and_event() {
+    let app = app().await;
+    let day = axle::store::webhook_day(NOW);
+    app.state
+        .store
+        .record_patch_drift(&[
+            axle::store::PatchDriftWrite {
+                day,
+                field: "state",
+                event: "pull_request",
+                patched: 3,
+                confirmed: 2,
+                corrected: 1,
+            },
+            // Older than the 7 days shown.
+            axle::store::PatchDriftWrite {
+                day: day - time::Duration::days(8),
+                field: "head",
+                event: "pull_request",
+                patched: 9,
+                confirmed: 0,
+                corrected: 0,
+            },
+        ])
+        .await
+        .unwrap();
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let sel = "section[aria-labelledby='engine-patch-drift'] tbody";
+    assert_eq!(select_texts(&page, &format!("{sel} th[scope='row']")), ["state"]);
+    assert_eq!(
+        select_texts(&page, &format!("{sel} td.num")),
+        ["3", "2", "1"]
+    );
+}

@@ -26,7 +26,7 @@ use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{DeliveryStage, DeploySource, PrState, ReleaseSource};
 use crate::store::{
-    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, SnapshotWrite, Store, StoreError,
+    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, Store, StoreError,
     StoredSnapshot, WorkEnd,
 };
 
@@ -437,8 +437,54 @@ impl Observer {
         }
     }
 
+    /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
+    /// replaced under its revision (a compare-and-swap) after `patch::rebase`: webhook
+    /// patches received after the read started are applied again on top of it, and the
+    /// ones before it are judged for the drift counters. With no stored row (or after
+    /// `patch::CAS_TRIES` lost swaps) it is the plain `taken_at`-guarded upsert.
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
         let key = snap.key();
+        for _ in 0..super::patch::CAS_TRIES {
+            let Some(row) = self
+                .store
+                .pr_snapshot(&key)
+                .await
+                .map_err(ItemError::Store)?
+            else {
+                break;
+            };
+            if row.taken_at > snap.taken_at {
+                return Ok(false);
+            }
+            let mut out = snap.clone();
+            let judged = match PrSnapshot::from_stored(&row) {
+                Ok(old) => super::patch::rebase(&mut out, &old),
+                Err(_) => Vec::new(),
+            };
+            let value = self.stored_value(&out).await?;
+            if self
+                .store
+                .replace_pr_snapshot(
+                    &super::patch::snapshot_write(&out, &key, &value),
+                    row.revision,
+                )
+                .await
+                .map_err(ItemError::Store)?
+            {
+                super::patch::record_judged(&*self.store, &judged, self.clock.now()).await;
+                return Ok(true);
+            }
+        }
+        let value = self.stored_value(snap).await?;
+        self.store
+            .upsert_pr_snapshot(&super::patch::snapshot_write(snap, &key, &value))
+            .await
+            .map_err(ItemError::Store)
+    }
+
+    /// The JSON `snap` is stored as, with where its data came from; records its merge
+    /// first (`merges::record`).
+    async fn stored_value(&self, snap: &PrSnapshot) -> Result<serde_json::Value, ItemError> {
         let mut value =
             serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
         // Where its data came from, for the decisions made from it.
@@ -450,22 +496,7 @@ impl Observer {
         super::merges::record(&*self.store, snap)
             .await
             .map_err(ItemError::Store)?;
-        self.store
-            .upsert_pr_snapshot(&SnapshotWrite {
-                key: &key,
-                head_sha: &snap.change.head_sha,
-                base_sha: &snap.change.base_sha,
-                state: snap.change.state.as_str(),
-                draft: snap.change.draft,
-                ci: snap.checks.rollup.as_str(),
-                merge_state: snap.change.merge_state.as_str(),
-                patch_hash: snap.change.patch_hash.as_deref(),
-                snapshot: &value,
-                credential: &snap.observed_with,
-                taken_at: snap.taken_at,
-            })
-            .await
-            .map_err(ItemError::Store)
+        Ok(value)
     }
 
     /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight (or

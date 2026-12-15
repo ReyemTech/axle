@@ -7,7 +7,10 @@
 //!   the browser after an App is installed; binds the installation to a scope.
 //!
 //! Only `github` is implemented; other forges answer `404`. Nothing here decides anything:
-//! a delivery only enqueues work (and refreshes installations).
+//! a delivery patches stored snapshots with what its payload states (`engine::patch`),
+//! enqueues work for the rest (and refreshes installations).
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -26,7 +29,10 @@ use crate::delivery::engine::github::webhook::{
     DELIVERY_HEADER, EVENT_HEADER, SIGNATURE_HEADER, parse, verify_signature,
 };
 use crate::delivery::engine::hints::enqueue_hints;
-use crate::delivery::engine::webhook::{WebhookDelivery, WebhookKind};
+use crate::delivery::engine::patch::{WebhookPatch, apply_facts};
+use crate::delivery::engine::project::Projector;
+use crate::delivery::engine::review::Codex;
+use crate::delivery::engine::webhook::{WebhookDelivery, WebhookHint, WebhookKind};
 use crate::delivery::github::resolver::{Binding, FORGE};
 use crate::delivery::links::RepoRef;
 use crate::domain::{ProjectId, ScopeId};
@@ -345,8 +351,29 @@ async fn apply_in_scope(
                     Some(id) => format!("{} delivery {id}", delivery.event),
                     None => delivery.event.clone(),
                 };
-                let r = enqueue_hints(&*t.store, repo, hints, Some(&detail), now).await?;
-                if !r.tracked {
+                // What the payload states is patched onto the stored snapshots first; a PR
+                // it settles needs no read, so its hint is dropped.
+                let projector = Projector::new(t.delivery.clone(), Arc::new(Codex))
+                    .with_events(t.bus.clone());
+                let patched = apply_facts(
+                    &*t.store,
+                    Some(&projector),
+                    &WebhookPatch {
+                        repo,
+                        event: &delivery.event,
+                        delivery: delivery_id,
+                        received_at: now,
+                    },
+                    &delivery.facts,
+                )
+                .await?;
+                let hints: Vec<WebhookHint> = hints
+                    .iter()
+                    .filter(|h| !matches!(h, WebhookHint::Pr(n) if patched.settled.contains(n)))
+                    .cloned()
+                    .collect();
+                let r = enqueue_hints(&*t.store, repo, &hints, Some(&detail), now).await?;
+                if !r.tracked && patched.patched == 0 {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }
                 t.bus

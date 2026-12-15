@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use super::forge::{Forge, ObserveError, RecentChange};
 use super::handle::EngineHandle;
-use super::model::{CheckRollup, CheckState, CrState, ForgeRepo, MergeState, PrSnapshot, Verdict};
+use super::model::{
+    CheckRollup, CheckState, CrState, FieldSet, ForgeRepo, MergeState, PrSnapshot, SnapField,
+    Verdict,
+};
 use super::restack;
 use super::review::ReviewService;
 use crate::delivery::github::findings::{finding_title, severity_badge};
@@ -27,6 +30,9 @@ use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
 
 /// The health scope of the read credential (project scopes are project ids).
 pub const TOKEN_SCOPE: &str = "token";
+
+/// Fields a restack or retarget reads: while one is stale, both wait for a full read.
+const MOVE_FIELDS: FieldSet = FieldSet::of(&[SnapField::Head, SnapField::Base, SnapField::Commits]);
 
 /// The longest check name kept in a failing list.
 const CHECK_NAME_MAX: usize = 100;
@@ -698,10 +704,19 @@ impl Projector {
                     && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
                         || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
             });
-            if moved && !self.restack(snap, &rows).await? {
-                return Ok(None);
+            // A webhook patch moved the head or base with the commits unknown: the restack,
+            // retarget and their compare wait for the full read, and the row keeps its old
+            // head and base until then, so that read still sees the move.
+            if !snap.stale.intersection(MOVE_FIELDS).is_empty() {
+                if moved {
+                    return Ok(None);
+                }
+            } else {
+                if moved && !self.restack(snap, &rows).await? {
+                    return Ok(None);
+                }
+                self.noticed_retarget(snap, &rows).await?;
             }
-            self.noticed_retarget(snap, &rows).await?;
         }
         let Some(task) = self.delivery.apply_change(&row).await? else {
             return Ok(None);
@@ -713,13 +728,17 @@ impl Projector {
             return Ok(Some(task));
         };
         let head = row.head_sha.as_str();
-        let (state, failing) = ci_of(snap);
-        self.delivery
-            .record_ci(&task, &pr, head, state, failing)
-            .await?;
+        // A field a webhook patch left stale is not written: the full read writes it.
+        let fresh = |f: SnapField| !snap.stale.contains(f);
+        if fresh(SnapField::Checks) {
+            let (state, failing) = ci_of(snap);
+            self.delivery
+                .record_ci(&task, &pr, head, state, failing)
+                .await?;
+        }
         // The merge-queue entry the board and task page show ("Queued #N"). A snapshot
         // that did not read the queue (GitHub refused the fields) leaves the row as it is.
-        if snap.merge_queue.is_some() {
+        if snap.merge_queue.is_some() && fresh(SnapField::Queue) {
             let queue = snap.queued().map(|e| crate::domain::PrQueue {
                 state: e.state.as_str().to_string(),
                 position: e.position,
@@ -737,7 +756,7 @@ impl Projector {
             Some((at, listed)) => at != head || (snap.change.files_listed && !listed),
             None => true,
         };
-        if new_head || stale {
+        if (new_head || stale) && fresh(SnapField::Files) {
             let (names, truncated) = files_of(snap);
             self.delivery
                 .apply_pr_files(
@@ -760,9 +779,11 @@ impl Projector {
             &crate::delivery::github::findings::ReviewerConfig::from_settings(&settings),
         );
         let reviewer: &dyn ReviewService = configured.as_deref().unwrap_or(&*self.reviewer);
-        self.delivery
-            .record_reviews(&task, &pr, review_facts(snap, reviewer))
-            .await?;
+        if fresh(SnapField::Reviews) {
+            self.delivery
+                .record_reviews(&task, &pr, review_facts(snap, reviewer))
+                .await?;
+        }
         Ok(Some(task))
     }
 

@@ -44,7 +44,7 @@ use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
-    InFlight, PrKey, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
+    InFlight, PrKey, ReadPath, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
     StoreResult,
 };
 
@@ -1734,6 +1734,14 @@ impl RulePass {
                 return Ok(());
             }
         };
+        // A webhook patched the snapshot after its full read (a read that kept a later
+        // patch): the decisions say so with the patch path.
+        let source = source.map(|mut s| {
+            if auto_merge::patched_since_read(&snap) && !s.reads.contains(&ReadPath::Patch) {
+                s.reads.push(ReadPath::Patch);
+            }
+            s
+        });
         let now = self.clock.now();
         let needs = self
             .registry

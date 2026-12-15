@@ -574,10 +574,13 @@ commands say so.
 ### Webhooks
 
 GitHub can tell Axle when something changes instead of waiting for the next read. Webhooks
-feed the delivery engine. A webhook never decides anything; it only queues the PRs to read
+feed the delivery engine. A webhook never decides anything; it queues the PRs to read
 again, ahead of the reconcile's reads and on a part of the budget share the reconcile
 cannot use ([rate budget](engine.md#guarantees)). Each read it queues records the event and
-delivery id it came from, shown on the Engine page's Activity and Health tabs.
+delivery id it came from, shown on the Engine page's Activity and Health tabs. A
+`pull_request` delivery that states a PR's new state, draft flag, head or base also patches
+Axle's stored copy of that PR directly, and the PR is not read again when the payload said
+all of it, for example a merge or a close ([webhook patches](engine.md#guarantees)).
 
 **Endpoint:** `POST <AXL_PUBLIC_URL>/v1/forge/github/webhook`, content type
 `application/json`. No token: each delivery is checked against its
@@ -601,7 +604,8 @@ What each event does:
 
 | Event | Reads again |
 |---|---|
-| `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a PR | that PR |
+| `pull_request` closed (merged or not), reopened, synchronize, ready for review, converted to draft, edited base, enqueued, dequeued | patches that PR's stored state, draft flag, head, base or queue entry; reads it only when it has no stored copy or the payload leaves a field unknown (a new head's checks, a queue position or removal reason) |
+| any other `pull_request` action, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a PR | that PR |
 | `check_suite`, `check_run`, `status` | the PRs whose head is that commit (and those GitHub lists) |
 | `push` to a branch | the open PRs from or into that branch (stacks), and the PRs at the new head |
 | `push` of a tag, `create` of a tag, `release`, `deployment_status` | the repository (releases and deployments) |

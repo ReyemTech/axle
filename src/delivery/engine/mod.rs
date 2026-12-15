@@ -19,6 +19,7 @@ pub mod merges;
 pub mod model;
 pub mod observe;
 pub mod owners;
+pub mod patch;
 pub mod perform;
 pub mod project;
 pub mod queue;

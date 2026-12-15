@@ -475,8 +475,8 @@ their own `delivery.engine_rules` are listed under it with their value.
 It has two tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then the Work queue,
-  Repos, Failures, Observes by origin, Queue removals, Budget, and (when applicable) **Stage
-  rules not used** sections.
+  Repos, Failures, Observes by origin, Queue removals, Webhook patches, Budget, and (when
+  applicable) **Stage rules not used** sections.
   - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
     this process`; or `running · acts for every applicable delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
@@ -508,6 +508,10 @@ It has two tabs:
   - **Queue removals**: distinct dequeue-note actions first recorded in the last 24 hours,
     grouped by the structured GitHub removal reason. This is the Engine action ledger count,
     not a count of every removal GitHub reports.
+  - **Webhook patches**: over the last 7 days, per snapshot field (state, draft, head, base,
+    queue) and webhook event, how many times a payload patched it without a read
+    (**Patched**), and how many later full reads found the same value (**Confirmed**) or a
+    different one (**Corrected**) ([webhook patches](engine.md#guarantees)).
   - **Budget** (only while the engine runs on this server): per credential (never the token:
     a GitHub App installation by its account, such as **ReyemTech** with "App installation 7"
     beside it, or "App installation 7" alone when Axle has no account for it; click or tap it
@@ -549,11 +553,12 @@ It has two tabs:
   installation whose account Axle knows, **App installation 7** for one it does not,
   **PAT merge** for a stored token; click or tap it for the full key; `none`
   without a write credential), the source of the snapshot it decided on (its origin, a
-  webhook's event and delivery id, and the read paths, as text chips; **not recorded** on
-  older rows) and how many runs reached the same decision. Filter by
+  webhook's event and delivery id, and the read paths, as text chips: **graphql**, **rest**,
+  or **webhook patch** when a webhook payload patched the snapshot without a read; **not
+  recorded** on older rows) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token) and source (an origin, or a read path:
-  `?source=webhook|rule|manual|reconcile|graphql|rest`).
+  `?source=webhook|rule|manual|reconcile|graphql|rest|patch`).
 
   Released and Deployed stage rules run only when that stage is configured for the project.
   If a stage is absent, its rule has no Activity decision; **Stage rules not used** on Health

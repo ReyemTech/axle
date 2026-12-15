@@ -50,7 +50,7 @@
     read path as quiet text chips, the origin's detail (a webhook's event and delivery id)
     beside them; rows from before sources were recorded say so. -#}
 {% macro source(s) -%}
-{% if let Some(s) = s %}<span class="engine-source"><span class="chip quiet" data-chip="source" title="Why it ran">{{ s.origin }}</span>{% if let Some(d) = s.detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}{% for r in s.reads %} <span class="chip quiet" data-chip="read-path" title="Read through">{{ r }}</span>{% endfor %}</span>{% else %}<span class="muted">not recorded</span>{% endif %}
+{% if let Some(s) = s %}<span class="engine-source"><span class="chip quiet" data-chip="source" title="Why it ran">{{ s.origin }}</span>{% if let Some(d) = s.detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}{% for r in s.reads %} <span class="chip quiet" data-chip="read-path" title="Read through">{{ r.label() }}</span>{% endfor %}</span>{% else %}<span class="muted">not recorded</span>{% endif %}
 {%- endmacro %}
 
 {#- A task's short id (`axl-` and eight hex digits), mono and muted. -#}

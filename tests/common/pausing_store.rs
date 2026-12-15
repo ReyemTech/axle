@@ -2526,6 +2526,21 @@ impl Store for PausingStore {
         self.inner.replace_pr_snapshot(s, expected_revision).await
     }
 
+    async fn record_patch_drift(&self, rows: &[axle::store::PatchDriftWrite<'_>]) -> StoreResult<()> {
+        self.before("record_patch_drift").await;
+        self.inner.record_patch_drift(rows).await
+    }
+
+    async fn patch_drift(&self, since: time::Date) -> StoreResult<Vec<axle::store::PatchDriftRow>> {
+        self.before("patch_drift").await;
+        self.inner.patch_drift(since).await
+    }
+
+    async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64> {
+        self.before("prune_patch_drift").await;
+        self.inner.prune_patch_drift(before).await
+    }
+
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
         self.before("pr_snapshot").await;
         self.inner.pr_snapshot(key).await

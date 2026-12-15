@@ -40,6 +40,7 @@ mod metrics;
 mod needs_you;
 mod notices;
 mod options;
+mod patch_drift;
 mod process_metrics;
 mod projects;
 mod reservations;
@@ -78,6 +79,7 @@ pub use metrics::*;
 pub use needs_you::*;
 pub use notices::*;
 pub use options::*;
+pub use patch_drift::*;
 pub use process_metrics::*;
 pub use projects::*;
 pub use reservations::*;
@@ -2155,6 +2157,14 @@ pub trait Store: Send + Sync {
         s: &SnapshotWrite<'_>,
         expected_revision: i64,
     ) -> StoreResult<bool>;
+    // ---- patch drift (see `store::patch_drift`) ----
+
+    /// Adds each write's counts to its (day, field, event) row, creating it at zero first.
+    async fn record_patch_drift(&self, rows: &[PatchDriftWrite<'_>]) -> StoreResult<()>;
+    /// The rows of `since` and later, by day, field and event.
+    async fn patch_drift(&self, since: time::Date) -> StoreResult<Vec<PatchDriftRow>>;
+    /// Deletes the rows of days before `before`; how many.
+    async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64>;
     /// The stored snapshot of `key`, if any.
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>>;
     /// Every stored snapshot of one repo, by number.
