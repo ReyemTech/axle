@@ -444,74 +444,23 @@ impl Observer {
     /// only while there still is none. After `patch::CAS_TRIES` lost writes the item fails
     /// as transient and is retried, so a patch is never written over.
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
-        let key = snap.key();
-        for _ in 0..super::patch::CAS_TRIES {
-            let Some(row) = self
-                .store
-                .pr_snapshot(&key)
-                .await
-                .map_err(ItemError::Store)?
-            else {
-                let value = self.stored_value(snap)?;
-                if self
-                    .store
-                    .insert_pr_snapshot(&super::patch::snapshot_write(snap, &key, &value))
-                    .await
-                    .map_err(ItemError::Store)?
-                {
-                    self.record_merge(snap).await?;
-                    return Ok(true);
-                }
-                continue;
-            };
-            if row.taken_at > snap.taken_at {
-                return Ok(false);
-            }
-            let mut out = snap.clone();
-            let judged = match PrSnapshot::from_stored(&row) {
-                Ok(old) => super::patch::rebase(&mut out, &old),
-                Err(_) => Vec::new(),
-            };
-            let value = self.stored_value(&out)?;
-            if self
-                .store
-                .replace_pr_snapshot(
-                    &super::patch::snapshot_write(&out, &key, &value),
-                    row.revision,
-                )
-                .await
-                .map_err(ItemError::Store)?
-            {
-                self.record_merge(&out).await?;
-                super::patch::record_judged(&*self.store, &judged, self.clock.now()).await;
-                return Ok(true);
-            }
+        use super::patch::ReadStored;
+        match super::patch::store_read(
+            &*self.store,
+            snap,
+            super::source::current().as_ref(),
+            self.clock.now(),
+        )
+        .await
+        .map_err(ItemError::Store)?
+        {
+            ReadStored::Stored => Ok(true),
+            ReadStored::Older => Ok(false),
+            ReadStored::Contended => Err(ItemError::Observe(ObserveError::Transient(format!(
+                "PR #{}'s snapshot kept changing while it was written",
+                snap.change.number
+            )))),
         }
-        Err(ItemError::Observe(ObserveError::Transient(format!(
-            "PR #{}'s snapshot kept changing while it was written",
-            snap.change.number
-        ))))
-    }
-
-    /// Records `snap`'s merge once it is stored (`merges::record`): every merged PR seen,
-    /// tracked or not. A failure fails the item, and its retry writes the same snapshot
-    /// again and records it.
-    async fn record_merge(&self, snap: &PrSnapshot) -> Result<(), ItemError> {
-        super::merges::record(&*self.store, snap)
-            .await
-            .map(|_| ())
-            .map_err(ItemError::Store)
-    }
-
-    /// The JSON `snap` is stored as, with where its data came from.
-    fn stored_value(&self, snap: &PrSnapshot) -> Result<serde_json::Value, ItemError> {
-        let mut value =
-            serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
-        // Where its data came from, for the decisions made from it.
-        if let (Some(src), Some(o)) = (super::source::current(), value.as_object_mut()) {
-            o.insert("source".into(), src.to_json());
-        }
-        Ok(value)
     }
 
     /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight (or

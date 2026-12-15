@@ -898,8 +898,7 @@ impl PrSnapshot {
                 .map_or(p.received_at, |t| t.max(p.received_at)),
         );
         self.patches.push(p);
-        let over = self.patches.len().saturating_sub(PATCH_HISTORY_MAX);
-        self.patches.drain(..over);
+        trim_patches(&mut self.patches);
     }
 
     /// The landing view that describes this snapshot (`LandingView::describes`).
@@ -1160,6 +1159,19 @@ mod fresh_serde {
             );
         }
         Ok(out)
+    }
+}
+
+/// Keeps `patches` at most `PATCH_HISTORY_MAX` long: the oldest order-only entries (no field
+/// written or marked stale) go first, so a field change a read in flight must re-apply is
+/// not pushed out by later repeats; then the oldest.
+pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
+    while patches.len() > PATCH_HISTORY_MAX {
+        let i = patches
+            .iter()
+            .position(|p| p.fields.is_empty() && p.staled.is_empty())
+            .unwrap_or(0);
+        patches.remove(i);
     }
 }
 

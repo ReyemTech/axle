@@ -169,11 +169,7 @@ pub fn apply(
                 fields: FieldSet::EMPTY,
                 staled: FieldSet::EMPTY,
             });
-            let over = s
-                .patches
-                .len()
-                .saturating_sub(super::model::PATCH_HISTORY_MAX);
-            s.patches.drain(..over);
+            super::model::trim_patches(&mut s.patches);
             return PatchOutcome::Applied { written, staled };
         }
         return PatchOutcome::Ignored("already in the snapshot");
@@ -403,6 +399,69 @@ pub(crate) fn snapshot_write<'a>(
         credential: &snap.observed_with,
         taken_at: snap.taken_at,
     }
+}
+
+/// What `store_read` did with a full read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStored {
+    /// Written (inserted, or rebased onto the stored row under its revision).
+    Stored,
+    /// The stored row was taken later: nothing written.
+    Older,
+    /// Every attempt lost to a concurrent write (`CAS_TRIES`): nothing written, so no patch
+    /// was written over; the caller retries later.
+    Contended,
+}
+
+/// Stores `snap`, a full read whose data came from `source`: inserted while no row exists,
+/// else rebased onto the stored row (`rebase`) and written under its revision, so a webhook
+/// patch received during the read is kept. Its merge is recorded once it is stored
+/// (`merges::record`), and the patches it judged are counted at `now`.
+pub async fn store_read(
+    store: &dyn Store,
+    snap: &PrSnapshot,
+    source: Option<&Source>,
+    now: OffsetDateTime,
+) -> StoreResult<ReadStored> {
+    let key = snap.key();
+    let value_of = |s: &PrSnapshot| {
+        let mut v = s.to_json();
+        if let (Some(src), Some(o)) = (source, v.as_object_mut()) {
+            o.insert("source".into(), src.to_json());
+        }
+        v
+    };
+    for _ in 0..CAS_TRIES {
+        let Some(row) = store.pr_snapshot(&key).await? else {
+            let value = value_of(snap);
+            if store
+                .insert_pr_snapshot(&snapshot_write(snap, &key, &value))
+                .await?
+            {
+                merges::record(store, snap).await?;
+                return Ok(ReadStored::Stored);
+            }
+            continue;
+        };
+        if row.taken_at > snap.taken_at {
+            return Ok(ReadStored::Older);
+        }
+        let mut out = snap.clone();
+        let judged = match PrSnapshot::from_stored(&row) {
+            Ok(old) => rebase(&mut out, &old),
+            Err(_) => Vec::new(),
+        };
+        let value = value_of(&out);
+        if store
+            .replace_pr_snapshot(&snapshot_write(&out, &key, &value), row.revision)
+            .await?
+        {
+            merges::record(store, &out).await?;
+            record_judged(store, &judged, now).await;
+            return Ok(ReadStored::Stored);
+        }
+    }
+    Ok(ReadStored::Contended)
 }
 
 /// Records `judged` (from a read at `now`) in the drift counters; a failure is logged.
@@ -699,6 +758,21 @@ mod tests {
             go(&mut s, &other),
             PatchOutcome::Ignored("another change request")
         );
+    }
+
+    #[test]
+    fn repeats_never_push_out_a_field_change() {
+        let mut s = snap();
+        let mut f = fact(T + time::Duration::minutes(1));
+        f.draft = true;
+        go(&mut s, &f);
+        for i in 2..40 {
+            let mut r = fact(T + time::Duration::minutes(i));
+            r.draft = true;
+            go(&mut s, &r);
+        }
+        assert_eq!(s.patches.len(), super::super::model::PATCH_HISTORY_MAX);
+        assert_eq!(s.patches[0].fields, FieldSet::of(&[SnapField::Draft]));
     }
 
     #[test]
