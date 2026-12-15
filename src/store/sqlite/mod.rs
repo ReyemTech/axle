@@ -2084,6 +2084,16 @@ impl Store for SqliteStore {
         SqliteStore::repo_pr_snapshots(self, forge, host, repo_path).await
     }
 
+    async fn open_snapshot_by_head(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+        branch: &str,
+    ) -> StoreResult<Option<super::StoredSnapshot>> {
+        SqliteStore::open_snapshot_by_head(self, forge, host, repo_path, branch).await
+    }
+
     async fn prune_engine_log(
         &self,
         before: OffsetDateTime,

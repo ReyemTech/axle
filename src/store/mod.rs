@@ -2048,6 +2048,16 @@ pub trait Store: Send + Sync {
         host: &str,
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
+    /// The stored snapshot of the open PR in one repo whose head (source) branch is
+    /// `branch`, linked to a task or not; the highest number when several are. What a
+    /// stacked PR whose base PR is linked to no task finds that base by.
+    async fn open_snapshot_by_head(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+        branch: &str,
+    ) -> StoreResult<Option<StoredSnapshot>>;
     /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, up to
     /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read
     /// every reconcile, so only gone or closed PRs age out), up to `batch`

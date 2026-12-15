@@ -2956,6 +2956,21 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn open_snapshot_by_head(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+        branch: &str,
+    ) -> StoreResult<Option<StoredSnapshot>> {
+        self.timed(
+            "open_snapshot_by_head",
+            self.inner
+                .open_snapshot_by_head(forge, host, repo_path, branch),
+        )
+        .await
+    }
+
     async fn prune_engine_log(
         &self,
         before: OffsetDateTime,

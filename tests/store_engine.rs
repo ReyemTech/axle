@@ -344,6 +344,90 @@ store_matrix!(
     }
 );
 
+/// A snapshot JSON whose change has head branch `source`.
+fn head_json(source: &str) -> serde_json::Value {
+    serde_json::json!({ "change": { "source_branch": source, "target_branch": "main" } })
+}
+
+store_matrix!(
+    open_snapshot_by_head_finds_the_open_pr_on_a_branch,
+    |store: Arc<dyn Store>| async move {
+        let (b, c, other) = (
+            head_json("feat/b"),
+            head_json("feat/c"),
+            head_json("feat/b"),
+        );
+        // #3 and #7 have head feat/b, #5 feat/c; #4 on feat/b is closed; #9 on feat/b is
+        // in another repo.
+        store
+            .upsert_pr_snapshot(&write(&key(3), "x", &b, T0))
+            .await
+            .unwrap();
+        store
+            .upsert_pr_snapshot(&write(&key(7), "x", &b, T0))
+            .await
+            .unwrap();
+        store
+            .upsert_pr_snapshot(&write(&key(5), "x", &c, T0))
+            .await
+            .unwrap();
+        let k4 = key(4);
+        let mut closed = write(&k4, "x", &b, T0);
+        closed.state = "closed";
+        store.upsert_pr_snapshot(&closed).await.unwrap();
+        let elsewhere = PrKey {
+            repo_path: "reyemtech/other".into(),
+            ..key(9)
+        };
+        store
+            .upsert_pr_snapshot(&write(&elsewhere, "x", &other, T0))
+            .await
+            .unwrap();
+
+        let by = |branch: &'static str, repo: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .open_snapshot_by_head("github", "github.com", repo, branch)
+                    .await
+                    .unwrap()
+                    .map(|s| s.key.number)
+            }
+        };
+        // Several open PRs on one head: the highest number.
+        assert_eq!(by("feat/b", "reyemtech/axle").await, Some(7));
+        assert_eq!(by("feat/c", "reyemtech/axle").await, Some(5));
+        assert_eq!(by("feat/b", "reyemtech/other").await, Some(9));
+        assert_eq!(by("feat/x", "reyemtech/axle").await, None);
+        // Another forge or host is another repo.
+        assert!(
+            store
+                .open_snapshot_by_head("gitlab", "github.com", "reyemtech/axle", "feat/b")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Once #7 and #3 merge, nothing open is left on feat/b in the repo.
+        for n in [7, 3] {
+            let k = key(n);
+            let mut merged = write(&k, "x", &b, T0 + Duration::minutes(1));
+            merged.state = "merged";
+            store.upsert_pr_snapshot(&merged).await.unwrap();
+        }
+        assert_eq!(by("feat/b", "reyemtech/axle").await, None);
+        // The row comes back whole.
+        let got = store
+            .open_snapshot_by_head("github", "github.com", "reyemtech/axle", "feat/c")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.key, key(5));
+        assert_eq!(got.snapshot, c);
+        assert_eq!(got.state, "open");
+    }
+);
+
 store_matrix!(
     prune_engine_log_by_age,
     |store: Arc<dyn Store>| async move {

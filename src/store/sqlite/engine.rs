@@ -364,6 +364,37 @@ impl SqliteStore {
         rows.iter().map(snapshot_from).collect()
     }
 
+    pub(super) async fn open_snapshot_by_head(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+        branch: &str,
+    ) -> StoreResult<Option<StoredSnapshot>> {
+        let in_scope = self.db.scope();
+        // The expression is the index's (`pr_snapshots_open_head`), word for word.
+        sqlx::query(concat!(
+            "SELECT ",
+            snapshot_cols!(),
+            " FROM pr_snapshots
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                AND json_extract(snapshot, '$.change.source_branch') = ?5
+                AND state = 'open'
+              ORDER BY number DESC
+              LIMIT 1"
+        ))
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .bind(branch)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(snapshot_from)
+        .transpose()
+    }
+
     pub(super) async fn prune_engine_log(
         &self,
         before: OffsetDateTime,
