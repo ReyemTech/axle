@@ -218,7 +218,8 @@ secret with 600,000 rounds of PBKDF2-HMAC-SHA256 (once per process), so a copy o
 database is no fast check of the secret. Setting a secret where there was none, changing
 it, or changing the mode or header signs everyone out for good: a server deletes the stored
 sessions its rules do not accept when it first serves the UI, so undoing the change does not
-bring them back.
+bring them back. Every server on one database must therefore use the same sign-in
+settings.
 
 ## GitHub token
 

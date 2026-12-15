@@ -183,19 +183,20 @@ async fn create_session(
 const REALM_KEY_ROUNDS: u32 = 600_000;
 
 /// The key [`session_realm`] signs with: PBKDF2-HMAC-SHA256 of the admin secret
-/// (`REALM_KEY_ROUNDS`, salted with this server's cookie name, which every replica shares).
-/// Derived once per secret per process; empty without a secret.
-fn realm_key(secret: Option<&str>, salt: &str) -> Vec<u8> {
+/// (`REALM_KEY_ROUNDS`, under a fixed salt, so every server on one database derives the same
+/// key from the same secret whatever its address or cookie name). Derived once per secret
+/// per process; empty without a secret.
+fn realm_key(secret: Option<&str>) -> Vec<u8> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    /// Derived keys by (secret, salt).
-    type Keys = Mutex<HashMap<(String, String), Vec<u8>>>;
+    /// Derived keys by secret.
+    type Keys = Mutex<HashMap<String, Vec<u8>>>;
     static KEYS: OnceLock<Keys> = OnceLock::new();
     let Some(secret) = secret else {
         return Vec::new();
     };
     let keys = KEYS.get_or_init(Default::default);
-    let id = (secret.to_string(), salt.to_string());
+    let id = secret.to_string();
     if let Some(key) = keys.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
         return key.clone();
     }
@@ -203,7 +204,7 @@ fn realm_key(secret: Option<&str>, salt: &str) -> Vec<u8> {
     ring::pbkdf2::derive(
         ring::pbkdf2::PBKDF2_HMAC_SHA256,
         std::num::NonZeroU32::new(REALM_KEY_ROUNDS).expect("non-zero"),
-        format!("axl-ui-realm\0{salt}").as_bytes(),
+        b"axl-ui-realm-key-v1",
         secret.as_bytes(),
         &mut key,
     );
@@ -223,11 +224,8 @@ fn realm_key(secret: Option<&str>, salt: &str) -> Vec<u8> {
 pub(crate) fn session_realm(state: &AppState, key: &str) -> String {
     use hmac::{Hmac, Mac};
     let auth = &state.config.ui_auth;
-    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&realm_key(
-        auth.secret(),
-        state.ui.cookie(),
-    ))
-    .expect("HMAC takes a key of any length");
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&realm_key(auth.secret()))
+        .expect("HMAC takes a key of any length");
     mac.update(b"axl-ui-realm\0");
     mac.update(auth.name().as_bytes());
     mac.update(b"\0");
@@ -242,7 +240,9 @@ pub(crate) fn session_realm(state: &AppState, key: &str) -> String {
 }
 
 /// Once per server (its first session read or start): deletes every stored session whose
-/// realm its sign-in rules do not give, so a session revoked by a change of the admin secret,
+/// realm its sign-in rules do not give (the realm depends only on the rules, not on the
+/// server's address or cookie name, so servers on one database with the same rules never
+/// delete each other's sessions; every server on one database must use the same rules), so a session revoked by a change of the admin secret,
 /// mode or trusted header stays revoked if the change is undone. A failure is logged and
 /// retried on the next request.
 async fn sweep_foreign_sessions(state: &AppState) {

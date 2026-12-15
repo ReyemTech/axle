@@ -505,3 +505,32 @@ backend_matrix!(
         assert_eq!(refused.location.as_deref(), Some("/ui/login"));
     }
 );
+
+// Servers on one database with the same sign-in rules but different addresses (so different
+// cookie names) never delete each other's sessions.
+backend_matrix!(
+    servers_with_the_same_rules_keep_each_others_sessions,
+    |backend: Backend| async move {
+        let clock = Arc::new(TestClock::new(datetime!(2026-12-15 9:00 UTC)));
+        let mut config = config_for(&backend);
+        let a = AppState::new(
+            open_store(&backend).await.unwrap(),
+            clock.clone(),
+            config_for(&backend),
+        );
+        config.bind = "127.0.0.1:7421".parse().unwrap();
+        let login = send(&a, post("/ui/login", None, &format!("secret={SECRET}"))).await;
+        let cookie = login
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let b = AppState::new(open_store(&backend).await.unwrap(), clock.clone(), config);
+        assert_ne!(a.ui.cookie(), b.ui.cookie());
+        let page = send(&b, post("/ui/login", None, &format!("secret={SECRET}"))).await;
+        assert_eq!(page.status, StatusCode::SEE_OTHER);
+        assert_eq!(send(&a, get("/ui/", &cookie)).await.status, StatusCode::OK);
+    }
+);
