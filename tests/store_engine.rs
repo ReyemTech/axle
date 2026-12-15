@@ -2219,7 +2219,7 @@ store_matrix!(engine_action_cursor_pages_without_gaps, |store: Arc<
 store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
     dyn Store,
 >| async move {
-    // Paged by id (creation order), a rewrite between pages moves nothing.
+    // Paged by first sighting, a rewrite between pages moves nothing.
     for n in 1..=5 {
         let at = T0 + Duration::minutes(n.min(3));
         store
@@ -2236,8 +2236,8 @@ store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
     loop {
         let page = store
             .list_shadow_diffs(&ShadowDiffFilter {
-                by_id: true,
-                before_id: before,
+                by_first_seen: true,
+                before,
                 limit: 2,
                 ..Default::default()
             })
@@ -2259,10 +2259,17 @@ store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
                 .await
                 .unwrap();
         }
-        before = Some(page.last().unwrap().id);
+        let last = page.last().unwrap();
+        before = Some((last.first_seen_at, last.id));
     }
     assert_eq!(walked.len(), 5);
-    let mut newest_first: Vec<_> = all.iter().map(|r| r.id).collect();
+    let mut newest_first: Vec<_> = all.iter().map(|r| (r.first_seen_at, r.id)).collect();
     newest_first.sort_by(|a, b| b.cmp(a));
-    assert_eq!(walked, newest_first);
+    assert_eq!(
+        walked,
+        newest_first
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+    );
 });

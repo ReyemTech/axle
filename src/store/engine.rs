@@ -631,11 +631,12 @@ pub struct ShadowDiffFilter {
     /// A rule id; it also matches that rule's sub-comparisons (`<rule>:<part>`, such as
     /// `auto_complete:reopen`).
     pub rule: Option<String>,
-    /// List by creation (`id`, a UUIDv7) newest first instead of by `last_seen_at`, for
-    /// paging: a rule pass rewrites `last_seen_at`, but a row's id never moves.
-    pub by_id: bool,
-    /// With `by_id`, the keyset cursor: only rows older than this id.
-    pub before_id: Option<Uuid>,
+    /// List by `(first_seen_at, id)` newest first instead of by `last_seen_at`, for paging:
+    /// a rule pass rewrites `last_seen_at`, but never `first_seen_at`.
+    pub by_first_seen: bool,
+    /// With `by_first_seen`, the keyset cursor: only rows after `(first_seen_at, id)` in
+    /// that order.
+    pub before: Option<(OffsetDateTime, Uuid)>,
     pub limit: u32,
 }
 

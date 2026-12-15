@@ -342,8 +342,8 @@ impl EngineApi {
             verdict,
             repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
             rule: given(&q.rule),
-            by_id: true,
-            before_id: cursor_of(&q.cursor)?.map(|(_, id)| id),
+            by_first_seen: true,
+            before: cursor_of(&q.cursor)?,
             limit: q.limit.filter(|n| *n > 0).unwrap_or(ENGINE_ACTIONS_LIMIT),
         };
         let rows = self.store.list_shadow_diffs(&filter).await?;
