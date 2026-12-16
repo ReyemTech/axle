@@ -1815,3 +1815,67 @@ async fn the_queue_fallback_sends_nothing_once_merge_pr_is_off() {
     assert!(f.posts().is_empty(), "no enqueue");
     assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
 }
+
+/// GitHub retargeted the PR onto an open PR's branch since Axle's last read: nothing is
+/// sent, and the new base is recorded so the page judges it again.
+#[tokio::test]
+async fn a_pr_retargeted_onto_an_open_parent_merges_nothing() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let parent = f
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&f.owner),
+            NewTask {
+                project_id: f.project.id,
+                title: "parent".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            parent.id,
+            "https://github.com/acme/web/pull/11",
+        )
+        .await
+        .unwrap();
+    f.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 11,
+                state: PrState::Open,
+                title: "Parent".into(),
+                head_ref: "feat/parent".into(),
+                head_sha: "cc1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            f.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let mut retargeted = live("aa1", "clean");
+    retargeted["base"]["ref"] = json!("feat/parent");
+    f.stub.get(PULL, vec![StubResponse::ok(retargeted)]);
+    match f.submit(&t).await {
+        Err(MergeError::NotReady(why)) => assert_eq!(
+            why,
+            ["Stacked on #11, which hasn't merged yet. Merge that one first."]
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(f.puts().is_empty() && f.posts().is_empty());
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.base_ref.as_deref(), Some("feat/parent"));
+}

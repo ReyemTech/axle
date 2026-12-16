@@ -46,8 +46,15 @@ pub enum MergeCaller<'a> {
 /// Why a PR is not ready to merge from the UI, one sentence each (empty: ready). A queue
 /// protected branch may read `blocked`; async merge lets GitHub decide whether to enqueue or
 /// merge directly, while CI and requested changes still gate the request. `findings` may
-/// span every PR the task holds. Only those left on `pr` count.
-pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> Vec<String> {
+/// span every PR the task holds. Only those left on `pr` count. `stacked_on`: the PR (and
+/// its state) whose head branch is `pr`'s base (`DeliveryService::stack_parent`); merging `pr`
+/// now would merge it into that branch, not the default one.
+pub fn not_ready(
+    pr: &TaskPr,
+    findings: &[ReviewFinding],
+    cutoff: Severity,
+    stacked_on: Option<(i64, PrState)>,
+) -> Vec<String> {
     let mut why = Vec::new();
     if pr.number.is_none() {
         why.push("The PR is not on GitHub, so Axle cannot merge it.".to_string());
@@ -63,6 +70,9 @@ pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> V
             why.push("The PR is closed.".to_string());
             return why;
         }
+    }
+    if let Some((parent, state)) = stacked_on {
+        why.push(stack_reason(parent, state));
     }
     if pr.checked_at.is_none() {
         why.push("GitHub has not read the PR yet.".to_string());
@@ -100,6 +110,22 @@ pub fn not_ready(pr: &TaskPr, findings: &[ReviewFinding], cutoff: Severity) -> V
         ));
     }
     why
+}
+
+/// Why a PR whose base is the head branch of PR `parent` (in `state`) cannot merge yet.
+fn stack_reason(parent: i64, state: PrState) -> String {
+    match state {
+        PrState::Open => {
+            format!("Stacked on #{parent}, which hasn't merged yet. Merge that one first.")
+        }
+        PrState::Merged => format!(
+            "Stacked on #{parent}, which merged; wait until GitHub retargets this PR to the \
+             default branch."
+        ),
+        PrState::Closed => format!(
+            "Stacked on #{parent}, which was closed; retarget this PR to the default branch."
+        ),
+    }
 }
 
 /// Whether the task page offers **Merge PR**, and whether it can be pressed.
@@ -260,6 +286,38 @@ fn rest_snapshot(repo: &RepoRef, pr: &PullRequest) -> crate::store::PrSnapshot {
 }
 
 impl DeliveryService {
+    /// The PR `pr` is stacked on and its state, from the PR rows Axle stores (no GitHub
+    /// read): when its base is not the repository's default branch, the stack parent
+    /// (`landing::parent_of`) among the open PRs whose head is that base, else its
+    /// established finished parent. Once GitHub retargets `pr` to the default branch, there
+    /// is none.
+    async fn stack_parent(&self, pr: &TaskPr) -> Result<Option<(i64, PrState)>, MergeError> {
+        let Some(base) = pr.base_ref.clone() else {
+            return Ok(None);
+        };
+        if pr.default_branch.as_deref() == Some(base.as_str()) {
+            return Ok(None);
+        }
+        let known = self.store.prs_by_heads(&[(pr.repo.clone(), base)]).await?;
+        // An open one first: a reused branch's merged PR must not hide a later open one. A
+        // finished one counts only as an established parent (recorded by the engine, or an
+        // earlier PR of the same task), not a long-lived branch's old PR (`release`).
+        let (open, done): (Vec<TaskPr>, Vec<TaskPr>) =
+            known.into_iter().partition(|p| p.state == PrState::Open);
+        let done: Vec<TaskPr> = done
+            .into_iter()
+            .filter(|p| {
+                p.task_id == pr.task_id
+                    || pr
+                        .stacked_on
+                        .is_some_and(|(t, n)| t == p.task_id && Some(n) == p.number)
+            })
+            .collect();
+        Ok(super::landing::parent_of(pr, &open)
+            .or_else(|| super::landing::parent_of(pr, &done))
+            .and_then(|p| Some((p.number?, p.state))))
+    }
+
     /// A pending request is checked for its original PR even if the engine has since moved the
     /// task or its stack ahead. A new merge uses the first open GitHub PR in stack order.
     async fn mergeable_pr(
@@ -314,7 +372,8 @@ impl DeliveryService {
             }));
         }
         let findings = self.store.review_findings(task.id).await?;
-        let mut reasons = not_ready(&pr, &findings, effective.blocking_severity());
+        let parent = self.stack_parent(&pr).await?;
+        let mut reasons = not_ready(&pr, &findings, effective.blocking_severity(), parent);
         if merger.is_github_enterprise_server()
             && pr.mergeable.as_deref() == Some("blocked")
             && pr.ci_state == CiState::Passing
@@ -729,7 +788,11 @@ impl DeliveryService {
                 Ok(f) => f,
                 Err(e) => return Some(Err(e.into())),
             };
-            let why = not_ready(pr, &findings, cutoff);
+            let parent = match self.stack_parent(pr).await {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            let why = not_ready(pr, &findings, cutoff, parent);
             if !why.is_empty() {
                 return Some(Err(MergeError::NotReady(why)));
             }
@@ -769,7 +832,13 @@ impl DeliveryService {
         let head = match caller {
             MergeCaller::Ui { pr, cutoff } => {
                 let findings = self.store.review_findings(pr.task_id).await?;
-                let why = not_ready(pr, &findings, cutoff);
+                // A finished parent is judged below, against the base GitHub reads now: the
+                // stored one may predate the retarget to the default branch.
+                let parent = self
+                    .stack_parent(pr)
+                    .await?
+                    .filter(|(_, state)| *state == PrState::Open);
+                let why = not_ready(pr, &findings, cutoff, parent);
                 if !why.is_empty() {
                     return Err(MergeError::NotReady(why));
                 }
@@ -795,6 +864,17 @@ impl DeliveryService {
         }
         if live.head.sha != head {
             return Err(MergeError::Stale);
+        }
+        // The stack check again, on the base GitHub would merge into now (the PR may have
+        // been retargeted since the last poll). A refusal records GitHub's view for the page.
+        if let MergeCaller::Ui { pr, .. } = caller {
+            let mut now = pr.clone();
+            now.base_ref = Some(live.base.ref_.clone());
+            now.default_branch = live.base.repo.as_ref().map(|r| r.default_branch.clone());
+            if let Some((parent, state)) = self.stack_parent(&now).await? {
+                self.apply_change(&rest_snapshot(repo, &live)).await?;
+                return Err(MergeError::NotReady(vec![stack_reason(parent, state)]));
+            }
         }
         if live.draft {
             return Err(MergeError::GithubNotReady("it is a draft".into()));
@@ -1080,17 +1160,17 @@ mod tests {
 
     #[test]
     fn ready_needs_ci_clean_and_no_blocking_findings() {
-        assert!(not_ready(&pr(), &[], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[], Severity::P2, None).is_empty());
         let open_p3 = finding(Severity::P3, FindingState::Open);
         let answered_p1 = finding(Severity::P1, FindingState::Answered);
-        assert!(not_ready(&pr(), &[open_p3.clone(), answered_p1], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[open_p3.clone(), answered_p1], Severity::P2, None).is_empty());
         let open_p1 = finding(Severity::P1, FindingState::Open);
         assert_eq!(
-            not_ready(&pr(), &[open_p1.clone(), open_p1], Severity::P2),
+            not_ready(&pr(), &[open_p1.clone(), open_p1], Severity::P2, None),
             ["2 open review findings at P2 or above."]
         );
         assert_eq!(
-            not_ready(&pr(), &[open_p3], Severity::P3),
+            not_ready(&pr(), &[open_p3], Severity::P3, None),
             ["1 open review finding at P3 or above."]
         );
         let draft = TaskPr {
@@ -1099,7 +1179,7 @@ mod tests {
             ..pr()
         };
         assert_eq!(
-            not_ready(&draft, &[], Severity::P2),
+            not_ready(&draft, &[], Severity::P2, None),
             ["CI is still running.", "The PR is a draft."]
         );
         let unread = TaskPr {
@@ -1107,7 +1187,7 @@ mod tests {
             ..pr()
         };
         assert_eq!(
-            not_ready(&unread, &[], Severity::P2),
+            not_ready(&unread, &[], Severity::P2, None),
             ["GitHub has not read the PR yet."]
         );
         let none = TaskPr {
@@ -1115,7 +1195,7 @@ mod tests {
             mergeable: None,
             ..pr()
         };
-        assert_eq!(not_ready(&none, &[], Severity::P2).len(), 2);
+        assert_eq!(not_ready(&none, &[], Severity::P2, None).len(), 2);
     }
 
     #[test]
@@ -1124,13 +1204,13 @@ mod tests {
             mergeable: Some("blocked".into()),
             ..pr()
         };
-        assert!(not_ready(&blocked, &[], Severity::P2).is_empty());
+        assert!(not_ready(&blocked, &[], Severity::P2, None).is_empty());
         let failing = TaskPr {
             ci_state: CiState::Failing,
             ..blocked.clone()
         };
         assert_eq!(
-            not_ready(&failing, &[], Severity::P2),
+            not_ready(&failing, &[], Severity::P2, None),
             ["CI is failing.", "Branch rules block the merge."]
         );
         let changes = TaskPr {
@@ -1138,13 +1218,49 @@ mod tests {
             ..blocked.clone()
         };
         assert_eq!(
-            not_ready(&changes, &[], Severity::P2),
+            not_ready(&changes, &[], Severity::P2, None),
             ["A reviewer requested changes."]
         );
         let open_p1 = finding(Severity::P1, FindingState::Open);
         assert_eq!(
-            not_ready(&blocked, &[open_p1], Severity::P2),
+            not_ready(&blocked, &[open_p1], Severity::P2, None),
             ["1 open review finding at P2 or above."]
+        );
+    }
+
+    #[test]
+    fn a_pr_stacked_on_an_open_parent_waits_for_it() {
+        assert_eq!(
+            not_ready(&pr(), &[], Severity::P2, Some((458, PrState::Open))),
+            ["Stacked on #458, which hasn't merged yet. Merge that one first."]
+        );
+        let failing = TaskPr {
+            ci_state: CiState::Failing,
+            ..pr()
+        };
+        assert_eq!(
+            not_ready(&failing, &[], Severity::P2, Some((458, PrState::Open))),
+            [
+                "Stacked on #458, which hasn't merged yet. Merge that one first.",
+                "CI is failing."
+            ]
+        );
+        // A merged PR says only that.
+        let merged = TaskPr {
+            state: PrState::Merged,
+            ..pr()
+        };
+        assert_eq!(
+            not_ready(&merged, &[], Severity::P2, Some((458, PrState::Open))),
+            ["The PR is already merged."]
+        );
+        // The parent merged but this PR still targets its branch: not yet.
+        assert_eq!(
+            not_ready(&pr(), &[], Severity::P2, Some((458, PrState::Merged))),
+            [
+                "Stacked on #458, which merged; wait until GitHub retargets this PR to the \
+                 default branch."
+            ]
         );
     }
 
@@ -1158,7 +1274,7 @@ mod tests {
             repo: "acme/api".into(),
             ..finding(Severity::P1, FindingState::Open)
         };
-        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2).is_empty());
+        assert!(not_ready(&pr(), &[other_number, other_repo], Severity::P2, None).is_empty());
     }
 
     #[test]
