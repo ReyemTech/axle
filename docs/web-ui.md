@@ -1470,8 +1470,11 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 
 **Lists of globs.** Auto-merge risk tiers (`delivery.auto_merge_tiers`) is not typed as
 JSON. Its row takes the full width: **Default for unmatched paths** (Low risk or High risk),
-**Presets** (names separated by commas, such as `rust, docs` or `custom:mine`; see
-[Configuration](configuration.md#settings-in-the-database)), then **High-risk paths** and **Low-risk paths**, each one glob per line (`src/store/**`,
+**Presets** (a searchable multi-select: type to filter, choose with Enter or a click, and
+each chosen preset shows as a chip you can remove; the built-in presets, `rust` to `docs`,
+are one group and your own, `custom:<name>`, another, each with its description; a saved
+name that no longer names a preset stays selected, labelled "(unknown)", until you remove
+it; see [Configuration](configuration.md#settings-in-the-database)), then **High-risk paths** and **Low-risk paths**, each one glob per line (`src/store/**`,
 `docs/**`) in a monospace field that never wraps a glob (a long one scrolls sideways) and
 grows with its lines. Spaces around a line, blank lines and repeated globs are dropped, and a
 glob is stored in its normal form (`src/store/` becomes `src/store/**`). As you type, a line
@@ -1480,7 +1483,9 @@ the save checks every rule again, so without JavaScript it works the same. A ref
 names the list and the line ("Not saved: High-risk line 3: invalid glob "src/[": …") and
 keeps what you typed: in place the field is left as it was, and the no-script **Save**
 shows the section again as you typed it, with the reason on the row, and saves nothing in
-that section. **View JSON** under the lists shows the saved value read-only, to copy elsewhere (its
+that section. **View JSON** under the lists shows, read-only, the value the row would save, and follows
+your edits as you make them (the same checks as a save, saving nothing); while a field holds
+something a save would refuse, it shows why instead. Copy it elsewhere if you like (its
 shape is in [Configuration](configuration.md)). It works the same on your defaults and on a
 project's overrides.
 

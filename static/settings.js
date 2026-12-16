@@ -99,14 +99,21 @@
   function values(row) {
     return Array.prototype.map.call(
       row.querySelectorAll('input[name], select[name], textarea[name]'),
-      function (f) { return f.name + '=' + (f.type === 'checkbox' ? f.checked : f.value); }
+      function (f) {
+        if (f.type === 'select-multiple') {
+          return f.name + '=' + Array.prototype.filter.call(f.options, function (o) { return o.selected; })
+            .map(function (o) { return o.value; }).join(',');
+        }
+        return f.name + '=' + (f.type === 'checkbox' ? f.checked : f.value);
+      }
     ).join('\n');
   }
 
   // Only the answer to the row's own save is guarded: htmx fires beforeSwap on the request's
   // element (`detail.elt`) just before it swaps that answer's out-of-band rows, so a
   // Reset, or an Undo from the toast (outside the row), always lands. A request from inside
-  // the row other than its save also drops the snapshot, and so does the end of the save.
+  // the row other than its save also drops the snapshot, and so does the end of the save;
+  // the live JSON preview (`data-setting-preview`) writes nothing, so it leaves it alone.
   var answering = null;
 
   document.addEventListener('htmx:beforeRequest', function (e) {
@@ -115,7 +122,7 @@
     var row = elt.closest('li.setting');
     if (!row) return;
     if (elt === row) sent.set(row, values(row));
-    else sent.delete(row);
+    else if (!elt.hasAttribute('data-setting-preview')) sent.delete(row);
   });
 
   document.addEventListener('htmx:beforeSwap', function (e) {

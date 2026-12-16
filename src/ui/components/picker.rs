@@ -3,14 +3,17 @@
 //! The macro renders a real `<select data-picker>` that works without JavaScript;
 //! `static/picker.js` turns it into a combobox with a filterable listbox, and chips when it
 //! is `multiple`. This type holds its options: each with a value, a label, an optional group
-//! (consecutive options of one group share an `<optgroup>`) and whether it is selected, so
-//! one or many values can be selected.
+//! (consecutive options of one group share an `<optgroup>`), an optional hint (a line under
+//! the label in the list, not in a chip) and whether it is selected, so one or many values
+//! can be selected.
 
 /// One option.
 pub struct PickerItem {
     pub value: String,
     pub label: String,
     pub group: Option<String>,
+    /// A muted line under the label in the list (and the option's tooltip); blank for none.
+    pub hint: String,
     pub selected: bool,
 }
 
@@ -48,6 +51,7 @@ impl PickerOptions {
             value: value.to_string(),
             label: label.to_string(),
             group: None,
+            hint: String::new(),
             selected,
         });
         self
@@ -65,8 +69,17 @@ impl PickerOptions {
             value: value.to_string(),
             label: label.to_string(),
             group: Some(group.to_string()),
+            hint: String::new(),
             selected,
         });
+        self
+    }
+
+    /// Gives the option added last the hint `hint`.
+    pub fn hint(mut self, hint: impl ToString) -> Self {
+        if let Some(last) = self.items.last_mut() {
+            last.hint = hint.to_string();
+        }
         self
     }
 

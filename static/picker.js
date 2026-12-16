@@ -156,6 +156,13 @@
       } else {
         text.textContent = whole;
       }
+      // A hint is a muted line under the label in the list; chips show the label only.
+      var hint = opt.getAttribute("data-hint");
+      if (hint) {
+        var line = el("span", "pick-hint");
+        line.textContent = hint;
+        text.appendChild(line);
+      }
       var word = el("span", "pick-mark", { "aria-hidden": "true" });
       word.textContent = "selected";
       row.appendChild(check);

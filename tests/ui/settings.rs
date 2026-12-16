@@ -863,14 +863,15 @@ async fn risk_tiers_render_as_a_list_editor() {
         assert_eq!(page.attrs(&r, "class"), ["row setting setting-wide"]);
         assert_eq!(
             page.attrs(&format!("{r} select"), "name"),
-            [format!("{TIERS}:default")]
+            [format!("{TIERS}:default"), format!("{TIERS}:presets")]
         );
+        let default = format!("{r} select[name='{TIERS}:default']");
         assert_eq!(
-            select_texts(&page, &format!("{r} select option")),
+            select_texts(&page, &format!("{default} option")),
             ["Low risk", "High risk"]
         );
         assert_eq!(
-            select_texts(&page, &format!("{r} select option[selected]")),
+            select_texts(&page, &format!("{default} option[selected]")),
             ["High risk"]
         );
         let lists = format!("{r} textarea.list-editor");
@@ -895,8 +896,7 @@ async fn risk_tiers_render_as_a_list_editor() {
             select_texts(&page, &format!("{r} label")),
             [
                 "Default for unmatched paths",
-                "Presets, comma-separated (rust, node, react, nextjs, laravel, helm, terraform, \
-                 docs, custom:name)",
+                "Presets",
                 "High-risk paths, one glob per line",
                 "Low-risk paths, one glob per line"
             ]
@@ -1076,8 +1076,11 @@ async fn risk_tiers_presets_save_and_merge() {
         .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
         .await;
     assert_eq!(
-        page.attrs(&format!("{} input[name='{presets}']", row(TIERS)), "value"),
-        ["custom:mine, docs"]
+        page.attrs(
+            &format!("{} select[name='{presets}'] option[selected]", row(TIERS)),
+            "value"
+        ),
+        ["docs", "custom:mine"]
     );
     assert_eq!(
         select_texts(&page, &format!("{} .setting-value", row(TIERS))),
@@ -1118,6 +1121,230 @@ async fn risk_tiers_presets_save_and_merge() {
         engine_tiers(&app, Some(id), &["site/a.html", "docs/a.md"]).await,
         ["high", "high"]
     );
+}
+
+/// The presets field is the shared multi-select picker: the built-in presets in one group,
+/// your own (`custom:<name>`) in another, each with its description; the saved ones
+/// selected. A saved name that no longer names a preset stays selected, labelled unknown.
+#[tokio::test]
+async fn risk_tier_presets_are_a_multi_select_picker() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let value = "delivery.auto_merge_presets:value".to_string();
+    let body = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", "delivery.auto_merge_presets"),
+            (
+                value.as_str(),
+                r#"{"mine": {"description": "Ours", "high": [], "low": [], "default": "high"}}"#,
+            ),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let presets = format!("{TIERS}:presets");
+    let default = format!("{TIERS}:default");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (presets.as_str(), "rust, custom:gone"),
+            (default.as_str(), "high"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    let picker = format!("{} select[name='{presets}']", row(TIERS));
+    assert_eq!(page.attrs(&picker, "data-picker"), [""]);
+    assert_eq!(page.attrs(&picker, "multiple"), [""]);
+    assert_eq!(
+        page.attrs(&picker, "data-picker-placeholder"),
+        ["Add presets"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{picker} optgroup"), "label"),
+        ["Built-in", "Your presets"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{picker} optgroup option"), "value"),
+        [
+            "rust",
+            "node",
+            "react",
+            "nextjs",
+            "laravel",
+            "helm",
+            "terraform",
+            "docs",
+            "custom:mine"
+        ]
+    );
+    assert_eq!(
+        page.attrs(
+            &format!("{picker} option[value='custom:mine']"),
+            "data-hint"
+        ),
+        ["Ours"]
+    );
+    let rust_hint = page.attrs(&format!("{picker} option[value='rust']"), "data-hint");
+    assert!(rust_hint[0].starts_with("A Rust crate"), "{rust_hint:?}");
+    assert_eq!(
+        page.attrs(&format!("{picker} option[selected]"), "value"),
+        ["rust", "custom:gone"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{picker} option[value='custom:gone']")),
+        ["custom:gone (unknown)"]
+    );
+    // Saving the row as the page holds it keeps the unknown name.
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (presets.as_str(), "rust"),
+            (presets.as_str(), "custom:gone"),
+            (default.as_str(), "high"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), TIERS)
+            .await
+            .unwrap()["presets"],
+        json!(["rust", "custom:gone"])
+    );
+}
+
+/// The picker posts `presets` once per chosen preset; every one is saved, in order. With
+/// none chosen the field is absent and the tiers name no presets.
+#[tokio::test]
+async fn risk_tier_presets_save_from_repeated_values() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let presets = format!("{TIERS}:presets");
+    let default = format!("{TIERS}:default");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", TIERS),
+            (presets.as_str(), "rust"),
+            (presets.as_str(), "docs"),
+            (presets.as_str(), "helm"),
+            (default.as_str(), "low"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, TIERS).await,
+        Some(
+            json!({"presets": ["rust", "docs", "helm"], "high": [], "low": [],
+                    "default": "low"})
+        )
+    );
+    let body = form(
+        &csrf,
+        &[("scope", "user"), ("key", TIERS), (default.as_str(), "low")],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, TIERS).await,
+        Some(json!({"high": [], "low": [], "default": "low"}))
+    );
+}
+
+/// "View JSON" follows the edits: the row's fields post to the preview, which parses and
+/// checks them as a save does and answers with the JSON, or the reason a save would be
+/// refused, in the same place. It never writes.
+#[tokio::test]
+async fn risk_tiers_json_preview_follows_the_form_and_writes_nothing() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let form_div = format!("{} .setting-form", row(TIERS));
+    assert_eq!(page.attrs(&form_div, "hx-post"), ["/ui/settings/preview"]);
+    assert_eq!(
+        page.attrs(&form_div, "hx-target"),
+        ["next .setting-json-live"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{} .setting-json-live pre", row(TIERS)), "class"),
+        ["setting-json-value"]
+    );
+    let presets = format!("{TIERS}:presets");
+    let default = format!("{TIERS}:default");
+    let high = format!("{TIERS}:high");
+    let preview = |high_text: &'static str, default_value: &'static str| {
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("key", TIERS),
+                (presets.as_str(), "rust"),
+                (presets.as_str(), "docs"),
+                (default.as_str(), default_value),
+                (high.as_str(), high_text),
+            ],
+        )
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/preview",
+        preview("src/store/\n", "low"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let frag = Html::parse_fragment(&html);
+    let pre = Selector::parse("pre.setting-json-value").unwrap();
+    let text: String = frag.select(&pre).next().expect(&html).text().collect();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        json!({"presets": ["rust", "docs"], "high": ["src/store/**"], "low": [],
+               "default": "low"})
+    );
+    let error = |html: &str| {
+        let frag = Html::parse_fragment(html);
+        let p = Selector::parse("p.setting-error[role='status']").unwrap();
+        frag.select(&p)
+            .next()
+            .map(|e| e.text().collect::<String>())
+            .unwrap_or_default()
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/preview",
+        preview("src/[", "low"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        error(&html).contains("High-risk line 1: invalid glob"),
+        "{html}"
+    );
+    let (status, _, html) =
+        hx_post(&app, &cookie, "/ui/settings/preview", preview("", "medium")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(error(&html).contains("must be low or high"), "{html}");
+    assert_eq!(stored(&app, SettingScope::User, TIERS).await, None);
 }
 
 /// A bad glob is named by its list and line (blank lines counted, as the field shows them),
