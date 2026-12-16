@@ -481,8 +481,8 @@ store_matrix!(status_lists_nudging_since_the_rearm_point, |store: Arc<
     assert_eq!(s.nudging.len(), 1);
     let n = &s.nudging[0];
     assert_eq!((n.task.id, n.nudge, n.of), (task.id, 2, 3));
-    // After nudge 2 the next waits gap(2) = 30 minutes.
-    assert_eq!(n.next_at, Some(T0));
+    // After nudge 2 the next waits gap(2) = 15 minutes.
+    assert_eq!(n.next_at, Some(T0 - Duration::minutes(15)));
 });
 
 // ---------------------------------------------------------------- the subscription gate

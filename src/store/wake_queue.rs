@@ -27,6 +27,19 @@ pub struct Reservation {
     pub allow_unsanctioned: bool,
 }
 
+/// Moving an ended session's held tasks to a live session of the same agent
+/// (`Store::adopt_orphaned`). Guarded in one transaction: `to` heartbeats at or after
+/// `live_since` and `from` does not (or is gone); only tasks `from` holds (`planning`,
+/// `claimed`, `blocked`, `review`) whose owner agent is `to`'s move, keeping their lease, and
+/// their pending wakes on `from` move with them.
+#[derive(Debug, Clone, Copy)]
+pub struct OrphanAdoption {
+    pub from: SessionId,
+    pub to: SessionId,
+    pub live_since: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
 /// A wake for the holder of `task` that arrived while `session` was busy
 /// (`Store::defer_wake`). One per session and task; the wake service sends them, coalesced,
 /// once the session is idle again.

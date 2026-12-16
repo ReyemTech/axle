@@ -2216,8 +2216,9 @@ async fn blocked_on_you(
     Ok(cards)
 }
 
-/// "No progress" cards for planning tasks autonomy stopped nudging (they stay `planning`:
-/// there is no plan to block). Same actions as the blocked kind: reply, release, turn off.
+/// "No progress" cards for planning and claimed tasks autonomy nudged
+/// `work.autonomy_max_nudges` times without progress (nothing is blocked: autonomy keeps
+/// nudging them). Same actions as the blocked kind: reply, release, turn off.
 async fn planning_stops(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -2243,7 +2244,8 @@ async fn planning_stops(
             task_title: None,
             preview: Some(format!(
                 "Axle nudged this task {} time{} with no plan submitted, status change, \
-                 declared paths or push to its PR. Autonomy stopped for this task.",
+                 declared paths or push to its PR. Autonomy keeps nudging it, at most hourly; \
+                 reply in its thread to steer the agent.",
                 n.nudge,
                 if n.nudge == 1 { "" } else { "s" }
             )),

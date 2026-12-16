@@ -4,12 +4,102 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
-use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
+use crate::store::{OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::{agent_from, opt_uuid, parse_text, session_from, task_from, ts, uuid_of};
 
 impl SqliteStore {
+    pub(super) async fn release_stuck_turn(
+        &self,
+        session: SessionId,
+        quiet_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET turn_state = 'idle', turn_state_at = ?3, turn_reported_at = ?3
+              WHERE scope_id = ?1 AND id = ?2 AND turn_state = 'busy'
+                AND turn_state_at <= ?4 AND last_tool_call_at <= ?4",
+        )
+        .bind(self.db.scope())
+        .bind(session.to_string())
+        .bind(ts::enc(now))
+        .bind(ts::enc(quiet_since))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    pub(super) async fn adopt_orphaned(&self, a: &OrphanAdoption) -> StoreResult<Vec<TaskId>> {
+        let in_scope = self.db.scope();
+        let (from, to) = (a.from.to_string(), a.to.to_string());
+        let live = ts::enc(a.live_since);
+        let mut tx = self.db.write().await?;
+        let agent: Option<String> = sqlx::query_scalar(
+            "SELECT agent_id FROM sessions
+              WHERE scope_id = ?1 AND id = ?2 AND last_heartbeat_at >= ?3
+                AND NOT EXISTS (SELECT 1 FROM sessions o
+                                 WHERE o.scope_id = ?1 AND o.id = ?4
+                                   AND o.last_heartbeat_at >= ?3)",
+        )
+        .bind(in_scope)
+        .bind(&to)
+        .bind(&live)
+        .bind(&from)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(agent) = agent.filter(|_| a.from != a.to) else {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        };
+        let moved: Vec<String> = sqlx::query_scalar(
+            "UPDATE tasks SET owner_session_id = ?3, version = version + 1, updated_at = ?4
+              WHERE scope_id = ?1 AND owner_session_id = ?2 AND owner_agent_id = ?5
+                AND status IN ('planning', 'claimed', 'blocked', 'review')
+             RETURNING id",
+        )
+        .bind(in_scope)
+        .bind(&from)
+        .bind(&to)
+        .bind(ts::enc(a.now))
+        .bind(&agent)
+        .fetch_all(&mut *tx)
+        .await?;
+        let listed = serde_json::to_string(&moved).expect("strings serialize");
+        // The moved tasks' deferred wakes follow them; one the live session already has for
+        // the same task is kept and the old one dropped.
+        sqlx::query(
+            "UPDATE pending_wakes SET session_id = ?3
+              WHERE scope_id = ?1 AND session_id = ?2
+                AND task_id IN (SELECT value FROM json_each(?4))
+                AND NOT EXISTS (SELECT 1 FROM pending_wakes o
+                                 WHERE o.scope_id = ?1 AND o.session_id = ?3
+                                   AND o.task_id = pending_wakes.task_id)",
+        )
+        .bind(in_scope)
+        .bind(&from)
+        .bind(&to)
+        .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM pending_wakes
+              WHERE scope_id = ?1 AND session_id = ?2
+                AND task_id IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(in_scope)
+        .bind(&from)
+        .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        moved.iter().map(|id| uuid_of(id)).collect()
+    }
+
     pub(super) async fn reserve_session_steer(
         &self,
         session: SessionId,
@@ -410,6 +500,16 @@ impl SqliteStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        self.defer_wake_keeping(w, &[]).await
+    }
+
+    pub(super) async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[WakeTrigger],
+    ) -> StoreResult<bool> {
+        let kept = serde_json::to_string(&keep.iter().map(|t| t.as_str()).collect::<Vec<_>>())
+            .expect("strings serialize");
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let from = w.from.map(|a| a.to_string());
@@ -431,7 +531,8 @@ impl SqliteStore {
         if !inserted {
             sqlx::query(
                 "UPDATE pending_wakes SET trigger = ?2, from_agent_id = ?3, at = ?4
-                  WHERE scope_id = ?1 AND session_id = ?5 AND task_id IS ?6",
+                  WHERE scope_id = ?1 AND session_id = ?5 AND task_id IS ?6
+                    AND trigger NOT IN (SELECT value FROM json_each(?7))",
             )
             .bind(in_scope)
             .bind(w.trigger.as_str())
@@ -439,6 +540,7 @@ impl SqliteStore {
             .bind(ts::enc(w.at))
             .bind(w.session.to_string())
             .bind(&task)
+            .bind(&kept)
             .execute(&mut *tx)
             .await?;
         }

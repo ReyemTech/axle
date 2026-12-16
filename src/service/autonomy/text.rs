@@ -58,7 +58,7 @@ pub fn autonomy_wake_text(
              the work under your Axle rules. If you are waiting on something, block the task \
              with task_update and say what it waits on and what would unblock it. If a plan or \
              the human holds it, stop. After {of} nudge{} with no progress (a status change, \
-             declared paths, or a push to its PR) Axle stops and asks the human.",
+             declared paths, or a push to its PR) Axle tells the human and keeps nudging.",
             if *of == 1 { "" } else { "s" }
         ),
         _ => format!(
@@ -148,8 +148,8 @@ pub(crate) mod tests {
              posts in its thread, and continue the work under your Axle rules. If you are \
              waiting on something, block the task with task_update and say what it waits on \
              and what would unblock it. If a plan or the human holds it, stop. After 3 nudges \
-             with no progress (a status change, declared paths, or a push to its PR) Axle stops \
-             and asks the human."
+             with no progress (a status change, declared paths, or a push to its PR) Axle tells \
+             the human and keeps nudging."
         );
     }
 

@@ -360,7 +360,7 @@ Click **Key** for the legend.
 | urgent priority | Set by you: agents and autonomy take it before anything else waiting. Not the same as urgent mail. |
 | high priority | Picked before normal work; sorted above it in each column, after cards that need you. |
 | low priority | Picked after normal work. Normal priority shows no chip. |
-| nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as **No progress**. |
+| nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it also shows the task to you as **No progress**, and keeps nudging (past 3 the chip reads "nudge 4 of 3", and so on). |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. Axle computes it in the background (every 30 seconds and shortly after a change); when what it shows is more than 45 seconds old it adds a muted "as of 10:12:04". |
 | Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
@@ -739,11 +739,12 @@ A card is one of:
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
   task's thread, where the agent reads it.
-- **No progress**: autonomy nudged the agent holding a task `work.autonomy_max_nudges` times
-  with no progress and blocked it on you, in Axle's words: "Axle nudged this task 3 times
-  since 10:12 with no status change, declared paths or push to its PR. Autonomy stopped for
-  this task." A planning task autonomy stopped nudging (it stays planning: there is no plan
-  to block) gets the same card. It replaces that task's Blocked on you card, with a reply box for the thread
+- **No progress**: autonomy nudged the agent holding a claimed or planning task
+  `work.autonomy_max_nudges` times with no progress, in Axle's words: "Axle nudged this task
+  3 times with no plan submitted, status change, declared paths or push to its PR. Autonomy
+  keeps nudging it, at most hourly; reply in its thread to steer the agent." The task is not
+  blocked and the nudges go on. A task blocked by a custom lifecycle policy reads "Autonomy
+  stopped for this task." instead. It replaces that task's Blocked on you card, with a reply box for the thread
   (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
   **Turn autonomy off** for the project. A parent's card goes away on its own when its last
   subtask is done or cancelled: autonomy's block lifts and the parent moves on.
@@ -1564,8 +1565,8 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too), except the steps the holder of a task whose plan you approved creates under it: they are covered by that approval. An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
 | `work.autonomy` | off, resume, pickup, chain | Whether Axle keeps the project's agents working on their own: **resume** wakes an idle agent holding an unfinished task and, after the nudges below with no progress, blocks the task on you; **pickup** also routes the next open task (highest priority first) that has sat unclaimed to an idle agent holding nothing; **chain** also hands an agent the next task as soon as it finishes one. See [autonomy](concepts.md#autonomy). |
-| `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task; the gap between nudges doubles from it. |
-| `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) before Axle stops and the task goes to Needs you. |
+| `work.autonomy_idle_minutes` | 5 to 240, default 15 | Minutes an agent must be idle before autonomy nudges it or routes it a task. |
+| `work.autonomy_max_nudges` | 1 to 10, default 3 | Nudges without progress (a status change, declared paths or a push to its PR) after which the task shows in Needs you; autonomy keeps nudging it. |
 | `work.autonomy_limit_percent` | 50 to 100, default 80 | A subscription account at or above this share of its 5-hour or weekly limit gets no autonomous wake until that window resets. |
 | `work.autonomy_daily_budget` | 1 to 10000 US dollars, default 20 | API-billed usage of the project today (from midnight, server time) above which autonomy stops waking its API-key sessions. |
 | `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. |

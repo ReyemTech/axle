@@ -1296,6 +1296,27 @@ impl Store for SqliteStore {
         SqliteStore::defer_wake(self, w).await
     }
 
+    async fn defer_wake_keeping(
+        &self,
+        w: &super::PendingWake,
+        keep: &[crate::domain::WakeTrigger],
+    ) -> StoreResult<bool> {
+        SqliteStore::defer_wake_keeping(self, w, keep).await
+    }
+
+    async fn adopt_orphaned(&self, a: &super::OrphanAdoption) -> StoreResult<Vec<TaskId>> {
+        SqliteStore::adopt_orphaned(self, a).await
+    }
+
+    async fn release_stuck_turn(
+        &self,
+        session: SessionId,
+        quiet_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::release_stuck_turn(self, session, quiet_since, now).await
+    }
+
     async fn defer_wakes(&self, rows: &[super::PendingWake]) -> StoreResult<Vec<bool>> {
         SqliteStore::defer_wakes(self, rows).await
     }

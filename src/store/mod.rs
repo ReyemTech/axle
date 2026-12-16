@@ -1326,6 +1326,26 @@ pub trait Store: Send + Sync {
     /// Records a wake deferred because its session was busy: inserts the `(session, task)`
     /// row, or replaces its trigger, sender and time. `true` when the row is new.
     async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool>;
+    /// `defer_wake`, except that an existing row whose trigger is in `keep` is left as it is
+    /// (guarded in the write, so a concurrent deferral cannot replace it either).
+    async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[crate::domain::WakeTrigger],
+    ) -> StoreResult<bool>;
+    /// Moves an ended session's held tasks to a live session of their agent (see
+    /// [`OrphanAdoption`]): the tasks moved, none when the guard fails.
+    async fn adopt_orphaned(&self, a: &OrphanAdoption) -> StoreResult<Vec<TaskId>>;
+    /// Reports `session` idle at `now` (its turn end was lost), guarded in one statement:
+    /// only while it still reads `busy` since at or before `quiet_since` and its last tool
+    /// call is at or before `quiet_since`. Its report time becomes `now`, so an older repeat
+    /// of the busy report is refused. `false` when the guard fails.
+    async fn release_stuck_turn(
+        &self,
+        session: SessionId,
+        quiet_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// `defer_wake` for every row of `rows` (distinct `(session, task)` keys), in one
     /// transaction: whether each row is new, in order.
     async fn defer_wakes(&self, rows: &[PendingWake]) -> StoreResult<Vec<bool>>;

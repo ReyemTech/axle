@@ -2306,14 +2306,20 @@ store_matrix!(
                 None,
             ),
             on(sent(a.session.id, now - Duration::minutes(90)), None, None),
-            // b: gave up on the task long ago, and a headless row that never counts.
+            // b: a wake about the task refused long ago (no longer counts: it is retried
+            // after an hour), one held within the hour, and a headless row that never counts.
             on(
                 attempt(b.session.id, WakeTrigger::Queue, WakeOutcome::Refused, T0),
                 Some(t.id),
                 None,
             ),
             on(
-                attempt(b.session.id, WakeTrigger::Queue, WakeOutcome::Held, T0),
+                attempt(
+                    b.session.id,
+                    WakeTrigger::Queue,
+                    WakeOutcome::Held,
+                    now - Duration::minutes(20),
+                ),
                 Some(t.id),
                 None,
             ),
@@ -2348,14 +2354,14 @@ store_matrix!(
                     last_minute: 0,
                     last_hour: 0,
                     task_recent: 0,
-                    task_gave_up: 2,
+                    task_gave_up: 1,
                 },
             ),
         ];
         want.sort_by_key(|(s, _)| *s);
         assert_eq!(caps, want);
-        // Without a task, only the last hour is read: b's old give-ups are not; no
-        // sessions, no rows.
+        // Without a task, b's held row is about no asked-for task: zeroes; no sessions, no
+        // rows.
         let caps = store
             .wake_caps(&WakeCapQuery {
                 task: None,
@@ -2364,7 +2370,7 @@ store_matrix!(
             })
             .await
             .unwrap();
-        assert!(caps.is_empty(), "{caps:?}");
+        assert_eq!(caps, vec![(b.session.id, WakeCaps::default())]);
         let none = WakeCapQuery {
             sessions: Vec::new(),
             ..q
@@ -2372,3 +2378,201 @@ store_matrix!(
         assert!(store.wake_caps(&none).await.unwrap().is_empty());
     }
 );
+
+store_matrix!(
+    adopt_orphaned_moves_held_tasks_and_their_wakes,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{OrphanAdoption, PendingWake};
+        let clock = TestClock::new(T0);
+        let old = agent(&store, &clock).await;
+        let live = agent(&store, &clock).await;
+        assert_eq!(old.agent.id, live.agent.id);
+        let project = old.agent.project_id.unwrap();
+        let held = |status, title| Task {
+            status,
+            owner_session_id: Some(old.session.id),
+            owner_agent_id: Some(old.agent.id),
+            ..task_in(project, title, T0)
+        };
+        let claimed = held(TaskStatus::Claimed, "claimed");
+        let done = held(TaskStatus::Done, "done");
+        insert(&store, &claimed).await;
+        insert(&store, &done).await;
+        for task in [Some(claimed.id), None] {
+            store
+                .defer_wake(&PendingWake {
+                    session: old.session.id,
+                    task,
+                    trigger: WakeTrigger::ReviewActivity,
+                    from: None,
+                    at: T0,
+                })
+                .await
+                .unwrap();
+        }
+        store.touch_heartbeat(old.session.id, T0).await.unwrap();
+        store.touch_heartbeat(live.session.id, T0).await.unwrap();
+        let adoption = |now: OffsetDateTime| OrphanAdoption {
+            from: old.session.id,
+            to: live.session.id,
+            live_since: now - Duration::seconds(90),
+            now,
+        };
+        // The old session still heartbeats: nothing moves.
+        assert!(
+            store
+                .adopt_orphaned(&adoption(T0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // It ended; the live one heartbeats.
+        let now = T0 + Duration::minutes(5);
+        store.touch_heartbeat(live.session.id, now).await.unwrap();
+        assert_eq!(
+            store.adopt_orphaned(&adoption(now)).await.unwrap(),
+            vec![claimed.id]
+        );
+        let t = store.get_task(claimed.id).await.unwrap().unwrap();
+        assert_eq!(t.owner_session_id, Some(live.session.id));
+        assert_eq!(t.owner_agent_id, Some(old.agent.id));
+        assert_eq!(t.version, claimed.version + 1);
+        let d = store.get_task(done.id).await.unwrap().unwrap();
+        assert_eq!(
+            d.owner_session_id,
+            Some(old.session.id),
+            "a done task stays"
+        );
+        // The task's deferred wake moved; the taskless inbox wake stays with its session.
+        let moved = store.pending_wakes(Some(live.session.id)).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].task, Some(claimed.id));
+        let left = store.pending_wakes(Some(old.session.id)).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].task, None);
+        // Again: nothing left to move. A live `to` is required.
+        assert!(
+            store
+                .adopt_orphaned(&adoption(now))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let later = now + Duration::minutes(10);
+        assert!(
+            store
+                .adopt_orphaned(&OrphanAdoption {
+                    from: live.session.id,
+                    to: old.session.id,
+                    ..adoption(later)
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    release_stuck_turn_is_guarded,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        store
+            .report_turn(
+                a.session.id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::ClaudeSocket),
+                T0,
+            )
+            .await
+            .unwrap();
+        store.touch_tool_call(a.session.id, T0).await.unwrap();
+        let now = T0 + Duration::minutes(40);
+        // A tool call after the quiet point keeps it busy.
+        store
+            .touch_tool_call(a.session.id, T0 + Duration::minutes(20))
+            .await
+            .unwrap();
+        let quiet = now - Duration::minutes(30);
+        assert!(
+            !store
+                .release_stuck_turn(a.session.id, quiet, now)
+                .await
+                .unwrap()
+        );
+        // Quiet long enough: idle, reported at `now`.
+        let later = T0 + Duration::minutes(60);
+        assert!(
+            store
+                .release_stuck_turn(a.session.id, later - Duration::minutes(30), later)
+                .await
+                .unwrap()
+        );
+        let s = store.get_session(a.session.id).await.unwrap().unwrap();
+        assert_eq!(
+            (s.turn_state, s.turn_state_at),
+            (TurnState::Idle, Some(later))
+        );
+        // The bridge's repeat of the old busy report is older: refused.
+        store
+            .report_turn_at(a.session.id, Some(TurnState::Busy), None, Some(T0), later)
+            .await
+            .unwrap();
+        let s = store.get_session(a.session.id).await.unwrap().unwrap();
+        assert_eq!(s.turn_state, TurnState::Idle);
+        // Not busy any more: nothing to release.
+        assert!(
+            !store
+                .release_stuck_turn(a.session.id, later, later)
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(defer_wake_keeping_leaves_a_kept_reason, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::PendingWake;
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let t = task_in(a.agent.project_id.unwrap(), "t", T0);
+    insert(&store, &t).await;
+    let row = |trigger, at| PendingWake {
+        session: a.session.id,
+        task: Some(t.id),
+        trigger,
+        from: None,
+        at,
+    };
+    assert!(
+        store
+            .defer_wake_keeping(&row(WakeTrigger::HumanPost, T0), &[])
+            .await
+            .unwrap()
+    );
+    // A trigger that must not replace the human's row leaves it as it is.
+    let later = T0 + Duration::minutes(1);
+    assert!(
+        !store
+            .defer_wake_keeping(
+                &row(WakeTrigger::CiFailing, later),
+                &[WakeTrigger::HumanPost]
+            )
+            .await
+            .unwrap()
+    );
+    let rows = store.pending_wakes(Some(a.session.id)).await.unwrap();
+    assert_eq!((rows[0].trigger, rows[0].at), (WakeTrigger::HumanPost, T0));
+    // Not kept: replaced.
+    store
+        .defer_wake_keeping(&row(WakeTrigger::CiFailing, later), &[])
+        .await
+        .unwrap();
+    let rows = store.pending_wakes(Some(a.session.id)).await.unwrap();
+    assert_eq!(
+        (rows[0].trigger, rows[0].at),
+        (WakeTrigger::CiFailing, later)
+    );
+});

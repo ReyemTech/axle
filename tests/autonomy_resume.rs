@@ -106,12 +106,17 @@ impl Env {
     }
 
     async fn session(&self, project: &str) -> Resolved {
+        self.session_on(project, "mbp").await
+    }
+
+    /// A session of the agent on `host` in `project`.
+    async fn session_on(&self, project: &str, host: &str) -> Resolved {
         IdentityService::resolve(
             &*self.store,
             &*self.clock,
             IdentityInput {
                 project_key: Some(project.into()),
-                host: "mbp".into(),
+                host: host.into(),
                 harness: "claude-code".into(),
                 session: SessionId::new(),
                 token: common::token(&*self.store).await,
@@ -645,35 +650,35 @@ store_matrix!(
     }
 );
 
-store_matrix!(nudge_timeline_backs_off_then_blocks, |store: Arc<
+store_matrix!(nudge_timeline_backs_off_never_gives_up, |store: Arc<
     dyn Store,
 >| async move {
     let mut env = Env::new(store);
     let (s, task) = env.holding("resume").await;
     env.prompts(s.session.id);
-    // Nudge 1 at once (idle 16 minutes).
+    // An agent that never answers. Nudge 1 at once (idle 16 minutes).
     assert_eq!(env.at(0, &s).await.nudged, 1);
-    env.turn(&s).await; // idle again from minute 1
-    // Nudge 2 waits gap(1) = 15 minutes from nudge 1 and 15 idle minutes: minute 16.
-    assert_eq!(env.at(15, &s).await.nudged, 0);
-    assert_eq!(env.at(16, &s).await.nudged, 1);
-    env.turn(&s).await; // idle from 17
-    // Nudge 3: gap(2) = 30 minutes from minute 16.
-    assert_eq!(env.at(45, &s).await.nudged, 0);
-    assert_eq!(env.at(46, &s).await.nudged, 1);
-    env.turn(&s).await; // idle from 47
-    // The stop: gap(3) = 60 minutes from minute 46.
-    let before = env.at(105, &s).await;
-    assert_eq!((before.nudged, before.blocked), (0, 0));
-    let stop = env.at(106, &s).await;
-    assert_eq!((stop.nudged, stop.blocked), (0, 1));
-    assert_eq!(env.nudges(task.id).await, 3);
-    assert_eq!(env.prompts(s.session.id).len(), 3);
-    let t = env.get(task.id).await;
-    assert_eq!(t.status, TaskStatus::Blocked);
-    assert_eq!(t.block.unwrap().reason, REASON);
-    // Blocked: never nudged again.
-    assert_eq!(env.at(300, &s).await.nudged, 0);
+    // Then 5 minutes (the 5-minute task gap holds the exact minute), 15, 30.
+    assert_eq!(env.at(4, &s).await.nudged, 0);
+    assert_eq!(env.at(6, &s).await.nudged, 1);
+    assert!(env.autonomy.stopped_planning().await.unwrap().is_empty());
+    assert_eq!(env.at(20, &s).await.nudged, 0);
+    assert_eq!(env.at(21, &s).await.nudged, 1);
+    // K = 3 unanswered: flagged to the human as No progress, and never blocked.
+    let flagged = env.autonomy.stopped_planning().await.unwrap();
+    assert_eq!(flagged.len(), 1);
+    assert_eq!((flagged[0].task.id, flagged[0].nudge), (task.id, 3));
+    // Past K: 30 minutes, then hourly, for as long as it is held.
+    let fourth = env.at(50, &s).await;
+    assert_eq!((fourth.nudged, fourth.blocked), (0, 0));
+    assert_eq!(env.at(51, &s).await.nudged, 1);
+    assert_eq!(env.at(110, &s).await.nudged, 0);
+    assert_eq!(env.at(111, &s).await.nudged, 1);
+    assert_eq!(env.at(170, &s).await.nudged, 0);
+    assert_eq!(env.at(171, &s).await.nudged, 1);
+    assert_eq!(env.nudges(task.id).await, 6);
+    assert_eq!(env.prompts(s.session.id).len(), 6);
+    assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
 });
 
 /// Stops after the first unanswered nudge instead of `work.autonomy_max_nudges`.
@@ -765,7 +770,7 @@ store_matrix!(human_post_rearms, |store: Arc<dyn Store>| async move {
 });
 
 store_matrix!(
-    planning_stops_without_block,
+    planning_keeps_being_nudged,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
         let s = env.session(PA).await;
@@ -787,12 +792,14 @@ store_matrix!(
         env.turn(&s).await;
         env.at(46, &s).await;
         env.turn(&s).await;
-        let stop = env.at(106, &s).await;
-        assert_eq!((stop.nudged, stop.blocked), (0, 0));
-        assert_eq!(env.nudges(task.id).await, 3);
+        // K = 3 went unanswered: flagged, not blocked, and nudge 4 still goes.
+        let fourth = env.at(106, &s).await;
+        assert_eq!((fourth.nudged, fourth.blocked), (1, 0));
+        assert_eq!(env.nudges(task.id).await, 4);
         assert_eq!(env.get(task.id).await.status, TaskStatus::Planning);
-        // It stays stopped.
-        assert_eq!(env.at(400, &s).await.nudged, 0);
+        let flagged = env.autonomy.stopped_planning().await.unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].task.id, task.id);
     }
 );
 
@@ -914,34 +921,6 @@ store_matrix!(unknown_billing_and_host_busy_hold, |store: Arc<
     assert_eq!(env.nudges(task.id).await, 0);
 });
 
-store_matrix!(daily_nudge_cap_holds, |store: Arc<dyn Store>| async move {
-    let env = Env::new(store);
-    let (s, task) = env.holding("resume").await;
-    env.set(
-        SettingScope::Project(s.agent.project_id.unwrap()),
-        "work.autonomy_max_nudges",
-        json!(1),
-    )
-    .await;
-    env.set(
-        SettingScope::Project(s.agent.project_id.unwrap()),
-        "work.autonomy_idle_minutes",
-        json!(5),
-    )
-    .await;
-    // K = 1: a nudge, then a human post re-arms, again and again. 4 × K = 4 a day.
-    let mut minute = 0;
-    for _ in 0..6 {
-        env.at(minute, &s).await;
-        env.turn(&s).await;
-        env.clock.advance(Duration::minutes(1));
-        env.human_post(task.id).await;
-        env.turn(&s).await;
-        minute += 10;
-    }
-    assert_eq!(env.nudges(task.id).await, 4);
-});
-
 store_matrix!(
     kill_switch_stops_next_pass,
     |store: Arc<dyn Store>| async move {
@@ -1025,8 +1004,9 @@ store_matrix!(a_parent_with_live_children_is_not_nudged, |store: Arc<
         .await
         .unwrap();
     assert_eq!(child.parent_id, Some(parent.id));
-    // Worked on by another (offline) session.
-    let other = env.session(PA).await;
+    // Worked on by another agent's (offline) session: one of the holder's own agent would
+    // be adopted by it.
+    let other = env.session_on(PA, "mini").await;
     assert!(matches!(
         env.tasks.claim(&other, child.id).await.unwrap(),
         ClaimOutcome::Claimed(_)
@@ -1467,3 +1447,24 @@ store_matrix!(autonomy_block_loses_to_a_new_turn, |store: Arc<
             .is_some()
     );
 });
+
+store_matrix!(
+    an_orphaned_task_is_nudged_in_the_agents_live_session,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let (old, task) = env.holding("resume").await;
+        assert_eq!(env.at(0, &old).await.nudged, 1);
+        // The holding session ends; the same agent (project, host, harness) is back.
+        env.clock.advance(Duration::minutes(10));
+        let live = env.session(PA).await;
+        assert_eq!(live.agent.id, old.agent.id);
+        env.subscription(&live).await;
+        env.idle_for(&live, 16).await;
+        env.prompts(live.session.id);
+        assert_eq!(env.at(30, &live).await.nudged, 1);
+        let t = env.get(task.id).await;
+        assert_eq!(t.owner_session_id, Some(live.session.id));
+        assert_eq!(t.status, TaskStatus::Claimed);
+        assert_eq!(env.prompts(live.session.id).len(), 1);
+    }
+);

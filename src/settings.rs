@@ -608,7 +608,7 @@ pub static KEYS: [KeySpec; 48] = [
         label: "Autonomy",
         help: "Whether Axle keeps this project's agents working on their own: resume wakes an \
                idle agent holding an unfinished task and, after the nudges below with no \
-               progress, hands the task to you; pick up also routes the next open task \
+               progress, also shows it to you; pick up also routes the next open task \
                (highest priority first) that has sat unclaimed to an idle agent holding \
                nothing; chain also hands an agent \
                the next task as soon as it finishes one. Limits, quiet hours, plans and review \
@@ -621,8 +621,7 @@ pub static KEYS: [KeySpec; 48] = [
     KeySpec {
         key: "work.autonomy_idle_minutes",
         label: "Autonomy idle time",
-        help: "Minutes an agent must be idle before autonomy nudges it or routes it a task; \
-               also the unit the gap between nudges doubles from.",
+        help: "Minutes an agent must be idle before autonomy nudges it or routes it a task.",
         kind: Kind::Int { min: 5, max: 240 },
         per_project: true,
         enforced: true,
@@ -630,9 +629,9 @@ pub static KEYS: [KeySpec; 48] = [
     },
     KeySpec {
         key: "work.autonomy_max_nudges",
-        label: "Autonomy nudges before stopping",
+        label: "Autonomy nudges before flagging",
         help: "Nudges without progress (a status change, declared paths or a push to its pull \
-               request) before Axle stops and the task goes to Needs you.",
+               request) after which the task shows in Needs you. Autonomy keeps nudging it.",
         kind: Kind::Int { min: 1, max: 10 },
         per_project: true,
         enforced: true,

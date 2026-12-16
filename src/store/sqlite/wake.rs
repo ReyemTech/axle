@@ -343,7 +343,7 @@ impl SqliteStore {
                FROM wake_attempts
               WHERE scope_id = ?1 AND kind = 'wake'
                 AND session_id IN (SELECT value FROM json_each(?2))
-                AND (created_at >= ?4 OR task_id = ?5)
+                AND created_at >= ?4
               GROUP BY session_id",
         )
         .bind(self.db.scope())

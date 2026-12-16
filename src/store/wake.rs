@@ -54,8 +54,9 @@ pub struct AttemptQuery {
 /// What `Store::wake_caps` counts for each of `sessions`, all from kind `wake` rows: the
 /// session caps' `sent` prompts (`coalesced` rows skipped) since `minute_since` and
 /// `hour_since`, and with `task`, its `sent` wakes since `gap_since` and its `failed`,
-/// `held` or `refused` ones ever. Rows older than `hour_since` are read only about `task`,
-/// so `minute_since` and `gap_since` must not be before it.
+/// `held` or `refused` ones since `hour_since` (a failure is retried after an hour, never
+/// given up on). Rows older than `hour_since` are not read, so `minute_since` and
+/// `gap_since` must not be before it.
 #[derive(Debug, Clone)]
 pub struct WakeCapQuery {
     pub sessions: Vec<SessionId>,
@@ -72,7 +73,7 @@ pub struct WakeCaps {
     pub last_hour: u32,
     /// `sent` wakes about the query's task since `gap_since`.
     pub task_recent: u32,
-    /// `failed`, `held` or `refused` wakes about the query's task, ever.
+    /// `failed`, `held` or `refused` wakes about the query's task since `hour_since`.
     pub task_gave_up: u32,
 }
 

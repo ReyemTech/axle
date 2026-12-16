@@ -8,6 +8,7 @@
 pub mod guards;
 mod new_task;
 mod not_routed;
+mod orphans;
 mod pending;
 
 pub use new_task::Announced;
@@ -610,6 +611,9 @@ impl WakeService {
         trigger: WakeTrigger,
         from: Option<AgentId>,
     ) -> StoreResult<Option<SessionId>> {
+        // An owner session that ended hands the task to its agent's live session first.
+        let adopted = self.adopt_task(task).await?;
+        let task = adopted.as_ref().unwrap_or(task);
         let (Some(session), Some(owner)) = (task.owner_session_id, task.owner_agent_id) else {
             return Ok(None);
         };
@@ -628,6 +632,8 @@ impl WakeService {
     /// If a prior attempt reserved the session but failed to publish its outbox event, retry
     /// that same id so bridges can deduplicate a previously delivered copy.
     pub async fn wake_restack_owner(&self, task: &Task, id: &str) -> StoreResult<bool> {
+        let adopted = self.adopt_task(task).await?;
+        let task = adopted.as_ref().unwrap_or(task);
         let Some(session) = task.owner_session_id else {
             return Ok(false);
         };
@@ -682,6 +688,8 @@ impl WakeService {
         poster: AgentId,
         poster_session: SessionId,
     ) -> StoreResult<Option<SessionId>> {
+        let adopted = self.adopt_task(task).await?;
+        let task = adopted.as_ref().unwrap_or(task);
         let (Some(session), Some(owner)) = (task.owner_session_id, task.owner_agent_id) else {
             return Ok(None);
         };
@@ -1101,8 +1109,9 @@ impl WakeService {
     }
 
     /// Defers a wake of `session` about `task` for `why` (busy, or a cap): one `pending_wakes`
-    /// row per session and task (a later trigger replaces it), a `deferred` attempt, and,
-    /// when the row is new, a `wake_deferred` history event; both carry `why`.
+    /// row per session and task (a later trigger replaces it, unless the row's own reason must
+    /// stay: see `orphans::keeps`), a `deferred` attempt, and, when the row is new, a
+    /// `wake_deferred` history event; both carry `why`.
     async fn defer(
         &self,
         task: &Task,
@@ -1112,15 +1121,23 @@ impl WakeService {
         why: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
+        // Guarded in the write: a pending row whose reason must stay is not replaced.
+        let keep: Vec<WakeTrigger> = WakeTrigger::ALL
+            .into_iter()
+            .filter(|old| orphans::keeps(*old, trigger))
+            .collect();
         let new = self
             .store
-            .defer_wake(&PendingWake {
-                session,
-                task: Some(task.id),
-                trigger,
-                from,
-                at: now,
-            })
+            .defer_wake_keeping(
+                &PendingWake {
+                    session,
+                    task: Some(task.id),
+                    trigger,
+                    from,
+                    at: now,
+                },
+                &keep,
+            )
             .await?;
         self.log(Attempt {
             trigger,
@@ -1206,6 +1223,11 @@ impl WakeService {
                     && let Some(agent) = self.store.get_agent(s.agent_id).await?
                     && !self.takes_new_work(&task, &agent, &s, now).await?
                 {
+                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    continue;
+                }
+                // What it reports went away meanwhile (CI fixed, review answered, PR closed).
+                if !self.still_needed(&row, &task).await? {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
                 }
@@ -2184,6 +2206,8 @@ impl WakeService {
         }
         // Watchers that died without releasing: their `monitor` channel stops counting.
         self.store.expire_receivers(now).await?;
+        // Turns whose end was lost count as idle again, so what waits on them goes out.
+        self.release_stuck_turns().await?;
         for (session, task) in self.store.expire_reservations(now).await? {
             self.follow_up(session, task, WakeOutcome::Expired, None, now)
                 .await?;
@@ -2223,10 +2247,8 @@ impl WakeService {
     /// clock's now; returns how many. Nothing when the retention is off.
     ///
     /// The session and daily caps read an hour or a day back, well inside any retention.
-    /// Two reads go further and then see only the retention: `gave_up` (`since` the epoch:
-    /// "did a wake of this session for this task ever fail?") and autonomy's resume count
-    /// since a task's last progress. Both are fine with 30 days: a give-up or a nudge count
-    /// that old is stale, and the session may well be worth trying again.
+    /// One read goes further and then sees only the retention: autonomy's resume count since
+    /// a task's last progress. That is fine with 30 days: a nudge count that old is stale.
     pub async fn prune_log(&self) -> StoreResult<u64> {
         let Some(keep) = self.log_retention else {
             return Ok(0);
@@ -2386,8 +2408,8 @@ impl WakeService {
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the
     /// session's reservation when it is task-less or for `task`, are logged with a
-    /// `wake_failed` history event, and the router never tries that session for the task
-    /// again. `Sent` (the prompt reached the harness) adds a `wake_sent` history event; the
+    /// `wake_failed` history event, and the router passes that session over for the task for
+    /// an hour. `Sent` (the prompt reached the harness) adds a `wake_sent` history event; the
     /// router already logged the `sent` row the caps count. Other outcomes are logged as they
     /// are.
     ///
@@ -2667,9 +2689,9 @@ impl WakeService {
         Ok(caps.get(&session).is_some_and(|c| c.task_recent > 0))
     }
 
-    /// Whether a wake of `session` for `task` ever failed, was held or was refused: in
-    /// practice within the wake-log retention (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30
-    /// days), since older rows are pruned. That is fine: a give-up that old is stale.
+    /// Whether a wake of `session` for `task` failed, was held or was refused within the
+    /// last hour: the router passes the session over for the task until then, then tries it
+    /// again (a give-up is never permanent).
     pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
         let caps = self
             .caps_of(&[session], Some(task), self.clock.now())

@@ -471,8 +471,28 @@ async fn key_explains_autonomy_chips() {
 
 // ---------------------------------------------------------------- No progress, history
 
-/// Nudges the held task three times with no progress, so the fourth pass blocks it.
+/// A custom lifecycle policy that blocks the task once K nudges went unanswered, as the
+/// built-in policy did before it learned to keep nudging.
+struct StopAtK;
+
+impl axle::embed::policy::LifecyclePolicy for StopAtK {
+    fn resume(
+        &self,
+        ctx: &axle::embed::policy::PolicyCtx,
+        input: &axle::embed::policy::ResumeInput,
+    ) -> axle::embed::policy::ResumeAction {
+        use axle::embed::policy::{BuiltinPolicy, ResumeAction};
+        match BuiltinPolicy.resume(ctx, input) {
+            ResumeAction::Nudge(n) if n > input.max_nudges => ResumeAction::Stop,
+            other => other,
+        }
+    }
+}
+
+/// Nudges the held task three times with no progress, so the fourth pass blocks it (under a
+/// custom policy: the built-in one never blocks).
 async fn stopped(app: &App) -> (Resolved, Task) {
+    app.state.lifecycle.set_policy(std::sync::Arc::new(StopAtK));
     let (a, task) = holding(app, "Keep going").await;
     for _ in 0..3 {
         assert_eq!(pass(app, &a).await.nudged, 1);
@@ -797,8 +817,7 @@ async fn planning_stop_shows_card() {
         assert_eq!(pass(&app, &a).await.nudged, 1);
         turn(&app, &a, 8 * 60).await;
     }
-    let stop = pass(&app, &a).await;
-    assert_eq!((stop.nudged, stop.blocked), (0, 0));
+    app.state.autonomy.publish().await.unwrap();
     let cookie = app.login().await;
     let board = app.get("/ui/needs", Some(&cookie)).await;
     let kinds: Vec<String> = board
@@ -809,7 +828,10 @@ async fn planning_stop_shows_card() {
     assert_eq!(kinds, vec!["no-progress"], "{kinds:?}");
     let text = words(&board);
     assert!(text.contains("Axle nudged this task 3 times"), "{text}");
-    assert!(text.contains("Autonomy stopped for this task."), "{text}");
+    assert!(text.contains("Autonomy keeps nudging it"), "{text}");
+    // Flagged, not stopped: the next pass nudges it again, and it stays planning.
+    let next = pass(&app, &a).await;
+    assert_eq!((next.nudged, next.blocked), (1, 0));
     let actions: Vec<String> = board
         .html()
         .select(&Selector::parse("#needs-you .need-card form").unwrap())
@@ -863,11 +885,10 @@ async fn no_progress_card_leaves_when_the_children_finish() {
     );
 }
 
-/// A stopped planning task shows as No progress only at a real intervention point: not while
-/// its owner works (the last nudge started a long turn), not the moment it goes idle, but
-/// once it has been idle the full idle interval.
+/// The No progress flag stays while the owner works: it is about unanswered nudges, not
+/// about the turn in progress.
 #[tokio::test]
-async fn planning_stop_waits_for_an_idle_owner() {
+async fn no_progress_flag_stays_while_the_owner_works() {
     let app = app().await;
     let a = app.agent(WEB, "mbp", "claude-code").await;
     reading(&app, &a, &[(300, 10.0), (10080, 10.0)]).await;
@@ -898,12 +919,11 @@ async fn planning_stop_waits_for_an_idle_owner() {
         .await
         .unwrap();
     set_mode(&app, &a, "resume").await;
-    for _ in 0..2 {
+    for _ in 0..3 {
         assert_eq!(pass(&app, &a).await.nudged, 1);
         turn(&app, &a, 8 * 60).await;
     }
-    // The third nudge starts a long turn: busy well past the last backoff.
-    assert_eq!(pass(&app, &a).await.nudged, 1);
+    // A long turn starts.
     app.state
         .store
         .report_turn(
@@ -914,37 +934,17 @@ async fn planning_stop_waits_for_an_idle_owner() {
         )
         .await
         .unwrap();
-    app.clock.advance(time::Duration::hours(9));
     keep_alive(&app, &a).await;
-    let need_kinds = |page: &Page| {
-        page.html()
-            .select(&Selector::parse("#needs-you .need-card").unwrap())
-            .map(|c| c.value().attr("data-need").unwrap().to_string())
-            .collect::<Vec<_>>()
-    };
+    app.state.autonomy.publish().await.unwrap();
     let cookie = app.login().await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
-    assert!(need_kinds(&board).is_empty(), "busy owner: no card");
-    // The turn ends: idle, but not yet for the idle interval.
-    app.state
-        .store
-        .report_turn(
-            a.session.id,
-            Some(TurnState::Idle),
-            Some(WakeChannel::ClaudeSocket),
-            app.clock.now(),
-        )
-        .await
-        .unwrap();
-    app.clock.advance(time::Duration::minutes(1));
-    keep_alive(&app, &a).await;
     let board = app.get("/ui/needs", Some(&cookie)).await;
-    assert!(need_kinds(&board).is_empty(), "just idle: no card");
-    // Idle the full interval: the card.
-    app.clock.advance(time::Duration::minutes(15));
-    keep_alive(&app, &a).await;
-    let board = app.get("/ui/needs", Some(&cookie)).await;
-    assert_eq!(need_kinds(&board), vec!["no-progress"]);
+    let kinds: Vec<String> = board
+        .html()
+        .select(&Selector::parse("#needs-you .need-card").unwrap())
+        .map(|c| c.value().attr("data-need").unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, vec!["no-progress"]);
+    assert!(words(&board).contains(&task.title));
 }
 
 /// Keeps `a` live and its leases running, without a pass.

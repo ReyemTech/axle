@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use crate::domain::{AgentId, Priority, ProjectId, TaskId, TaskStatus};
+use crate::domain::{AgentId, Priority, ProjectId, TaskId};
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
 use crate::service::settings;
@@ -54,7 +54,8 @@ pub struct StatusSnapshot {
     /// Each task autonomy is resuming, with the nudge it reached (under its home project's
     /// threshold).
     pub nudges: Vec<TaskNudge>,
-    /// Planning tasks autonomy stopped nudging (`AutonomyService::stopped_planning`).
+    /// Planning and claimed tasks flagged after `work.autonomy_max_nudges` nudges without
+    /// progress (`AutonomyService::stopped_planning`; the name is kept for stored snapshots).
     pub stopped_planning: Vec<StoppedPlanning>,
 }
 
@@ -222,7 +223,7 @@ impl AutonomyService {
                     nudge: n.nudge,
                     of: n.of,
                 });
-                if n.task.status == TaskStatus::Planning && n.task.project_id == s.project {
+                if super::flaggable(&n.task) && n.task.project_id == s.project {
                     planning.push((n, a.idle_minutes, a.max_nudges));
                 }
             }
