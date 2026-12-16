@@ -242,7 +242,9 @@ pass acts on it. A merge reaches the Merged stage without any GitHub request.
 - **A read and a patch at once.** Each snapshot row has a revision, and a patch and a full
   read both write under it (a compare-and-swap). A full read that started before a patch
   arrived applies that patch again on top of what it read, under the same ordering, so the
-  patch is not lost; a read that started after it replaces it.
+  patch is not lost; a read that started after it replaces it. A merge's follow-up record is
+  written in the same transaction as its snapshot, so only the winning write records one, and
+  a failed write records nothing that a retry would skip.
 - **Drift.** A full read that started after a patch judges each field the patch wrote:
   **confirmed** when it read the same value, **corrected** when not. The Health tab counts
   patched, confirmed and corrected fields per field and event over 7 days; the counters are

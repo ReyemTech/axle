@@ -2531,6 +2531,19 @@ impl Store for PausingStore {
         self.inner.replace_pr_snapshot(s, expected_revision).await
     }
 
+    async fn write_pr_snapshot_merge(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: Option<i64>,
+        merge: Option<&DeliveryMergeWrite<'_>>,
+    ) -> StoreResult<bool> {
+        self.before("write_pr_snapshot_merge").await;
+        self.maybe_fail("write_pr_snapshot_merge")?;
+        self.inner
+            .write_pr_snapshot_merge(s, expected_revision, merge)
+            .await
+    }
+
     async fn record_patch_drift(
         &self,
         rows: &[axle::store::PatchDriftWrite<'_>],

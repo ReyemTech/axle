@@ -1,24 +1,24 @@
 //! The delivery engine's work queue (see `store::engine`).
 
-use sqlx::Row;
 use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::store::BranchSide;
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
     ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
     WorkEnd,
 };
+use crate::store::{BranchSide, DeliveryMergeWrite};
 use crate::store::{
     ENGINE_WORK_LIST_MAX, EngineObservation, NewEngineObservation, ObservationTally,
     RepoSnapshotCount, Source, cut_observation_error,
 };
 
 use super::PostgresStore;
-use super::common::{begin, parse_text};
+use super::common::{begin, parse_text, scope_lock};
 
 macro_rules! work_cols {
     () => {
@@ -62,6 +62,74 @@ fn work_from(r: &PgRow) -> StoreResult<EngineWork> {
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })
+}
+
+/// Inserts the snapshot row of `s.key` only when there is none; whether it wrote.
+async fn insert_snapshot(c: &mut PgConnection, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+    let n = sqlx::query(
+        "INSERT INTO pr_snapshots
+             (forge, host, repo_path, number, head_sha, base_sha, state, draft, ci,
+              merge_state, patch_hash, snapshot, credential, taken_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ON CONFLICT (scope_id, forge, host, repo_path, number) DO NOTHING",
+    )
+    .bind(&s.key.forge)
+    .bind(&s.key.host)
+    .bind(&s.key.repo_path)
+    .bind(s.key.number)
+    .bind(s.head_sha)
+    .bind(s.base_sha)
+    .bind(s.state)
+    .bind(s.draft)
+    .bind(s.ci)
+    .bind(s.merge_state)
+    .bind(s.patch_hash)
+    .bind(s.snapshot)
+    .bind(s.credential)
+    .bind(s.taken_at)
+    .execute(&mut *c)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// Replaces the snapshot row of `s.key` while its `revision` is `expected_revision`;
+/// whether it wrote.
+async fn replace_snapshot(
+    c: &mut PgConnection,
+    s: &SnapshotWrite<'_>,
+    expected_revision: i64,
+) -> StoreResult<bool> {
+    // One statement: the `revision` in the `WHERE` is the rule, so of two writers that
+    // read the same revision exactly one wins (the loser re-checks it after the winner's
+    // row lock is released, and no longer matches).
+    let n = sqlx::query(
+        "UPDATE pr_snapshots
+            SET head_sha = $5, base_sha = $6, state = $7, draft = $8, ci = $9,
+                merge_state = $10, patch_hash = $11, snapshot = $12, credential = $13,
+                taken_at = $14, revision = revision + 1
+          WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
+            AND revision = $15",
+    )
+    .bind(&s.key.forge)
+    .bind(&s.key.host)
+    .bind(&s.key.repo_path)
+    .bind(s.key.number)
+    .bind(s.head_sha)
+    .bind(s.base_sha)
+    .bind(s.state)
+    .bind(s.draft)
+    .bind(s.ci)
+    .bind(s.merge_state)
+    .bind(s.patch_hash)
+    .bind(s.snapshot)
+    .bind(s.credential)
+    .bind(s.taken_at)
+    .bind(expected_revision)
+    .execute(&mut *c)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
 }
 
 impl PostgresStore {
@@ -371,33 +439,7 @@ impl PostgresStore {
     }
 
     pub(super) async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
-        let mut tx = begin(&self.db).await?;
-        let n = sqlx::query(
-            "INSERT INTO pr_snapshots
-                 (forge, host, repo_path, number, head_sha, base_sha, state, draft, ci,
-                  merge_state, patch_hash, snapshot, credential, taken_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT (scope_id, forge, host, repo_path, number) DO NOTHING",
-        )
-        .bind(&s.key.forge)
-        .bind(&s.key.host)
-        .bind(&s.key.repo_path)
-        .bind(s.key.number)
-        .bind(s.head_sha)
-        .bind(s.base_sha)
-        .bind(s.state)
-        .bind(s.draft)
-        .bind(s.ci)
-        .bind(s.merge_state)
-        .bind(s.patch_hash)
-        .bind(s.snapshot)
-        .bind(s.credential)
-        .bind(s.taken_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        tx.commit().await?;
-        Ok(n == 1)
+        self.write_pr_snapshot_merge(s, None, None).await
     }
 
     pub(super) async fn replace_pr_snapshot(
@@ -405,38 +447,35 @@ impl PostgresStore {
         s: &SnapshotWrite<'_>,
         expected_revision: i64,
     ) -> StoreResult<bool> {
+        self.write_pr_snapshot_merge(s, Some(expected_revision), None)
+            .await
+    }
+
+    pub(super) async fn write_pr_snapshot_merge(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: Option<i64>,
+        merge: Option<&DeliveryMergeWrite<'_>>,
+    ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        // One statement: the `revision` in the `WHERE` is the rule, so of two writers that
-        // read the same revision exactly one wins (the loser re-checks it after the
-        // winner's row lock is released, and no longer matches).
-        let n = sqlx::query(
-            "UPDATE pr_snapshots
-                SET head_sha = $5, base_sha = $6, state = $7, draft = $8, ci = $9,
-                    merge_state = $10, patch_hash = $11, snapshot = $12, credential = $13,
-                    taken_at = $14, revision = revision + 1
-              WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
-                AND revision = $15",
-        )
-        .bind(&s.key.forge)
-        .bind(&s.key.host)
-        .bind(&s.key.repo_path)
-        .bind(s.key.number)
-        .bind(s.head_sha)
-        .bind(s.base_sha)
-        .bind(s.state)
-        .bind(s.draft)
-        .bind(s.ci)
-        .bind(s.merge_state)
-        .bind(s.patch_hash)
-        .bind(s.snapshot)
-        .bind(s.credential)
-        .bind(s.taken_at)
-        .bind(expected_revision)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        if merge.is_some() {
+            // Before the row lock, in the order `record_delivery_merge` takes it.
+            scope_lock(&mut tx, super::delivery_merges::DELIVERY_MERGES_LOCK).await?;
+        }
+        let wrote = match expected_revision {
+            None => insert_snapshot(&mut tx, s).await?,
+            Some(rev) => replace_snapshot(&mut tx, s, rev).await?,
+        };
+        if !wrote {
+            // A lost write records nothing: the winner records its own merge.
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(w) = merge {
+            super::delivery_merges::record_merge(&mut tx, w).await?;
+        }
         tx.commit().await?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     pub(super) async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
