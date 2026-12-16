@@ -360,6 +360,7 @@ Click **Key** for the legend.
 | urgent priority | Set by you: agents and autonomy take it before anything else waiting. Not the same as urgent mail. |
 | high priority | Picked before normal work; sorted above it in each column, after cards that need you. |
 | low priority | Picked after normal work. Normal priority shows no chip. |
+| fixing: codex@mini / follow-up open | Its owner is away and a [follow-up](delivery.md#follow-ups-any-agent-can-claim) subtask fixes its PR: another agent holds it, or none has claimed it yet. |
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it also shows the task to you as **No progress**, and keeps nudging (past 3 the chip reads "nudge 4 of 3", and so on). |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. Axle computes it in the background (every 30 seconds and shortly after a change); when what it shows is more than 45 seconds old it adds a muted "as of 10:12:04". |
 | Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
@@ -701,6 +702,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Stalled | **Re-dispatch** for a subagent, else **Open the task** |
 | Handoff loaded | **View handoff** |
 | Waiting on agents | **Wake now** |
+| PR needs a fixer | **Open the follow-up** |
 | Anything else | **Open the task** |
 
 Every row also has **Snooze** and, except a Reply, **Dismiss** (see
@@ -822,6 +824,13 @@ CI escalation applies using the configured delay.
   task is done or cancelled, or they stop sharing files; a PR closed and reopened, or replaced by another PR, starts a new
   count. No message is sent for an
   overlap.
+- **PR needs a fixer**: a [follow-up](delivery.md#follow-ups-any-agent-can-claim) subtask
+  on a PR that no agent has claimed for its project's
+  [`work.followup_owner_grace`](#settings) since it was made: "PR #12 needs a fixer", for the
+  task whose PR it fixes, with the reason ("Its CI follow-up has waited 12m and no agent has claimed
+  it; the task's owner is away.") and **Open the follow-up**. It goes away once an agent
+  claims it. When cards about the same PR are already shown (CI failing, PR conflict, Review
+  cap reached), each gets the reason instead of a card of its own.
 - **Review cap reached**: an open task whose open PR has as many review rounds (commits Codex
   reviewed, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
   project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with
@@ -883,12 +892,13 @@ Each card kind is one of two classes:
   you, No progress, Waiting on agents, Reply, Handoff ready, Handoff loaded, Review cap
   reached, and a Review of a task you created.
 - **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
-  failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, Stalled, and a
-  Review of a task an agent created. A problem shows only once it has lasted its project's
+  failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, PR needs a fixer,
+  Stalled, and a Review of a task an agent created. A problem shows only once it has lasted its project's
   [`needs_you.escalate_after_hours`](#settings) (6 hours by default; 0 shows problems at
   once). PR conflict and overlap use `needs_you.conflict_after_hours` instead when it is set
   for the project or as your default (there 0 means never). Stalled waits only its own
-  trigger, `work.stall_minutes` of no activity, not the hours on top.
+  trigger, `work.stall_minutes` of no activity, not the hours on top; PR needs a fixer waits
+  only `work.followup_owner_grace`.
 
 A problem's "waiting" time counts from when the problem started, not from Axle's last check:
 CI failing from when CI went red (a push that is still red keeps the start; it resets once
@@ -960,7 +970,9 @@ conversation.
   [re-raises](delivery.md#review-rounds-and-findings) a resolved thread on unchanged lines
   is listed under Not blocking with "re-raised" next to it.
   The In PR row links to the checks and the Merged row to the merge commit; a stalled PR
-  says why. With [`delivery.allow_ui_merge`](#settings) on and a merge token set, **Merge
+  says why. Each open [follow-up](delivery.md#follow-ups-any-agent-can-claim) on the PR is a
+  line linking to its subtask: "Follow-up on PR #12 (CI): claimed by codex@mini", or "open,
+  not claimed yet". A finished one leaves the panel; its *child done* stays in the history. With [`delivery.allow_ui_merge`](#settings) on and a merge token set, **Merge
   PR** sits under the status line: pressable only when the PR is ready, otherwise disabled
   with the reasons listed in words. A PR stacked on another open PR (its base is that PR's
   head branch, not the default branch) says "Stacked on #458, which hasn't merged yet. Merge

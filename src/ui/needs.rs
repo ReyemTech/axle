@@ -17,6 +17,9 @@
 //!   overlap", naming both PRs and the shared files);
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
 //!   reached", with a link to the PR);
+//! - an open follow-up subtask on a PR (`service::delivery::followup`) that no agent has
+//!   claimed for its project's `work.followup_owner_grace` ("PR needs a fixer"; folded into
+//!   a card already about the same PR, such as CI failing, PR conflict or review cap);
 //! - a stalled delegation or claimed task: no activity for its project's `work.stall_minutes`
 //!   ("Stalled", with Re-dispatch, Release and Dismiss);
 //! - an unarchived human-due message at or above its project's `needs_you.min_importance`
@@ -82,6 +85,8 @@ pub enum Need {
     /// Autonomy nudged the holder K times without progress and blocked the task on the
     /// human (replaces its "Blocked on you" card).
     NoProgress,
+    /// A follow-up subtask on a PR no agent has claimed for `work.followup_owner_grace`.
+    PrFixer,
     /// A delegation or claimed task with no activity for `work.stall_minutes`.
     Stalled,
     /// A session handoff is saved and the human types `/clear` (no pane driver).
@@ -116,6 +121,7 @@ impl Need {
             | Need::MergedElsewhere
             | Need::PrConflict
             | Need::PrOverlap
+            | Need::PrFixer
             | Need::Stalled
             | Need::Review => Class::Problem,
         }
@@ -136,6 +142,7 @@ impl Need {
             Need::ReviewCap => "review-cap",
             Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
+            Need::PrFixer => "pr-fixer",
             Need::Stalled => "stalled",
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
@@ -159,6 +166,7 @@ impl Need {
             Need::ReviewCap => "Review cap reached",
             Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
+            Need::PrFixer => "PR needs a fixer",
             Need::Stalled => "Stalled",
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
@@ -184,6 +192,7 @@ impl Need {
             Need::ReviewCap => ("review cap reached", "review caps reached"),
             Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
+            Need::PrFixer => ("PR needs a fixer", "PRs need a fixer"),
             Need::Stalled => ("stalled", "stalled"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
@@ -542,7 +551,8 @@ pub(super) fn peer_line(text: &str, max: usize) -> String {
 /// - CI failing: the head SHA and the failing checks;
 /// - PR closed, merged elsewhere, conflict: the PR number and head SHA (overlap: both PRs');
 /// - Stalled: the last activity; Review: when it entered review;
-/// - Review cap: the PR number and rounds; handoffs: the handoff.
+/// - Review cap: the PR number and rounds; handoffs: the handoff;
+/// - PR needs a fixer: the follow-up subtask (folded into a PR's card, it joins that card's).
 pub fn fingerprint(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -607,6 +617,7 @@ enum Source {
     Conflict,
     Overlap,
     ReviewCap,
+    Fixers,
     Stalled,
     Handoffs,
     GithubApp,
@@ -614,7 +625,7 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 14] = [
+const EVERY_SOURCE: [Source; 15] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -624,6 +635,7 @@ const EVERY_SOURCE: [Source; 14] = [
     Source::Conflict,
     Source::Overlap,
     Source::ReviewCap,
+    Source::Fixers,
     Source::Stalled,
     Source::Handoffs,
     Source::GithubApp,
@@ -660,6 +672,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "pr-conflict" => (&[Source::Conflict], ids(subject)),
         "pr-overlap" => (&[Source::Overlap], ids(subject)),
         "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
+        "pr-fixer" => (&[Source::Fixers], ids(subject)),
         "stalled" => (
             &[Source::Stalled],
             match subject.split_once(':') {
@@ -674,11 +687,24 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         _ => return Ok(None),
     };
     let mut labels = Labels::load(&*state.store).await?.only(tasks);
-    Ok(cards_from(state, &mut labels, from)
-        .await?
-        .into_iter()
-        .find(|c| c.key == key))
+    let mut cards = cards_from(state, &mut labels, from).await?;
+    // A PR card may hold a follow-up's reason (`fixer_needs`), which its fingerprint covers:
+    // fold it in as the full read does (follow-ups are not among the card's own tasks).
+    if from.iter().any(|s| PR_SOURCES.contains(s)) {
+        let mut every = Labels::load(&*state.store).await?;
+        let all = settings::all_effective(&*state.store).await?;
+        fixer_needs(&mut every, &all, state.clock.now(), &mut cards).await?;
+    }
+    Ok(cards.into_iter().find(|c| c.key == key))
 }
+
+/// The builders whose cards name a PR, which a "PR needs a fixer" reason folds into.
+const PR_SOURCES: [Source; 4] = [
+    Source::Delivery,
+    Source::Conflict,
+    Source::Overlap,
+    Source::ReviewCap,
+];
 
 /// A reply card's identity, from its message: what `card_by_key` checks for `reply:<id>`.
 async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>> {
@@ -955,6 +981,9 @@ async fn cards_from(
     if want(Source::ReviewCap) {
         cards.extend(review_cap_needs(state, labels, &all, now).await?);
     }
+    if want(Source::Fixers) {
+        fixer_needs(labels, &all, now, &mut cards).await?;
+    }
     if want(Source::Stalled) {
         cards.extend(stalled_needs(state, labels, &all, now).await?);
     }
@@ -1119,6 +1148,8 @@ pub enum Class {
 /// - Decisions: at once.
 /// - PR conflict and overlap: `needs_you.conflict_after_hours` when it is set for the project
 ///   or the owner (0: never), else `needs_you.escalate_after_hours`.
+/// - PR needs a fixer: at once. Its own trigger, `work.followup_owner_grace` unclaimed, is
+///   its grace period.
 /// - Stalled: at once. Its own trigger, `work.stall_minutes` of no activity, is its grace
 ///   period; waiting the escalation hours on top would hide a dead session for most of a day.
 /// - Every other problem: `needs_you.escalate_after_hours` (0: at once).
@@ -1128,7 +1159,7 @@ pub fn escalate_after(settings: &Effective, kind: Need) -> Option<Duration> {
     let escalate = || Some(Duration::hours(settings.escalate_after_hours()));
     match kind {
         _ if kind.class() == Class::Decision => Some(Duration::ZERO),
-        Need::Stalled => Some(Duration::ZERO),
+        Need::Stalled | Need::PrFixer => Some(Duration::ZERO),
         Need::PrConflict | Need::PrOverlap => match settings.conflict_after_hours() {
             Some(set) => set.map(Duration::hours),
             None => escalate(),
@@ -1147,6 +1178,120 @@ fn escalated(
     now: OffsetDateTime,
 ) -> bool {
     escalate_after(all.get(Some(project)), kind).is_some_and(|after| now - start >= after)
+}
+
+/// "PR needs a fixer": open follow-up subtasks (`service::delivery::followup`) no agent has
+/// claimed for their project's `work.followup_owner_grace`, counted from when the subtask was
+/// made. Cards already in `cards` about the same task and PR (CI failing, PR conflict, review
+/// cap) get the reason added instead of a card of its own. Oldest first.
+async fn fixer_needs(
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+    cards: &mut Vec<NeedCard>,
+) -> StoreResult<()> {
+    use crate::service::delivery::followup::{self, followup_round};
+    let mut open: Vec<(Task, TaskId, followup::FollowupKind, i64, String)> = labels
+        .tasks_in(TaskStatus::Open)
+        .await?
+        .into_iter()
+        .filter(|t| t.owner_agent_id.is_none())
+        .filter_map(|t| {
+            let parent = t.parent_id?;
+            let (kind, number, repo) = followup_round(&t)?;
+            let pull = format!("/{repo}/pull/{number}");
+            let grace = Duration::minutes(all.get(Some(t.project_id)).followup_owner_grace());
+            (now - t.created_at > grace).then_some((t, parent, kind, number, pull))
+        })
+        .collect();
+    open.sort_by_key(|(t, ..)| (t.created_at, t.id));
+    // The tasks the PR cards are about (read already by their builders), to tell which PR
+    // task a follow-up fixes.
+    let mut about: std::collections::HashMap<TaskId, Task> = std::collections::HashMap::new();
+    if !open.is_empty() {
+        for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+            about.extend(
+                labels
+                    .tasks_in(status)
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.id, t)),
+            );
+        }
+    }
+    let parents: Vec<TaskId> = open.iter().map(|(_, p, ..)| *p).collect();
+    labels.prefetch_titles(&parents).await?;
+    for (t, parent, kind, number, pull) in open {
+        let reason = format!(
+            "Its {} follow-up has waited {} and no agent has claimed it; the task's owner is \
+             away.",
+            kind.label(),
+            waited(now, t.created_at)
+        );
+        // Cards already about this PR of the parent say it, with the reason added: every one,
+        // so checking one card by key (`card_by_key`) folds it the same way.
+        let mut folded = false;
+        for c in cards.iter_mut().filter(|c| {
+            let fixes = match c.about {
+                Some(id) if id == parent => true,
+                Some(id) => about.get(&id).is_some_and(|a| followup::fixes(&t, a)),
+                None => false,
+            };
+            fixes && c.pr_url.as_deref().is_some_and(|u| u.ends_with(&pull))
+        }) {
+            c.preview = Some(match c.preview.take() {
+                Some(p) => format!("{p}. {reason}"),
+                None => reason.clone(),
+            });
+            // A new follow-up brings a hidden card back.
+            c.fingerprint = fingerprint(&[&c.fingerprint, &t.id.to_string()]);
+            folded = true;
+        }
+        if folded {
+            continue;
+        }
+        cards.push(NeedCard {
+            need: Need::PrFixer,
+            class: Need::PrFixer.class(),
+            aspect: "review",
+            title: format!("PR #{number} needs a fixer"),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: None,
+            // The task it fixes: the one it names beside it, else its parent.
+            task_title: match about
+                .values()
+                .find(|a| a.id != parent && followup::fixes(&t, a))
+            {
+                Some(a) => Some(a.title.clone()),
+                None => labels.task_title(parent).await?,
+            },
+            preview: Some(reason),
+            plan_html: None,
+            waited: waited(now, t.created_at),
+            since: t.created_at.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            key: format!("{}:{}", Need::PrFixer.key(), t.id),
+            fingerprint: fingerprint(&[&t.id.to_string()]),
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            subject: None,
+            priority: Some(t.priority),
+        });
+    }
+    Ok(())
 }
 
 /// Delivery cards, only for `delivering` tasks: CI failing, PR closed unmerged, merged into
