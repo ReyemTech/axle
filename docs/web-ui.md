@@ -523,8 +523,10 @@ It has two tabs:
     projects the credential serves; it links to the setting), spent, **Spent by class**
     (webhook, rule and manual work; reconcile and a repository pass's secondary reads, which
     stop at 75 % of the share), reserved by requests in flight, left, **Reserve left** (the
-    share above that 75 % still free for webhook, rule and manual work) and any backoff
-    after a limit.
+    share above that 75 % still free for webhook, rule and manual work), **Free answers
+    (304)** on the REST row (conditional REST requests GitHub answered 304 Not Modified, at
+    no rate-limit cost, out of those sent, with the hit rate: "12 of 40 conditional (30%)",
+    or "none asked yet") and any backoff after a limit.
     This server's counters, in memory.
   - **Stage rules not used** (when a project lacks later stages): lists the Released and/or
     Deployed stages that are not configured. Those rules do not run and do not create
@@ -554,11 +556,12 @@ It has two tabs:
   **PAT merge** for a stored token; click or tap it for the full key; `none`
   without a write credential), the source of the snapshot it decided on (its origin, a
   webhook's event and delivery id, and the read paths, as text chips: **graphql**, **rest**,
-  or **webhook patch** when a webhook payload patched the snapshot without a read; **not
+  **REST 304** when GitHub answered a conditional REST read 304 Not Modified (the kept answer,
+  free), or **webhook patch** when a webhook payload patched the snapshot without a read; **not
   recorded** on older rows) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token) and source (an origin, or a read path:
-  `?source=webhook|rule|manual|reconcile|graphql|rest|patch`).
+  `?source=webhook|rule|manual|reconcile|graphql|rest|rest304|patch`).
 
   Released and Deployed stage rules run only when that stage is configured for the project.
   If a stage is absent, its rule has no Activity decision; **Stage rules not used** on Health

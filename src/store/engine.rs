@@ -328,22 +328,26 @@ impl WorkOrigin {
 }
 
 stored_word!(
-    /// How the engine got its data. Later steps add paths here (a REST 304).
+    /// How the engine got its data.
     ReadPath {
         Graphql => "graphql",
         Rest => "rest",
+        /// GitHub answered a conditional REST request 304 Not Modified: the kept answer,
+        /// at no rate-limit cost.
+        Rest304 => "rest304",
         /// A webhook payload patched the stored snapshot, with no forge read.
         Patch => "patch",
     }
 );
 
 impl ReadPath {
-    pub const ALL: [ReadPath; 3] = [Self::Graphql, Self::Rest, Self::Patch];
+    pub const ALL: [ReadPath; 4] = [Self::Graphql, Self::Rest, Self::Rest304, Self::Patch];
 
     /// The path in words, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Patch => "webhook patch",
+            Self::Rest304 => "REST 304",
             other => other.as_str(),
         }
     }

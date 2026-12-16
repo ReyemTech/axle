@@ -214,8 +214,20 @@ deployments). The last 25 % stays
 for webhook, rule and manual work, so a busy reconcile never holds back a webhook or a
 **Recheck now**.
 
+**Conditional REST reads.** Every REST read (recent changes, stacks, releases, tags,
+deployments, `pulls/{n}`, `pulls?head=&base=`, compares and PR files) keeps the answer and
+its `ETag` in memory, per credential and URL (about 16 MiB across all credentials, least
+recently used first out). The next read of that URL with the same credential sends
+`If-None-Match`; when GitHub answers `304 Not Modified` the engine uses the kept answer and
+spends nothing of the share, since GitHub does not count a 304 against the rate limit. The
+304's rate headers still move the window. GraphQL has no conditional requests, so GraphQL
+reads are unchanged. GitHub varies ETags on the `Authorization` header and App installation
+tokens rotate hourly, so the hit rate is measured: Health shows each credential's free
+answers out of its conditional requests. The cache starts empty on every restart.
+
 **Every read says where it came from.** Each observation records its origin (and a
-webhook's event and delivery id) and the read paths it used (`graphql`, `rest`); each
+webhook's event and delivery id) and the read paths it used (`graphql`, `rest`, `rest304` for a free 304 answer, shown as
+**REST 304**); each
 snapshot carries that source, and each decision made from it records it too. Older rows say
 `not recorded`. A decision made on a snapshot a webhook patched (below) has the read path
 `patch`, shown as **webhook patch**.
