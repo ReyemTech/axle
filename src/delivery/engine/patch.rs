@@ -634,12 +634,15 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             });
         }
     }
-    // The shadow rollup the patched checks implied, against the forge's: once per read.
+    // The shadow rollup the patched checks implied, against the forge's: once per read, and
+    // only when the read is of the head those checks were patched at.
     if let Some(p) = before
         .iter()
         .rev()
         .find(|p| p.fields.contains(SnapField::Checks))
         && !later.contains(SnapField::Checks)
+        && at_head(p, &read.change.head_sha)
+        && at_head(p, &stored.change.head_sha)
     {
         judged.push(Judged {
             field: ROLLUP_FIELD,
@@ -1656,6 +1659,10 @@ mod tests {
             },
         );
         assert_eq!(rebase(&mut read.clone(), &twice).len(), 2);
+        // A read of another head judges neither the check nor the rollup.
+        let mut moved = read.clone();
+        moved.change.head_sha = "bbb".into();
+        assert!(rebase(&mut moved, &stored).is_empty());
         // The forge's rollup says pending (a required check not yet reported): corrected.
         read.checks.rollup = CheckRollup::Pending;
         assert!(!rebase(&mut read, &stored)[1].confirmed);
