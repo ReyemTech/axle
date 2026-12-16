@@ -12,10 +12,7 @@
 {% endif %}
 {% if let Some((panel, window, stage_query)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}{{ stage_query }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>
 {% if let Some(s) = stage_rules %}<section class="engine-stage-rules" aria-labelledby="engine-stage-rules-title">
-  <div class="section-head">
-    <h2 id="engine-stage-rules-title" class="section-title">Stage rules not used</h2>
-    <span class="muted">Released and Deployed rules do not run, and record no Activity, for a project without those delivery stages</span>
-  </div>
+  {% call layout::section_head("engine-stage-rules-title", "Stage rules not used", "Released and Deployed rules do not run, and record no Activity, for a project without those delivery stages") %}{% endcall %}
   <form class="usage-filters" method="get" action="/ui/engine">
     <input type="hidden" name="window" value="{{ window }}">
     <div class="field">{{ s.picker }}</div>
