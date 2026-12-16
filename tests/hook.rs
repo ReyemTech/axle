@@ -5338,6 +5338,20 @@ store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
     let p = l.state.store.task_push(task).await.unwrap().unwrap();
     assert_eq!((p.head.clone(), p.unpushed), (head(&work), true));
 
+    // Untracked files count as unpushed work even when git is told to hide them.
+    git(&work, &["config", "status.showUntrackedFiles", "no"]);
+    run("cd work && git push").await.unwrap();
+    assert!(
+        l.state
+            .store
+            .task_push(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed
+    );
+    git(&work, &["config", "--unset", "status.showUntrackedFiles"]);
+
     // A bare `git push` whose configured push remote is not origin is not origin's push.
     std::fs::remove_file(work.join("new.txt")).unwrap();
     git(&work, &["config", "branch.feat/a.pushRemote", "fork"]);

@@ -274,7 +274,18 @@ pub fn observed_now() -> String {
 /// `path` is the worktree root, so the server matches the task working there.
 pub async fn body(dir: &Path) -> Option<Value> {
     let path = crate::bridge::workspace::detect(dir).await.worktree?;
-    let status = parse_status(&git(dir, &["status", "--porcelain=v2", "--branch"]).await?);
+    let status = parse_status(
+        &git(
+            dir,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+            ],
+        )
+        .await?,
+    );
     let branch = status.branch?;
     let remote = format!("refs/remotes/origin/{branch}");
     let head = git(
