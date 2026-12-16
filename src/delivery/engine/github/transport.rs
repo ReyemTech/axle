@@ -650,11 +650,25 @@ impl Transport {
             lane.observe_headers(api, &headers);
             lane.state().free_answers += 1;
             source::note_read(ReadPath::Rest304);
-            // A `Link` on the 304 itself is the current one; the kept one stands in for it.
-            if let Some(link) = c.link {
-                headers.entry(LINK).or_insert(link);
+            // A `Link` or `ETag` on the 304 itself is the current one, and is kept for the
+            // next 304; otherwise the kept one stands in for it.
+            let fresh = Cached {
+                etag: headers.get(ETAG).cloned().unwrap_or(c.etag),
+                link: headers.get(LINK).cloned().or(c.link),
+                body: c.body,
+            };
+            if let Some(key) = cache_key
+                && (headers.contains_key(LINK) || headers.contains_key(ETAG))
+            {
+                self.etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(key, fresh.clone());
             }
-            return Ok((headers, c.body, reservation));
+            if let Some(link) = fresh.link {
+                headers.insert(LINK, link);
+            }
+            return Ok((headers, fresh.body, reservation));
         }
         if matches!(api, Api::Rest) {
             lane.observe_rest_rate(&headers);

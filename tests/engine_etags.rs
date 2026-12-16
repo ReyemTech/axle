@@ -117,6 +117,34 @@ async fn a_304_returns_the_kept_answer_and_costs_no_share() {
     assert_eq!((b.conditional, b.free_answers), (1, 1));
 }
 
+/// A `Link` a 304 brings is kept: a later 304 without one still sees the next page.
+#[tokio::test]
+async fn a_304s_link_is_kept_for_the_next_one() {
+    let stub = GithubStub::start().await;
+    let link = "<http://x/pulls?state=closed&page=2>; rel=\"next\"";
+    stub.get(
+        "/repos/acme/web/pulls?state=closed",
+        vec![
+            StubResponse::ok(json!([{ "number": 1 }])).etag("\"p1\""),
+            StubResponse::not_modified().header("link", link),
+            StubResponse::not_modified(),
+        ],
+    );
+    let t = transport(&stub.url, Arc::new(TwoTokens::default()));
+    let r = repo();
+    let mut nexts = Vec::new();
+    for _ in 0..3 {
+        let (body, next) = t
+            .rest_get::<Value>(&r, "/repos/acme/web/pulls?state=closed")
+            .await
+            .unwrap();
+        assert_eq!(body, json!([{ "number": 1 }]));
+        nexts.push(next);
+    }
+    assert_eq!(nexts, [None, Some(2), Some(2)]);
+    assert_eq!(t.budgets()[0].free_answers, 2);
+}
+
 /// GitHub varies ETags on `Authorization`: one credential's ETag is never sent with another.
 #[tokio::test]
 async fn the_cache_is_per_credential() {
