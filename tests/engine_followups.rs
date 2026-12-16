@@ -176,7 +176,10 @@ impl Fx {
             if !m.rule.starts_with("pr_followup:") {
                 continue;
             }
-            let id: uuid::Uuid = m.detail["task"].as_str().unwrap().parse().unwrap();
+            let Some(id) = m.detail["task"].as_str() else {
+                continue;
+            };
+            let id: uuid::Uuid = id.parse().unwrap();
             out.push(
                 self.store
                     .get_task(TaskId::from(id))
@@ -311,4 +314,57 @@ store_matrix!(followups_close_when_clean_again, |store| async move {
         };
         assert_eq!(t.status, want, "{}", t.title);
     }
+});
+
+store_matrix!(
+    same_head_failing_again_opens_a_new_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        f.project(&snap(HEAD)).await;
+        // A re-run fails again on the same head: a second round, the first stays done.
+        f.project(&failing(HEAD)).await;
+        let subs = f.followups().await;
+        let states: Vec<TaskStatus> = subs.iter().map(|t| t.status).collect();
+        assert_eq!(states, [TaskStatus::Done, TaskStatus::Open]);
+    }
+);
+
+store_matrix!(restack_waits_for_the_grace, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    let task = f.store.get_task(f.task).await.unwrap().unwrap();
+    let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+    let opened = f
+        .delivery
+        .share_restack(
+            &f.tasks,
+            &task,
+            &pr,
+            &snap(HEAD).key(),
+            "Parent PR #8 moved.",
+        )
+        .await
+        .unwrap();
+    assert!(opened.is_none(), "the owner is still within the grace");
+    assert!(f.followups().await.is_empty());
+
+    // A later observation past the grace creates the pending round's subtask.
+    f.advance(Duration::minutes(6)).await;
+    f.project(&snap(HEAD)).await;
+    let subs = f.followups().await;
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].title, "Restack PR #9");
+    assert!(subs[0].body.contains("Parent PR #8 moved."));
+    assert!(subs[0].body.contains(".worktrees/"));
+
+    // The owner's push of the restacked head settles it.
+    f.project(&snap(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Done);
 });

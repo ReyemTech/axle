@@ -157,12 +157,14 @@ owner may claim it too. The owner keeps the task, its PR and its history. An idl
 no subtask, only the wake; a PR that is not handoff-ready (unpushed work, a head the owner did
 not push) gets none either.
 
-At most one follow-up per PR and kind is open at a time (recorded as an engine mark on the PR,
-one winner per race). The engine completes it once the PR is clean again for its kind (no open
+At most one follow-up per PR and kind is open at a time (each is a round recorded as an engine
+mark on the PR, one winner per race; a problem that comes back later, even on the same head,
+opens a new round). The engine completes it once the PR is clean again for its kind (no open
 feedback, CI passing, no conflict, or for a restack a new head that does not conflict), marks
 every open one done when the PR merges, and cancels them when it closes unmerged. A subtask
-someone closes by hand stays closed. A restack follow-up is opened only when the restack note
-is raised, not on later observations.
+someone closes by hand stays closed. A restack is remembered from its note: when the owner is
+still within the grace then, its subtask is created by a later observation once the grace has
+passed, unless the PR was restacked meanwhile.
 
 ## What happens at `task_complete`
 

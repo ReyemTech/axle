@@ -6,9 +6,12 @@
 //! no follow-up. The engine completes the subtask once the PR is clean again for its kind
 //! (done when the PR merges, cancelled when it closes).
 //!
-//! At most one follow-up per PR per kind is open. Each one is an engine mark on the PR
-//! (rule `pr_followup:<kind>`, at the head it was opened for) naming the subtask: the mark is
-//! a guarded insert, so a race has one winner and the loser's subtask is cancelled.
+//! At most one follow-up per PR per kind is open. Each one is a round: an engine mark on the
+//! PR (rule `pr_followup:<kind>`, head word `round:<n>`) holding the head it was opened at and
+//! its subtask. Opening a round and creating its subtask are each a guarded insert (the
+//! round mark, then its `round:<n>:create` claim), so a race has one winner and never makes
+//! two subtasks. A restack round opens at the restack note and waits, pending, for the owner's
+//! grace; later observations create its subtask.
 
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -18,7 +21,7 @@ use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::{findings_note, main_red};
 use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot};
 use crate::delivery::engine::restack::shell_word;
-use crate::domain::{Actor, Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
+use crate::domain::{Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
 use crate::mcp::defuse;
 use crate::service::tasks::{Caller, DoneScope, NewTask, TaskService};
 use crate::store::{EngineMark, EngineMarkWrite, PrKey, cap_chars, handoff_ready};
@@ -29,6 +32,15 @@ pub const MARK_PREFIX: &str = "pr_followup:";
 pub const MARK_TASK: &str = "task";
 /// Set on a mark once its subtask is done or cancelled.
 pub const MARK_CLOSED: &str = "closed";
+/// The mark member holding the PR head a round was opened at.
+pub const MARK_HEAD: &str = "head";
+/// The mark member holding a round's facts when its subtask is created later (restack).
+pub const MARK_FACTS: &str = "facts";
+/// A round mark's head word (`round:<n>`): one per occurrence, so a problem that comes back
+/// on the same head gets a round of its own.
+const ROUND: &str = "round:";
+/// The suffix of a round's creation claim (`round:<n>:create`).
+const CREATE: &str = ":create";
 
 /// What a follow-up fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +222,7 @@ fn facts(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark]) -> String {
 fn body(kind: FollowupKind, task: &Task, pr: &TaskPr, branch: &str, facts: &str) -> String {
     let number = pr.number.unwrap_or_default();
     let word = shell_word(branch);
-    let dir = format!(".worktrees/{}-fix", short_id(task.id));
+    let dir = format!(".worktrees/{}-{}", short_id(task.id), kind.as_str());
     format!(
         "PR #{number} ({url}) needs someone to {ask}. Its task {sid} is held by another \
          session that has been busy, quiet or offline, and everything it did is pushed to \
@@ -235,23 +247,32 @@ fn body(kind: FollowupKind, task: &Task, pr: &TaskPr, branch: &str, facts: &str)
     )
 }
 
-/// A follow-up mark still open: its kind, subtask and the head it was opened for.
-struct OpenMark<'a> {
+/// A follow-up round still open: its kind, its subtask (none yet: pending, waiting for the
+/// owner's grace or a lost creation) and its mark.
+struct OpenRound<'a> {
     kind: FollowupKind,
-    task: TaskId,
+    task: Option<TaskId>,
     mark: &'a EngineMark,
 }
 
-fn open_marks(marks: &[EngineMark]) -> Vec<OpenMark<'_>> {
+/// Whether `m` is a round mark (`round:<n>`), not a round's creation claim.
+fn is_round(m: &EngineMark) -> bool {
+    m.head_sha.starts_with(ROUND) && !m.head_sha.ends_with(CREATE)
+}
+
+fn open_rounds(marks: &[EngineMark]) -> Vec<OpenRound<'_>> {
     marks
         .iter()
-        .filter(|m| m.detail[MARK_CLOSED].as_bool() != Some(true))
+        .filter(|m| is_round(m) && m.detail[MARK_CLOSED].as_bool() != Some(true))
         .filter_map(|m| {
             let kind = FollowupKind::from_rule(&m.rule)?;
-            let task = m.detail[MARK_TASK].as_str()?.parse::<uuid::Uuid>().ok()?;
-            Some(OpenMark {
+            let task = m.detail[MARK_TASK]
+                .as_str()
+                .and_then(|t| t.parse::<uuid::Uuid>().ok())
+                .map(TaskId::from);
+            Some(OpenRound {
                 kind,
-                task: TaskId::from(task),
+                task,
                 mark: m,
             })
         })
@@ -262,8 +283,9 @@ impl DeliveryService {
     /// After the projector wrote `snap` (the PR of `task`; `pr`: its row as updated, `None`
     /// for a merged or closed PR): closes each open follow-up whose kind is clean again (done;
     /// every one when the PR merged, cancelled when it closed), then opens a follow-up for each
-    /// kind the PR needs and has none open, when the owner may hand it off
-    /// ([`Self::may_share`]). A subtask closed by hand only flags its mark.
+    /// kind the PR needs and has none open, and the subtask of each pending round, when the
+    /// owner may hand it off ([`Self::may_share`]). A subtask closed by hand only closes its
+    /// round.
     pub async fn settle_followups(
         &self,
         tasks: &TaskService,
@@ -274,43 +296,50 @@ impl DeliveryService {
         let key = snap.key();
         let marks = self.store.engine_marks(&key).await?;
         let mut open = Vec::new();
-        for m in open_marks(&marks) {
+        let mut pending = Vec::new();
+        for r in open_rounds(&marks) {
+            let opened_at = r.mark.detail[MARK_HEAD].as_str().unwrap_or_default();
+            let clean_now = match snap.change.state {
+                CrState::Open => clean(r.kind, snap, &marks, opened_at),
+                _ => true,
+            };
+            let Some(id) = r.task else {
+                if clean_now {
+                    self.flag_closed(&key, r.mark).await?;
+                } else {
+                    open.push(r.kind);
+                    pending.push(r.mark);
+                }
+                continue;
+            };
             let live = self
                 .store
-                .get_task(m.task)
+                .get_task(id)
                 .await?
-                .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
-            let close = match (&live, snap.change.state) {
-                (None, _) => None,
-                (Some(_), CrState::Merged) => Some(true),
-                (Some(_), CrState::Closed) => Some(false),
-                (Some(_), CrState::Open) => {
-                    clean(m.kind, snap, &marks, &m.mark.head_sha).then_some(true)
-                }
-            };
-            if live.is_some() && close.is_none() {
-                open.push(m.kind);
+                .is_some_and(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
+            if live && !clean_now {
+                open.push(r.kind);
                 continue;
             }
-            if let Some(done) = close {
-                let closed = if done {
+            if live {
+                let closed = if snap.change.state == CrState::Closed {
+                    tasks.cancel(Caller::Human, id).await
+                } else {
                     tasks
                         .mark_done_by_human(
-                            m.task,
+                            id,
                             Some(format!("PR #{} is clean again", snap.change.number)),
                             DoneScope::Only,
                         )
                         .await
-                } else {
-                    tasks.cancel(Caller::Human, m.task).await
                 };
                 if let Err(e) = closed {
                     // Closed meanwhile, or refused: the next pass reads it again.
-                    eprintln!("axl: closing follow-up {}: {e}", m.task);
+                    eprintln!("axl: closing follow-up {id}: {e}");
                     continue;
                 }
             }
-            self.flag_closed(&key, m.mark).await?;
+            self.flag_closed(&key, r.mark).await?;
         }
         let (Some(pr), CrState::Open) = (pr, snap.change.state) else {
             return Ok(());
@@ -323,19 +352,34 @@ impl DeliveryService {
         .into_iter()
         .filter(|k| !open.contains(k) && unclean(*k, snap, &marks, task))
         .collect();
-        if wanted.is_empty() || !self.may_share(task, pr).await? {
+        if (wanted.is_empty() && pending.is_empty()) || !self.may_share(task, pr).await? {
             return Ok(());
+        }
+        for mark in pending {
+            let Some(kind) = FollowupKind::from_rule(&mark.rule) else {
+                continue;
+            };
+            let facts = match mark.detail[MARK_FACTS].as_str() {
+                Some(f) => f.to_string(),
+                None => facts(kind, snap, &marks),
+            };
+            self.create_followup(tasks, task, pr, &key, mark, kind, &facts)
+                .await?;
         }
         for kind in wanted {
             let facts = facts(kind, snap, &marks);
-            self.open_followup(tasks, task, pr, &key, kind, &facts)
-                .await?;
+            if let Some(mark) = self.claim_round(&key, &marks, kind, pr, None).await? {
+                self.create_followup(tasks, task, pr, &key, &mark, kind, &facts)
+                    .await?;
+            }
         }
         Ok(())
     }
 
     /// The restack note on `task`'s PR `pr` (`key`), with `guidance`: a "Restack PR #N"
-    /// follow-up when the owner may hand it off and none is open.
+    /// round, unless one is open. Its subtask is created now when the owner may hand it off,
+    /// else by a later observation once the owner has been away for the grace
+    /// ([`Self::settle_followups`]).
     pub async fn share_restack(
         &self,
         tasks: &TaskService,
@@ -345,18 +389,22 @@ impl DeliveryService {
         guidance: &str,
     ) -> Result<Option<Task>, DeliveryError> {
         let marks = self.store.engine_marks(key).await?;
-        for m in open_marks(&marks) {
-            if m.kind == FollowupKind::Restack
-                && let Some(t) = self.store.get_task(m.task).await?
-                && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
-            {
-                return Ok(None);
-            }
+        if open_rounds(&marks)
+            .iter()
+            .any(|r| r.kind == FollowupKind::Restack)
+        {
+            return Ok(None);
         }
+        let Some(mark) = self
+            .claim_round(key, &marks, FollowupKind::Restack, pr, Some(guidance))
+            .await?
+        else {
+            return Ok(None);
+        };
         if !self.may_share(task, pr).await? {
             return Ok(None);
         }
-        self.open_followup(tasks, task, pr, key, FollowupKind::Restack, guidance)
+        self.create_followup(tasks, task, pr, key, &mark, FollowupKind::Restack, guidance)
             .await
     }
 
@@ -385,84 +433,108 @@ impl DeliveryService {
         ))
     }
 
-    /// Opens the `kind` follow-up of `task`'s PR: a subtask any eligible agent may claim
-    /// (announced with the new-task wake), recorded by its mark at the PR's head. A live
-    /// subtask with its title (an attempt that lost its mark) is reused; a mark another
-    /// caller wrote first wins, and this caller's new subtask is cancelled.
-    async fn open_followup(
+    /// Opens round `round:<n>` of `kind` on the PR (`n`: one past the rounds `marks` hold),
+    /// at `pr`'s head, with `facts` kept for a subtask created later. `None` when another
+    /// caller took that round first (the guarded insert has one winner).
+    async fn claim_round(
+        &self,
+        key: &PrKey,
+        marks: &[EngineMark],
+        kind: FollowupKind,
+        pr: &TaskPr,
+        facts: Option<&str>,
+    ) -> Result<Option<EngineMark>, DeliveryError> {
+        let rule = kind.rule();
+        let n = marks
+            .iter()
+            .filter(|m| m.rule == rule && is_round(m))
+            .count()
+            + 1;
+        let head = format!("{ROUND}{n}");
+        let detail = json!({
+            MARK_HEAD: pr.head_sha.as_deref().unwrap_or_default(),
+            MARK_FACTS: facts,
+        });
+        let now = self.clock.now();
+        let won = self
+            .store
+            .put_engine_mark(&EngineMarkWrite {
+                key,
+                head_sha: &head,
+                rule: &rule,
+                detail: &detail,
+                now,
+            })
+            .await?;
+        Ok(won.then(|| EngineMark {
+            key: key.clone(),
+            head_sha: head,
+            rule,
+            detail,
+            created_at: now,
+        }))
+    }
+
+    /// Creates the subtask of round `mark`: any eligible agent may claim it (announced with
+    /// the new-task wake). Only the caller that wins the round's creation claim (a second
+    /// guarded insert) creates it, so a race never makes two.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_followup(
         &self,
         tasks: &TaskService,
         task: &Task,
         pr: &TaskPr,
         key: &PrKey,
+        mark: &EngineMark,
         kind: FollowupKind,
         facts: &str,
     ) -> Result<Option<Task>, DeliveryError> {
-        let (Some(number), Some(head), Some(branch)) =
-            (pr.number, pr.head_sha.as_deref(), pr.head_ref.as_deref())
-        else {
+        let (Some(number), Some(branch)) = (pr.number, pr.head_ref.as_deref()) else {
             return Ok(None);
         };
-        let title = kind.title(number);
-        let parents: Vec<TaskId> = [Some(task.id), task.parent_id]
-            .into_iter()
-            .flatten()
-            .collect();
-        let existing = self
-            .store
-            .children_of(&parents)
-            .await?
-            .into_iter()
-            .find(|t| {
-                t.title == title
-                    && matches!(t.created_by, Actor::Human)
-                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
-            });
-        let reused = existing.is_some();
-        let sub = match existing {
-            Some(t) => t,
-            None => {
-                tasks
-                    .create(
-                        Caller::Human,
-                        NewTask {
-                            project_id: task.project_id,
-                            parent_id: Some(task.id),
-                            title,
-                            body: body(kind, task, pr, branch, facts),
-                            eligibility: task.eligibility.clone(),
-                            requires_plan: Some(false),
-                            ..NewTask::default()
-                        },
-                    )
-                    .await?
-            }
-        };
-        let detail = json!({ MARK_TASK: sub.id.to_string() });
-        let rule = kind.rule();
+        let claim = format!("{}{CREATE}", mark.head_sha);
         let won = self
             .store
             .put_engine_mark(&EngineMarkWrite {
                 key,
-                head_sha: head,
-                rule: &rule,
-                detail: &detail,
+                head_sha: &claim,
+                rule: &mark.rule,
+                detail: &json!({}),
                 now: self.clock.now(),
             })
             .await?;
         if !won {
-            // shortcut: a mark at this head from an earlier, closed round also refuses a new
-            // one, so the same head failing again after a fix gets no second follow-up;
-            // key the mark by round if that turns out to matter.
-            if !reused {
-                tasks.cancel(Caller::Human, sub.id).await?;
-            }
+            // shortcut: a creation lost to a crash after its claim leaves the round pending
+            // until the PR is clean again; record an attempt time if that turns out to matter.
             return Ok(None);
         }
+        let sub = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: task.project_id,
+                    parent_id: Some(task.id),
+                    title: kind.title(number),
+                    body: body(kind, task, pr, branch, facts),
+                    eligibility: task.eligibility.clone(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await?;
+        self.store
+            .merge_engine_mark(&EngineMarkWrite {
+                key,
+                head_sha: &mark.head_sha,
+                rule: &mark.rule,
+                detail: &json!({ MARK_TASK: sub.id.to_string() }),
+                now: self.clock.now(),
+            })
+            .await?;
         Ok(Some(sub))
     }
 
-    /// Flags a follow-up mark closed, so later passes skip it.
+    /// Flags a follow-up round closed, so later passes skip it.
     async fn flag_closed(&self, key: &PrKey, mark: &EngineMark) -> Result<(), DeliveryError> {
         self.store
             .merge_engine_mark(&EngineMarkWrite {
