@@ -9,11 +9,13 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::domain::{
     Actor, Address, Eligibility, Importance, MessageId, MessageKind, PlanState, ProjectId,
-    SessionId, Task, TaskEventKind, TaskStatus,
+    SessionId, Task, TaskEventKind, TaskStatus, WaitingOn,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::MessageError;
-use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService};
+use axle::service::tasks::{
+    BlockInput, Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService,
+};
 use axle::store::{AttentionThresholds, InboxFilter, Recipient, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -570,6 +572,85 @@ store_matrix!(release_resets_the_plan_but_keeps_the_gate, |store: Arc<
     env.claimed(&lead, &gated).await;
     let t = env.svc.cancel(Caller::Human, gated.id).await.unwrap();
     assert_eq!(t.status, TaskStatus::Cancelled);
+});
+
+store_matrix!(an_approved_plan_survives_a_reopen, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let other = env.session("linux").await;
+    let gated = env.gated(project_of(&lead)).await;
+    env.claimed(&lead, &gated).await;
+    let (_, plan) = env
+        .svc
+        .propose_plan(&lead, gated.id, "plan".into(), None)
+        .await
+        .unwrap();
+    env.svc.approve_plan(gated.id, plan.id).await.unwrap();
+
+    // A release keeps the approval: the next claim goes straight to work.
+    let t = env.svc.release(&lead, gated.id, None).await.unwrap();
+    assert_eq!(
+        (t.status, t.plan_state),
+        (TaskStatus::Open, PlanState::Approved)
+    );
+    let again = env.claimed(&lead, &gated).await;
+    assert_eq!(
+        (again.status, again.plan_state),
+        (TaskStatus::Claimed, PlanState::Approved)
+    );
+
+    // So does a force release, and another agent's claim.
+    let t = env.svc.force_release(gated.id).await.unwrap();
+    assert_eq!(
+        (t.status, t.plan_state),
+        (TaskStatus::Open, PlanState::Approved)
+    );
+    let taken = env.claimed(&other, &gated).await;
+    assert_eq!(
+        (taken.status, taken.plan_state),
+        (TaskStatus::Claimed, PlanState::Approved)
+    );
+
+    // And an unblock that reopens the task because its owner's session ended.
+    let blocker = env.gated(project_of(&lead)).await;
+    env.claimed(&lead, &blocker).await;
+    env.svc
+        .block_with(
+            &other,
+            gated.id,
+            BlockInput {
+                reason: Some("waiting".into()),
+                waiting_on: Some(WaitingOn::Task(blocker.id)),
+                unblock: None,
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, p) = env
+        .svc
+        .propose_plan(&lead, blocker.id, "plan".into(), None)
+        .await
+        .unwrap();
+    env.svc.approve_plan(blocker.id, p.id).await.unwrap();
+    env.clock.advance(Duration::minutes(10));
+    env.svc
+        .complete(&lead, blocker.id, Completion::default())
+        .await
+        .unwrap();
+    let t = env.task(&gated).await;
+    assert_eq!(
+        (t.status, t.plan_state, t.owner_session_id),
+        (TaskStatus::Open, PlanState::Approved, None)
+    );
+    let fresh = env.session("mac").await;
+    let last = env.claimed(&fresh, &gated).await;
+    assert_eq!(
+        (last.status, last.plan_state),
+        (TaskStatus::Claimed, PlanState::Approved)
+    );
 });
 
 store_matrix!(

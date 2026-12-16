@@ -687,7 +687,7 @@ pub struct ServerSettings {
 }
 
 /// Where a `requires_plan` task's plan is (`None` for tasks without the gate, and after a
-/// release).
+/// release of a task whose plan was not approved; an approved plan survives a reopen).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanState {

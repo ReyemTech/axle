@@ -10,14 +10,17 @@ use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
 use axle::domain::{
-    Address, Eligibility, MessageKind, SessionId, Task, TaskEventKind, TaskStatus, WaitingOn,
+    Address, Eligibility, MessageKind, SessionId, Task, TaskEventKind, TaskStatus, TurnState,
+    WaitingOn, WakeChannel, WakeTrigger,
 };
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService,
 };
-use axle::store::{BlockWrite, InboxFilter, LeaseUpdate, Recipient, Store, TransitionRequest};
+use axle::store::{
+    BlockWrite, InboxFilter, LeaseUpdate, PendingWake, Recipient, Store, TransitionRequest,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -479,6 +482,75 @@ store_matrix!(done_reopens_a_waiter_whose_owner_left, |store: Arc<
     assert_eq!(last.payload.as_ref().unwrap()["reopened"], true);
     assert!(last.note.as_deref().unwrap().contains("open again"));
 });
+
+store_matrix!(
+    done_moves_a_waiter_to_its_agents_live_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let schema = env.claimed(&b, "schema", None).await;
+        let api = env.claimed(&a, "api", None).await;
+        env.wait(&a, &api, WaitingOn::Task(schema.id))
+            .await
+            .unwrap();
+
+        // A wake deferred for `a` about the task follows it.
+        env.store
+            .defer_wake(&PendingWake {
+                session: a.session.id,
+                task: Some(api.id),
+                trigger: WakeTrigger::HumanPost,
+                from: None,
+                at: env.clock.now(),
+            })
+            .await
+            .unwrap();
+
+        // `a`'s session ends; the same agent (project, host, harness) comes back in another.
+        env.clock.advance(Duration::minutes(10));
+        let a2 = env.session("mac").await;
+        assert_eq!(a2.agent.id, a.agent.id);
+        // A wakeable session is preferred over a newer one that cannot be woken.
+        env.store
+            .report_turn(
+                a2.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(1));
+        let a3 = env.session("mac").await;
+        assert_eq!(a3.agent.id, a.agent.id);
+        env.complete(&b, &schema).await;
+        let t = env.get(&api).await;
+        assert_eq!(t.status, TaskStatus::Claimed);
+        assert_eq!(t.owner_session_id, Some(a2.session.id));
+        assert_eq!(t.owner_agent_id, Some(a.agent.id));
+        assert_eq!(t.lease_expires_at, Some(env.clock.now() + TTL));
+        assert_eq!(t.block, None);
+        let events = env.svc.get(t.id).await.unwrap().events;
+        let last = events.last().unwrap();
+        assert_eq!(last.kind, TaskEventKind::Unblocked);
+        assert_eq!(last.payload.as_ref().unwrap()["reopened"], false);
+        assert!(
+            last.note
+                .as_deref()
+                .unwrap()
+                .contains("claimed by its owner again")
+        );
+        let wakes = env.store.pending_wakes(None).await.unwrap();
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|w| (w.session, w.task))
+                .collect::<Vec<_>>(),
+            vec![(a2.session.id, Some(api.id))]
+        );
+    }
+);
 
 store_matrix!(
     unblocking_publishes_events,
