@@ -2821,3 +2821,98 @@ async fn a_group_holding_a_draft_stays_visible_when_its_count_reaches_zero() {
     let js = include_str!("../../static/app.js");
     assert!(js.contains("details[open]") && js.contains("document.activeElement"));
 }
+
+async fn fixer_titles(app: &App, cookie: &str) -> Vec<String> {
+    let page = app.get("/ui/needs", Some(cookie)).await;
+    select_texts(
+        &page,
+        "#needs-you .need-card[data-need=pr-fixer] .card-title",
+    )
+}
+
+/// A follow-up no agent claims for `work.followup_owner_grace` (5 minutes) gets a "PR needs
+/// a fixer" card linking to it, gone once an agent claims it.
+#[tokio::test]
+async fn an_unclaimed_followup_needs_a_fixer_after_the_grace() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mini", "codex").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    let fix = followup(&app, &t, "ci", 12).await;
+    app.clock.advance(time::Duration::minutes(5));
+    assert!(fixer_titles(&app, &cookie).await.is_empty());
+
+    app.clock.advance(time::Duration::minutes(1));
+    assert_eq!(fixer_titles(&app, &cookie).await, ["PR #12 needs a fixer"]);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let card = "#needs-you .need-card[data-need=pr-fixer]";
+    assert_eq!(
+        select_texts(&page, &format!("{card} .need-what")),
+        ["PR needs a fixer"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .card-parent")),
+        ["For Ship it"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{card} .need-preview")),
+        ["Its CI follow-up has waited 6m and no agent has claimed it; the task's owner is away."]
+    );
+    assert_eq!(
+        href_of(&page, &format!("{card} a.button-like")),
+        format!("/ui/tasks/{}", fix.id)
+    );
+
+    app.claim(&b, fix.id).await;
+    assert!(fixer_titles(&app, &cookie).await.is_empty());
+}
+
+/// A card already about the same PR (here a long conflict) takes the reason instead of a
+/// second card.
+#[tokio::test]
+async fn a_fixer_folds_into_the_prs_own_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict(&app, &t, true).await;
+    app.clock.advance(time::Duration::hours(6));
+    followup(&app, &t, "conflict", 12).await;
+    app.clock.advance(time::Duration::minutes(6));
+
+    assert!(fixer_titles(&app, &cookie).await.is_empty());
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        [
+            "PR #12 has conflicted with main for 6h. Its conflict follow-up has waited 6m and no \
+          agent has claimed it; the task's owner is away."
+        ]
+    );
+}
+
+/// A follow-up folded into a dismissed PR card brings it back (the fold changes its
+/// fingerprint), and the folded card can be dismissed in turn.
+#[tokio::test]
+async fn a_folded_fixer_brings_a_dismissed_pr_card_back() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict(&app, &t, true).await;
+    app.clock.advance(time::Duration::hours(6));
+    let card = hide_fields(&app, &cookie, "pr-conflict").await;
+    let done = hide(&app, &cookie, &card, "dismiss").await;
+    assert!(done.status.is_redirection(), "{}", done.body);
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+
+    followup(&app, &t, "conflict", 12).await;
+    app.clock.advance(time::Duration::minutes(6));
+    assert_eq!(conflict_previews(&app, &cookie).await.len(), 1);
+    let folded = hide_fields(&app, &cookie, "pr-conflict").await;
+    assert_ne!(folded.1, card.1);
+    let done = hide(&app, &cookie, &folded, "dismiss").await;
+    assert!(done.status.is_redirection(), "{}", done.body);
+    assert!(conflict_previews(&app, &cookie).await.is_empty());
+    assert!(fixer_titles(&app, &cookie).await.is_empty());
+}

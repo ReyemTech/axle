@@ -79,6 +79,14 @@ impl FollowupKind {
         Self::ALL.into_iter().find(|k| k.as_str() == word)
     }
 
+    /// The kind in a word for people: `review`, `CI`, `conflict`, `restack`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ci => "CI",
+            k => k.as_str(),
+        }
+    }
+
     /// The subtask's title.
     pub fn title(self, number: i64) -> String {
         match self {
@@ -324,11 +332,46 @@ fn body(
     )
 }
 
+/// The start of [`round_tag`].
+const TAG: &str = "Axle follow-up round: ";
+
+/// A follow-up subtask's kind and PR number, read from the round tag Axle ends its body
+/// with ([`round_tag`]); `None` for any other task (the UI's follow-up lines and chips).
+pub fn followup_of(t: &Task) -> Option<(FollowupKind, i64)> {
+    followup_pr(t).map(|(kind, number, _)| (kind, number))
+}
+
+/// [`followup_of`] with the PR's `host/repo` (`github.com/acme/app`).
+pub fn followup_pr(t: &Task) -> Option<(FollowupKind, i64, &str)> {
+    if !matches!(t.created_by, crate::domain::Actor::Human) {
+        return None;
+    }
+    tag_of(&t.body)
+}
+
+/// Whether follow-up `f` fixes `task`'s PR: a child of `task`, or one put beside it under the
+/// parent Axle put above it (a subtask of a running task with work of its own goes there),
+/// whose body names `task` ([`body`]).
+pub fn fixes(f: &Task, task: &Task) -> bool {
+    f.parent_id == Some(task.id)
+        || (f.parent_id.is_some()
+            && f.parent_id == task.parent_id
+            && f.body.contains(&format!("Its task {} ", short_id(task.id))))
+}
+
+fn tag_of(body: &str) -> Option<(FollowupKind, i64, &str)> {
+    let line = body.rsplit('\n').next()?.strip_prefix(TAG)?;
+    let mut words = line.split_whitespace();
+    let (repo, number) = words.next()?.rsplit_once('#')?;
+    let kind = FollowupKind::from_rule(words.next()?)?;
+    Some((kind, number.parse().ok()?, repo))
+}
+
 /// The line a round's subtask body ends with, which finds a subtask created for that round
 /// but never recorded on it (`DeliveryService::unrecorded_subtask`).
 fn round_tag(key: &PrKey, mark: &EngineMark) -> String {
     format!(
-        "Axle follow-up round: {}/{}#{} {} {}",
+        "{TAG}{}/{}#{} {} {}",
         key.host, key.repo_path, key.number, mark.rule, mark.head_sha
     )
 }
@@ -871,5 +914,28 @@ mod tests {
         }
         assert_eq!(FollowupKind::from_rule("ci_note"), None);
         assert_eq!(FollowupKind::Restack.title(4), "Restack PR #4");
+    }
+
+    #[test]
+    fn followup_of_reads_the_round_tag() {
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/app".into(),
+            number: 12,
+        };
+        let mark = EngineMark {
+            key: key.clone(),
+            head_sha: "round:2".into(),
+            rule: FollowupKind::Ci.rule(),
+            detail: json!({}),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let body = format!("Fix it.\n\n{}", round_tag(&key, &mark));
+        assert_eq!(
+            tag_of(&body),
+            Some((FollowupKind::Ci, 12, "github.com/acme/app"))
+        );
+        assert_eq!(tag_of("Fix it."), None);
     }
 }

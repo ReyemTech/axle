@@ -1706,6 +1706,7 @@ a.chip:hover { text-decoration: underline; }
 .review-findings h3 { font-size: 13px; margin: 8px 0 4px; }
 .review-findings .findings { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; font-size: 13px; }
 .review-findings .findings code { font-size: 12px; }
+.followup-lines { list-style: none; padding: 0; margin: 0 0 8px; display: grid; gap: 4px; }
 .candidates { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 .candidates li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 
@@ -1735,6 +1736,7 @@ a.chip:hover { text-decoration: underline; }
 .autonomy-accounts li[data-holding="true"] { color: var(--warn); }
 .chip:is([data-chip="autonomy-held"], [data-chip="autonomy-held-pulse"]) { border-color: var(--warn); background: transparent; color: var(--warn); }
 .chip[data-chip="autonomy"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
+:is(.chip, .key-tag)[data-chip="followup"] { border-color: var(--rule-strong); background: transparent; color: var(--text); }
 :is(.chip, .key-tag)[data-chip="nudge"] { border-color: var(--warn); background: transparent; color: var(--warn); }
 .board-bar .autonomy-chip { white-space: nowrap; }
 .board-bar .autonomy-as-of { display: inline; white-space: nowrap; }

@@ -321,13 +321,13 @@ impl<'a> Labels<'a> {
             .collect())
     }
 
-    /// Reads the children of every task in `tasks` not read yet, and their holders'
-    /// heartbeats, in one read each, for the cards about to be built (`children`,
-    /// `heartbeat`).
+    /// Reads the children of every task in `tasks` not read yet, and of their parents (a
+    /// follow-up beside a card's task, `cached_children`), and their holders' heartbeats, in
+    /// one read each, for the cards about to be built (`children`, `heartbeat`).
     pub(super) async fn prefetch_children(&mut self, tasks: &[Task]) -> StoreResult<()> {
         let missing: Vec<TaskId> = tasks
             .iter()
-            .map(|t| t.id)
+            .flat_map(|t| std::iter::once(t.id).chain(t.parent_id))
             .filter(|id| !self.children.contains_key(id))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -362,6 +362,12 @@ impl<'a> Labels<'a> {
             }
         }
         Ok(())
+    }
+
+    /// `task`'s children when already read (`prefetch_children`), else none: a card's
+    /// siblings, which must not cost a read per card.
+    pub(super) fn cached_children(&self, task: TaskId) -> &[Task] {
+        self.children.get(&task).map_or(&[], Vec::as_slice)
     }
 
     /// `task`'s children, oldest first: prefetched, else read now.
@@ -538,6 +544,9 @@ pub struct CardView {
     pub overlaps: usize,
     /// Autonomy's resume nudges of the idle holder: `(nudge, of)`, the "nudge 2 of 3" chip.
     pub nudge: Option<(u32, u32)>,
+    /// An open follow-up subtask on its PR: "fixing: codex@mini" when another agent holds
+    /// one, else "follow-up open" while one is unclaimed (`service::delivery::followup`).
+    pub followup: Option<String>,
     /// The task's priority value (`low`, `normal`, `high`, `urgent`).
     pub priority: &'static str,
     /// The priority chip's words (`urgent priority`); `None` for normal, which shows nothing.
@@ -826,6 +835,19 @@ impl CardView {
     }
 
     /// The overlap chip's words and its tooltip.
+    /// The follow-up chip's tooltip.
+    pub fn followup_tip(&self) -> &'static str {
+        if self
+            .followup
+            .as_deref()
+            .is_some_and(|f| f.starts_with("fixing"))
+        {
+            "Another agent is fixing this task's PR in a follow-up subtask"
+        } else {
+            "A follow-up subtask for this task's PR waits for an agent to claim it"
+        }
+    }
+
     pub fn overlaps_text(&self) -> String {
         format!("overlaps {}", self.overlaps)
     }
@@ -998,6 +1020,29 @@ impl CardCtx {
 
 async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult<CardView> {
     let children = labels.children(task.id).await?;
+    // Its open follow-ups (its children, or beside it under the parent put above it): one
+    // held by another agent names its holder; else an unclaimed one.
+    // Read with its own (`prefetch_children`), never one read per card.
+    let siblings = task
+        .parent_id
+        .map(|p| labels.cached_children(p).to_vec())
+        .unwrap_or_default();
+    let open_followups = children.iter().chain(&siblings).filter(|c| {
+        !matches!(c.status, TaskStatus::Done | TaskStatus::Cancelled)
+            && crate::service::delivery::followup::followup_of(c).is_some()
+            && crate::service::delivery::followup::fixes(c, task)
+    });
+    let mut followup = None;
+    for c in open_followups {
+        match c.owner_agent_id {
+            Some(a) if Some(a) != task.owner_agent_id => {
+                followup = Some(format!("fixing: {}", labels.agent_label(a).await?));
+                break;
+            }
+            None => followup = Some("follow-up open".to_string()),
+            Some(_) => {}
+        }
+    }
     let progress = if children.is_empty() {
         None
     } else {
@@ -1091,6 +1136,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         // Set by the caller from one `OverlapCounts` snapshot per render.
         overlaps: 0,
         nudge: None,
+        followup,
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
         blocked_by: Vec::new(),
     })
@@ -1245,6 +1291,10 @@ pub async fn card_fragment(
         .await?
         .ok_or(UiError::NotFound("No such task."))?;
     let mut labels = Labels::load(&*state.store).await?;
+    // With its parent's children: a follow-up beside it names who fixes its PR.
+    labels
+        .prefetch_children(std::slice::from_ref(&task))
+        .await?;
     let ctx = CardCtx::of(&state);
     let mut card = card(&mut labels, ctx, &task).await?;
     card.blocked_by = blocked_by_one(&*state.store, &task).await?;
@@ -2697,6 +2747,8 @@ pub async fn board_columns(
         .board_fragments
         .get_or_render(key, || async {
             let mut labels = Labels::load(&*state.store).await?;
+            // Every card names its owner and a follow-up's holder: every live agent in one read.
+            labels.prefetch_agents().await?;
             let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
             ColumnsFragment {
                 csrf: Some(CSRF_PLACEHOLDER.to_string()),

@@ -3090,3 +3090,55 @@ async fn the_strip_count_goes_to_zero_while_its_push_waits_on_a_draft() {
     .await;
     assert!(oob(&c, "needs-strip-count").is_none(), "{}", c.body);
 }
+
+/// A parent's card says who fixes its PR: "follow-up open" while a follow-up is unclaimed,
+/// "fixing: <agent>" once another agent holds one; the chip is text, styled from the theme
+/// tokens only, so it reads in light and dark.
+#[tokio::test]
+async fn a_followup_shows_on_its_parents_card() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let owner = app.agent(WEB_APP, "mac", "claude-code").await;
+    let other = app.agent(WEB_APP, "mini", "codex").await;
+    // A claimed task with a PR: its follow-ups go beside it, under a parent put above it.
+    let task = super::needs::claimed_with(&app, &owner, "Ship the infra", 7).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(select_texts(&board, ".card [data-chip=followup]").is_empty());
+
+    let fix = followup(&app, &task, "ci", 7).await;
+    // The card of the parent put above the task (the board's card for that work).
+    let above = app
+        .state
+        .store
+        .get_task(fix.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .parent_id
+        .unwrap();
+    let chip = format!("#task-{above} [data-chip=followup]");
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, &chip), ["follow-up open"]);
+
+    app.claim(&other, fix.id).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, &chip), ["fixing: codex@mini"]);
+    let card = app
+        .get(&format!("/ui/tasks/{above}/card"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&card, "[data-chip=followup]"),
+        ["fixing: codex@mini"]
+    );
+
+    let css = include_str!("../../static/app.css");
+    let rule = css
+        .lines()
+        .find(|l| l.contains(r#"[data-chip="followup"]"#))
+        .expect("a followup chip rule");
+    assert!(
+        !rule.contains('#'),
+        "colours come from the theme tokens: {rule}"
+    );
+    assert!(rule.contains("var(--"), "{rule}");
+}

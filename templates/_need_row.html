@@ -76,6 +76,8 @@
         <a class="button-like" href="{{ n.href }}">Review the work</a>
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" %}
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
+      {% else if n.need.key() == "pr-fixer" %}
+        <a class="button-like" href="{{ n.href }}">Open the follow-up</a>
       {% else if n.need.key() == "waiting-on-agents" %}{% if let Some(pid) = n.autonomy_project %}
         <form method="post" action="/ui/projects/{{ pid }}/autonomy/wake-now">
           {% call ui::csrf(token) %}{% endcall %}

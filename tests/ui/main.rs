@@ -291,6 +291,33 @@ impl App {
     }
 }
 
+/// A follow-up subtask of `parent` fixing `kind` (`review`, `ci`, `conflict`, `restack`) on
+/// PR `number`, as `service::delivery::followup` makes one: by Axle, its body ending in the
+/// round tag. Under a running `parent` with work of its own it goes beside it, under the
+/// parent put above it.
+async fn followup(app: &App, parent: &Task, kind: &str, number: i64) -> Task {
+    app.state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: parent.project_id,
+                parent_id: Some(parent.id),
+                title: format!("Fix {kind} on PR #{number}"),
+                body: format!(
+                    "PR #{number} needs a fix. Its task {} is held by another session.\n\n\
+                     Axle follow-up round: github.com/acme/web-app#{number} pr_followup:{kind} \
+                     round:1",
+                    axle::domain::short_id(parent.id)
+                ),
+                requires_plan: Some(false),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
 /// `axl_ui_<suffix>=abc` from a `Set-Cookie` value.
 fn cookie_pair(set_cookie: &str) -> String {
     set_cookie.split(';').next().unwrap().trim().to_string()

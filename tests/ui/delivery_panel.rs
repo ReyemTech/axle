@@ -442,3 +442,62 @@ async fn unlink_follows_the_parents_own_stage() {
         .unwrap();
     assert!(app.state.store.task_pr(parent.id).await.unwrap().is_none());
 }
+
+/// The panel lists each open follow-up on the task's PR and who holds it; a finished one
+/// leaves the panel and shows in the history.
+#[tokio::test]
+async fn delivery_panel_lists_open_followups_and_their_holders() {
+    let (app, cookie, _, _) = setup(&[InPr, Merged]).await;
+    let web = app.agent(WEB_APP, "mac", "claude-code").await;
+    let other = app.agent(WEB_APP, "mini", "codex").await;
+    // A claimed task with a PR: its follow-ups go beside it, under a parent put above it.
+    let task = super::needs::claimed_with(&app, &web, "Ship the page", 12).await;
+    let ci = followup(&app, &task, "ci", 12).await;
+    let review = followup(&app, &task, "review", 12).await;
+    app.claim(&other, review.id).await;
+    let conflict = followup(&app, &task, "conflict", 12).await;
+    app.complete(&other, conflict.id).await;
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, ".delivery-panel .followup-lines li"),
+        [
+            "Follow-up on PR #12 (CI): open, not claimed yet",
+            "Follow-up on PR #12 (review): claimed by codex@mini",
+        ]
+    );
+    assert_eq!(
+        page.attrs(".followup-lines li a", "href"),
+        [
+            format!("/ui/tasks/{}", ci.id),
+            format!("/ui/tasks/{}", review.id)
+        ]
+    );
+    assert_eq!(
+        page.attrs(".followup-lines li", "data-followup"),
+        ["open", "claimed"]
+    );
+    // The finished one leaves the panel; its parent's history records it.
+    assert!(
+        !page
+            .body
+            .contains(&format!("/ui/tasks/{}\">Follow-up", conflict.id))
+    );
+    let above = app
+        .state
+        .store
+        .get_task(conflict.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .parent_id
+        .unwrap();
+    let parent = app.get(&format!("/ui/tasks/{above}"), Some(&cookie)).await;
+    assert!(
+        parent.body.contains("Fix conflict on PR #12"),
+        "{}",
+        parent.body
+    );
+}
