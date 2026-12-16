@@ -159,7 +159,7 @@ impl Fx {
 
     async fn ci_noted(&self, head: &str) {
         let key = snap(head).key();
-        let idem = format!("ci_note:github.com/acme/web#9@{head}");
+        let idem = format!("ci_note:github.com/acme/web#9@{head}:task:{}", self.task);
         self.store
             .record_engine_action(&axle::store::EngineActionWrite {
                 key: &key,

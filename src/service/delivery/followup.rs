@@ -222,10 +222,22 @@ fn facts(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark]) -> String {
 }
 
 /// The subtask's body: the facts, the branch, how to check it out, and the push rules.
-fn body(kind: FollowupKind, task: &Task, pr: &TaskPr, branch: &str, facts: &str) -> String {
+fn body(
+    kind: FollowupKind,
+    round: &str,
+    task: &Task,
+    pr: &TaskPr,
+    branch: &str,
+    facts: &str,
+) -> String {
     let number = pr.number.unwrap_or_default();
     let word = shell_word(branch);
-    let dir = format!(".worktrees/{}-{}", short_id(task.id), kind.as_str());
+    let dir = format!(
+        ".worktrees/{}-{}-{}",
+        short_id(task.id),
+        kind.as_str(),
+        round.trim_start_matches(ROUND)
+    );
     format!(
         "PR #{number} ({url}) needs someone to {ask}. Its task {sid} is held by another \
          session that has been busy, quiet or offline, and everything it did is pushed to \
@@ -366,9 +378,10 @@ impl DeliveryService {
             && self
                 .store
                 .engine_action_done(&format!(
-                    "ci_note:{}@{}",
+                    "ci_note:{}@{}:task:{}",
                     crate::delivery::engine::decide::pr_label(snap),
-                    snap.change.head_sha
+                    snap.change.head_sha,
+                    task.id
                 ))
                 .await?;
         let wanted: Vec<FollowupKind> = [
@@ -576,7 +589,7 @@ impl DeliveryService {
                             project_id: task.project_id,
                             parent_id: Some(task.id),
                             title: kind.title(number),
-                            body: body(kind, task, pr, branch, facts),
+                            body: body(kind, &mark.head_sha, task, pr, branch, facts),
                             eligibility: task.eligibility.clone(),
                             requires_plan: Some(false),
                             ..NewTask::default()
