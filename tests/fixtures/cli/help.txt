@@ -19,6 +19,7 @@ Projects & work:
 
 GitHub & delivery:
   github     Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
+  engine     The delivery engine's decision log, shadow comparisons and rule owners (this machine's agent token; set-rule needs AXL_ADMIN_SECRET)
   token      Manage agent bearer tokens (needs DATABASE_URL)
   stats      The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
 

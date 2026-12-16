@@ -1056,6 +1056,28 @@ remembered for later installs).
 | `status` | Show whether it is running. |
 | `logs` | Print the end of `~/.axl/logs/axl.log`. |
 
+## `axl engine`
+
+The delivery engine's decision log, shadow comparisons and rule owners, from
+`/v1/engine/*` on the current server ([HTTP API](http-api.md#delivery-engine-v1engine)).
+
+```sh
+axl engine activity [--repo owner/name] [--pr N] [--rule ID] [--outcome pending|done|failed|skipped] [--limit N] [--cursor C]
+axl engine shadow [--repo owner/name] [--rule ID] [--limit N] [--cursor C]
+axl engine rules [--project KEY]
+axl engine set-rule RULE engine|shadow [--project KEY]
+```
+
+`activity` prints one decision per line (when, PR, rule, decision and outcome, reason),
+newest first; `shadow` prints the counts by verdict, then one comparison per line. When
+there are more rows, the last line is `more: --cursor <C>`: run the command again with it.
+`rules` prints each rule, who acts for it and why. These read with this machine's agent
+token (`AXL_TOKEN` overrides it).
+
+`set-rule` sets who acts for an embedder's rule, in the owner's defaults or with
+`--project` in that project's settings. It needs the owner: set `AXL_ADMIN_SECRET`.
+Built-in rules always run on the engine and are refused.
+
 ## `axl report`
 
 ```sh

@@ -1,0 +1,32 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-engine 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-engine \- The delivery engine\*(Aqs decision log, shadow comparisons and rule owners (this machine\*(Aqs agent token; set\-rule needs AXL_ADMIN_SECRET)
+.SH SYNOPSIS
+\fBaxl engine\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The delivery engine\*(Aqs decision log, shadow comparisons and rule owners (this machine\*(Aqs agent token; set\-rule needs AXL_ADMIN_SECRET)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-engine\-activity\fR(1)
+What the engine decided and did, newest first
+.TP
+\fBaxl\-engine\-shadow\fR(1)
+What an embedder's recorded\-only rules would have done
+.TP
+\fBaxl\-engine\-rules\fR(1)
+Each rule and who acts for it (the owner's defaults, or a project's settings)
+.TP
+\fBaxl\-engine\-set\-rule\fR(1)
+Set who acts for an embedder's rule: engine or shadow (needs AXL_ADMIN_SECRET)

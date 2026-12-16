@@ -121,6 +121,11 @@ impl ScopeContext {
         &self.state.clock
     }
 
+    /// The delivery engine's capabilities in this scope: what `/v1/engine/*` serves.
+    pub fn engine(&self) -> crate::service::engine_api::EngineApi {
+        self.state.engine_api()
+    }
+
     /// The effective settings of `project` (or the scope's defaults).
     pub async fn settings(&self, project: Option<ProjectId>) -> Result<Effective, StoreError> {
         crate::service::settings::effective(&*self.state.store, project).await

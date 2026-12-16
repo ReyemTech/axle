@@ -309,7 +309,10 @@ impl ServerBuilder {
         let mut subscribers = builtin::subscribers();
         subscribers.extend(self.subscribers);
         let names = self.scope_id.zip(self.scope_name).into_iter().collect();
-        let mount = Mount::new(self.routes, self.authenticators, &state.config, names);
+        // The core's `/v1/engine` groups go through the same principal layer as extensions'.
+        let mut routes = crate::http::engine::route_specs();
+        routes.extend(self.routes);
+        let mount = Mount::new(routes, self.authenticators, &state.config, names);
         let server = Server::new(state, directory, self.jobs, subscribers, mount);
         Ok(if given_github {
             server.keep_given_credentials()

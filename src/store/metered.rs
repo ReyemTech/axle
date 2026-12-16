@@ -2442,6 +2442,26 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn put_setting_if(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
+        let out = self
+            .timed(
+                "put_setting_if",
+                self.inner
+                    .put_setting_if(scope, key, expected, value, by, now),
+            )
+            .await;
+        self.clear_settings();
+        out
+    }
+
     async fn setting_events(
         &self,
         scope: SettingScope,

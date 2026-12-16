@@ -52,7 +52,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         heading: "GitHub & delivery",
-        commands: &["github", "token", "stats"],
+        commands: &["github", "engine", "token", "stats"],
         layout: Layout::Rows,
     },
     Section {

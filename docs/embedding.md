@@ -328,6 +328,17 @@ until the owner sets it to `engine` in `delivery.engine_rules`; then the engine 
 calls your handler. See [architecture.md](architecture.md#extending-the-engine) for rules,
 actions and snapshot facts in detail.
 
+### Engine capabilities
+
+`ScopeContext::engine()` returns the scope's `EngineApi` (`service::engine_api`): the
+engine's health, the decision log and shadow comparisons (keyset-paged: pass a page's
+`next_cursor` back as `cursor`), each rule's owner and `set_rule_owner`, and `act`, which
+performs a custom action kind once per idempotency key through the send ledger. The Engine
+page and the core's `/v1/engine/*` routes call the same service
+([HTTP API](http-api.md#delivery-engine-v1engine)). Those routes are `RouteAuth::Principal`
+routes of the core, so `with_auth` signs their callers in too: a viewer reads, a human
+performs actions, an owner sets rules.
+
 ## Task lifecycle policy
 
 `with_lifecycle_policy(Arc<dyn LifecyclePolicy>)` changes the decisions the services make

@@ -1084,6 +1084,18 @@ impl Store for PostgresStore {
         PostgresStore::put_setting(self, scope, key, value, by, now).await
     }
 
+    async fn put_setting_if(
+        &self,
+        scope: SettingScope,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: Option<&serde_json::Value>,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<bool>> {
+        PostgresStore::put_setting_if(self, scope, key, expected, value, by, now).await
+    }
+
     async fn setting_events(
         &self,
         scope: SettingScope,

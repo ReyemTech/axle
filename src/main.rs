@@ -294,6 +294,12 @@ enum Command {
         #[command(subcommand)]
         command: ReportCommand,
     },
+    /// The delivery engine's decision log, shadow comparisons and rule owners (this
+    /// machine's agent token; set-rule needs AXL_ADMIN_SECRET)
+    Engine {
+        #[command(subcommand)]
+        command: EngineCommand,
+    },
     /// Token usage maintenance (needs DATABASE_URL)
     Usage {
         #[command(subcommand)]
@@ -343,6 +349,54 @@ enum DbCommand {
         /// Print the owner-approval URL instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EngineCommand {
+    /// What the engine decided and did, newest first
+    Activity {
+        /// owner/name
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        pr: Option<i64>,
+        #[arg(long)]
+        rule: Option<String>,
+        /// pending, done, failed or skipped
+        #[arg(long)]
+        outcome: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        /// The `more: --cursor` value the page before printed
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// What an embedder's recorded-only rules would have done
+    Shadow {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        rule: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Each rule and who acts for it (the owner's defaults, or a project's settings)
+    Rules {
+        /// A project key, e.g. github.com/acme/web
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Set who acts for an embedder's rule: engine or shadow (needs AXL_ADMIN_SECRET)
+    SetRule {
+        rule: String,
+        #[arg(value_parser = ["engine", "shadow"])]
+        owner: String,
+        /// Set it in this project's settings instead of the owner's defaults
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -828,6 +882,7 @@ async fn main() -> ExitCode {
         Command::Usage { command } => usage(command).await,
         Command::Stats { command } => stats(command).await,
         Command::Report { command } => return report_cmd(command).await,
+        Command::Engine { command } => return engine_cmd(command).await,
         Command::Move {
             from,
             to,
@@ -1798,6 +1853,57 @@ async fn migrate() -> CliResult {
     axle::store::run_migrations(&backend_from_env()?).await?;
     eprintln!("axl: migrations applied");
     Ok(())
+}
+
+async fn engine_cmd(command: EngineCommand) -> ExitCode {
+    use axle::cli::engine::{EngineArgs, EngineEnv};
+    let args = match command {
+        EngineCommand::Activity {
+            repo,
+            pr,
+            rule,
+            outcome,
+            limit,
+            cursor,
+        } => EngineArgs::Activity {
+            repo,
+            pr,
+            rule,
+            outcome,
+            limit,
+            cursor,
+        },
+        EngineCommand::Shadow {
+            repo,
+            rule,
+            limit,
+            cursor,
+        } => EngineArgs::Shadow {
+            repo,
+            rule,
+            limit,
+            cursor,
+        },
+        EngineCommand::Rules { project } => EngineArgs::Rules { project },
+        EngineCommand::SetRule {
+            rule,
+            owner,
+            project,
+        } => EngineArgs::SetRule {
+            rule,
+            owner,
+            project,
+        },
+    };
+    let env = EngineEnv {
+        home: home_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        token: std::env::var("AXL_TOKEN").ok(),
+        admin_secret: std::env::var("AXL_ADMIN_SECRET").ok(),
+    };
+    let code =
+        axle::cli::engine::run(args, &env, &mut std::io::stdout(), &mut std::io::stderr()).await;
+    ExitCode::from(code)
 }
 
 async fn report_cmd(command: ReportCommand) -> ExitCode {
