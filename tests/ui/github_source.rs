@@ -828,6 +828,145 @@ async fn first_merge_click_says_requested_and_the_background_check_resolves_it()
     );
 }
 
+/// A PR stacked on another open PR (its base is that PR's head branch) would merge into the
+/// parent's branch, not the default one: Merge PR waits until the parent merged and GitHub
+/// retargeted the child to the default branch.
+#[tokio::test]
+async fn merge_waits_for_the_open_parent_of_a_stacked_pr() {
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let parent = app.task(&agent, "the parent", None).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&agent),
+            parent.id,
+            "https://github.com/acme/web/pull/11",
+        )
+        .await
+        .unwrap();
+    let snapshot = |number: i64, state: PrState, head: &str, base: &str| PrSnapshot {
+        repo: "acme/web".into(),
+        number,
+        state,
+        title: "change".into(),
+        head_ref: head.into(),
+        head_sha: "aa1".into(),
+        base_ref: base.into(),
+        default_branch: Some("main".into()),
+        merged_at: None,
+        merge_commit_sha: None,
+        mergeable: Some("clean".into()),
+        opened_at: None,
+    };
+    let store = &app.state.store;
+    store
+        .update_pr_snapshot(
+            &snapshot(11, PrState::Open, "feat/parent", "main"),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    // An earlier, merged PR from the same (reused) branch does not hide the open one.
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&agent),
+            parent.id,
+            "https://github.com/acme/web/pull/10",
+        )
+        .await
+        .unwrap();
+    store
+        .update_pr_snapshot(
+            &snapshot(10, PrState::Merged, "feat/parent", "main"),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    store
+        .update_pr_snapshot(
+            &snapshot(12, PrState::Open, "feat/x", "feat/parent"),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        merge_button(&page),
+        Some((
+            true,
+            vec!["Stacked on #11, which hasn't merged yet. Merge that one first.".to_string()]
+        )),
+        "{}",
+        page.body
+    );
+    // A stale page's press is refused the same way, before any GitHub call.
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &format!("/ui/tasks/{}/merge", task.id),
+            Some(&cookie),
+            &format!("csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert!(
+        flat(&r).contains("Not ready to merge: Stacked on #11, which hasn't merged yet."),
+        "{}",
+        r.body
+    );
+
+    store
+        .update_pr_snapshot(
+            &snapshot(11, PrState::Merged, "feat/parent", "main"),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    // Finished PRs whose head is the base, with no recorded stack, are a long-lived branch's
+    // history (a `release` branch), not a parent: offered.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
+    // The engine recorded #11 as the parent: it merged, but the child still targets its
+    // branch, so not yet.
+    assert!(store.set_pr_stack_parent(PR, parent.id, 11).await.unwrap());
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        merge_button(&page),
+        Some((
+            true,
+            vec![
+                "Stacked on #11, which merged; wait until GitHub retargets this PR to the \
+                 default branch."
+                    .to_string()
+            ]
+        )),
+        "{}",
+        page.body
+    );
+    // GitHub retargeted the child to main: offered again.
+    store
+        .update_pr_snapshot(
+            &snapshot(12, PrState::Open, "feat/x", "main"),
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(merge_button(&page), Some((false, vec![])), "{}", page.body);
+}
+
 #[tokio::test]
 async fn blocked_passing_pr_keeps_merge_action_and_explains_branch_rules() {
     let app = with_merge_token().await;

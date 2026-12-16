@@ -907,7 +907,12 @@ conversation.
   The In PR row links to the checks and the Merged row to the merge commit; a stalled PR
   says why. With [`delivery.allow_ui_merge`](#settings) on and a merge token set, **Merge
   PR** sits under the status line: pressable only when the PR is ready, otherwise disabled
-  with the reasons listed in words. It checks again and merges on GitHub, guarded by the
+  with the reasons listed in words. A PR stacked on another open PR (its base is that PR's
+  head branch, not the default branch) says "Stacked on #458, which hasn't merged yet. Merge
+  that one first.": merging it would land it in the parent's branch. After the parent merges
+  (or closes), the button stays disabled until GitHub retargets the child to the default
+  branch. Axle reads the parent from the PRs it follows; a parent PR no task links is not
+  seen. It checks again and merges on GitHub, guarded by the
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and, while the PR is in
@@ -1514,7 +1519,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `review.local_rounds` | 1 to 5, default 2 | Most local review rounds before a push; agents stop early once a round finds nothing at the blocking severity or worse. They do not count toward `review.max_rounds`. |
 | `review.local_reviewer` | Auto, Codex, Claude | Who reviews locally. Auto uses the other vendor when this machine has a reading for it under `work.autonomy_limit_percent`, else the agent's own. |
 | `delivery.auto_complete` | on, off | The delivery engine completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
-| `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
+| `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`, and not stacked on another PR's branch. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
 | `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the delivery engine retarget its open stacked children to the parent's base (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write credential: the child task gets a `gh pr edit` command. |
 | `delivery.register_stacks` | on, off; default on | Let the delivery engine register a chain of open stacked PRs (each based on the one below, down to the default branch) as a GitHub stack: create it, add to it, or unstack one that no longer matches. Needs a write credential with Pull requests: write; without one the task gets the `gh stack` commands. See [GitHub stacks](delivery.md#github-stacks). |
 | `delivery.engine_rules` | rule=owner pairs; default none | Whether the delivery engine acts for an embedder's own rule: **engine** (it acts) or **shadow** (it records what it would do; the default). Built-in rules always run on the engine and an entry for one is ignored; **poller**, a word from before the old GitHub poller was removed, reads as shadow. Enter pairs such as `acme.ping=engine`; rule ids are on the Engine page. |
