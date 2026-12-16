@@ -253,7 +253,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 48] = [
+pub static KEYS: [KeySpec; 50] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -601,6 +601,28 @@ pub static KEYS: [KeySpec; 48] = [
         per_project: true,
         enforced: true,
         default: || json!(30),
+    },
+    KeySpec {
+        key: "work.share_followups",
+        label: "Share PR follow-ups",
+        help: "When a task's pull request holds all of its work and its owner has been busy, \
+               quiet or offline for the grace below, review findings, failing CI, conflicts \
+               and restacks on it become a follow-up subtask any agent of the project may \
+               claim. The owner is still told, as before.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
+    },
+    KeySpec {
+        key: "work.followup_owner_grace",
+        label: "Follow-up owner grace",
+        help: "Minutes a task's owner may be busy, quiet or offline before a fix its pull \
+               request needs becomes a follow-up subtask other agents may claim.",
+        kind: Kind::Int { min: 1, max: 240 },
+        per_project: true,
+        enforced: true,
+        default: || json!(5),
     },
     // ------------------------------------------------------------ autonomy
     KeySpec {
@@ -1523,6 +1545,18 @@ impl Effective {
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
+    }
+
+    /// `work.share_followups`.
+    pub fn share_followups(&self) -> bool {
+        self.value("work.share_followups").as_bool().unwrap_or(true)
+    }
+
+    /// `work.followup_owner_grace`, in minutes.
+    pub fn followup_owner_grace(&self) -> i64 {
+        self.value("work.followup_owner_grace")
+            .as_i64()
+            .unwrap_or(5)
     }
 
     /// The autonomy keys, read together.

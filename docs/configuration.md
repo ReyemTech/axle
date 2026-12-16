@@ -251,6 +251,15 @@ creator's; busy sessions get it when their turn ends, and the first claim wins (
 [new tasks](concepts.md#new-tasks)). Turn it off for a project whose agents should only pull
 work.
 
+### PR follow-ups
+
+`work.share_followups` (per project, on by default) lets a fix a task's PR needs (review
+feedback, failing CI, a conflict, a restack) become a subtask any eligible agent of the
+project may claim, once the PR holds all of the task's work and its owner has been busy, quiet
+or offline for `work.followup_owner_grace` minutes (per project, 1 to 240, default 5). The
+owner is still noted and woken; an idle owner gets no subtask. See
+[Follow-ups any agent can claim](delivery.md#follow-ups-any-agent-can-claim).
+
 **Needs you stays for what you can act on.** Axle's own notes to a task's agent (its PR
 conflicts with the base, CI fails, a review sends it back to claimed) stay in the task's thread
 and wake the agent; they never make a Needs you card, whatever

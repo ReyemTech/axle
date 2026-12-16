@@ -1,0 +1,702 @@
+//! PR follow-ups (`service::delivery::followup`): a fix a handoff-ready PR needs becomes a
+//! claimable subtask once its owner has been away for `work.followup_owner_grace`, at most
+//! one open per PR and kind, and the engine closes it when the PR is clean again.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::delivery::engine::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation,
+};
+use axle::delivery::engine::model::{CheckRollup, CheckState, CrState, PrSnapshot};
+use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
+use axle::delivery::engine::project::Projector;
+use axle::delivery::engine::review::Codex;
+use axle::domain::{DeliveryStage, SessionId, Task, TaskId, TaskStatus, TurnState};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::Store;
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_TIP: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const HEAD2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+struct Fx {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    delivery: Arc<DeliveryService>,
+    tasks: Arc<TaskService>,
+    owner: Resolved,
+    task: TaskId,
+}
+
+async fn fx(store: Arc<dyn Store>) -> Fx {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = Arc::new(TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(60),
+        Duration::hours(2),
+        Duration::seconds(90),
+    ));
+    let delivery = Arc::new(DeliveryService::new(store.clone(), clock.clone()));
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+    Fx {
+        store,
+        clock,
+        delivery,
+        tasks,
+        owner,
+        task: t.id,
+    }
+}
+
+fn snap(head: &str) -> PrSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+        "change": {
+            "number": 9, "state": "open", "draft": false, "title": "Add thing",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": "feat/x", "target_branch": "main", "default_branch": "main",
+            "head_sha": head, "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "none", "items": [], "complete": true},
+        "reviews": {"items": []},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-09T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap()
+}
+
+fn failing(head: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.checks.rollup = CheckRollup::Failing;
+    s.checks.items = vec![axle::delivery::engine::model::Check {
+        name: "test".into(),
+        source: None,
+        state: CheckState::Failing,
+        required: false,
+        url: None,
+    }];
+    s
+}
+
+/// `head` rebased onto the rewritten parent: its commits hold `PARENT_TIP`.
+fn restacked(head: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.change.commits = vec![axle::delivery::engine::model::Commit {
+        sha: PARENT_TIP.into(),
+        authors: vec![],
+    }];
+    s
+}
+
+fn passing(head: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.checks.rollup = CheckRollup::Passing;
+    s
+}
+
+fn thread(id: i64) -> axle::delivery::engine::model::Thread {
+    serde_json::from_value(serde_json::json!({
+        "resolved": false, "outdated": false, "path": "src/a.rs", "line": 4,
+        "first": {"id": format!("n{id}"), "author": {"login": "rev", "bot": false},
+                   "body": "this is wrong", "created_at": "2026-12-09T09:00:00Z",
+                   "url": format!("https://github.com/acme/web/pull/9#r{id}")},
+        "number": id
+    }))
+    .unwrap()
+}
+
+impl Fx {
+    fn projector(&self) -> Projector {
+        Projector::new(self.delivery.clone(), Arc::new(Codex)).with_tasks(self.tasks.clone())
+    }
+
+    /// Projects `s`; a failing head first gets its CI note sent, as the rule pass does when
+    /// the failure is not main's.
+    async fn project(&self, s: &PrSnapshot) {
+        if s.checks.rollup == CheckRollup::Failing {
+            self.ci_noted(&s.change.head_sha).await;
+        }
+        self.project_raw(s).await;
+    }
+
+    async fn project_raw(&self, s: &PrSnapshot) {
+        self.projector().project(s, None).await.unwrap();
+    }
+
+    async fn ci_noted(&self, head: &str) {
+        let key = snap(head).key();
+        let idem = format!("ci_note:github.com/acme/web#9@{head}:task:{}", self.task);
+        self.store
+            .record_engine_action(&axle::store::EngineActionWrite {
+                key: &key,
+                head_sha: head,
+                rule: "ci_note",
+                task_id: Some(self.task.as_uuid()),
+                decision: axle::store::DecisionKind::Action,
+                action_kind: Some("note_ci_failing"),
+                idempotency_key: Some(&idem),
+                reason: "CI failing",
+                mode: axle::store::ActionMode::Live,
+                outcome: axle::store::ActionOutcome::Done,
+                error_class: None,
+                credential: None,
+                detail: &serde_json::json!({}),
+                source: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The owner pushed `head` to the PR's branch, `unpushed` saying what was left.
+    async fn push(&self, head: &str, unpushed: bool) {
+        let got = self
+            .tasks
+            .record_push(
+                &self.owner,
+                "/w/x",
+                "feat/x",
+                head,
+                unpushed,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, vec![self.task]);
+    }
+
+    async fn turn(&self, state: TurnState) {
+        self.store
+            .report_turn(self.owner.session.id, Some(state), None, self.clock.now())
+            .await
+            .unwrap();
+    }
+
+    /// Moves the clock on, keeping the owner's session live.
+    async fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+        self.store
+            .touch_heartbeat(self.owner.session.id, self.clock.now())
+            .await
+            .unwrap();
+    }
+
+    /// Every follow-up subtask, by the marks on PR #9.
+    async fn followups(&self) -> Vec<Task> {
+        let key = snap(HEAD).key();
+        let mut out = Vec::new();
+        for m in self.store.engine_marks(&key).await.unwrap() {
+            if !m.rule.starts_with("pr_followup:") {
+                continue;
+            }
+            let Some(id) = m.detail["task"].as_str() else {
+                continue;
+            };
+            let id: uuid::Uuid = id.parse().unwrap();
+            out.push(
+                self.store
+                    .get_task(TaskId::from(id))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        out
+    }
+}
+
+store_matrix!(idle_owner_gets_no_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Idle).await;
+    f.advance(Duration::minutes(30)).await;
+    f.project(&failing(HEAD)).await;
+    assert!(
+        f.followups().await.is_empty(),
+        "an idle owner is woken instead"
+    );
+});
+
+store_matrix!(busy_owner_past_grace_gets_a_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(2)).await;
+    f.project(&failing(HEAD)).await;
+    assert!(f.followups().await.is_empty(), "still within the grace");
+
+    f.advance(Duration::minutes(4)).await;
+    f.project(&failing(HEAD)).await;
+    let subs = f.followups().await;
+    assert_eq!(subs.len(), 1);
+    let sub = &subs[0];
+    assert_eq!(sub.title, "Fix CI on PR #9");
+    assert_eq!(sub.status, TaskStatus::Open);
+    assert!(sub.parent_id.is_some(), "a subtask");
+    assert!(!sub.requires_plan);
+    assert!(sub.body.contains("test"), "names the failing check");
+    assert!(sub.body.contains("git push origin HEAD:feat/x"));
+    assert!(sub.body.contains("git worktree add --detach"));
+    // The parent task keeps its owner.
+    let t = f.store.get_task(f.task).await.unwrap().unwrap();
+    assert_eq!(t.owner_session_id, Some(f.owner.session.id));
+
+    // Deduplicated: another pass, and another head still failing, open no second one.
+    f.project(&failing(HEAD)).await;
+    assert_eq!(f.followups().await.len(), 1);
+});
+
+store_matrix!(not_handoff_ready_gets_no_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    // Work was left unpushed.
+    f.push(HEAD, true).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    assert!(f.followups().await.is_empty());
+    // Pushed in full, but the PR moved on to a head the owner did not push.
+    f.push(HEAD, false).await;
+    f.project(&failing(HEAD2)).await;
+    assert!(f.followups().await.is_empty());
+});
+
+store_matrix!(share_followups_off_gets_none, |store| async move {
+    let f = fx(store).await;
+    let project = f.owner.project.clone().unwrap();
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        axle::settings::SettingScope::Project(project.id),
+        "work.share_followups",
+        &serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    assert!(f.followups().await.is_empty());
+});
+
+store_matrix!(followups_close_when_clean_again, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    let mut s = failing(HEAD);
+    s.threads.items = vec![thread(1)];
+    f.project(&s).await;
+    let subs = f.followups().await;
+    let mut titles: Vec<&str> = subs.iter().map(|t| t.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Fix CI on PR #9", "Fix review on PR #9"]);
+    let review = subs
+        .iter()
+        .find(|t| t.title.starts_with("Fix review"))
+        .unwrap();
+    assert!(review.body.contains("this is wrong"));
+
+    // CI green again: the CI follow-up is done, the review one stays open.
+    let mut s = passing(HEAD);
+    s.threads.items = vec![thread(1)];
+    f.project(&s).await;
+    for t in f.followups().await {
+        let want = if t.title.starts_with("Fix CI") {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Open
+        };
+        assert_eq!(t.status, want, "{}", t.title);
+    }
+
+    // The PR closes unmerged: the review follow-up is cancelled.
+    let mut s = snap(HEAD);
+    s.change.state = CrState::Closed;
+    f.project(&s).await;
+    for t in f.followups().await {
+        let want = if t.title.starts_with("Fix CI") {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Cancelled
+        };
+        assert_eq!(t.status, want, "{}", t.title);
+    }
+});
+
+store_matrix!(
+    same_head_failing_again_opens_a_new_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        f.project(&passing(HEAD)).await;
+        // A re-run fails again on the same head: a second round, the first stays done.
+        f.project(&failing(HEAD)).await;
+        let subs = f.followups().await;
+        let states: Vec<TaskStatus> = subs.iter().map(|t| t.status).collect();
+        assert_eq!(states, [TaskStatus::Done, TaskStatus::Open]);
+    }
+);
+
+store_matrix!(restack_waits_for_the_grace, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    let task = f.store.get_task(f.task).await.unwrap().unwrap();
+    let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+    let opened = f
+        .delivery
+        .share_restack(
+            &f.tasks,
+            &task,
+            &pr,
+            &snap(HEAD).key(),
+            "Parent PR #8 moved.",
+            PARENT_TIP,
+        )
+        .await
+        .unwrap();
+    assert!(opened.is_none(), "the owner is still within the grace");
+    assert!(f.followups().await.is_empty());
+
+    // A later observation past the grace creates the pending round's subtask.
+    f.advance(Duration::minutes(6)).await;
+    f.project(&snap(HEAD)).await;
+    let subs = f.followups().await;
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].title, "Restack PR #9");
+    assert!(subs[0].body.contains("Parent PR #8 moved."));
+    assert!(subs[0].body.contains(".worktrees/"));
+
+    // A push that does not hold the rewritten parent does not settle it.
+    f.project(&snap(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    // The restacked head does.
+    f.project(&restacked(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+});
+
+store_matrix!(
+    hand_closed_followup_is_not_reopened_until_clean,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let sub = f.followups().await.remove(0);
+        f.tasks.cancel(Caller::Human, sub.id).await.unwrap();
+        f.project(&failing(HEAD)).await;
+        assert_eq!(
+            f.followups().await.len(),
+            1,
+            "not opened again while CI still fails"
+        );
+        // Clean, then failing again: a new round.
+        f.project(&passing(HEAD)).await;
+        f.project(&failing(HEAD)).await;
+        assert_eq!(f.followups().await.len(), 2);
+    }
+);
+
+store_matrix!(ci_followup_waits_for_the_ci_note, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    // Failing, but the rule pass has not noted it (or held it as main's failure).
+    f.project_raw(&failing(HEAD)).await;
+    assert!(f.followups().await.is_empty());
+    f.project(&failing(HEAD)).await;
+    assert_eq!(f.followups().await.len(), 1);
+    // A new head with no checks yet does not settle it.
+    f.push(HEAD2, false).await;
+    f.project(&snap(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+});
+
+store_matrix!(a_fork_pr_gets_no_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    let mut s = failing(HEAD);
+    s.change.cross_repository = Some(true);
+    f.project(&s).await;
+    assert!(f.followups().await.is_empty(), "the head is in a fork");
+    // The same PR read as not a fork gets one.
+    s.change.cross_repository = Some(false);
+    f.project(&s).await;
+    assert_eq!(f.followups().await.len(), 1);
+});
+
+store_matrix!(
+    an_unrecorded_subtask_closes_with_its_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        // A pending restack round (the owner is within the grace).
+        f.delivery
+            .share_restack(
+                &f.tasks,
+                &task,
+                &pr,
+                &snap(HEAD).key(),
+                "Parent PR #8 moved.",
+                PARENT_TIP,
+            )
+            .await
+            .unwrap();
+        let child = |body: &str| NewTask {
+            project_id: task.project_id,
+            parent_id: Some(task.id),
+            title: "Restack PR #9".into(),
+            body: body.into(),
+            ..NewTask::default()
+        };
+        // An attempt created its subtask (tagged with its round) and died before recording it.
+        let orphan = f
+            .tasks
+            .create(
+                Caller::Human,
+                child(
+                    "b\n\nAxle follow-up round: github.com/acme/web#9 pr_followup:restack round:1",
+                ),
+            )
+            .await
+            .unwrap();
+        // Someone's own task with the same title is not the round's.
+        let theirs = f
+            .tasks
+            .create(Caller::Human, child("my own restack"))
+            .await
+            .unwrap();
+        // Restacked: the round closes, and the unrecorded subtask with it.
+        f.project(&restacked(HEAD2)).await;
+        let t = f.store.get_task(orphan.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Done);
+        let t = f.store.get_task(theirs.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Open);
+    }
+);
+
+store_matrix!(worktree_paths_name_the_pr, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    let sub = f.followups().await.remove(0);
+    let dir = format!(".worktrees/{}-pr9-ci-1", axle::domain::short_id(f.task));
+    assert!(sub.body.contains(&dir), "{}", sub.body);
+    assert!(
+        sub.body
+            .ends_with("Axle follow-up round: github.com/acme/web#9 pr_followup:ci round:1"),
+        "{}",
+        sub.body
+    );
+});
+
+/// A forge whose only answer is that `HEAD2` contains `PARENT_TIP`.
+struct Ancestry;
+
+#[async_trait::async_trait]
+impl Forge for Ancestry {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        _repo: &ForgeRepo,
+        _known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        Ok(RepoObservation {
+            snapshots: Vec::new(),
+            truncated: false,
+            stopped: None,
+        })
+    }
+    async fn observe_one(
+        &self,
+        _repo: &ForgeRepo,
+        _number: i64,
+        _known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        Ok(None)
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        Ok(Some(commit == PARENT_TIP && target == HEAD2))
+    }
+}
+
+store_matrix!(
+    a_child_on_its_parents_branch_settles_by_ancestry,
+    |store| async move {
+        let f = fx(store).await;
+        // The child targets its parent's branch: its commit list never holds the parent's.
+        let on_parent = |head: &str| {
+            let mut s = snap(head);
+            s.change.target_branch = "feat/parent".into();
+            s
+        };
+        f.project(&on_parent(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        f.delivery
+            .share_restack(
+                &f.tasks,
+                &task,
+                &pr,
+                &snap(HEAD).key(),
+                "Parent PR #8 moved.",
+                PARENT_TIP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.followups().await.len(), 1);
+        // Without an ancestry read the restacked head is not known to hold the tip.
+        f.project(&on_parent(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+        // The forge says HEAD2 contains the rewritten parent's tip.
+        let projector = f.projector().with_forge(Arc::new(Ancestry));
+        projector.project(&on_parent(HEAD2), None).await.unwrap();
+        assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+    }
+);
+
+store_matrix!(stale_fields_neither_open_nor_close, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    // A webhook patch with stale checks opens nothing.
+    let mut s = failing(HEAD);
+    s.stale
+        .insert(axle::delivery::engine::model::SnapField::Checks);
+    f.project(&s).await;
+    assert!(f.followups().await.is_empty());
+    f.project(&failing(HEAD)).await;
+    assert_eq!(f.followups().await.len(), 1);
+    // Nor does an old passing result close it.
+    let mut s = passing(HEAD);
+    s.stale
+        .insert(axle::delivery::engine::model::SnapField::Checks);
+    f.project(&s).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    f.project(&passing(HEAD)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+});
+
+store_matrix!(
+    a_newer_parent_rewrite_moves_the_restack_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let key = snap(HEAD).key();
+        let newer = "dddddddddddddddddddddddddddddddddddddddd";
+        for (facts, tip) in [("first rewrite", PARENT_TIP), ("second rewrite", newer)] {
+            f.delivery
+                .share_restack(&f.tasks, &task, &pr, &key, facts, tip)
+                .await
+                .unwrap();
+        }
+        assert_eq!(f.followups().await.len(), 1, "one round");
+        // Rebased onto the first tip only: not settled.
+        f.project(&restacked(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    }
+);
