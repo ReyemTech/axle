@@ -341,7 +341,7 @@ kbd {
 /* Reversed: the brand's white route, for a dark field (the top bar) in either theme. */
 .logo[data-variant="reversed"] { --logo-ink: #ffffff; }
 /* Manrope for the page-title, headline and emphasis styles (DESIGN.md Typography). */
-.brand, .page-title, .task-title, .reader-subject, .counter .value, .dialog-title { font-family: var(--font-display); }
+.brand, .page-title, .task-title, .reader-subject, .counter .value, .metric-tile-value, .dialog-title { font-family: var(--font-display); }
 .tabs { display: flex; flex-wrap: wrap; align-self: stretch; }
 .tabs a {
   display: flex;
@@ -1924,3 +1924,15 @@ html:not(.js) [data-js-only] { display: none; }
 .metric-weeks > summary { cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--text); }
 .metric-weeks > summary:hover { text-decoration: underline; }
 .metric-more { margin: 8px 0 0; font-size: 12.5px; }
+/* Metrics charts (static/charts.js, uPlot): ink-first, every value also in text. A chart
+   takes no room until the script draws it, so the page reads the same without JS. */
+.metric-tiles { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
+.metric-tile { display: grid; align-content: start; gap: 2px; padding: 10px 12px; background: var(--card); border: 1px solid var(--card-border); border-radius: var(--radius); min-width: 0; }
+.metric-tile-label { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.metric-tile-value { font-size: 20px; font-weight: 700; }
+.metric-tile-change { font-size: 12.5px; color: var(--text); }
+.metric-tile .chart { margin-top: 6px; }
+.chart { min-width: 0; }
+.chart .uplot { font-family: inherit; }
+.chart-bars { margin: 4px 0 8px; }
+.chart-readout { margin: 0; min-height: 1.4em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }

@@ -14,7 +14,8 @@
 <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"historyCacheSize":0,"refreshOnHistoryMiss":false,"attributesToSettle":["class","width","height"]}'>
 {% if let Some(token) = shell.csrf %}<meta name="csrf-token" content="{{ token }}">{% endif %}
 {% endif %}<title>{% block title %}axle{% endblock %} · axle</title>
-{% if !shell.partial %}<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
+{% if !shell.partial %}<link rel="stylesheet" href="{{ crate::ui::assets::url("uplot.min.css") }}">
+<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
 <link rel="icon" href="{{ crate::ui::assets::url("brand/favicon.svg") }}" type="image/svg+xml">
 <link rel="icon" href="{{ crate::ui::assets::url("brand/favicon-32.png") }}" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ crate::ui::assets::url("brand/apple-touch-icon.png") }}" sizes="180x180">
@@ -26,6 +27,8 @@
 <script src="{{ crate::ui::assets::url("app.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("picker.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("settings.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("uplot.min.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("charts.js") }}" defer></script>
 </head>
 {% endif %}
 {% if let Some(token) = shell.csrf %}

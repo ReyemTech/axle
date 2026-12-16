@@ -49,7 +49,7 @@ const PNG: &str = "image/png";
 
 /// `(name, content type, bytes)`. A name may sit in a folder (`brand/favicon.svg`); the hash
 /// goes into its file name. Text and images alike are bytes.
-const FILES: [(&str, &str, &[u8]); 19] = [
+const FILES: [(&str, &str, &[u8]); 22] = [
     (
         "htmx.min.js",
         JS,
@@ -73,6 +73,19 @@ const FILES: [(&str, &str, &[u8]); 19] = [
         include_bytes!("../../static/settings.js"),
     ),
     ("app.css", CSS, include_bytes!("../../static/app.css")),
+    // uPlot (MIT, static/uplot.LICENSE; vendored by scripts/vendor-static.sh): the Metrics
+    // page's charts, which charts.js draws.
+    (
+        "uplot.min.js",
+        JS,
+        include_bytes!("../../static/uplot.min.js"),
+    ),
+    (
+        "uplot.min.css",
+        CSS,
+        include_bytes!("../../static/uplot.min.css"),
+    ),
+    ("charts.js", JS, include_bytes!("../../static/charts.js")),
     // Manrope, headings only (SIL OFL 1.1, static/fonts/OFL.txt; vendored by
     // scripts/vendor-static.sh).
     (

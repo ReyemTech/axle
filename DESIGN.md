@@ -258,7 +258,7 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 
 ## Typography
 
-**Display Font:** Manrope (`--font-display`), the brand's geometric sans, for the page-title, headline and emphasis styles only (page heads, the task title, the reader subject, the wordmark, overview counter values, dialog titles). It is the Latin subset of the variable font (weights 200 to 800), SIL OFL 1.1, vendored by `scripts/vendor-static.sh` into `static/fonts/` and served from the binary under a hashed URL with `font-display: swap`; nothing loads from another origin.
+**Display Font:** Manrope (`--font-display`), the brand's geometric sans, for the page-title, headline and emphasis styles only (page heads, the task title, the reader subject, the wordmark, overview counter values, Metrics tile values, dialog titles). It is the Latin subset of the variable font (weights 200 to 800), SIL OFL 1.1, vendored by `scripts/vendor-static.sh` into `static/fonts/` and served from the binary under a hashed URL with `font-display: swap`; nothing loads from another origin.
 **Body Font:** system-ui stack (`system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`)
 **Mono Font:** `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
 

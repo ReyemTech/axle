@@ -537,3 +537,246 @@ async fn process_metrics_sections_folds_and_top_ten() {
     assert_eq!(text, "Show top 10");
     assert_eq!(href, "/ui/metrics?days=30#metrics-ci");
 }
+
+/// The charts: "At a glance" tiles with 12-week sparklines, the review-rounds histogram and
+/// the stage bars carry their data and labels in `data-` attributes, `role="img"` and an
+/// `aria-label` that says the same values as the tables; the same markup in the light and
+/// dark themes, under the unchanged CSP.
+#[tokio::test]
+async fn process_metrics_charts_carry_data_and_text() {
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&alice, "Observed", None).await;
+    // Review rounds per PR: 1, 2, 2, 5 and 7 (one head each).
+    let mut id = 0;
+    for (pr, rounds) in [(1, 1), (2, 2), (3, 2), (4, 5), (5, 7)] {
+        for _ in 0..rounds {
+            id += 1;
+            sqlx::query(
+                "INSERT INTO process_observations (id, scope_id, task_id, repo, pr_number,
+                     head_sha, observed_at, kind, item_count)
+                 SELECT ?1, scope_id, id, 'acme/platform-infra', ?2, ?1, created_at, 'review', 1
+                   FROM tasks WHERE id = ?3",
+            )
+            .bind(format!("obs-{id}"))
+            .bind(pr)
+            .bind(task.id.to_string())
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        }
+    }
+    app.clock.advance(time::Duration::minutes(1));
+    let cookie = app.login().await;
+    let get = |cookie: String| {
+        let app = &app;
+        async move {
+            let res = app
+                .router
+                .clone()
+                .oneshot(
+                    Request::get("/ui/metrics?days=30")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (csp, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let (csp, light) = get(cookie.clone()).await;
+    assert_eq!(
+        csp,
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let html = Html::parse_document(&light);
+    let sel = |css: &str| Selector::parse(css).unwrap();
+    // The vendored uPlot and charts.js load from 'self', no inline script.
+    let scripts: Vec<&str> = html
+        .select(&sel("script"))
+        .map(|s| s.value().attr("src").expect("no inline script"))
+        .collect();
+    assert!(
+        scripts
+            .iter()
+            .any(|s| s.starts_with("/ui/static/uplot.min."))
+    );
+    assert!(scripts.iter().any(|s| s.starts_with("/ui/static/charts.")));
+
+    // Every chart is an image with words.
+    let charts: Vec<_> = html.select(&sel("[data-chart]")).collect();
+    assert_eq!(
+        charts.len(),
+        5 + 2,
+        "five sparklines, the histogram and the stage bars"
+    );
+    for c in &charts {
+        let v = c.value();
+        assert_eq!(v.attr("role"), Some("img"));
+        assert!(!v.attr("aria-label").unwrap().is_empty());
+        let labels: Vec<String> = serde_json::from_str(v.attr("data-labels").unwrap()).unwrap();
+        let values: Vec<Option<f64>> =
+            serde_json::from_str(v.attr("data-values").unwrap()).unwrap();
+        assert_eq!(labels.len(), values.len());
+        assert!(["rate", "duration", "count"].contains(&v.attr("data-unit").unwrap()));
+    }
+
+    // The tiles, in order; the last three have no weekly series to draw.
+    let tiles: Vec<&str> = html
+        .select(&sel("section[aria-labelledby=metrics-glance] .metric-tile"))
+        .map(|t| t.value().attr("data-tile").unwrap())
+        .collect();
+    assert_eq!(
+        tiles,
+        [
+            "followup-rate",
+            "ready_to_merge",
+            "plan_approval",
+            "blocked_on_you",
+            "push-to-deploy",
+            "review-rounds-p95",
+            "flake-rate",
+            "stalled"
+        ]
+    );
+    let tile = |key: &str| {
+        html.select(&sel(&format!("[data-tile={key}]")))
+            .next()
+            .unwrap()
+    };
+    let p95 = tile("review-rounds-p95");
+    assert_eq!(
+        p95.select(&sel(".metric-tile-value"))
+            .next()
+            .unwrap()
+            .text()
+            .collect::<String>(),
+        "7"
+    );
+    assert!(p95.select(&sel("[data-chart]")).next().is_none());
+    // The follow-up sparkline says the weekly table's values, week by week.
+    let spark = tile("followup-rate")
+        .select(&sel("[data-chart=spark]"))
+        .next()
+        .unwrap();
+    let labels: Vec<String> =
+        serde_json::from_str(spark.value().attr("data-labels").unwrap()).unwrap();
+    assert_eq!(labels.len(), 12);
+    let weeks: Vec<String> = html
+        .select(&sel("table.followup-weeks thead th.num"))
+        .map(|th| th.text().collect())
+        .collect();
+    assert_eq!(labels, weeks);
+    let rates: Vec<String> = html
+        .select(&sel("table.followup-weeks tbody tr:first-child td"))
+        .map(|td| td.text().collect())
+        .collect();
+    let said: Vec<String> = labels
+        .iter()
+        .zip(&rates)
+        .map(|(l, r)| format!("{l} {r}"))
+        .collect();
+    assert_eq!(
+        spark.value().attr("aria-label").unwrap(),
+        format!(
+            "Follow-ups per 1,000 merges, last 12 weeks: {}.",
+            said.join(", ")
+        )
+    );
+
+    // The histogram: 1, 2, 3, 4 and 5+ rounds, with the counts written out.
+    let hist = html
+        .select(&sel(
+            "section[aria-labelledby=metrics-reviews] [data-chart=bars]",
+        ))
+        .next()
+        .unwrap()
+        .value();
+    assert_eq!(
+        hist.attr("data-labels").unwrap(),
+        r#"["1 round","2 rounds","3 rounds","4 rounds","5+ rounds"]"#
+    );
+    assert_eq!(hist.attr("data-values").unwrap(), "[1.0,2.0,0.0,0.0,2.0]");
+    assert_eq!(
+        hist.attr("aria-label").unwrap(),
+        "Pull requests by review rounds: 1 round 1, 2 rounds 2, 3 rounds 0, 4 rounds 0, 5+ rounds 2."
+    );
+    let written: Vec<String> = html
+        .select(&sel("[data-histogram=review-rounds] .counter"))
+        .map(|c| c.text().collect())
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "1 round1",
+            "2 rounds2",
+            "3 rounds0",
+            "4 rounds0",
+            "5+ rounds2"
+        ]
+    );
+
+    // The stage bars name every row of the stage table.
+    let bars = html
+        .select(&sel(
+            "section[aria-labelledby=metrics-stages] [data-chart=bars]",
+        ))
+        .next()
+        .unwrap()
+        .value();
+    let stages: Vec<String> = serde_json::from_str(bars.attr("data-labels").unwrap()).unwrap();
+    let rows: Vec<String> = html
+        .select(&sel("section[aria-labelledby=metrics-stages] tbody th"))
+        .map(|th| th.text().collect())
+        .collect();
+    assert_eq!(stages, rows);
+    assert!(
+        bars.attr("aria-label")
+            .unwrap()
+            .starts_with("Completed cycle time by stage, average: Created to done No samples")
+    );
+
+    // The dark theme: the same charts and data; only the theme tokens differ.
+    let csrf = csrf_for(&app, &cookie).await;
+    let saved = app
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/ui/settings/set")
+                .header(header::COOKIE, &cookie)
+                .header("HX-Request", "true")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form(
+                    &csrf,
+                    &[("scope", "user"), ("key", "ui.theme"), ("value", "dark")],
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let (dark_csp, dark) = get(cookie).await;
+    assert_eq!(dark_csp, csp);
+    let dark_html = Html::parse_document(&dark);
+    assert!(
+        dark_html
+            .select(&sel("html[data-theme=dark]"))
+            .next()
+            .is_some()
+    );
+    assert!(html.select(&sel("html[data-theme=dark]")).next().is_none());
+    let markup = |h: &Html| {
+        h.select(&sel("[data-chart]"))
+            .map(|c| c.html())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(markup(&dark_html), markup(&html));
+}

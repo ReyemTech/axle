@@ -211,3 +211,15 @@ fn manrope_is_for_headings_only() {
     assert_eq!(uses.len(), 1, "{uses:#?}");
     assert!(!uses[0].contains("body"), "{}", uses[0]);
 }
+
+/// static/charts.js draws in the theme's ink tokens, so each is set in every theme.
+#[test]
+fn chart_tokens_are_set_in_every_theme() {
+    let js = include_str!("../../static/charts.js");
+    for token in ["--text", "--muted", "--rule"] {
+        assert!(js.contains(&format!("token(\"{token}\")")), "{token}");
+        for (name, theme) in themes() {
+            assert!(theme.contains_key(&token[2..]), "{name}: {token}");
+        }
+    }
+}
