@@ -6,7 +6,7 @@
 
 use time::OffsetDateTime;
 
-use super::model::{CrState, ForgeRepo};
+use super::model::{Access, Check, CrState, ForgeRepo, Person, Verdict};
 
 /// Something to observe again.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -47,8 +47,8 @@ pub struct WebhookDelivery {
     pub installation: Option<String>,
     pub kind: WebhookKind,
     /// What the payload states about change requests of the `Hints` repository, for
-    /// `patch::apply` (empty for events the engine does not patch from).
-    pub facts: Vec<PrFact>,
+    /// `patch::apply_fact` (empty for events the engine does not patch from).
+    pub facts: Vec<Fact>,
 }
 
 /// A change request's fields as a webhook payload states them, as of the forge's
@@ -69,6 +69,78 @@ pub struct PrFact {
     pub base_sha: String,
     /// A merge-queue move the event itself is (`None`: the event is not one).
     pub queue: Option<QueueMove>,
+}
+
+/// What one payload states, for `patch::apply_fact`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    /// A `pull_request` payload's fields.
+    Pr(PrFact),
+    /// A check at a head (`check_run`, `status`, `check_suite`).
+    Check(CheckFact),
+    /// One review of a change request (`pull_request_review`).
+    Review(ReviewFact),
+    /// A merge group formed or destroyed for a change request (`merge_group`).
+    Group(GroupFact),
+}
+
+impl Fact {
+    /// The change request it names (`None`: a check that names none; its head finds them).
+    pub fn number(&self) -> Option<i64> {
+        match self {
+            Self::Pr(f) => Some(f.number),
+            Self::Review(f) => Some(f.number),
+            Self::Group(f) => Some(f.number),
+            Self::Check(_) => None,
+        }
+    }
+}
+
+/// A check's state at commit `head_sha`, as a payload states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckFact {
+    pub head_sha: String,
+    /// The change requests the forge listed for it (empty: none listed, such as a commit
+    /// status or a fork's check; the stored change requests at `head_sha` are patched).
+    pub numbers: Vec<i64>,
+    /// The check, keyed by name and source (`required` is not in a payload: a stored item
+    /// keeps its own). `None`: the payload names no single check (a `check_suite`), so only
+    /// the checks are marked stale.
+    pub check: Option<Check>,
+}
+
+/// A review as a `pull_request_review` payload states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFact {
+    pub number: i64,
+    /// The review's node id, the snapshot's `Review::id`.
+    pub id: String,
+    pub reviewer: Person,
+    pub access: Access,
+    pub verdict: Verdict,
+    pub head_sha: Option<String>,
+    pub submitted_at: Option<OffsetDateTime>,
+}
+
+/// A merge group's change for the change request its head branch was built for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupFact {
+    pub number: i64,
+    pub change: GroupChange,
+}
+
+/// What happened to a merge group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupChange {
+    /// Formed: its checks run (`checks_requested`).
+    ChecksRequested,
+    /// Destroyed because it merged.
+    Merged,
+    /// Destroyed because a change request left the queue (`dequeued`).
+    Dequeued,
+    /// Destroyed for another reason (`invalidated`, or none given): its members are queued
+    /// again in a new group.
+    Invalidated,
 }
 
 /// A change request entering or leaving its target branch's merge queue.

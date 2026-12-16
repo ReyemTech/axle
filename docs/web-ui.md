@@ -509,7 +509,8 @@ It has two tabs:
     grouped by the structured GitHub removal reason. This is the Engine action ledger count,
     not a count of every removal GitHub reports.
   - **Webhook patches**: over the last 7 days, per snapshot field (state, draft, head, base,
-    queue) and webhook event, how many times a payload patched it without a read
+    queue, checks, reviews, and **rollup**: the combined check result Axle derives from the
+    patched checks in shadow, not yet acted on) and webhook event, how many times a payload patched it without a read
     (**Patched**), and how many later full reads found the same value (**Confirmed**) or a
     different one (**Corrected**) ([webhook patches](engine.md#guarantees)).
   - **Budget** (only while the engine runs on this server): per credential (never the token:

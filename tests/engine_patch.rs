@@ -471,3 +471,195 @@ store_matrix!(
         assert_eq!(row.snapshot, json!({ "n": 1 }));
     }
 );
+
+/// A `check_run` for PR #7 at head `aaa`: check `name` in `status` / `conclusion`.
+fn check_run(name: &str, status: &str, conclusion: Option<&str>) -> Value {
+    json!({
+        "repository": {"full_name": "acme/web"},
+        "check_run": { "head_sha": "aaa", "name": name, "status": status,
+            "conclusion": conclusion, "app": {"slug": "github-actions"},
+            "pull_requests": [{ "number": 7 }] }
+    })
+}
+
+/// `deliver` for any event, followed by the hints the handler enqueues for what it did not
+/// settle.
+async fn deliver_event(f: &Fx, event: &str, id: &str, body: &Value) {
+    use axle::delivery::engine::hints::enqueue_hints;
+    use axle::delivery::engine::webhook::{WebhookHint, WebhookKind};
+    let r = repo(f);
+    let d = parse(event, &serde_json::to_vec(body).unwrap(), &r.host).unwrap();
+    let report = apply_facts(
+        &*f.store,
+        None,
+        &WebhookPatch {
+            repo: &r,
+            event,
+            delivery: Some(id),
+            received_at: f.clock.now(),
+        },
+        &d.facts,
+    )
+    .await
+    .unwrap();
+    let WebhookKind::Hints { hints, .. } = d.kind else {
+        panic!()
+    };
+    let hints: Vec<WebhookHint> = hints
+        .into_iter()
+        .filter(|h| !matches!(h, WebhookHint::Pr(n) if report.settled.contains(n)))
+        .collect();
+    enqueue_hints(&*f.store, &r, &hints, Some(id), f.clock.now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_burst_of_check_runs_patches_each_and_reads_at_most_twice() {
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let graphql = |f: &Fx| {
+        f.stub
+            .requests()
+            .iter()
+            .filter(|r| r.path_and_query == "/graphql")
+            .count()
+    };
+    let before = graphql(&f);
+    f.clock.advance(time::Duration::minutes(1));
+    for i in 0..20 {
+        let (status, conclusion) = if i % 2 == 0 {
+            ("in_progress", None)
+        } else {
+            ("completed", Some("success"))
+        };
+        deliver_event(
+            &f,
+            "check_run",
+            &format!("c{i}"),
+            &check_run(&format!("job{}", i / 2), status, conclusion),
+        )
+        .await;
+    }
+    let s = stored(&f).await;
+    assert_eq!(s.checks.items.len(), 10, "one item per check");
+    assert!(
+        s.stale.contains(SnapField::Checks),
+        "the rollup waits for a read"
+    );
+    let drift = f.store.patch_drift(date!(2026 - 12 - 09)).await.unwrap();
+    let rollup = drift.iter().find(|d| d.field == "rollup").unwrap();
+    assert_eq!((rollup.event.as_str(), rollup.patched), ("check_run", 20));
+    f.clock.advance(time::Duration::seconds(5));
+    engine.tick_once(false).await;
+    f.clock.advance(time::Duration::minutes(1));
+    engine.tick_once(false).await;
+    let reads = graphql(&f) - before;
+    assert!((1..=2).contains(&reads), "{reads} reads for 20 check runs");
+}
+
+#[tokio::test]
+async fn a_check_patched_during_a_read_survives_it_and_the_rollup_is_judged_on_it() {
+    use axle::delivery::engine::model::{CheckRollup, CheckState};
+    use axle::delivery::engine::patch::{ReadStored, store_read};
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let base = stored(&f).await;
+    assert!(base.checks.items.is_empty());
+    let read_at = |s: &mut PrSnapshot, start: time::OffsetDateTime, end| {
+        s.read_started_at = Some(start);
+        s.taken_at = end;
+        s.mark_full_read(start);
+    };
+    // A read starts, then `ci` passes (patched), then the read lands without it.
+    let start = f.clock.now() + time::Duration::seconds(30);
+    f.clock.advance(time::Duration::minutes(1));
+    deliver_event(
+        &f,
+        "check_run",
+        "c1",
+        &check_run("ci", "completed", Some("success")),
+    )
+    .await;
+    let mut early = base.clone();
+    read_at(
+        &mut early,
+        start,
+        f.clock.now() + time::Duration::minutes(1),
+    );
+    assert_eq!(
+        store_read(&*f.store, &early, None, f.clock.now())
+            .await
+            .unwrap(),
+        ReadStored::Stored
+    );
+    let s = stored(&f).await;
+    assert_eq!(
+        s.checks.items.len(),
+        1,
+        "the patched check survives the read"
+    );
+    assert_eq!(s.checks.items[0].state, CheckState::Passing);
+    assert!(s.stale.contains(SnapField::Checks));
+    // A later read finds `ci` passing: the rollup the patch implied is confirmed.
+    let mut later = base.clone();
+    later.checks.items = s.checks.items.clone();
+    later.checks.rollup = CheckRollup::Passing;
+    let at = f.clock.now() + time::Duration::minutes(3);
+    read_at(&mut later, at, at);
+    store_read(&*f.store, &later, None, at).await.unwrap();
+    let drift = f.store.patch_drift(date!(2026 - 12 - 09)).await.unwrap();
+    let rollup = drift.iter().find(|d| d.field == "rollup").unwrap();
+    assert_eq!(
+        (rollup.patched, rollup.confirmed, rollup.corrected),
+        (1, 1, 0)
+    );
+    assert!(stored(&f).await.stale.is_empty());
+}
+
+#[tokio::test]
+async fn a_check_patched_before_a_new_head_is_not_replayed_onto_it() {
+    use axle::delivery::engine::patch::store_read;
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let base = stored(&f).await;
+    // A read starts at head `aaa`; `ci` passes at `aaa`; a push moves the head to `ccc`.
+    let start = f.clock.now() + time::Duration::seconds(30);
+    f.clock.advance(time::Duration::minutes(1));
+    deliver_event(
+        &f,
+        "check_run",
+        "c1",
+        &check_run("ci", "completed", Some("success")),
+    )
+    .await;
+    f.clock.advance(time::Duration::seconds(10));
+    deliver(
+        &f,
+        "push",
+        &pr_event("synchronize", false, "2026-12-09T09:01:05Z", "ccc"),
+    )
+    .await;
+    // The read lands, as it saw `aaa`.
+    let mut early = base.clone();
+    early.read_started_at = Some(start);
+    early.taken_at = f.clock.now() + time::Duration::minutes(1);
+    early.mark_full_read(start);
+    store_read(&*f.store, &early, None, f.clock.now())
+        .await
+        .unwrap();
+    let s = stored(&f).await;
+    assert_eq!(s.change.head_sha, "ccc", "the push is kept");
+    assert!(
+        s.checks.items.is_empty(),
+        "`aaa`'s check is not written onto `ccc`: {:?}",
+        s.checks.items
+    );
+    assert!(s.stale.contains(SnapField::Checks));
+}

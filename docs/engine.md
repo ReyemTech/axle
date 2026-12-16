@@ -226,6 +226,31 @@ PR's state, draft flag, head and base outright. The webhook handler writes those
 the stored snapshot directly, with no forge read, and projects the PR's rows; the next rule
 pass acts on it. A merge reaches the Merged stage without any GitHub request.
 
+Check, review and merge-group deliveries patch the one item they name, on an open PR only:
+
+- **`check_run`, `status`:** the check at the PR's current head, keyed by name and source
+  (the GitHub App, none for a commit status), is added or updated; a finished check never
+  goes back to pending from a payload (a re-run is seen by the read). GitHub's combined
+  result is not in the payload, so the checks are marked stale and `ci_note` and the other
+  rules that read checks wait for the read ("needs a fresh read: checks"). A check at an
+  older commit of the PR is ignored; one at a commit Axle has not seen marks the head and
+  checks stale. A `check_suite` names no single check: it only marks the checks stale.
+  `status` names no PR: it patches the open PRs whose stored head is that commit.
+- **`pull_request_review`:** the review is added or updated by its id (a dismissed review
+  stays dismissed), and the review threads are marked stale. A new review also leaves the
+  reviews stale (its comment count, which a reviewer's round reads, is not in the payload),
+  and reviews already stale stay so.
+- **`merge_group`:** the PR the group's branch names gets its entry state: awaiting checks
+  when the group forms, waiting again when it is invalidated, out of the queue when it is
+  dequeued (the removal stays unknown, so `dequeue_note` waits for the read that supplies
+  its id) or merged (the state waits for the merge). The queue itself stays stale until a
+  read (a group payload cannot be ordered against a later re-entry), and so do the position
+  and the other members.
+- **Shadow rollup.** Each patched check also derives the combined result from the stored
+  checks (any failing: failing; else any pending: pending; else passing). Nothing acts on
+  it yet: a full read compares it with GitHub's and counts it as the `rollup` drift field,
+  which decides whether a later release can trust it.
+
 - **Order.** A payload whose `updated_at` is newer than the snapshot's writes the fields it
   changes; an older one is ignored; one in the same second that states other values marks
   them stale instead of guessing. A merged snapshot is never patched again.
@@ -242,7 +267,8 @@ pass acts on it. A merge reaches the Merged stage without any GitHub request.
 - **A read and a patch at once.** Each snapshot row has a revision, and a patch and a full
   read both write under it (a compare-and-swap). A full read that started before a patch
   arrived applies that patch again on top of what it read, under the same ordering, so the
-  patch is not lost; a read that started after it replaces it. A merge's follow-up record is
+  patch is not lost (a check or review patch is not kept: its field stays stale until the
+  next read); a read that started after it replaces it. A merge's follow-up record is
   written in the same transaction as its snapshot, so only the winning write records one, and
   a failed write records nothing that a retry would skip.
 - **Drift.** A full read that started after a patch judges each field the patch wrote:

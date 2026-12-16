@@ -580,7 +580,10 @@ cannot use ([rate budget](engine.md#guarantees)). Each read it queues records th
 delivery id it came from, shown on the Engine page's Activity and Health tabs. A
 `pull_request` delivery that states a PR's new state, draft flag, head or base also patches
 Axle's stored copy of that PR directly, and the PR is not read again when the payload said
-all of it, for example a merge or a close ([webhook patches](engine.md#guarantees)).
+all of it, for example a merge or a close ([webhook patches](engine.md#guarantees)). Check,
+review and merge-group deliveries patch the one check, review or queue entry they name; the
+PR is still read for what they leave unknown (the combined check result, review threads, the
+queue position).
 
 **Endpoint:** `POST <AXL_PUBLIC_URL>/v1/forge/github/webhook`, content type
 `application/json`. No token: each delivery is checked against its
@@ -605,11 +608,12 @@ What each event does:
 | Event | Reads again |
 |---|---|
 | `pull_request` closed (merged or not), reopened, synchronize, ready for review, converted to draft, edited base, enqueued, dequeued | patches that PR's stored state, draft flag, head, base or queue entry; reads it only when it has no stored copy or the payload leaves a field unknown (a new head's checks, a queue position or removal reason) |
-| any other `pull_request` action, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a PR | that PR |
-| `check_suite`, `check_run`, `status` | the PRs whose head is that commit (and those GitHub lists) |
+| `pull_request_review` submitted, edited or dismissed | patches that review into the PR's stored reviews (by its id; a dismissed review stays dismissed), then reads the PR for its threads |
+| any other `pull_request` action, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a PR | that PR |
+| `check_run`, `status` | patches that check at the PR's current head into the stored checks (`check_suite`: marks the checks unknown), then reads the PRs whose head is that commit (and those GitHub lists) for the combined result |
 | `push` to a branch | the open PRs from or into that branch (stacks), and the PRs at the new head |
 | `push` of a tag, `create` of a tag, `release`, `deployment_status` | the repository (releases and deployments) |
-| `merge_group` (`checks_requested`, `destroyed`) | the open PRs Axle last saw in that base branch's merge queue, and the PR the group's branch names (`gh-readonly-queue/<base>/pr-<n>-…`), so a dequeue is noted within seconds ([merge queue state](#merge-queue-state)) |
+| `merge_group` (`checks_requested`, `destroyed`) | patches the queue entry of the PR the group's branch names (`gh-readonly-queue/<base>/pr-<n>-…`): awaiting checks, waiting again, or out of the queue; then reads it for its position and removal, and the open PRs Axle last saw in that base branch's merge queue, so a dequeue is noted within seconds ([merge queue state](#merge-queue-state)) |
 | `installation`, `installation_repositories` | the App's installations (bindings refresh), then the named installation's repositories ([projects from the App](#github-credentials)) |
 | `ping` and anything else | nothing (answered `202`, counted as ignored) |
 
