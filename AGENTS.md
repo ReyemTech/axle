@@ -44,6 +44,11 @@ edit, check with `cargo check --all-targets` (add `--features pg-tests` when you
 pg-gated code) and run only the affected test file (`cargo nextest run -E 'binary(<file>)'`). Run
 `just lint` once, at the end of the task, before committing or pushing.
 
+**Waiting for other builds.** When several agents share a machine and you wait for a free
+build slot, count builds with `pgrep -x cargo` (the exact process name), never
+`pgrep -f "<pattern>"`: a `-f` pattern also matches your own waiting shell, so the loop never
+ends. Cap each wait (about 9 minutes) and recheck, rather than looping forever.
+
 Store tests are written once with `store_matrix!(name, |store| async move { … })`
 (`tests/common/mod.rs`), which expands to `name::sqlite` (always) and `name::postgres` (only
 with `--features pg-tests`, a fresh schema per test). New store behaviour gets a
