@@ -1105,34 +1105,210 @@ async fn health_says_the_engine_acts_for_every_applicable_rule() {
     );
 }
 
-#[tokio::test]
-async fn engine_page_lists_stage_rules_not_used_by_each_project() {
-    let app = app().await;
+/// A project, with its delivery stages set when `stages` is `Some`.
+async fn staged_project(
+    app: &App,
+    key: &str,
+    name: &str,
+    stages: Option<&[axle::domain::DeliveryStage]>,
+) -> axle::domain::Project {
     let project = app
         .state
         .store
-        .upsert_project("github.com/acme/web", "web", NOW)
+        .upsert_project(key, name, NOW)
         .await
         .unwrap();
-    axle::service::delivery::DeliveryService::new(app.state.store.clone(), app.state.clock.clone())
-        .set_stages(
-            &project,
-            [
-                axle::domain::DeliveryStage::InPr,
-                axle::domain::DeliveryStage::Merged,
-            ]
-            .into(),
+    if let Some(stages) = stages {
+        axle::service::delivery::DeliveryService::new(
+            app.state.store.clone(),
+            app.state.clock.clone(),
         )
+        .set_stages(&project, stages.to_vec())
         .await
         .unwrap();
+    }
+    project
+}
+
+/// The stage rule groups' summaries, one per closed `<details>`.
+fn stage_groups(page: &Page) -> Vec<String> {
+    select_texts(page, ".engine-stage-rules details:not([open]) > summary")
+}
+
+#[tokio::test]
+async fn engine_page_lists_stage_rules_not_used_by_each_project() {
+    use axle::domain::DeliveryStage::{InPr, Merged};
+    let app = app().await;
+    staged_project(&app, "github.com/acme/web", "web", Some(&[InPr, Merged])).await;
 
     let cookie = app.login().await;
     let page = app.get("/ui/engine", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert_eq!(
-        select_texts(&page, ".engine-stage-rules li"),
-        ["web: Not used here: Released, Deployed (stages end at Merged)"]
+        stage_groups(&page),
+        ["Released, Deployed: not used by 1 project. Stages end at Merged."]
     );
+    assert_eq!(
+        select_texts(&page, ".engine-stage-rules details li"),
+        ["web"]
+    );
+    assert_eq!(
+        select_texts(&page, ".engine-stage-rules .section-head .section-title"),
+        ["Stage rules not used"]
+    );
+}
+
+/// Projects missing the same stages for the same reason share one closed group, which
+/// names the reason once and lists them when opened; in both themes.
+#[tokio::test]
+async fn engine_stage_rules_group_projects_by_missing_stages_and_reason() {
+    use axle::domain::DeliveryStage::{InPr, Merged, Released};
+    for theme in ["light", "dark"] {
+        let app = themed_app(theme).await;
+        staged_project(&app, "github.com/acme/web", "web", Some(&[InPr, Merged])).await;
+        staged_project(&app, "github.com/acme/api", "api", Some(&[InPr, Merged])).await;
+        staged_project(&app, "github.com/acme/lib", "lib", None).await;
+        staged_project(
+            &app,
+            "github.com/acme/cli",
+            "cli",
+            Some(&[InPr, Merged, Released]),
+        )
+        .await;
+        let cookie = app.login().await;
+        let page = app.get("/ui/engine", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert_theme(&page, theme);
+        assert_eq!(
+            stage_groups(&page),
+            [
+                "Deployed: not used by 1 project. Stages end at Released.",
+                "Released, Deployed: not used by 1 project. No delivery stages are configured.",
+                "Released, Deployed: not used by 2 projects. Stages end at Merged.",
+            ],
+            "{theme}"
+        );
+        let lists = select_texts(&page, ".engine-stage-rules details ul");
+        assert_eq!(lists, ["cli", "lib", "apiweb"], "{theme}");
+        // The project filter is the shared picker, with every project on offer.
+        let sel = Selector::parse(
+            ".engine-stage-rules select[name='stage_project'][data-component='project-picker']",
+        )
+        .unwrap();
+        assert!(page.html().select(&sel).next().is_some(), "{theme}");
+        assert!(
+            select_texts(&page, ".engine-stage-hidden").is_empty(),
+            "{theme}"
+        );
+    }
+}
+
+/// `?stage_project=` keeps only that project's group; an unknown project is a 404.
+#[tokio::test]
+async fn engine_stage_rules_filter_by_project() {
+    use axle::domain::DeliveryStage::{InPr, Merged};
+    let app = app().await;
+    let web = staged_project(&app, "github.com/acme/web", "web", Some(&[InPr, Merged])).await;
+    staged_project(&app, "github.com/acme/api", "api", Some(&[InPr, Merged])).await;
+    staged_project(&app, "github.com/acme/lib", "lib", None).await;
+    let cookie = app.login().await;
+
+    let page = app
+        .get(
+            &format!("/ui/engine?stage_project={}", web.id),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        stage_groups(&page),
+        ["Released, Deployed: not used by 1 project. Stages end at Merged."]
+    );
+    assert_eq!(
+        select_texts(&page, ".engine-stage-rules details li"),
+        ["web"]
+    );
+    let sel = Selector::parse(&format!(
+        "select[name='stage_project'] option[value='{}'][selected]",
+        web.id
+    ))
+    .unwrap();
+    assert!(page.html().select(&sel).next().is_some());
+    // Changing the window, or the live refresh, keeps the filter.
+    let keep = format!("stage_project={}", web.id);
+    let sel = Selector::parse(".engine-windows a").unwrap();
+    let html = page.html();
+    let links: Vec<_> = html
+        .select(&sel)
+        .filter_map(|a| a.value().attr("href"))
+        .collect();
+    assert!(!links.is_empty());
+    assert!(links.iter().all(|h| h.ends_with(&keep)), "{links:?}");
+    let sel = Selector::parse("#engine-health").unwrap();
+    let refresh = html.select(&sel).next().unwrap().value().attr("hx-get");
+    assert!(refresh.is_some_and(|h| h.ends_with(&keep)), "{refresh:?}");
+
+    // The key works too; a project using every stage says so.
+    staged_project(
+        &app,
+        "github.com/acme/ops",
+        "ops",
+        Some(&axle::domain::DeliveryStage::ALL),
+    )
+    .await;
+    let page = app
+        .get(
+            "/ui/engine?stage_project=github.com/acme/ops",
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(stage_groups(&page).is_empty());
+    assert!(
+        page.text()
+            .contains("Every stage rule runs for this project.")
+    );
+
+    let bad = app
+        .get("/ui/engine?stage_project=nope", Some(&cookie))
+        .await;
+    assert_eq!(bad.status, StatusCode::NOT_FOUND);
+}
+
+/// Hidden projects are left out of the groups and their counts, and counted on their own.
+#[tokio::test]
+async fn engine_stage_rules_leave_out_hidden_projects() {
+    use axle::domain::DeliveryStage::{InPr, Merged};
+    let app = app().await;
+    staged_project(&app, "github.com/acme/web", "web", Some(&[InPr, Merged])).await;
+    for (key, name) in [
+        ("github.com/acme/old", "old"),
+        ("github.com/acme/gone", "gone"),
+    ] {
+        let p = staged_project(&app, key, name, Some(&[InPr, Merged])).await;
+        app.state
+            .store
+            .set_project_hidden(p.id, true, NOW)
+            .await
+            .unwrap();
+    }
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        stage_groups(&page),
+        ["Released, Deployed: not used by 1 project. Stages end at Merged."]
+    );
+    assert_eq!(
+        select_texts(&page, ".engine-stage-rules details li"),
+        ["web"]
+    );
+    assert_eq!(
+        select_texts(&page, ".engine-stage-hidden"),
+        ["2 hidden projects not shown"]
+    );
+    let options = select_texts(&page, "select[name='stage_project'] option");
+    assert!(!options.iter().any(|o| o.contains("old")), "{options:?}");
 }
 
 #[tokio::test]

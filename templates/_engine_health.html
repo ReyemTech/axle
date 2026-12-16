@@ -165,7 +165,7 @@
     {% if let Ok(f) = h.failures %}<span class="muted">{{ f.failed() }} of {{ f.observes }} observes failed in the {{ h.window.label() }}</span>{% endif %}
   </div>
   <nav class="segmented engine-windows" aria-label="Failure window">
-    {% for w in self.windows() %}<a href="/ui/engine?window={{ w.as_str() }}"{% if self.is_window(w) %} aria-current="page"{% endif %}>{{ w.title() }}</a>{% endfor %}
+    {% for w in self.windows() %}<a href="/ui/engine?window={{ w.as_str() }}{{ stage_query }}"{% if self.is_window(w) %} aria-current="page"{% endif %}>{{ w.title() }}</a>{% endfor %}
   </nav>
   {% match h.failures %}
   {% when Err(why) %}

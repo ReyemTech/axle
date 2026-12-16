@@ -546,10 +546,16 @@ It has two tabs:
     no rate-limit cost, out of those sent, with the hit rate: "12 of 40 conditional (30%)",
     or "none asked yet") and any backoff after a limit.
     This server's counters, in memory.
-  - **Stage rules not used** (when a project lacks later stages): lists the Released and/or
+  - **Stage rules not used** (when a project lacks later stages): the Released and/or
     Deployed stages that are not configured. Those rules do not run and do not create
-    Activity decisions. For example, a project whose stages end at Merged lists both
-    Released and Deployed here.
+    Activity decisions. Projects missing the same stages for the same reason share one
+    closed group that names the reason once, e.g. "Released, Deployed: not used by 14
+    projects. No delivery stages are configured."; open it to list the projects. A project
+    whose stages end at Merged sits in "Released, Deployed … Stages end at Merged." Only
+    listed projects are grouped and counted; hidden ones are counted on their own line ("3
+    hidden projects not shown"). The **Project** picker (`?stage_project=`, a project id or
+    key) narrows the section to one project, which may be a hidden one; an unknown project
+    is a 404. Changing the failure window keeps the filter.
 
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
   stored, it shows them under "Not running. Showing what it stored before." A section that
