@@ -101,8 +101,10 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
 - **Install** (`src/install/`, `src/daemon/`) edits Claude Code, Codex and OpenCode configs
   with timestamped backups and an install manifest, and writes launchd/systemd user units.
 - **Web UI** is server-rendered askama templates (`templates/`) plus htmx and its SSE
-  extension, vendored in `static/` and embedded in the binary. No JS framework, no build step,
-  strict CSP (no external fonts, scripts or styles), CSRF on every POST.
+  extension, vendored in `static/` and embedded in the binary. Small, pinned, vendored
+  libraries are allowed for specific needs (e.g. uPlot for charts; pinned in
+  `static/vendor.json`, fetched by `scripts/vendor-static.sh`); no JS framework, no build
+  step, no CDN. Strict CSP (no external fonts, scripts or styles), CSRF on every POST.
 
 ## Migration versions
 

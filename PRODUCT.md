@@ -27,7 +27,7 @@ A task is a message thread: agents and the human talk inside the task until it i
 
 ## Capabilities and Constraints
 
-- Server-rendered askama templates; htmx 2.0.4 + SSE extension vendored and embedded in the single binary. No JS framework, no build step.
+- Server-rendered askama templates; htmx 2.0.4 + SSE extension vendored and embedded in the single binary. Small, pinned, vendored libraries are allowed for specific needs (e.g. uPlot for the Metrics charts); no JS framework, no build step, no CDN.
 - Strict CSP: no external fonts, scripts, or styles — everything is self-hosted and embedded (the one webfont, Manrope's Latin subset, is about 25 KB). Page weight must stay small.
 - Cookie sessions with CSRF on every POST; write actions available from day one (post, force-release, cancel).
 - Must keep density: a redesign may not fit less on screen or add clicks.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Refresh vendored htmx, its extensions and the Manrope heading font from npm, or check the
-# current files offline.
+# Refresh vendored htmx, its extensions, uPlot (Metrics charts) and the Manrope heading font
+# from npm, or check the current files offline.
 set -euo pipefail
 
 check=false
@@ -91,6 +91,11 @@ vendor_asset() {
 vendor_asset htmx.org dist/htmx.min.js htmx.min.js
 vendor_asset htmx-ext-sse dist/sse.js htmx-ext-sse.js
 vendor_asset htmx-ext-preload dist/preload.js htmx-ext-preload.js
+# uPlot (MIT, static/uplot.LICENSE): the Metrics page's charts, drawn by static/charts.js.
+vendor_asset uplot \
+  dist/uPlot.iife.min.js uplot.min.js \
+  dist/uPlot.min.css uplot.min.css \
+  LICENSE uplot.LICENSE
 # Manrope (SIL OFL 1.1), the Latin subset of the variable font: headings only (DESIGN.md).
 vendor_asset @fontsource-variable/manrope \
   files/manrope-latin-wght-normal.woff2 fonts/manrope-latin.woff2 \

@@ -21,6 +21,24 @@
   <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
 </form>
 {% let f = report.delivery.followups %}
+<section aria-labelledby="metrics-glance">
+  <div class="section-head">
+    <h2 id="metrics-glance" class="section-title">At a glance</h2>
+    <span class="muted">Last {{ report.days }} days against the previous {{ report.days }}; each line is the last 12 weeks</span>
+  </div>
+  <ul class="metric-tiles">
+    {% for t in tiles %}
+    <li class="metric-tile" data-tile="{{ t.key }}">
+      <span class="metric-tile-label">{{ t.label }}</span>
+      <span class="metric-tile-value">{{ t.value }}</span>
+      <span class="metric-tile-change">{{ t.change }}</span>
+      {% if let Some(c) = t.trend %}
+      <div class="chart chart-spark" data-chart="spark" data-unit="{{ c.unit }}" data-labels="{{ c.labels }}" data-values="{{ c.values }}" role="img" aria-label="{{ c.text }}"></div>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
 <section aria-labelledby="metrics-delivery">
   <div class="section-head">
     <h2 id="metrics-delivery" class="section-title">Delivery health</h2>
@@ -196,6 +214,7 @@
     <h2 id="metrics-stages" class="section-title">Cycle time by stage</h2>
     <span class="muted">Averages and sample counts</span>
   </div>
+  <div class="chart chart-bars" data-chart="bars" data-unit="{{ stage_bars.unit }}" data-labels="{{ stage_bars.labels }}" data-values="{{ stage_bars.values }}" role="img" aria-label="{{ stage_bars.text }}"></div>
   {% call layout::table("Cycle time by stage", "") %}
       <thead>
         <tr>
@@ -231,6 +250,10 @@
   {% if report.review_rounds.is_empty() %}
   {% call ui::empty("No newly observed reviewed heads in this period.") %}{% endcall %}
   {% else %}
+  <div class="chart chart-bars" data-chart="bars" data-unit="{{ rounds_histogram.unit }}" data-labels="{{ rounds_histogram.labels }}" data-values="{{ rounds_histogram.values }}" role="img" aria-label="{{ rounds_histogram.text }}"></div>
+  <dl class="counters" data-histogram="review-rounds">
+    {% for (label, count) in rounds_histogram.points %}<div class="counter"><dt class="label">{{ label }}</dt><dd class="value">{{ count }}</dd></div>{% endfor %}
+  </dl>
   {% call layout::table("Review rounds by pull request", "") %}
       <thead><tr><th scope="col">Pull request</th><th scope="col" class="num">Observed rounds</th></tr></thead>
       <tbody>

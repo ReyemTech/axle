@@ -383,7 +383,20 @@ plain open task that waits to be claimed.
 
 ## Metrics
 
-**Metrics** (`/ui/metrics`) opens with **Delivery health**: the follow-up
+**Metrics** (`/ui/metrics`) opens with **At a glance**: a tile each for follow-ups
+per 1,000 merges, the owner wait p50 of each kind (Ready to merge, Plan approval,
+Blocked on you), first push to deployed p50, review rounds p95, the flake rate and
+the tasks stalled now. A tile shows the value for the period and its change from
+the previous one in words, and the first five a 12-week sparkline (review rounds,
+flake rate and stalled work keep no weekly history, so their tiles have neither).
+The Cycle time section adds a bar per stage, and Review rounds a histogram of
+pull requests by rounds (1, 2, 3, 4, 5+) with the counts written out beside it.
+The charts are drawn by the vendored [uPlot](https://github.com/leeoniya/uPlot)
+(pinned in `static/vendor.json`) in the theme's ink colours, show the value under
+the pointer, and are images with their values in the `aria-label`; the tables
+and counts say the same, so without JavaScript the page loses only the pictures.
+
+Then comes **Delivery health**: the follow-up
 rate (merges reverted or fixed forward within 7 days, per 1,000 merges) with
 its parts, the previous period and a 12-week strip, then **Time waiting for
 you**: the p50, p90 and sample count of waits for your merge (Ready to merge),
