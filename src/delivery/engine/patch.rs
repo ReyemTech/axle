@@ -414,8 +414,10 @@ pub enum ReadStored {
 
 /// Stores `snap`, a full read whose data came from `source`: inserted while no row exists,
 /// else rebased onto the stored row (`rebase`) and written under its revision, so a webhook
-/// patch received during the read is kept. Its merge is recorded once it is stored
-/// (`merges::record`), and the patches it judged are counted at `now`.
+/// patch received during the read is kept. Its merge is recorded before each write
+/// (`merges::record`, upserted by PR, so a later winning write records over a losing one,
+/// and a failed record leaves nothing stored for the retry to skip), and the patches it
+/// judged are counted at `now`.
 pub async fn store_read(
     store: &dyn Store,
     snap: &PrSnapshot,
@@ -433,11 +435,11 @@ pub async fn store_read(
     for _ in 0..CAS_TRIES {
         let Some(row) = store.pr_snapshot(&key).await? else {
             let value = value_of(snap);
+            merges::record(store, snap).await?;
             if store
                 .insert_pr_snapshot(&snapshot_write(snap, &key, &value))
                 .await?
             {
-                merges::record(store, snap).await?;
                 return Ok(ReadStored::Stored);
             }
             continue;
@@ -451,11 +453,11 @@ pub async fn store_read(
             Err(_) => Vec::new(),
         };
         let value = value_of(&out);
+        merges::record(store, &out).await?;
         if store
             .replace_pr_snapshot(&snapshot_write(&out, &key, &value), row.revision)
             .await?
         {
-            merges::record(store, &out).await?;
             record_judged(store, &judged, now).await;
             return Ok(ReadStored::Stored);
         }
@@ -561,6 +563,10 @@ pub async fn apply_facts(
                     o.insert("source".into(), src.clone());
                 }
             }
+            // Before the write (upserted by PR): a failure fails the delivery with nothing
+            // stored, so its redelivery records it; a losing write's record is replaced by
+            // the winner's.
+            merges::record(store, &snap).await?;
             if !store
                 .replace_pr_snapshot(&snapshot_write(&snap, &key, &value), row.revision)
                 .await?
@@ -568,10 +574,7 @@ pub async fn apply_facts(
                 continue;
             }
             report.patched += 1;
-            // After the swap, so only a stored snapshot's merge is recorded; a failure leaves
-            // the PR to its read, which records it.
-            let recorded = merges::record(store, &snap).await.is_ok();
-            let mut settled = snap.stale.is_empty() && recorded;
+            let mut settled = snap.stale.is_empty();
             let day = crate::store::webhook_day(p.received_at);
             let rows: Vec<PatchDriftWrite<'_>> = written
                 .iter()
