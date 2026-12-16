@@ -232,8 +232,9 @@ fn body(
 ) -> String {
     let number = pr.number.unwrap_or_default();
     let word = shell_word(branch);
+    // The PR number too: each PR of a task counts its rounds from 1.
     let dir = format!(
-        ".worktrees/{}-{}-{}",
+        ".worktrees/{}-pr{number}-{}-{}",
         short_id(task.id),
         kind.as_str(),
         round.trim_start_matches(ROUND)
@@ -326,17 +327,29 @@ impl DeliveryService {
                 CrState::Open => clean(r.kind, snap, &marks, opened_at),
                 _ => true,
             };
-            let Some(id) = r.task else {
-                if clean_now && fresh_claim(&marks, r.mark, self.clock.now()) {
-                    // Its subtask is being created: the next pass closes it with its task.
-                    open.push(r.kind);
-                } else if clean_now {
-                    self.flag_closed(&key, r.mark).await?;
-                } else {
+            let id = match r.task {
+                Some(id) => id,
+                None if !clean_now => {
                     open.push(r.kind);
                     pending.push(r.mark);
+                    continue;
                 }
-                continue;
+                None if fresh_claim(&marks, r.mark, self.clock.now()) => {
+                    // Its subtask is being created: the next pass closes it with its task.
+                    open.push(r.kind);
+                    continue;
+                }
+                // A subtask created but never recorded is closed with its round.
+                None => match self
+                    .unrecorded_subtask(task, r.kind, snap.change.number, r.mark)
+                    .await?
+                {
+                    Some(t) => t.id,
+                    None => {
+                        self.flag_closed(&key, r.mark).await?;
+                        continue;
+                    }
+                },
             };
             let live = self
                 .store
@@ -393,7 +406,11 @@ impl DeliveryService {
         .filter(|k| !open.contains(k) && unclean(*k, snap, &marks, task))
         .filter(|k| *k != FollowupKind::Ci || ci_noted)
         .collect();
-        if (wanted.is_empty() && pending.is_empty()) || !self.may_share(task, pr).await? {
+        if (wanted.is_empty() && pending.is_empty())
+            || !self
+                .may_share(task, pr, snap.change.cross_repository)
+                .await?
+        {
             return Ok(());
         }
         for mark in pending {
@@ -429,6 +446,16 @@ impl DeliveryService {
         key: &PrKey,
         guidance: &str,
     ) -> Result<Option<Task>, DeliveryError> {
+        // The PR's stored snapshot says whether its head is in a fork.
+        let fork = self
+            .store
+            .pr_snapshot(key)
+            .await?
+            .and_then(|s| PrSnapshot::from_stored(&s).ok())
+            .and_then(|s| s.change.cross_repository);
+        if fork == Some(true) {
+            return Ok(None);
+        }
         let marks = self.store.engine_marks(key).await?;
         if open_rounds(&marks)
             .iter()
@@ -442,7 +469,7 @@ impl DeliveryService {
         else {
             return Ok(None);
         };
-        if !self.may_share(task, pr).await? {
+        if !self.may_share(task, pr, fork).await? {
             return Ok(None);
         }
         self.create_followup(tasks, task, pr, key, &mark, FollowupKind::Restack, guidance)
@@ -451,8 +478,19 @@ impl DeliveryService {
 
     /// Whether `task`'s fixes on `pr` may go to another agent: `work.share_followups` is on,
     /// the PR is handoff-ready (`store::handoff_ready`), and the owner is away for
-    /// `work.followup_owner_grace` ([`owner_away`]).
-    pub async fn may_share(&self, task: &Task, pr: &TaskPr) -> Result<bool, DeliveryError> {
+    /// `work.followup_owner_grace` ([`owner_away`]). Never for a PR whose head is in a fork
+    /// (`fork`: the forge's `isCrossRepository`): the subtask's commands fetch and push
+    /// `origin`, the base repository. Unknown (`None`, an older snapshot) passes only through
+    /// `handoff_ready`, which needs the owner's push to `origin` to be the PR's head.
+    pub async fn may_share(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        fork: Option<bool>,
+    ) -> Result<bool, DeliveryError> {
+        if fork == Some(true) {
+            return Ok(false);
+        }
         let settings =
             crate::service::settings::effective(&*self.store, Some(task.project_id)).await?;
         if !settings.share_followups() {
@@ -562,23 +600,8 @@ impl DeliveryService {
         if !won {
             return Ok(None);
         }
-        let title = kind.title(number);
         // A subtask an earlier attempt created but could not record: adopted, not doubled.
-        let parents: Vec<TaskId> = [Some(task.id), task.parent_id]
-            .into_iter()
-            .flatten()
-            .collect();
-        let earlier = self
-            .store
-            .children_of(&parents)
-            .await?
-            .into_iter()
-            .find(|t| {
-                t.title == title
-                    && matches!(t.created_by, crate::domain::Actor::Human)
-                    && t.created_at >= mark.created_at
-                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
-            });
+        let earlier = self.unrecorded_subtask(task, kind, number, mark).await?;
         let sub = match earlier {
             Some(t) => t,
             None => {
@@ -608,6 +631,34 @@ impl DeliveryService {
             })
             .await?;
         Ok(Some(sub))
+    }
+
+    /// The live subtask an attempt created for round `mark` but never recorded on it: a
+    /// child of `task` (or of the parent put above it) with the round's title, made by Axle
+    /// since the round opened.
+    async fn unrecorded_subtask(
+        &self,
+        task: &Task,
+        kind: FollowupKind,
+        number: i64,
+        mark: &EngineMark,
+    ) -> Result<Option<Task>, DeliveryError> {
+        let title = kind.title(number);
+        let parents: Vec<TaskId> = [Some(task.id), task.parent_id]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(self
+            .store
+            .children_of(&parents)
+            .await?
+            .into_iter()
+            .find(|t| {
+                t.title == title
+                    && matches!(t.created_by, crate::domain::Actor::Human)
+                    && t.created_at >= mark.created_at
+                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            }))
     }
 
     /// Flags a follow-up round closed, so later passes skip it.

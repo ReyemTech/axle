@@ -449,3 +449,73 @@ store_matrix!(ci_followup_waits_for_the_ci_note, |store| async move {
     f.project(&snap(HEAD2)).await;
     assert_eq!(f.followups().await[0].status, TaskStatus::Open);
 });
+
+store_matrix!(a_fork_pr_gets_no_followup, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    let mut s = failing(HEAD);
+    s.change.cross_repository = Some(true);
+    f.project(&s).await;
+    assert!(f.followups().await.is_empty(), "the head is in a fork");
+    // The same PR read as not a fork gets one.
+    s.change.cross_repository = Some(false);
+    f.project(&s).await;
+    assert_eq!(f.followups().await.len(), 1);
+});
+
+store_matrix!(
+    an_unrecorded_subtask_closes_with_its_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        // A pending restack round (the owner is within the grace).
+        f.delivery
+            .share_restack(
+                &f.tasks,
+                &task,
+                &pr,
+                &snap(HEAD).key(),
+                "Parent PR #8 moved.",
+            )
+            .await
+            .unwrap();
+        // An attempt created its subtask and died before recording it on the round.
+        let orphan = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: task.project_id,
+                    parent_id: Some(task.id),
+                    title: "Restack PR #9".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Restacked: the round closes, and the unrecorded subtask with it.
+        f.project(&snap(HEAD2)).await;
+        let t = f.store.get_task(orphan.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Done);
+    }
+);
+
+store_matrix!(worktree_paths_name_the_pr, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    let sub = f.followups().await.remove(0);
+    let dir = format!(".worktrees/{}-pr9-ci-1", axle::domain::short_id(f.task));
+    assert!(sub.body.contains(&dir), "{}", sub.body);
+});

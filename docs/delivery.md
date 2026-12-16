@@ -155,7 +155,8 @@ It needs no plan, keeps the task's host and harness eligibility, and is announce
 [new-task wake](concepts.md#new-tasks): the first eligible agent to claim it wins, and the
 owner may claim it too. The owner keeps the task, its PR and its history. An idle owner gets
 no subtask, only the wake; a PR that is not handoff-ready (unpushed work, a head the owner did
-not push) gets none either.
+not push) gets none either, nor does a PR whose head branch is in a fork (the subtask's
+commands fetch and push `origin`).
 
 At most one follow-up per PR and kind is open at a time (each is a round recorded as an engine
 mark on the PR, one winner per race; a problem that comes back later, even on the same head,
