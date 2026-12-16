@@ -1227,6 +1227,51 @@ async fn risk_tier_presets_are_a_multi_select_picker() {
     );
 }
 
+/// Saving your presets in place brings the risk-tiers row back too (out of band, same
+/// scope), so its picker offers a new `custom:<name>` at once; so does Reset.
+#[tokio::test]
+async fn saving_custom_presets_refreshes_the_tiers_picker() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    const PRESETS: &str = "delivery.auto_merge_presets";
+    let value = format!("{PRESETS}:value");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", PRESETS),
+            (
+                value.as_str(),
+                r#"{"fresh": {"description": "New", "high": [], "low": [], "default": "high"}}"#,
+            ),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let frag = Html::parse_fragment(&html);
+    let tiers = Selector::parse(&row(TIERS)).unwrap();
+    let li = frag.select(&tiers).next().expect(&html);
+    assert_eq!(
+        li.value().attr("hx-swap-oob"),
+        Some("outerHTML:[id='setting-delivery.auto_merge_tiers'][data-scope='user']")
+    );
+    let opt = Selector::parse(&format!(
+        "select[name='{TIERS}:presets'] option[value='custom:fresh']"
+    ))
+    .unwrap();
+    assert_eq!(li.select(&opt).count(), 1, "{html}");
+    // Marked as another key's refresh, so it never replaces tiers being edited.
+    assert_eq!(li.value().attr("data-setting-refresh"), Some(""));
+    // Reset drops it from the picker the same way.
+    let body = form(&csrf, &[("scope", "user"), ("key", PRESETS)]);
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/reset", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let frag = Html::parse_fragment(&html);
+    let li = frag.select(&tiers).next().expect(&html);
+    assert_eq!(li.select(&opt).count(), 0, "{html}");
+}
+
 /// The picker posts `presets` once per chosen preset; every one is saved, in order. With
 /// none chosen the field is absent and the tiers name no presets.
 #[tokio::test]
@@ -1511,4 +1556,12 @@ fn settings_js_guards_only_the_rows_own_save() {
         "the guard needs the answer to be the row's own save"
     );
     assert_eq!(js.matches("e.detail.shouldSwap = false").count(), 1);
+    assert!(
+        js.contains("dirty.has(row) && !!copy && copy.hasAttribute('data-setting-refresh')"),
+        "another row's answer never replaces a row edited since it was rendered"
+    );
+    assert!(
+        js.contains("if (!t || !t.name || !t.closest) return;"),
+        "only a named form field marks a row edited, never a picker's search text"
+    );
 }

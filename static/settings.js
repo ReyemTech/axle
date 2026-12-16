@@ -135,10 +135,28 @@
     if (elt && elt.matches && elt.matches('li.setting')) sent.delete(elt);
   });
 
+  // Another key's write may bring this row back too, marked `data-setting-refresh` (saving,
+  // resetting or undoing your presets refreshes the risk-tiers picker). That copy never
+  // replaces a row edited since it was rendered (a swapped-in row is a new element, so it
+  // starts clean); the row's own save, Reset and Undo answers still do.
+  var dirty = new WeakSet();
+  // Only a form field is an edit; a picker's search text (no name) is not.
+  function edited(e) {
+    var t = e.target;
+    if (!t || !t.name || !t.closest) return;
+    var row = t.closest('li.setting');
+    if (row) dirty.add(row);
+  }
+  document.addEventListener('input', edited, true);
+  document.addEventListener('change', edited, true);
+
   document.addEventListener('htmx:oobBeforeSwap', function (e) {
     var row = e.detail && e.detail.target;
     if (!row || !row.matches || !row.matches('li.setting')) return;
-    if (answering === row && sent.has(row) && sent.get(row) !== values(row)) {
+    var copy = e.detail.fragment && e.detail.fragment.firstElementChild;
+    var own = answering === row && sent.has(row) && sent.get(row) !== values(row);
+    var other = dirty.has(row) && !!copy && copy.hasAttribute('data-setting-refresh');
+    if (own || other) {
       e.detail.shouldSwap = false;
       return;
     }

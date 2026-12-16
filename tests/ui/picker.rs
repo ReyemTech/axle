@@ -611,3 +611,14 @@ async fn the_scope_picker_posts_without_javascript() {
     );
     assert!(form.select(&sel("input[name=csrf]")).next().is_some());
 }
+
+/// The picker's search text is never a value: its text field's own `change` stops at the
+/// picker, so a row that saves on change (Settings) hears only real choices.
+#[test]
+fn the_search_fields_own_change_never_leaves_the_picker() {
+    let js = include_str!("../../static/picker.js");
+    assert!(
+        js.contains(r#"input.addEventListener("change", function (e) { e.stopPropagation(); });"#),
+        "the text field's change must not bubble to a save-on-change row"
+    );
+}

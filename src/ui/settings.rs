@@ -195,6 +195,9 @@ pub struct SettingRowView {
     token: String,
     /// Swap it in place of the row on the page (`hx-swap-oob`).
     oob: bool,
+    /// Sent with another key's write (`data-setting-refresh`): static/settings.js never
+    /// lets it replace a row edited since it was rendered.
+    refresh: bool,
     /// The scope the row shows (`user` or the project id): the out-of-band swap targets
     /// only a row of that scope, so a write to one scope never replaces another's row.
     scope: String,
@@ -356,6 +359,7 @@ impl RowContext {
             ),
             token: token.to_string(),
             oob,
+            refresh: false,
             scope: self.scope.db_key(),
         })
     }
@@ -1367,7 +1371,17 @@ async fn answer(
         undo: changed,
         token: session.csrf.clone(),
     };
-    let mut res = Html(format!("{}{}", view.render()?, toast.render()?)).into_response();
+    let mut body = view.render()?;
+    // The risk-tiers picker offers your presets: when they change, its row comes back too
+    // (out of band, same scope), so a new `custom:<name>` can be picked without a reload.
+    if changed
+        && spec.key == "delivery.auto_merge_presets"
+        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true)
+    {
+        tiers.refresh = true;
+        body.push_str(&tiers.render()?);
+    }
+    let mut res = Html(format!("{body}{}", toast.render()?)).into_response();
     // The theme is on the page's <html>: a changed theme reloads the page.
     if changed && spec.key == "ui.theme" {
         res.headers_mut()
