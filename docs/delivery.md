@@ -1484,8 +1484,12 @@ Right before each write it reads the stacks again and sends nothing if GitHub al
 the change. The writes use the write credential, which needs **Pull requests: write**; if
 GitHub refuses (403), the task thread names that permission once. Without a write credential
 the task thread gives the `gh stack init --base <trunk> <branches…> && gh stack submit`
-command instead. A merged parent stays in its stack: after GitHub (or `stack_retarget`) moves
-the child onto the default branch, the engine leaves the stack alone.
+command instead. For an unowned task created by a human, Axle also sends that command to the
+human coordinator in a separate **Needs you** message: a task-thread note alone does not reach
+the human. Owned tasks and tasks created by an agent keep the existing task-thread routing to
+their owner or creator. The two notices are deduplicated separately. A merged parent stays in
+its stack: after GitHub (or `stack_retarget`) moves the child onto the default branch, the
+engine leaves the stack alone.
 
 #### Sibling order
 
