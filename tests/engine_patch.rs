@@ -471,3 +471,91 @@ store_matrix!(
         assert_eq!(row.snapshot, json!({ "n": 1 }));
     }
 );
+
+/// A `check_run` for PR #7 at head `aaa`: check `name` in `status` / `conclusion`.
+fn check_run(name: &str, status: &str, conclusion: Option<&str>) -> Value {
+    json!({
+        "repository": {"full_name": "acme/web"},
+        "check_run": { "head_sha": "aaa", "name": name, "status": status,
+            "conclusion": conclusion, "app": {"slug": "github-actions"},
+            "pull_requests": [{ "number": 7 }] }
+    })
+}
+
+/// `deliver` for any event, followed by the hints the handler enqueues for what it did not
+/// settle.
+async fn deliver_event(f: &Fx, event: &str, id: &str, body: &Value) {
+    use axle::delivery::engine::hints::enqueue_hints;
+    use axle::delivery::engine::webhook::{WebhookHint, WebhookKind};
+    let r = repo(f);
+    let d = parse(event, &serde_json::to_vec(body).unwrap(), &r.host).unwrap();
+    let report = apply_facts(
+        &*f.store,
+        None,
+        &WebhookPatch {
+            repo: &r,
+            event,
+            delivery: Some(id),
+            received_at: f.clock.now(),
+        },
+        &d.facts,
+    )
+    .await
+    .unwrap();
+    let WebhookKind::Hints { hints, .. } = d.kind else {
+        panic!()
+    };
+    let hints: Vec<WebhookHint> = hints
+        .into_iter()
+        .filter(|h| !matches!(h, WebhookHint::Pr(n) if report.settled.contains(n)))
+        .collect();
+    enqueue_hints(&*f.store, &r, &hints, Some(id), f.clock.now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_burst_of_check_runs_patches_each_and_reads_at_most_twice() {
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let graphql = |f: &Fx| {
+        f.stub
+            .requests()
+            .iter()
+            .filter(|r| r.path_and_query == "/graphql")
+            .count()
+    };
+    let before = graphql(&f);
+    f.clock.advance(time::Duration::minutes(1));
+    for i in 0..20 {
+        let (status, conclusion) = if i % 2 == 0 {
+            ("in_progress", None)
+        } else {
+            ("completed", Some("success"))
+        };
+        deliver_event(
+            &f,
+            "check_run",
+            &format!("c{i}"),
+            &check_run(&format!("job{}", i / 2), status, conclusion),
+        )
+        .await;
+    }
+    let s = stored(&f).await;
+    assert_eq!(s.checks.items.len(), 10, "one item per check");
+    assert!(
+        s.stale.contains(SnapField::Checks),
+        "the rollup waits for a read"
+    );
+    let drift = f.store.patch_drift(date!(2026 - 12 - 09)).await.unwrap();
+    let rollup = drift.iter().find(|d| d.field == "rollup").unwrap();
+    assert_eq!((rollup.event.as_str(), rollup.patched), ("check_run", 20));
+    f.clock.advance(time::Duration::seconds(5));
+    engine.tick_once(false).await;
+    f.clock.advance(time::Duration::minutes(1));
+    engine.tick_once(false).await;
+    let reads = graphql(&f) - before;
+    assert!((1..=2).contains(&reads), "{reads} reads for 20 check runs");
+}

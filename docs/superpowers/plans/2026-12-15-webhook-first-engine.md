@@ -62,10 +62,17 @@ prioritised read.
   engine log, shown on Health. Activity: the `patch` read path (**webhook patch**).
 - [x] Docs: `docs/delivery.md` (Webhooks), `docs/engine.md`, `docs/web-ui.md`.
 
-## Step 5: check, review and merge-group patching
+## Step 5: check, review and merge-group patching (`axl-e538837c`)
 
-- [ ] Facts for `check_run`, `check_suite`, `status`, `pull_request_review`, `merge_group`.
-- [ ] Drift counters for check, review and merge-group patches (the table is step 4's).
+- [x] `Fact` (`Pr`, `Check`, `Review`, `Group`) and the parser's facts for `check_run`,
+  `check_suite`, `status`, `pull_request_review`, `merge_group`; `patch::apply_fact`.
+- [x] A check item per (name, source) at the current head, the checks marked stale; reviews
+  upserted by node id, threads marked stale; a merge group sets the entry state, position
+  and removal stay stale.
+- [x] Shadow derived rollup (`patch::derived_rollup`), judged by full reads as drift field
+  `rollup`; drift counters for check, review and merge-group patches (step 4's table).
+- [x] Tests: `ci_note` waits for the read, `dequeue_note` waits for the removal id, a burst
+  of check runs reads at most twice.
 
 ## Step 6: ETags
 

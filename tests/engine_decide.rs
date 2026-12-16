@@ -2130,3 +2130,137 @@ store_matrix!(
         );
     }
 );
+
+/// Applies webhook delivery `event` with `body` to the stored snapshots of acme/web, as the
+/// webhook handler does (no projector).
+async fn patch_from(store: &Arc<dyn Store>, event: &str, id: &str, body: serde_json::Value) {
+    use axle::delivery::engine::patch::{WebhookPatch, apply_facts};
+    let repo = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    let d = axle::delivery::engine::github::webhook::parse(
+        event,
+        &serde_json::to_vec(&body).unwrap(),
+        "github.com",
+    )
+    .unwrap();
+    let r = apply_facts(
+        &**store,
+        None,
+        &WebhookPatch {
+            repo: &repo,
+            event,
+            delivery: Some(id),
+            received_at: T0 + Duration::minutes(1),
+        },
+        &d.facts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.patched, 1, "{event} patched the snapshot");
+}
+
+/// The latest decision of rule `rule` for PR #9.
+async fn latest(store: &Arc<dyn Store>, rule: &str) -> (DecisionKind, String) {
+    let rows = store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some(rule.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let r = rows.iter().max_by_key(|r| r.last_seen_at).unwrap();
+    (r.decision, r.reason.clone())
+}
+
+store_matrix!(
+    a_patched_check_waits_for_a_read_before_ci_note_acts,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        let mut green = snapshot("passing");
+        green.checks.items[0].state = axle::delivery::engine::model::CheckState::Passing;
+        store_snapshot(&store, &green).await;
+        // `lint` fails: the item is patched, the rollup is not in the payload.
+        patch_from(
+            &store,
+            "check_run",
+            "d1",
+            serde_json::json!({ "repository": {"full_name": "acme/web"},
+                "check_run": { "head_sha": "aaaaaaaa1", "name": "lint", "status": "completed",
+                    "conclusion": "failure", "pull_requests": [{ "number": 9 }] } }),
+        )
+        .await;
+        clock.advance(Duration::minutes(1));
+        pass(&store, &clock).run().await;
+        let (kind, reason) = latest(&store, "ci_note").await;
+        assert_eq!(kind, DecisionKind::Skip);
+        assert_eq!(reason, "needs a fresh read: checks");
+        // The read finds the rollup failing: ci_note acts.
+        let mut read = snapshot("failing");
+        read.taken_at = T0 + Duration::minutes(2);
+        store_snapshot(&store, &read).await;
+        clock.advance(Duration::minutes(1));
+        pass(&store, &clock).run().await;
+        let (kind, reason) = latest(&store, "ci_note").await;
+        assert_eq!(kind, DecisionKind::Action, "{reason}");
+    }
+);
+
+store_matrix!(
+    a_merge_group_dequeue_waits_for_the_read_with_the_removal_id,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::merge_queue::{
+            MergeQueueView, QueueEntry, QueueRemoval, QueueState,
+        };
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        let mut queued = snapshot("passing");
+        queued.checks.items.clear();
+        queued.merge_queue = Some(MergeQueueView {
+            entry: Some(QueueEntry {
+                state: QueueState::AwaitingChecks,
+                position: 1,
+                enqueued_at: None,
+            }),
+            removed: None,
+        });
+        store_snapshot(&store, &queued).await;
+        patch_from(
+            &store,
+            "merge_group",
+            "d1",
+            serde_json::json!({ "action": "destroyed", "reason": "dequeued",
+                "repository": {"full_name": "acme/web"},
+                "merge_group": { "head_ref": "refs/heads/gh-readonly-queue/main/pr-9-abc",
+                    "base_ref": "refs/heads/main" } }),
+        )
+        .await;
+        clock.advance(Duration::minutes(1));
+        pass(&store, &clock).run().await;
+        let (kind, reason) = latest(&store, "dequeue_note").await;
+        assert_eq!(kind, DecisionKind::Skip);
+        assert_eq!(reason, "needs a fresh read: queue_removal");
+        // The read supplies the removal and its id: the note acts.
+        let mut read = queued.clone();
+        read.taken_at = T0 + Duration::minutes(2);
+        read.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "RFMQE_1".into(),
+                at: T0 + Duration::minutes(1),
+                reason: Some("CI_FAILURE".into()),
+                head_sha: Some("aaaaaaaa1".into()),
+                failed_jobs: vec![],
+                failed_test: None,
+            }),
+        });
+        store_snapshot(&store, &read).await;
+        clock.advance(Duration::minutes(1));
+        pass(&store, &clock).run().await;
+        let (kind, reason) = latest(&store, "dequeue_note").await;
+        assert_eq!(kind, DecisionKind::Action, "{reason}");
+    }
+);

@@ -5,9 +5,10 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::delivery::engine::model::{CrState, ForgeKind, ForgeRepo};
+use crate::delivery::engine::model::{Check, CrState, ForgeKind, ForgeRepo, Person, Verdict};
 use crate::delivery::engine::webhook::{
-    PrFact, QueueMove, WebhookDelivery, WebhookError, WebhookHint, WebhookKind,
+    CheckFact, Fact, GroupChange, GroupFact, PrFact, QueueMove, ReviewFact, WebhookDelivery,
+    WebhookError, WebhookHint, WebhookKind,
 };
 
 /// The signature header: `sha256=<hex of HMAC-SHA256(secret, body)>`.
@@ -166,6 +167,46 @@ struct Checked {
     head_sha: String,
     #[serde(default)]
     pull_requests: Vec<Numbered>,
+    /// A check run's own fields (a suite has no name).
+    name: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    details_url: Option<String>,
+    html_url: Option<String>,
+    app: Option<App>,
+}
+
+#[derive(Deserialize)]
+struct App {
+    slug: Option<String>,
+}
+
+impl Checked {
+    /// The `CheckFact` of a `check_run` (`run`) or `check_suite` delivery.
+    fn fact(&self, run: bool) -> Option<CheckFact> {
+        let check = if run {
+            Some(Check {
+                name: self.name.clone().filter(|n| !n.is_empty())?,
+                source: self.app.as_ref().and_then(|a| a.slug.clone()),
+                state: super::map::check_state(
+                    Some(&self.status.as_deref()?.to_ascii_uppercase()),
+                    self.conclusion
+                        .as_deref()
+                        .map(str::to_ascii_uppercase)
+                        .as_deref(),
+                ),
+                required: false,
+                url: self.details_url.clone().or_else(|| self.html_url.clone()),
+            })
+        } else {
+            None
+        };
+        Some(CheckFact {
+            head_sha: self.head_sha.clone(),
+            numbers: self.pull_requests.iter().map(|p| p.number).collect(),
+            check,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -181,6 +222,97 @@ struct CheckRun {
 #[derive(Deserialize)]
 struct Status {
     sha: String,
+    context: Option<String>,
+    state: Option<String>,
+    target_url: Option<String>,
+}
+
+impl Status {
+    /// A commit status as a check without a source, the way a full read lists it.
+    fn fact(&self) -> Option<CheckFact> {
+        Some(CheckFact {
+            head_sha: self.sha.clone(),
+            numbers: Vec::new(),
+            check: Some(Check {
+                name: self.context.clone().filter(|c| !c.is_empty())?,
+                source: None,
+                state: super::map::check_state(
+                    None,
+                    Some(&self.state.as_deref()?.to_ascii_uppercase()),
+                ),
+                required: false,
+                url: self.target_url.clone(),
+            }),
+        })
+    }
+}
+
+/// A `pull_request_review` delivery as far as a patch reads it.
+#[derive(Deserialize)]
+struct ReviewEvent {
+    action: Option<String>,
+    review: Option<ReviewPayload>,
+    pull_request: Numbered,
+}
+
+#[derive(Deserialize)]
+struct ReviewPayload {
+    node_id: Option<String>,
+    user: Option<User>,
+    state: Option<String>,
+    commit_id: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    submitted_at: Option<time::OffsetDateTime>,
+    author_association: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+/// The `ReviewFact` of a `pull_request_review` delivery that submits, edits or dismisses a
+/// review with a node id and a verdict; `None` otherwise (a hint only).
+fn review_fact(bytes: &[u8]) -> Option<ReviewFact> {
+    let e: ReviewEvent = serde_json::from_slice(bytes).ok()?;
+    if !matches!(e.action.as_deref()?, "submitted" | "edited" | "dismissed") {
+        return None;
+    }
+    let r = e.review?;
+    let verdict = match r.state.as_deref()?.to_ascii_lowercase().as_str() {
+        "approved" => Verdict::Approved,
+        "changes_requested" => Verdict::ChangesRequested,
+        "commented" => Verdict::Commented,
+        "dismissed" => Verdict::Dismissed,
+        _ => return None,
+    };
+    let (reviewer, access) = match &r.user {
+        Some(u) => (
+            Person {
+                login: u.login.clone(),
+                bot: u.kind.as_deref() == Some("Bot"),
+            },
+            super::map::access(r.author_association.as_deref()),
+        ),
+        None => (
+            Person {
+                login: crate::delivery::engine::model::GHOST_LOGIN.into(),
+                bot: false,
+            },
+            crate::delivery::engine::model::Access::Unknown,
+        ),
+    };
+    Some(ReviewFact {
+        number: e.pull_request.number,
+        id: r.node_id.filter(|i| !i.is_empty())?,
+        reviewer,
+        access,
+        verdict,
+        head_sha: r.commit_id,
+        submitted_at: r.submitted_at,
+    })
 }
 
 #[derive(Deserialize)]
@@ -201,6 +333,8 @@ struct Create {
 struct MergeGroupEvent {
     action: Option<String>,
     merge_group: MergeGroup,
+    /// Why a group was destroyed (`merged`, `invalidated`, `dequeued`).
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -265,11 +399,18 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                 .number
                 .or(e.pull_request.map(|p| p.number))
                 .ok_or_else(|| WebhookError::Parse("a pull_request names no number".into()))?;
-            facts.extend(pr_fact(bytes).filter(|f| f.number == n));
+            facts.extend(pr_fact(bytes).filter(|f| f.number == n).map(Fact::Pr));
             vec![WebhookHint::Pr(n)]
         }
         "pull_request_review" | "pull_request_review_comment" | "pull_request_review_thread" => {
             let e: WithPr = body(bytes)?;
+            if event == "pull_request_review" {
+                facts.extend(
+                    review_fact(bytes)
+                        .filter(|f| f.number == e.pull_request.number)
+                        .map(Fact::Review),
+                );
+            }
             vec![WebhookHint::Pr(e.pull_request.number)]
         }
         "issue_comment" => {
@@ -285,6 +426,7 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             } else {
                 body::<CheckRun>(bytes)?.check_run
             };
+            facts.extend(c.fact(event == "check_run").map(Fact::Check));
             let mut hints = vec![WebhookHint::Head(c.head_sha)];
             hints.extend(
                 c.pull_requests
@@ -293,7 +435,11 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             );
             hints
         }
-        "status" => vec![WebhookHint::Head(body::<Status>(bytes)?.sha)],
+        "status" => {
+            let st: Status = body(bytes)?;
+            facts.extend(st.fact().map(Fact::Check));
+            vec![WebhookHint::Head(st.sha)]
+        }
         "push" => {
             let p: Push = body(bytes)?;
             if let Some(branch) = p.git_ref.strip_prefix("refs/heads/") {
@@ -334,7 +480,16 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                 ));
             }
             let mut hints = vec![WebhookHint::Queue(base.to_string())];
-            hints.extend(queue_ref_pr(&g.head_ref).map(WebhookHint::Pr));
+            if let Some(n) = queue_ref_pr(&g.head_ref) {
+                let change = match (e.action.as_deref(), e.reason.as_deref()) {
+                    (Some("checks_requested"), _) => GroupChange::ChecksRequested,
+                    (_, Some("merged")) => GroupChange::Merged,
+                    (_, Some("dequeued")) => GroupChange::Dequeued,
+                    _ => GroupChange::Invalidated,
+                };
+                facts.push(Fact::Group(GroupFact { number: n, change }));
+                hints.push(WebhookHint::Pr(n));
+            }
             hints
         }
         _ => return done(WebhookKind::Ignored),
@@ -359,6 +514,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::delivery::engine::model::CheckState;
 
     const HOST: &str = "github.com";
 
@@ -424,7 +580,17 @@ mod tests {
                     "head": { "ref": "feat", "sha": "aaa" },
                     "base": { "ref": "main", "sha": "bbb" } } })
         };
-        let facts = |v| p("pull_request", v).unwrap().facts;
+        let facts = |v| -> Vec<PrFact> {
+            p("pull_request", v)
+                .unwrap()
+                .facts
+                .into_iter()
+                .filter_map(|f| match f {
+                    Fact::Pr(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
         let f = facts(full("closed", true));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].state, CrState::Merged);
@@ -705,5 +871,104 @@ mod tests {
         let mut v = fixture("merge_group_destroyed.json");
         v["merge_group"]["base_ref"] = json!("refs/heads/");
         assert!(matches!(p("merge_group", v), Err(WebhookError::Parse(_))));
+    }
+
+    #[test]
+    fn check_payloads_yield_check_facts() {
+        let run = json!({ "check_run": { "head_sha": "abc", "name": "ci", "status": "completed",
+            "conclusion": "failure", "details_url": "https://x/1", "app": { "slug": "github-actions" },
+            "pull_requests": [{ "number": 5 }] }, "repository": repo() });
+        let d = p("check_run", run).unwrap();
+        let Fact::Check(f) = &d.facts[0] else {
+            panic!()
+        };
+        assert_eq!((f.head_sha.as_str(), f.numbers.clone()), ("abc", vec![5]));
+        let c = f.check.as_ref().unwrap();
+        assert_eq!(
+            (c.name.as_str(), c.source.as_deref(), c.state),
+            ("ci", Some("github-actions"), CheckState::Failing)
+        );
+        let running = json!({ "check_run": { "head_sha": "abc", "name": "ci",
+            "status": "in_progress" }, "repository": repo() });
+        let Fact::Check(f) = &p("check_run", running).unwrap().facts[0] else {
+            panic!()
+        };
+        assert_eq!(f.check.as_ref().unwrap().state, CheckState::Pending);
+        // A suite names no check.
+        let suite = json!({ "check_suite": { "head_sha": "def" }, "repository": repo() });
+        let Fact::Check(f) = &p("check_suite", suite).unwrap().facts[0] else {
+            panic!()
+        };
+        assert!(f.check.is_none());
+        // A commit status: its context, no source, no PRs named.
+        let st = json!({ "sha": "abc", "context": "ci/legacy", "state": "success",
+            "target_url": "https://x/2", "repository": repo() });
+        let Fact::Check(f) = &p("status", st).unwrap().facts[0] else {
+            panic!()
+        };
+        assert!(f.numbers.is_empty());
+        let c = f.check.as_ref().unwrap();
+        assert_eq!(
+            (c.name.as_str(), c.source.clone(), c.state),
+            ("ci/legacy", None, CheckState::Passing)
+        );
+        // A run without a name or status is a hint only.
+        let bare = json!({ "check_run": { "head_sha": "abc" }, "repository": repo() });
+        assert!(p("check_run", bare).unwrap().facts.is_empty());
+    }
+
+    #[test]
+    fn review_payloads_yield_review_facts() {
+        let v = |action: &str, state: &str| {
+            json!({ "action": action, "repository": repo(),
+            "pull_request": { "number": 3 },
+            "review": { "node_id": "PRR_1", "state": state, "commit_id": "abc",
+                "submitted_at": "2026-12-09T10:00:00Z", "author_association": "MEMBER",
+                "user": { "login": "rev", "type": "User" } } })
+        };
+        let d = p("pull_request_review", v("submitted", "approved")).unwrap();
+        let Fact::Review(r) = &d.facts[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (r.number, r.id.as_str(), r.verdict),
+            (3, "PRR_1", Verdict::Approved)
+        );
+        assert_eq!(r.access, crate::delivery::engine::model::Access::Member);
+        let d = p("pull_request_review", v("dismissed", "dismissed")).unwrap();
+        assert!(matches!(&d.facts[0], Fact::Review(r) if r.verdict == Verdict::Dismissed));
+        assert!(
+            p("pull_request_review", v("submitted", "pending"))
+                .unwrap()
+                .facts
+                .is_empty()
+        );
+        assert!(
+            p("pull_request_review_comment", v("submitted", "approved"))
+                .unwrap()
+                .facts
+                .is_empty(),
+            "a review comment is a hint only"
+        );
+    }
+
+    #[test]
+    fn merge_group_payloads_yield_group_facts() {
+        let change = |v: serde_json::Value| match &p("merge_group", v).unwrap().facts[..] {
+            [Fact::Group(g)] => (g.number, g.change),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            change(fixture("merge_group_checks_requested.json")),
+            (7, GroupChange::ChecksRequested)
+        );
+        let mut v = fixture("merge_group_destroyed.json");
+        assert_eq!(change(v.clone()), (7, GroupChange::Dequeued));
+        v["reason"] = json!("merged");
+        assert_eq!(change(v.clone()), (7, GroupChange::Merged));
+        v["reason"] = json!("invalidated");
+        assert_eq!(change(v.clone()), (7, GroupChange::Invalidated));
+        v["merge_group"]["head_ref"] = json!("refs/heads/some-branch");
+        assert!(p("merge_group", v).unwrap().facts.is_empty(), "no PR named");
     }
 }

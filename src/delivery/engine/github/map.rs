@@ -57,7 +57,7 @@ fn comment(c: &GqlComment) -> Option<Comment> {
     })
 }
 
-fn access(word: Option<&str>) -> Access {
+pub(crate) fn access(word: Option<&str>) -> Access {
     match word {
         Some("OWNER") => Access::Owner,
         Some("MEMBER") => Access::Member,
