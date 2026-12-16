@@ -246,6 +246,22 @@ pub struct EngineHealth {
     pub window: HealthWindow,
     pub failures: Section<FailureView>,
     pub queue_removals: Section<QueueRemovalView>,
+    /// Webhook patch drift over the last `DRIFT_DAYS` days, by field group and event.
+    pub patch_drift: Section<Vec<DriftRow>>,
+}
+
+/// How many days of patch drift the Health tab adds up.
+pub const DRIFT_DAYS: i64 = 7;
+
+/// One field group's webhook patches from one event, over `DRIFT_DAYS`: how many patches
+/// wrote it, and how many later full reads confirmed or corrected them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriftRow {
+    pub field: String,
+    pub event: String,
+    pub patched: i64,
+    pub confirmed: i64,
+    pub corrected: i64,
 }
 
 impl EngineHealth {
@@ -256,7 +272,8 @@ impl EngineHealth {
         let repos = self.repos.as_ref().map_or(true, |r| !r.is_empty());
         let observes = self.failures.as_ref().map_or(true, |f| f.observes > 0);
         let removals = self.queue_removals.as_ref().map_or(true, |r| r.total > 0);
-        queue || repos || observes || removals
+        let drift = self.patch_drift.as_ref().map_or(true, |d| !d.is_empty());
+        queue || repos || observes || removals || drift
     }
 
     /// When the next reconcile is due: the run loop's plan, else the last reconcile plus
@@ -443,6 +460,34 @@ async fn queue_removals_view(
     Ok(QueueRemovalView { reasons, total })
 }
 
+async fn drift_view(
+    store: &dyn Store,
+    now: OffsetDateTime,
+) -> crate::store::StoreResult<Vec<DriftRow>> {
+    let since = crate::store::webhook_day(now - time::Duration::days(DRIFT_DAYS - 1));
+    let mut out: Vec<DriftRow> = Vec::new();
+    for r in store.patch_drift(since).await? {
+        match out
+            .iter_mut()
+            .find(|o| o.field == r.field && o.event == r.event)
+        {
+            Some(o) => {
+                o.patched += r.patched;
+                o.confirmed += r.confirmed;
+                o.corrected += r.corrected;
+            }
+            None => out.push(DriftRow {
+                field: r.field,
+                event: r.event,
+                patched: r.patched,
+                confirmed: r.confirmed,
+                corrected: r.corrected,
+            }),
+        }
+    }
+    Ok(out)
+}
+
 /// The Health tab's figures at `now`. Never fails: each section carries its own read error.
 pub async fn health(
     store: &dyn Store,
@@ -496,6 +541,10 @@ pub async fn health(
         "could not read merge-queue removal actions",
         queue_removals_view(store, now).await,
     );
+    let patch_drift = logged(
+        "could not read the webhook patch drift",
+        drift_view(store, now).await,
+    );
     EngineHealth {
         now,
         mode,
@@ -507,6 +556,7 @@ pub async fn health(
         window,
         failures,
         queue_removals,
+        patch_drift,
     }
 }
 

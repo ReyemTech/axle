@@ -5,8 +5,10 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::delivery::engine::model::{ForgeKind, ForgeRepo};
-use crate::delivery::engine::webhook::{WebhookDelivery, WebhookError, WebhookHint, WebhookKind};
+use crate::delivery::engine::model::{CrState, ForgeKind, ForgeRepo};
+use crate::delivery::engine::webhook::{
+    PrFact, QueueMove, WebhookDelivery, WebhookError, WebhookHint, WebhookKind,
+};
 
 /// The signature header: `sha256=<hex of HMAC-SHA256(secret, body)>`.
 pub const SIGNATURE_HEADER: &str = "x-hub-signature-256";
@@ -69,6 +71,78 @@ struct Numbered {
 struct PrEvent {
     number: Option<i64>,
     pull_request: Option<Numbered>,
+}
+
+/// A `pull_request` delivery as far as a patch reads it.
+#[derive(Deserialize)]
+struct PrPatchEvent {
+    action: Option<String>,
+    pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    changes: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct PrPayload {
+    number: i64,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    merged_at: Option<time::OffsetDateTime>,
+    merge_commit_sha: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: time::OffsetDateTime,
+    head: PrRef,
+    base: PrRef,
+}
+
+#[derive(Deserialize)]
+struct PrRef {
+    #[serde(rename = "ref")]
+    git_ref: String,
+    sha: String,
+}
+
+/// The `PrFact` of a `pull_request` delivery whose action changes a field the engine
+/// patches: closed (and merged), reopened, synchronize, ready and draft, a base edit, and
+/// merge-queue entry and exit. `None` for any other action, or a payload without the full
+/// pull request (it stays a hint only). Labels are not patched.
+fn pr_fact(bytes: &[u8]) -> Option<PrFact> {
+    let e: PrPatchEvent = serde_json::from_slice(bytes).ok()?;
+    let queue = match e.action.as_deref()? {
+        "closed" | "reopened" | "synchronize" | "ready_for_review" | "converted_to_draft" => None,
+        "edited" if e.changes.get("base").is_some() => None,
+        "enqueued" => Some(QueueMove::Entered),
+        "dequeued" => Some(QueueMove::Left),
+        _ => return None,
+    };
+    let p: PrPayload = serde_json::from_value(e.pull_request?).ok()?;
+    let state = match (p.state.as_str(), p.merged) {
+        (_, true) => CrState::Merged,
+        ("open", false) => CrState::Open,
+        ("closed", false) => CrState::Closed,
+        _ => return None,
+    };
+    let merged = state == CrState::Merged;
+    if merged && p.merged_at.is_none() {
+        return None;
+    }
+    Some(PrFact {
+        number: p.number,
+        updated_at: p.updated_at,
+        state,
+        merged_at: p.merged_at.filter(|_| merged),
+        merge_commit_sha: p.merge_commit_sha.filter(|_| merged),
+        draft: p.draft,
+        head_sha: p.head.sha,
+        source_branch: p.head.git_ref,
+        target_branch: p.base.git_ref,
+        base_sha: p.base.sha,
+        queue,
+    })
 }
 
 #[derive(Deserialize)]
@@ -177,8 +251,10 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             event: event.to_string(),
             installation: installation.clone(),
             kind,
+            facts: Vec::new(),
         })
     };
+    let mut facts = Vec::new();
     if matches!(event, "installation" | "installation_repositories") {
         return done(WebhookKind::Installations);
     }
@@ -189,6 +265,7 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                 .number
                 .or(e.pull_request.map(|p| p.number))
                 .ok_or_else(|| WebhookError::Parse("a pull_request names no number".into()))?;
+            facts.extend(pr_fact(bytes).filter(|f| f.number == n));
             vec![WebhookHint::Pr(n)]
         }
         "pull_request_review" | "pull_request_review_comment" | "pull_request_review_thread" => {
@@ -265,14 +342,16 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
     let repo = env
         .repository
         .ok_or_else(|| WebhookError::Parse(format!("a {event} names no repository")))?;
-    done(WebhookKind::Hints {
+    let mut d = done(WebhookKind::Hints {
         repo: ForgeRepo {
             forge: ForgeKind::Github,
             host: host.to_string(),
             path: repo.full_name.to_ascii_lowercase(),
         },
         hints,
-    })
+    })?;
+    d.facts = facts;
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -332,6 +411,50 @@ mod tests {
             ),
             vec![WebhookHint::Pr(7)]
         );
+    }
+
+    #[test]
+    fn pull_request_payloads_yield_facts() {
+        let full = |action: &str, merged: bool| {
+            json!({ "action": action, "number": 7, "repository": repo(),
+                "changes": { "base": { "ref": { "from": "dev" } } },
+                "pull_request": { "number": 7, "state": "closed", "merged": merged,
+                    "merged_at": "2026-12-09T10:00:00Z", "merge_commit_sha": "m1",
+                    "draft": false, "updated_at": "2026-12-09T10:00:01Z",
+                    "head": { "ref": "feat", "sha": "aaa" },
+                    "base": { "ref": "main", "sha": "bbb" } } })
+        };
+        let facts = |v| p("pull_request", v).unwrap().facts;
+        let f = facts(full("closed", true));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].state, CrState::Merged);
+        assert_eq!(f[0].merge_commit_sha.as_deref(), Some("m1"));
+        let f = facts(full("closed", false));
+        assert_eq!(
+            (f[0].state, f[0].merged_at.is_none()),
+            (CrState::Closed, true)
+        );
+        assert_eq!(
+            facts(full("dequeued", false))[0].queue,
+            Some(QueueMove::Left)
+        );
+        assert_eq!(
+            facts(full("enqueued", false))[0].queue,
+            Some(QueueMove::Entered)
+        );
+        assert_eq!(facts(full("edited", false)).len(), 1, "a base edit");
+        let mut title = full("edited", false);
+        title["changes"] = json!({ "title": { "from": "x" } });
+        assert!(facts(title).is_empty(), "a title edit is a hint only");
+        assert!(
+            facts(full("labeled", false)).is_empty(),
+            "labels are deferred"
+        );
+        // No full pull request (or a bad one): a hint, no fact.
+        assert!(facts(json!({ "action": "closed", "number": 7, "repository": repo() })).is_empty());
+        let mut bad = full("closed", false);
+        bad["pull_request"]["updated_at"] = json!("yesterday");
+        assert!(facts(bad).is_empty());
     }
 
     #[test]

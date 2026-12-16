@@ -715,6 +715,9 @@ pub async fn seed_webhooks(raw: &RawDb) {
         "INSERT INTO rate_buckets (limiter, key, tokens, at_ms, granted) \
          VALUES ('ui_login', '203.0.113.5', 9.0, 1795770000000, TRUE)"
             .to_string(),
+        "INSERT INTO engine_patch_drift (day, field, event, patched) \
+         VALUES ('2026-11-28', 'state', 'pull_request', 1)"
+            .to_string(),
         format!(
             "INSERT INTO admin_grants (id, purpose, device_hash, user_code_hash, host, state, \
              created_at, expires_at) VALUES ('{}', 'move', 'dh', 'uh', 'mac', 'pending', {}, {})",

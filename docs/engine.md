@@ -217,7 +217,36 @@ for webhook, rule and manual work, so a busy reconcile never holds back a webhoo
 **Every read says where it came from.** Each observation records its origin (and a
 webhook's event and delivery id) and the read paths it used (`graphql`, `rest`); each
 snapshot carries that source, and each decision made from it records it too. Older rows say
-`not recorded`.
+`not recorded`. A decision made on a snapshot a webhook patched (below) has the read path
+`patch`, shown as **webhook patch**.
+
+**Webhook patches.** A `pull_request` delivery that closes, merges, reopens, pushes to,
+marks ready or draft, retargets (an edited base), or enqueues or dequeues a PR states that
+PR's state, draft flag, head and base outright. The webhook handler writes those fields onto
+the stored snapshot directly, with no forge read, and projects the PR's rows; the next rule
+pass acts on it. A merge reaches the Merged stage without any GitHub request.
+
+- **Order.** A payload whose `updated_at` is newer than the snapshot's writes the fields it
+  changes; an older one is ignored; one in the same second that states other values marks
+  them stale instead of guessing. A merged snapshot is never patched again.
+- **What it makes unknown.** A new head marks the commits, files, checks and mergeability
+  stale; a new base branch, or a new tip of the base (a merge included), the commits, files
+  and mergeability. A queue entry leaves its position
+  unknown, and a queue exit its removal reason (never made up). A rule that needs a stale
+  field waits for a read ([rules](#the-rules)); while the head, base or commits are stale the
+  projector does not restack or retarget and leaves the PR row at its old head, and a merge
+  is not recorded for follow-ups until the files are read.
+- **Reads.** The delivery still queues a read for a PR it could not patch in full: no stored
+  snapshot, a field left stale, or a write that lost to a concurrent one three times. A
+  delivery patches at most 10 PRs; the rest stay reads.
+- **A read and a patch at once.** Each snapshot row has a revision, and a patch and a full
+  read both write under it (a compare-and-swap). A full read that started before a patch
+  arrived applies that patch again on top of what it read, under the same ordering, so the
+  patch is not lost; a read that started after it replaces it.
+- **Drift.** A full read that started after a patch judges each field the patch wrote:
+  **confirmed** when it read the same value, **corrected** when not. The Health tab counts
+  patched, confirmed and corrected fields per field and event over 7 days; the counters are
+  kept as long as the engine log (`AXL_ENGINE_LOG_RETENTION_DAYS`).
 
 **Failures stay where they happen.** A rate limit or a rejected credential stops only the
 repositories that credential serves. A repository GitHub does not show (`not_found`,

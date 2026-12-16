@@ -135,6 +135,30 @@
   {% endmatch %}
 </section>
 
+<section aria-labelledby="engine-patch-drift">
+  <div class="section-head">
+    <h2 id="engine-patch-drift" class="section-title">Webhook patches</h2>
+    <span class="muted">fields webhook payloads patched without a read in the last 7 days, and how later full reads found them</span>
+  </div>
+  {% match h.patch_drift %}
+  {% when Err(why) %}
+  {% call ui::empty_with() %}Webhook patches unavailable: {{ why }}.{% endcall %}
+  {% when Ok(rows) %}
+  {% if rows.is_empty() %}
+  {% call ui::empty_with() %}No webhook patches in the last 7 days.{% endcall %}
+  {% else %}
+  {% call layout::table("Webhook patch drift by field and event", "engine-table") %}
+      <thead><tr><th scope="col">Field</th><th scope="col">Event</th><th scope="col" class="num">Patched</th><th scope="col" class="num">Confirmed</th><th scope="col" class="num">Corrected</th></tr></thead>
+      <tbody>
+        {% for d in rows %}
+        <tr><th scope="row">{{ d.field }}</th><td class="mono">{{ d.event }}</td><td class="num">{{ d.patched }}</td><td class="num">{{ d.confirmed }}</td><td class="num">{{ d.corrected }}</td></tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+  {% endmatch %}
+</section>
+
 <section aria-labelledby="engine-failures">
   <div class="section-head">
     <h2 id="engine-failures" class="section-title">Failures</h2>

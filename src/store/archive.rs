@@ -565,6 +565,10 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("operational log, rebuilt by the next observes"),
     },
     TableSpec {
+        name: "engine_patch_drift",
+        decision: Decision::Skipped("operational counters, rebuilt by the next webhook patches"),
+    },
+    TableSpec {
         name: "engine_sends",
         decision: Decision::Skipped(
             "the engine's send ledger; the backfill seeds it again from the moved task history \

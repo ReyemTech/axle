@@ -3101,6 +3101,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.timed("insert_pr_snapshot", self.inner.insert_pr_snapshot(s))
+            .await
+    }
+
     async fn replace_pr_snapshot(
         &self,
         s: &SnapshotWrite<'_>,
@@ -3111,6 +3116,21 @@ impl Store for MeteredStore {
             self.inner.replace_pr_snapshot(s, expected_revision),
         )
         .await
+    }
+
+    async fn record_patch_drift(&self, rows: &[super::PatchDriftWrite<'_>]) -> StoreResult<()> {
+        self.timed("record_patch_drift", self.inner.record_patch_drift(rows))
+            .await
+    }
+
+    async fn patch_drift(&self, since: time::Date) -> StoreResult<Vec<super::PatchDriftRow>> {
+        self.timed("patch_drift", self.inner.patch_drift(since))
+            .await
+    }
+
+    async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64> {
+        self.timed("prune_patch_drift", self.inner.prune_patch_drift(before))
+            .await
     }
 
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {

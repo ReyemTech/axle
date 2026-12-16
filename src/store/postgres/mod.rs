@@ -66,6 +66,7 @@ mod metrics;
 mod needs_you;
 mod notices;
 mod options;
+mod patch_drift;
 mod process_metrics;
 mod ui_sessions;
 /// The process-metrics statements, for the stats benches only.
@@ -2218,12 +2219,28 @@ impl Store for PostgresStore {
         PostgresStore::upsert_pr_snapshot(self, s).await
     }
 
+    async fn insert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::insert_pr_snapshot(self, s).await
+    }
+
     async fn replace_pr_snapshot(
         &self,
         s: &super::SnapshotWrite<'_>,
         expected_revision: i64,
     ) -> StoreResult<bool> {
         PostgresStore::replace_pr_snapshot(self, s, expected_revision).await
+    }
+
+    async fn record_patch_drift(&self, rows: &[super::PatchDriftWrite<'_>]) -> StoreResult<()> {
+        PostgresStore::record_patch_drift(self, rows).await
+    }
+
+    async fn patch_drift(&self, since: time::Date) -> StoreResult<Vec<super::PatchDriftRow>> {
+        PostgresStore::patch_drift(self, since).await
+    }
+
+    async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64> {
+        PostgresStore::prune_patch_drift(self, before).await
     }
 
     async fn pr_snapshot(&self, key: &super::PrKey) -> StoreResult<Option<super::StoredSnapshot>> {

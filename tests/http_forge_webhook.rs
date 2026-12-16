@@ -394,6 +394,66 @@ async fn pr_event_enqueues_the_pr() {
 }
 
 #[tokio::test]
+async fn a_merge_the_payload_states_is_patched_not_queued() {
+    let a = app().await;
+    a.auto();
+    let key = a.repo().key(7);
+    let snap = json!({
+        "repo": { "forge": "github", "host": a.host, "path": "acme/web" },
+        "change": { "number": 7, "state": "open", "draft": false, "title": "t",
+            "author": null, "source_branch": "feat", "target_branch": "main",
+            "default_branch": "main", "head_sha": "aaa", "base_sha": "bbb",
+            "mergeable": true, "merge_state": "clean", "commits": [],
+            "commits_complete": true, "files": [], "files_complete": true,
+            "patch_hash": null, "merge_commit_sha": null, "merge_method": null,
+            "updated_at": "2026-12-09T08:00:00Z" },
+        "checks": { "rollup": "passing", "items": [], "complete": true },
+        "reviews": { "items": [], "complete": true },
+        "threads": { "items": [], "complete": true },
+        "conversation": { "comments": [], "complete": true },
+        "taken_at": "2026-12-09T08:00:00Z", "observed_with": "env:AXL_GITHUB_TOKEN"
+    });
+    a.store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &key,
+            head_sha: "aaa",
+            base_sha: "bbb",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &snap,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: datetime!(2026-12-09 8:00 UTC),
+        })
+        .await
+        .unwrap();
+    let mut body = pr_body(7, Some(77));
+    body["action"] = json!("closed");
+    body["pull_request"] = json!({ "number": 7, "state": "closed", "merged": true,
+        "merged_at": "2026-12-09T08:59:00Z", "merge_commit_sha": "m1", "draft": false,
+        "updated_at": "2026-12-09T08:59:00Z",
+        "head": { "ref": "feat", "sha": "aaa" }, "base": { "ref": "main", "sha": "bbb" } });
+    let r = send(&a, "pull_request", Some("d1"), &body).await;
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 0 }));
+    assert!(!a.queued(7).await, "the payload said it all: no read");
+    let row = a.store.pr_snapshot(&key).await.unwrap().unwrap();
+    assert_eq!(row.state, "merged");
+    assert_eq!(row.snapshot["source"]["reads"], json!(["patch"]));
+    // A payload for a PR with no snapshot stays a hint.
+    let r = send(&a, "pull_request", Some("d2"), &{
+        let mut b = body.clone();
+        b["number"] = json!(8);
+        b["pull_request"]["number"] = json!(8);
+        b
+    })
+    .await;
+    assert_eq!(r.body["enqueued"], 1);
+    assert!(a.queued(8).await);
+}
+
+#[tokio::test]
 async fn engine_off_still_queues_webhook_work_for_the_worker() {
     let env = app_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();

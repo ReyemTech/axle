@@ -44,7 +44,7 @@ use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
-    InFlight, PrKey, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
+    InFlight, PrKey, ReadPath, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
     StoreResult,
 };
 
@@ -796,30 +796,18 @@ impl RulePass {
     /// merge recorded first), so later passes no longer list it as open. A failure is
     /// logged: the answer still holds.
     async fn store_reread(&self, s: &PrSnapshot, source: &crate::store::Source) {
-        let key = s.key();
-        let mut json = s.to_json();
-        if let Some(o) = json.as_object_mut() {
-            o.insert("source".into(), source.to_json());
-        }
-        let write = async {
-            super::merges::record(&*self.store, s).await?;
-            self.store
-                .upsert_pr_snapshot(&crate::store::SnapshotWrite {
-                    key: &key,
-                    head_sha: &s.change.head_sha,
-                    base_sha: &s.change.base_sha,
-                    state: s.change.state.as_str(),
-                    draft: s.change.draft,
-                    ci: s.checks.rollup.as_str(),
-                    merge_state: s.change.merge_state.as_str(),
-                    patch_hash: s.change.patch_hash.as_deref(),
-                    snapshot: &json,
-                    credential: &s.observed_with,
-                    taken_at: s.taken_at,
-                })
-                .await
+        // The observer's write: rebased onto the stored row, so a webhook patch received
+        // while this read ran is kept.
+        let stored =
+            super::patch::store_read(&*self.store, s, Some(source), self.clock.now()).await;
+        let problem = match stored {
+            Ok(super::patch::ReadStored::Contended) => {
+                Some("the snapshot kept changing while it was written".to_string())
+            }
+            Ok(_) => None,
+            Err(e) => Some(e.to_string()),
         };
-        if let Err(e) = write.await {
+        if let Some(e) = problem {
             (self.log)(format!(
                 "engine: rule pass: storing re-read PR #{}: {e}",
                 s.change.number
@@ -1734,6 +1722,14 @@ impl RulePass {
                 return Ok(());
             }
         };
+        // A webhook patched the snapshot after its full read (a read that kept a later
+        // patch): the decisions say so with the patch path.
+        let source = source.map(|mut s| {
+            if auto_merge::patched_since_read(&snap) && !s.reads.contains(&ReadPath::Patch) {
+                s.reads.push(ReadPath::Patch);
+            }
+            s
+        });
         let now = self.clock.now();
         let needs = self
             .registry

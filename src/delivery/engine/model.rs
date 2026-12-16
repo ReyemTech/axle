@@ -898,8 +898,7 @@ impl PrSnapshot {
                 .map_or(p.received_at, |t| t.max(p.received_at)),
         );
         self.patches.push(p);
-        let over = self.patches.len().saturating_sub(PATCH_HISTORY_MAX);
-        self.patches.drain(..over);
+        trim_patches(&mut self.patches);
     }
 
     /// The landing view that describes this snapshot (`LandingView::describes`).
@@ -1163,6 +1162,26 @@ mod fresh_serde {
     }
 }
 
+/// Keeps `patches` at most `PATCH_HISTORY_MAX` long by folding an entry into the one after
+/// it: the oldest order-only entry (no field written or marked stale) that is not the
+/// newest, else the oldest entry. The next entry takes its fields, stale marks and the
+/// later of the two watermarks, so the newest entry is never dropped and a read in flight
+/// still re-applies every field and the latest order since it started.
+pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
+    while patches.len() > PATCH_HISTORY_MAX {
+        let last = patches.len() - 1;
+        let i = patches[..last]
+            .iter()
+            .position(|p| p.fields.is_empty() && p.staled.is_empty())
+            .unwrap_or(0);
+        let gone = patches.remove(i);
+        let next = &mut patches[i];
+        next.fields = next.fields.union(gone.fields);
+        next.staled = next.staled.union(gone.staled);
+        next.updated_at = next.updated_at.max(gone.updated_at);
+    }
+}
+
 /// How many applied patches a snapshot keeps (`PrSnapshot::record_patch`).
 pub const PATCH_HISTORY_MAX: usize = 20;
 
@@ -1185,6 +1204,10 @@ pub struct AppliedPatch {
     pub updated_at: Option<OffsetDateTime>,
     /// The field groups it wrote.
     pub fields: FieldSet,
+    /// The field groups it marked stale (a full read that started before it keeps them
+    /// stale).
+    #[serde(default, skip_serializing_if = "FieldSet::is_empty")]
+    pub staled: FieldSet,
 }
 
 #[cfg(test)]
@@ -1422,6 +1445,7 @@ mod tests {
                 delivery: Some(format!("d{i}")),
                 received_at: started + time::Duration::seconds(i),
                 updated_at: None,
+                staled: FieldSet::EMPTY,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }

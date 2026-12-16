@@ -298,6 +298,10 @@ impl Engine {
             return Ok(total);
         }
         let before = self.clock.now() - time::Duration::days(i64::from(self.retention_days));
+        // The patch drift counters are kept per day, as long as the log.
+        self.store
+            .prune_patch_drift(crate::store::webhook_day(before))
+            .await?;
         loop {
             let p = self
                 .store

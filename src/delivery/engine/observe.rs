@@ -26,8 +26,8 @@ use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{DeliveryStage, DeploySource, PrState, ReleaseSource};
 use crate::store::{
-    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, SnapshotWrite, Store, StoreError,
-    StoredSnapshot, WorkEnd,
+    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, Store, StoreError, StoredSnapshot,
+    WorkEnd,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -437,35 +437,30 @@ impl Observer {
         }
     }
 
+    /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
+    /// replaced under its revision (a compare-and-swap) after `patch::rebase`: webhook
+    /// patches received after the read started are applied again on top of it, and the
+    /// ones before it are judged for the drift counters. With no stored row it is inserted
+    /// only while there still is none. After `patch::CAS_TRIES` lost writes the item fails
+    /// as transient and is retried, so a patch is never written over.
     async fn upsert(&self, snap: &PrSnapshot) -> Result<bool, ItemError> {
-        let key = snap.key();
-        let mut value =
-            serde_json::to_value(snap).map_err(|_| ItemError::Observe(ObserveError::Decode))?;
-        // Where its data came from, for the decisions made from it.
-        if let (Some(src), Some(o)) = (super::source::current(), value.as_object_mut()) {
-            o.insert("source".into(), src.to_json());
+        use super::patch::ReadStored;
+        match super::patch::store_read(
+            &*self.store,
+            snap,
+            super::source::current().as_ref(),
+            self.clock.now(),
+        )
+        .await
+        .map_err(ItemError::Store)?
+        {
+            ReadStored::Stored => Ok(true),
+            ReadStored::Older => Ok(false),
+            ReadStored::Contended => Err(ItemError::Observe(ObserveError::Transient(format!(
+                "PR #{}'s snapshot kept changing while it was written",
+                snap.change.number
+            )))),
         }
-        // Every merged PR seen, tracked or not, is recorded as a merge. A failed record
-        // fails the write before the snapshot is stored, so the retry records it again.
-        super::merges::record(&*self.store, snap)
-            .await
-            .map_err(ItemError::Store)?;
-        self.store
-            .upsert_pr_snapshot(&SnapshotWrite {
-                key: &key,
-                head_sha: &snap.change.head_sha,
-                base_sha: &snap.change.base_sha,
-                state: snap.change.state.as_str(),
-                draft: snap.change.draft,
-                ci: snap.checks.rollup.as_str(),
-                merge_state: snap.change.merge_state.as_str(),
-                patch_hash: snap.change.patch_hash.as_deref(),
-                snapshot: &value,
-                credential: &snap.observed_with,
-                taken_at: snap.taken_at,
-            })
-            .await
-            .map_err(ItemError::Store)
     }
 
     /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight (or

@@ -46,21 +46,26 @@ prioritised read.
 - [ ] Each Activity line shows its source: webhook event, GraphQL, REST, REST 304, reconcile,
   rule or manual. Docs: `docs/engine.md`, `docs/web-ui.md`.
 
-## Step 4: `pull_request` patching
+## Step 4: `pull_request` patching (`axl-c42fa373`)
 
-- [ ] `PrFact` and the parser's facts for `pull_request` actions (opened, closed, merged,
-  reopened, edited, ready/draft, synchronize, base change).
-- [ ] `patch::apply` with the ordering guard (`updated_at`, head scope, merged terminal).
-- [ ] `apply_in_scope`: apply after the claim, `replace_pr_snapshot` with up to three
-  retries, then the hint as today; project and run the rules for the PR.
-- [ ] The observer re-applies patches received after a full read started.
-- [ ] Docs: `docs/delivery.md` (Webhooks).
+- [x] `PrFact` and the parser's facts for `pull_request` actions (closed, merged, reopened,
+  edited base, ready/draft, synchronize, enqueued/dequeued; labels deferred).
+- [x] `patch::apply` with the ordering guard (`updated_at`, merged terminal).
+- [x] `apply_in_scope`: apply after the claim, `replace_pr_snapshot` with up to three
+  retries, then the hint for what was not settled; project the PR, and the rules run on
+  the next pass.
+- [x] The observer re-applies patches received after a full read started (`patch::rebase`,
+  under the compare-and-swap) and judges the earlier ones.
+- [x] Guards: no restack or retarget while Head, Base or Commits are stale; `merges::record`
+  waits for Files.
+- [x] `engine_patch_drift` table (scoped, both backends, `PURGE_ORDER`), pruned with the
+  engine log, shown on Health. Activity: the `patch` read path (**webhook patch**).
+- [x] Docs: `docs/delivery.md` (Webhooks), `docs/engine.md`, `docs/web-ui.md`.
 
 ## Step 5: check, review and merge-group patching
 
 - [ ] Facts for `check_run`, `check_suite`, `status`, `pull_request_review`, `merge_group`.
-- [ ] `engine_drift` table (scoped, both backends, `PURGE_ORDER`), written by full reads;
-  shown on the Engine page.
+- [ ] Drift counters for check, review and merge-group patches (the table is step 4's).
 
 ## Step 6: ETags
 
