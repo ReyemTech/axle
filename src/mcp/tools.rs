@@ -1036,6 +1036,8 @@ impl AxleMcp {
 
     async fn whoami_impl(&self, me: &Resolved) -> ToolResult {
         let mut labels = self.labels();
+        // Tasks its agent holds through a session that ended move to this one first.
+        self.state.wake.adopt_orphans(me.session.id).await?;
         let held = self
             .state
             .tasks

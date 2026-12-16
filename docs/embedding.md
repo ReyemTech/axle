@@ -348,7 +348,7 @@ behaviour (`BuiltinPolicy`), so a policy overrides only what it changes:
 | Method | Decides | Built-in |
 |---|---|---|
 | `lease_ttl(ctx, configured)` | the lease of a claimed or renewed task without its own TTL | `AXL_LEASE_TTL` |
-| `resume(ctx, input)` | autonomy: nudge an idle owner now, wait, or stop | `resume_decision` with `work.autonomy_max_nudges` |
+| `resume(ctx, input)` | autonomy: nudge an idle owner now, wait, or stop (block the task on the human) | `resume_decision`: nudges on a 5, 15, 30, then 60-minute backoff and never stops |
 | `requires_plan(ctx, input)` | whether a new task needs a plan | what the creator asked, else `work.require_plan_default` |
 | `may_auto_complete(ctx, task, pr)` | extra conditions before the engine's auto-complete | always |
 | `may_release(ctx, task, by)` | whether the owner (or the human, for force release) may give a task back | always |

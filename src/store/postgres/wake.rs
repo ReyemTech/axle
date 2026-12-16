@@ -307,7 +307,7 @@ impl PostgresStore {
                FROM wake_attempts
               WHERE scope_id = axl_current_scope() AND kind = 'wake'
                 AND session_id = ANY($1)
-                AND (created_at >= $3 OR task_id = $4)
+                AND created_at >= $3
               GROUP BY session_id",
         )
         .bind(ids)

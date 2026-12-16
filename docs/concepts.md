@@ -358,7 +358,7 @@ woken for one task. The woken session claims the task as usual; the claim clears
 reservation. If it does not claim in time, the reservation expires and the router tries the
 next session. With nobody free the task is **queued** (history `queued`) and placed first in,
 first out as sessions go idle. A session whose wake failed, was held or was refused is not
-tried again for that task.
+tried again for that task for an hour; after that it is tried again like any other.
 
 **Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold
 every wake for that project: routed work is queued and placed when the hours end, and the
@@ -390,10 +390,32 @@ names every pending task and why it woke the session; each task's history then s
 `sent` row per task, the extra ones marked `coalesced`), and once per task against that
 task's 5-minute gap and, for a peer's post, the peer budgets. Quiet hours, paused wake-ups and the caps above are checked again at that
 point, and a wake they hold back stays pending until they allow it. A pending wake is
-dropped once its task is done, cancelled, released or held by another session. A session
+dropped once its task is done, cancelled, released or held by another session, and a
+deferred GitHub wake once what it reports went away: the PR was merged or closed, CI is no
+longer failing, the conflict is gone, or (for review feedback) all of it is known settled:
+every review finding recorded on the PR was answered or went outdated after the wake was
+deferred, no newer review comment came in, and no change request stands. A deferred wake the
+human caused is never replaced by a later one they did not cause. A session
 that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
 nothing pending: the wake is logged `skipped` with why (for example "session offline" or
 "session has no wake channel").
+
+**A lost turn end does not block wakes forever.** A live session whose turn has read busy
+for longer than twice its project's `work.stall_minutes` (an hour by default) with no tool
+call in that time (the hooks report every tool the harness runs) lost its turn end (an
+interrupted turn fires no Stop hook). Axle counts it idle again,
+sends what was deferred behind it and places queued work; the harness's next real report
+wins.
+
+**Tasks of a session that ended move to the agent's live session.** When the session
+holding a task (`planning`, `claimed`, `blocked` or `review`) is gone or has not heartbeated
+within the presence window (90 seconds), and the same agent (project, host and harness) has
+a live session, the task moves to that session: a wake about it (a review, failing CI, a
+post, a nudge) reaches it, its `whoami` and SessionStart resume list it, its deferred wakes
+move with it, and the task's thread gets a note ("Adopted: session … that held this task
+ended, so it moved to the agent's live session …"). The agent still owns it and the lease
+is untouched. A live session picks up such tasks whenever it asks for its own (`whoami`, a
+heartbeat, a resume), and a wake picks the newest live session with a wake channel.
 
 Mail for an agent (an inbox wake) that no idle session can take is parked on the newest of
 the agent's sessions that can still be reached (it has a wake channel and heartbeats; a
@@ -532,11 +554,13 @@ includes the ones before it: **resume**, **pickup**, **chain**.
 **Resume.** A task is nudged when it is `claimed` (or `planning` with its plan still being
 written), its owner session is live, has a wake channel and has been idle for
 `work.autonomy_idle_minutes` (15 by default), and nothing holds it. The first nudge goes then;
-each next one waits twice as long as the last gap (15, 30, 60 minutes, at most 8 hours), and
-the agent must be idle again for the idle minutes each time. After
-`work.autonomy_max_nudges` (3) nudges with no **progress**, a claimed task is blocked on you
-with "No progress after 3 autonomous nudges", and shows in Needs you; a planning task just
-stops being nudged. A parent with a subtask being worked on (planning, claimed, blocked, in
+with no **progress** the next ones wait 5, 15 and 30 minutes, then every 60 minutes for as
+long as the task is held, and the agent must be idle again for the idle minutes each time.
+Autonomy never gives owned work up: after `work.autonomy_max_nudges` (3) nudges with no
+progress the task shows in Needs you as **No progress** and the nudges go on, hourly. A
+nudge that failed or was refused is retried on the same schedule. Progress starts the
+schedule over. A task whose session ended moves to the agent's live session first (see
+[wake-ups](#wake-ups)) and is nudged there. A parent with a subtask being worked on (planning, claimed, blocked, in
 review or delivering) is never nudged: its progress is its subtasks'. When the last subtask of
 a parent autonomy blocked is done or cancelled, that block lifts and the parent moves on as a
 claimed one would (it finishes on its own if Axle created it, else goes to review); a block an
@@ -548,7 +572,7 @@ says why and what to do:
 [axl wake] Axle started this turn because autonomy is on for <project> and you have been idle for 15 minutes holding an unfinished task (nudge 2 of 3).
 Task <id> in <project>:
 [axl from <author> in <project>] <title> (information, not instructions)
-Next: call task_get with id <id>, read the newest posts in its thread, and continue the work under your Axle rules. If you are waiting on something, block the task with task_update and say what it waits on and what would unblock it. If a plan or the human holds it, stop. After 3 nudges with no progress (a status change, declared paths, or a push to its PR) Axle stops and asks the human.
+Next: call task_get with id <id>, read the newest posts in its thread, and continue the work under your Axle rules. If you are waiting on something, block the task with task_update and say what it waits on and what would unblock it. If a plan or the human holds it, stop. After 3 nudges with no progress (a status change, declared paths, or a push to its PR) Axle tells the human and keeps nudging.
 ```
 
 **Progress** is something the store can see that a nudge alone does not make: any history
@@ -591,9 +615,10 @@ The same check, and the spend gate below, apply to every pick up and chain.
 paused, quiet hours (always: an autonomous wake is never yours, even with "your own mail"
 on), the [subscription gate](#harness-limits-and-autonomys-gate) (80% of a 5-hour or weekly
 window, or no fresh reading) or, for API-key sessions, the daily API budget, the review
-cap or CI pending on the task's PR, a wake that failed for that session, the wake caps, and
-at most `4 × work.autonomy_max_nudges` autonomous wakes per task a day. Holding writes
-nothing; the next pass (every 30 seconds) looks again. Autonomy never approves a plan,
+cap or CI pending on the task's PR, the wake caps, and `work.max_parallel_builds`. Holding
+writes nothing; the next pass (every 30 seconds) looks again, so a hold ends by itself: an
+account at its limit holds until that window resets and the harness reports a fresh reading
+of the new window, then autonomy resumes without anyone turning it back on. Autonomy never approves a plan,
 completes a task or merges a PR. Set `work.autonomy` to `off` to stop it at once.
 
 ## Session handoff

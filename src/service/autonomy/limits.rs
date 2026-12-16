@@ -373,6 +373,34 @@ mod tests {
     }
 
     #[test]
+    fn gate_resumes_after_the_window_resets() {
+        // At 85% of the 5-hour window, resetting in 2 hours: held until then.
+        let full = [row(300, 85.0, 1, Some(2)), row(10080, 40.0, 1, Some(72))];
+        assert!(matches!(gate(&full), GateVerdict::Hold(Hold::Limit { .. })));
+        // Past the reset the old number says nothing: held for a fresh reading, not stopped.
+        let after = NOW + Duration::hours(2) + Duration::minutes(1);
+        assert!(matches!(
+            subscription_gate(&full, 80, after, UtcOffset::UTC),
+            GateVerdict::Hold(Hold::NoReading { .. })
+        ));
+        // The harness's next reading of the new window lets autonomy go again by itself.
+        let fresh: Vec<AccountLimit> = [(300, 3.0, 5), (10080, 41.0, 72)]
+            .into_iter()
+            .map(|(minutes, used, resets_h)| {
+                let mut r = row(minutes, used, 0, Some(resets_h));
+                r.observed_at = after;
+                r.received_at = after;
+                r
+            })
+            .chain(full.iter().cloned())
+            .collect();
+        assert_eq!(
+            subscription_gate(&fresh, 80, after, UtcOffset::UTC),
+            GateVerdict::Ok
+        );
+    }
+
+    #[test]
     fn gate_holds_on_any_window() {
         let rows = [row(300, 30.0, 1, Some(2)), row(10080, 81.0, 1, Some(72))];
         let GateVerdict::Hold(Hold::Limit { until, line, .. }) = gate(&rows) else {

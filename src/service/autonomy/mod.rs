@@ -315,6 +315,8 @@ impl AutonomyService {
     ) -> StoreResult<TickReport> {
         let now = self.clock.now();
         self.sweep(now).await?;
+        // A session stuck `busy` (its turn end lost) would never be nudged again.
+        wake.release_stuck_turns().await?;
         tasks.sweep_closed_parents().await?;
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
@@ -651,7 +653,6 @@ impl AutonomyService {
         held: &mut HashMap<&'static str, u64>,
     ) -> StoreResult<(u32, u32)> {
         let a = eff.autonomy();
-        let today = self.today_starts();
         let candidates = self.resume_tasks(project.id).await?;
         // A parent whose subtasks are being worked on progresses through them: idle time on
         // the parent itself is expected, so it is neither nudged nor stopped. `open` children
@@ -685,6 +686,16 @@ impl AutonomyService {
                 }
                 continue;
             }
+            // An owner session that ended while its agent has another live one: the task
+            // moves to that session (adopted) and is nudged there.
+            let task = if task
+                .owner_session_id
+                .is_some_and(|o| !status.sessions.iter().any(|g| g.session == o))
+            {
+                wake.adopt_task(&task).await?.unwrap_or(task)
+            } else {
+                task
+            };
             let (Some(owner), Some(agent)) = (task.owner_session_id, task.owner_agent_id) else {
                 continue;
             };
@@ -712,10 +723,8 @@ impl AutonomyService {
                 count_held(held, &hold, 1);
                 continue;
             }
-            if wake.gave_up(owner, task.id).await? {
-                count_held(held, &Hold::WakeFailed, 1);
-                continue;
-            }
+            // A failed, held or refused nudge is not a give-up: the next one goes on the
+            // backoff below like any unanswered nudge.
             let autonomous = |since| AttemptQuery {
                 kind: WakeKind::Wake,
                 outcome: WakeOutcome::Sent,
@@ -730,11 +739,6 @@ impl AutonomyService {
                 since,
                 per_prompt: false,
             };
-            let sent_today = self.store.count_wake_attempts(&autonomous(today)).await?;
-            if sent_today >= rules::DAILY_NUDGE_FACTOR * a.max_nudges {
-                count_held(held, &Hold::DailyCap { sent: sent_today }, 1);
-                continue;
-            }
             let marks = self.store.autonomy_marks(task.id, agent).await?;
             let since = marks
                 .progress_at
@@ -833,6 +837,7 @@ impl AutonomyService {
                     *load.entry(gate.host.clone()).or_insert(0) += 1;
                     nudged += 1;
                 }
+                // Only a custom lifecycle policy stops; the built-in rule keeps nudging.
                 rules::ResumeAction::Stop => {
                     if task.status != TaskStatus::Claimed {
                         // A planning task is not blocked: it just stops being nudged.
@@ -947,9 +952,9 @@ impl AutonomyService {
             .collect())
     }
 
-    /// Planning tasks autonomy stopped nudging: `of` nudges went out without progress and
-    /// the last backoff has passed. Unlike a claimed task they are not blocked (no plan to
-    /// block yet), so this is how the UI finds them.
+    /// Planning and claimed tasks autonomy flags to the human: `work.autonomy_max_nudges`
+    /// nudges went out without progress (autonomy keeps nudging them), or a custom lifecycle
+    /// policy stopped a planning one. Nothing is blocked, so this is how the UI finds them.
     pub async fn stopped_planning(&self) -> StoreResult<Vec<Nudging>> {
         let all = settings::all_effective(&*self.store).await?;
         let resuming = self.resuming(&all).await?;
@@ -961,7 +966,7 @@ impl AutonomyService {
         let mut planning: Vec<(Nudging, u32, u32)> = Vec::new();
         for (p, idle_minutes, max_nudges) in &resuming {
             for n in nudging.remove(p).unwrap_or_default() {
-                if n.task.status == TaskStatus::Planning && n.task.project_id == *p {
+                if flaggable(&n.task) && n.task.project_id == *p {
                     planning.push((n, *idle_minutes, *max_nudges));
                 }
             }
@@ -969,11 +974,20 @@ impl AutonomyService {
         self.stopped_of(planning).await
     }
 
-    /// Of `planning` (each nudging planning task with its home project's idle minutes and
-    /// nudge threshold), those autonomy stopped nudging, at a real intervention point.
+    /// Of `planning` (each nudging planning or claimed task with its home project's idle
+    /// minutes and nudge threshold), those flagged ([`rules::flagged`]), and the planning ones
+    /// a custom lifecycle policy stopped, at a real intervention point.
     async fn stopped_of(&self, planning: Vec<(Nudging, u32, u32)>) -> StoreResult<Vec<Nudging>> {
+        let (flagged, rest): (Vec<_>, Vec<_>) = planning
+            .into_iter()
+            .partition(|(n, _, max_nudges)| rules::flagged(n.nudge, *max_nudges));
+        let mut out: Vec<Nudging> = flagged.into_iter().map(|(n, _, _)| n).collect();
+        let planning: Vec<_> = rest
+            .into_iter()
+            .filter(|(n, _, _)| n.task.status == TaskStatus::Planning)
+            .collect();
         if planning.is_empty() {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let now = self.clock.now();
         let owners: Vec<SessionId> = planning
@@ -990,7 +1004,6 @@ impl AutonomyService {
                 .map(|s| (s.id, s))
                 .collect()
         };
-        let mut out = Vec::new();
         for (n, idle_minutes, max_nudges) in planning {
             // A real intervention point only: the owner is between turns (not busy, not
             // reserved for a wake about to start one) and the resume rule, with the full
@@ -1281,6 +1294,11 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+/// A task the "No progress" flag can show for: one autonomy resumes.
+fn flaggable(t: &Task) -> bool {
+    matches!(t.status, TaskStatus::Planning | TaskStatus::Claimed)
 }
 
 /// A subtask being worked on: its parent's progress is its own, so the parent is left alone.

@@ -418,16 +418,15 @@ impl AutonomyService {
             .into_iter()
             .map(|w| (w.task, w))
             .collect();
-        for (p, idle_minutes, max_nudges, task) in owned {
+        for (p, _, max_nudges, task) in owned {
             let Some(w) = sent.get(&task.id).filter(|w| w.sent > 0) else {
                 continue;
             };
-            let step = w.sent.min(max_nudges.max(1));
             out.entry(p).or_default().push(Nudging {
                 task: task.clone(),
                 nudge: w.sent,
                 of: max_nudges,
-                next_at: Some(w.last + rules::gap(idle_minutes, step)),
+                next_at: Some(w.last + rules::gap(w.sent)),
                 last: Some(w.last),
             });
         }

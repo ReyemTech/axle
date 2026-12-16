@@ -16,10 +16,11 @@ pub const CHAIN_WINDOW: Duration = Duration::minutes(10);
 /// the new-task fan-out gets the first chance. It then goes to a session idle for
 /// `IDLE_SETTLE` rather than the idle minutes, as chain does.
 pub const URGENT_SIT: Duration = Duration::minutes(2);
-/// The longest gap between two nudges about one task.
-pub const GAP_CAP: Duration = Duration::hours(8);
-/// Autonomous wakes per task per day: this many times `work.autonomy_max_nudges`.
-pub const DAILY_NUDGE_FACTOR: u32 = 4;
+/// The longest gap between two nudges about one task: past the backoff table, a task with
+/// no progress is nudged this often for as long as it is held.
+pub const GAP_CAP: Duration = Duration::minutes(60);
+/// The wait after nudge 1, 2 and 3 with no progress; after that, [`GAP_CAP`].
+const BACKOFF_MINUTES: [i64; 3] = [5, 15, 30];
 
 /// `work.autonomy`. Each mode includes the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,16 +67,20 @@ impl Mode {
     }
 }
 
-/// The wait after nudge `n` before the next step: `idle_minutes × 2^(n−1)`, capped at
-/// [`GAP_CAP`]. `n = 0` is the idle time itself.
-pub fn gap(idle_minutes: u32, n: u32) -> Duration {
-    let unit = Duration::minutes(i64::from(idle_minutes));
-    let doublings = n.saturating_sub(1);
-    // 2^6 × the smallest idle time (5 min) is already past the cap.
-    if doublings >= 16 {
-        return GAP_CAP;
-    }
-    (unit * (1i32 << doublings)).min(GAP_CAP)
+/// The wait after nudge `n` (1-based) with no progress before the next one: 5, 15 and 30
+/// minutes, then [`GAP_CAP`] for every nudge after. Progress restarts the count, so the
+/// table starts over.
+pub fn gap(n: u32) -> Duration {
+    let i = n.saturating_sub(1) as usize;
+    BACKOFF_MINUTES
+        .get(i)
+        .map_or(GAP_CAP, |m| Duration::minutes(*m))
+}
+
+/// Whether `sent` nudges without progress reach `work.autonomy_max_nudges`: the task shows
+/// in Needs you as "No progress", and autonomy keeps nudging it.
+pub fn flagged(sent: u32, max_nudges: u32) -> bool {
+    sent >= max_nudges.max(1)
 }
 
 /// What the resume decision needs to know about one candidate task.
@@ -85,7 +90,8 @@ pub struct ResumeInput {
     /// Since when the owner session has been idle (`turn_state_at` of an idle session).
     pub idle_since: OffsetDateTime,
     pub idle_minutes: u32,
-    /// `work.autonomy_max_nudges` (K).
+    /// `work.autonomy_max_nudges` (K): the nudges after which the task is flagged to the
+    /// human. The built-in rule keeps nudging past it.
     pub max_nudges: u32,
     /// Resume nudges sent for the task since its re-arm point.
     pub sent: u32,
@@ -100,33 +106,25 @@ pub enum ResumeAction {
     Wait,
     /// Send nudge `n` (1-based).
     Nudge(u32),
-    /// K nudges went unanswered: stop (block a claimed task, flag a planning one).
+    /// Stop and block the task on the human. The built-in rule never returns it (owned work
+    /// is never given up); a custom lifecycle policy may.
     Stop,
 }
 
 /// The spec's resume table. The owner must have been idle for the idle minutes at every
-/// step (its turn after a nudge moves `idle_since`), and after nudge `n` the next step waits
-/// `gap(n)` from that nudge.
+/// step (its turn after a nudge moves `idle_since`), and after nudge `n` the next one waits
+/// `gap(n)` from that nudge. It never stops: past K the task is flagged ([`flagged`]) and
+/// nudged every [`GAP_CAP`].
 pub fn resume_decision(i: &ResumeInput) -> ResumeAction {
     let idle_long_enough = i.now - i.idle_since >= Duration::minutes(i64::from(i.idle_minutes));
     if !idle_long_enough {
         return ResumeAction::Wait;
     }
-    if i.sent == 0 {
-        return ResumeAction::Nudge(1);
-    }
-    // Past K (the setting was lowered since), the stop waits K's gap, not a longer one.
-    let step = i.sent.min(i.max_nudges.max(1));
-    let due = i
-        .last
-        .is_none_or(|last| i.now >= last + gap(i.idle_minutes, step));
-    if !due {
-        return ResumeAction::Wait;
-    }
-    if i.sent >= i.max_nudges {
-        ResumeAction::Stop
-    } else {
+    let due = i.last.is_none_or(|last| i.now >= last + gap(i.sent));
+    if i.sent == 0 || due {
         ResumeAction::Nudge(i.sent + 1)
+    } else {
+        ResumeAction::Wait
     }
 }
 
@@ -151,8 +149,6 @@ pub enum Hold {
     HostBusy { host: String, busy: u32, limit: u32 },
     /// A session cap or the task gap (the wake router's detail).
     Caps(&'static str),
-    /// Waking this session failed for this task (`gave_up`).
-    WakeFailed,
     /// The plan waits for the human.
     PlanSubmitted,
     /// The linked PR is at `review.max_rounds`.
@@ -161,8 +157,6 @@ pub enum Hold {
     CiPending,
     /// An open delegation of the owner session works on the task.
     SubagentWorking,
-    /// `DAILY_NUDGE_FACTOR × max_nudges` autonomous wakes for the task today.
-    DailyCap { sent: u32 },
     /// The owner session is not live.
     OwnerOffline,
     /// A subscription account is at `work.autonomy_limit_percent` of a 5-hour or weekly
@@ -192,7 +186,7 @@ pub enum Hold {
 impl Hold {
     /// Every [`Hold::code`], in declaration order: the closed set of
     /// `axl_autonomy_held_tasks{reason}`.
-    pub const CODES: [&'static str; 19] = [
+    pub const CODES: [&'static str; 17] = [
         "off",
         "wake_paused",
         "quiet_hours",
@@ -201,12 +195,10 @@ impl Hold {
         "api_unpriced",
         "host_busy",
         "caps",
-        "wake_failed",
         "plan_submitted",
         "review_cap",
         "ci_pending",
         "subagent_working",
-        "daily_cap",
         "owner_offline",
         "limit",
         "no_reading",
@@ -225,12 +217,10 @@ impl Hold {
             Hold::ApiUnpriced { .. } => "api_unpriced",
             Hold::HostBusy { .. } => "host_busy",
             Hold::Caps(_) => "caps",
-            Hold::WakeFailed => "wake_failed",
             Hold::PlanSubmitted => "plan_submitted",
             Hold::ReviewCap => "review_cap",
             Hold::CiPending => "ci_pending",
             Hold::SubagentWorking => "subagent_working",
-            Hold::DailyCap { .. } => "daily_cap",
             Hold::OwnerOffline => "owner_offline",
             Hold::Limit { .. } => "limit",
             Hold::NoReading { .. } => "no_reading",
@@ -275,17 +265,10 @@ impl Hold {
                 if *busy == 1 { "" } else { "s" }
             ),
             Hold::Caps(detail) => format!("Wake caps: {detail}"),
-            Hold::WakeFailed => {
-                "Waking this session failed; autonomy will not retry it for this task".into()
-            }
             Hold::PlanSubmitted => "Plan waiting for you".into(),
             Hold::ReviewCap => "Review cap reached".into(),
             Hold::CiPending => "Waiting on CI".into(),
             Hold::SubagentWorking => "A subagent is working on it".into(),
-            Hold::DailyCap { sent } => format!(
-                "Nudged {sent} time{} today",
-                if *sent == 1 { "" } else { "s" }
-            ),
             Hold::OwnerOffline => "The session holding it is offline".into(),
             Hold::Limit { line, .. } => line.clone(),
             Hold::NoReading {
@@ -389,12 +372,10 @@ mod tests {
                 limit: 1,
             },
             Hold::Caps("gap"),
-            Hold::WakeFailed,
             Hold::PlanSubmitted,
             Hold::ReviewCap,
             Hold::CiPending,
             Hold::SubagentWorking,
-            Hold::DailyCap { sent: 1 },
             Hold::OwnerOffline,
             Hold::Limit {
                 label: "Claude".into(),
@@ -448,14 +429,11 @@ mod tests {
     }
 
     #[test]
-    fn gap_doubles_and_caps() {
-        assert_eq!(gap(15, 1), Duration::minutes(15));
-        assert_eq!(gap(15, 2), Duration::minutes(30));
-        assert_eq!(gap(15, 3), Duration::minutes(60));
-        assert_eq!(gap(15, 0), Duration::minutes(15));
-        assert_eq!(gap(15, 20), Duration::hours(8));
-        assert_eq!(gap(240, 2), Duration::hours(8));
-        assert_eq!(gap(5, u32::MAX), GAP_CAP);
+    fn backoff_schedule() {
+        let minutes: Vec<i64> = (1..=7).map(|n| gap(n).whole_minutes()).collect();
+        assert_eq!(minutes, vec![5, 15, 30, 60, 60, 60, 60]);
+        assert_eq!(gap(0), Duration::minutes(5));
+        assert_eq!(gap(u32::MAX), GAP_CAP);
     }
 
     fn input(sent: u32, last: Option<i64>, idle_for: i64, now_min: i64) -> ResumeInput {
@@ -479,13 +457,13 @@ mod tests {
             ResumeAction::Nudge(1)
         );
         assert_eq!(resume_decision(&input(0, None, 14, 0)), ResumeAction::Wait);
-        // Nudge 1 at minute 0: the next waits gap(1) = 15 minutes.
+        // Nudge 1 at minute 0: the next waits 5 minutes.
         assert_eq!(
-            resume_decision(&input(1, Some(0), 15, 14)),
+            resume_decision(&input(1, Some(0), 15, 4)),
             ResumeAction::Wait
         );
         assert_eq!(
-            resume_decision(&input(1, Some(0), 15, 15)),
+            resume_decision(&input(1, Some(0), 15, 5)),
             ResumeAction::Nudge(2)
         );
         // Due, but the agent worked after the nudge: idle again for N first.
@@ -493,28 +471,59 @@ mod tests {
             resume_decision(&input(1, Some(0), 10, 15)),
             ResumeAction::Wait
         );
-        // Nudge 2 at 15: gap(2) = 30 minutes.
+        // Nudge 2 at 5: 15 minutes; nudge 3 at 20: 30 minutes.
         assert_eq!(
-            resume_decision(&input(2, Some(15), 30, 44)),
+            resume_decision(&input(2, Some(5), 30, 19)),
             ResumeAction::Wait
         );
         assert_eq!(
-            resume_decision(&input(2, Some(15), 30, 45)),
+            resume_decision(&input(2, Some(5), 30, 20)),
             ResumeAction::Nudge(3)
         );
-        // K = 3 sent at 45: gap(3) = 60 minutes, then stop.
         assert_eq!(
-            resume_decision(&input(3, Some(45), 60, 104)),
+            resume_decision(&input(3, Some(20), 30, 49)),
+            ResumeAction::Wait
+        );
+    }
+
+    #[test]
+    fn no_give_up_after_k() {
+        // K = 3 nudges went unanswered: the fourth goes after 30 minutes, then hourly.
+        assert_eq!(
+            resume_decision(&input(3, Some(20), 30, 50)),
+            ResumeAction::Nudge(4)
+        );
+        assert!(flagged(3, 3) && !flagged(2, 3));
+        assert_eq!(
+            resume_decision(&input(4, Some(50), 60, 109)),
             ResumeAction::Wait
         );
         assert_eq!(
-            resume_decision(&input(3, Some(45), 60, 105)),
-            ResumeAction::Stop
+            resume_decision(&input(4, Some(50), 60, 110)),
+            ResumeAction::Nudge(5)
         );
-        // More than K (the setting was lowered): stop once due.
+        // Far past K (or the setting lowered since): still nudged, every hour.
         assert_eq!(
-            resume_decision(&input(5, Some(45), 60, 105)),
-            ResumeAction::Stop
+            resume_decision(&input(40, Some(0), 60, 60)),
+            ResumeAction::Nudge(41)
+        );
+        assert_eq!(
+            resume_decision(&input(40, Some(0), 60, 59)),
+            ResumeAction::Wait
+        );
+    }
+
+    #[test]
+    fn progress_restarts_the_backoff() {
+        // Progress re-arms the count (the caller counts nudges since it): the next nudge is
+        // nudge 1 after the idle minutes, then 5 minutes again, not an hour.
+        assert_eq!(
+            resume_decision(&input(0, None, 15, 300)),
+            ResumeAction::Nudge(1)
+        );
+        assert_eq!(
+            resume_decision(&input(1, Some(300), 15, 305)),
+            ResumeAction::Nudge(2)
         );
     }
 
@@ -570,15 +579,10 @@ mod tests {
                 Hold::Caps("session cap: 1 wake per minute"),
                 "Wake caps: session cap: 1 wake per minute",
             ),
-            (
-                Hold::WakeFailed,
-                "Waking this session failed; autonomy will not retry it for this task",
-            ),
             (Hold::PlanSubmitted, "Plan waiting for you"),
             (Hold::ReviewCap, "Review cap reached"),
             (Hold::CiPending, "Waiting on CI"),
             (Hold::SubagentWorking, "A subagent is working on it"),
-            (Hold::DailyCap { sent: 12 }, "Nudged 12 times today"),
             (Hold::OwnerOffline, "The session holding it is offline"),
             (
                 Hold::Limit {

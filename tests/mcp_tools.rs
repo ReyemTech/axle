@@ -263,6 +263,32 @@ store_matrix!(whoami_after_reconnect_same_agent, |store: Arc<
     second.cancel().await.unwrap();
 });
 
+store_matrix!(whoami_adopts_tasks_of_an_ended_session, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let first = server.agent("mac", "claude-code").await;
+    let task = ok(
+        &first,
+        "task_create",
+        json!({"title": "Port the fix", "body": ""}),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap().to_string();
+    ok(&first, "task_claim", json!({"id": id})).await;
+    let a = ok(&first, "whoami", json!({})).await;
+    first.cancel().await.unwrap();
+    // The first session stops heartbeating past the presence window; the agent comes back.
+    server.clock.advance(time::Duration::minutes(5));
+    let second = server.agent("mac", "claude-code").await;
+    let b = ok(&second, "whoami", json!({})).await;
+    assert_ne!(a["session"], b["session"]);
+    let leases = b["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1, "{b}");
+    assert_eq!(leases[0]["id"], id);
+    second.cancel().await.unwrap();
+});
+
 store_matrix!(
     claim_via_mcp_exactly_one,
     |store: Arc<dyn Store>| async move {

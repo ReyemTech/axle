@@ -1318,6 +1318,19 @@ impl Store for PostgresStore {
         PostgresStore::defer_wake(self, w).await
     }
 
+    async fn adopt_orphaned(&self, a: &super::OrphanAdoption) -> StoreResult<Vec<TaskId>> {
+        PostgresStore::adopt_orphaned(self, a).await
+    }
+
+    async fn release_stuck_turn(
+        &self,
+        session: SessionId,
+        quiet_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::release_stuck_turn(self, session, quiet_since, now).await
+    }
+
     async fn defer_wakes(&self, rows: &[super::PendingWake]) -> StoreResult<Vec<bool>> {
         PostgresStore::defer_wakes(self, rows).await
     }

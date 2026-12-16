@@ -1335,3 +1335,294 @@ store_matrix!(next_due_keeps_later_settle_deadlines, |store: Arc<
         env.store.wake_due_at(env.now()).await.unwrap()
     );
 });
+
+fn finding(id: i64) -> axle::store::NewFinding {
+    axle::store::NewFinding {
+        comment_id: id,
+        severity: axle::domain::Severity::P2,
+        author: "chatgpt-codex-connector".into(),
+        title: "Guard the write".into(),
+        path: Some("src/lib.rs".into()),
+        line: Some(1),
+        url: None,
+    }
+}
+
+/// A review read of PR 7 of `task` with comment cursor `cursor`.
+fn review(
+    task: TaskId,
+    cursor: i64,
+    findings: Vec<axle::store::NewFinding>,
+    settled: Vec<(i64, axle::domain::FindingState)>,
+    now: OffsetDateTime,
+) -> axle::store::ReviewWrite {
+    axle::store::ReviewWrite {
+        task,
+        number: 7,
+        review_state: axle::domain::ReviewState::Commented,
+        comment_cursor: cursor,
+        review_cursor: 0,
+        rounds: None,
+        repo: "acme/a".into(),
+        codex_commits: Vec::new(),
+        codex_clean_commits: Vec::new(),
+        findings,
+        settled,
+        note: None,
+        now,
+    }
+}
+
+/// The owner of `task` gets one review wake now; a second within the minute is held by the
+/// session cap and deferred. Returns the owner.
+async fn capped_review_wake(env: &mut Env, task: &Task) -> Resolved {
+    let owner = env.session_of(PA, "a").await;
+    env.claim(&owner, task.id).await;
+    env.store
+        .link_pr(&axle::store::LinkPrRequest {
+            task: task.id,
+            pr: axle::store::NewTaskPr {
+                repo: "acme/a".into(),
+                number: Some(7),
+                url: "https://github.com/acme/a/pull/7".into(),
+                linked_by: axle::domain::PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Agent(owner.agent.id, owner.session.id),
+            token: Some(owner.session.token_id),
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+    // Codex left a P2 finding on it.
+    assert!(
+        env.store
+            .record_review(&review(task.id, 1, vec![finding(1)], vec![], env.now()))
+            .await
+            .unwrap()
+    );
+    env.idle(&owner).await;
+    let task = env.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap(),
+        Some(owner.session.id)
+    );
+    // It took the wake and went idle again 20 s later; more review comments arrive.
+    env.wake
+        .on_turn(owner.session.id, TurnState::Busy)
+        .await
+        .unwrap();
+    env.clock.advance(Duration::seconds(20));
+    env.wake
+        .on_turn(owner.session.id, TurnState::Idle)
+        .await
+        .unwrap();
+    env.clock.advance(Duration::seconds(6));
+    env.beat(&owner).await;
+    assert_eq!(
+        env.wake
+            .wake_owner(&task, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(env.pending(&owner).await.len(), 1, "capped means deferred");
+    assert_eq!(env.wakes(owner.session.id).len(), 1);
+    owner
+}
+
+store_matrix!(
+    a_capped_review_wake_is_sent_after_the_window,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let task = env.task(PA, "fix the review", false).await;
+        let owner = capped_review_wake(&mut env, &task).await;
+        // Inside the window (the task gap is 5 minutes) it stays pending.
+        env.clock.advance(Duration::minutes(2));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        assert!(env.wakes(owner.session.id).is_empty());
+        // Past it, the ticker sends it.
+        env.clock.advance(Duration::minutes(3));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        let wakes = env.wakes(owner.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains(&task.id.to_string()), "{wakes:?}");
+    }
+);
+
+store_matrix!(
+    a_capped_review_wake_whose_thread_was_resolved_is_dropped,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let task = env.task(PA, "fix the review", false).await;
+        let owner = capped_review_wake(&mut env, &task).await;
+        // Other progress does not settle it: still pending.
+        env.clock.advance(Duration::minutes(1));
+        env.tasks
+            .declare_paths(&owner, task.id, &["src/**".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        // The owner answered the review thread meanwhile: the finding is settled.
+        assert!(
+            env.store
+                .record_review(&review(
+                    task.id,
+                    1,
+                    vec![],
+                    vec![(1, axle::domain::FindingState::Answered)],
+                    env.now(),
+                ))
+                .await
+                .unwrap()
+        );
+        env.clock.advance(Duration::minutes(5));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert!(env.wakes(owner.session.id).is_empty());
+        // A person's later comment (no finding) still wakes it.
+        let task = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            env.wake
+                .wake_owner(&task, WakeTrigger::ReviewActivity, None)
+                .await
+                .unwrap(),
+            Some(owner.session.id)
+        );
+    }
+);
+
+store_matrix!(
+    an_orphaned_tasks_wake_reaches_the_agents_live_session,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let old = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        let other = env.task(PA, "tidy the docs", false).await;
+        env.claim(&old, task.id).await;
+        env.claim(&old, other.id).await;
+        env.idle(&old).await;
+        // The old session ends (no heartbeat past the presence window); the same agent has
+        // a live session on the host.
+        env.clock.advance(Duration::minutes(5));
+        let live = env.session_of(PA, "a").await;
+        assert_eq!(live.agent.id, old.agent.id);
+        env.idle(&live).await;
+        let stale = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            env.wake
+                .wake_owner(&stale, WakeTrigger::ReviewActivity, None)
+                .await
+                .unwrap(),
+            Some(live.session.id)
+        );
+        let wakes = env.wakes(live.session.id);
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(env.wakes(old.session.id).is_empty());
+        // Both of the ended session's tasks moved; ownership by the agent did not.
+        for id in [task.id, other.id] {
+            let t = env.store.get_task(id).await.unwrap().unwrap();
+            assert_eq!(t.owner_session_id, Some(live.session.id));
+            assert_eq!(t.owner_agent_id, Some(old.agent.id));
+            assert_eq!(t.status, TaskStatus::Claimed);
+        }
+        // The move is noted in the thread, and asking again moves nothing more.
+        let thread = env.store.task_thread(task.id).await.unwrap();
+        assert!(
+            thread
+                .iter()
+                .any(|m| m.body.starts_with("Adopted: session")),
+            "{thread:?}"
+        );
+        assert!(
+            env.wake
+                .adopt_orphans(live.session.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    a_live_session_adopts_its_agents_orphans_when_it_asks,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let old = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&old, task.id).await;
+        let live = env.session_of(PA, "a").await;
+        env.idle(&live).await;
+        // While the old session heartbeats, nothing moves.
+        env.beat(&old).await;
+        assert!(
+            env.wake
+                .adopt_orphans(live.session.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Another agent's live session never takes it.
+        env.clock.advance(Duration::minutes(5));
+        let stranger = env.session_of(PA, "b").await;
+        env.idle(&stranger).await;
+        assert!(
+            env.wake
+                .adopt_orphans(stranger.session.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        env.idle(&live).await;
+        assert_eq!(
+            env.wake.adopt_orphans(live.session.id).await.unwrap(),
+            vec![task.id]
+        );
+    }
+);
+
+store_matrix!(
+    a_session_stuck_busy_gets_its_deferred_wakes,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "look at this").await;
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        // The turn end was lost: the bridge keeps heartbeating, nothing reports idle.
+        env.clock.advance(Duration::minutes(59));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert_eq!(
+            env.pending(&owner).await.len(),
+            1,
+            "within twice the stall minutes"
+        );
+        env.clock.advance(Duration::minutes(2));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        let s = env
+            .store
+            .get_session(owner.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.turn_state, TurnState::Idle);
+        // Released this pass; sent once the settle has passed.
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+        env.wake.tick().await.unwrap();
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.wakes(owner.session.id).len(), 1);
+    }
+);

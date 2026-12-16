@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{Agent, Session, SessionId, Task, TaskId, TurnState, WakeChannel, WakeTrigger};
-use crate::store::{PendingWake, Reservation, StoreError, StoreResult};
+use crate::store::{OrphanAdoption, PendingWake, Reservation, StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, parse_text, session_from, task_from, task_lock};
@@ -20,6 +20,92 @@ fn not_new<T: Copy>(col: &[T], new: &[bool]) -> Vec<T> {
 }
 
 impl PostgresStore {
+    pub(super) async fn release_stuck_turn(
+        &self,
+        session: SessionId,
+        quiet_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET turn_state = 'idle', turn_state_at = $2, turn_reported_at = $2
+              WHERE id = $1 AND turn_state = 'busy'
+                AND turn_state_at <= $3 AND last_tool_call_at <= $3",
+        )
+        .bind(session.as_uuid())
+        .bind(now)
+        .bind(quiet_since)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    pub(super) async fn adopt_orphaned(&self, a: &OrphanAdoption) -> StoreResult<Vec<TaskId>> {
+        if a.from == a.to {
+            return Ok(Vec::new());
+        }
+        let (from, to) = (a.from.as_uuid(), a.to.as_uuid());
+        let mut tx = begin(&self.db).await?;
+        task_lock(&mut tx).await?;
+        // The ended session's row is locked through the move: a heartbeat of it waits for
+        // this commit, and one committed before is seen here.
+        let from_beat: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT last_heartbeat_at FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(from)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let agent: Option<Uuid> = if from_beat.is_some_and(|at| at >= a.live_since) {
+            None
+        } else {
+            sqlx::query_scalar(
+                "SELECT agent_id FROM sessions WHERE id = $1 AND last_heartbeat_at >= $2",
+            )
+            .bind(to)
+            .bind(a.live_since)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        let Some(agent) = agent else {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        };
+        let moved: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE tasks SET owner_session_id = $2, version = version + 1, updated_at = $3
+              WHERE owner_session_id = $1 AND owner_agent_id = $4
+                AND status IN ('planning', 'claimed', 'blocked', 'review')
+             RETURNING id",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(a.now)
+        .bind(agent)
+        .fetch_all(&mut *tx)
+        .await?;
+        // The moved tasks' deferred wakes follow them; one the live session already has for
+        // the same task is kept and the old one dropped.
+        sqlx::query(
+            "UPDATE pending_wakes p SET session_id = $2
+              WHERE p.session_id = $1 AND p.task_id = ANY($3)
+                AND NOT EXISTS (SELECT 1 FROM pending_wakes o
+                                 WHERE o.session_id = $2 AND o.task_id = p.task_id)",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(&moved)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM pending_wakes WHERE session_id = $1 AND task_id = ANY($2)")
+            .bind(from)
+            .bind(&moved)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(moved.into_iter().map(TaskId::from).collect())
+    }
+
     pub(super) async fn reserve_session_steer(
         &self,
         session: SessionId,

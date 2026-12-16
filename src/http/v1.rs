@@ -1405,6 +1405,12 @@ async fn session_state(
 
 /// The tasks this session holds (`planning`, `claimed`, `blocked` or `review`).
 async fn held(state: &AppState, r: &Resolved) -> Result<Vec<crate::domain::Task>, ApiError> {
+    // Tasks its agent holds through a session that ended move to this live one first.
+    state
+        .wake
+        .adopt_orphans(r.session.id)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(state
         .tasks
         .list(TaskFilter {

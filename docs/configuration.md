@@ -25,7 +25,7 @@ variables.
 | `AXL_RATE_LIMIT_BURST` | `100` | Burst size, per agent token. Must be a positive whole number. |
 | `AXL_DONE_AUTO_ACK_DAYS` | unset | **Deprecated.** Use the `done.auto_ack_days` setting instead. When set, it is only the built-in default of that setting (used where neither your defaults nor the project set it), capped at 90; the server logs a deprecation line at start. A positive whole number. |
 | `AXL_WAKE_MAX_DEPTH` | `2` | Longest chain of work requests: a request raised while working on a request counts one deeper. A request past the limit, or one that would loop back to a project already in its chain, is refused. A positive whole number. |
-| `AXL_WAKE_LOG_RETENTION_DAYS` | `30` | Days of wake log (every wake and headless attempt, which the wake caps count) the server keeps. Once an hour, and at start, it deletes older rows in batches. The session caps look back an hour and the daily caps a day, so any value keeps them exact. Two checks look further and then see only this far: a session that failed a wake for a task is not woken for it again, and autonomy counts its resume prompts since the task's last progress. `0` keeps the log forever. A whole number, 0 or more. |
+| `AXL_WAKE_LOG_RETENTION_DAYS` | `30` | Days of wake log (every wake and headless attempt, which the wake caps count) the server keeps. Once an hour, and at start, it deletes older rows in batches. The session caps look back an hour and the daily caps a day, so any value keeps them exact. One check looks further and then sees only this far: autonomy counts its resume prompts since the task's last progress (a session that failed a wake for a task is passed over for it for an hour only). `0` keeps the log forever. A whole number, 0 or more. |
 | `AXL_OUTBOX_RETENTION_DAYS` | `30` | Days of event outbox rows to keep. Once an hour, and at start, the server deletes older rows in batches. `0` keeps the outbox forever. A whole number, 0 or more. |
 | `AXL_SLOW_REQUEST_MS` | `1000` | A web UI request (`/ui…`) that takes at least this many milliseconds writes one `axl: slow ui request` line to the server's log with its profile (see [Slow UI requests](#slow-ui-requests)). `0` turns the line off. A whole number, 0 or more. |
 | `AXL_PRICES_FILE` | unset | A TOML file of API prices merged over the built-in table (see [Prices](#prices)). A file that cannot be read or parsed stops the server at start. Blank means unset. |
@@ -104,7 +104,14 @@ The daily API budgets count from midnight in the server's local time, like quiet
 `work.autonomy_limit_percent` (50 to 100, default 80) is the share of a subscription
 account's 5-hour or weekly window at which autonomy will stop waking its sessions until that
 window resets; a reading older than 15 minutes, or past its reset, counts as no reading (see
-[harness limits](concepts.md#harness-limits-and-autonomys-gate)).
+[harness limits](concepts.md#harness-limits-and-autonomys-gate)). Once the harness reports
+the new window under the limit, autonomy resumes by itself.
+`work.autonomy_max_nudges` (1 to 10, default 3) is how many nudges without progress flag a
+task to you: after that many it shows in Needs you as **No progress**, and autonomy keeps
+nudging it (every 60 minutes past the backoff of 5, 15 and 30 minutes). Autonomy never
+blocks or drops a task it holds; to stop it, reply in the task's thread, release it, or turn
+`work.autonomy` off. `work.stall_minutes` also bounds a lost turn end: a live session busy
+twice that long with no tool call counts as idle again for wake-ups.
 
 **Review requests** (per project, all enforced): how Axle asks for each
 [review round](delivery.md#review-rounds-and-findings) after the first, and whose review answers.
@@ -389,8 +396,8 @@ answers `200` with its last readings and `axl_scrape_errors_total` goes up by on
 | `axl_account_limit_used_percent` | gauge | `host`, `harness`, `account`, `window_minutes` | The latest reported use of each harness login's rate-limit window, `0`–`100`. `account` is the stored hash of the harness's account id (or `default`), never the id itself. A window leaves the output when its reading is swept. |
 | `axl_human_unread` | gauge | | Unread messages in your inbox. |
 | `axl_scrape_errors_total` | counter | | Database reads for the gauges above that failed during a scrape. |
-| `axl_autonomy_held_tasks` | gauge | `reason` (`off`, `wake_paused`, `quiet_hours`, `api_budget`, `api_budget_all`, `api_unpriced`, `host_busy`, `caps`, `wake_failed`, `plan_submitted`, `review_cap`, `ci_pending`, `subagent_working`, `daily_cap`, `owner_offline`, `limit`, `no_reading`, `unknown_billing`, `ambiguous_account`) | Tasks the last autonomy pass (every 30 s) did not move, by the hold that stopped each: a project gate (wake-ups paused, quiet hours) counts every `claimed` and `planning` task of the project; otherwise the first task or session gate that held it. Each pass replaces the previous values. A task waiting on its idle time, or whose session is mid-turn, is not held. |
-| `axl_autonomy_actions_total` | counter | `action` (`nudged`, `blocked`, `routed`) | What autonomy passes did: resume nudges sent, tasks blocked on you after unanswered nudges, open tasks routed to a session. |
+| `axl_autonomy_held_tasks` | gauge | `reason` (`off`, `wake_paused`, `quiet_hours`, `api_budget`, `api_budget_all`, `api_unpriced`, `host_busy`, `caps`, `plan_submitted`, `review_cap`, `ci_pending`, `subagent_working`, `owner_offline`, `limit`, `no_reading`, `unknown_billing`, `ambiguous_account`) | Tasks the last autonomy pass (every 30 s) did not move, by the hold that stopped each: a project gate (wake-ups paused, quiet hours) counts every `claimed` and `planning` task of the project; otherwise the first task or session gate that held it. Each pass replaces the previous values. A task waiting on its idle time, or whose session is mid-turn, is not held. |
+| `axl_autonomy_actions_total` | counter | `action` (`nudged`, `blocked`, `routed`) | What autonomy passes did: resume nudges sent, tasks blocked on you by a custom lifecycle policy (the built-in one never blocks), open tasks routed to a session. |
 | `axl_handoff_transitions_total` | counter | `to` (the `axl_handoffs` states) | Session handoffs moved to a state, by that state. A new request (`requested`) is not a move. |
 | `axl_job_restarts_total` | counter | `job` (a background job or event subscriber's name, such as `handoff` or `forge-webhook-prune`) | Restarts of a supervised background job or event subscriber after it failed or panicked (it is restarted after 1 s, doubling to 60 s). A name appears after its first restart. |
 | `axl_github_requests_total` | counter | `result` (`sent`, `not_modified`) | Conditional GitHub reads the GitHub client (Merge PR) sent: `not_modified` is a `304` (free against the rate limit), `sent` any other answer. |
