@@ -7,6 +7,71 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.8](https://github.com/ReyemTech/axle/compare/v0.2.7...v0.2.8) - 2026-12-16
+
+### Added
+
+- *(engine)* patch checks, reviews and merge groups from webhooks; shadow derived rollup
+- *(engine)* patch PR snapshots from pull_request webhook payloads
+- *(engine)* /v1/engine/* and axl engine over service::engine_api
+- *(auto-merge)* built-in and custom risk-tier presets merged into the tiers
+
+### Fixed
+
+- *(engine)* the shadow rollup is judged only at the head its checks were patched at
+- *(engine)* a check patch is replayed and judged only at the head it was patched at
+- *(engine)* an earlier check or review patch is judged unless a later one wrote the same item
+- *(engine)* a check patched during a full read survives it, so the shadow rollup is judged on it
+- *(engine)* a full read judges only the review a webhook patch wrote
+- *(engine)* drift judges only a check's latest patched state
+- *(engine)* a full read judges only the check a webhook patch wrote
+- *(engine)* a merge-group change marks what it leaves unknown even without a stored entry
+- *(engine)* a merge-group exit leaves the queue stale until a read
+- *(engine)* a review patch keeps the reviews stale when it cannot refresh them
+- *(engine)* record a merge in its snapshot write's transaction
+- *(engine)* a tied head or base change marks what it decides stale
+- *(engine)* record a merge before its snapshot is written
+- *(engine)* trimming patch history keeps the newest entry and watermark
+- *(engine)* trimming patch history folds field changes into the next entry
+- *(engine)* a moved base tip makes a merged PR's files wait for a read
+- *(engine)* rule re-reads keep webhook patches; history trims repeats first
+- *(engine)* a base patch drops the diff cached against the old base
+- *(engine)* log a manual action before finishing its ledger row
+- *(engine)* shadow pages break ties by id; axl engine sends the selected scope
+- *(engine)* page shadow comparisons by first sighting
+- *(engine)* bound a manual action's handler inside its send lease
+- *(engine)* atomic rule-owner writes, project seeding, stable shadow paging, digest in the ledger
+- *(engine)* a redelivered patch keeps its read
+- *(engine)* a moved base tip makes base-dependent fields stale; a read keeps only later patches' stale marks
+- *(engine)* insert a first snapshot only when absent; project the newest after a patch
+- *(engine)* record merges after the snapshot write and keep order-only updates
+- *(engine)* keep patches safe under contention and settle only clean PRs
+- *(autonomy)* recheck a parent's subtasks just before nudging it
+- *(autonomy)* recheck live subtasks in the autonomy block's transaction
+- *(autonomy)* lift autonomy's block when a parent's children finish, and skip parents with live children
+- *(delivery)* project stack bases before descendants
+- *(delivery)* attribute carried restack pushes by base ancestry
+- *(delivery)* fetch the old parent tip by id when a restack's clone lacks it
+- *(delivery)* keep the child's upstream when its parent is rewritten again before it moves
+- *(delivery)* consume only the observed carried branch when suppressing a restack note
+- *(delivery)* suppress the carrier's second restack note through several ownerless branches
+- *(auto-merge)* the tiers summary says presets' defaults count too
+- *(auto-merge)* the docs preset keeps MDX high, since it runs code
+- *(auto-merge)* presets mark only translation data low, and Helm keeps all YAML high
+- *(auto-merge)* presets mark only docs content low, not everything under docs/
+- *(auto-merge)* match preset high-risk file names at any depth
+- *(delivery)* no second restack note for the carrier when it pushes the ownerless branch
+- *(delivery)* carry an ownerless branch to a PR that reaches an owner, push each branch as it is restacked
+- *(delivery)* fast-forward stale branches before a restack, one carrier per ownerless branch
+- *(delivery)* restack notes touch only the notified branch and pass ownerless children up
+- *(delivery)* send one restack note per child when a stacked parent is force-pushed
+
+### Other
+
+- Merge pull request #474 from ReyemTech/fix/axl-a358154c-atomic-merge-record
+- Merge pull request #471 from ReyemTech/feat/axl-755915f3-engine-api
+- Merge pull request #464 from ReyemTech/feat/axl-3df1ea0f-restack-third-party
+
 ## [0.2.7](https://github.com/ReyemTech/axle/compare/v0.2.6...v0.2.7) - 2026-12-15
 
 ### Added
