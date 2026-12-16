@@ -549,8 +549,20 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
         stored.patches.iter().partition(|p| p.received_at < from);
     let later = after.iter().fold(FieldSet::EMPTY, |s, p| s.union(p.fields));
     let mut judged = Vec::new();
-    for p in &before {
+    for (i, p) in before.iter().enumerate() {
+        // A check a later patch wrote again was superseded (pending, then finished): only the
+        // latest state is judged.
+        let superseded = p.check.as_ref().is_some_and(|c| {
+            before[i + 1..].iter().any(|q| {
+                q.check
+                    .as_ref()
+                    .is_some_and(|d| d.name == c.name && d.source == c.source)
+            })
+        });
         for f in p.fields.difference(later).iter() {
+            if superseded && f == SnapField::Checks {
+                continue;
+            }
             let confirmed = match (f, &p.check) {
                 // The one check the patch wrote, as the read found it.
                 (SnapField::Checks, Some(c)) => read
@@ -1558,6 +1570,16 @@ mod tests {
                 }
             ]
         );
+        // A pending report the same check's later one superseded is not judged.
+        let mut twice = stored.clone();
+        twice.patches.insert(
+            0,
+            AppliedPatch {
+                check: Some(check("ci", CheckState::Pending)),
+                ..twice.patches[0].clone()
+            },
+        );
+        assert_eq!(rebase(&mut read.clone(), &twice).len(), 2);
         // The forge's rollup says pending (a required check not yet reported): corrected.
         read.checks.rollup = CheckRollup::Pending;
         assert!(!rebase(&mut read, &stored)[1].confirmed);
