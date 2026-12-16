@@ -308,15 +308,18 @@ async fn claim_locked(
         });
     }
 
-    // A `requires_plan` task is claimed into `planning`; a planning task stays planning on a
-    // takeover, and a submitted plan (waiting on the human) keeps having no lease.
+    // A `requires_plan` task is claimed into `planning`, unless its plan was approved before
+    // a reopen (then it is claimed straight into `claimed`); a planning task stays planning
+    // on a takeover, and a submitted plan (waiting on the human) keeps having no lease.
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
             SET owner_session_id = ?2, owner_agent_id = ?3,
-                status = CASE WHEN status = 'open' AND requires_plan THEN 'planning'
+                status = CASE WHEN status = 'open' AND requires_plan
+                                   AND plan_state <> 'approved' THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
                               ELSE 'claimed' END,
-                plan_state = CASE WHEN status = 'open' AND requires_plan THEN 'drafting'
+                plan_state = CASE WHEN status = 'open' AND requires_plan
+                                       AND plan_state <> 'approved' THEN 'drafting'
                                   ELSE plan_state END,
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
                                         THEN NULL ELSE ?4 END,

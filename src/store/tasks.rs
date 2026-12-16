@@ -147,7 +147,8 @@ pub struct TransitionRequest {
     pub event: TaskEvent,
     /// Required plan states; `None` skips the plan guard.
     pub plan_from: Option<Vec<PlanState>>,
-    /// `None` keeps the plan state.
+    /// `None` keeps the plan state. `Some(PlanState::None)` (a reopen) keeps an approved
+    /// plan: the human approved it once, the next claim goes straight to work.
     pub plan_to: Option<PlanState>,
     /// A message written with the transition (a submitted plan, an approval).
     pub message: Option<Message>,
@@ -228,8 +229,10 @@ pub fn block_previous_payload(
 
 /// How a finished task unblocks the tasks waiting on it: a dependent whose owner session's
 /// last heartbeat is at or after `live_since` goes back to `claimed` with a fresh lease
-/// (`now` + its own TTL, else `default_ttl`); otherwise it goes back to `open` with no owner,
-/// as a release would. Either way its block detail is cleared, an `unblocked` event is
+/// (`now` + its own TTL, else `default_ttl`); so does one whose owner session ended while
+/// another session of the same agent is live, which becomes the holder (the rule
+/// `adopt_orphaned` applies). Otherwise it goes back to `open` with no owner, as a release
+/// would, keeping an approved plan. Either way its block detail is cleared, an `unblocked` event is
 /// appended and a system note posted in its thread (`unblocked_note`).
 #[derive(Debug, Clone, Copy)]
 pub struct UnblockRule {

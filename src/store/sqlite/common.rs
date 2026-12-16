@@ -1235,23 +1235,29 @@ pub(super) async fn unblock_waiting(
     let at = ts::enc(now);
     let mut out = Vec::with_capacity(waiting.len());
     for dep in waiting {
-        let live: bool = match dep.owner_session_id {
-            Some(s) => {
+        // The holder: the owner's session if it is live, else the newest live session of the
+        // same agent, one with a wake channel first (as `adopt_task` picks); none reopens it.
+        let holder: Option<String> = match (dep.owner_agent_id, dep.owner_session_id) {
+            (Some(agent), Some(s)) => {
                 sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM sessions
-                                     WHERE scope_id = ?1 AND id = ?2 AND last_heartbeat_at >= ?3)",
+                    "SELECT id FROM sessions
+                      WHERE scope_id = ?1 AND agent_id = ?2 AND last_heartbeat_at >= ?3
+                      ORDER BY id = ?4 DESC, wake_channel = 'none', last_heartbeat_at DESC, id
+                      LIMIT 1",
                 )
                 .bind(in_scope)
-                .bind(s.to_string())
+                .bind(agent.to_string())
                 .bind(ts::enc(rule.live_since))
-                .fetch_one(&mut *conn)
+                .bind(s.to_string())
+                .fetch_optional(&mut *conn)
                 .await?
             }
-            None => false,
+            _ => None,
         };
-        let row = if live {
+        let live = holder.is_some();
+        let row = if let Some(holder) = holder {
             sqlx::query(concat!(
-                "UPDATE tasks SET status = 'claimed', lease_expires_at = ?2, ",
+                "UPDATE tasks SET status = 'claimed', owner_session_id = ?5, lease_expires_at = ?2, ",
                 clear_block!(),
                 ", version = version + 1, updated_at = ?3
                  WHERE scope_id = ?1 AND id = ?4 AND status = 'blocked' RETURNING ",
@@ -1261,12 +1267,16 @@ pub(super) async fn unblock_waiting(
             .bind(ts::enc(now + dep.lease_ttl.unwrap_or(rule.default_ttl)))
             .bind(&at)
             .bind(dep.id.to_string())
+            .bind(holder)
             .fetch_optional(&mut *conn)
             .await?
         } else {
+            // An approved plan survives the reopen: the next claim goes straight to work.
             sqlx::query(concat!(
                 "UPDATE tasks SET status = 'open', owner_session_id = NULL, owner_agent_id = NULL,
-                        lease_expires_at = NULL, plan_state = 'none', ",
+                        lease_expires_at = NULL,
+                        plan_state = CASE WHEN plan_state = 'approved' THEN 'approved'
+                                          ELSE 'none' END, ",
                 clear_block!(),
                 ", version = version + 1, updated_at = ?2
                  WHERE scope_id = ?1 AND id = ?3 AND status = 'blocked' RETURNING ",
@@ -1280,6 +1290,33 @@ pub(super) async fn unblock_waiting(
         };
         let Some(row) = row else { continue };
         let task = task_from(&row)?;
+        // Moved to another live session of its agent: its deferred wakes follow it, as
+        // `adopt_orphaned` moves them (one the holder already has for it is kept).
+        if let (Some(from), Some(to)) = (dep.owner_session_id, task.owner_session_id)
+            && from != to
+        {
+            sqlx::query(
+                "UPDATE pending_wakes SET session_id = ?3
+                  WHERE scope_id = ?1 AND session_id = ?2 AND task_id = ?4
+                    AND NOT EXISTS (SELECT 1 FROM pending_wakes o
+                                     WHERE o.scope_id = ?1 AND o.session_id = ?3
+                                       AND o.task_id = ?4)",
+            )
+            .bind(in_scope)
+            .bind(from.to_string())
+            .bind(to.to_string())
+            .bind(task.id.to_string())
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "DELETE FROM pending_wakes WHERE scope_id = ?1 AND session_id = ?2 AND task_id = ?3",
+            )
+            .bind(in_scope)
+            .bind(from.to_string())
+            .bind(task.id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
         // `task` came back with its block cleared: the wait's `until` is on `dep`.
         let (event, note) = unblocked_records(&dep, done, reached, detail, !live, actor, now);
         record_event(conn, in_scope, &task, &event, token).await?;
@@ -1706,7 +1743,8 @@ pub(super) async fn transition_in(
     let updated = sqlx::query(concat!(
         "UPDATE tasks
             SET status = COALESCE(?2, status),
-                plan_state = COALESCE(?3, plan_state),
+                plan_state = CASE WHEN ?3 = 'none' AND plan_state = 'approved' THEN plan_state
+                                  ELSE COALESCE(?3, plan_state) END,
                 sanctioned = COALESCE(?4, sanctioned),
                 lease_expires_at = CASE WHEN ?5 THEN lease_expires_at ELSE ?6 END,
                 owner_session_id = CASE WHEN ?7 THEN NULL ELSE owner_session_id END,
