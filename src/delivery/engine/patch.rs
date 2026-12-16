@@ -1463,6 +1463,7 @@ mod tests {
         let mut s = snap();
         s.change.commits = vec![crate::delivery::engine::model::Commit {
             sha: "old".into(),
+            message: String::new(),
             authors: vec![],
         }];
         let f = check_fact("old", Some(check("ci", CheckState::Failing)));

@@ -1769,7 +1769,30 @@ impl RulePass {
             .map(|r| r.stage)
             .max()
             .max(f.task.delivery_stage);
-        let delivery = DeliveryContext::of(&f.delivery);
+        let mut delivery = DeliveryContext::of(&f.delivery);
+        let label_policy = settings.pr_labels();
+        delivery.label_names = label_policy["names"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_string())))
+            .collect();
+        delivery.risk_tier = super::risk_tiers::classify(
+            &settings.auto_merge_tiers(),
+            &snap.change.files,
+            snap.change.files_complete,
+        )
+        .tier
+        .as_str()
+        .to_string();
+        delivery.harness = match f.task.owner_agent_id {
+            Some(agent) => self
+                .store
+                .get_agent(agent)
+                .await?
+                .map(|agent| agent.harness),
+            None => None,
+        };
         let terminal = snap.change.state != CrState::Open;
         let mut marks = if terminal && snap.change.state == CrState::Merged {
             self.store.engine_marks(&key).await?

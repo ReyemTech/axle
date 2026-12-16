@@ -132,6 +132,7 @@ fn restacked(head: &str) -> PrSnapshot {
     let mut s = snap(head);
     s.change.commits = vec![axle::delivery::engine::model::Commit {
         sha: PARENT_TIP.into(),
+        message: String::new(),
         authors: vec![],
     }];
     s

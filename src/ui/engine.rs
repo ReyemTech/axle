@@ -18,23 +18,15 @@ use crate::delivery::engine::budget;
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::domain::DeliveryStage;
 use crate::http::AppState;
-use crate::service::engine_api::{self, EngineApiError};
+use crate::service::engine_api;
 use crate::service::engine_health::{
     EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow,
 };
 use crate::service::settings;
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction, PrKey,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, ENGINE_LIST_MAX, EngineAction,
+    EngineActionFilter, PrKey,
 };
-
-/// The page's error for a service error: the same messages the page always gave.
-fn ui_error(e: EngineApiError) -> UiError {
-    match e {
-        EngineApiError::BadRequest(why) => UiError::BadRequest(why),
-        EngineApiError::Store(e) => e.into(),
-        other => UiError::Invalid(other.to_string()),
-    }
-}
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
@@ -184,6 +176,7 @@ struct EnginePage {
     owners: Vec<OwnerRow>,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
+    label_permission_notice: bool,
 }
 
 impl EnginePage {
@@ -270,12 +263,23 @@ async fn page(
     let shell = Shell::load(state, &session, Nav::Engine).await?;
     // The rule owners sit on the Health tab, under its panel: the other tabs start with
     // their own content.
-    let (owners, overrides, stage_rules) = if health.is_some() {
+    let (owners, overrides, stage_rules, label_permission_notice) = if health.is_some() {
         let (owners, overrides) = owners(state, &defaults).await?;
         let rules = stage_rules(state, &shell, stage_project.as_deref()).await?;
-        (owners, overrides, rules)
+        let label_permission_notice = !state
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("pr_labels".into()),
+                outcome: Some(ActionOutcome::Failed),
+                limit: 1,
+                ..EngineActionFilter::default()
+            })
+            .await?
+            .iter()
+            .all(|action| action.error_class.as_deref() != Some("missing_issues_write"));
+        (owners, overrides, rules, label_permission_notice)
     } else {
-        (Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), None, false)
     };
     html(&EnginePage {
         shell,
@@ -299,6 +303,7 @@ async fn page(
         owners,
         overrides,
         stage_rules,
+        label_permission_notice,
     })
 }
 
@@ -438,28 +443,59 @@ async fn owners(
 }
 
 async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<ActivityView> {
-    let page = state
-        .engine_api()
-        .activity(&engine_api::ActivityQuery {
-            repo: q.repo.clone(),
-            pr: q.pr.clone(),
-            rule: q.rule.clone(),
-            outcome: q.outcome.clone(),
-            credential: q.credential.clone(),
-            source: q.source.clone(),
-            include_terminal_skips: q.include_terminal_skips,
-            limit: Some(ENGINE_ACTIONS_LIMIT),
-            ..engine_api::ActivityQuery::default()
-        })
-        .await
-        .map_err(ui_error)?;
-    let rows = page.rows;
-    let (number, rule, outcome, source) = (
-        page.filter.number,
-        page.filter.rule,
-        page.filter.outcome,
-        page.filter.source,
-    );
+    let number = match given(&q.pr) {
+        Some(pr) => Some(
+            pr.trim_start_matches('#')
+                .parse::<i64>()
+                .map_err(|_| UiError::BadRequest("PR must be a number."))?,
+        ),
+        None => None,
+    };
+    let outcome = match given(&q.outcome) {
+        Some(o) => Some(o.parse::<ActionOutcome>().map_err(|_| {
+            UiError::BadRequest("Outcome must be pending, done, failed or skipped.")
+        })?),
+        None => None,
+    };
+    let source = given(&q.source);
+    if source
+        .as_deref()
+        .is_some_and(|w| !engine_api::source_words().contains(&w))
+    {
+        return Err(UiError::BadRequest("Unknown source."));
+    }
+    let rule = given(&q.rule);
+    if rule
+        .as_deref()
+        .is_some_and(|r| state.engine_rules.get(r).is_none())
+    {
+        return Err(UiError::BadRequest("Unknown rule."));
+    }
+    let filter = EngineActionFilter {
+        repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
+        number,
+        rule: rule.clone(),
+        outcome,
+        credential: given(&q.credential),
+        source: source.clone(),
+        include_terminal_skips: q.include_terminal_skips,
+        limit: ENGINE_LIST_MAX,
+        ..EngineActionFilter::default()
+    };
+    let mut rows = state.store.list_engine_actions(&filter).await?;
+    let mut capped = rows.len() as u32 >= ENGINE_LIST_MAX;
+    rows.retain(|row| {
+        !(row.rule == "pr_labels"
+            && ((row.outcome == ActionOutcome::Skipped
+                && row.reason == "Axle labels already match the desired set")
+                || (row.decision == DecisionKind::Skip
+                    && row.outcome == ActionOutcome::Skipped
+                    && row.reason == "the desired Axle labels are unchanged")))
+    });
+    if rows.len() as u32 > ENGINE_ACTIONS_LIMIT {
+        capped = true;
+        rows.truncate(ENGINE_ACTIONS_LIMIT as usize);
+    }
     let repos = super::options::repo_choices(&given(&q.repo).unwrap_or_default());
     let labels: Vec<&str> = rows
         .iter()
@@ -469,7 +505,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
     Ok(ActivityView {
         names,
         repos,
-        capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
+        capped,
         filters: ActivityFilters {
             repo: given(&q.repo).unwrap_or_default(),
             pr: number.map(|n| n.to_string()).unwrap_or_default(),

@@ -292,6 +292,7 @@ pub(crate) fn to_snapshot(
             .items()
             .map(|n| Commit {
                 sha: n.commit.oid.clone(),
+                message: n.commit.message_headline.clone(),
                 authors: n
                     .commit
                     .authors
@@ -607,6 +608,19 @@ mod tests {
             (plain.change.opened_at, plain.change.ready_at),
             (None, None)
         );
+    }
+
+    #[test]
+    fn commit_message_headlines_are_kept_for_label_classification() {
+        let s = snap(&pr(json!({
+            "commits": {"totalCount": 1, "nodes": [{"commit": {
+                "oid": "aaa", "messageHeadline": "fix(auth): refresh token",
+                "authors": {"nodes": [{"user": {"login": "octo"}}]}
+            }}]}
+        })));
+        assert_eq!(s.change.commits[0].message, "fix(auth): refresh token");
+        assert_eq!(s.change.commits[0].authors, ["octo"]);
+        assert!(super::super::query::ONE_PR_QUERY.contains("messageHeadline"));
     }
 
     #[test]

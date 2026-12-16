@@ -826,6 +826,10 @@ pub struct DeliveryContext {
     pub tag_pattern: Option<String>,
     pub deploy_source: DeploySource,
     pub required_environment: String,
+    /// Project's PR-label setting, carried here so built-in rules remain pure.
+    pub label_names: std::collections::BTreeMap<String, String>,
+    pub risk_tier: String,
+    pub harness: Option<String>,
 }
 
 impl DeliveryContext {
@@ -836,6 +840,9 @@ impl DeliveryContext {
             tag_pattern: d.tag_pattern.clone(),
             deploy_source: d.deploy_source,
             required_environment: d.required_environment.clone(),
+            label_names: std::collections::BTreeMap::new(),
+            risk_tier: "high".to_string(),
+            harness: None,
         }
     }
 
@@ -852,6 +859,9 @@ impl Default for DeliveryContext {
             tag_pattern: None,
             deploy_source: DeploySource::None,
             required_environment: String::new(),
+            label_names: std::collections::BTreeMap::new(),
+            risk_tier: "high".to_string(),
+            harness: None,
         }
     }
 }
@@ -1677,6 +1687,7 @@ pub(crate) mod tests {
             SnapField::Commits => {
                 a.change.commits.push(Commit {
                     sha: "c9".into(),
+                    message: String::new(),
                     authors: vec!["rev".into()],
                 });
                 b.change.commits_complete = !s.change.commits_complete;

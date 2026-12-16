@@ -1366,6 +1366,7 @@ mod tests {
         let mut upper = member(&c, 9);
         upper.change.commits.push(Commit {
             sha: member(&c, 8).change.head_sha,
+            message: String::new(),
             authors: vec![],
         });
         let a = acted(decide_with(&upper, &c, true));
@@ -1736,6 +1737,7 @@ mod tests {
     fn commit(sha: &str) -> Commit {
         Commit {
             sha: sha.into(),
+            message: String::new(),
             authors: vec![],
         }
     }
@@ -1905,6 +1907,7 @@ mod tests {
         let mut upper = member(&c, 9);
         upper.change.commits.push(Commit {
             sha: member(&c, 8).change.head_sha,
+            message: String::new(),
             authors: vec![],
         });
         let d = decide_with(&upper, &c, true);

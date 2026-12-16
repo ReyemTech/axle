@@ -23,6 +23,7 @@ struct Row<'a> {
     mode: ActionMode,
     outcome: ActionOutcome,
     credential: Option<&'a str>,
+    error_class: Option<&'a str>,
     task: Option<uuid::Uuid>,
     at: time::OffsetDateTime,
 }
@@ -39,6 +40,7 @@ impl<'a> Row<'a> {
             mode: ActionMode::Shadow,
             outcome: ActionOutcome::Skipped,
             credential: None,
+            error_class: None,
             task: None,
             at: datetime!(2026-11-27 09:00 UTC),
         }
@@ -61,7 +63,7 @@ async fn seed(app: &App, r: Row<'_>) {
             reason: r.reason,
             mode: r.mode,
             outcome: r.outcome,
-            error_class: None,
+            error_class: r.error_class,
             credential: r.credential,
             detail: &detail,
             now: r.at,
@@ -99,6 +101,97 @@ async fn seed_dequeue(app: &App, number: i64, reason: Option<&str>, at: time::Of
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn engine_health_explains_missing_label_write_permission() {
+    let app = app().await;
+    let cookie = app.login().await;
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Action,
+            kind: Some("axle.pr_labels"),
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Failed,
+            error_class: Some("missing_issues_write"),
+            ..Row::skip("acme/web", 8, "pr_labels", "label update refused")
+        },
+    )
+    .await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = page.text();
+    assert!(text.contains("Pull-request labels need GitHub permission"));
+    assert!(text.contains("Issues: write"));
+    assert!(text.contains(
+        "approve the updated installation permissions; the engine will retry on a new push"
+    ));
+}
+
+#[tokio::test]
+async fn engine_activity_hides_no_op_label_checks_but_shows_label_changes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let base = datetime!(2026-11-27 09:00 UTC);
+    for offset in 0..200 {
+        seed(
+            &app,
+            Row {
+                decision: DecisionKind::Action,
+                kind: Some("custom"),
+                outcome: ActionOutcome::Skipped,
+                at: base + time::Duration::seconds(offset + 1),
+                ..Row::skip(
+                    "acme/web",
+                    100 + offset,
+                    "pr_labels",
+                    "Axle labels already match the desired set",
+                )
+            },
+        )
+        .await;
+    }
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Skip,
+            outcome: ActionOutcome::Skipped,
+            at: base + time::Duration::seconds(201),
+            ..Row::skip(
+                "acme/web",
+                400,
+                "pr_labels",
+                "the desired Axle labels are unchanged",
+            )
+        },
+    )
+    .await;
+    seed(
+        &app,
+        Row {
+            decision: DecisionKind::Action,
+            kind: Some("custom"),
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Done,
+            at: base,
+            ..Row::skip("acme/web", 9, "pr_labels", "Axle labels changed")
+        },
+    )
+    .await;
+
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let rows = select_texts(&page, ".engine-table tbody tr");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("acme/web#9"), "{rows:?}");
+    assert!(rows[0].contains("Axle labels changed"), "{rows:?}");
+    assert!(!page.text().contains("already match the desired set"));
+    assert!(
+        !page
+            .text()
+            .contains("the desired Axle labels are unchanged")
+    );
 }
 
 #[tokio::test]
@@ -1044,11 +1137,18 @@ async fn engine_page_lists_rule_owners() {
         axle::delivery::engine::owners::BUILTIN_RULES.len(),
         "{owners:?}"
     );
-    // Every built-in rule runs on the engine, in words.
-    assert!(
+    // Label management defaults to shadow; the other built-in rules act on the engine.
+    assert_eq!(
+        owners.iter().filter(|o| o.contains("Engine acts")).count(),
+        axle::delivery::engine::owners::BUILTIN_RULES.len() - 1,
+        "{owners:?}"
+    );
+    assert_eq!(
         owners
             .iter()
-            .all(|o| o.contains("engine") && o.contains("Engine acts")),
+            .filter(|o| o.contains("Engine records only"))
+            .count(),
+        1,
         "{owners:?}"
     );
     // A project with its own value is listed with it.

@@ -159,7 +159,7 @@ fn repo<'a>(s: &'a GithubStatus, name: &str) -> &'a axle::service::forge_status:
 }
 
 const FULL_APP: &str = r#"{"metadata":"read","contents":"write","pull_requests":"write",
-    "checks":"read","statuses":"write","deployments":"read"}"#;
+    "checks":"read","statuses":"write","deployments":"read","issues":"write"}"#;
 
 #[tokio::test]
 async fn status_names_read_and_write_per_repo() {
@@ -211,7 +211,13 @@ async fn status_app_missing_from_installation_grants() {
     f.rate_limit("Bearer ghs_7", 4999);
     let s = f.status().await;
     let web = repo(&s, "acme/web");
-    assert_eq!(web.write.missing, Some(vec!["Contents: write".to_string()]));
+    assert_eq!(
+        web.write.missing,
+        Some(vec![
+            "Contents: write".to_string(),
+            "Issues: write".to_string()
+        ])
+    );
     assert_eq!(
         web.read.missing,
         Some(vec![

@@ -9,7 +9,7 @@
 use crate::settings::Effective;
 
 /// The built-in rules.
-pub const BUILTIN_RULES: [&str; 13] = [
+pub const BUILTIN_RULES: [&str; 14] = [
     "ci_note",
     "findings_note",
     "review_round",
@@ -23,6 +23,7 @@ pub const BUILTIN_RULES: [&str; 13] = [
     "auto_merge",
     "stack_register",
     "stack_order",
+    "pr_labels",
 ];
 
 /// Whether `rule` is built in.
@@ -63,6 +64,13 @@ pub fn configured(e: &Effective, rule: &str) -> Option<String> {
 
 /// Who acts for `rule` under the settings `e` (see the module comment).
 pub fn owner(e: &Effective, rule: &str) -> Owner {
+    if rule == "pr_labels" {
+        return if e.pr_labels_live() {
+            Owner::Engine
+        } else {
+            Owner::Shadow
+        };
+    }
     if builtin(rule) || configured(e, rule).as_deref() == Some("engine") {
         Owner::Engine
     } else {
@@ -72,6 +80,13 @@ pub fn owner(e: &Effective, rule: &str) -> Owner {
 
 /// Why `rule` has the owner it has, in words, for the UI.
 pub fn why(e: &Effective, rule: &str) -> String {
+    if rule == "pr_labels" {
+        return if e.pr_labels_live() {
+            "project pull-request label mode is live".to_string()
+        } else {
+            "project pull-request label mode is shadow".to_string()
+        };
+    }
     match (builtin(rule), configured(e, rule)) {
         (true, None) => "built-in rule".to_string(),
         (true, Some(w)) => format!("built-in rule; the setting `{w}` is ignored"),
@@ -106,8 +121,14 @@ mod tests {
     fn builtins_run_on_the_engine_and_custom_rules_in_shadow() {
         let e = Effective::defaults();
         for rule in BUILTIN_RULES {
-            assert_eq!(owner(&e, rule), Owner::Engine, "{rule}");
+            let expected = if rule == "pr_labels" {
+                Owner::Shadow
+            } else {
+                Owner::Engine
+            };
+            assert_eq!(owner(&e, rule), expected, "{rule}");
         }
+        assert!(why(&e, "pr_labels").contains("shadow"));
         assert_eq!(owner(&e, "acme.ping"), Owner::Shadow);
         let e = settings(json!({"ci_note": "poller", "acme.ping": "engine"}));
         assert_eq!(owner(&e, "ci_note"), Owner::Engine);
@@ -116,5 +137,14 @@ mod tests {
         let e = settings(json!({"acme.ping": "poller"}));
         assert_eq!(owner(&e, "acme.ping"), Owner::Shadow);
         assert!(why(&e, "acme.ping").contains("reads as shadow"));
+        let live = [StoredSetting {
+            key: "delivery.pr_labels".into(),
+            value: json!({"mode": "live", "names": {}}),
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_by: "test".into(),
+        }];
+        let e = Effective::resolve(&[], Some(&live));
+        assert_eq!(owner(&e, "pr_labels"), Owner::Engine);
+        assert!(why(&e, "pr_labels").contains("live"));
     }
 }
