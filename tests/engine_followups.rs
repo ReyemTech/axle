@@ -201,7 +201,16 @@ impl Fx {
     async fn push(&self, head: &str, unpushed: bool) {
         let got = self
             .tasks
-            .record_push(&self.owner, "/w/x", "feat/x", head, unpushed, false, None)
+            .record_push(
+                &self.owner,
+                "/w/x",
+                "feat/x",
+                head,
+                unpushed,
+                false,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(got, vec![self.task]);
