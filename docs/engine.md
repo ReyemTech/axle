@@ -237,7 +237,9 @@ Check, review and merge-group deliveries patch the one item they name, on an ope
   checks stale. A `check_suite` names no single check: it only marks the checks stale.
   `status` names no PR: it patches the open PRs whose stored head is that commit.
 - **`pull_request_review`:** the review is added or updated by its id (a dismissed review
-  stays dismissed), and the review threads are marked stale.
+  stays dismissed), and the review threads are marked stale. A new review also leaves the
+  reviews stale (its comment count, which a reviewer's round reads, is not in the payload),
+  and reviews already stale stay so.
 - **`merge_group`:** the PR the group's branch names gets its entry state: awaiting checks
   when the group forms, waiting again when it is invalidated, out of the queue when it is
   dequeued (the removal stays unknown, so `dequeue_note` waits for the read that supplies

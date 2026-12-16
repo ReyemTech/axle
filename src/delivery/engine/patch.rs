@@ -347,21 +347,28 @@ fn apply_check(s: &mut PrSnapshot, f: &CheckFact) -> Result<(FieldSet, FieldSet)
 
 /// A review fact is upserted by the review's node id (a dismissed review stays dismissed),
 /// and marks the threads stale: a review's comments open threads the payload does not
-/// carry. A review keeps its comment count.
+/// carry, and an edit that keeps the verdict may change them too. The reviews stay stale
+/// when they were (one review does not refresh the rest), and a new review leaves them
+/// stale: its comment count, which a reviewer's round reads, is not in the payload.
 fn apply_review(s: &mut PrSnapshot, f: &ReviewFact) -> Result<(FieldSet, FieldSet), &'static str> {
     let reviews = FieldSet::of(&[SnapField::Reviews]);
     let threads = FieldSet::of(&[SnapField::Threads]);
+    let kept = if s.stale.contains(SnapField::Reviews) {
+        threads.union(reviews)
+    } else {
+        threads
+    };
     match s
         .reviews
         .items
         .iter_mut()
         .find(|r| r.id.as_deref() == Some(f.id.as_str()))
     {
-        Some(r) if r.verdict == f.verdict => Err("already in the snapshot"),
+        Some(r) if r.verdict == f.verdict => Ok((FieldSet::EMPTY, threads)),
         Some(r) if r.verdict == Verdict::Dismissed => Err("a dismissed review stays dismissed"),
         Some(r) => {
             r.verdict = f.verdict;
-            Ok((reviews, threads))
+            Ok((reviews, kept))
         }
         None => {
             s.reviews.items.push(Review {
@@ -373,7 +380,7 @@ fn apply_review(s: &mut PrSnapshot, f: &ReviewFact) -> Result<(FieldSet, FieldSe
                 submitted_at: f.submitted_at,
                 comments: None,
             });
-            Ok((reviews, threads))
+            Ok((reviews, kept.union(reviews)))
         }
     }
 }
@@ -1388,13 +1395,35 @@ mod tests {
             panic!()
         };
         assert_eq!(written, FieldSet::of(&[SnapField::Reviews]));
-        assert_eq!(staled, FieldSet::of(&[SnapField::Threads]));
+        // Its comment count is not in the payload: the reviews wait for a read too.
+        assert_eq!(
+            staled,
+            FieldSet::of(&[SnapField::Reviews, SnapField::Threads])
+        );
         assert_eq!(s.reviews.items.len(), 1);
+        // An edit with the same verdict may change the threads.
         assert_eq!(
             go_fact(&mut s, &review("R1", Verdict::Approved)),
-            PatchOutcome::Ignored("already in the snapshot")
+            PatchOutcome::Applied {
+                written: FieldSet::EMPTY,
+                staled: FieldSet::of(&[SnapField::Threads])
+            }
         );
-        go_fact(&mut s, &review("R1", Verdict::Dismissed));
+        // A dismissal of a known review: the reviews stay stale while they were.
+        assert!(matches!(
+            go_fact(&mut s, &review("R1", Verdict::Dismissed)),
+            PatchOutcome::Applied { staled, .. } if staled.contains(SnapField::Reviews)
+        ));
+        let mut fresh = s.clone();
+        fresh.stale = FieldSet::EMPTY;
+        fresh.reviews.items[0].verdict = Verdict::Approved;
+        assert_eq!(
+            go_fact(&mut fresh, &review("R1", Verdict::Dismissed)),
+            PatchOutcome::Applied {
+                written: FieldSet::of(&[SnapField::Reviews]),
+                staled: FieldSet::of(&[SnapField::Threads])
+            }
+        );
         assert_eq!(s.reviews.items.len(), 1);
         assert_eq!(s.reviews.items[0].verdict, Verdict::Dismissed);
         // A late `submitted` never revives a dismissed review.
