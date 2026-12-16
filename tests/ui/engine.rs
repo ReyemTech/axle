@@ -1137,11 +1137,18 @@ async fn engine_page_lists_rule_owners() {
         axle::delivery::engine::owners::BUILTIN_RULES.len(),
         "{owners:?}"
     );
-    // Every built-in rule runs on the engine, in words.
-    assert!(
+    // Label management defaults to shadow; the other built-in rules act on the engine.
+    assert_eq!(
+        owners.iter().filter(|o| o.contains("Engine acts")).count(),
+        axle::delivery::engine::owners::BUILTIN_RULES.len() - 1,
+        "{owners:?}"
+    );
+    assert_eq!(
         owners
             .iter()
-            .all(|o| o.contains("engine") && o.contains("Engine acts")),
+            .filter(|o| o.contains("Engine records only"))
+            .count(),
+        1,
         "{owners:?}"
     );
     // A project with its own value is listed with it.

@@ -211,7 +211,13 @@ async fn status_app_missing_from_installation_grants() {
     f.rate_limit("Bearer ghs_7", 4999);
     let s = f.status().await;
     let web = repo(&s, "acme/web");
-    assert_eq!(web.write.missing, Some(vec!["Contents: write".to_string()]));
+    assert_eq!(
+        web.write.missing,
+        Some(vec![
+            "Contents: write".to_string(),
+            "Issues: write".to_string()
+        ])
+    );
     assert_eq!(
         web.read.missing,
         Some(vec![
