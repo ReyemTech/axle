@@ -401,3 +401,139 @@ async fn delivery_health_push_to_deploy() {
     assert!(section.find("push-to-deploy") < section.find("Cycle time by stage"));
     assert!(section.contains("First push to deployed</th>"));
 }
+
+#[tokio::test]
+async fn process_metrics_sections_folds_and_top_ten() {
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&alice, "Observed", None).await;
+    // PR n gets n review rounds (one head each) and check-n fails n times: 12 of each.
+    let mut id = 0;
+    let mut insert = |kind: &'static str, pr: u32, names: Option<String>| {
+        id += 1;
+        let pool = app.pool.clone();
+        let task = task.id.to_string();
+        async move {
+            sqlx::query(
+                "INSERT INTO process_observations (id, scope_id, task_id, repo, pr_number,
+                     head_sha, observed_at, kind, ci_state, item_count, check_names)
+                 SELECT ?1, scope_id, id, 'acme/platform-infra', ?2, ?1, created_at, ?3,
+                        CASE WHEN ?3 = 'ci' THEN 'failing' END, 1, ?4
+                   FROM tasks WHERE id = ?5",
+            )
+            .bind(format!("obs-{id}"))
+            .bind(pr)
+            .bind(kind)
+            .bind(names)
+            .bind(task)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    for n in 1..=12u32 {
+        for _ in 0..n {
+            insert("review", n, None).await;
+            insert("ci", n, Some(format!("[\"check-{n:02}\"]"))).await;
+        }
+    }
+    app.clock.advance(time::Duration::minutes(1));
+    let cookie = app.login().await;
+    let project = alice.project.as_ref().unwrap().id.to_string();
+    let page = |query: String| {
+        let (app, cookie) = (&app, &cookie);
+        async move {
+            let ui = app.get(&format!("/ui/metrics?{query}"), Some(cookie)).await;
+            assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+            ui.html()
+        }
+    };
+    let rows = |html: &scraper::Html, section: &str| {
+        let s = Selector::parse(&format!("section[aria-labelledby={section}] tbody tr")).unwrap();
+        html.select(&s).count()
+    };
+    let link = |html: &scraper::Html, show: &str| {
+        let s = Selector::parse(&format!("[data-show={show}] a")).unwrap();
+        let a = html.select(&s).next().expect("show link");
+        (
+            a.text().collect::<String>(),
+            a.value().attr("href").unwrap().to_string(),
+        )
+    };
+
+    let html = page(format!("project={project}&days=7")).await;
+    assert_eq!(rows(&html, "metrics-reviews"), 10);
+    assert_eq!(rows(&html, "metrics-ci"), 10);
+    let top = Selector::parse("section[aria-labelledby=metrics-reviews] tbody tr th").unwrap();
+    assert!(
+        html.select(&top)
+            .next()
+            .unwrap()
+            .text()
+            .any(|t| t.contains("#12"))
+    );
+    let (text, href) = link(&html, "rounds");
+    assert_eq!(text, "Show all 12");
+    assert_eq!(
+        href,
+        format!("/ui/metrics?project={project}&days=7&rounds=all#metrics-reviews")
+    );
+    let (text, href) = link(&html, "checks");
+    assert_eq!(text, "Show all 12");
+    assert_eq!(
+        href,
+        format!("/ui/metrics?project={project}&days=7&checks=all#metrics-ci")
+    );
+    // Delivery health is in sub-blocks; every weekly table is folded away.
+    let h3 =
+        Selector::parse("section[aria-labelledby=metrics-delivery] .metric-block > h3").unwrap();
+    let headings: Vec<String> = html.select(&h3).map(|h| h.text().collect()).collect();
+    assert_eq!(
+        headings,
+        [
+            "Follow-ups",
+            "Time waiting for you",
+            "First push to deployed"
+        ]
+    );
+    let folded = Selector::parse("details.metric-weeks:not([open]) table").unwrap();
+    let classes: Vec<&str> = html
+        .select(&folded)
+        .filter_map(|t| t.value().attr("class"))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            "usage-table followup-weeks",
+            "usage-table owner-wait-weeks",
+            "usage-table push-to-deploy-weeks"
+        ]
+    );
+    let summary = Selector::parse("details.metric-weeks > summary").unwrap();
+    assert!(
+        html.select(&summary)
+            .all(|s| s.text().collect::<String>() == "Weekly numbers")
+    );
+
+    let html = page(format!("project={project}&days=7&rounds=all")).await;
+    assert_eq!(rows(&html, "metrics-reviews"), 12);
+    assert_eq!(rows(&html, "metrics-ci"), 10);
+    let (text, href) = link(&html, "rounds");
+    assert_eq!(text, "Show top 10");
+    assert_eq!(
+        href,
+        format!("/ui/metrics?project={project}&days=7#metrics-reviews")
+    );
+    let (_, href) = link(&html, "checks");
+    assert_eq!(
+        href,
+        format!("/ui/metrics?project={project}&days=7&rounds=all&checks=all#metrics-ci")
+    );
+
+    let html = page("days=30&checks=all".into()).await;
+    assert_eq!(rows(&html, "metrics-reviews"), 10);
+    assert_eq!(rows(&html, "metrics-ci"), 12);
+    let (text, href) = link(&html, "checks");
+    assert_eq!(text, "Show top 10");
+    assert_eq!(href, "/ui/metrics?days=30#metrics-ci");
+}

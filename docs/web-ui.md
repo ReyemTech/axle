@@ -389,10 +389,14 @@ its parts, the previous period and a 12-week strip, then **Time waiting for
 you**: the p50, p90 and sample count of waits for your merge (Ready to merge),
 your plan approval and your answer to a block, against the previous period and
 over 12 weeks, and **First push to deployed**: the p50, p90 and sample count of
-the time from a task's first push to its deployment, the same way. Below it, it
-shows completed cycle times, in-progress ages, review rounds by pull request
-(with their 95th percentile), failing checks, observed same-head CI recovery
-and current stalled work. Select a project or all projects and a 7-, 30- or
+the time from a task's first push to its deployment, the same way. Each of the
+three is its own block; its 12-week tables are folded under **Weekly numbers**.
+Below it, it shows completed cycle times, in-progress ages, review rounds by pull
+request (with their 95th percentile), failing checks, observed same-head CI
+recovery and current stalled work. Review rounds and failing checks show the 10
+with the most rounds or failures; **Show all N** (`?rounds=all`, `?checks=all`)
+lists every one, and **Show top 10** goes back, both keeping the project and
+period. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
 
