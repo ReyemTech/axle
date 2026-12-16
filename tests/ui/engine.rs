@@ -124,11 +124,9 @@ async fn engine_health_explains_missing_label_write_permission() {
     let text = page.text();
     assert!(text.contains("Pull-request labels need GitHub permission"));
     assert!(text.contains("Issues: write"));
-    assert!(
-        text.contains(
-            "approve the updated installation permissions, then push a new commit to retry"
-        )
-    );
+    assert!(text.contains(
+        "approve the updated installation permissions; the engine will retry on a new push"
+    ));
 }
 
 #[tokio::test]

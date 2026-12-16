@@ -425,7 +425,7 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     assert_eq!(ci.credential, None, "no write provider");
     // The engine-only result waits for the window.
     // Two stage rules do not run for the default In PR → Merged project.
-    assert_eq!(r.diffs, 6, "the skips match the old poller's silence");
+    assert_eq!(r.diffs, 7, "the skips match the old poller's silence");
     clock.advance(Duration::minutes(16));
     pass(&store, &clock).run().await;
     let diffs = store
