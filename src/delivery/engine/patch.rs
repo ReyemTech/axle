@@ -614,7 +614,9 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             };
             // A check is judged only at its head (a review stands across heads).
             let other_head = f == SnapField::Checks && !at_head(p, &read.change.head_sha);
-            if waits || (per_item && other_head) {
+            // A fold merged other items' patches into this one: whose item it judges is lost.
+            let folded = p.folded && matches!(f, SnapField::Checks | SnapField::Reviews);
+            if waits || folded || (per_item && other_head) {
                 continue;
             }
             let confirmed = match (f, &p.check, &p.review) {

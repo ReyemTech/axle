@@ -716,6 +716,9 @@ async fn checks_folded_out_of_the_history_stay_stale_and_the_rollup_is_not_judge
         (rollup.patched, rollup.confirmed, rollup.corrected),
         (25, 0, 0)
     );
+    // The folded entry's checks are not judged (whose they are is lost); the other 19 are.
+    let checks = drift.iter().find(|d| d.field == "checks").unwrap();
+    assert_eq!(checks.confirmed + checks.corrected, 19);
     let s = stored(&f).await;
     assert!(s.stale.is_empty() && s.patches.is_empty());
 }
