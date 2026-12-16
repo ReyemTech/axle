@@ -78,6 +78,7 @@ fn task_in(project: ProjectId, title: &str, at: OffsetDateTime) -> Task {
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        rank: None,
         priority: axle::domain::Priority::Normal,
         delivery_stage: None,
         block: None,
@@ -1097,3 +1098,143 @@ store_matrix!(
         assert!(store.autonomy_unblocks(&[]).await.unwrap().is_empty());
     }
 );
+
+// Manual rank (`Task::rank`): set and clear on open work only, and a ranked task comes before
+// an unranked one within its priority, lowest rank first, compared byte by byte.
+store_matrix!(
+    task_rank_set_and_clear,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let project = a.project.as_ref().unwrap().id;
+        let mut ranked = task_in(project, "ranked on insert", T0);
+        ranked.rank = Some("k".into());
+        insert(&store, &ranked).await;
+        let read = |id| {
+            let store = store.clone();
+            async move { store.get_task(id).await.unwrap().unwrap().rank }
+        };
+        assert_eq!(read(ranked.id).await.as_deref(), Some("k"));
+
+        let open = task_in(project, "open", T0);
+        insert(&store, &open).await;
+        assert!(
+            store
+                .set_task_ranks(&[(open.id, Some("V".into()))], &[], None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(open.id).await.as_deref(), Some("V"));
+        let version = store.get_task(open.id).await.unwrap().unwrap().version;
+        assert!(
+            store
+                .set_task_ranks(&[(open.id, None)], &[], None)
+                .await
+                .unwrap()
+        );
+        let cleared = store.get_task(open.id).await.unwrap().unwrap();
+        assert_eq!(cleared.rank, None);
+        // An ordering preference, not task state.
+        assert_eq!(cleared.version, version);
+
+        let mut done = task_in(project, "done", T0);
+        done.status = TaskStatus::Done;
+        done.done_at = Some(T0);
+        insert(&store, &done).await;
+        assert!(
+            !store
+                .set_task_ranks(&[(done.id, Some("V".into()))], &[], None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(done.id).await, None);
+        assert!(
+            !store
+                .set_task_ranks(&[(TaskId::new(), Some("V".into()))], &[], None)
+                .await
+                .unwrap()
+        );
+
+        // The guard: a task whose rank changed, or that is not open, writes nothing.
+        let other = task_in(project, "other", T0);
+        insert(&store, &other).await;
+        let w = |r: &str| vec![(other.id, Some(r.to_string()))];
+        assert!(
+            !store
+                .set_task_ranks(&w("m"), &[(ranked.id, Some("j".into()))], None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_task_ranks(
+                    &[(open.id, Some("p".into())), (done.id, Some("q".into()))],
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(other.id).await, None);
+        assert_eq!(read(open.id).await, None, "all or nothing");
+        assert!(
+            !store
+                .set_task_ranks(
+                    &w("m"),
+                    &[(ranked.id, Some("k".into())), (other.id, None)],
+                    Some(axle::domain::Priority::High),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read(other.id).await,
+            None,
+            "the priority is part of the guard"
+        );
+        assert!(
+            store
+                .set_task_ranks(
+                    &w("m"),
+                    &[(ranked.id, Some("k".into())), (other.id, None)],
+                    Some(axle::domain::Priority::Normal),
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(read(other.id).await.as_deref(), Some("m"));
+    }
+);
+
+store_matrix!(rank_orders_open_work_within_priority, |store: Arc<
+    dyn Store,
+>| async move {
+    let a = agent_in(&store, PROJECT, "a").await;
+    let project = a.project.as_ref().unwrap().id;
+    let now = T0 + Duration::hours(1);
+    let at = |m: i64| T0 + Duration::minutes(m);
+    // Oldest first among the unranked; "B" < "a" in byte order (a locale collation would not
+    // say so).
+    let unranked = task_in(project, "unranked", at(0));
+    insert(&store, &unranked).await;
+    let mut lower = task_in(project, "rank a", at(1));
+    lower.rank = Some("a".into());
+    insert(&store, &lower).await;
+    let mut upper = task_in(project, "rank B", at(2));
+    upper.rank = Some("B".into());
+    insert(&store, &upper).await;
+    let mut high = task_in(project, "high unranked", at(3));
+    high.priority = axle::domain::Priority::High;
+    insert(&store, &high).await;
+    let want = ["high unranked", "rank B", "rank a", "unranked"];
+
+    let titles = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.title).collect::<Vec<_>>();
+    assert_eq!(
+        titles(store.autonomy_open_tasks(project, now, 50).await.unwrap()),
+        want
+    );
+    let many = store
+        .autonomy_open_tasks_many(&[project], now, 50)
+        .await
+        .unwrap();
+    assert_eq!(titles(many.into_iter().map(|(_, t)| t).collect()), want);
+});

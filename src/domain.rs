@@ -852,6 +852,9 @@ pub struct Task {
     pub request_dedupe_key: Option<String>,
     /// How soon this should be worked on; waiting work is picked by priority, then age.
     pub priority: Priority,
+    /// The owner's manual order within the priority (the Queue view): a fractional index
+    /// (`service::rank`), lowest first, ahead of every unranked task. `None`: unranked.
+    pub rank: Option<String>,
 }
 
 /// What a blocked task waits on.
@@ -2140,6 +2143,7 @@ mod tests {
             request_chain: Vec::new(),
             request_dedupe_key: None,
             priority: Priority::Normal,
+            rank: None,
         };
         let done = |at| task(TaskStatus::Done, Some(at), None);
         assert_eq!(ack_state(&done(now - n), now - n), Some(AckState::Unseen));

@@ -10,6 +10,10 @@
 {% call counters::sink("") %}{% endcall %}
 {% if let Some(strip) = strip %}{{ strip|safe }}{% else %}{% include "_needs_lazy.html" %}{% endif %}
 <div class="board-bar filter-bar" data-component="filter-bar">
+  <nav class="segmented" aria-label="Board view">
+    <a href="/ui/board?project={% if let Some(f) = filter %}{{ f }}{% endif %}" aria-current="page">Columns</a>
+    <a href="/ui/board/queue?project={% if let Some(f) = filter %}{{ f }}{% endif %}">Queue</a>
+  </nav>
   <nav class="priority-filter" aria-label="Priority filter">
     <span class="filter-label">Priority</span>
     <span class="segmented">{% for l in priority_links %}<a href="{{ l.href }}"{% if l.current %} aria-current="true"{% endif %}>{{ l.label }}</a>{% endfor %}</span>

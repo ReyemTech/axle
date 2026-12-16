@@ -127,7 +127,7 @@ impl SqliteStore {
             waited_on!(),
             " DESC, ",
             priority_rank!(),
-            " DESC, created_at, id
+            " DESC, rank IS NULL, rank, created_at, id
                LIMIT ?4"
         ))
         .bind(in_scope)
@@ -294,7 +294,7 @@ impl SqliteStore {
             waited_on!(),
             " DESC, ",
             priority_rank!(),
-            " DESC, created_at, id) AS pos
+            " DESC, rank IS NULL, rank, created_at, id) AS pos
                FROM homes JOIN tasks ON tasks.scope_id = ?1 AND tasks.project_id = homes.home_id
                WHERE sanctioned = 0
                  AND request_depth = 0

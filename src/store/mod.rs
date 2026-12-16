@@ -1081,6 +1081,17 @@ pub trait Store: Send + Sync {
     /// write `urgent` nor change an `urgent` task) and appends `req.event` with
     /// `priority_payload` and `priority_note`. A missing task or a guard miss is `Refused`.
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome>;
+    /// Sets (or with `None` clears) the owner's manual rank (`Task::rank`) of each task in
+    /// `writes`, in one transaction that first locks every task named (id order) and checks
+    /// the guard: each `expect` task, and each written one, is `open` (and has `priority`, when
+    /// given), and each `expect` task still has exactly that rank. Any miss is `false` with nothing written. The human's ordering preference, not task
+    /// state: no event, no version or `updated_at` bump.
+    async fn set_task_ranks(
+        &self,
+        writes: &[RankWrite],
+        expect: &[RankWrite],
+        priority: Option<crate::domain::Priority>,
+    ) -> StoreResult<bool>;
     /// Every link of `task`, whichever way it points, oldest first.
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>>;
     /// `get_task` of every id of `ids` that has a task, in one read.
@@ -1442,7 +1453,7 @@ pub trait Store: Send + Sync {
     /// The spec §8 guarded claim. In one transaction: locks and reads the task, runs the
     /// guarded `UPDATE … RETURNING`, and on success appends the event from `claim_event`.
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt>;
-    /// Claims the highest-priority, then oldest, task in `project` that is `open` or `claimed` with an expired
+    /// Claims the highest-priority, then ranked (`Task::rank`), then oldest, task in `project` that is `open` or `claimed` with an expired
     /// lease and that the claimant is eligible for (Postgres: `FOR UPDATE SKIP LOCKED`),
     /// through the same guarded claim and event as `claim_task`. `None` if there is none.
     async fn claim_next_task(
@@ -1462,7 +1473,7 @@ pub trait Store: Send + Sync {
         tasks: &[TaskId],
     ) -> StoreResult<Vec<(TaskId, Blocker)>>;
     /// The tasks `claim_next_task` picks from (same `WHERE`, same order), read only: the
-    /// first `limit` (highest priority first, then oldest) and the total. Claims and locks
+    /// first `limit` (highest priority first, then by rank, then oldest) and the total. Claims and locks
     /// nothing.
     async fn claimable_tasks(
         &self,
@@ -1844,7 +1855,7 @@ pub trait Store: Send + Sync {
     /// reads as its survivor, on either side).
     async fn autonomy_marks(&self, task: TaskId, owner: AgentId) -> StoreResult<AutonomyMarks>;
     /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, those
-    /// the most tasks wait on first (as `autonomy_unblocks` counts), then highest priority, then oldest (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
+    /// the most tasks wait on first (as `autonomy_unblocks` counts), then highest priority, then ranked by `rank` before unranked, then oldest (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
     /// a lapsed lease; not sanctioned (those are the wake queue's); `request_depth = 0`; no
     /// child that is not `done` or `cancelled`; no session reserved for it until after `now`.
     async fn autonomy_open_tasks(

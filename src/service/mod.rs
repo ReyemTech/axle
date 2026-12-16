@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod messages;
 pub(crate) mod overlap;
 pub mod process_metrics;
+pub mod rank;
 pub mod receiver;
 pub mod review_local;
 pub mod settings;

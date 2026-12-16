@@ -12,10 +12,11 @@ use crate::domain::{
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, UnblockRule,
-    claim_event, edit_payload, eligible, like_pattern, parent_above_rows, parent_sweep_source,
-    priority_note, priority_payload, projects_added_note, projects_added_payload, subtree_step,
+    PriorityRequest, ProjectsAdded, RankWrite, StoreError, StoreResult, SubtreeDone,
+    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
+    Transitioned, UnblockRule, claim_event, edit_payload, eligible, like_pattern,
+    parent_above_rows, parent_sweep_source, priority_note, priority_payload, projects_added_note,
+    projects_added_payload, subtree_step,
 };
 
 use super::PostgresStore;
@@ -1021,7 +1022,7 @@ impl PostgresStore {
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
-            " DESC, created_at, id
+            " DESC, rank IS NULL, rank, created_at, id
               LIMIT 1
               FOR UPDATE SKIP LOCKED"
         ))
@@ -1098,7 +1099,7 @@ impl PostgresStore {
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
-            " DESC, created_at, id LIMIT $6"
+            " DESC, rank IS NULL, rank, created_at, id LIMIT $6"
         ))
         .bind(project.as_uuid())
         .bind(&claimant.harness)
@@ -1265,6 +1266,60 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn set_task_ranks(
+        &self,
+        writes: &[RankWrite],
+        expect: &[RankWrite],
+        priority: Option<crate::domain::Priority>,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        // Two moves in one group name the same tasks: locking every named task, in id order,
+        // makes the second wait and then see the first's ranks.
+        let mut ids: Vec<Uuid> = writes
+            .iter()
+            .chain(expect)
+            .map(|(id, _)| id.as_uuid())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        sqlx::query("SELECT id FROM tasks WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        for (id, rank) in expect {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1
+                   AND status = 'open' AND rank IS NOT DISTINCT FROM $2
+                   AND ($3::text IS NULL OR priority = $3))",
+            )
+            .bind(id.as_uuid())
+            .bind(rank.as_deref())
+            .bind(priority.map(|p| p.as_str()))
+            .fetch_one(&mut *tx)
+            .await?;
+            if !held {
+                return Ok(false);
+            }
+        }
+        for (id, rank) in writes {
+            let done = sqlx::query(
+                "UPDATE tasks SET rank = $1
+                  WHERE id = $2 AND status = 'open'
+                    AND ($3::text IS NULL OR priority = $3)",
+            )
+            .bind(rank.as_deref())
+            .bind(id.as_uuid())
+            .bind(priority.map(|p| p.as_str()))
+            .execute(&mut *tx)
+            .await?;
+            if done.rows_affected() != 1 {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub(super) async fn set_task_priority(

@@ -6,7 +6,8 @@
 //! 2. Unblockers: tasks others wait on (a `blocked-by` target, a parent's remaining child),
 //!    the most waiting first.
 //! 3. Priority: urgent, high, normal, low.
-//! 4. Manual rank, when set (lowest first).
+//! 4. Manual rank (`Task::rank`, set in the board's Queue view): ranked tasks first, lowest
+//!    rank first (`service::rank`).
 //! 5. Oldest first (then by id, so the order is total).
 
 use std::cmp::Reverse;
@@ -21,18 +22,18 @@ pub struct Pick {
     pub own: bool,
     /// How many tasks wait on it (rule 2).
     pub unblocks: u32,
-    /// The owner's manual rank (rule 4); not set anywhere yet, so ignored while `None`.
+    /// The owner's manual rank (rule 4, `Task::rank`); `None` is unranked.
     pub rank: Option<String>,
 }
 
 impl Pick {
-    /// A new task nobody has ranked.
+    /// A new task, with the owner's rank if it has one.
     pub fn open(task: Task, unblocks: u32) -> Self {
         Self {
+            rank: task.rank.clone(),
             task,
             own: false,
             unblocks,
-            rank: None,
         }
     }
 
@@ -53,8 +54,8 @@ impl Pick {
             Priority::High => return "high priority".into(),
             _ => {}
         }
-        if let Some(r) = &self.rank {
-            return format!("ranked {r}");
+        if self.rank.is_some() {
+            return "ranked by hand".into();
         }
         "oldest open".into()
     }
@@ -153,7 +154,11 @@ mod tests {
         ];
         order(&mut picks);
         assert_eq!(titles(&picks), ["rank a", "rank b", "unranked"]);
-        assert_eq!(picks[0].reason(), "ranked a");
+        assert_eq!(picks[0].reason(), "ranked by hand");
+        // `Pick::open` takes the rank from the task row.
+        let mut t = at("from row", 3, Priority::Normal);
+        t.rank = Some("0V".into());
+        assert_eq!(Pick::open(t, 0).rank.as_deref(), Some("0V"));
     }
 
     #[test]

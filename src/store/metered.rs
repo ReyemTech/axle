@@ -906,6 +906,18 @@ impl Store for MeteredStore {
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
         self.timed("move_task", self.inner.move_task(req)).await
     }
+    async fn set_task_ranks(
+        &self,
+        writes: &[RankWrite],
+        expect: &[RankWrite],
+        priority: Option<crate::domain::Priority>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_task_ranks",
+            self.inner.set_task_ranks(writes, expect, priority),
+        )
+        .await
+    }
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome> {
         self.timed("set_task_priority", self.inner.set_task_priority(req))
             .await

@@ -229,6 +229,7 @@ pub(super) fn task_from(row: &SqliteRow) -> StoreResult<Task> {
         },
         request_dedupe_key: row.try_get("request_dedupe_key")?,
         priority: parse_text(&row.try_get::<String, _>("priority")?)?,
+        rank: row.try_get("rank")?,
     })
 }
 
@@ -342,7 +343,7 @@ macro_rules! task_cols {
          requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
          waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
          origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority,
-         waiting_until"
+         waiting_until, rank"
     };
 }
 
@@ -1897,10 +1898,10 @@ pub(super) async fn insert_task_row(
               eligible_harness, eligible_host, created_by_agent_id, created_by_session_id,
               token_id, created_at, updated_at, version, requires_plan, plan_state,
               sanctioned, request_depth, origin_task_id, request_chain,
-              request_dedupe_key, delivery_stage, priority)
+              request_dedupe_key, delivery_stage, priority, rank)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
                  ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
-                 ?27, ?28, ?29)",
+                 ?27, ?28, ?29, ?30)",
     )
     .bind(in_scope)
     .bind(task.id.to_string())
@@ -1931,6 +1932,7 @@ pub(super) async fn insert_task_row(
     .bind(&task.request_dedupe_key)
     .bind(task.delivery_stage.map(|s| s.as_str()))
     .bind(task.priority.as_str())
+    .bind(&task.rank)
     .execute(&mut *tx)
     .await?;
     Ok(())

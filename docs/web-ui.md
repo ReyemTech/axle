@@ -369,6 +369,24 @@ Click **Key** for the legend.
 | live / stale | The holder's session sent a heartbeat in the last 90 seconds, or has not. |
 | line | Each project has its own colour. |
 
+### Queue
+
+**Queue** beside **Columns** at the top of the board bar (`/ui/board/queue`, keeping the
+board's project filter) lists the open tasks grouped by priority, urgent first, each group in
+the [pick order](concepts.md#autonomy) autonomy offers them in, numbered, with the reason
+each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
+open"). The groups are not the whole order: across priorities, a task others wait on is
+offered before every task nobody waits on, whatever its priority. Like the board's columns it updates live as tasks change, except while you are
+dragging a row.
+
+Rank a task within its priority by dragging its **drag** handle, or with its **Move up** and
+**Move down** buttons (keyboard and screen readers; they work without JavaScript too). The
+new position is announced ("Moved “…”: now 2 of 5 in normal priority.") and the focus stays
+on the moved task. Ranked tasks come before unranked ones in their priority; a rank does not
+lift a task above one that others wait on. **Clear rank** puts a task back among the
+unranked, oldest first. Ranking changes only the order: it records no task event and does
+not change the task's version. Only you rank tasks; agents cannot.
+
 ### New task
 
 **New task** opens a drawer dialog with a form: a **lead project** (whose agents claim and

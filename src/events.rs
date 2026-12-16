@@ -185,6 +185,10 @@ pub enum Event {
         #[serde(with = "time::serde::rfc3339")]
         snapshot_at: time::OffsetDateTime,
     },
+    /// The human ranked a task, or cleared its rank, in the board's Queue. UI only: open
+    /// Queues re-read (`sse:board`); never sent to agent sessions, whose pick order reads the
+    /// rank when it runs. The field name is unique so the untagged payload maps back here.
+    QueueRanked { ranked: TaskId },
     /// Synthetic reconnect signal; this event is never persisted to the outbox.
     Lagged { dropped: u64 },
 }
@@ -273,6 +277,7 @@ impl Event {
             Event::WakeSettled { .. } => "WakeSettled",
             Event::ProjectsChanged { .. } => "ProjectsChanged",
             Event::AutonomyStatusChanged { .. } => "AutonomyStatusChanged",
+            Event::QueueRanked { .. } => "QueueRanked",
             Event::Lagged { .. } => "Lagged",
         }
     }
@@ -312,6 +317,7 @@ impl Event {
             | Event::WakeSettled { .. }
             | Event::ProjectsChanged { .. }
             | Event::AutonomyStatusChanged { .. }
+            | Event::QueueRanked { .. }
             | Event::Lagged { .. } => None,
         }
     }
@@ -893,6 +899,9 @@ mod tests {
                 ended_at: time::macros::datetime!(2026-12-10 12:00 UTC),
             },
             Event::ProjectsChanged { changed: 3 },
+            Event::QueueRanked {
+                ranked: TaskId::new(),
+            },
             Event::AutonomyStatusChanged {
                 snapshot_at: time::macros::datetime!(2026-12-10 12:00 UTC),
             },

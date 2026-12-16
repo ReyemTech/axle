@@ -153,7 +153,7 @@ impl PostgresStore {
             waited_on!(),
             " DESC, ",
             priority_rank!(),
-            " DESC, created_at, id
+            " DESC, rank IS NULL, rank, created_at, id
                LIMIT $3"
         ))
         .bind(project.as_uuid())
@@ -292,7 +292,7 @@ impl PostgresStore {
             waited_on!(),
             " DESC, ",
             priority_rank!(),
-            " DESC, created_at, id) AS pos
+            " DESC, rank IS NULL, rank, created_at, id) AS pos
                FROM homes JOIN tasks ON tasks.project_id = homes.home_id
                WHERE NOT sanctioned
                  AND request_depth = 0

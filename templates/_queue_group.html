@@ -1,0 +1,45 @@
+{#- One priority's open tasks in the Queue (src/ui/queue.rs `GroupView`), in pick order. Each
+    row's rank forms post `/ui/tasks/{id}/rank`; htmx swaps this group in place, and the
+    out-of-band status says where the task went. static/queue.js adds drag to reorder. -#}
+{% import "components/ui.html" as ui %}
+<section class="queue-group" id="queue-{{ group.priority }}" aria-labelledby="queue-{{ group.priority }}-head">
+  <h2 class="queue-head" id="queue-{{ group.priority }}-head">{{ group.label }} priority <span class="muted">{{ group.rows.len() }}</span></h2>
+  <ol class="queue-list" data-queue-list data-queue-group="queue-{{ group.priority }}" data-project="{{ project }}">
+  {% for row in group.rows %}
+    <li class="queue-row" data-queue-row="{{ row.id }}">
+      <span class="queue-handle" data-js-only data-queue-handle title="Drag to reorder within {{ group.label|lower }} priority" aria-hidden="true">drag</span>
+      <span class="queue-pos">{{ loop.index }}.</span>
+      <a class="queue-title" href="/ui/tasks/{{ row.id }}">{{ row.title }}</a>
+      {% call ui::short_id(row.short) %}{% endcall %}
+      {% call ui::pill(row.project) %}{% endcall %}
+      <span class="queue-reason">{{ row.reason }}</span>
+      {% if let Some(token) = csrf %}
+      <span class="queue-actions">
+        {% if let Some((after, before)) = row.up %}
+        <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#queue-{{ group.priority }}" hx-swap="outerHTML">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+          <button type="submit" class="secondary" data-queue-key="{{ row.id }}:up" aria-label="Move up: {{ row.title }}">Move up</button>
+        </form>
+        {% endif %}
+        {% if let Some((after, before)) = row.down %}
+        <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#queue-{{ group.priority }}" hx-swap="outerHTML">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="project" value="{{ project }}">
+          <button type="submit" class="secondary" data-queue-key="{{ row.id }}:down" aria-label="Move down: {{ row.title }}">Move down</button>
+        </form>
+        {% endif %}
+        {% if row.ranked %}
+        <form method="post" action="/ui/tasks/{{ row.id }}/rank" hx-post="/ui/tasks/{{ row.id }}/rank" hx-target="#queue-{{ group.priority }}" hx-swap="outerHTML">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="clear" value="1"><input type="hidden" name="project" value="{{ project }}">
+          <button type="submit" class="link" data-queue-key="{{ row.id }}:clear" aria-label="Clear rank: {{ row.title }}">Clear rank</button>
+        </form>
+        {% endif %}
+      </span>
+      {% endif %}
+    </li>
+  {% endfor %}
+  </ol>
+</section>
+{% if let Some(s) = status %}<div id="queue-status" hx-swap-oob="innerHTML">{{ s }}</div>{% endif %}

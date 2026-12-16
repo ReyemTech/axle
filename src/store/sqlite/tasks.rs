@@ -11,10 +11,11 @@ use crate::domain::{
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, UnblockRule,
-    claim_event, edit_payload, eligible, like_pattern, parent_above_rows, parent_sweep_source,
-    priority_note, priority_payload, projects_added_note, projects_added_payload, subtree_step,
+    PriorityRequest, ProjectsAdded, RankWrite, StoreError, StoreResult, SubtreeDone,
+    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
+    Transitioned, UnblockRule, claim_event, edit_payload, eligible, like_pattern,
+    parent_above_rows, parent_sweep_source, priority_note, priority_payload, projects_added_note,
+    projects_added_payload, subtree_step,
 };
 
 use super::SqliteStore;
@@ -1106,7 +1107,7 @@ impl SqliteStore {
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
-            " DESC, created_at, id LIMIT 1"
+            " DESC, rank IS NULL, rank, created_at, id LIMIT 1"
         ))
         .bind(in_scope)
         .bind(project.to_string())
@@ -1197,7 +1198,7 @@ impl SqliteStore {
             claimable!(),
             " ORDER BY ",
             priority_rank!(),
-            " DESC, created_at, id LIMIT ?8"
+            " DESC, rank IS NULL, rank, created_at, id LIMIT ?8"
         ))
         .bind(in_scope)
         .bind(project.to_string())
@@ -1380,6 +1381,50 @@ impl SqliteStore {
         }
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn set_task_ranks(
+        &self,
+        writes: &[RankWrite],
+        expect: &[RankWrite],
+        priority: Option<crate::domain::Priority>,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        // BEGIN IMMEDIATE serialises writers: the checks and the writes see one state.
+        let mut tx = self.db.write().await?;
+        for (id, rank) in expect {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
+                   AND status = 'open' AND rank IS ?3 AND (?4 IS NULL OR priority = ?4))",
+            )
+            .bind(in_scope)
+            .bind(id.to_string())
+            .bind(rank.as_deref())
+            .bind(priority.map(|p| p.as_str()))
+            .fetch_one(&mut *tx)
+            .await?;
+            if !held {
+                return Ok(false);
+            }
+        }
+        for (id, rank) in writes {
+            let done = sqlx::query(
+                "UPDATE tasks SET rank = ?2
+                  WHERE scope_id = ?1 AND id = ?3 AND status = 'open'
+                    AND (?4 IS NULL OR priority = ?4)",
+            )
+            .bind(in_scope)
+            .bind(rank.as_deref())
+            .bind(id.to_string())
+            .bind(priority.map(|p| p.as_str()))
+            .execute(&mut *tx)
+            .await?;
+            if done.rows_affected() != 1 {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub(super) async fn set_task_priority(

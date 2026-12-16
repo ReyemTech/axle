@@ -1,0 +1,24 @@
+{#- The board's Queue view (src/ui/queue.rs): open tasks by priority, in pick order. -#}
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% block title %}Queue{% endblock %}
+{% block content %}
+{% let csrf = shell.csrf %}
+<h1 class="page-title board-title">Queue</h1>
+<div class="board-bar filter-bar">
+  <nav class="segmented" aria-label="Board view">
+    <a href="{{ board_href }}">Columns</a>
+    <a href="/ui/board/queue?project={{ project }}" aria-current="page">Queue</a>
+  </nav>
+  <p class="hint">Open tasks grouped by priority, each group in the order autonomy offers them: tasks others wait on first, then your rank, then the oldest. Across groups, a task others wait on is offered before every task nobody waits on, whatever its priority. Drag a task, or use Move up and Move down, to rank it within its priority.</p>
+</div>
+<div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
+{#- Live like the board's columns: a task change re-reads this region (static/queue.js holds
+    it back while a drag is in progress). hx-disinherit keeps its select and swap off the rank
+    forms and the boosted task links inside it. -#}
+<div id="queue-groups" hx-get="/ui/board/queue?project={{ project }}" hx-select="#queue-groups"
+     hx-trigger="sse:board delay:300ms, every 60s" hx-swap="outerHTML" hx-disinherit="*">
+{% if groups.is_empty() %}{% call ui::empty("No open tasks.", board_href, "Back to the board") %}{% endcall %}{% endif %}
+{% for group in groups %}{% include "_queue_group.html" %}{% endfor %}
+</div>
+{% endblock %}

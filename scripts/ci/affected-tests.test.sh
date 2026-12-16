@@ -91,7 +91,7 @@ check "migrations" code=true pg=false 'shards=[1,2]' \
 check "postgres migration" pg=true -- migrations/postgres/202612020000_x.sql
 check "wake service" "filter=($UNIT | binary(wake_*) | binary(autonomy_*) | binary(hook*)) - ($NOPG)" -- \
   src/service/wake/router.rs
-check "delivery" 'shards=[1,2]' \
+check "delivery" 'shards=[1,2,3,4]' \
   "filter=($UNIT | binary(engine_*) | binary(delivery_*) | binary(http_delivery) | binary(ui)) - ($NOPG)" -- \
   src/delivery/merge.rs
 check "bridge" "filter=($UNIT | binary(bridge*) | binary(adapter*) | binary(driver_*)) - ($NOPG)" -- \
