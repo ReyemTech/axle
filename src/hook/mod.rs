@@ -1131,6 +1131,26 @@ impl Watched {
     }
 }
 
+/// Takes in the pushes parked by hooks that could not get the watch lock: each joins
+/// `watched` unsent (keeping the time it was observed). `true` when any park was found,
+/// an empty one included (a call that asked for another check).
+fn take_parked(marker: &Path, watched: &mut Vec<Watched>) -> bool {
+    let parked = session_file::clean_push_pending(marker);
+    for p in &parked {
+        for w in std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(Watched::parse)
+        {
+            watched.retain(|e| !e.same(&w));
+            watched.push(w);
+        }
+        save_watched(marker, watched);
+        let _ = std::fs::remove_file(p);
+    }
+    !parked.is_empty()
+}
+
 fn save_watched(marker: &Path, watched: &[Watched]) {
     let _ = if watched.is_empty() {
         std::fs::remove_file(marker)
@@ -1205,16 +1225,15 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            // Busy past the wait: this call's pushes are parked, unsent, for the hook that
-            // holds the lock next to report and watch.
+            // Busy past the wait: this call's pushes are parked, unsent, and its call asks
+            // for another check (an empty park): the hook holding the lock takes both in
+            // before it lets go, so an edit made during its pass is still checked.
             Err(_) => {
-                if !reads.is_empty() {
-                    let parked: Vec<Watched> = reads.into_iter().map(|(w, _)| w).collect();
-                    save_watched(
-                        &session_file::clean_push_pending_path(&marker, &uuid::Uuid::now_v7()),
-                        &parked,
-                    );
-                }
+                let parked: String = reads.iter().map(|(w, _)| w.line()).collect();
+                let _ = std::fs::write(
+                    session_file::clean_push_pending_path(&marker, &uuid::Uuid::now_v7()),
+                    parked,
+                );
                 return;
             }
         }
@@ -1224,26 +1243,13 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         .lines()
         .filter_map(Watched::parse)
         .collect();
-    // Pushes parked by hooks that could not get the lock: unsent, so the pass below
-    // reports them (each keeps the time it was observed).
-    for parked in session_file::clean_push_pending(&marker) {
-        for w in std::fs::read_to_string(&parked)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(Watched::parse)
-        {
-            watched.retain(|e| !e.same(&w));
-            watched.push(w);
-        }
-        save_watched(&marker, &watched);
-        let _ = std::fs::remove_file(&parked);
-    }
     // `sent_at` is the hook's clock at sending: with `observed_at`, the server places the
     // observation in its own clock for comparing with a workspace move.
     let send = |mut body: Value| {
         body["sent_at"] = json!(push::observed_now());
         report_activity(harness, stdin, home, env_token, "push", Some(body))
     };
+    take_parked(&marker, &mut watched);
     let mut fresh: Vec<Watched> = Vec::new();
     for (mut w, body) in reads {
         // Keyed by worktree and branch: a watch on another branch of this worktree stays
@@ -1274,30 +1280,37 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         }
         save_watched(&marker, &watched);
     }
-    // Oldest first, and each watch checked moves to the back: a pass cut off by the budget
-    // leaves the next one to start where it stopped, so no watch starves.
-    for _ in 0..watched.len() {
-        let e = watched.remove(0);
-        if fresh.iter().any(|f| f.same(&e)) {
-            watched.push(e);
-            continue;
+    // Calls that could not get the lock during a pass park a request for another: at most
+    // a few more passes, while the budget lasts.
+    for pass in 0..3 {
+        if pass > 0 && !take_parked(&marker, &mut watched) {
+            break;
         }
-        let unchanged = push::body(Path::new(&e.path))
-            .await
-            .and_then(|b| Watched::of(&b, false))
-            .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
-        if e.clean && unchanged {
-            let sent = e.sent || send(e.body()).await;
-            watched.push(Watched { sent, ..e });
-        } else {
-            // Anything else (an edit, a commit, another branch or head, unreadable): the
-            // watched push no longer holds all the work.
-            let gone = e.gone();
-            if !send(gone.body()).await {
-                watched.push(gone);
+        // Oldest first, and each watch checked moves to the back: a pass cut off by the budget
+        // leaves the next one to start where it stopped, so no watch starves.
+        for _ in 0..watched.len() {
+            let e = watched.remove(0);
+            if fresh.iter().any(|f| f.same(&e)) {
+                watched.push(e);
+                continue;
             }
+            let unchanged = push::body(Path::new(&e.path))
+                .await
+                .and_then(|b| Watched::of(&b, false))
+                .is_some_and(|n| n.clean && n.branch == e.branch && n.head == e.head);
+            if e.clean && unchanged {
+                let sent = e.sent || send(e.body()).await;
+                watched.push(Watched { sent, ..e });
+            } else {
+                // Anything else (an edit, a commit, another branch or head, unreadable): the
+                // watched push no longer holds all the work.
+                let gone = e.gone();
+                if !send(gone.body()).await {
+                    watched.push(gone);
+                }
+            }
+            save_watched(&marker, &watched);
         }
-        save_watched(&marker, &watched);
     }
 }
 
