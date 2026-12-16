@@ -1,5 +1,5 @@
-# syntax=docker/dockerfile:1
-FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+# Docker Hub images via mirror.gcr.io: anonymous Docker Hub pulls from CI hit 429s.
+FROM mirror.gcr.io/library/rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 # aws-lc-rs (via rustls) builds from source and needs a C toolchain and cmake on some targets.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang \
@@ -26,7 +26,7 @@ RUN touch src/main.rs src/lib.rs \
 
 # PR smoke runs the compiled binary in Ubuntu 24.04, whose glibc ABI supports the test binary.
 # The full production image below validates the pinned Debian 12 distroless runtime on queue/main/nightly.
-FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS smoke
+FROM mirror.gcr.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS smoke
 RUN mkdir -p /data && chown 65532:65532 /data
 COPY --chown=65532:65532 target/debug/axl /usr/local/bin/axl
 VOLUME /data
