@@ -368,3 +368,27 @@ store_matrix!(restack_waits_for_the_grace, |store| async move {
     f.project(&snap(HEAD2)).await;
     assert_eq!(f.followups().await[0].status, TaskStatus::Done);
 });
+
+store_matrix!(
+    hand_closed_followup_is_not_reopened_until_clean,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let sub = f.followups().await.remove(0);
+        f.tasks.cancel(Caller::Human, sub.id).await.unwrap();
+        f.project(&failing(HEAD)).await;
+        assert_eq!(
+            f.followups().await.len(),
+            1,
+            "not opened again while CI still fails"
+        );
+        // Clean, then failing again: a new round.
+        f.project(&snap(HEAD)).await;
+        f.project(&failing(HEAD)).await;
+        assert_eq!(f.followups().await.len(), 2);
+    }
+);

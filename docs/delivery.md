@@ -162,7 +162,8 @@ mark on the PR, one winner per race; a problem that comes back later, even on th
 opens a new round). The engine completes it once the PR is clean again for its kind (no open
 feedback, CI passing, no conflict, or for a restack a new head that does not conflict), marks
 every open one done when the PR merges, and cancels them when it closes unmerged. A subtask
-someone closes by hand stays closed. A restack is remembered from its note: when the owner is
+someone closes by hand stays closed, and no new one opens until the PR is clean for that
+kind and the problem comes back. A restack is remembered from its note: when the owner is
 still within the grace then, its subtask is created by a later observation once the grace has
 passed, unless the PR was restacked meanwhile.
 

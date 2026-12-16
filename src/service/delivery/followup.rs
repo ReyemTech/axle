@@ -41,6 +41,8 @@ pub const MARK_FACTS: &str = "facts";
 const ROUND: &str = "round:";
 /// The suffix of a round's creation claim (`round:<n>:create`).
 const CREATE: &str = ":create";
+/// How old a creation claim with no subtask recorded is before another caller tries again.
+const CREATE_STALE: Duration = Duration::minutes(5);
 
 /// What a follow-up fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +259,7 @@ struct OpenRound<'a> {
 
 /// Whether `m` is a round mark (`round:<n>`), not a round's creation claim.
 fn is_round(m: &EngineMark) -> bool {
-    m.head_sha.starts_with(ROUND) && !m.head_sha.ends_with(CREATE)
+    m.head_sha.starts_with(ROUND) && !m.head_sha.contains(CREATE)
 }
 
 fn open_rounds(marks: &[EngineMark]) -> Vec<OpenRound<'_>> {
@@ -317,7 +319,9 @@ impl DeliveryService {
                 .get_task(id)
                 .await?
                 .is_some_and(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled));
-            if live && !clean_now {
+            if !clean_now {
+                // A subtask closed by hand still holds its round until the PR is clean
+                // again, so it is not opened again at once.
                 open.push(r.kind);
                 continue;
             }
@@ -492,7 +496,22 @@ impl DeliveryService {
         let (Some(number), Some(branch)) = (pr.number, pr.head_ref.as_deref()) else {
             return Ok(None);
         };
-        let claim = format!("{}{CREATE}", mark.head_sha);
+        // Attempt `k` claims `round:<n>:create:<k>`. A later caller takes the next attempt
+        // only once the newest claim is `CREATE_STALE` old with no subtask recorded (its
+        // creator failed or died), so a live creation is never doubled.
+        let now = self.clock.now();
+        let prefix = format!("{}{CREATE}:", mark.head_sha);
+        let claims: Vec<EngineMark> = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .filter(|m| m.rule == mark.rule && m.head_sha.starts_with(&prefix))
+            .collect();
+        if claims.iter().any(|c| now - c.created_at < CREATE_STALE) {
+            return Ok(None);
+        }
+        let claim = format!("{prefix}{}", claims.len() + 1);
         let won = self
             .store
             .put_engine_mark(&EngineMarkWrite {
@@ -500,28 +519,48 @@ impl DeliveryService {
                 head_sha: &claim,
                 rule: &mark.rule,
                 detail: &json!({}),
-                now: self.clock.now(),
+                now,
             })
             .await?;
         if !won {
-            // shortcut: a creation lost to a crash after its claim leaves the round pending
-            // until the PR is clean again; record an attempt time if that turns out to matter.
             return Ok(None);
         }
-        let sub = tasks
-            .create(
-                Caller::Human,
-                NewTask {
-                    project_id: task.project_id,
-                    parent_id: Some(task.id),
-                    title: kind.title(number),
-                    body: body(kind, task, pr, branch, facts),
-                    eligibility: task.eligibility.clone(),
-                    requires_plan: Some(false),
-                    ..NewTask::default()
-                },
-            )
-            .await?;
+        let title = kind.title(number);
+        // A subtask an earlier attempt created but could not record: adopted, not doubled.
+        let parents: Vec<TaskId> = [Some(task.id), task.parent_id]
+            .into_iter()
+            .flatten()
+            .collect();
+        let earlier = self
+            .store
+            .children_of(&parents)
+            .await?
+            .into_iter()
+            .find(|t| {
+                t.title == title
+                    && matches!(t.created_by, crate::domain::Actor::Human)
+                    && t.created_at >= mark.created_at
+                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            });
+        let sub = match earlier {
+            Some(t) => t,
+            None => {
+                tasks
+                    .create(
+                        Caller::Human,
+                        NewTask {
+                            project_id: task.project_id,
+                            parent_id: Some(task.id),
+                            title: kind.title(number),
+                            body: body(kind, task, pr, branch, facts),
+                            eligibility: task.eligibility.clone(),
+                            requires_plan: Some(false),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await?
+            }
+        };
         self.store
             .merge_engine_mark(&EngineMarkWrite {
                 key,
