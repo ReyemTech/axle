@@ -7,6 +7,87 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.9](https://github.com/ReyemTech/axle/compare/v0.2.8...v0.2.9) - 2026-12-16
+
+### Added
+
+- *(ui)* manual rank within a priority level; Queue view with drag and keyboard reordering (vendored SortableJS)
+- reconcile Axle-managed PR labels
+- AXL_GITHUB_WEBHOOK_URL (Helm github.webhookUrl) sets the public webhook address separately from AXL_PUBLIC_URL
+- *(autonomy)* open tasks are re-offered until claimed, in a shared pick order; Needs you shows tasks waiting on agents
+- *(delivery)* open a claimable follow-up subtask for a handoff-ready PR whose owner is away
+- *(ui)* Engine's unused stage rules grouped by reason, collapsed, with a project filter
+- *(ui)* Metrics at-a-glance tiles, sparklines and review-rounds histogram (vendored uPlot)
+- *(ui)* Metrics page in sections, with weekly tables folded and top-10 caps with show all
+- *(hook)* record the pushed head and unpushed state on each git push
+- *(ui)* risk-tier presets are a multi-select picker and the JSON view updates as you edit
+- *(engine)* conditional REST reads with ETags; a 304 is a free answer
+
+### Fixed
+
+- *(ui)* the Queue refresh selector doesn't leak into its rank forms and links
+- *(ui)* the Queue refreshes live like the board
+- an approved plan survives a reopen, and an unblocked task goes to its agent's live session
+- update settings key count after rebase
+- align activity filters on autonomy stack
+- map GitHub commit headlines and exercise label reversals
+- persist latest PR label reconciliation
+- retry PR label reconciliation on new heads
+- *(delivery)* follow-ups wait for stale snapshot fields; an open restack round tracks the newest rewrite
+- *(delivery)* settle a restack follow-up by ancestry, not only the PR's commit list
+- *(delivery)* a restack follow-up names the whole chain and closes only once the parent's tip is in
+- *(delivery)* find an unrecorded follow-up by its round tag; close one created as its PR closed
+- *(delivery)* no follow-up for a fork PR; close an unrecorded subtask with its round; name the PR in worktree paths
+- *(delivery)* read the CI note by its task-qualified key; one worktree path per round
+- *(delivery)* open a CI follow-up only after its note; close it only on passing checks
+- *(delivery)* retry a follow-up whose creation failed; keep a hand-closed one closed until clean
+- *(delivery)* one guarded round per follow-up; a pending restack waits out the grace
+- *(wake)* a deferred wake keeps the PR and every reason it was deferred for
+- *(ui)* the stage rules section uses the shared section head
+- *(ui)* sparklines mark isolated weekly values
+- *(autonomy)* owned work is never given up; capped wakes are deferred and orphaned tasks move to the agent's live session
+- *(ui)* the risk-tier picker picks up custom presets saved in place
+- *(hook)* a parked check looks again at the worktree just pushed
+- *(hook)* count untracked files whatever status.showUntrackedFiles says
+- *(hook)* a call that cannot get the watch lock asks the holder for another pass
+- *(hook,store)* order a session's reports in its own clock, moves in the server's; park pushes when the watch lock is busy
+- *(hook,store)* compare push observations in the server's clock
+- *(hook)* report every push in one shell command
+- *(hook,store)* order pushes per session; keep evicted watches until reported; check config for git push origin
+- *(hook,store)* a workspace move advances the push time; evicted watches are reported; watches checked round-robin
+- *(store)* refuse a push report observed before the task's recorded push
+- *(hook)* keep a retried invalidation a watch's report; check push.default and refspecs for a bare push
+- *(hook)* resend an unsent push as fresh; a bare push counts only when it goes to origin
+- *(store)* only a watch's report is held back from replacing another branch's push
+- *(store)* an unpushed report never replaces a push recorded for another branch
+- *(hook)* always read origin's ref for the pushed head
+- *(hook)* skip tag, delete and mirror pushes; read origin's ref for a push to origin
+- *(hook)* report only a push of the checked-out branch to origin
+- *(hook)* count any HEAD other than the pushed head as unpushed; check watches when a push is unreadable
+- *(archive)* list tasks.pushed_session as a sessions reference
+- *(hook)* serialise push watches, skip dry runs, invalidate a push when the workspace moves
+- *(hook)* watch pushes per session and per branch
+- *(engine)* drift judges a missing check or review only when the read holds them all
+- *(engine)* a merge group that keeps the entry state still leaves the queue stale
+- *(engine)* drift skips the check and review fields of a folded patch
+- *(engine)* a fold that loses a patched check or review marks it stale and skips the rollup judgement
+- *(ui)* Merge PR is disabled on a stacked PR until its parent PR merges
+- *(ui)* the first Merge PR click says the merge was requested and resolves it in the background
+- parent sweep commits its batch in one transaction
+- parent sweep reads only autonomy-blocked parents
+- periodic sweep unblocks parents whose children all closed before the parent rule existed
+- *(engine)* keep the Link and ETag a 304 brings for the next 304
+- *(engine)* store a free 304 answer as rest until older releases read rest304
+
+### Other
+
+- initialize commit message in patch fixture
+- Merge pull request #489 from ReyemTech/feat/axl-58ce3ff4-clear-the-board
+- Merge pull request #472 from ReyemTech/feat/axl-1a3be27a-followup-subtask
+- Merge pull request #458 from ReyemTech/feat/axl-bf027223-push-head
+- allow record_push's argument count, as other service methods do
+- Merge pull request #480 from ReyemTech/fix/axl-0f17d269-merge-pending
+
 ## [0.2.8](https://github.com/ReyemTech/axle/compare/v0.2.7...v0.2.8) - 2026-12-16
 
 ### Added
