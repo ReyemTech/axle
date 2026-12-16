@@ -4,7 +4,7 @@
 //! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
 //! runtime for that scope. The old Shadow tab's URL redirects to Activity.
 
-use super::components::{Nav, PickerOptions, Shell};
+use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -124,10 +124,44 @@ pub(super) struct OwnerOverride {
     rules: String,
 }
 
-/// A project's stage rules that cannot apply under its configured delivery stages.
-pub(super) struct StageRuleNote {
-    project: String,
-    note: String,
+/// The listed projects whose stage rules cannot apply for the same reason: the stages
+/// missing (`Released, Deployed`) and why (`Stages end at Merged.`).
+pub(super) struct StageRuleGroup {
+    stages: String,
+    reason: String,
+    /// Display names, sorted.
+    projects: Vec<String>,
+}
+
+impl StageRuleGroup {
+    /// `Released, Deployed: not used by 14 projects.`
+    fn summary(&self) -> String {
+        let n = self.projects.len();
+        let noun = if n == 1 { "project" } else { "projects" };
+        format!("{}: not used by {n} {noun}.", self.stages)
+    }
+}
+
+/// The Health tab's "Stage rules not used" section.
+pub(super) struct StageRules {
+    groups: Vec<StageRuleGroup>,
+    /// Hidden projects with unused stage rules, left out of the groups.
+    hidden: usize,
+    picker: ProjectPicker,
+    /// A project is chosen (`?stage_project=`).
+    filtered: bool,
+}
+
+impl StageRules {
+    /// `3 hidden projects not shown`.
+    fn hidden_text(&self) -> String {
+        let noun = if self.hidden == 1 {
+            "project"
+        } else {
+            "projects"
+        };
+        format!("{} hidden {noun} not shown", self.hidden)
+    }
 }
 
 #[derive(Template)]
@@ -144,11 +178,12 @@ struct EnginePage {
     /// The source filter's words.
     sources: Vec<&'static str>,
     activity: Option<ActivityView>,
-    /// The Health panel, rendered (`HealthPanel`), and its window for the refresh URL.
-    health: Option<(String, &'static str)>,
+    /// The Health panel, rendered (`HealthPanel`), and its window and [`stage_query`] for the
+    /// refresh URL.
+    health: Option<(String, &'static str, String)>,
     owners: Vec<OwnerRow>,
     overrides: Vec<OwnerOverride>,
-    stage_rule_notes: Vec<StageRuleNote>,
+    stage_rules: Option<StageRules>,
 }
 
 impl EnginePage {
@@ -228,19 +263,22 @@ async fn page(
     session: SessionCtx,
     tab: &'static str,
     activity: Option<ActivityView>,
-    health: Option<(String, &'static str)>,
+    health: Option<(String, &'static str, String)>,
+    stage_project: Option<String>,
 ) -> UiResult<Response> {
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
+    let shell = Shell::load(state, &session, Nav::Engine).await?;
     // The rule owners sit on the Health tab, under its panel: the other tabs start with
     // their own content.
-    let (owners, overrides, stage_rule_notes) = if health.is_some() {
+    let (owners, overrides, stage_rules) = if health.is_some() {
         let (owners, overrides) = owners(state, &defaults).await?;
-        (owners, overrides, stage_rule_notes(state).await?)
+        let rules = stage_rules(state, &shell, stage_project.as_deref()).await?;
+        (owners, overrides, rules)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), None)
     };
     html(&EnginePage {
-        shell: Shell::load(state, &session, Nav::Engine).await?,
+        shell,
         now: state.clock.now(),
         tab,
         tabs: ENGINE_TABS,
@@ -260,42 +298,95 @@ async fn page(
         health,
         owners,
         overrides,
-        stage_rule_notes,
+        stage_rules,
     })
 }
 
-/// Lists Released/Deployed rules omitted for each project whose stage settings do not enable
-/// them. A missing delivery row means no stages are configured.
-async fn stage_rule_notes(state: &AppState) -> UiResult<Vec<StageRuleNote>> {
+/// The Released/Deployed rules omitted for each project whose stage settings do not enable
+/// them, grouped by the stages missing and why. A missing delivery row means no stages are
+/// configured. Only listed projects are grouped (hidden ones are counted), unless `chosen`
+/// (a project id or key) names one: then only that project. `None` when there is nothing
+/// to show and no filter to clear.
+async fn stage_rules(
+    state: &AppState,
+    shell: &Shell,
+    chosen: Option<&str>,
+) -> UiResult<Option<StageRules>> {
     let projects = state.store.list_projects().await?;
+    let chosen = match chosen.map(str::trim).filter(|c| !c.is_empty()) {
+        None => None,
+        Some(c) => Some(
+            projects
+                .iter()
+                .find(|p| p.id.to_string() == c || p.key == c)
+                .map(|p| p.id)
+                .ok_or(UiError::NotFound("Unknown project."))?,
+        ),
+    };
     let configured = state.store.list_project_delivery().await?;
     let configured: std::collections::HashMap<_, _> = configured
         .into_iter()
         .map(|delivery| (delivery.project_id, delivery))
         .collect();
 
-    Ok(projects
-        .into_iter()
-        .filter_map(|project| {
-            let delivery = configured.get(&project.id);
-            let missing: Vec<_> = [DeliveryStage::Released, DeliveryStage::Deployed]
-                .into_iter()
-                .filter(|stage| delivery.is_none_or(|d| !d.stages.contains(stage)))
-                .map(DeliveryStage::label)
-                .collect();
-            if missing.is_empty() {
-                return None;
+    let mut groups = std::collections::BTreeMap::<(String, String), Vec<String>>::new();
+    let mut hidden = 0;
+    for project in &projects {
+        let delivery = configured.get(&project.id);
+        let missing: Vec<_> = [DeliveryStage::Released, DeliveryStage::Deployed]
+            .into_iter()
+            .filter(|stage| delivery.is_none_or(|d| !d.stages.contains(stage)))
+            .map(DeliveryStage::label)
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        match chosen {
+            Some(id) if id != project.id => continue,
+            None if !project.listed() => {
+                hidden += 1;
+                continue;
             }
-            let stages_end = delivery
-                .and_then(|d| d.last_stage())
-                .map(|stage| format!("stages end at {}", stage.label()))
-                .unwrap_or_else(|| "no delivery stages are configured".into());
-            Some(StageRuleNote {
-                project: project.display_name,
-                note: format!("Not used here: {} ({stages_end})", missing.join(", ")),
+            _ => {}
+        }
+        let reason = delivery
+            .and_then(|d| d.last_stage())
+            .map(|stage| format!("Stages end at {}.", stage.label()))
+            .unwrap_or_else(|| "No delivery stages are configured.".into());
+        groups
+            .entry((missing.join(", "), reason))
+            .or_default()
+            .push(project.display_name.clone());
+    }
+    if groups.is_empty() && hidden == 0 && chosen.is_none() {
+        return Ok(None);
+    }
+    let recent = super::views::recent_projects(state, shell, projects.iter()).await?;
+    let picker = projects
+        .iter()
+        .filter(|p| p.listed() || chosen == Some(p.id))
+        .fold(
+            ProjectPicker::new("engine-stage-project", "stage_project", "Project")
+                .with_all("All projects")
+                .recent(recent),
+            |picker, p| picker.option(p.id, Some(&p.key), &p.display_name, chosen == Some(p.id)),
+        );
+    Ok(Some(StageRules {
+        groups: groups
+            .into_iter()
+            .map(|((stages, reason), mut projects)| {
+                projects.sort();
+                StageRuleGroup {
+                    stages,
+                    reason,
+                    projects,
+                }
             })
-        })
-        .collect())
+            .collect(),
+        hidden,
+        picker,
+        filtered: chosen.is_some(),
+    }))
 }
 
 /// Each rule's owner under the owner's defaults, and the projects whose own value replaces
@@ -399,13 +490,14 @@ pub(super) async fn engine_page(
     Query(q): Query<HealthQuery>,
 ) -> UiResult<Response> {
     let window = health_window(&q)?;
-    let panel = health_panel_html(&state, window).await?;
+    let panel = health_panel_html(&state, window, &q).await?;
     page(
         &state,
         session,
         "health",
         None,
-        Some((panel, window.as_str())),
+        Some((panel, window.as_str(), stage_query(&q))),
+        q.stage_project,
     )
     .await
 }
@@ -416,13 +508,24 @@ pub(super) async fn health_panel(
     Query(q): Query<HealthQuery>,
 ) -> UiResult<Response> {
     let window = health_window(&q)?;
-    let body = health_panel_html(&state, window).await?;
+    let body = health_panel_html(&state, window, &q).await?;
     Ok(axum::response::Html(body).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct HealthQuery {
     window: Option<String>,
+    /// The "Stage rules not used" section's project (an id or key).
+    stage_project: Option<String>,
+}
+
+/// `&stage_project=…` when the section is filtered, for the Health tab's own links, so
+/// changing the window keeps the filter.
+fn stage_query(q: &HealthQuery) -> String {
+    given(&q.stage_project)
+        .and_then(|p| serde_urlencoded::to_string([("stage_project", p)]).ok())
+        .map(|p| format!("&{p}"))
+        .unwrap_or_default()
 }
 
 fn health_window(q: &HealthQuery) -> UiResult<HealthWindow> {
@@ -434,7 +537,11 @@ fn health_window(q: &HealthQuery) -> UiResult<HealthWindow> {
     }
 }
 
-async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<String> {
+async fn health_panel_html(
+    state: &AppState,
+    window: HealthWindow,
+    q: &HealthQuery,
+) -> UiResult<String> {
     let h = state.engine_api().health(window).await;
     let app_settings = state.app_drift.summary().map(|(_, missing)| match missing {
         0 => "in sync".to_string(),
@@ -450,6 +557,7 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
         h,
         app_settings,
         names,
+        stage_query: stage_query(q),
     }
     .render()?)
 }
@@ -468,6 +576,8 @@ struct HealthPanel {
     app_settings: Option<String>,
     /// The budgets' App installations' accounts, read once for the panel.
     names: super::reason::InstallationNames,
+    /// [`stage_query`], kept on the window links.
+    stage_query: String,
 }
 
 /// `90s`, `10m`, `2h`.
@@ -723,7 +833,7 @@ pub(super) async fn activity_page(
     Query(q): Query<ActivityQuery>,
 ) -> UiResult<Response> {
     let view = activity_view(&state, &q).await?;
-    page(&state, session, "activity", Some(view), None).await
+    page(&state, session, "activity", Some(view), None, None).await
 }
 
 /// `GET /ui/engine/shadow`: the removed Shadow tab. Its rows (an embedder's recorded-only

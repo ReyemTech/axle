@@ -10,11 +10,23 @@
   {% for (id, label, href) in tabs %}<a href="{{ href }}"{% if *id == tab %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
 </nav>
 {% endif %}
-{% if let Some((panel, window)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>
-{% if !stage_rule_notes.is_empty() %}<section class="engine-stage-rules" aria-labelledby="engine-stage-rules-title">
-  <h2 id="engine-stage-rules-title">Stage rules not used</h2>
-  <ul>{% for note in stage_rule_notes %}<li><strong>{{ note.project }}</strong>: {{ note.note }}</li>{% endfor %}</ul>
-</section>{% endif %}
-{% include "_engine_owners.html" %}{% endif %}
+{% if let Some((panel, window, stage_query)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}{{ stage_query }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>
+{% if let Some(s) = stage_rules %}<section class="engine-stage-rules" aria-labelledby="engine-stage-rules-title">
+  <div class="section-head">
+    <h2 id="engine-stage-rules-title" class="section-title">Stage rules not used</h2>
+    <span class="muted">Released and Deployed rules do not run, and record no Activity, for a project without those delivery stages</span>
+  </div>
+  <form class="usage-filters" method="get" action="/ui/engine">
+    <input type="hidden" name="window" value="{{ window }}">
+    <div class="field">{{ s.picker }}</div>
+    <div class="field usage-actions"><button type="submit" class="secondary">Apply filter</button></div>
+  </form>
+  {% for g in s.groups %}<details class="engine-stage-group"><summary>{{ g.summary() }} {{ g.reason }}</summary>
+    <ul>{% for p in g.projects %}<li>{{ p }}</li>{% endfor %}</ul>
+  </details>{% endfor %}
+  {% if s.groups.is_empty() && s.filtered %}<p class="muted">Every stage rule runs for this project.</p>{% endif %}
+  {% if s.hidden > 0 %}<p class="muted engine-stage-hidden">{{ s.hidden_text() }}</p>{% endif %}
+</section>
+{% endif %}{% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
 {% endblock %}
