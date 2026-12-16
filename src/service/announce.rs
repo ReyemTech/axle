@@ -142,7 +142,9 @@ impl Notifier {
             self.nudge_engine(task).await;
         }
         if crate::service::delivery::followup::followup_pr(task).is_some() {
-            self.pusher_note(task).await;
+            // Boxed: its reads would otherwise sit in every caller's future (#494 overflowed
+            // a test's stack).
+            Box::pin(self.pusher_note(task)).await;
         }
     }
 
@@ -216,6 +218,14 @@ impl Notifier {
             }
             _ => return,
         };
+        // `task` (and the reads above) may be stale: a holder that renewed meanwhile still
+        // holds the branch. So the free note goes out only if the follow-up, read again now,
+        // is still not held. shortcut: a renewal landing between this read and the insert
+        // can still be told "free"; its own announcement re-posts "held" unless it read the
+        // thread first. A guarded store write would close that; upgrade if it shows up.
+        if subject == FREE_SUBJECT && self.held_now(task).await {
+            return;
+        }
         let message = Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),
@@ -233,6 +243,21 @@ impl Notifier {
         match self.store.insert_message(&message, None).await {
             Ok(stored) => self.message_created(&stored).await,
             Err(e) => eprintln!("axl: cannot post the pusher note on task {parent}: {e}"),
+        }
+    }
+
+    /// Whether follow-up `task`, read from the store now, is held by a session other than its
+    /// PR task's owner. A failed read counts as held: no "free" note on a guess.
+    async fn held_now(&self, task: &Task) -> bool {
+        use crate::service::delivery::followup::pushers;
+        let fresh = match self.store.get_task(task.id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+        match pushers(&*self.store, vec![fresh], self.clock.now()).await {
+            Ok(p) => p.iter().any(|p| !p.owner_held()),
+            Err(_) => true,
         }
     }
 

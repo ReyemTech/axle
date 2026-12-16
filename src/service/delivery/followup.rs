@@ -412,7 +412,7 @@ impl DeliveryService {
                 && t.status == TaskStatus::Claimed
                 && t.lease_expires_at.is_some_and(|e| e <= self.clock.now())
             {
-                self.notifier().pusher_note(&t).await;
+                Box::pin(self.notifier().pusher_note(&t)).await;
             }
         }
         let mut open = Vec::new();

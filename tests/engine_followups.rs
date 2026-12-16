@@ -915,3 +915,51 @@ store_matrix!(an_expired_holder_frees_the_branch, |store| async move {
     assert_eq!(notes[1].0, FREE_SUBJECT);
     assert!(notes[1].1.contains("you can push again"), "{}", notes[1].1);
 });
+
+store_matrix!(
+    a_holder_renewing_during_the_check_keeps_the_branch,
+    |store| async move {
+        use axle::service::delivery::followup::HELD_SUBJECT;
+        let paused = common::pausing_store::PausingStore::new(store);
+        let f = fx(paused.clone()).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let sub = f.followups().await.remove(0);
+        let fixer = IdentityService::resolve(
+            &*f.store,
+            &*f.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "mac".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(&*f.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        f.tasks.claim(&fixer, sub.id).await.unwrap();
+        f.advance(Duration::hours(2)).await;
+        // The observation reads the lapsed follow-up; the holder renews before its note goes
+        // out (the thread read is the note's last read).
+        let mut hold = paused.pause_at("task_thread");
+        let renew = async {
+            hold.reached().await;
+            f.store
+                .touch_heartbeat(fixer.session.id, f.clock.now())
+                .await
+                .unwrap();
+            f.tasks.renew(&fixer, sub.id).await.unwrap();
+            hold.resume();
+        };
+        let lapsed = failing(HEAD);
+        tokio::join!(f.project(&lapsed), renew);
+        let notes = pusher_notes(&f).await;
+        let subjects: Vec<&str> = notes.iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(subjects, [HELD_SUBJECT], "{notes:?}");
+    }
+);
