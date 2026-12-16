@@ -1,7 +1,7 @@
 {#- The searchable picker. Import with {% import "components/picker.html" as picker %} and call
     {% call picker::select("usage-agent", "agent", "Agent", agents) %}{% endcall %}, where
-    `agents` is a `PickerOptions` (src/ui/components/picker.rs: value, label, optional group
-    and whether each is selected). See DESIGN.md "Picker".
+    `agents` is a `PickerOptions` (src/ui/components/picker.rs: value, label, optional group,
+    optional hint and whether each is selected). See DESIGN.md "Picker".
 
     It renders a labelled native `<select data-picker>` that works without JavaScript;
     static/picker.js turns it into a combobox with a filterable listbox (chips when
@@ -17,6 +17,6 @@
 {% macro select(id, name, label, options, multiple = false, placeholder = "", src = "", label_hidden = false, required = false, attrs = "") -%}
 <label id="{{ id }}-label" {% if label_hidden %}class="visually-hidden" {% endif %}for="{{ id }}">{{ label }}</label>
 <select id="{{ id }}" name="{{ name }}" data-picker data-component="picker"{% if multiple %} multiple{% endif %}{% if required %} required{% endif %}{% if !placeholder.is_empty() %} data-picker-placeholder="{{ placeholder }}"{% endif %}{% if !src.is_empty() %} data-picker-src="{{ src }}"{% endif %}{% if !attrs.is_empty() %} {{ attrs|safe }}{% endif %}>
-{%- for g in options.groups() %}{% if let Some(group) = g.name %}<optgroup label="{{ group }}">{% for o in g.items %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</optgroup>{% else %}{% for o in g.items %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}{% endif %}{% endfor -%}
+{%- for g in options.groups() %}{% if let Some(group) = g.name %}<optgroup label="{{ group }}">{% for o in g.items %}<option value="{{ o.value }}"{% if !o.hint.is_empty() %} title="{{ o.hint }}" data-hint="{{ o.hint }}"{% endif %}{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</optgroup>{% else %}{% for o in g.items %}<option value="{{ o.value }}"{% if !o.hint.is_empty() %} title="{{ o.hint }}" data-hint="{{ o.hint }}"{% endif %}{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}{% endif %}{% endfor -%}
 </select>
 {%- endmacro %}

@@ -3,7 +3,8 @@
     back out of band); without script the section's Save button posts every row. Field
     names are `<key>:<field>` so one form holds a whole section. -#}
 {% import "components/ui.html" as ui %}
-<li class="row setting{% if r.wide %} setting-wide{% endif %}" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}" aria-disabled="{% if r.disabled_reason.is_some() %}true{% else %}false{% endif %}"{% if r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait" %} data-review-request-dependent{% endif %}{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
+{% import "components/picker.html" as picker %}
+<li class="row setting{% if r.wide %} setting-wide{% endif %}" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}" aria-disabled="{% if r.disabled_reason.is_some() %}true{% else %}false{% endif %}"{% if r.key == "review.request_message" || r.key == "review.reviewer_login" || r.key == "review.max_rounds" || r.key == "review.first_round_wait" %} data-review-request-dependent{% endif %}{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if refresh %} data-setting-refresh{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
   <div class="setting-main">
     <span class="row-title"{% if !r.tip.is_empty() %} title="{{ r.tip }}"{% endif %}>{{ r.label }}</span>
     <code class="row-key">{{ r.key }}</code>
@@ -21,10 +22,14 @@
   {% if !token.is_empty() %}
   <div class="setting-actions">
     {% if r.editable %}
-    <div class="setting-form">
+    {#- A row with a View JSON shows what its fields would save as you edit: the same parse
+        and checks as a save, writing nothing. -#}
+    <div class="setting-form"{% if !r.json.is_empty() %} data-setting-preview hx-post="/ui/settings/preview" hx-trigger="input changed delay:300ms, change" hx-target="next .setting-json-live" hx-swap="innerHTML"{% endif %}>
       {% for f in r.fields %}
       {% if f.control == "check" %}
       <label class="check"><input type="checkbox" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}{% if r.disabled_reason.is_some() %} disabled{% endif %}> {{ f.label }}</label>
+      {% else if f.control == "picker-multi" %}
+      <span class="field">{% call picker::select(r.key ~ "-" ~ f.name, r.key ~ ":" ~ f.name, f.label, f.picker(), multiple = true, placeholder = f.placeholder) %}{% endcall %}</span>
       {% else %}
       <span class="field">
         <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>
@@ -52,7 +57,7 @@
       {% endfor %}
     </div>
     {% if let Some(why) = r.error %}<p class="setting-error" data-setting-error>{{ why }}</p>{% endif %}
-    {% if !r.json.is_empty() %}<details class="setting-json"><summary>View JSON</summary><pre class="setting-json-value" tabindex="0">{{ r.json }}</pre><p class="hint">The saved value, read-only, to copy elsewhere.</p></details>{% endif %}
+    {% if !r.json.is_empty() %}<details class="setting-json"><summary>View JSON</summary><div class="setting-json-live"><pre class="setting-json-value" tabindex="0">{{ r.json }}</pre></div><p class="hint">What this row saves, read-only, to copy elsewhere; it follows your edits.</p></details>{% endif %}
     {% if r.overridden %}<button type="submit" class="link" formaction="/ui/settings/reset" formnovalidate name="key" value="{{ r.key }}" hx-post="/ui/settings/reset" hx-swap="none"{% if r.disabled_reason.is_some() %} disabled{% endif %}>{{ r.reset_label }}</button>{% endif %}
     {% else %}
     <a class="setting-defaults-link" href="/ui/settings?scope=user#setting-{{ r.key }}">Change in your defaults</a>

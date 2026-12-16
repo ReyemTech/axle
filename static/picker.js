@@ -156,6 +156,13 @@
       } else {
         text.textContent = whole;
       }
+      // A hint is a muted line under the label in the list; chips show the label only.
+      var hint = opt.getAttribute("data-hint");
+      if (hint) {
+        var line = el("span", "pick-hint");
+        line.textContent = hint;
+        text.appendChild(line);
+      }
       var word = el("span", "pick-mark", { "aria-hidden": "true" });
       word.textContent = "selected";
       row.appendChild(check);
@@ -598,6 +605,9 @@
     if (select.form) {
       select.form.addEventListener("reset", function () { setTimeout(resync, 0); });
     }
+    // The search text is never a value: its own `change` (on leaving the field after typing)
+    // stays here, so a form or row that saves on change hears only real choices (fire()).
+    input.addEventListener("change", function (e) { e.stopPropagation(); });
     // Form validation reports on the hidden select; send the person to the text field.
     select.addEventListener("invalid", function () { input.focus(); });
 

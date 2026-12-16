@@ -1,0 +1,3 @@
+{#- A row's live "View JSON" (src/ui/settings.rs, SettingJson; POST /ui/settings/preview):
+    the value the row's fields would save, or why a save would be refused. -#}
+{% if let Some(why) = error %}<p class="setting-error" role="status">{{ why }}</p>{% else %}<pre class="setting-json-value" tabindex="0">{{ json }}</pre>{% endif %}

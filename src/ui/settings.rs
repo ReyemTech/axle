@@ -9,7 +9,7 @@
 //! next request, publish `SettingsChanged`, and are recorded in the append-only settings
 //! log. Also `GET /ui`, which lands where `ui.default_view` says.
 
-use super::components::{Nav, Shell};
+use super::components::{Nav, PickerOptions, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -76,6 +76,10 @@ pub struct Choice {
     pub value: String,
     pub label: String,
     pub selected: bool,
+    /// A `picker-multi` option's group; blank for none.
+    pub group: &'static str,
+    /// A `picker-multi` option's description, under its label in the list.
+    pub hint: String,
 }
 
 /// One form control of a setting.
@@ -83,8 +87,10 @@ pub struct Field {
     /// The form field name.
     pub name: &'static str,
     pub label: &'static str,
-    /// `select`, `number`, `text`, `textarea`, `check`, or `lines` (the Settings list
-    /// editor: one entry per line, monospace, never wrapped, checked as you type).
+    /// `select`, `number`, `text`, `textarea`, `check`, `lines` (the Settings list
+    /// editor: one entry per line, monospace, never wrapped, checked as you type), or
+    /// `picker-multi` (the searchable picker with chips over `options`; the form posts the
+    /// field once per chosen value).
     pub control: &'static str,
     pub options: Vec<Choice>,
     pub value: String,
@@ -94,6 +100,20 @@ pub struct Field {
     pub placeholder: &'static str,
     /// A `lines` field's height in lines (it grows with what it holds).
     pub rows: usize,
+}
+
+impl Field {
+    /// A `picker-multi` field's options for `picker::select`.
+    pub fn picker(&self) -> PickerOptions {
+        self.options.iter().fold(PickerOptions::new(), |o, c| {
+            let o = if c.group.is_empty() {
+                o.option(&c.value, &c.label, c.selected)
+            } else {
+                o.grouped(c.group, &c.value, &c.label, c.selected)
+            };
+            o.hint(&c.hint)
+        })
+    }
 }
 
 /// The page's sections: `(anchor id, title)`, in order. A key's section comes from its
@@ -175,6 +195,9 @@ pub struct SettingRowView {
     token: String,
     /// Swap it in place of the row on the page (`hx-swap-oob`).
     oob: bool,
+    /// Sent with another key's write (`data-setting-refresh`): static/settings.js never
+    /// lets it replace a row edited since it was rendered.
+    refresh: bool,
     /// The scope the row shows (`user` or the project id): the out-of-band swap targets
     /// only a row of that scope, so a write to one scope never replaces another's row.
     scope: String,
@@ -328,9 +351,15 @@ impl RowContext {
                 &self.all,
                 &self.overridden_in,
                 self.effective.review_request_as() == "none",
+                self.effective
+                    .entries
+                    .iter()
+                    .find(|e| e.spec.key == "delivery.auto_merge_presets")
+                    .map_or(&Value::Null, |e| &e.value),
             ),
             token: token.to_string(),
             oob,
+            refresh: false,
             scope: self.scope.db_key(),
         })
     }
@@ -486,6 +515,8 @@ fn choices(key: &str, options: &[&str], selected: Option<&str>) -> Vec<Choice> {
             value: (*o).to_string(),
             label: label_of(key, o),
             selected: selected == Some(*o),
+            group: "",
+            hint: String::new(),
         })
         .collect()
 }
@@ -647,17 +678,61 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
     }
 }
 
-/// The presets a `delivery.auto_merge_tiers` value names, comma-separated.
-fn presets_text(v: &Value) -> String {
+/// The presets a `delivery.auto_merge_tiers` value names.
+fn preset_names(v: &Value) -> Vec<&str> {
     v.get("presets")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
+}
+
+/// The presets a `delivery.auto_merge_tiers` value names, comma-separated.
+fn presets_text(v: &Value) -> String {
+    preset_names(v).join(", ")
+}
+
+/// The presets picker's options: the built-in ones, then `custom:<name>` from `custom`
+/// (`delivery.auto_merge_presets`), each with its description; `selected` marked. A
+/// selected name that names no preset stays, selected and labelled "(unknown)", so a save
+/// never drops it unseen.
+fn preset_choices(selected: &[&str], custom: &Value) -> Vec<Choice> {
+    use crate::delivery::engine::tier_presets::{CUSTOM_PREFIX, builtin};
+    let choice = |value: String, label: String, group, hint: &str| Choice {
+        selected: selected.contains(&value.as_str()),
+        value,
+        label,
+        group,
+        hint: hint.to_string(),
+    };
+    let mut out: Vec<Choice> = builtin()
+        .iter()
+        .map(|p| choice(p.key.clone(), p.key.clone(), "Built-in", &p.description))
+        .collect();
+    if let Some(mine) = custom.as_object() {
+        out.extend(mine.iter().map(|(name, p)| {
+            let key = format!("{CUSTOM_PREFIX}{name}");
+            let hint = p["description"].as_str().unwrap_or_default();
+            choice(key.clone(), key, "Your presets", hint)
+        }));
+    }
+    unknown_presets(&mut out, selected.iter().copied());
+    out
+}
+
+/// Adds each of `names` that is not among `options` as a selected "(unknown)" option.
+fn unknown_presets<'a>(options: &mut Vec<Choice>, names: impl IntoIterator<Item = &'a str>) {
+    for name in names {
+        if !options.iter().any(|o| o.value == name) {
+            options.push(Choice {
+                value: name.to_string(),
+                label: format!("{name} (unknown)"),
+                selected: true,
+                group: "",
+                hint: "No such preset now: every path is high risk until you remove it."
+                    .to_string(),
+            });
+        }
+    }
 }
 
 /// `delivery.engine_rules` as `rule=owner` pairs, in rule order.
@@ -672,8 +747,9 @@ fn engine_rules_text(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The form controls for `e`, filled with its effective value.
-fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
+/// The form controls for `e`, filled with its effective value; `custom` is
+/// `delivery.auto_merge_presets` in effect (the presets picker offers them).
+fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
     let v = &e.value;
     match e.spec.kind {
         Kind::Bool => vec![select(
@@ -684,11 +760,15 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                     value: "true".into(),
                     label: "On".into(),
                     selected: v.as_bool() == Some(true),
+                    group: "",
+                    hint: String::new(),
                 },
                 Choice {
                     value: "false".into(),
                     label: "Off".into(),
                     selected: v.as_bool() != Some(true),
+                    group: "",
+                    hint: String::new(),
                 },
             ],
         )],
@@ -715,6 +795,8 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 value: "all".into(),
                 label: "All projects".into(),
                 selected: current == "all",
+                group: "",
+                hint: String::new(),
             }];
             // Hidden and no-longer-visible projects stay out, unless one is chosen.
             projects.extend(
@@ -724,6 +806,8 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                         value: p.key.clone(),
                         label: p.display_name.clone(),
                         selected: p.key == current,
+                        group: "",
+                        hint: String::new(),
                     }),
             );
             if current != "all" && !all.iter().any(|p| p.key == current) {
@@ -731,6 +815,8 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                     value: current.to_string(),
                     label: format!("{current} (no such project now)"),
                     selected: true,
+                    group: "",
+                    hint: String::new(),
                 });
             }
             vec![
@@ -859,15 +945,14 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 ),
                 Field {
                     name: "presets",
-                    label: "Presets, comma-separated (rust, node, react, nextjs, laravel, \
-                            helm, terraform, docs, custom:name)",
-                    control: "text",
-                    options: vec![],
-                    value: presets_text(v),
+                    label: "Presets",
+                    control: "picker-multi",
+                    options: preset_choices(&preset_names(v), custom),
+                    value: String::new(),
                     min: 0,
                     max: 0,
                     checked: false,
-                    placeholder: "rust, docs",
+                    placeholder: "Add presets",
                     rows: 0,
                 },
                 list("high", "High-risk paths, one glob per line", "src/store/**"),
@@ -913,6 +998,19 @@ fn echo_fields(fields: &mut [Field], key: &str, kind: Kind, form: &HashMap<Strin
                     for o in &mut f.options {
                         o.selected = &o.value == raw;
                     }
+                }
+            }
+            // The picker posts its field once per value; the form map joins them with
+            // commas (`form_map`). Nothing posted is nothing chosen, once the row was sent.
+            "picker-multi" => {
+                if row_posted {
+                    let raw = posted(f.name).map_or("", String::as_str);
+                    let names: Vec<&str> =
+                        raw.split([',', ' ']).filter(|n| !n.is_empty()).collect();
+                    for o in &mut f.options {
+                        o.selected = names.contains(&o.value.as_str());
+                    }
+                    unknown_presets(&mut f.options, names);
                 }
             }
             _ => {
@@ -961,6 +1059,7 @@ fn row(
     all: &[Project],
     overridden_in: &HashMap<String, Vec<(String, String)>>,
     review_requests_off: bool,
+    custom: &Value,
 ) -> SettingRow {
     let on_project = matches!(scope, SettingScope::Project(_));
     let editable = !on_project || e.spec.per_project;
@@ -1007,7 +1106,11 @@ fn row(
             "Reset to built-in default"
         },
         editable,
-        fields: if editable { fields(e, all) } else { vec![] },
+        fields: if editable {
+            fields(e, all, custom)
+        } else {
+            vec![]
+        },
         overridden_in: overridden_in.get(e.spec.key).cloned().unwrap_or_default(),
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
         wide: matches!(e.spec.kind, Kind::RiskTiers | Kind::RiskPresets),
@@ -1044,6 +1147,25 @@ fn write_error(e: SettingsError) -> UiError {
         SettingsError::Store(StoreError::NotFound(_)) => UiError::NotFound("No such project."),
         SettingsError::Store(e) => e.into(),
     }
+}
+
+/// A posted settings form as a map. The presets picker posts its field once per chosen
+/// value; those values join with commas, as the old comma-separated field posted them. Any
+/// other repeated field keeps its last value.
+fn form_map(pairs: Vec<(String, String)>) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (name, value) in pairs {
+        match out.get_mut(&name) {
+            Some(joined) if name == "presets" || name.ends_with(":presets") => {
+                joined.push(',');
+                joined.push_str(&value);
+            }
+            _ => {
+                out.insert(name, value);
+            }
+        }
+    }
+    out
 }
 
 /// The form field holding `key`'s `name`: the section form's `<key>:<name>`, else a bare
@@ -1249,7 +1371,17 @@ async fn answer(
         undo: changed,
         token: session.csrf.clone(),
     };
-    let mut res = Html(format!("{}{}", view.render()?, toast.render()?)).into_response();
+    let mut body = view.render()?;
+    // The risk-tiers picker offers your presets: when they change, its row comes back too
+    // (out of band, same scope), so a new `custom:<name>` can be picked without a reload.
+    if changed
+        && spec.key == "delivery.auto_merge_presets"
+        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true)
+    {
+        tiers.refresh = true;
+        body.push_str(&tiers.render()?);
+    }
+    let mut res = Html(format!("{body}{}", toast.render()?)).into_response();
     // The theme is on the page's <html>: a changed theme reloads the page.
     if changed && spec.key == "ui.theme" {
         res.headers_mut()
@@ -1264,8 +1396,9 @@ pub async fn set_setting(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     headers: HeaderMap,
-    Form(form): Form<HashMap<String, String>>,
+    Form(form): Form<Vec<(String, String)>>,
 ) -> UiResult<Response> {
+    let form = form_map(form);
     let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let key = form.get("key").map(String::as_str).unwrap_or_default();
     let done = async {
@@ -1276,6 +1409,50 @@ pub async fn set_setting(
     }
     .await;
     answer(&state, &session, &headers, scope, key, "Saved", done).await
+}
+
+/// The live "View JSON" of a row (`_setting_json.html`): the value the form would save, or
+/// why it would not.
+#[derive(Template)]
+#[template(path = "_setting_json.html")]
+struct SettingJson {
+    json: String,
+    error: Option<String>,
+}
+
+/// `POST /ui/settings/preview`: `scope`, `key` and the key's fields, as `set` takes them.
+/// Parses and checks them exactly as a save does, writes nothing, and answers with the
+/// pretty JSON a save would store, or the reason a save would be refused.
+pub async fn preview_setting(
+    State(state): State<AppState>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> UiResult<Response> {
+    let form = form_map(form);
+    let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
+    let key = form.get("key").map(String::as_str).unwrap_or_default();
+    let checked = crate::settings::check_key(scope, key)
+        .map_err(|e| write_error(SettingsError::Invalid(e)))
+        .and_then(|spec| form_value(spec.key, spec.kind, &form))
+        .and_then(|value| {
+            crate::settings::check(scope, key, &value)
+                .map_err(|e| write_error(SettingsError::Invalid(e)))
+        });
+    let view = match checked {
+        Ok((_, value)) => SettingJson {
+            json: serde_json::to_string_pretty(&value).unwrap_or_default(),
+            error: None,
+        },
+        Err(UiError::Invalid(why)) => SettingJson {
+            json: String::new(),
+            error: Some(why),
+        },
+        Err(UiError::BadRequest(why)) => SettingJson {
+            json: String::new(),
+            error: Some(why.to_string()),
+        },
+        Err(e) => return Err(e),
+    };
+    html(&view)
 }
 
 /// `POST /ui/settings/reset`: clears `key` in `scope`, so it inherits again.
@@ -1335,8 +1512,9 @@ pub async fn undo_setting(
 pub async fn save_section(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Form(form): Form<HashMap<String, String>>,
+    Form(form): Form<Vec<(String, String)>>,
 ) -> UiResult<Response> {
+    let form = form_map(form);
     let (scope, project) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let section = form.get("section").map(String::as_str).unwrap_or_default();
     let Some((section, _)) = SECTIONS.iter().find(|(id, _)| *id == section) else {

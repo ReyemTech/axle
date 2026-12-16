@@ -600,6 +600,7 @@ select[data-picker][data-picker-ready] {
 .pick-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 /* A project label's org, dimmer than its name (the text stays whole: `org › name`). */
 .pick-org, .project-org { color: var(--muted); font-weight: 400; }
+.pick-hint { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
 .pick-mark { flex: none; color: var(--muted); font-size: 12px; visibility: hidden; }
 .pick-opt[aria-selected="true"] { font-weight: 600; }
 .pick-opt[aria-selected="true"] :is(.pick-check, .pick-mark) { visibility: visible; }
