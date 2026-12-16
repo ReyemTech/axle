@@ -441,3 +441,545 @@ store_matrix!(
         );
     }
 );
+
+const SHA1: &str = "1111111111111111111111111111111111111111";
+const SHA2: &str = "2222222222222222222222222222222222222222";
+
+/// Links PR #7 to `task` straight in the store and gives it head `feat/pr` at `head`.
+async fn open_pr(env: &Env, by: &Resolved, task: &Task, head: &str) -> axle::domain::TaskPr {
+    open_pr_n(env, by, task, 7, "feat/pr", head).await
+}
+
+/// Links PR `n` to `task` straight in the store, its head `head_ref` at `head`.
+async fn open_pr_n(
+    env: &Env,
+    by: &Resolved,
+    task: &Task,
+    n: i64,
+    head_ref: &str,
+    head: &str,
+) -> axle::domain::TaskPr {
+    use axle::domain::{PrLinkedBy, PrState};
+    use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot};
+    env.store
+        .link_pr(&LinkPrRequest {
+            task: task.id,
+            pr: NewTaskPr {
+                repo: "reyemtech/axle".into(),
+                number: Some(n),
+                url: format!("https://github.com/reyemtech/axle/pull/{n}"),
+                linked_by: PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Agent(by.agent.id, by.session.id),
+            token: Some(by.session.token_id),
+            now: T0,
+        })
+        .await
+        .unwrap();
+    env.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "reyemtech/axle".into(),
+                number: n,
+                state: PrState::Open,
+                title: "Change".into(),
+                head_ref: head_ref.into(),
+                head_sha: head.into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    env.store
+        .task_prs(&[task.id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.number == Some(n))
+        .expect("the linked PR")
+}
+
+store_matrix!(push_records_on_held_tasks_on_that_branch, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let b = env.session("linux").await;
+    let mine = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+    let elsewhere = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, elsewhere.id, &ws("/w/b", Some("feat/b")))
+        .await
+        .unwrap();
+    // Same branch name, another worktree (another repository): not this push.
+    let twin = env.claimed(&a, false).await;
+    env.svc
+        .set_workspace(&a, twin.id, &ws("/w/other-repo", Some("feat/a")))
+        .await
+        .unwrap();
+    let theirs = env.claimed(&b, false).await;
+    env.svc
+        .set_workspace(&b, theirs.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+    assert_eq!(env.store.task_push(mine.id).await.unwrap(), None);
+
+    let got = env
+        .svc
+        .record_push(&a, "/w/a", "feat/a", SHA1, true, false, None, None)
+        .await
+        .unwrap();
+    assert_eq!(got, vec![mine.id], "only the session's task on that branch");
+    let p = env
+        .store
+        .task_push(mine.id)
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(
+        (p.branch.as_str(), p.head.as_str(), p.unpushed),
+        ("feat/a", SHA1, true)
+    );
+    assert_eq!(p.at, T0);
+    assert_eq!(env.store.task_push(elsewhere.id).await.unwrap(), None);
+    assert_eq!(env.store.task_push(theirs.id).await.unwrap(), None);
+    assert_eq!(env.store.task_push(twin.id).await.unwrap(), None);
+
+    // The next push replaces it.
+    env.clock.advance(Duration::minutes(1));
+    let upper = SHA2.to_uppercase();
+    env.svc
+        .record_push(&a, "/w/a", "feat/a", &upper, false, false, None, None)
+        .await
+        .unwrap();
+    let p = env.store.task_push(mine.id).await.unwrap().unwrap();
+    assert_eq!((p.head.as_str(), p.unpushed), (SHA2, false));
+    assert_eq!(p.at, T0 + Duration::minutes(1));
+
+    // The task's work moves to another worktree: the push no longer holds all of it.
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/moved", Some("feat/a")))
+        .await
+        .unwrap();
+    let moved = env.store.task_push(mine.id).await.unwrap().unwrap();
+    assert_eq!((moved.head.as_str(), moved.unpushed), (SHA2, true));
+    env.svc
+        .set_workspace(&a, mine.id, &ws("/w/a", Some("feat/a")))
+        .await
+        .unwrap();
+
+    // Nothing held on that branch: nothing recorded, no error.
+    assert!(
+        env.svc
+            .record_push(&a, "/w/a", "feat/none", SHA1, false, false, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Bad input is refused before the store.
+    for (path, branch, head) in [
+        ("/w/a", "", SHA1),
+        ("/w/a", "feat/a", "abc"),
+        ("/w/a", "feat/a", &"z".repeat(40)),
+        ("/w/a", "..", SHA1),
+        ("w/a", "feat/a", SHA1),
+    ] {
+        assert!(
+            matches!(
+                env.svc
+                    .record_push(&a, path, branch, head, false, false, None, None)
+                    .await,
+                Err(TaskError::InvalidField { .. })
+            ),
+            "{path:?} {branch:?} {head:?}"
+        );
+    }
+});
+
+store_matrix!(
+    push_matches_a_linked_pr_head_and_feeds_handoff_ready,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::handoff_ready;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        let pr = open_pr(&env, &a, &task, SHA1).await;
+        let task = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert!(!handoff_ready(&task, None, &pr), "no push recorded yet");
+
+        // No workspace branch: the PR's head branch matches.
+        let got = env
+            .svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, true, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![task.id]);
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(
+            !handoff_ready(&task, push.as_ref(), &pr),
+            "work left unpushed"
+        );
+
+        env.svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None, None)
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(
+            !handoff_ready(&task, push.as_ref(), &pr),
+            "PR head is not the push"
+        );
+
+        env.svc
+            .record_push(&a, "/w/pr", "feat/pr", SHA1, false, false, None, None)
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap();
+        assert!(handoff_ready(&task, push.as_ref(), &pr));
+        let p = push.clone().unwrap();
+        assert_eq!(p.session, a.session.id);
+        // Once the task works on that branch in another worktree, a push of the same branch
+        // name from here is another repository's.
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w/elsewhere", Some("feat/pr")))
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Not recorded; the move itself marked the earlier push unpushed.
+        let after = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((after.head.as_str(), after.unpushed), (SHA1, true));
+        let other_branch = axle::store::TaskPush {
+            branch: "feat/other".into(),
+            ..p.clone()
+        };
+        assert!(
+            !handoff_ready(&task, Some(&other_branch), &pr),
+            "another branch's push"
+        );
+        let other_owner = axle::store::TaskPush {
+            session: SessionId::new(),
+            ..p.clone()
+        };
+        assert!(
+            !handoff_ready(&task, Some(&other_owner), &pr),
+            "an earlier owner's push"
+        );
+
+        let closed = axle::domain::TaskPr {
+            state: axle::domain::PrState::Closed,
+            ..pr.clone()
+        };
+        assert!(!handoff_ready(&task, push.as_ref(), &closed), "PR closed");
+
+        // A finished task (no delivery stages here: straight to done) records nothing more.
+        let done = env
+            .svc
+            .complete(
+                &a,
+                task.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert!(
+            env.svc
+                .record_push(&a, "/w/pr", "feat/pr", SHA2, false, false, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!handoff_ready(&done, push.as_ref(), &pr));
+    }
+);
+
+store_matrix!(
+    an_older_branch_invalidation_never_replaces_a_newer_push,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::handoff_ready;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        let pr_b = open_pr_n(&env, &a, &task, 8, "feat/b", SHA2).await;
+        env.svc
+            .record_push(&a, "/w", "feat/a", SHA1, false, false, None, None)
+            .await
+            .unwrap();
+        // One call switches the worktree to `feat/b` and pushes it: B's clean report lands
+        // first, then the invalidation of A's watch.
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, None, None)
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/a", SHA1, true, true, None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the stale invalidation matches no task"
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            (push.branch.as_str(), push.head.as_str(), push.unpushed),
+            ("feat/b", SHA2, false)
+        );
+        let task = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert!(handoff_ready(&task, Some(&push), &pr_b));
+        // A fresh push of another branch that left work behind replaces it: only a watch's
+        // report is held back.
+        env.svc
+            .record_push(&a, "/w", "feat/a", SHA1, true, false, None, None)
+            .await
+            .unwrap();
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.branch.as_str(), push.unpushed), ("feat/a", true));
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, None, None)
+            .await
+            .unwrap();
+        // Unpushed work on the recorded branch still lands.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, true, false, None, None)
+            .await
+            .unwrap();
+        assert!(
+            env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
+    }
+);
+
+store_matrix!(
+    a_report_observed_before_the_recorded_push_never_replaces_it,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        open_pr_n(&env, &a, &task, 8, "feat/b", SHA2).await;
+        env.clock.advance(Duration::minutes(10));
+        let (t1, t2) = (T0 + Duration::minutes(1), T0 + Duration::minutes(2));
+        // A's report failed in an outage; B's push, observed later, reached the server.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(t2), None)
+            .await
+            .unwrap();
+        // A's fresh report, retried late: older than B's, so it changes nothing.
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/a", SHA1, true, false, Some(t1), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Nor does an older report on the recorded branch itself.
+        assert!(
+            env.svc
+                .record_push(&a, "/w", "feat/b", SHA2, true, false, Some(t1), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!(
+            (push.branch.as_str(), push.unpushed, push.at),
+            ("feat/b", false, t2)
+        );
+        // A report observed at the same time or later still lands.
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, true, true, Some(t2), None)
+            .await
+            .unwrap();
+        assert!(
+            env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
+        env.svc
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(t2), None)
+            .await
+            .unwrap();
+        assert!(
+            !env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
+
+        // A workspace move marks the push unpushed at the move's time: a clean report
+        // observed before the move, retried after it, cannot undo that.
+        let before_move = env.clock.now();
+        env.clock.advance(Duration::minutes(1));
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w/moved", Some("feat/b")))
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .record_push(
+                    &a,
+                    "/w/moved",
+                    "feat/b",
+                    SHA2,
+                    false,
+                    false,
+                    Some(before_move),
+                    None
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.unpushed, push.at), (true, t2));
+    }
+);
+
+store_matrix!(
+    a_new_owner_is_not_held_back_by_the_old_owner_push_time,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        env.clock.advance(Duration::minutes(10));
+        env.svc
+            .record_push(
+                &a,
+                "/w",
+                "feat/a",
+                SHA1,
+                true,
+                false,
+                Some(T0 + Duration::minutes(9)),
+                None,
+            )
+            .await
+            .unwrap();
+        env.svc.release(&a, task.id, None).await.unwrap();
+        match env.svc.claim(&b, task.id).await.unwrap() {
+            ClaimOutcome::Claimed(_) => {}
+            other => panic!("expected Claimed, got {other:?}"),
+        }
+        // B's clock lags A's: its push still lands, since A's time is not B's order.
+        let got = env
+            .svc
+            .record_push(
+                &b,
+                "/w",
+                "feat/a",
+                SHA1,
+                false,
+                false,
+                Some(T0 + Duration::minutes(5)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, vec![task.id]);
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.session, push.unpushed), (b.session.id, false));
+    }
+);
+
+store_matrix!(
+    a_lagging_agent_clock_is_moved_into_the_server_clock,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let task = env.claimed(&a, false).await;
+        open_pr_n(&env, &a, &task, 7, "feat/a", SHA1).await;
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w", Some("feat/a")))
+            .await
+            .unwrap();
+        env.clock.advance(Duration::minutes(10));
+        // The agent's clock runs a minute behind the server's.
+        let lag = Duration::minutes(1);
+        let agent = |server: OffsetDateTime| server - lag;
+        let now = agent(env.clock.now());
+        env.svc
+            .record_push(&a, "/w", "feat/a", SHA1, false, false, Some(now), Some(now))
+            .await
+            .unwrap();
+        // The task's work moves (server time), which marks the push unpushed.
+        env.clock.advance(Duration::seconds(30));
+        let moved = env.clock.now();
+        env.svc
+            .set_workspace(&a, task.id, &ws("/w2", Some("feat/a")))
+            .await
+            .unwrap();
+        // A report read 10 s before the move, sent 20 s after it: still refused.
+        env.clock.advance(Duration::seconds(20));
+        let stale = agent(moved - Duration::seconds(10));
+        assert!(
+            env.svc
+                .record_push(
+                    &a,
+                    "/w2",
+                    "feat/a",
+                    SHA1,
+                    false,
+                    false,
+                    Some(stale),
+                    Some(agent(env.clock.now()))
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A clean push read 10 s after the move lands, although the agent's own clock puts
+        // it 50 s before the move.
+        let fresh = agent(moved + Duration::seconds(10));
+        let got = env
+            .svc
+            .record_push(
+                &a,
+                "/w2",
+                "feat/a",
+                SHA1,
+                false,
+                false,
+                Some(fresh),
+                Some(agent(env.clock.now())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, vec![task.id]);
+        let push = env.store.task_push(task.id).await.unwrap().unwrap();
+        assert_eq!((push.unpushed, push.at), (false, fresh));
+    }
+);

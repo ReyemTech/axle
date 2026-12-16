@@ -1517,10 +1517,23 @@ pub trait Store: Send + Sync {
     /// Records where work lives (see `WorkspaceWrite` and `workspace_change` for the rule),
     /// in one transaction: each task whose workspace changes gets its row replaced and a
     /// `workspace` event appended (payload: `workspace_payload`). Returns the tasks that
-    /// changed; an explicit write the guard refuses changes nothing and returns none.
+    /// changed; an explicit write the guard refuses changes nothing and returns none. A
+    /// task whose path or branch changes has its recorded push marked unpushed.
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>>;
     /// The task's recorded workspace, if any.
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>>;
+    /// Records a push (`PushWrite`) on every task `w.session` holds (`planning`, `claimed`,
+    /// `blocked`, `review` or `delivering`) whose workspace is `w.path` on `w.branch`, or
+    /// that has a linked PR with head branch `w.branch` and no workspace on that branch
+    /// elsewhere, replacing the task's previous push. A watch's report (`w.watched`) never
+    /// replaces a push recorded for another branch: it is an older branch's, and the newer
+    /// push stands. Nor does any report observed before the push this session
+    /// recorded (`w.observed` earlier than `pushed_at`, both in the hook's clock; an
+    /// earlier owner's push does not hold back the new owner's), or before the task's
+    /// workspace last moved (`w.observed_server` earlier than `pushed_moved_at`). Returns those tasks' ids.
+    async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>>;
+    /// The task's last recorded push, if any.
+    async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>>;
 
     // ---- file reservations ----
 

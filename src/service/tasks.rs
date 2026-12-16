@@ -30,10 +30,11 @@ use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, Cover, EditRequest,
     InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
     Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
-    PriorityOutcome, PriorityRequest, RelateRequest, Related, RequestAdmission, RequestInsert,
-    ReservationSource, Store, StoreError, SubtreeDoneRequest, TaskFilter, TaskInsert,
-    TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event, normalize_paths,
-    overlaps_except, overlaps_with, paths_of, pr_file_globs, source_paths, stackable_branch,
+    PriorityOutcome, PriorityRequest, PushWrite, RelateRequest, Related, RequestAdmission,
+    RequestInsert, ReservationSource, Store, StoreError, SubtreeDoneRequest, TaskFilter,
+    TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event,
+    normalize_paths, overlaps_except, overlaps_with, paths_of, pr_file_globs, source_paths,
+    stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -3524,6 +3525,58 @@ impl TaskService {
             self.changed(t, TaskEventKind::Workspace).await;
         }
         Ok(changed.len())
+    }
+
+    /// Records a `git push` the caller's hook saw (`POST /v1/push`) on the tasks the session
+    /// holds there (`Store::record_push`). The worktree path and branch are checked like a
+    /// workspace's, the head must be a hex commit id. Returns the tasks recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_push(
+        &self,
+        caller: &Resolved,
+        path: &str,
+        branch: &str,
+        head: &str,
+        unpushed: bool,
+        watched: bool,
+        observed_at: Option<time::OffsetDateTime>,
+        sent_at: Option<time::OffsetDateTime>,
+    ) -> Result<Vec<TaskId>, TaskError> {
+        let ws = WorkspaceInput::new(path, Some(branch))?;
+        let now = self.clock.now();
+        let Some(branch) = ws.branch else {
+            return Err(TaskError::InvalidField {
+                field: "branch",
+                reason: "is required",
+            });
+        };
+        let head = head.trim();
+        if !matches!(head.len(), 40 | 64) || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(TaskError::InvalidField {
+                field: "head",
+                reason: "must be a full hex commit id",
+            });
+        }
+        Ok(self
+            .store
+            .record_push(&PushWrite {
+                session: caller.session.id,
+                path: &ws.path,
+                branch: &branch,
+                head: &head.to_ascii_lowercase(),
+                unpushed,
+                watched,
+                // The hook's own clock orders its reports (absent: now, for an older hook);
+                // shifted by its skew, `now - sent_at` (none without `sent_at`), and capped
+                // at now, the same moment is compared with workspace moves in server time.
+                observed: observed_at.unwrap_or(now),
+                observed_server: observed_at
+                    .map_or(now, |o| {
+                        o + sent_at.map_or(time::Duration::ZERO, |s| now - s)
+                    })
+                    .min(now),
+            })
+            .await?)
     }
 
     /// Sets a task's workspace explicitly (`task_update workspace`), for its creator or the

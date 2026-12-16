@@ -84,3 +84,60 @@ pub fn workspace_payload(
         "source": if explicit { "explicit" } else { "auto" },
     })
 }
+
+/// One `git push` the PostToolUse hook saw (`POST /v1/push`): the branch, the head its
+/// remote-tracking ref holds after the push, and whether the workspace still had work the
+/// push did not carry (commits ahead of that ref, or a dirty tree).
+#[derive(Debug, Clone)]
+pub struct PushWrite<'a> {
+    /// The pushing session; only tasks it holds are recorded.
+    pub session: SessionId,
+    /// The pushed worktree's root.
+    pub path: &'a str,
+    pub branch: &'a str,
+    pub head: &'a str,
+    pub unpushed: bool,
+    /// A watch's report (a resend, or a watched push no longer whole), not a push the
+    /// session just ran: it never replaces a push recorded for another branch.
+    pub watched: bool,
+    /// When the hook read the worktree, in the hook's clock. A report observed before the
+    /// push the same session recorded never replaces it, so a retry or a late report can
+    /// never move the record backwards; one session's reports share a clock, so no
+    /// transit time enters that order.
+    pub observed: OffsetDateTime,
+    /// The same moment in the server's clock (the hook's skew removed, capped at now), for
+    /// comparing with a workspace move, which is in server time.
+    pub observed_server: OffsetDateTime,
+}
+
+/// A task's last recorded push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPush {
+    /// The session that pushed.
+    pub session: SessionId,
+    pub branch: String,
+    pub head: String,
+    pub unpushed: bool,
+    pub at: OffsetDateTime,
+}
+
+/// Whether `task`'s PR `pr` holds all of the task's work, so any agent could pick up its
+/// follow-ups: the task is `claimed` or `delivering`, the PR is open, the task's current
+/// owner session last pushed the PR's head branch at the PR's head, and that push left
+/// nothing unpushed. Anything unknown is `false`.
+pub fn handoff_ready(
+    task: &crate::domain::Task,
+    push: Option<&TaskPush>,
+    pr: &crate::domain::TaskPr,
+) -> bool {
+    use crate::domain::{PrState, TaskStatus};
+    matches!(task.status, TaskStatus::Claimed | TaskStatus::Delivering)
+        && pr.task_id == task.id
+        && pr.state == PrState::Open
+        && push.is_some_and(|p| {
+            !p.unpushed
+                && task.owner_session_id == Some(p.session)
+                && pr.head_ref.as_deref() == Some(p.branch.as_str())
+                && pr.head_sha.as_deref() == Some(p.head.as_str())
+        })
+}

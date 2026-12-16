@@ -199,6 +199,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("tasks", "project_id", &["projects"], C),
         ("tasks", "parent_id", &["tasks"], C),
         ("tasks", "owner_session_id", &["sessions"], C),
+        ("tasks", "pushed_session", &["sessions"], C),
         ("tasks", "owner_agent_id", &["agents"], C),
         ("tasks", "created_by_agent_id", &["agents"], C),
         ("tasks", "created_by_session_id", &["sessions"], C),

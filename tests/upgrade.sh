@@ -293,7 +293,12 @@ normalize_export() {
   ' "$1"
 }
 normalize_export "$RUN_DIR/before.ndjson" >"$RUN_DIR/before.json"
-normalize_export "$RUN_DIR/after.ndjson" >"$RUN_DIR/after.json"
+# A migration may add columns (expand only): compare just the columns each table had before.
+normalize_export "$RUN_DIR/after.ndjson" \
+  | jq -c --slurpfile before "$RUN_DIR/before.json" '
+      ($before[0] | map({key: .table, value: (.row | keys)}) | from_entries) as $cols
+      | map(.table as $t | .row |= with_entries(select(.key as $k | ($cols[$t] // []) | any(. == $k))))
+    ' >"$RUN_DIR/after.json"
 diff -u "$RUN_DIR/before.json" "$RUN_DIR/after.json" \
   || die "durable fixture records changed during the database upgrade"
 

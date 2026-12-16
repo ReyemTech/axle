@@ -826,6 +826,39 @@ heartbeat. `204` with no body; a path that is not absolute is `400`.
 change appends a `workspace` event to the task's history. A workspace set explicitly with
 `task_update` is kept while the task's owner is the same and the reported path differs.
 
+## `POST /v1/push`
+
+A `git push` the session's `post-tool-use` hook saw ([the last push](delivery.md#the-last-push)),
+recorded on the tasks the session holds in that worktree on that branch. `204` with no
+body; a `path` that is not absolute, a branch that is not a git branch name, or a head that
+is not a full hex commit id, is `400`.
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "path": "/Users/me/code/web-app",
+  "branch": "feat/rotate-keys",
+  "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+  "unpushed": false,
+  "watched": false,
+  "observed_at": "2026-12-15T14:01:00Z",
+  "sent_at": "2026-12-15T14:01:02Z"
+}
+```
+
+`watched` (default `false`) marks a report the hook sends for a worktree it watches after
+an earlier push, not a push it just saw. Such a report never replaces a push recorded for
+another branch.
+
+`observed_at` (optional, RFC 3339; absent is now) is when the hook read the worktree, in the
+hook's clock, and `sent_at` (optional) the hook's clock when it sent the report. A report
+observed before the push the same session last recorded for the task changes nothing, so a
+retried or late report never moves the record backwards; one session's reports share a
+clock, so their order needs no conversion. For comparing with a workspace move (server
+time), the server shifts `observed_at` by `now - sent_at` into its own clock (no shift
+without `sent_at`) and caps it at now: a report observed before the task's workspace last
+moved changes nothing either.
+
 ## `POST /v1/resume`
 
 Used by the `session-start` hook after a compaction, `/clear` or resume. Records

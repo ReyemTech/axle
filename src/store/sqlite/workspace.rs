@@ -4,11 +4,12 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::domain::{Task, TaskEvent, TaskEventKind, TaskId, Workspace};
 use crate::store::{
-    StoreResult, StoredWorkspace, WorkspaceWrite, workspace_change, workspace_payload,
+    PushWrite, StoreResult, StoredWorkspace, TaskPush, WorkspaceWrite, workspace_change,
+    workspace_payload,
 };
 
 use super::SqliteStore;
-use super::common::{insert_event, live_agent, opt_uuid, task_from, ts};
+use super::common::{insert_event, live_agent, opt_uuid, task_from, ts, uuid_of};
 
 /// The task's stored workspace, as `workspace_change` reads it.
 async fn stored_workspace(
@@ -34,6 +35,33 @@ async fn stored_workspace(
         })
     })
     .transpose()
+}
+
+/// A task whose work moved (another path or branch) no longer has its recorded push hold
+/// all of it: the push is marked unpushed (`handoff_ready` is false) until the next one,
+/// and the move's time (server clock) is kept, so a late report observed before the move
+/// cannot undo it.
+async fn invalidate_push(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    stored: Option<&StoredWorkspace>,
+    next: &StoredWorkspace,
+    now: time::OffsetDateTime,
+) -> StoreResult<()> {
+    if stored.is_some_and(|s| s.path == next.path && s.branch == next.branch) {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE tasks SET pushed_unpushed = 1, pushed_moved_at = ?3
+          WHERE scope_id = ?1 AND id = ?2 AND pushed_head IS NOT NULL",
+    )
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(ts::enc(now))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
 }
 
 impl SqliteStore {
@@ -102,6 +130,7 @@ impl SqliteStore {
             .bind(ts::enc(w.now))
             .execute(&mut *tx)
             .await?;
+            invalidate_push(&mut tx, in_scope, task.id, stored.as_ref(), &next, w.now).await?;
             let event = TaskEvent {
                 id: uuid::Uuid::now_v7(),
                 task_id: task.id,
@@ -140,6 +169,73 @@ impl SqliteStore {
                 branch: r.try_get("branch")?,
                 explicit: r.try_get("explicit")?,
                 updated_at: ts::dec(&at)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "UPDATE tasks
+                SET pushed_branch = ?3, pushed_head = ?4, pushed_unpushed = ?5, pushed_at = ?6,
+                    pushed_session = ?2
+              WHERE scope_id = ?1 AND owner_session_id = ?2
+                AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
+                AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)
+                AND (pushed_at IS NULL OR pushed_session IS NOT ?2 OR pushed_at <= ?6)
+                AND (pushed_moved_at IS NULL OR pushed_moved_at <= ?9)
+                AND (EXISTS (SELECT 1 FROM task_workspaces w
+                              WHERE w.scope_id = ?1 AND w.task_id = tasks.id
+                                AND w.branch = ?3 AND w.path = ?7)
+                     OR (EXISTS (SELECT 1 FROM task_prs p
+                                  WHERE p.scope_id = ?1 AND p.task_id = tasks.id
+                                    AND p.head_ref = ?3)
+                         AND NOT EXISTS (SELECT 1 FROM task_workspaces w
+                                          WHERE w.scope_id = ?1 AND w.task_id = tasks.id
+                                            AND w.branch = ?3 AND w.path <> ?7)))
+              RETURNING id",
+        )
+        .bind(in_scope)
+        .bind(w.session.to_string())
+        .bind(w.branch)
+        .bind(w.head)
+        .bind(w.unpushed)
+        .bind(ts::enc(w.observed))
+        .bind(w.path)
+        .bind(w.watched)
+        .bind(ts::enc(w.observed_server))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut ids: Vec<TaskId> = rows
+            .iter()
+            .map(|id| uuid_of(id))
+            .collect::<StoreResult<_>>()?;
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub(super) async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
+        let in_scope = self.db.scope();
+        let row = sqlx::query(
+            "SELECT pushed_session, pushed_branch, pushed_head, pushed_unpushed, pushed_at FROM tasks
+              WHERE scope_id = ?1 AND id = ?2 AND pushed_head IS NOT NULL",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        row.map(|r| {
+            let at: String = r.try_get("pushed_at")?;
+            let session: String = r.try_get("pushed_session")?;
+            Ok(TaskPush {
+                session: uuid_of(&session)?,
+                branch: r.try_get("pushed_branch")?,
+                head: r.try_get("pushed_head")?,
+                unpushed: r.try_get("pushed_unpushed")?,
+                at: ts::dec(&at)?,
             })
         })
         .transpose()

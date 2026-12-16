@@ -20,10 +20,11 @@ use super::{
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
     Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
     PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
-    Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation,
-    ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
-    StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
-    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    PushWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
+    Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied,
+    Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush, TransitionRequest,
+    Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
+    WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -1527,6 +1528,14 @@ impl Store for SqliteStore {
 
     async fn task_workspace(&self, task: TaskId) -> StoreResult<Option<Workspace>> {
         SqliteStore::task_workspace(self, task).await
+    }
+
+    async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>> {
+        SqliteStore::record_push(self, w).await
+    }
+
+    async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
+        SqliteStore::task_push(self, task).await
     }
 
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {

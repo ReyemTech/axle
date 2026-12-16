@@ -97,6 +97,41 @@ The rules agents get at session start say the same: report the PR at once with
 `task_update`, put the short id in the branch name, and after `task_complete` consider the
 task handed over.
 
+### The last push
+
+After a shell call that runs `git push` (also `cd <dir> && git push` and `git -C <dir>
+push`; only a push of the checked-out branch to `origin`, not a dry run), the
+`post-tool-use` hook reads the pushed folder and reports, with
+[`POST /v1/push`](http-api.md#post-v1push):
+
+- the worktree root and the checked-out branch;
+- the head `origin/<branch>` holds after the push (always origin's, where the PR lives);
+- whether anything was left unpushed: the checked-out commit is not that head (commits
+  ahead, a reset, a rebase), or the tree is dirty (untracked files included).
+
+Axle records it on each task the session holds (planning, claimed, blocked, review or
+delivering) whose workspace is that worktree on that branch, or that has a linked PR with
+that head branch and no workspace on the same branch in another worktree; the push replaces
+the task's previous one. After a push that left nothing unpushed, the hook re-reads that
+worktree on each later edit or shell call. Once it finds anything else (an edit, a commit,
+another branch or head, a push of another branch from that worktree, a worktree git cannot
+read) it reports that push as unpushed, so a clean push never outlives the work that
+follows it. A report that does not reach the server is sent again on a later call. A
+watch's report never replaces a newer push recorded for another branch of the task, and
+every report carries the time the hook read the worktree: one observed before the push the
+same session last recorded is refused, so a retried or late report never moves the record
+backwards. Reports also carry the hook's clock at sending, so the server can tell whether a
+report was observed before the task's workspace last moved, even when the agent's clock
+runs behind or ahead; such a report is refused too. When a
+task's workspace moves to another worktree or branch, its recorded push counts as unpushed
+until the next push.
+
+A PR is **handoff-ready** when its task is claimed or delivering, the PR is open, and the
+task's current owner session last pushed the PR's head branch at the PR's head with nothing
+left unpushed: everything needed to fix the PR is on the branch. Anything unknown counts as
+not ready. The hook is fail-open: outside git, on a detached head, or with no
+remote-tracking ref it sends nothing.
+
 ## What happens at `task_complete`
 
 | Project stages | Task has a linked PR | Result |
