@@ -1,11 +1,11 @@
-# syntax=docker/dockerfile:1
 # The load and soak harness (examples/soak.rs) as an image, for a remote-mode run inside a
 # cluster against a staging Axle (deploy/soak/job.yaml). It holds only the harness, not `axl`:
 # local mode, which starts its own server, is for a workstation. Built for linux/arm64 by the
 # manual "soak image" workflow (.github/workflows/soak-image.yml):
 #
 #   docker buildx build -f Dockerfile.soak --platform linux/arm64 -t axle-soak .
-FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+# Docker Hub images via mirror.gcr.io: anonymous Docker Hub pulls from CI hit 429s.
+FROM mirror.gcr.io/library/rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 # aws-lc-rs (via rustls) builds from source and needs a C toolchain and cmake on some targets.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang \

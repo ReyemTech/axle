@@ -1,10 +1,10 @@
-# syntax=docker/dockerfile:1
 # Release image: packages the `axl` binaries that the Release workflow already built and
 # published, so nothing compiles here. docker.yml downloads them into bin/<arch>/axl.
 # For a local build from source, use ./Dockerfile.
 
 # Runs on the build machine's own arch, so no emulation is needed for either platform.
-FROM --platform=$BUILDPLATFORM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS fs
+# Docker Hub images via mirror.gcr.io: anonymous Docker Hub pulls from CI hit 429s.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS fs
 RUN mkdir -p /out/data
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f

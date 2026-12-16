@@ -233,7 +233,7 @@ jobs:
         shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     services:
       postgres:
-        image: postgres:17
+        image: mirror.gcr.io/library/postgres:17
         env:
           POSTGRES_PASSWORD: x
         ports:
@@ -294,7 +294,7 @@ jobs:
     services:
       postgres:
         # An empty image skips the service.
-        image: ${{ needs.changes.outputs.pg == 'true' && 'postgres:17' || '' }}
+        image: ${{ needs.changes.outputs.pg == 'true' && 'mirror.gcr.io/library/postgres:17' || '' }}
         env:
           POSTGRES_PASSWORD: x
         ports:
@@ -496,7 +496,7 @@ jobs:
         backend: [sqlite, postgres]
     services:
       postgres:
-        image: postgres:17
+        image: mirror.gcr.io/library/postgres:17
         env:
           POSTGRES_USER: axle
           POSTGRES_PASSWORD: axle
