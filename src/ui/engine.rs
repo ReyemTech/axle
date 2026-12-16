@@ -18,24 +18,15 @@ use crate::delivery::engine::budget;
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::domain::DeliveryStage;
 use crate::http::AppState;
-use crate::service::engine_api::{self, EngineApiError};
+use crate::service::engine_api;
 use crate::service::engine_health::{
     EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow,
 };
 use crate::service::settings;
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, ENGINE_LIST_MAX, EngineAction,
-    EngineActionFilter, PrKey, ReadPath, WorkOrigin,
+    EngineActionFilter, PrKey,
 };
-
-/// The page's error for a service error: the same messages the page always gave.
-fn ui_error(e: EngineApiError) -> UiError {
-    match e {
-        EngineApiError::BadRequest(why) => UiError::BadRequest(why),
-        EngineApiError::Store(e) => e.into(),
-        other => UiError::Invalid(other.to_string()),
-    }
-}
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
@@ -469,7 +460,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
     let source = given(&q.source);
     if source
         .as_deref()
-        .is_some_and(|w| !source_words().contains(&w))
+        .is_some_and(|w| !engine_api::source_words().contains(&w))
     {
         return Err(UiError::BadRequest("Unknown source."));
     }
