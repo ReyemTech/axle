@@ -663,3 +663,62 @@ async fn a_check_patched_before_a_new_head_is_not_replayed_onto_it() {
     );
     assert!(s.stale.contains(SnapField::Checks));
 }
+
+#[tokio::test]
+async fn checks_folded_out_of_the_history_stay_stale_and_the_rollup_is_not_judged() {
+    use axle::delivery::engine::model::CheckRollup;
+    use axle::delivery::engine::patch::store_read;
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let base = stored(&f).await;
+    // A read starts; 25 checks pass while it runs: more than the history keeps.
+    let start = f.clock.now() + time::Duration::seconds(30);
+    f.clock.advance(time::Duration::minutes(1));
+    for i in 0..25 {
+        deliver_event(
+            &f,
+            "check_run",
+            &format!("c{i}"),
+            &check_run(&format!("job{i}"), "completed", Some("success")),
+        )
+        .await;
+    }
+    let s = stored(&f).await;
+    assert_eq!(s.patches.len(), 20);
+    assert!(s.patches.iter().any(|p| p.folded), "the fold is recorded");
+    let mut early = base.clone();
+    early.read_started_at = Some(start);
+    early.taken_at = f.clock.now() + time::Duration::minutes(1);
+    early.mark_full_read(start);
+    store_read(&*f.store, &early, None, f.clock.now())
+        .await
+        .unwrap();
+    let s = stored(&f).await;
+    assert!(
+        s.stale.contains(SnapField::Checks),
+        "the replay is incomplete"
+    );
+    assert!(s.checks.items.len() < 25);
+    // The next full read: the rollup is not judged on the incomplete set, and the
+    // checks are fresh again.
+    let mut later = base.clone();
+    later.checks.rollup = CheckRollup::Passing;
+    let at = f.clock.now() + time::Duration::minutes(3);
+    later.read_started_at = Some(at);
+    later.taken_at = at;
+    later.mark_full_read(at);
+    store_read(&*f.store, &later, None, at).await.unwrap();
+    let drift = f.store.patch_drift(date!(2026 - 12 - 09)).await.unwrap();
+    let rollup = drift.iter().find(|d| d.field == "rollup").unwrap();
+    assert_eq!(
+        (rollup.patched, rollup.confirmed, rollup.corrected),
+        (25, 0, 0)
+    );
+    // The folded entry's checks are not judged (whose they are is lost); the other 19 are.
+    let checks = drift.iter().find(|d| d.field == "checks").unwrap();
+    assert_eq!(checks.confirmed + checks.corrected, 19);
+    let s = stored(&f).await;
+    assert!(s.stale.is_empty() && s.patches.is_empty());
+}

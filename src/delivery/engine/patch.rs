@@ -181,8 +181,10 @@ pub fn apply(
                 check: None,
                 review: None,
                 head: None,
+                folded: false,
             });
-            super::model::trim_patches(&mut s.patches);
+            let lost = super::model::trim_patches(&mut s.patches);
+            s.stale = s.stale.union(lost);
             return PatchOutcome::Applied { written, staled };
         }
         return PatchOutcome::Ignored("already in the snapshot");
@@ -244,6 +246,7 @@ pub fn apply(
         check: None,
         review: None,
         head: None,
+        folded: false,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -305,6 +308,7 @@ pub fn apply_fact(
             _ => None,
         },
         head: Some(s.change.head_sha.clone()),
+        folded: false,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -462,7 +466,8 @@ fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet)
         }
     };
     if entry.state == state {
-        return Err("already in the snapshot");
+        // The state stands; the position and other members may have moved.
+        return Ok((FieldSet::EMPTY, unknown));
     }
     entry.state = state;
     Ok((queue, unknown))
@@ -610,22 +615,35 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             };
             // A check is judged only at its head (a review stands across heads).
             let other_head = f == SnapField::Checks && !at_head(p, &read.change.head_sha);
-            if waits || (per_item && other_head) {
+            // A fold merged other items' patches into this one: whose item it judges is lost.
+            let folded = p.folded && matches!(f, SnapField::Checks | SnapField::Reviews);
+            if waits || folded || (per_item && other_head) {
                 continue;
             }
+            // The one check or review the patch wrote, as the read found it. An item the
+            // read lacks counts only when the read holds them all: a cut one may have left it
+            // out, so it is not judged.
             let confirmed = match (f, &p.check, &p.review) {
-                // The one check or review the patch wrote, as the read found it.
                 (SnapField::Checks, Some(c), _) => read
                     .checks
                     .items
                     .iter()
-                    .any(|r| r.name == c.name && r.source == c.source && r.state == c.state),
+                    .filter(|r| r.name == c.name && r.source == c.source)
+                    .map(|r| r.state == c.state)
+                    .reduce(|a, b| a || b)
+                    .or(read.checks.complete.then_some(false)),
                 (SnapField::Reviews, _, Some((id, verdict))) => read
                     .reviews
                     .items
                     .iter()
-                    .any(|r| r.id.as_deref() == Some(id.as_str()) && r.verdict == *verdict),
-                _ => same(read, stored, f),
+                    .filter(|r| r.id.as_deref() == Some(id.as_str()))
+                    .map(|r| r.verdict == *verdict)
+                    .reduce(|a, b| a || b)
+                    .or(read.reviews.complete.then_some(false)),
+                _ => Some(same(read, stored, f)),
+            };
+            let Some(confirmed) = confirmed else {
+                continue;
             };
             judged.push(Judged {
                 field: f.as_str(),
@@ -643,6 +661,7 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
         && !later.contains(SnapField::Checks)
         && at_head(p, &read.change.head_sha)
         && at_head(p, &stored.change.head_sha)
+        && !before.iter().any(|p| p.folded)
     {
         judged.push(Judged {
             field: ROLLUP_FIELD,
@@ -1705,5 +1724,39 @@ mod tests {
         early.mark_full_read(T + time::Duration::minutes(2));
         assert!(rebase(&mut early, &stored).is_empty());
         assert!(early.stale.contains(SnapField::Checks));
+    }
+
+    #[test]
+    fn a_cut_read_does_not_judge_an_item_it_left_out() {
+        let at = T + time::Duration::minutes(10);
+        let judged = |read: &PrSnapshot, stored: &PrSnapshot, field: &str| {
+            rebase(&mut read.clone(), stored)
+                .into_iter()
+                .filter(|j| j.field == field)
+                .map(|j| j.confirmed)
+                .collect::<Vec<_>>()
+        };
+        // A patched check the read lacks: corrected when the read holds every check,
+        // unjudged when it was cut at its page.
+        let mut stored = snap();
+        go_fact(
+            &mut stored,
+            &check_fact("aaa", Some(check("ci", CheckState::Passing))),
+        );
+        let mut read = snapshot("aaa");
+        read.taken_at = at;
+        read.mark_full_read(at);
+        assert_eq!(judged(&read, &stored, "checks"), vec![false]);
+        read.checks.complete = false;
+        assert!(judged(&read, &stored, "checks").is_empty());
+        // The same for a patched review outside the reviews the read returned.
+        let mut stored = snap();
+        go_fact(&mut stored, &review("r1", Verdict::Approved));
+        let mut read = snapshot("aaa");
+        read.taken_at = at;
+        read.mark_full_read(at);
+        assert_eq!(judged(&read, &stored, "reviews"), vec![false]);
+        read.reviews.complete = false;
+        assert!(judged(&read, &stored, "reviews").is_empty());
     }
 }
