@@ -43,6 +43,11 @@
     const rule = token("--rule");
     const font = `12px ${getComputedStyle(document.body).fontFamily}`;
     const x = labels.map((_, i) => i);
+    // A week with a value but none either side draws no line, so it gets a dot. Empty
+    // weeks stay gaps: they mean no data, not zero.
+    const isolated = x.filter(
+      (i) => values[i] != null && values[i - 1] == null && values[i + 1] == null,
+    );
     const width = Math.max(el.clientWidth, 120);
     const height = spark ? 40 : 160;
     // The hovered point in words; the aria-label already says every value.
@@ -69,7 +74,7 @@
       width,
       height,
       legend: { show: false },
-      padding: spark ? [4, 2, 4, 2] : [8, 16, 0, 0],
+      padding: spark ? [4, 4, 4, 4] : [8, 16, 0, 0],
       select: { show: false },
       cursor: { y: false, drag: { x: false, y: false }, points: { show: spark } },
       scales: {
@@ -95,7 +100,18 @@
       series: [
         {},
         spark
-          ? { stroke: ink, width: 1.5, points: { show: false } }
+          ? {
+              stroke: ink,
+              width: 1.5,
+              spanGaps: false,
+              points: {
+                show: false,
+                size: 5,
+                stroke: ink,
+                fill: ink,
+                filter: () => (isolated.length ? isolated : null),
+              },
+            }
           : {
               stroke: ink,
               fill: ink,

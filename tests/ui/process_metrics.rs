@@ -662,6 +662,15 @@ async fn process_metrics_charts_carry_data_and_text() {
         "7"
     );
     assert!(p95.select(&sel("[data-chart]")).next().is_none());
+    // A week without samples is a null, a gap charts.js keeps (and marks a value with no
+    // neighbour as a dot), never a zero.
+    let empty = tile("plan_approval")
+        .select(&sel("[data-chart=spark]"))
+        .next()
+        .unwrap();
+    let empty: Vec<Option<f64>> =
+        serde_json::from_str(empty.value().attr("data-values").unwrap()).unwrap();
+    assert_eq!(empty, [None; 12]);
     // The follow-up sparkline says the weekly table's values, week by week.
     let spark = tile("followup-rate")
         .select(&sel("[data-chart=spark]"))
