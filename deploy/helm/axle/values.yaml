@@ -84,7 +84,13 @@ trustedProxyHeader: null
 # in an existing Secret, mounted as AXL_GITHUB_MERGE_TOKEN for the task page's Merge PR
 # (docs/delivery.md#merging-from-the-task-page). Empty name: nothing merges from the UI. It
 # needs tokenSecret too. In the same Secret as the read token, give it its own key.
+#
+# webhookUrl: where GitHub delivers webhooks, set as AXL_GITHUB_WEBHOOK_URL, when that public
+# address differs from publicUrl (a private UI behind a public hooks host), for example
+# https://hooks.example.com/v1/forge/github/webhook. Empty: publicUrl plus
+# /v1/forge/github/webhook. `axl github app sync` keeps the App on this address.
 github:
+  webhookUrl: ""
   tokenSecret:
     name: ""
     key: token

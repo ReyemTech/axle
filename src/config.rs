@@ -34,6 +34,8 @@ pub enum ConfigError {
          digits and . : / - [ ], got {0:?}"
     )]
     BadPublicUrl(String),
+    #[error("AXL_GITHUB_WEBHOOK_URL must be an absolute http(s) URL, got {0:?}")]
+    BadGithubWebhookUrl(String),
     #[error(
         "AXL_SECRET_KEY must be 32 bytes in standard base64 (for example: openssl rand -base64 32)"
     )]
@@ -371,6 +373,10 @@ pub struct ServerConfig {
     pub cookie_secure: bool,
     /// The address clients reach this server at (`AXL_PUBLIC_URL`), without a trailing `/`.
     pub public_url: Option<String>,
+    /// Where GitHub delivers webhooks (`AXL_GITHUB_WEBHOOK_URL`), when that public address
+    /// differs from `AXL_PUBLIC_URL` (a private UI behind a public hooks host). Unset: the
+    /// public URL plus the webhook path.
+    pub github_webhook_url: Option<String>,
     /// Header naming the client IP behind a proxy (`AXL_TRUSTED_PROXY_HEADER`); its right-most
     /// entry keys the per-IP limits. Unset: the socket address is used and the header ignored.
     pub trusted_proxy_header: Option<String>,
@@ -426,6 +432,23 @@ fn parse_public_url(raw: &str) -> Result<Option<String>, ConfigError> {
         return Err(bad());
     }
     Ok(Some(url.to_string()))
+}
+
+/// A validated `AXL_GITHUB_WEBHOOK_URL`: trimmed, an absolute http(s) URL with a host.
+fn parse_github_webhook_url(raw: &str) -> Result<Option<String>, ConfigError> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match url::Url::parse(value) {
+        Ok(u)
+            if matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some_and(|h| !h.is_empty()) =>
+        {
+            Ok(Some(value.to_string()))
+        }
+        _ => Err(ConfigError::BadGithubWebhookUrl(raw.to_string())),
+    }
 }
 
 const DEFAULT_BIND: &str = "127.0.0.1:7420";
@@ -604,6 +627,10 @@ impl ServerConfig {
             slow_request_ms: non_negative(&get, "AXL_SLOW_REQUEST_MS", 1000)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
             public_url,
+            github_webhook_url: match get("AXL_GITHUB_WEBHOOK_URL") {
+                Some(raw) => parse_github_webhook_url(&raw)?,
+                None => None,
+            },
             trusted_proxy_header,
             prices_file: get("AXL_PRICES_FILE")
                 .map(|v| v.trim().to_string())
@@ -1467,6 +1494,34 @@ mod tests {
             let e = cfg(&[("AXL_PUBLIC_URL", bad)]).unwrap_err();
             assert!(matches!(e, ConfigError::BadPublicUrl(_)), "{bad}: {e}");
             assert!(e.to_string().contains("AXL_PUBLIC_URL"), "{e}");
+        }
+    }
+
+    #[test]
+    fn github_webhook_url_parsed() {
+        let c = cfg(&[(
+            "AXL_GITHUB_WEBHOOK_URL",
+            " https://hooks.example.com/v1/forge/github/webhook ",
+        )])
+        .unwrap();
+        assert_eq!(
+            c.github_webhook_url.as_deref(),
+            Some("https://hooks.example.com/v1/forge/github/webhook")
+        );
+        assert_eq!(cfg(&[]).unwrap().github_webhook_url, None);
+        let c = cfg(&[("AXL_GITHUB_WEBHOOK_URL", "  ")]).unwrap();
+        assert_eq!(c.github_webhook_url, None);
+        for bad in [
+            "hooks.example.com/x",
+            "ftp://hooks.example.com",
+            "https://",
+            "/v1/x",
+        ] {
+            let e = cfg(&[("AXL_GITHUB_WEBHOOK_URL", bad)]).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::BadGithubWebhookUrl(_)),
+                "{bad}: {e}"
+            );
         }
     }
 

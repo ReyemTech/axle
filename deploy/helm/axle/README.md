@@ -22,7 +22,13 @@ sets `X-Forwarded-For`; set another header (`trustedProxyHeader: X-Real-IP`) or 
 none. The header is trusted as sent, so use it only when your ingress overwrites it; see
 [security](../../../docs/security.md#enrollment).
 
-An `extraEnv` entry named `AXL_PUBLIC_URL` or `AXL_TRUSTED_PROXY_HEADER` overrides the chart's own value (no duplicate env entry is rendered).
+`github.webhookUrl` sets `AXL_GITHUB_WEBHOOK_URL`, the address GitHub delivers webhooks to,
+when it differs from `publicUrl`: a private UI behind a public hooks host, for example
+`github.webhookUrl: https://hooks.example.com/v1/forge/github/webhook`. Empty, the server
+expects `publicUrl` plus `/v1/forge/github/webhook`. Engine Health, `axl status` and
+`axl github app sync` use it as the expected webhook URL.
+
+An `extraEnv` entry named `AXL_PUBLIC_URL`, `AXL_TRUSTED_PROXY_HEADER` or `AXL_GITHUB_WEBHOOK_URL` overrides the chart's own value (no duplicate env entry is rendered).
 
 ## Migrations and probes (`migrations`, `probes`)
 

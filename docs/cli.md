@@ -812,8 +812,9 @@ created the App, the CLI saves them, the OAuth client too, to `~/.axl/github-app
 and says how to go on: set them on the server as env vars, or delete the App on GitHub and
 run the command again. Delete the file once they are stored.
 
-The webhook URL is `AXL_PUBLIC_URL` (when set on the server), else the server URL the CLI
-uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost` or
+The webhook URL is the server's `AXL_GITHUB_WEBHOOK_URL` when set, else `AXL_PUBLIC_URL`
+(when set on the server), else the server URL the CLI uses, plus `/v1/forge/github/webhook`;
+`--webhook-url` replaces it. A `localhost` or
 `127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App
 names are unique: the default is `Axle <org>` (or `Axle bot`); pass `--name` or change it on
 GitHub's form. The CLI waits 10 minutes for GitHub.
@@ -838,8 +839,9 @@ reads the App with its own key (`GET /app`, `GET /app/hook/config`, and the inst
 bound to it), then:
 
 1. **Webhook.** It pushes what differs itself (`PATCH /app/hook/config`) and prints each
-   change: the URL (`--webhook-url`, else `AXL_PUBLIC_URL` plus `/v1/forge/github/webhook`;
-   without either the URL is not checked), the content type (`json`), and the server's
+   change: the URL (`--webhook-url`, else the server's `AXL_GITHUB_WEBHOOK_URL`, else
+   `AXL_PUBLIC_URL` plus `/v1/forge/github/webhook`; without any of them the URL is not
+   checked), the content type (`json`), and the server's
    webhook secret when GitHub has none. GitHub masks a secret it has, so a different one
    is not detected.
 2. **Permissions and events.** GitHub has no API to change these, so the command prints

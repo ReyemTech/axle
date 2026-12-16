@@ -662,6 +662,13 @@ queue position).
 `application/json`. No token: each delivery is checked against its
 `X-Hub-Signature-256` signature.
 
+**A public webhook host with a private UI.** When the UI's `AXL_PUBLIC_URL` is reachable only
+on a private network, expose just the webhook path on a public host (an ingress or proxy that
+forwards `/v1/forge/github/webhook` to the server) and set `AXL_GITHUB_WEBHOOK_URL` to that
+full address, for example `https://hooks.example.com/v1/forge/github/webhook` (Helm:
+`github.webhookUrl`). Engine Health and `axl status` then show it as the expected webhook URL,
+and `axl github app sync` keeps the App on it instead of moving it back to `AXL_PUBLIC_URL`.
+
 - **With the GitHub App** (recommended): set the App's webhook URL to the endpoint and its
   secret to `AXL_GITHUB_WEBHOOK_SECRET` (or store the App with its secret). Subscribe to
   *Pull request*, *Pull request review*, *Pull request review comment*, *Pull request

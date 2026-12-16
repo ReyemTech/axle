@@ -633,8 +633,8 @@ enum GithubAppCommand {
         /// The App's name (unique on GitHub; default "Axle <org>" or "Axle bot")
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Where GitHub delivers webhooks (default: AXL_PUBLIC_URL, else this server's URL,
-        /// plus /v1/forge/github/webhook)
+        /// Where GitHub delivers webhooks (default: the server's AXL_GITHUB_WEBHOOK_URL, else
+        /// AXL_PUBLIC_URL, else this server's URL, plus /v1/forge/github/webhook)
         #[arg(long, value_name = "URL")]
         webhook_url: Option<String>,
         /// Also ask for Workflows: write (PRs that change workflow files)
@@ -659,7 +659,8 @@ enum GithubAppCommand {
         /// Change nothing and open nothing; exit 0 in sync, 3 on drift
         #[arg(long)]
         check: bool,
-        /// The webhook URL to keep (default AXL_PUBLIC_URL plus /v1/forge/github/webhook)
+        /// The webhook URL to keep (default the server's AXL_GITHUB_WEBHOOK_URL, else
+        /// AXL_PUBLIC_URL plus /v1/forge/github/webhook)
         #[arg(long, value_name = "URL")]
         webhook_url: Option<String>,
         /// Print the URLs instead of opening a browser

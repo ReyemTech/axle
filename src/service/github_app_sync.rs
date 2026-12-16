@@ -138,13 +138,15 @@ impl AppSyncReport {
     }
 }
 
-/// The webhook URL the server expects: `AXL_PUBLIC_URL` + the webhook path; `None` without a
-/// public URL.
+/// The webhook URL the server expects: `AXL_GITHUB_WEBHOOK_URL` when set, else
+/// `AXL_PUBLIC_URL` + the webhook path; `None` without either.
 pub fn server_webhook_url(config: &ServerConfig) -> Option<String> {
-    config
-        .public_url
-        .as_deref()
-        .map(|u| format!("{}{WEBHOOK_PATH}", u.trim_end_matches('/')))
+    config.github_webhook_url.clone().or_else(|| {
+        config
+            .public_url
+            .as_deref()
+            .map(|u| format!("{}{WEBHOOK_PATH}", u.trim_end_matches('/')))
+    })
 }
 
 /// Reads the App (`GET /app`, `GET /app/hook/config`, `GET /app/installations`) and
@@ -382,6 +384,39 @@ mod tests {
             webhook_url: None,
             installations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn server_webhook_url_prefers_the_override() {
+        let config = |vars: &'static [(&'static str, &'static str)]| {
+            ServerConfig::from_lookup(move |k| match k {
+                "DATABASE_URL" => Some("sqlite::memory:".into()),
+                "AXL_ADMIN_SECRET" => Some("s3cret-s3cret-s3cret".into()),
+                _ => vars
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string()),
+            })
+            .unwrap()
+        };
+        const PRIVATE: (&str, &str) = ("AXL_PUBLIC_URL", "https://axle.internal.example");
+        const HOOKS: (&str, &str) = (
+            "AXL_GITHUB_WEBHOOK_URL",
+            "https://hooks.example.com/v1/forge/github/webhook",
+        );
+        assert_eq!(server_webhook_url(&config(&[])), None);
+        assert_eq!(
+            server_webhook_url(&config(&[PRIVATE])).as_deref(),
+            Some("https://axle.internal.example/v1/forge/github/webhook")
+        );
+        assert_eq!(
+            server_webhook_url(&config(&[PRIVATE, HOOKS])).as_deref(),
+            Some(HOOKS.1)
+        );
+        assert_eq!(
+            server_webhook_url(&config(&[HOOKS])).as_deref(),
+            Some(HOOKS.1)
+        );
     }
 
     #[test]

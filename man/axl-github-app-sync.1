@@ -19,7 +19,7 @@ Bring the server\*(Aqs GitHub App in line with Axle\*(Aqs manifest: pushes webho
 Change nothing and open nothing; exit 0 in sync, 3 on drift
 .TP
 \fB\-\-webhook\-url\fR \fI<URL>\fR
-The webhook URL to keep (default AXL_PUBLIC_URL plus /v1/forge/github/webhook)
+The webhook URL to keep (default the server\*(Aqs AXL_GITHUB_WEBHOOK_URL, else AXL_PUBLIC_URL plus /v1/forge/github/webhook)
 .TP
 \fB\-\-no\-browser\fR
 Print the URLs instead of opening a browser

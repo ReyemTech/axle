@@ -143,6 +143,12 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.github.webhookUrl | trim }}
+            {{- if not (has "AXL_GITHUB_WEBHOOK_URL" $extraNames) }}
+            - name: AXL_GITHUB_WEBHOOK_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.github.tokenSecret }}
             {{- if .name }}
             - name: AXL_GITHUB_TOKEN
