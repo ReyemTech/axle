@@ -245,7 +245,11 @@ impl Projector {
     /// is logged, never the projection's.
     async fn settle_followups(&self, task: &Task, pr: Option<&TaskPr>, snap: &PrSnapshot) {
         let Some(tasks) = &self.tasks else { return };
-        if let Err(e) = self.delivery.settle_followups(tasks, task, pr, snap).await {
+        if let Err(e) = self
+            .delivery
+            .settle_followups(tasks, task, pr, snap, self.forge.as_deref())
+            .await
+        {
             eprintln!(
                 "axl: PR follow-ups of {}#{}: {e}",
                 snap.repo.path, snap.change.number

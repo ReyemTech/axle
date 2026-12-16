@@ -8,7 +8,11 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
+use axle::delivery::engine::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation,
+};
 use axle::delivery::engine::model::{CheckRollup, CheckState, CrState, PrSnapshot};
+use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
 use axle::delivery::engine::project::Projector;
 use axle::delivery::engine::review::Codex;
 use axle::domain::{DeliveryStage, SessionId, Task, TaskId, TaskStatus, TurnState};
@@ -552,3 +556,89 @@ store_matrix!(worktree_paths_name_the_pr, |store| async move {
         sub.body
     );
 });
+
+/// A forge whose only answer is that `HEAD2` contains `PARENT_TIP`.
+struct Ancestry;
+
+#[async_trait::async_trait]
+impl Forge for Ancestry {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        _repo: &ForgeRepo,
+        _known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        Ok(RepoObservation {
+            snapshots: Vec::new(),
+            truncated: false,
+            stopped: None,
+        })
+    }
+    async fn observe_one(
+        &self,
+        _repo: &ForgeRepo,
+        _number: i64,
+        _known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        Ok(None)
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        Ok(Some(commit == PARENT_TIP && target == HEAD2))
+    }
+}
+
+store_matrix!(
+    a_child_on_its_parents_branch_settles_by_ancestry,
+    |store| async move {
+        let f = fx(store).await;
+        // The child targets its parent's branch: its commit list never holds the parent's.
+        let on_parent = |head: &str| {
+            let mut s = snap(head);
+            s.change.target_branch = "feat/parent".into();
+            s
+        };
+        f.project(&on_parent(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        f.delivery
+            .share_restack(
+                &f.tasks,
+                &task,
+                &pr,
+                &snap(HEAD).key(),
+                "Parent PR #8 moved.",
+                PARENT_TIP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.followups().await.len(), 1);
+        // Without an ancestry read the restacked head is not known to hold the tip.
+        f.project(&on_parent(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+        // The forge says HEAD2 contains the rewritten parent's tip.
+        let projector = f.projector().with_forge(Arc::new(Ancestry));
+        projector.project(&on_parent(HEAD2), None).await.unwrap();
+        assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+    }
+);

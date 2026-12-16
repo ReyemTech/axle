@@ -145,9 +145,16 @@ fn unclean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], task: &Task
 }
 
 /// Whether an open PR `s` is clean again for `kind`; `round` is the follow-up's mark (the
-/// head it was opened at, and for a restack the parent tip to rebase onto). A state GitHub
-/// has not worked out yet is not clean.
-fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], round: &EngineMark) -> bool {
+/// head it was opened at). `onto_in`: for a restack, whether the head holds the rewritten
+/// parent's tip ([`DeliveryService::holds_onto`]). A state GitHub has not worked out yet is
+/// not clean.
+fn clean(
+    kind: FollowupKind,
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    round: &EngineMark,
+    onto_in: bool,
+) -> bool {
     let opened_at = round.detail[MARK_HEAD].as_str().unwrap_or_default();
     let settled = !matches!(
         s.change.merge_state,
@@ -163,18 +170,42 @@ fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], round: &Engin
                     .any(|i| !i.re_raised)
         }
         FollowupKind::Conflict => settled,
-        // Pushed since, not conflicting, and the rewritten parent's tip is in the PR's
-        // commits (an unrelated push does not count).
+        // Pushed since, not conflicting, and the head holds the rewritten parent's tip (an
+        // unrelated push does not count).
         FollowupKind::Restack => {
-            !s.change.head_sha.eq_ignore_ascii_case(opened_at)
-                && settled
-                && round.detail[MARK_ONTO].as_str().is_none_or(|onto| {
-                    s.change
-                        .commits
-                        .iter()
-                        .any(|c| c.sha.eq_ignore_ascii_case(onto))
-                })
+            !s.change.head_sha.eq_ignore_ascii_case(opened_at) && settled && onto_in
         }
+    }
+}
+
+/// Whether the open PR `s` holds `onto`, the rewritten parent's tip of restack round
+/// `round`: in its commit list (a PR based on the default branch), else by `forge`'s
+/// ancestry read (a child that still targets its parent's branch, whose list leaves out
+/// the parent's commits). Not read while the head is the one the round opened at, and
+/// unknown (no forge, an unreadable comparison) is not held.
+async fn holds_onto(
+    forge: Option<&dyn crate::delivery::engine::forge::Forge>,
+    s: &PrSnapshot,
+    round: &EngineMark,
+    onto: &str,
+) -> bool {
+    let head = &s.change.head_sha;
+    if round.detail[MARK_HEAD]
+        .as_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    {
+        return false;
+    }
+    if s.change
+        .commits
+        .iter()
+        .any(|c| c.sha.eq_ignore_ascii_case(onto))
+    {
+        return true;
+    }
+    match forge {
+        Some(f) => matches!(f.contains(&s.repo, onto, head).await, Ok(Some(true))),
+        None => false,
     }
 }
 
@@ -334,12 +365,16 @@ impl DeliveryService {
     /// kind the PR needs and has none open, and the subtask of each pending round, when the
     /// owner may hand it off ([`Self::may_share`]). A subtask closed by hand only closes its
     /// round.
+    ///
+    /// `forge` answers whether a restacked head holds the rewritten parent's tip: a child that
+    /// still targets its parent's branch does not list the parent's commits as its own.
     pub async fn settle_followups(
         &self,
         tasks: &TaskService,
         task: &Task,
         pr: Option<&TaskPr>,
         snap: &PrSnapshot,
+        forge: Option<&dyn crate::delivery::engine::forge::Forge>,
     ) -> Result<(), DeliveryError> {
         let key = snap.key();
         let marks = self.store.engine_marks(&key).await?;
@@ -347,7 +382,15 @@ impl DeliveryService {
         let mut pending = Vec::new();
         for r in open_rounds(&marks) {
             let clean_now = match snap.change.state {
-                CrState::Open => clean(r.kind, snap, &marks, r.mark),
+                CrState::Open => {
+                    let onto_in = match r.mark.detail[MARK_ONTO].as_str() {
+                        Some(onto) if r.kind == FollowupKind::Restack => {
+                            holds_onto(forge, snap, r.mark, onto).await
+                        }
+                        _ => true,
+                    };
+                    clean(r.kind, snap, &marks, r.mark, onto_in)
+                }
                 _ => true,
             };
             let id = match r.task {
