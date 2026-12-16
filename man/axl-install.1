@@ -81,7 +81,7 @@ Port for the local service (implies \-\-local)
 Name this machine (the host part of its agents\*(Aq labels) instead of asking
 .TP
 \fB\-\-git\-guard\fR
-Only install the git pre\-commit guard in the current repository (it warns when staged files are reserved by other live work; it never blocks a commit)
+Only install the git pre\-commit and pre\-push guards in the current repository (they warn when staged files are reserved by other live work, or when another agent\*(Aqs follow\-up is fixing the branch\*(Aqs PR; they never block a commit or push)
 .TP
 \fB\-\-statusline\fR
 Only set up the Claude Code statusline reader (opt\-in): Claude Code\*(Aqs statusline runs through `axl statusline`, which prints your own line unchanged and passes the 5\-hour and weekly limits to Axle for autonomy

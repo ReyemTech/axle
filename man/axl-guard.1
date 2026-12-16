@@ -4,13 +4,13 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-guard \- The git pre\-commit guard `axl install \-\-git\-guard` installs: warns when staged files are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+axl\-guard \- The git pre\-commit and pre\-push guards `axl install \-\-git\-guard` installs: warn when staged files are reserved by other live work in the project, or when another agent\*(Aqs follow\-up is fixing this branch\*(Aqs PR. Always exits 0 (never blocks a commit or push)
 .SH SYNOPSIS
 \fBaxl guard\fR [\fIARGS\fR...]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-The git pre\-commit guard `axl install \-\-git\-guard` installs: warns when staged files are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+The git pre\-commit and pre\-push guards `axl install \-\-git\-guard` installs: warn when staged files are reserved by other live work in the project, or when another agent\*(Aqs follow\-up is fixing this branch\*(Aqs PR. Always exits 0 (never blocks a commit or push)
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
@@ -19,4 +19,4 @@ The git pre\-commit guard `axl install \-\-git\-guard` installs: warns when stag
 Print help
 .TP
 [\fIARGS\fR]
-pre\-commit (anything else is ignored)
+pre\-commit or pre\-push (anything else is ignored)
