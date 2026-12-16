@@ -453,6 +453,7 @@ pub(crate) struct GqlCommitNode {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct GqlCommit {
     #[serde(default)]
     pub oid: String,

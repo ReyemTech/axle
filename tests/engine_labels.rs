@@ -4,9 +4,15 @@
 mod common;
 
 use axle::clock::TestClock;
-use axle::delivery::engine::decide::{Action, ActionKind, RuleId};
-use axle::delivery::engine::labels::{LabelInputs, PullRequestLabelHandler, desired_labels};
-use axle::delivery::engine::registry::{ActionHandler, ActionTarget, HandlerOutcome};
+use axle::delivery::engine::decide::{
+    Decision, DeliveryContext, RuleContext, TaskLink, auto_merge, stack_order,
+};
+use axle::delivery::engine::labels::{
+    LabelInputs, PullRequestLabelHandler, PullRequestLabels, desired_labels,
+};
+use axle::delivery::engine::model::PrSnapshot;
+use axle::delivery::engine::registry::{ActionHandler, ActionTarget, HandlerOutcome, Rule};
+use axle::delivery::engine::review::Codex;
 use axle::delivery::github::client::{GhError, GithubClient};
 use axle::delivery::github::credentials::{ByPurpose, GithubProviders, SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
@@ -14,6 +20,7 @@ use axle::store::PrKey;
 use common::github_stub::{GithubStub, StubResponse};
 use std::sync::Arc;
 use time::macros::datetime;
+use uuid::Uuid;
 
 #[test]
 fn title_then_snapshot_commits_determine_type_and_metadata_labels() {
@@ -203,39 +210,109 @@ async fn successful_same_head_reconciliation_replaces_the_persisted_label_mark()
         number: 4,
     };
     let head = "same-head";
+    let repeated = |body: serde_json::Value| {
+        std::iter::repeat_with(|| StubResponse::ok(body.clone()))
+            .take(4)
+            .collect()
+    };
     stub.get(
         "/repos/acme/web/issues/4/labels?per_page=100&page=1",
-        vec![StubResponse::ok(serde_json::json!([]))],
+        repeated(serde_json::json!([])),
     );
     for name in ["axle", "bug", "feature"] {
         stub.get(
             &format!("/repos/acme/web/labels/{name}"),
-            vec![StubResponse::ok(serde_json::json!({
+            repeated(serde_json::json!({
                 "name": name,
                 "description": "Managed by Axle (delivery engine)."
-            }))],
+            })),
         );
     }
+    stub.get(
+        "/repos/acme/web/labels/risk%3Ahigh",
+        repeated(serde_json::json!({
+            "name": "risk:high",
+            "description": "Managed by Axle (delivery engine)."
+        })),
+    );
     stub.on(
         "POST",
         "/repos/acme/web/issues/4/labels",
-        vec![StubResponse::ok(serde_json::json!([]))],
+        repeated(serde_json::json!([])),
     );
 
-    for (action_key, labels) in [
-        ("transition-1", vec!["axle", "bug"]),
-        ("transition-2", vec!["axle", "feature"]),
-        ("transition-3", vec!["axle", "bug"]),
+    let mut snapshot: PrSnapshot = serde_json::from_value(serde_json::json!({
+        "repo": {"forge":"github", "host":"github.com", "path":"acme/web"},
+        "change": {
+            "number":4, "state":"open", "draft":false, "title":"fix: endpoint",
+            "author":{"login":"octo","bot":false}, "source_branch":"feature",
+            "target_branch":"main", "default_branch":"main", "head_sha":head,
+            "base_sha":"base", "mergeable":true, "merge_state":"clean",
+            "commits":[], "commits_complete":true, "files":[], "files_complete":true,
+            "patch_hash":null, "merge_commit_sha":null, "merged_at":null,
+            "merge_method":null
+        },
+        "checks":{"rollup":"passing","complete":true,"items":[]},
+        "reviews":{"items":[],"complete":true},
+        "threads":{"items":[],"complete":true},
+        "conversation":{"comments":[],"complete":true},
+        "taken_at":"2026-12-15T10:00:00Z", "observed_with":"test"
+    }))
+    .unwrap();
+    let delivery = DeliveryContext::default();
+    let context = RuleContext {
+        task: Some(TaskLink {
+            task_id: Uuid::nil(),
+            status: axle::domain::TaskStatus::Review,
+            stage: None,
+            completed_at: None,
+            live_children: 0,
+        }),
+        review_max_rounds: 0,
+        review_timeout: time::Duration::minutes(30),
+        first_round_wait: time::Duration::minutes(15),
+        can_write: true,
+        reviewer: &Codex,
+        auto_complete: false,
+        retarget_stacked: false,
+        register_stacks: false,
+        stack: &[],
+        parents: &[],
+        unlinked_parents: &[],
+        unread_bases: &[],
+        siblings: &[],
+        unlinked_siblings: &[],
+        stack_members: &[],
+        delivery: &delivery,
+        extensions: &Default::default(),
+        auto_merge: auto_merge::off(),
+        stack_order: stack_order::none(),
+    };
+
+    let mut keys = Vec::new();
+    for title in [
+        "fix: endpoint",
+        "feat: endpoint",
+        "fix: endpoint",
+        "feat: endpoint",
     ] {
-        let action = Action {
-            rule: RuleId("pr_labels"),
-            kind: ActionKind::Custom {
-                kind: "axle.pr_labels".into(),
-                payload: serde_json::json!({"labels": labels}),
-            },
-            idempotency_key: action_key.into(),
-            reason: "regression test".into(),
+        snapshot.change.title = title.into();
+        let marks = store.engine_marks(&key).await.unwrap();
+        let action = match PullRequestLabels.decide(
+            &snapshot,
+            &marks,
+            &context,
+            datetime!(2026-12-15 10:00 UTC),
+        ) {
+            Decision::Act(action) => action,
+            other => panic!("expected a label transition for {title}, got {other:?}"),
         };
+        assert!(
+            !keys.contains(&action.idempotency_key),
+            "transition key was reused"
+        );
+        keys.push(action.idempotency_key.clone());
+        let labels = action.kind.detail()["labels"].as_array().unwrap().clone();
         let outcome = handler
             .execute(
                 &action,
@@ -246,13 +323,25 @@ async fn successful_same_head_reconciliation_replaces_the_persisted_label_mark()
                 },
             )
             .await;
-        assert_eq!(outcome, HandlerOutcome::Done);
+        assert_eq!(outcome, HandlerOutcome::Done, "{:?}", stub.requests());
 
         let marks = store.engine_marks(&key).await.unwrap();
         assert_eq!(marks.len(), 1, "same-head writes update one persisted mark");
         assert_eq!(marks[0].head_sha, head);
         assert_eq!(marks[0].detail["labels"], serde_json::json!(labels));
-        assert_eq!(marks[0].detail["action_key"], action_key);
+        assert_eq!(marks[0].detail["action_key"], action.idempotency_key);
+        assert!(
+            matches!(
+                PullRequestLabels.decide(
+                    &snapshot,
+                    &marks,
+                    &context,
+                    datetime!(2026-12-15 10:00 UTC)
+                ),
+                Decision::Satisfied { .. }
+            ),
+            "persisted desired labels should satisfy a same-state reconciliation"
+        );
     }
 }
 
