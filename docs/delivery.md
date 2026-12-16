@@ -120,9 +120,9 @@ follows it. A report that does not reach the server is sent again on a later cal
 watch's report never replaces a newer push recorded for another branch of the task, and
 every report carries the time the hook read the worktree: one observed before the push the
 same session last recorded is refused, so a retried or late report never moves the record
-backwards. A workspace move counts as observed when it happens. Reports also carry the
-hook's clock at sending, so the server compares them in its own clock even when the
-agent's clock runs behind or ahead. When a
+backwards. Reports also carry the hook's clock at sending, so the server can tell whether a
+report was observed before the task's workspace last moved, even when the agent's clock
+runs behind or ahead; such a report is refused too. When a
 task's workspace moves to another worktree or branch, its recorded push counts as unpushed
 until the next push.
 

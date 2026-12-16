@@ -848,13 +848,16 @@ is not a full hex commit id, is `400`.
 
 `watched` (default `false`) marks a report the hook sends for a worktree it watches after
 an earlier push, not a push it just saw. Such a report never replaces a push recorded for
-another branch. `observed_at` (optional, RFC 3339; absent is now, and a time ahead of the
-server's clock counts as now) is when the hook read the worktree, and `sent_at` (optional) the hook's clock when it sent
-the report. The server shifts `observed_at` by `now - sent_at` into its own clock (no shift
-without `sent_at`), so a hook clock behind or ahead of the server's compares correctly with
-workspace moves, which are in server time. A report observed before
-the push the same session last recorded for the task changes nothing, so a retried or late
-report never moves the record backwards.
+another branch.
+
+`observed_at` (optional, RFC 3339; absent is now) is when the hook read the worktree, in the
+hook's clock, and `sent_at` (optional) the hook's clock when it sent the report. A report
+observed before the push the same session last recorded for the task changes nothing, so a
+retried or late report never moves the record backwards; one session's reports share a
+clock, so their order needs no conversion. For comparing with a workspace move (server
+time), the server shifts `observed_at` by `now - sent_at` into its own clock (no shift
+without `sent_at`) and caps it at now: a report observed before the task's workspace last
+moved changes nothing either.
 
 ## `POST /v1/resume`
 

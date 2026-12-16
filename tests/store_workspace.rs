@@ -825,14 +825,18 @@ store_matrix!(
                 .unwrap()
                 .unpushed
         );
-        // A hook clock ahead of the server's is capped at the server's now.
-        let future = env.clock.now() + Duration::hours(1);
         env.svc
-            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(future), None)
+            .record_push(&a, "/w", "feat/b", SHA2, false, false, Some(t2), None)
             .await
             .unwrap();
-        let push = env.store.task_push(task.id).await.unwrap().unwrap();
-        assert_eq!((push.unpushed, push.at), (false, env.clock.now()));
+        assert!(
+            !env.store
+                .task_push(task.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
 
         // A workspace move marks the push unpushed at the move's time: a clean report
         // observed before the move, retried after it, cannot undo that.
@@ -859,7 +863,7 @@ store_matrix!(
                 .is_empty()
         );
         let push = env.store.task_push(task.id).await.unwrap().unwrap();
-        assert_eq!((push.unpushed, push.at), (true, env.clock.now()));
+        assert_eq!((push.unpushed, push.at), (true, t2));
     }
 );
 
@@ -923,13 +927,14 @@ store_matrix!(
             .await
             .unwrap();
         env.clock.advance(Duration::minutes(10));
-        env.svc
-            .record_push(&a, "/w", "feat/a", SHA1, false, false, None, None)
-            .await
-            .unwrap();
         // The agent's clock runs a minute behind the server's.
         let lag = Duration::minutes(1);
         let agent = |server: OffsetDateTime| server - lag;
+        let now = agent(env.clock.now());
+        env.svc
+            .record_push(&a, "/w", "feat/a", SHA1, false, false, Some(now), Some(now))
+            .await
+            .unwrap();
         // The task's work moves (server time), which marks the push unpushed.
         env.clock.advance(Duration::seconds(30));
         let moved = env.clock.now();
@@ -975,9 +980,6 @@ store_matrix!(
             .unwrap();
         assert_eq!(got, vec![task.id]);
         let push = env.store.task_push(task.id).await.unwrap().unwrap();
-        assert_eq!(
-            (push.unpushed, push.at),
-            (false, moved + Duration::seconds(10))
-        );
+        assert_eq!((push.unpushed, push.at), (false, fresh));
     }
 );

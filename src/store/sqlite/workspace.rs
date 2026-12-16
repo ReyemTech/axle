@@ -39,7 +39,8 @@ async fn stored_workspace(
 
 /// A task whose work moved (another path or branch) no longer has its recorded push hold
 /// all of it: the push is marked unpushed (`handoff_ready` is false) until the next one,
-/// and its time moves to the move's, so a late report observed before it cannot undo it.
+/// and the move's time (server clock) is kept, so a late report observed before the move
+/// cannot undo it.
 async fn invalidate_push(
     c: &mut SqliteConnection,
     in_scope: &str,
@@ -52,7 +53,7 @@ async fn invalidate_push(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE tasks SET pushed_unpushed = 1, pushed_at = MAX(pushed_at, ?3)
+        "UPDATE tasks SET pushed_unpushed = 1, pushed_moved_at = ?3
           WHERE scope_id = ?1 AND id = ?2 AND pushed_head IS NOT NULL",
     )
     .bind(in_scope)
@@ -184,6 +185,7 @@ impl SqliteStore {
                 AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
                 AND (NOT ?8 OR pushed_branch IS NULL OR pushed_branch = ?3)
                 AND (pushed_at IS NULL OR pushed_session IS NOT ?2 OR pushed_at <= ?6)
+                AND (pushed_moved_at IS NULL OR pushed_moved_at <= ?9)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.scope_id = ?1 AND w.task_id = tasks.id
                                 AND w.branch = ?3 AND w.path = ?7)
@@ -203,6 +205,7 @@ impl SqliteStore {
         .bind(ts::enc(w.observed))
         .bind(w.path)
         .bind(w.watched)
+        .bind(ts::enc(w.observed_server))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

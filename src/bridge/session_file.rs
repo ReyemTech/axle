@@ -148,6 +148,30 @@ pub fn clean_push_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.clean-push"))
 }
 
+/// `<clean_push>.pending-<id>`: pushes a hook read while another held the lock, parked for
+/// the next hook that takes it (`hook::report_push`).
+pub fn clean_push_pending_path(clean_push: &Path, id: &uuid::Uuid) -> PathBuf {
+    clean_push.with_extension(format!("clean-push.pending-{id}"))
+}
+
+/// The parked files of `clean_push` (`clean_push_pending_path`), oldest first.
+pub fn clean_push_pending(clean_push: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (clean_push.parent(), clean_push.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.pending-", name.to_string_lossy());
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    // Ids are UUIDv7: by name is by time.
+    found.sort();
+    found
+}
+
 /// The lock that serialises the hooks reading and writing `clean_push_path` (held, never
 /// written).
 pub fn clean_push_lock_path(clean_push: &Path) -> PathBuf {
@@ -639,6 +663,9 @@ impl SessionFile {
         ] {
             // Absent is the common case; a leftover is harmless, so no line for it.
             let _ = std::fs::remove_file(companion);
+        }
+        for parked in clean_push_pending(&clean_push_path(&self.path, self.session_id)) {
+            let _ = std::fs::remove_file(parked);
         }
     }
 }

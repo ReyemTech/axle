@@ -3566,10 +3566,11 @@ impl TaskService {
                 head: &head.to_ascii_lowercase(),
                 unpushed,
                 watched,
-                // Every comparison is in the server's clock (workspace moves are): the
-                // hook's observation is shifted by its skew, `now - sent_at` (none without
-                // `sent_at`), and capped at now. Absent (an older hook) is now.
-                observed: observed_at
+                // The hook's own clock orders its reports (absent: now, for an older hook);
+                // shifted by its skew, `now - sent_at` (none without `sent_at`), and capped
+                // at now, the same moment is compared with workspace moves in server time.
+                observed: observed_at.unwrap_or(now),
+                observed_server: observed_at
                     .map_or(now, |o| {
                         o + sent_at.map_or(time::Duration::ZERO, |s| now - s)
                     })

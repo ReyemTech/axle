@@ -1508,8 +1508,9 @@ pub trait Store: Send + Sync {
     /// elsewhere, replacing the task's previous push. A watch's report (`w.watched`) never
     /// replaces a push recorded for another branch: it is an older branch's, and the newer
     /// push stands. Nor does any report observed before the push this session
-    /// recorded (`w.observed` earlier than `pushed_at`); a push recorded by an earlier owner
-    /// does not hold back the new owner's, whose clock may lag. Returns those tasks' ids.
+    /// recorded (`w.observed` earlier than `pushed_at`, both in the hook's clock; an
+    /// earlier owner's push does not hold back the new owner's), or before the task's
+    /// workspace last moved (`w.observed_server` earlier than `pushed_moved_at`). Returns those tasks' ids.
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>>;
     /// The task's last recorded push, if any.
     async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>>;

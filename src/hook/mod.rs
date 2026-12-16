@@ -1036,6 +1036,9 @@ async fn report_activity(
     )
 }
 
+/// How long a hook waits for the watch lock before parking its pushes for the next one.
+const PUSH_LOCK_WAIT: Duration = Duration::from_millis(1000);
+
 /// At most this many worktrees are watched after pushes; the oldest is dropped.
 const PUSH_WATCH_MAX: usize = 16;
 
@@ -1156,44 +1159,15 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         return;
     };
     let marker = session_file::clean_push_path(&session_file::path(home_dir, pid), session);
-    // Hooks of parallel tool calls run at once: one at a time reads, reports and saves.
-    let Ok(lock) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(session_file::clean_push_lock_path(&marker))
-    else {
-        return;
-    };
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(_) => return,
-        }
-    }
-    let mut watched: Vec<Watched> = std::fs::read_to_string(&marker)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(Watched::parse)
-        .collect();
-    // `sent_at` is the hook's clock at sending: the server shifts `observed_at` by the gap
-    // to its own clock, so every comparison is in one clock domain.
-    let send = |mut body: Value| {
-        body["sent_at"] = json!(push::observed_now());
-        report_activity(harness, stdin, home, env_token, "push", Some(body))
-    };
-    let mut fresh: Vec<Watched> = Vec::new();
+    // The pushes this call ran, read before taking the lock (git only, no shared state).
+    let mut reads: Vec<(Watched, Value)> = Vec::new();
     let pushes = push::pushes(stdin);
     for pushed in &pushes {
         // A push git cannot read (no remote-tracking ref yet), or one that sent anything
         // but the checked-out branch to origin, is not reported; the watches are still
         // checked.
-        let read = push::body(&pushed.dir).await;
-        if let Some(body) = read
-            && let Some(mut w) = Watched::of(&body, false)
+        if let Some(body) = push::body(&pushed.dir).await
+            && let Some(w) = Watched::of(&body, false)
             && pushed.sends_branch(&w.branch)
             && (pushed.args.len() > 1
                 || push::bare_push_is_origin_branch(
@@ -1203,33 +1177,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
                 )
                 .await)
         {
-            // Keyed by worktree and branch: a watch on another branch of this worktree stays
-            // for the loop below, which reports it no longer whole. Saved as unsent first,
-            // so a report cut off by the budget is retried.
-            watched.retain(|e| !e.same(&w));
-            fresh.push(w.clone());
-            watched.push(w.clone());
-            // Over the cap, the oldest clean watches turn into reports of a push no
-            // longer whole: the pass below sends them and drops each once the server
-            // took it, so an unwatched clean push never stays recorded.
-            let mut over = watched.len().saturating_sub(PUSH_WATCH_MAX);
-            for e in watched.iter_mut() {
-                if over == 0 {
-                    break;
-                }
-                if e.clean && !e.same(&w) {
-                    *e = e.gone();
-                    over -= 1;
-                }
-            }
-            save_watched(&marker, &watched);
-            w.sent = send(body).await;
-            watched.retain(|e| !e.same(&w));
-            // Unpushed work that reached the server needs no watching.
-            if w.clean || !w.sent {
-                watched.push(w);
-            }
-            save_watched(&marker, &watched);
+            reads.push((w, body));
         }
     }
     if pushes.is_empty() {
@@ -1240,6 +1188,91 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         {
             return;
         }
+    }
+    // Hooks of parallel tool calls run at once: one at a time reads, reports and saves.
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(session_file::clean_push_lock_path(&marker))
+    else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + PUSH_LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Busy past the wait: this call's pushes are parked, unsent, for the hook that
+            // holds the lock next to report and watch.
+            Err(_) => {
+                if !reads.is_empty() {
+                    let parked: Vec<Watched> = reads.into_iter().map(|(w, _)| w).collect();
+                    save_watched(
+                        &session_file::clean_push_pending_path(&marker, &uuid::Uuid::now_v7()),
+                        &parked,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let mut watched: Vec<Watched> = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(Watched::parse)
+        .collect();
+    // Pushes parked by hooks that could not get the lock: unsent, so the pass below
+    // reports them (each keeps the time it was observed).
+    for parked in session_file::clean_push_pending(&marker) {
+        for w in std::fs::read_to_string(&parked)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(Watched::parse)
+        {
+            watched.retain(|e| !e.same(&w));
+            watched.push(w);
+        }
+        save_watched(&marker, &watched);
+        let _ = std::fs::remove_file(&parked);
+    }
+    // `sent_at` is the hook's clock at sending: with `observed_at`, the server places the
+    // observation in its own clock for comparing with a workspace move.
+    let send = |mut body: Value| {
+        body["sent_at"] = json!(push::observed_now());
+        report_activity(harness, stdin, home, env_token, "push", Some(body))
+    };
+    let mut fresh: Vec<Watched> = Vec::new();
+    for (mut w, body) in reads {
+        // Keyed by worktree and branch: a watch on another branch of this worktree stays
+        // for the loop below, which reports it no longer whole. Saved as unsent first, so a
+        // report cut off by the budget is retried.
+        watched.retain(|e| !e.same(&w));
+        fresh.push(w.clone());
+        watched.push(w.clone());
+        // Over the cap, the oldest clean watches turn into reports of a push no longer
+        // whole: the pass below sends them and drops each once the server took it, so an
+        // unwatched clean push never stays recorded.
+        let mut over = watched.len().saturating_sub(PUSH_WATCH_MAX);
+        for e in watched.iter_mut() {
+            if over == 0 {
+                break;
+            }
+            if e.clean && !e.same(&w) {
+                *e = e.gone();
+                over -= 1;
+            }
+        }
+        save_watched(&marker, &watched);
+        w.sent = send(body).await;
+        watched.retain(|e| !e.same(&w));
+        // Unpushed work that reached the server needs no watching.
+        if w.clean || !w.sent {
+            watched.push(w);
+        }
+        save_watched(&marker, &watched);
     }
     // Oldest first, and each watch checked moves to the back: a pass cut off by the budget
     // leaves the next one to start where it stopped, so no watch starves.

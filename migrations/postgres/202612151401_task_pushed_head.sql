@@ -6,9 +6,12 @@
 -- held after the push; `pushed_unpushed` is true when the workspace still had commits ahead
 -- of that ref or a dirty tree; `pushed_session` is the session that pushed (a push only
 -- counts for the session that owns the task now). Replaced on each push; NULL until the
--- first. No rows are written here.
+-- first. `pushed_moved_at` is when the task's workspace last moved under a recorded push
+-- (server time): a report observed before it never replaces the record. No rows are
+-- written here.
 ALTER TABLE tasks ADD COLUMN pushed_branch TEXT;
 ALTER TABLE tasks ADD COLUMN pushed_head TEXT;
 ALTER TABLE tasks ADD COLUMN pushed_unpushed boolean;
 ALTER TABLE tasks ADD COLUMN pushed_session uuid;
 ALTER TABLE tasks ADD COLUMN pushed_at timestamptz;
+ALTER TABLE tasks ADD COLUMN pushed_moved_at timestamptz;

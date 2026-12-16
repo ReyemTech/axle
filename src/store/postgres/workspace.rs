@@ -39,7 +39,8 @@ async fn stored_workspace(
 
 /// A task whose work moved (another path or branch) no longer has its recorded push hold
 /// all of it: the push is marked unpushed (`handoff_ready` is false) until the next one,
-/// and its time moves to the move's, so a late report observed before it cannot undo it.
+/// and the move's time (server clock) is kept, so a late report observed before the move
+/// cannot undo it.
 async fn invalidate_push(
     c: &mut PgConnection,
     task: TaskId,
@@ -51,7 +52,7 @@ async fn invalidate_push(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE tasks SET pushed_unpushed = true, pushed_at = GREATEST(pushed_at, $2)
+        "UPDATE tasks SET pushed_unpushed = true, pushed_moved_at = $2
           WHERE id = $1 AND pushed_head IS NOT NULL",
     )
     .bind(task.as_uuid())
@@ -181,6 +182,7 @@ impl PostgresStore {
                 AND (NOT $7 OR pushed_branch IS NULL OR pushed_branch = $2)
                 AND (pushed_at IS NULL OR pushed_session IS DISTINCT FROM $1
                      OR pushed_at <= $5)
+                AND (pushed_moved_at IS NULL OR pushed_moved_at <= $8)
                 AND (EXISTS (SELECT 1 FROM task_workspaces w
                               WHERE w.task_id = tasks.id AND w.branch = $2 AND w.path = $6)
                      OR (EXISTS (SELECT 1 FROM task_prs p
@@ -197,6 +199,7 @@ impl PostgresStore {
         .bind(w.observed)
         .bind(w.path)
         .bind(w.watched)
+        .bind(w.observed_server)
         .fetch_all(&mut *tx)
         .await?
         .into_iter()
