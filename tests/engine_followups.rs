@@ -642,3 +642,52 @@ store_matrix!(
         assert_eq!(f.followups().await[0].status, TaskStatus::Done);
     }
 );
+
+store_matrix!(stale_fields_neither_open_nor_close, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    // A webhook patch with stale checks opens nothing.
+    let mut s = failing(HEAD);
+    s.stale
+        .insert(axle::delivery::engine::model::SnapField::Checks);
+    f.project(&s).await;
+    assert!(f.followups().await.is_empty());
+    f.project(&failing(HEAD)).await;
+    assert_eq!(f.followups().await.len(), 1);
+    // Nor does an old passing result close it.
+    let mut s = passing(HEAD);
+    s.stale
+        .insert(axle::delivery::engine::model::SnapField::Checks);
+    f.project(&s).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    f.project(&passing(HEAD)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Done);
+});
+
+store_matrix!(
+    a_newer_parent_rewrite_moves_the_restack_round,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+        let key = snap(HEAD).key();
+        let newer = "dddddddddddddddddddddddddddddddddddddddd";
+        for (facts, tip) in [("first rewrite", PARENT_TIP), ("second rewrite", newer)] {
+            f.delivery
+                .share_restack(&f.tasks, &task, &pr, &key, facts, tip)
+                .await
+                .unwrap();
+        }
+        assert_eq!(f.followups().await.len(), 1, "one round");
+        // Rebased onto the first tip only: not settled.
+        f.project(&restacked(HEAD2)).await;
+        assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    }
+);

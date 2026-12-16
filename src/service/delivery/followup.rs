@@ -19,7 +19,9 @@ use time::{Duration, OffsetDateTime};
 use super::github::{MAX_REVIEW_ITEMS, quote};
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::{findings_note, main_red};
-use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot};
+use crate::delivery::engine::model::{
+    CheckRollup, CrState, FieldSet, MergeState, PrSnapshot, SnapField,
+};
 use crate::delivery::engine::restack::shell_word;
 use crate::domain::{PrState, Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
 use crate::mcp::defuse;
@@ -84,6 +86,19 @@ impl FollowupKind {
             Self::Ci => format!("Fix CI on PR #{number}"),
             Self::Conflict => format!("Resolve conflicts on PR #{number}"),
             Self::Restack => format!("Restack PR #{number}"),
+        }
+    }
+
+    /// The snapshot fields deciding whether the PR needs this fix: while one is stale (a
+    /// webhook patch left it for the next full read), the kind's round is neither opened
+    /// nor closed.
+    fn needs(self) -> FieldSet {
+        use SnapField::*;
+        match self {
+            Self::Ci => FieldSet::of(&[Head, Checks]),
+            Self::Review => FieldSet::of(&[Head, Reviews, Threads]),
+            Self::Conflict => FieldSet::of(&[Head, Mergeability]),
+            Self::Restack => FieldSet::of(&[Head, Mergeability, Commits]),
         }
     }
 
@@ -380,7 +395,17 @@ impl DeliveryService {
         let marks = self.store.engine_marks(&key).await?;
         let mut open = Vec::new();
         let mut pending = Vec::new();
+        // Fields a webhook patch left stale are read in full later: a round they decide is
+        // neither opened nor closed now.
+        if snap.stale.contains(SnapField::State) {
+            return Ok(());
+        }
+        let fresh = |k: FollowupKind| snap.stale.intersection(k.needs()).is_empty();
         for r in open_rounds(&marks) {
+            if snap.change.state == CrState::Open && !fresh(r.kind) {
+                open.push(r.kind);
+                continue;
+            }
             let clean_now = match snap.change.state {
                 CrState::Open => {
                     let onto_in = match r.mark.detail[MARK_ONTO].as_str() {
@@ -466,7 +491,7 @@ impl DeliveryService {
             FollowupKind::Conflict,
         ]
         .into_iter()
-        .filter(|k| !open.contains(k) && unclean(*k, snap, &marks, task))
+        .filter(|k| !open.contains(k) && fresh(*k) && unclean(*k, snap, &marks, task))
         .filter(|k| *k != FollowupKind::Ci || ci_noted)
         .collect();
         if (wanted.is_empty() && pending.is_empty())
@@ -521,10 +546,20 @@ impl DeliveryService {
             return Ok(None);
         }
         let marks = self.store.engine_marks(key).await?;
-        if open_rounds(&marks)
-            .iter()
-            .any(|r| r.kind == FollowupKind::Restack)
+        // An open round follows the parent's newest rewrite: its tip and facts move on.
+        if let Some(r) = open_rounds(&marks)
+            .into_iter()
+            .find(|r| r.kind == FollowupKind::Restack)
         {
+            self.store
+                .merge_engine_mark(&EngineMarkWrite {
+                    key,
+                    head_sha: &r.mark.head_sha,
+                    rule: &r.mark.rule,
+                    detail: &json!({ MARK_ONTO: onto, MARK_FACTS: guidance }),
+                    now: self.clock.now(),
+                })
+                .await?;
             return Ok(None);
         }
         let Some(mark) = self
