@@ -3707,6 +3707,7 @@ store_matrix_raw!(
         for id in [regular.id, auto, agent.id, open.id] {
             assert_eq!(fx.get(id).await.status, TaskStatus::Blocked);
         }
+        let agent_version = fx.get(agent.id).await.version;
 
         assert_eq!(fx.svc.sweep_closed_parents().await.unwrap(), 2);
         let regular = fx.get(regular.id).await;
@@ -3722,6 +3723,10 @@ store_matrix_raw!(
         assert_eq!(auto.block, None);
         let agent = fx.get(agent.id).await;
         assert_eq!(agent.status, TaskStatus::Blocked);
+        assert_eq!(
+            agent.version, agent_version,
+            "a deliberate block is not touched"
+        );
         assert_eq!(agent.block.unwrap().reason, "waiting on the design");
         assert_eq!(fx.get(open.id).await.status, TaskStatus::Blocked);
         assert_eq!(fx.get(o_open.id).await.status, TaskStatus::Open);

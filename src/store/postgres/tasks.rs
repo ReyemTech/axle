@@ -1136,6 +1136,13 @@ impl PostgresStore {
                 AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = p.id)
                 AND NOT EXISTS (SELECT 1 FROM tasks c
                                  WHERE c.parent_id = p.id AND c.status NOT IN ('done', 'cancelled'))
+                -- Only autonomy's block (as `lift_autonomy_block` reads it), so a deliberate
+                -- block never costs a write transaction; the lift checks again under the lock.
+                AND (SELECT e.kind = 'blocked'
+                            AND COALESCE(e.payload->>'by' = 'autonomy', false)
+                       FROM task_events e
+                      WHERE e.task_id = p.id AND e.kind IN ('blocked', 'block_updated')
+                      ORDER BY e.created_at DESC, e.id DESC LIMIT 1)
               ORDER BY p.created_at, p.id",
         )
         .fetch_all(&mut *self.db.read().await?)

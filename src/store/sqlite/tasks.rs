@@ -1238,6 +1238,14 @@ impl SqliteStore {
                 AND EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = ?1 AND c.parent_id = p.id)
                 AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = ?1
                                  AND c.parent_id = p.id AND c.status NOT IN ('done', 'cancelled'))
+                -- Only autonomy's block (as `lift_autonomy_block` reads it), so a deliberate
+                -- block never costs a write transaction; the lift checks again under the lock.
+                AND (SELECT e.kind = 'blocked'
+                            AND COALESCE(json_extract(e.payload, '$.by') = 'autonomy', 0)
+                       FROM task_events e
+                      WHERE e.scope_id = ?1 AND e.task_id = p.id
+                        AND e.kind IN ('blocked', 'block_updated')
+                      ORDER BY e.created_at DESC, e.id DESC LIMIT 1) = 1
               ORDER BY p.created_at, p.id",
         )
         .bind(in_scope)
