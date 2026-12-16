@@ -1208,6 +1208,9 @@ pub struct AppliedPatch {
     /// stale).
     #[serde(default, skip_serializing_if = "FieldSet::is_empty")]
     pub staled: FieldSet,
+    /// The check it wrote, as written (a full read judges this one item, not the others).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Check>,
 }
 
 #[cfg(test)]
@@ -1446,6 +1449,7 @@ mod tests {
                 received_at: started + time::Duration::seconds(i),
                 updated_at: None,
                 staled: FieldSet::EMPTY,
+                check: None,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }

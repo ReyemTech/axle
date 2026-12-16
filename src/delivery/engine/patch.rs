@@ -178,6 +178,7 @@ pub fn apply(
                 updated_at: Some(fact.updated_at),
                 fields: FieldSet::EMPTY,
                 staled: FieldSet::EMPTY,
+                check: None,
             });
             super::model::trim_patches(&mut s.patches);
             return PatchOutcome::Applied { written, staled };
@@ -238,6 +239,7 @@ pub fn apply(
         updated_at: Some(fact.updated_at),
         fields: written,
         staled,
+        check: None,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -288,6 +290,10 @@ pub fn apply_fact(
         updated_at: None,
         fields: written,
         staled,
+        check: match fact {
+            Fact::Check(c) if written.contains(SnapField::Checks) => c.check.clone(),
+            _ => None,
+        },
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -508,13 +514,6 @@ fn same(a: &PrSnapshot, b: &PrSnapshot, f: SnapField) -> bool {
             a.merge_queue.as_ref().and_then(|q| q.removed.as_ref())
                 == b.merge_queue.as_ref().and_then(|q| q.removed.as_ref())
         }
-        // `a` is the read, `b` the patched snapshot: each patched item reads the same.
-        SnapField::Checks => b.checks.items.iter().all(|i| {
-            a.checks
-                .items
-                .iter()
-                .any(|r| r.name == i.name && r.source == i.source && r.state == i.state)
-        }),
         SnapField::Reviews => b.reviews.items.iter().filter(|i| i.id.is_some()).all(|i| {
             a.reviews
                 .items
@@ -552,10 +551,19 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
     let mut judged = Vec::new();
     for p in &before {
         for f in p.fields.difference(later).iter() {
+            let confirmed = match (f, &p.check) {
+                // The one check the patch wrote, as the read found it.
+                (SnapField::Checks, Some(c)) => read
+                    .checks
+                    .items
+                    .iter()
+                    .any(|r| r.name == c.name && r.source == c.source && r.state == c.state),
+                _ => same(read, stored, f),
+            };
             judged.push(Judged {
                 field: f.as_str(),
                 event: p.event.clone(),
-                confirmed: same(read, stored, f),
+                confirmed,
             });
         }
     }
