@@ -1251,10 +1251,14 @@ impl SqliteStore {
         .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One transaction for the batch, so the caller announces every committed move or none.
+        let mut tx = self.db.write().await?;
         let mut out = Vec::new();
         for id in ids {
             let parent: TaskId = uuid_of(&id)?;
-            let mut tx = self.db.write().await?;
             let swept = sweep_parent(
                 &mut tx,
                 in_scope,
@@ -1263,9 +1267,9 @@ impl SqliteStore {
                 unblock,
             )
             .await?;
-            tx.commit().await?;
             out.extend(swept);
         }
+        tx.commit().await?;
         Ok(out)
     }
 

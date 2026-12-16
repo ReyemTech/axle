@@ -1406,7 +1406,7 @@ pub trait Store: Send + Sync {
     /// block is autonomy's is lifted and moved on at `now` as its last child closing would
     /// have (`children_complete`, then `review`, or finished when Axle created it, up the
     /// tree), applying `unblock` to what a finished task releases. A block an agent or the
-    /// human set stays. One transaction per parent; returns each moved parent (`task`) with
+    /// human set stays. One transaction for the batch; returns each moved parent (`task`) with
     /// what the rule did, oldest parent first. Leader-only, from the autonomy pass.
     async fn sweep_closed_parents(
         &self,

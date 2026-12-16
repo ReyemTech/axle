@@ -1147,18 +1147,22 @@ impl PostgresStore {
         )
         .fetch_all(&mut *self.db.read().await?)
         .await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One transaction for the batch, so the caller announces every committed move or
+        // none. The lock order (see `TASK_LOCK`): before any row lock, as it locks several
+        // parents, their ancestors and the tasks waiting on them.
+        let mut tx = begin(&self.db).await?;
+        task_lock(&mut tx).await?;
         let mut out = Vec::new();
         for id in ids {
             let parent: TaskId = id.into();
-            let mut tx = begin(&self.db).await?;
-            // The lock order (see `TASK_LOCK`): before any row lock, as finishing the
-            // parent may lock its ancestors and the tasks waiting on them.
-            task_lock(&mut tx).await?;
             let swept =
                 sweep_parent(&mut tx, parent, &parent_sweep_source(parent, now), unblock).await?;
-            tx.commit().await?;
             out.extend(swept);
         }
+        tx.commit().await?;
         Ok(out)
     }
 
