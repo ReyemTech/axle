@@ -1076,6 +1076,10 @@ store_matrix!(
         // Only once: a later rewrite of 12 is news to 15's owner.
         kid.change.head_sha = "kkkk3333".into();
         *forge.open.lock().unwrap() = vec![parent, kid, top, leaf];
+        *forge.contains_results.lock().unwrap() = std::collections::VecDeque::from([
+            ("kkkk2222".into(), "gggg1111".into(), Some(false)),
+            ("kkkk1111".into(), "gggg1111".into(), Some(true)),
+        ]);
         f.next_drain(&obs).await;
         f.next_drain(&obs).await;
         assert_eq!(
