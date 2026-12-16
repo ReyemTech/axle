@@ -1214,6 +1214,9 @@ pub struct AppliedPatch {
     /// The review it wrote: its node id and verdict, judged the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<(String, Verdict)>,
+    /// The head the check or review was patched at: replayed or judged only at that head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[cfg(test)]
@@ -1454,6 +1457,7 @@ mod tests {
                 staled: FieldSet::EMPTY,
                 check: None,
                 review: None,
+                head: None,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }

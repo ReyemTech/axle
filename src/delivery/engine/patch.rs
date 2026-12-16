@@ -180,6 +180,7 @@ pub fn apply(
                 staled: FieldSet::EMPTY,
                 check: None,
                 review: None,
+                head: None,
             });
             super::model::trim_patches(&mut s.patches);
             return PatchOutcome::Applied { written, staled };
@@ -242,6 +243,7 @@ pub fn apply(
         staled,
         check: None,
         review: None,
+        head: None,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -302,8 +304,16 @@ pub fn apply_fact(
             }
             _ => None,
         },
+        head: Some(s.change.head_sha.clone()),
     });
     PatchOutcome::Applied { written, staled }
+}
+
+/// Whether item patch `p` was applied at head `head` (an older patch without one: no).
+fn at_head(p: &AppliedPatch, head: &str) -> bool {
+    p.head
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(head))
 }
 
 /// Writes patched check `c` onto `checks` again, as `apply_check` did: by name and source,
@@ -598,7 +608,9 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             } else {
                 later.contains(f)
             };
-            if waits {
+            // A check is judged only at its head (a review stands across heads).
+            let other_head = f == SnapField::Checks && !at_head(p, &read.change.head_sha);
+            if waits || (per_item && other_head) {
                 continue;
             }
             let confirmed = match (f, &p.check, &p.review) {
@@ -672,12 +684,11 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
     // read may predate it), so the shadow rollup is later judged on the merged result. A
     // review is not kept (shortcut: re-apply reviews too if their drift shows it matters).
     // Either way the field waits for the next read.
-    if read
-        .change
-        .head_sha
-        .eq_ignore_ascii_case(&stored.change.head_sha)
-    {
-        for c in after.iter().filter_map(|p| p.check.as_ref()) {
+    // Only at the head it was patched at: a head that moved since makes it another head's.
+    for p in &after {
+        if let Some(c) = &p.check
+            && at_head(p, &read.change.head_sha)
+        {
             reapply_check(&mut read.checks, c);
         }
     }

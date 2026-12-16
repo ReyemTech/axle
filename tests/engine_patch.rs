@@ -620,3 +620,46 @@ async fn a_check_patched_during_a_read_survives_it_and_the_rollup_is_judged_on_i
     );
     assert!(stored(&f).await.stale.is_empty());
 }
+
+#[tokio::test]
+async fn a_check_patched_before_a_new_head_is_not_replayed_onto_it() {
+    use axle::delivery::engine::patch::store_read;
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let base = stored(&f).await;
+    // A read starts at head `aaa`; `ci` passes at `aaa`; a push moves the head to `ccc`.
+    let start = f.clock.now() + time::Duration::seconds(30);
+    f.clock.advance(time::Duration::minutes(1));
+    deliver_event(
+        &f,
+        "check_run",
+        "c1",
+        &check_run("ci", "completed", Some("success")),
+    )
+    .await;
+    f.clock.advance(time::Duration::seconds(10));
+    deliver(
+        &f,
+        "push",
+        &pr_event("synchronize", false, "2026-12-09T09:01:05Z", "ccc"),
+    )
+    .await;
+    // The read lands, as it saw `aaa`.
+    let mut early = base.clone();
+    early.read_started_at = Some(start);
+    early.taken_at = f.clock.now() + time::Duration::minutes(1);
+    early.mark_full_read(start);
+    store_read(&*f.store, &early, None, f.clock.now())
+        .await
+        .unwrap();
+    let s = stored(&f).await;
+    assert_eq!(s.change.head_sha, "ccc", "the push is kept");
+    assert!(
+        s.checks.items.is_empty(),
+        "`aaa`'s check is not written onto `ccc`: {:?}",
+        s.checks.items
+    );
+    assert!(s.stale.contains(SnapField::Checks));
+}
