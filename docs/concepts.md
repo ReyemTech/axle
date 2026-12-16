@@ -536,7 +536,11 @@ each next one waits twice as long as the last gap (15, 30, 60 minutes, at most 8
 the agent must be idle again for the idle minutes each time. After
 `work.autonomy_max_nudges` (3) nudges with no **progress**, a claimed task is blocked on you
 with "No progress after 3 autonomous nudges", and shows in Needs you; a planning task just
-stops being nudged. The wake says why and what to do:
+stops being nudged. A parent with a subtask being worked on (planning, claimed, blocked, in
+review or delivering) is never nudged: its progress is its subtasks'. When the last subtask of
+a parent autonomy blocked is done or cancelled, that block lifts and the parent moves on as a
+claimed one would (it finishes on its own if Axle created it, else goes to review); a block an
+agent or you set stays. The wake says why and what to do:
 
 ```
 [axl wake] Axle started this turn because autonomy is on for <project> and you have been idle for 15 minutes holding an unfinished task (nudge 2 of 3).

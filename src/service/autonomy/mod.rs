@@ -33,8 +33,8 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskStatus, TurnState, WakeKind,
-    WakeOutcome, WakeTrigger,
+    Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskId, TaskStatus, TurnState,
+    WakeKind, WakeOutcome, WakeTrigger,
 };
 use crate::service::settings::{self, AllEffective};
 use crate::settings::Effective;
@@ -652,12 +652,27 @@ impl AutonomyService {
         let a = eff.autonomy();
         let today = self.today_starts();
         let candidates = self.resume_tasks(project.id).await?;
+        // A parent whose subtasks are being worked on progresses through them: idle time on
+        // the parent itself is expected, so it is neither nudged nor stopped. `open` children
+        // don't count, so the holder is still nudged to start them.
+        let ids: Vec<TaskId> = candidates.iter().map(|t| t.id).collect();
+        let busy_parents: HashSet<TaskId> = self
+            .store
+            .children_of(&ids)
+            .await?
+            .into_iter()
+            .filter(live_child)
+            .filter_map(|c| c.parent_id)
+            .collect();
         let (mut nudged, mut blocked) = (0, 0);
         // The machines' load as the pass goes: each nudge starts a turn, so a later owner on
         // the same machine sees it (the target verdicts are a snapshot from before the pass).
         let mut load = self.busy_by_host(now).await?;
         let limit = eff.max_parallel_builds();
         for task in candidates {
+            if busy_parents.contains(&task.id) {
+                continue;
+            }
             if task.status == TaskStatus::Planning
                 && !matches!(
                     task.plan_state,
@@ -776,6 +791,18 @@ impl AutonomyService {
                             of: a.max_nudges,
                         },
                     );
+                    // Read again just before the wake: a subtask taken on during the pass.
+                    // shortcut: not in the wake's transaction, so a claim landing in this
+                    // instant still lets one nudge through; the stop itself is guarded.
+                    if self
+                        .store
+                        .children_of(&[task.id])
+                        .await?
+                        .iter()
+                        .any(live_child)
+                    {
+                        continue;
+                    }
                     let idle_before = now - Duration::minutes(i64::from(a.idle_minutes));
                     let NudgeOutcome::Sent(session) = wake
                         .nudge_owner(&task, WakeTrigger::AutonomyResume, idle_before, text)
@@ -1253,6 +1280,19 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+/// A subtask being worked on: its parent's progress is its own, so the parent is left alone.
+/// An `open` one does not count: its holder is still nudged to start it.
+fn live_child(c: &Task) -> bool {
+    matches!(
+        c.status,
+        TaskStatus::Planning
+            | TaskStatus::Claimed
+            | TaskStatus::Blocked
+            | TaskStatus::Review
+            | TaskStatus::Delivering
+    )
 }
 
 #[cfg(test)]

@@ -567,6 +567,13 @@ pub(super) async fn parent_step(
     if open > 0 {
         return Ok(ParentStep::Unchanged);
     }
+    let status = if status == TaskStatus::Blocked
+        && lift_autonomy_block(conn, in_scope, parent, source).await?
+    {
+        TaskStatus::Claimed
+    } else {
+        status
+    };
     if status == TaskStatus::Claimed && row.try_get::<bool, _>("auto_parent")? {
         let project = uuid_of(row.try_get("project_id")?)?;
         let finish = auto_finish(
@@ -618,6 +625,45 @@ pub(super) async fn parent_step(
     )
     .await?;
     Ok(ParentStep::ChildrenComplete(updated))
+}
+
+/// Lifts autonomy's "no progress" block from `parent` once its children are all closed: back
+/// to `claimed` with the block detail cleared, so the claimed-parent rule moves it on. Only
+/// when its newest `blocked` / `block_updated` event (in `latest_task_events`' order) is
+/// autonomy's own block (payload `by: "autonomy"`, which agents cannot set); a block an
+/// agent or the human set, or edited since, stays. `true` when lifted.
+async fn lift_autonomy_block(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    parent: TaskId,
+    source: &TaskEvent,
+) -> StoreResult<bool> {
+    let autonomy: Option<bool> = sqlx::query_scalar(
+        "SELECT kind = 'blocked' AND COALESCE(json_extract(payload, '$.by') = 'autonomy', 0)
+           FROM task_events
+          WHERE scope_id = ?1 AND task_id = ?2 AND kind IN ('blocked', 'block_updated')
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(in_scope)
+    .bind(parent.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if autonomy != Some(true) {
+        return Ok(false);
+    }
+    let lifted = sqlx::query(concat!(
+        "UPDATE tasks SET status = 'claimed', ",
+        clear_block!(),
+        ", version = version + 1, updated_at = ?2
+          WHERE scope_id = ?1 AND id = ?3 AND status = 'blocked'"
+    ))
+    .bind(in_scope)
+    .bind(ts::enc(source.at))
+    .bind(parent.to_string())
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(lifted == 1)
 }
 
 /// Moves the `claimed` parent Axle created to where `finish` sends it, at the time of the

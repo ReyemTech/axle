@@ -46,6 +46,20 @@ impl SqliteStore {
         if held != Some(guard.version) {
             return Ok(None);
         }
+        // A parent whose subtask was taken on after the pass read it progresses through it.
+        let live_child: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks
+              WHERE scope_id = ?1 AND parent_id = ?2
+                AND status IN ('planning', 'claimed', 'blocked', 'review', 'delivering')
+              LIMIT 1",
+        )
+        .bind(in_scope)
+        .bind(guard.task.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live_child.is_some() {
+            return Ok(None);
+        }
         // The owner must still be between turns: not busy, and not reserved for a wake that
         // is about to start one (a turn begun after the pass read the session).
         let free: Option<i64> = sqlx::query_scalar(
