@@ -176,3 +176,23 @@ async fn the_cache_evicts_at_its_cap() {
         "/b evicted /a"
     );
 }
+
+/// A free answer is stored as `rest` for now (the release before this one rejects a word it
+/// does not know), and a word a later release adds is skipped, not an error.
+#[test]
+fn stored_read_paths_stay_readable_across_releases() {
+    use axle::store::Source;
+    let mut s = Source::new(WorkOrigin::Webhook, None);
+    s.reads = vec![ReadPath::Graphql, ReadPath::Rest304, ReadPath::Rest];
+    assert_eq!(s.reads_text(), "graphql,rest");
+    assert_eq!(s.to_json()["reads"], json!(["graphql", "rest"]));
+    let read = Source::from_columns(Some("rule"), None, Some("rest,teleport,patch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.reads, vec![ReadPath::Rest, ReadPath::Patch]);
+    let v = json!({ "origin": "rule", "detail": null, "reads": ["teleport", "graphql"] });
+    assert_eq!(
+        Source::from_json(&v).unwrap().reads,
+        vec![ReadPath::Graphql]
+    );
+}

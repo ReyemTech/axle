@@ -555,13 +555,12 @@ It has two tabs:
   installation whose account Axle knows, **App installation 7** for one it does not,
   **PAT merge** for a stored token; click or tap it for the full key; `none`
   without a write credential), the source of the snapshot it decided on (its origin, a
-  webhook's event and delivery id, and the read paths, as text chips: **graphql**, **rest**,
-  **REST 304** when GitHub answered a conditional REST read 304 Not Modified (the kept answer,
-  free), or **webhook patch** when a webhook payload patched the snapshot without a read; **not
+  webhook's event and delivery id, and the read paths, as text chips: **graphql**, **rest**
+  (which also covers a free 304 answer for now; Health counts those), or **webhook patch** when a webhook payload patched the snapshot without a read; **not
   recorded** on older rows) and how many runs reached the same decision. Filter by
   repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token) and source (an origin, or a read path:
-  `?source=webhook|rule|manual|reconcile|graphql|rest|rest304|patch`).
+  `?source=webhook|rule|manual|reconcile|graphql|rest|patch`).
 
   Released and Deployed stage rules run only when that stage is configured for the project.
   If a stage is absent, its rule has no Activity decision; **Stage rules not used** on Health

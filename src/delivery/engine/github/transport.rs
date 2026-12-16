@@ -635,7 +635,10 @@ impl Transport {
         // Each authenticated answer says whether the credential expires: one without the
         // header (a token replaced by one that does not expire) clears what an earlier one
         // reported.
-        if status.is_success() || not_modified {
+        // A 304 need not repeat the header, so one without it keeps what was known.
+        if status.is_success()
+            || (not_modified && headers.contains_key("github-authentication-token-expiration"))
+        {
             *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                 header_str(&headers, "github-authentication-token-expiration")
                     .and_then(crate::delivery::github::client::expiry_time),
@@ -647,8 +650,9 @@ impl Transport {
             lane.observe_headers(api, &headers);
             lane.state().free_answers += 1;
             source::note_read(ReadPath::Rest304);
+            // A `Link` on the 304 itself is the current one; the kept one stands in for it.
             if let Some(link) = c.link {
-                headers.insert(LINK, link);
+                headers.entry(LINK).or_insert(link);
             }
             return Ok((headers, c.body, reservation));
         }

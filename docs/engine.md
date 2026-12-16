@@ -223,11 +223,13 @@ spends nothing of the share, since GitHub does not count a 304 against the rate 
 304's rate headers still move the window. GraphQL has no conditional requests, so GraphQL
 reads are unchanged. GitHub varies ETags on the `Authorization` header and App installation
 tokens rotate hourly, so the hit rate is measured: Health shows each credential's free
-answers out of its conditional requests. The cache starts empty on every restart.
+answers out of its conditional requests. The cache starts empty on every restart. A row
+holding a read-path word this release does not know reads with that word skipped, not as an
+error, so the next release can store `rest304`.
 
 **Every read says where it came from.** Each observation records its origin (and a
-webhook's event and delivery id) and the read paths it used (`graphql`, `rest`, `rest304` for a free 304 answer, shown as
-**REST 304**); each
+webhook's event and delivery id) and the read paths it used (`graphql`, `rest`; a free 304 answer, below, is recorded as `rest` until
+the next release, because the release before this one cannot read a new word); each
 snapshot carries that source, and each decision made from it records it too. Older rows say
 `not recorded`. A decision made on a snapshot a webhook patched (below) has the read path
 `patch`, shown as **webhook patch**.
