@@ -5401,3 +5401,106 @@ store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
             .unpushed
     );
 });
+
+/// A `git` that runs the real one (its path in `real`, next to the link) and, once `armed`
+/// is there, edits `../work` and parks a request for another check (as a call that could not
+/// take the watch lock does) on the first `status` of a worktree named `work2`.
+const PARKING_GIT: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+"$(cat "$d/real")" "$@"
+rc=$?
+if [ "$1" = -C ] && [ "$3" = status ] && [ "${2##*/}" = work2 ] && [ -e "$d/armed" ]; then
+  rm "$d/armed"
+  echo x > "$d/../work/edit.txt"
+  for m in "$HOME"/.axl/sessions/*.clean-push; do : > "$m.pending-0"; done
+fi
+exit $rc
+"#;
+
+store_matrix!(
+    a_parked_check_looks_again_at_the_push_just_read,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("ship it").await;
+        let (work, work2) = (home.0.join("work"), home.0.join("work2"));
+        let remote = home.0.join("remote.git");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&home.0, &["init", "--bare", remote.to_str().unwrap()]);
+        git(&work, &["init"]);
+        git(&work, &["checkout", "-b", "feat/a"]);
+        git(&work, &["commit", "--allow-empty", "-m", "one"]);
+        git(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&work, &["push", "-q", "-u", "origin", "feat/a"]);
+        git(
+            &home.0,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                work2.to_str().unwrap(),
+            ],
+        );
+        git(&work2, &["checkout", "-q", "-b", "feat/b", "origin/feat/a"]);
+        git(&work2, &["push", "-q", "-u", "origin", "feat/b"]);
+        let me = axle::service::identity::IdentityService::load(&*l.state.store, l.session)
+            .await
+            .unwrap()
+            .unwrap();
+        let ws = axle::service::tasks::WorkspaceInput::new(work.to_str().unwrap(), Some("feat/a"))
+            .unwrap();
+        l.state.tasks.set_workspace(&me, task, &ws).await.unwrap();
+
+        let bin = home.0.join("bin");
+        common::fake_bin::fake_bin(&bin, "git", PARKING_GIT);
+        let real = Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        std::fs::write(
+            bin.join("real"),
+            String::from_utf8(real.stdout).unwrap().trim(),
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let run = |command: &'static str| {
+            let (h, t, path) = (home.0.clone(), l.token.clone(), path.clone());
+            let stdin = json!({
+                "session_id": "s1",
+                "cwd": home.0,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": {},
+            })
+            .to_string();
+            tokio::task::spawn_blocking(move || {
+                hook_envs(
+                    &h,
+                    &["post-tool-use"],
+                    &stdin,
+                    Some(&t),
+                    &[("PATH", path.as_str()), SLOW_OK[0]],
+                )
+            })
+        };
+        run("git -C work2 push").await.unwrap();
+        // The push of `work` is read clean; while its call checks `work2`, `work` is edited and
+        // another call parks a request: the next pass sees the edit.
+        std::fs::write(bin.join("armed"), "").unwrap();
+        run("cd work && git push").await.unwrap();
+        assert!(!bin.join("armed").exists(), "the parking git ran");
+        assert!(
+            l.state
+                .store
+                .task_push(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unpushed
+        );
+    }
+);

@@ -1249,7 +1249,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         body["sent_at"] = json!(push::observed_now());
         report_activity(harness, stdin, home, env_token, "push", Some(body))
     };
-    take_parked(&marker, &mut watched);
+    let took = take_parked(&marker, &mut watched);
     let mut fresh: Vec<Watched> = Vec::new();
     for (mut w, body) in reads {
         // Keyed by worktree and branch: a watch on another branch of this worktree stays
@@ -1290,7 +1290,9 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         // leaves the next one to start where it stopped, so no watch starves.
         for _ in 0..watched.len() {
             let e = watched.remove(0);
-            if fresh.iter().any(|f| f.same(&e)) {
+            // A push this call just read needs no second look, unless a parked call asks
+            // for one: its edit may have come after that read.
+            if pass == 0 && !took && fresh.iter().any(|f| f.same(&e)) {
                 watched.push(e);
                 continue;
             }
