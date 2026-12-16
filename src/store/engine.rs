@@ -328,22 +328,38 @@ impl WorkOrigin {
 }
 
 stored_word!(
-    /// How the engine got its data. Later steps add paths here (a REST 304).
+    /// How the engine got its data.
     ReadPath {
         Graphql => "graphql",
         Rest => "rest",
+        /// GitHub answered a conditional REST request 304 Not Modified: the kept answer,
+        /// at no rate-limit cost.
+        Rest304 => "rest304",
         /// A webhook payload patched the stored snapshot, with no forge read.
         Patch => "patch",
     }
 );
 
 impl ReadPath {
+    /// The paths stored rows can hold, which the Activity source filter offers.
     pub const ALL: [ReadPath; 3] = [Self::Graphql, Self::Rest, Self::Patch];
+
+    /// The path as stored. shortcut: `rest304` is stored as `rest` for one release, because
+    /// the release before this one rejects a row with a read word it does not know (a
+    /// rollback or a rolling deploy would fail its engine reads); the next release stores
+    /// `rest304` (drop this mapping and add it to `ALL`).
+    fn stored(self) -> Self {
+        match self {
+            Self::Rest304 => Self::Rest,
+            other => other,
+        }
+    }
 
     /// The path in words, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             Self::Patch => "webhook patch",
+            Self::Rest304 => "REST 304",
             other => other.as_str(),
         }
     }
@@ -368,13 +384,20 @@ impl Source {
         }
     }
 
+    /// The read paths as stored (`ReadPath::stored`), each once, in first-use order.
+    fn stored_words(&self) -> Vec<&'static str> {
+        let mut words = Vec::new();
+        for w in self.reads.iter().map(|r| r.stored().as_str()) {
+            if !words.contains(&w) {
+                words.push(w);
+            }
+        }
+        words
+    }
+
     /// The `reads` column: comma-separated words.
     pub fn reads_text(&self) -> String {
-        self.reads
-            .iter()
-            .map(|r| r.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
+        self.stored_words().join(",")
     }
 
     /// From the stored columns; `None` when `origin` is NULL (not recorded).
@@ -389,9 +412,9 @@ impl Source {
         let reads = reads
             .unwrap_or_default()
             .split(',')
-            .filter(|w| !w.is_empty())
-            .map(str::parse)
-            .collect::<Result<_, _>>()?;
+            // A word a later release added is skipped, so its rows still read here.
+            .filter_map(|w| w.parse().ok())
+            .collect();
         Ok(Some(Self {
             origin: origin.parse()?,
             detail,
@@ -404,7 +427,7 @@ impl Source {
         serde_json::json!({
             "origin": self.origin.as_str(),
             "detail": self.detail,
-            "reads": self.reads.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            "reads": self.stored_words(),
         })
     }
 
@@ -414,8 +437,8 @@ impl Source {
             .get("reads")?
             .as_array()?
             .iter()
-            .map(|r| r.as_str()?.parse().ok())
-            .collect::<Option<_>>()?;
+            .filter_map(|r| r.as_str()?.parse().ok())
+            .collect();
         Some(Self {
             origin: v.get("origin")?.as_str()?.parse().ok()?,
             detail: v.get("detail").and_then(|d| d.as_str()).map(str::to_string),

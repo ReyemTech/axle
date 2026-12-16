@@ -57,6 +57,10 @@ pub struct CredentialBudget {
     /// `delivery.github_budget_percent` as it applies to this credential and where it comes
     /// from (`delivery::engine::budget`); `None` when the lane has no share (uncapped).
     pub setting: Option<super::budget::EffectivePercent>,
+    /// REST requests sent with `If-None-Match` since this server started, and how many of
+    /// them GitHub answered 304 (a free answer: no rate-limit cost).
+    pub conditional: u64,
+    pub free_answers: u64,
 }
 
 /// Where the runtime reads budgets from (the engine's GitHub transport).
@@ -174,6 +178,8 @@ mod tests {
                 shares: vec![],
                 backoff: None,
                 setting: None,
+                conditional: 0,
+                free_answers: 0,
             }]
         }
     }

@@ -232,6 +232,7 @@
           <th scope="col" class="num">Reserved</th>
           <th scope="col" class="num">Left</th>
           <th scope="col" class="num">Reserve left</th>
+          <th scope="col">Free answers (304)</th>
           <th scope="col">Backoff</th>
         </tr>
       </thead>
@@ -249,12 +250,14 @@
           <td class="num">{{ s.reserved }}</td>
           <td class="num">{{ self.left(s) }}</td>
           <td class="num">{{ self.reserve_left(s) }}</td>
+          <td>{% if s.api == "rest" %}{{ self.free_answers(b) }}{% else %}<span class="muted">REST only</span>{% endif %}</td>
           <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>
         {% else %}
         <tr>
           <th scope="row" class="engine-credential">{% call ui::credential_name(self.credential(b), b.credential) %}{% endcall %}</th>
           <td colspan="9"><span class="muted">no budget share (uncapped)</span></td>
+          <td>{{ self.free_answers(b) }}</td>
           <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>
         {% endfor %}

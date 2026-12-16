@@ -699,6 +699,19 @@ impl HealthPanel {
         matches!(&r.note, RepoNote::Failed(class) if class == "budget_capped")
     }
 
+    /// The credential's REST answers GitHub sent as 304 Not Modified, out of the conditional
+    /// requests it was asked: `3 of 10 conditional (30%)`.
+    fn free_answers(&self, b: &CredentialBudget) -> String {
+        match b.conditional {
+            0 => "none asked yet".into(),
+            n => format!(
+                "{} of {n} conditional ({}%)",
+                b.free_answers,
+                b.free_answers * 100 / n
+            ),
+        }
+    }
+
     fn backoff(&self, b: &CredentialBudget) -> Option<(&'static str, String)> {
         b.backoff.map(|(class, until)| (class, self.until(&until)))
     }

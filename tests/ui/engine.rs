@@ -634,11 +634,14 @@ impl axle::delivery::engine::status::BudgetSource for FakeBudget {
             }],
             backoff: None,
             setting: None,
+            conditional: 0,
+            free_answers: 0,
         }]
     }
 }
 
-/// Two App installations' budgets, uncapped.
+/// Two App installations' budgets, uncapped; the first asked 40 conditional REST requests,
+/// 12 of them answered 304.
 struct AppBudgets;
 
 impl axle::delivery::engine::status::BudgetSource for AppBudgets {
@@ -646,11 +649,14 @@ impl axle::delivery::engine::status::BudgetSource for AppBudgets {
         use axle::delivery::engine::status::CredentialBudget;
         ["app:installation/191432113", "app:installation/192106203"]
             .into_iter()
-            .map(|c| CredentialBudget {
+            .zip([(40, 12), (0, 0)])
+            .map(|(c, (conditional, free_answers))| CredentialBudget {
                 credential: c.into(),
                 shares: Vec::new(),
                 backoff: None,
                 setting: None,
+                conditional,
+                free_answers,
             })
             .collect()
     }
@@ -680,6 +686,13 @@ async fn budget_names_the_installation_account() {
         full,
         ["app:installation/191432113", "app:installation/192106203"]
     );
+    // Free answers (304) per credential, with the hit rate.
+    let cells = select_texts(&page, "section[aria-labelledby='engine-budget'] tbody td");
+    assert!(
+        cells.iter().any(|c| c == "12 of 40 conditional (30%)"),
+        "{cells:?}"
+    );
+    assert!(cells.iter().any(|c| c == "none asked yet"), "{cells:?}");
 }
 
 fn chips_have_words(page: &Page) {
@@ -1180,6 +1193,8 @@ impl axle::delivery::engine::status::BudgetSource for SetBudget {
             }],
             backoff: None,
             setting: Some(self.0.clone()),
+            conditional: 0,
+            free_answers: 0,
         }]
     }
 }

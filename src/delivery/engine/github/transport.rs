@@ -3,10 +3,13 @@
 //! budget. No token text leaves this module: errors carry status codes and header values
 //! GitHub sent, never the `Authorization` header.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+use bytes::Bytes;
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH, LINK, USER_AGENT,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::{Duration, OffsetDateTime};
@@ -24,6 +27,86 @@ use crate::store::ReadPath;
 /// How long a secondary limit without a `Retry-After`, or a GraphQL `RATE_LIMITED`, waits.
 const DEFAULT_BACKOFF: Duration = Duration::seconds(60);
 const REST_API_VERSION: &str = "2022-11-28";
+/// The bytes of REST answers kept for conditional requests, across all credentials.
+pub const ETAG_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A REST answer kept for its ETag: sent back as `If-None-Match`, and its body and `Link`
+/// header stand in for the answer when GitHub says 304 Not Modified.
+#[derive(Clone)]
+struct Cached {
+    etag: HeaderValue,
+    body: Bytes,
+    link: Option<HeaderValue>,
+}
+
+/// A least-recently-used map of REST answers keyed by (credential key, URL), held to a byte
+/// cap. Keyed per credential because GitHub varies ETags on `Authorization`.
+struct EtagCache {
+    cap: usize,
+    bytes: usize,
+    tick: u64,
+    entries: HashMap<(String, String), (u64, Cached)>,
+    /// Last use → key, oldest first.
+    order: BTreeMap<u64, (String, String)>,
+}
+
+impl EtagCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn size(key: &(String, String), c: &Cached) -> usize {
+        key.0.len()
+            + key.1.len()
+            + c.etag.len()
+            + c.body.len()
+            + c.link.as_ref().map_or(0, |l| l.len())
+    }
+
+    fn get(&mut self, key: &(String, String)) -> Option<Cached> {
+        self.tick += 1;
+        let (used, c) = self.entries.get_mut(key)?;
+        self.order.remove(used);
+        *used = self.tick;
+        self.order.insert(self.tick, key.clone());
+        Some(c.clone())
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        if let Some((used, c)) = self.entries.remove(key) {
+            self.order.remove(&used);
+            self.bytes -= Self::size(key, &c);
+        }
+    }
+
+    /// Keeps `c`, evicting the least recently used answers past the cap; one larger than
+    /// the whole cap is not kept.
+    fn put(&mut self, key: (String, String), c: Cached) {
+        self.remove(&key);
+        let size = Self::size(&key, &c);
+        if size > self.cap {
+            return;
+        }
+        while self.bytes + size > self.cap {
+            let Some((_, old)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, oc)) = self.entries.remove(&old) {
+                self.bytes -= Self::size(&old, &oc);
+            }
+        }
+        self.tick += 1;
+        self.bytes += size;
+        self.order.insert(self.tick, key.clone());
+        self.entries.insert(key, (self.tick, c));
+    }
+}
 
 /// A GraphQL answer: `data` and the `errors` GitHub reports beside it.
 #[derive(Debug, Deserialize)]
@@ -152,6 +235,9 @@ struct CredState {
     backoff: Option<ObserveError>,
     graphql: Option<ShareBudget>,
     rest: Option<ShareBudget>,
+    /// REST requests sent with `If-None-Match`, and those GitHub answered 304 (free).
+    conditional: u64,
+    free_answers: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -285,6 +371,8 @@ pub struct Transport {
     /// The credential's expiry, from the latest `github-authentication-token-expiration`
     /// (outer `None`: no successful answer yet).
     token_expires: Mutex<Option<Option<OffsetDateTime>>>,
+    /// REST answers with an ETag, for conditional requests.
+    etags: Mutex<EtagCache>,
     clock: Arc<dyn Clock>,
 }
 
@@ -314,8 +402,15 @@ impl Transport {
             served_by: Mutex::new(HashMap::new()),
             served_names: Mutex::new(HashMap::new()),
             token_expires: Mutex::new(None),
+            etags: Mutex::new(EtagCache::new(ETAG_CACHE_BYTES)),
             clock,
         }
+    }
+
+    /// Replaces the ETag cache with an empty one of `cap` bytes (tests, embedders).
+    pub fn with_etag_cap(self, cap: usize) -> Self {
+        *self.etags.lock().unwrap_or_else(|e| e.into_inner()) = EtagCache::new(cap);
+        self
     }
 
     /// The lane of the credential keyed `key`, made on first use.
@@ -331,6 +426,8 @@ impl Transport {
                         backoff: None,
                         graphql: self.budget_percent.map(ShareBudget::new),
                         rest: self.budget_percent.map(ShareBudget::new),
+                        conditional: 0,
+                        free_answers: 0,
                     }),
                 })
             })
@@ -386,7 +483,7 @@ impl Transport {
         let url = graphql_url(&self.api_url);
         // The reservation is held until the answer's cost is charged below.
         let (_, bytes, reservation) = self
-            .send(repo, Api::Graphql, |http| http.post(&url).json(&body))
+            .send(repo, Api::Graphql, None, |http| http.post(&url).json(&body))
             .await?;
         let lane = reservation.lane.clone();
         let envelope: GqlEnvelope<serde_json::Value> = match serde_json::from_slice(&bytes) {
@@ -421,7 +518,7 @@ impl Transport {
     ) -> Result<(T, Option<u32>), ObserveError> {
         let url = format!("{}{}", self.api_url, path_and_query);
         let (headers, bytes, _reservation) = self
-            .send(repo, Api::Rest, |http| {
+            .send(repo, Api::Rest, Some(&url), |http| {
                 http.get(&url)
                     .header("X-GitHub-Api-Version", REST_API_VERSION)
             })
@@ -448,12 +545,16 @@ impl Transport {
     /// lane, honour the lane's backoff and reserve a unit of its budget, send, and classify
     /// a non-2xx answer (naming the credential on a 401 or a missing permission). The
     /// caller holds the returned reservation until it has charged the answer's cost.
+    ///
+    /// With `cache_url` (a REST GET), an answer kept for that URL and credential is asked
+    /// for with `If-None-Match`; a 304 returns it, uncharged (GitHub does not count it).
     async fn send(
         &self,
         repo: &RepoRef,
         api: Api,
+        cache_url: Option<&str>,
         build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<(HeaderMap, Vec<u8>, Reservation), ObserveError> {
+    ) -> Result<(HeaderMap, Bytes, Reservation), ObserveError> {
         let resolved = match self.creds.resolve(repo, TokenPurpose::Read).await {
             Ok(Some(r)) => r,
             Ok(None) => return Err(ObserveError::NoCredential),
@@ -497,10 +598,18 @@ impl Transport {
             })?;
         auth.set_sensitive(true);
         drop(resolved.token);
-        let req = build(&self.http)
+        let cache_key = cache_url.map(|u| (cred_key.clone(), u.to_string()));
+        let cached = cache_key
+            .as_ref()
+            .and_then(|k| self.etags.lock().unwrap_or_else(|e| e.into_inner()).get(k));
+        let mut req = build(&self.http)
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, auth);
+        if let Some(c) = &cached {
+            req = req.header(IF_NONE_MATCH, c.etag.clone());
+            lane.state().conditional += 1;
+        }
         let resp = req.send().await.map_err(|e| {
             // A request that may have reached GitHub (a timeout, a dropped connection) is
             // charged, so failures cannot free the share they may have spent; one that never
@@ -521,17 +630,46 @@ impl Transport {
             )
         })?;
         let status = resp.status();
-        let headers = resp.headers().clone();
+        let mut headers = resp.headers().clone();
+        let not_modified = status == reqwest::StatusCode::NOT_MODIFIED && cached.is_some();
         // Each authenticated answer says whether the credential expires: one without the
         // header (a token replaced by one that does not expire) clears what an earlier one
         // reported.
-        if status.is_success() {
+        // A 304 need not repeat the header, so one without it keeps what was known.
+        if status.is_success()
+            || (not_modified && headers.contains_key("github-authentication-token-expiration"))
+        {
             *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                 header_str(&headers, "github-authentication-token-expiration")
                     .and_then(crate::delivery::github::client::expiry_time),
             );
         }
-        // GitHub charges quota for every answer, failed or not.
+        // GitHub charges quota for every answer, failed or not, except a 304 to a
+        // conditional request: that one only says where the window stands.
+        if let Some(c) = cached.filter(|_| not_modified) {
+            lane.observe_headers(api, &headers);
+            lane.state().free_answers += 1;
+            source::note_read(ReadPath::Rest304);
+            // A `Link` or `ETag` on the 304 itself is the current one, and is kept for the
+            // next 304; otherwise the kept one stands in for it.
+            let fresh = Cached {
+                etag: headers.get(ETAG).cloned().unwrap_or(c.etag),
+                link: headers.get(LINK).cloned().or(c.link),
+                body: c.body,
+            };
+            if let Some(key) = cache_key
+                && (headers.contains_key(LINK) || headers.contains_key(ETAG))
+            {
+                self.etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(key, fresh.clone());
+            }
+            if let Some(link) = fresh.link {
+                headers.insert(LINK, link);
+            }
+            return Ok((headers, fresh.body, reservation));
+        }
         if matches!(api, Api::Rest) {
             lane.observe_rest_rate(&headers);
         } else if !status.is_success() {
@@ -553,11 +691,25 @@ impl Transport {
             }
             return Err(err.with_credential(&name));
         }
+        if let Some(key) = cache_key {
+            let mut etags = self.etags.lock().unwrap_or_else(|e| e.into_inner());
+            match headers.get(ETAG) {
+                Some(etag) => etags.put(
+                    key,
+                    Cached {
+                        etag: etag.clone(),
+                        body: bytes.clone(),
+                        link: headers.get(LINK).cloned(),
+                    },
+                ),
+                None => etags.remove(&key),
+            }
+        }
         source::note_read(match api {
             Api::Graphql => ReadPath::Graphql,
             Api::Rest => ReadPath::Rest,
         });
-        Ok((headers, bytes.to_vec(), reservation))
+        Ok((headers, bytes, reservation))
     }
 
     /// Each credential lane's budget use, ordered by label: the GraphQL then the REST share
@@ -605,6 +757,8 @@ impl Transport {
                     shares,
                     backoff,
                     setting,
+                    conditional: st.conditional,
+                    free_answers: st.free_answers,
                 }
             })
             .collect();
@@ -951,6 +1105,41 @@ mod tests {
         assert_eq!(
             (rest.background_cap(), rest.reserve_left()),
             (Some(15), Some(0))
+        );
+    }
+
+    /// A read refreshes an answer's place: the least recently used one goes first, and
+    /// one bigger than the whole cap is not kept.
+    #[test]
+    fn the_etag_cache_evicts_least_recently_used() {
+        let entry = |etag: &str| Cached {
+            etag: HeaderValue::from_str(etag).unwrap(),
+            body: Bytes::from(vec![b'x'; 40]),
+            link: None,
+        };
+        let key = |u: &str| ("static".to_string(), u.to_string());
+        // Each entry is 6 + 2 + 3 + 40 = 51 bytes; two fit in 110, three do not.
+        let mut c = EtagCache::new(110);
+        c.put(key("/a"), entry("\"a\""));
+        c.put(key("/b"), entry("\"b\""));
+        assert!(c.get(&key("/a")).is_some());
+        c.put(key("/c"), entry("\"c\""));
+        assert!(c.get(&key("/b")).is_none(), "the least recently used goes");
+        assert!(c.get(&key("/a")).is_some() && c.get(&key("/c")).is_some());
+        assert_eq!(c.bytes, 102);
+        c.put(key("/a"), entry("\"a2\""));
+        assert_eq!(c.bytes, 103, "a replaced answer is counted once");
+        c.put(
+            key("/big"),
+            Cached {
+                body: Bytes::from(vec![b'x'; 200]),
+                ..entry("\"z\"")
+            },
+        );
+        assert!(c.get(&key("/big")).is_none());
+        assert_eq!(
+            c.bytes, 103,
+            "nothing evicted for an answer that cannot fit"
         );
     }
 
