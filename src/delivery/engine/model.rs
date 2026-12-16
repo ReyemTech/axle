@@ -1211,6 +1211,9 @@ pub struct AppliedPatch {
     /// The check it wrote, as written (a full read judges this one item, not the others).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
+    /// The review it wrote: its node id and verdict, judged the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<(String, Verdict)>,
 }
 
 #[cfg(test)]
@@ -1450,6 +1453,7 @@ mod tests {
                 updated_at: None,
                 staled: FieldSet::EMPTY,
                 check: None,
+                review: None,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }

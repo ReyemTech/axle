@@ -179,6 +179,7 @@ pub fn apply(
                 fields: FieldSet::EMPTY,
                 staled: FieldSet::EMPTY,
                 check: None,
+                review: None,
             });
             super::model::trim_patches(&mut s.patches);
             return PatchOutcome::Applied { written, staled };
@@ -240,6 +241,7 @@ pub fn apply(
         fields: written,
         staled,
         check: None,
+        review: None,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -292,6 +294,12 @@ pub fn apply_fact(
         staled,
         check: match fact {
             Fact::Check(c) if written.contains(SnapField::Checks) => c.check.clone(),
+            _ => None,
+        },
+        review: match fact {
+            Fact::Review(r) if written.contains(SnapField::Reviews) => {
+                Some((r.id.clone(), r.verdict))
+            }
             _ => None,
         },
     });
@@ -514,12 +522,6 @@ fn same(a: &PrSnapshot, b: &PrSnapshot, f: SnapField) -> bool {
             a.merge_queue.as_ref().and_then(|q| q.removed.as_ref())
                 == b.merge_queue.as_ref().and_then(|q| q.removed.as_ref())
         }
-        SnapField::Reviews => b.reviews.items.iter().filter(|i| i.id.is_some()).all(|i| {
-            a.reviews
-                .items
-                .iter()
-                .any(|r| r.id == i.id && r.verdict == i.verdict)
-        }),
         _ => true,
     }
 }
@@ -558,18 +560,27 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
                     .as_ref()
                     .is_some_and(|d| d.name == c.name && d.source == c.source)
             })
+        }) || p.review.as_ref().is_some_and(|(id, _)| {
+            before[i + 1..]
+                .iter()
+                .any(|q| q.review.as_ref().is_some_and(|(d, _)| d == id))
         });
         for f in p.fields.difference(later).iter() {
-            if superseded && f == SnapField::Checks {
+            if superseded && matches!(f, SnapField::Checks | SnapField::Reviews) {
                 continue;
             }
-            let confirmed = match (f, &p.check) {
-                // The one check the patch wrote, as the read found it.
-                (SnapField::Checks, Some(c)) => read
+            let confirmed = match (f, &p.check, &p.review) {
+                // The one check or review the patch wrote, as the read found it.
+                (SnapField::Checks, Some(c), _) => read
                     .checks
                     .items
                     .iter()
                     .any(|r| r.name == c.name && r.source == c.source && r.state == c.state),
+                (SnapField::Reviews, _, Some((id, verdict))) => read
+                    .reviews
+                    .items
+                    .iter()
+                    .any(|r| r.id.as_deref() == Some(id.as_str()) && r.verdict == *verdict),
                 _ => same(read, stored, f),
             };
             judged.push(Judged {
@@ -1450,6 +1461,17 @@ mod tests {
         );
         assert_eq!(s.reviews.items.len(), 1);
         assert_eq!(s.reviews.items[0].verdict, Verdict::Dismissed);
+        // A read judges only the patched review's latest verdict, not other reviews.
+        let mut read = snapshot("aaa");
+        let mut theirs = s.reviews.items[0].clone();
+        theirs.id = Some("R9".into());
+        theirs.verdict = Verdict::ChangesRequested;
+        read.reviews.items = vec![s.reviews.items[0].clone(), theirs];
+        read.taken_at = T + time::Duration::minutes(10);
+        read.mark_full_read(T + time::Duration::minutes(10));
+        let j = rebase(&mut read, &s);
+        assert_eq!(j.iter().filter(|j| j.field == "reviews").count(), 1);
+        assert!(j.iter().all(|j| j.confirmed), "{j:?}");
         // A late `submitted` never revives a dismissed review.
         assert_eq!(
             go_fact(&mut s, &review("R1", Verdict::Approved)),
