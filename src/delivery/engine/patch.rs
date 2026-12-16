@@ -466,7 +466,8 @@ fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet)
         }
     };
     if entry.state == state {
-        return Err("already in the snapshot");
+        // The state stands; the position and other members may have moved.
+        return Ok((FieldSet::EMPTY, unknown));
     }
     entry.state = state;
     Ok((queue, unknown))
