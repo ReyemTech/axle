@@ -74,7 +74,7 @@
         {% endif %}
       {% else if n.need.key() == "review" %}
         <a class="button-like" href="{{ n.href }}">Review the work</a>
-      {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" %}
+      {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" || n.need.key() == "repeated-dequeue" %}
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
       {% else if n.need.key() == "pr-fixer" %}
         <a class="button-like" href="{{ n.href }}">Open the follow-up</a>

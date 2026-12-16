@@ -4,8 +4,9 @@
 
 use super::*;
 use axle::clock::Clock;
-use axle::domain::{Message, MessageId, MessageKind, TaskEvent, TaskEventKind};
+use axle::domain::{Message, MessageId, MessageKind, PrState, TaskEvent, TaskEventKind};
 use axle::settings::SettingScope;
+use axle::store::{ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey, PrSnapshot};
 
 /// A claimed, human-created task in `by`'s project with GitHub PR #12 linked.
 async fn claimed_with_pr(app: &App, by: &Resolved, title: &str) -> Task {
@@ -39,6 +40,118 @@ pub(super) async fn claimed_with(app: &App, by: &Resolved, title: &str, n: i64) 
         .await
         .unwrap();
     task
+}
+
+async fn record_dequeue(app: &App, task: &Task, number: i64, head: &str, key: &str) {
+    let pr = PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web-app".into(),
+        number,
+    };
+    app.state
+        .store
+        .record_engine_action(&EngineActionWrite {
+            key: &pr,
+            head_sha: head,
+            rule: "dequeue_note",
+            task_id: Some(task.id.as_uuid()),
+            decision: DecisionKind::Action,
+            action_kind: Some("note_dequeued"),
+            idempotency_key: Some(key),
+            reason: "removed from merge queue",
+            mode: ActionMode::Shadow,
+            outcome: ActionOutcome::Pending,
+            error_class: None,
+            credential: None,
+            detail: &serde_json::json!({}),
+            source: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn set_pr_head(app: &App, task: &Task, number: i64, head: &str) {
+    app.state
+        .store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web-app".into(),
+                number,
+                state: PrState::Open,
+                title: task.title.clone(),
+                head_ref: "feat/merge-queue".into(),
+                head_sha: head.into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_dequeues_need_distinct_removals_on_the_current_head() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(WEB_APP, "mac", "claude-code").await;
+    let task = claimed_with_pr(&app, &agent, "Ship it").await;
+    set_pr_head(&app, &task, 12, "head-one").await;
+
+    record_dequeue(&app, &task, 12, "head-one", "removal-1").await;
+    record_dequeue(&app, &task, 12, "head-one", "removal-1").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        select_texts(&page, "#needs-you .need-card[data-need=repeated-dequeue]").is_empty(),
+        "one idempotent removal is not repeated"
+    );
+
+    record_dequeue(&app, &task, 12, "head-one", "removal-2").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let card = "#needs-you .need-card[data-need=repeated-dequeue]";
+    assert_eq!(
+        select_texts(&page, &format!("{card} .need-preview")),
+        ["PR #12 has been removed from its merge queue 2 times in the last 24 hours."]
+    );
+    assert_eq!(
+        href_of(&page, &format!("{card} a.button-like")),
+        "https://github.com/acme/web-app/pull/12"
+    );
+    let hidden_card = card_of(&page, "repeated-dequeue");
+    hide(&app, &cookie, &hidden_card, "dismiss").await;
+    assert!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            "#needs-you .need-card[data-need=repeated-dequeue]"
+        )
+        .is_empty()
+    );
+
+    record_dequeue(&app, &task, 12, "head-one", "removal-3").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &page,
+            "#needs-you .need-card[data-need=repeated-dequeue] .need-preview"
+        ),
+        ["PR #12 has been removed from its merge queue 3 times in the last 24 hours."]
+    );
+
+    set_pr_head(&app, &task, 12, "head-two").await;
+    assert!(
+        select_texts(
+            &app.get("/ui/needs", Some(&cookie)).await,
+            "#needs-you .need-card[data-need=repeated-dequeue]"
+        )
+        .is_empty(),
+        "a newer pushed head resets the repeated-removal card"
+    );
 }
 
 /// What the GitHub source records when PR #12 starts or stops conflicting with `main`.
