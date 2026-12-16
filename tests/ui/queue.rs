@@ -170,7 +170,9 @@ async fn rank_post_reorders_and_rerenders_the_group() {
         None
     );
 
-    // Dropped above the old one: the group comes back re-rendered, in the new order.
+    // Dropped above the old one: the group comes back re-rendered, in the new order, and
+    // other open Queues hear of it.
+    let mut events = app.state.bus.subscribe();
     let frag = app
         .send(post(
             vec![
@@ -190,6 +192,11 @@ async fn rank_post_reorders_and_rerenders_the_group() {
         )]
     );
     assert!(frag.body.contains("hx-swap-oob"), "{}", frag.body);
+    let mut heard = false;
+    while let Ok(e) = events.try_recv() {
+        heard |= e == axle::events::Event::QueueRanked { ranked: new.id };
+    }
+    assert!(heard, "QueueRanked published");
     assert!(
         frag.body
             .contains("Moved “new normal”: now 1 of 2 in normal priority."),
@@ -386,4 +393,35 @@ async fn a_move_next_to_an_unblocker_lands_where_it_was_dropped() {
         groups(&page)[1].1,
         ["child", "parent", "old normal", "new normal"]
     );
+}
+
+#[tokio::test]
+async fn the_queue_refreshes_live_like_the_board() {
+    let app = app().await;
+    let cookie = app.login().await;
+    three(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board_trigger = board.attrs("#columns", "hx-trigger").pop().unwrap();
+    let page = app.get("/ui/board/queue", Some(&cookie)).await;
+    let trigger = page
+        .attrs("#queue-groups", "hx-trigger")
+        .pop()
+        .expect("live region");
+    // The board's SSE event and debounce, and its periodic re-read.
+    assert!(
+        board_trigger.starts_with(&trigger),
+        "{board_trigger} / {trigger}"
+    );
+    assert_eq!(trigger, "sse:board delay:300ms, every 60s");
+    assert_eq!(
+        page.attrs("#queue-groups", "hx-get"),
+        ["/ui/board/queue?project="]
+    );
+    assert_eq!(page.attrs("#queue-groups", "hx-select"), ["#queue-groups"]);
+    assert_eq!(page.attrs("#queue-groups", "hx-swap"), ["outerHTML"]);
+    // Every group sits inside it; the status region stays outside, so it keeps announcing.
+    let doc = page.html();
+    assert_eq!(doc.select(&sel("#queue-groups .queue-group")).count(), 2);
+    assert_eq!(doc.select(&sel("#queue-groups #queue-status")).count(), 0);
+    assert_eq!(doc.select(&sel("#queue-status")).count(), 1);
 }

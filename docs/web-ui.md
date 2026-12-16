@@ -375,7 +375,9 @@ Click **Key** for the legend.
 board's project filter) lists the open tasks grouped by priority, urgent first, each group in
 the [pick order](concepts.md#autonomy) autonomy offers them in, numbered, with the reason
 each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
-open").
+open"). The groups are not the whole order: across priorities, a task others wait on is
+offered before every task nobody waits on, whatever its priority. Like the board's columns it updates live as tasks change, except while you are
+dragging a row.
 
 Rank a task within its priority by dragging its **drag** handle, or with its **Move up** and
 **Move down** buttons (keyboard and screen readers; they work without JavaScript too). The

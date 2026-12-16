@@ -23,8 +23,9 @@
         handle: '[data-queue-handle]',
         draggable: '[data-queue-row]',
         animation: 0,
-        onStart: function (e) { home = e.item.nextElementSibling; },
+        onStart: function (e) { home = e.item.nextElementSibling; dragging = true; },
         onEnd: function (e) {
+          dragging = false;
           if (e.oldIndex === e.newIndex) return;
           var row = e.item;
           var back = home;
@@ -48,9 +49,18 @@
     });
   }
 
-  // The rank control that sent the request: its key (`<task id>:up`), refocused after the swap.
+  // A drag in progress: the live refresh of #queue-groups waits for the next trigger, so it
+  // never replaces the rows under the pointer.
+  var dragging = false;
+
+  // The rank control focused when a request starts (a move, or the live refresh): its key
+  // (`<task id>:up`), refocused after the swap, so the keyboard keeps its place.
   var lastKey = null;
-  document.addEventListener('htmx:beforeRequest', function () {
+  document.addEventListener('htmx:beforeRequest', function (e) {
+    if (dragging && e.target && e.target.id === 'queue-groups') {
+      e.preventDefault();
+      return;
+    }
     var active = document.activeElement;
     lastKey = active && active.getAttribute ? active.getAttribute('data-queue-key') : null;
   });

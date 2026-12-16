@@ -3023,6 +3023,8 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 ("overview".into(), PING.into()),
             ]);
         }
+        // A rank changed: open Queues re-read (they refresh on the board's frame).
+        Event::QueueRanked { .. } => return Ok(vec![("board".to_string(), PING.to_string())]),
         Event::ProjectsChanged { .. } => {
             return Ok(vec![
                 ("scope".to_string(), PING.to_string()),

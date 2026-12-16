@@ -185,6 +185,11 @@ pub(super) async fn set_rank(
         }
         Err(e) => return Err(UiError::Conflict(capitalised(&e.to_string()))),
     };
+    // Other open Queues re-read; agents read the rank when they next pick.
+    state
+        .bus
+        .emit(crate::events::Event::QueueRanked { ranked: id })
+        .await;
     if !super::transport::is_item_request(&headers) {
         return Ok(Redirect::to(&with_project("/ui/board/queue", project)).into_response());
     }
