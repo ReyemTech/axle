@@ -1942,6 +1942,11 @@ impl Store for PausingStore {
         self.inner.pending_pr_merge(task).await
     }
 
+    async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        self.before("pending_pr_merge_tasks").await;
+        self.inner.pending_pr_merge_tasks().await
+    }
+
     async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool> {
         self.before("start_pr_merge").await;
         self.inner.start_pr_merge(task, pending).await

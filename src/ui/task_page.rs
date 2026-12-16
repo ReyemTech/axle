@@ -877,6 +877,9 @@ pub struct TaskQuery {
     /// Set when GitHub finished the background merge without merging or enqueuing.
     #[serde(default)]
     pub merge_failed: Option<String>,
+    /// Set after **Merge PR** when GitHub accepted the request but has not finished it.
+    #[serde(default)]
+    pub merge_requested: Option<String>,
 }
 
 /// The Delivery panel's notice after an action redirected back, with its flash tone.
@@ -890,6 +893,12 @@ fn notice_of(q: &TaskQuery) -> Option<(&'static str, &'static str)> {
         Some((
             "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
              delivery engine records the Merged stage then.",
+            "ok",
+        ))
+    } else if q.merge_requested.is_some() {
+        Some((
+            "Merge requested. GitHub is still processing it; this page updates when it's queued \
+             or merged.",
             "ok",
         ))
     } else if q.merge_failed.is_some() {

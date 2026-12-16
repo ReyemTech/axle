@@ -666,12 +666,15 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
     );
     let page = app.get(&path, Some(&cookie)).await;
     assert!(
-        flat(&page)
-            .contains("GitHub accepted the merge request. Press Merge PR to check its status."),
+        flat(&page).contains(
+            "GitHub accepted the merge request and is still processing it; this page updates \
+             when it's queued or merged."
+        ),
         "{}",
         page.body
     );
-    assert_eq!(merge_button(&page), Some((false, vec![])));
+    assert_eq!(merge_button(&page), Some((true, vec![])));
+    assert_eq!(texts(&page, ".merge-pr button"), ["Merge in progress"]);
     assert!(!flat(&page).contains("Merged on GitHub."));
 
     // A read token alone can merge nothing, so there is no button.
@@ -690,6 +693,139 @@ async fn merge_button_shows_only_with_the_setting_and_a_merge_token() {
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
         .await;
     assert_eq!(merge_button(&page), None);
+}
+
+/// GitHub accepts **Merge PR** but has not finished it: the first click says so, records
+/// a thread note and disables the button; the background check then records the enqueue
+/// and clears the pending request, with no second click.
+#[tokio::test]
+async fn first_merge_click_says_requested_and_the_background_check_resolves_it() {
+    use crate::github_stub::{GithubStub, StubResponse};
+    use axle::domain::TaskEventKind;
+    use serde_json::json;
+    let stub = GithubStub::start().await;
+    let url = stub.url.clone();
+    let app = app_with(move |c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_TOKEN" => Some("r0k".into()),
+            "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
+            "AXL_GITHUB_API_URL" => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.allow_ui_merge",
+        serde_json::json!(true),
+    )
+    .await;
+    let uuid = "00000000-0000-4000-8000-000000000795";
+    stub.get(
+        "/repos/acme/web/pulls/12",
+        vec![StubResponse::ok(json!({
+            "number": 12, "state": "open", "title": "change",
+            "html_url": PR, "merged_at": null, "merge_commit_sha": null,
+            "head": { "ref": "feat/x", "sha": "aa1" },
+            "base": { "ref": "main", "repo": { "default_branch": "main" } },
+            "mergeable": true, "mergeable_state": "clean", "draft": false,
+            "node_id": "PR_kwDOacme12",
+        }))],
+    );
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(json!({ "allow_merge_commit": true }))],
+    );
+    stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/12/merge-async",
+        vec![StubResponse::json(202, json!({ "uuid": uuid }))],
+    );
+    stub.get(
+        &format!("/repos/acme/web/pulls/12/merge-async/{uuid}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({
+                "status": "enqueued", "details": { "state": "QUEUED", "position": 1 }
+            })),
+        ],
+    );
+
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &format!("/ui/tasks/{}/merge", task.id),
+            Some(&cookie),
+            &format!("csrf={csrf}"),
+        )
+        .await;
+    let to = r.location.clone().unwrap();
+    assert_eq!(to, format!("/ui/tasks/{}?merge_requested=1", task.id));
+    let page = app.get(&to, Some(&cookie)).await;
+    assert!(
+        flat(&page).contains(
+            "Merge requested. GitHub is still processing it; this page updates when it's \
+             queued or merged."
+        ),
+        "{}",
+        page.body
+    );
+    assert_eq!(merge_button(&page), Some((true, vec![])), "{}", page.body);
+    assert_eq!(texts(&page, ".merge-pr button"), ["Merge in progress"]);
+    let kinds = |events: Vec<axle::domain::TaskEvent>| {
+        events.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+    };
+    let events = kinds(app.state.store.task_events(task.id).await.unwrap());
+    assert!(!events.contains(&TaskEventKind::QueuedFromUi), "{events:?}");
+    // The request goes on the thread as a system note.
+    assert!(
+        flat(&page).contains("Merge requested from the UI for #12; GitHub is still processing it."),
+        "{}",
+        page.body
+    );
+
+    // The background check, not a second click, finds the request enqueued.
+    app.state
+        .delivery
+        .check_pending_merges(app.state.merger.as_deref())
+        .await
+        .unwrap();
+    assert!(
+        app.state
+            .store
+            .pending_pr_merge(task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let events = kinds(app.state.store.task_events(task.id).await.unwrap());
+    assert!(events.contains(&TaskEventKind::QueuedFromUi), "{events:?}");
+    assert_eq!(
+        stub.requests().iter().filter(|r| r.method == "PUT").count(),
+        1,
+        "one merge request, never a second"
+    );
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(!flat(&page).contains("Merge in progress"), "{}", page.body);
+    // Nothing pending: another pass checks nothing.
+    app.state
+        .delivery
+        .check_pending_merges(app.state.merger.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(
+        stub.requests().iter().filter(|r| r.method == "PUT").count(),
+        1
+    );
 }
 
 #[tokio::test]

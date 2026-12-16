@@ -661,6 +661,10 @@ impl Store for SqliteStore {
         SqliteStore::pending_pr_merge(self, task).await
     }
 
+    async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        SqliteStore::pending_pr_merge_tasks(self).await
+    }
+
     async fn start_pr_merge(
         &self,
         task: TaskId,

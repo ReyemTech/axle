@@ -912,8 +912,12 @@ conversation.
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and, while the PR is in
   its merge queue, "Merge queue: Queued #2 · awaiting checks" from the delivery engine's
-  last read (no separate GitHub read). While a request is pending, **Merge PR** checks that request, including
-  after a reload. **Recheck now** asks the delivery engine to read the repository immediately. When
+  last read (no separate GitHub read). When GitHub accepts the request but has not finished
+  it, the page says "Merge requested. GitHub is still processing it; this page updates when
+  it's queued or merged.", the task thread gets a system note saying the merge was
+  requested, and the button reads
+  **Merge in progress**, disabled. The server checks the request in the background (every
+  10 seconds, also after a restart) and records how it ended; the page then updates by itself. **Recheck now** asks the delivery engine to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
   **What Axle did and why** lists the [delivery engine](#engine)'s newest decision per PR

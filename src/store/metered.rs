@@ -2485,6 +2485,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        self.timed(
+            "pending_pr_merge_tasks",
+            self.inner.pending_pr_merge_tasks(),
+        )
+        .await
+    }
+
     async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool> {
         self.timed("start_pr_merge", self.inner.start_pr_merge(task, pending))
             .await

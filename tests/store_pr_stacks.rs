@@ -229,7 +229,9 @@ store_matrix!(
             head_sha: "original-head".into(),
             method: MergeMethod::Squash,
         };
+        assert!(sx.store.pending_pr_merge_tasks().await.unwrap().is_empty());
         assert!(sx.store.start_pr_merge(task.id, &pending).await.unwrap());
+        assert_eq!(sx.store.pending_pr_merge_tasks().await.unwrap(), [task.id]);
         let other = PendingPrMerge {
             pr_url: url(2),
             uuid: "00000000-0000-4000-8000-000000000791".into(),
@@ -268,6 +270,7 @@ store_matrix!(
                 .unwrap()
         );
         assert_eq!(sx.store.pending_pr_merge(task.id).await.unwrap(), None);
+        assert!(sx.store.pending_pr_merge_tasks().await.unwrap().is_empty());
         assert_eq!(
             sx.store
                 .task_events(task.id)

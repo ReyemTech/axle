@@ -99,6 +99,19 @@ impl SqliteStore {
         .transpose()
     }
 
+    pub(super) async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT task_id FROM pending_pr_merges WHERE scope_id = ?1 ORDER BY task_id",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| uuid_of(row.try_get("task_id")?))
+            .collect()
+    }
+
     pub(super) async fn start_pr_merge(
         &self,
         task: TaskId,

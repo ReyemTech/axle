@@ -91,6 +91,15 @@ impl PostgresStore {
         .transpose()
     }
 
+    pub(super) async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>> {
+        let rows = sqlx::query("SELECT task_id FROM pending_pr_merges ORDER BY task_id")
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<Uuid, _>("task_id")?.into()))
+            .collect()
+    }
+
     pub(super) async fn start_pr_merge(
         &self,
         task: TaskId,
