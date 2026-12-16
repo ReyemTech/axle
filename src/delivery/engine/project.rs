@@ -546,6 +546,7 @@ impl Projector {
     /// The branch may have received ordinary commits after the last parent rewrite, without
     /// incorporating that rewrite. Use the newest recorded parent tip that is actually in
     /// the child's current history as the `--onto` starting point.
+    #[allow(clippy::too_many_arguments)]
     async fn restack_base_tip(
         &self,
         repo: &super::model::ForgeRepo,

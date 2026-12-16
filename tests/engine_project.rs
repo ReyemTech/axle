@@ -915,7 +915,7 @@ store_matrix!(
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].contains("Parent PR #9 (`feat/parent`) was force-pushed from `pppp1111`"),
+            notes[0].contains("Parent PR #9 (`feat/parent`) was force-pushed from `pppp2222`"),
             "{}",
             notes[0]
         );
