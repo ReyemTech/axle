@@ -306,6 +306,25 @@ pub fn apply_fact(
     PatchOutcome::Applied { written, staled }
 }
 
+/// Writes patched check `c` onto `checks` again, as `apply_check` did: by name and source,
+/// keeping `required`, never from finished back to pending.
+fn reapply_check(checks: &mut Checks, c: &crate::delivery::engine::model::Check) {
+    match checks
+        .items
+        .iter_mut()
+        .find(|i| i.name == c.name && i.source == c.source)
+    {
+        Some(i) if completed(i.state) && !completed(c.state) => {}
+        Some(i) => {
+            i.state = c.state;
+            if c.url.is_some() {
+                i.url = c.url.clone();
+            }
+        }
+        None => checks.items.push(c.clone()),
+    }
+}
+
 /// Whether a check in `state` has finished.
 fn completed(state: CheckState) -> bool {
     state != CheckState::Pending
@@ -636,8 +655,19 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
             _ => {}
         }
     }
-    // A check or review patched after the read started is not re-applied (the payload is
-    // not kept): the read may predate it, so the field waits for the next read.
+    // A check patched after the read started is written again on the read's items (the
+    // read may predate it), so the shadow rollup is later judged on the merged result. A
+    // review is not kept (shortcut: re-apply reviews too if their drift shows it matters).
+    // Either way the field waits for the next read.
+    if read
+        .change
+        .head_sha
+        .eq_ignore_ascii_case(&stored.change.head_sha)
+    {
+        for c in after.iter().filter_map(|p| p.check.as_ref()) {
+            reapply_check(&mut read.checks, c);
+        }
+    }
     read.stale = read.stale.union(later.difference(PATCHABLE));
     // What those patches left unknown stays unknown; what the read refreshed does not.
     read.stale = after.iter().fold(read.stale, |s, p| s.union(p.staled));

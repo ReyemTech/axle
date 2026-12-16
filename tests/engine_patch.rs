@@ -559,3 +559,64 @@ async fn a_burst_of_check_runs_patches_each_and_reads_at_most_twice() {
     let reads = graphql(&f) - before;
     assert!((1..=2).contains(&reads), "{reads} reads for 20 check runs");
 }
+
+#[tokio::test]
+async fn a_check_patched_during_a_read_survives_it_and_the_rollup_is_judged_on_it() {
+    use axle::delivery::engine::model::{CheckRollup, CheckState};
+    use axle::delivery::engine::patch::{ReadStored, store_read};
+    let f = fx().await;
+    stub_repo_pass(&f, "2026-12-09T08:00:00Z");
+    let engine = Engine::from_state(&f.state).expect("engine on");
+    engine.tick_once(true).await;
+    let base = stored(&f).await;
+    assert!(base.checks.items.is_empty());
+    let read_at = |s: &mut PrSnapshot, start: time::OffsetDateTime, end| {
+        s.read_started_at = Some(start);
+        s.taken_at = end;
+        s.mark_full_read(start);
+    };
+    // A read starts, then `ci` passes (patched), then the read lands without it.
+    let start = f.clock.now() + time::Duration::seconds(30);
+    f.clock.advance(time::Duration::minutes(1));
+    deliver_event(
+        &f,
+        "check_run",
+        "c1",
+        &check_run("ci", "completed", Some("success")),
+    )
+    .await;
+    let mut early = base.clone();
+    read_at(
+        &mut early,
+        start,
+        f.clock.now() + time::Duration::minutes(1),
+    );
+    assert_eq!(
+        store_read(&*f.store, &early, None, f.clock.now())
+            .await
+            .unwrap(),
+        ReadStored::Stored
+    );
+    let s = stored(&f).await;
+    assert_eq!(
+        s.checks.items.len(),
+        1,
+        "the patched check survives the read"
+    );
+    assert_eq!(s.checks.items[0].state, CheckState::Passing);
+    assert!(s.stale.contains(SnapField::Checks));
+    // A later read finds `ci` passing: the rollup the patch implied is confirmed.
+    let mut later = base.clone();
+    later.checks.items = s.checks.items.clone();
+    later.checks.rollup = CheckRollup::Passing;
+    let at = f.clock.now() + time::Duration::minutes(3);
+    read_at(&mut later, at, at);
+    store_read(&*f.store, &later, None, at).await.unwrap();
+    let drift = f.store.patch_drift(date!(2026 - 12 - 09)).await.unwrap();
+    let rollup = drift.iter().find(|d| d.field == "rollup").unwrap();
+    assert_eq!(
+        (rollup.patched, rollup.confirmed, rollup.corrected),
+        (1, 1, 0)
+    );
+    assert!(stored(&f).await.stale.is_empty());
+}
