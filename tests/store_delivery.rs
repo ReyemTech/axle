@@ -3662,6 +3662,81 @@ store_matrix!(
     }
 );
 
+/// What a parent autonomy blocked was left as when its last children closed before the parent
+/// rule lifted such blocks (#468): the children `done` without the rule running.
+async fn close_without_rule(raw: &common::RawDb, tasks: &[TaskId]) {
+    for t in tasks {
+        raw.execute(&format!(
+            "UPDATE tasks SET status = 'done', lease_expires_at = NULL WHERE id = '{t}'"
+        ))
+        .await;
+    }
+}
+
+// The periodic sweep moves on the parents whose children all closed before #468: a regular
+// parent to review, one Axle created finished. A deliberate block and an open child keep the
+// parent blocked, and a second sweep changes nothing.
+store_matrix_raw!(
+    sweep_moves_parents_closed_before_the_rule,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let fx = Fx::new(store).await;
+        // Regular parent, autonomy's block, every child closed.
+        let regular = fx.claimed("regular", None).await;
+        let r_child = fx.open_child("child r", regular.id).await;
+        fx.autonomy_block(regular.id).await;
+        // A parent Axle created, autonomy's block, both children closed.
+        let x = fx.claimed("build the api", None).await;
+        fx.link(x.id, 44).await;
+        let (c, auto) = fx.split(&x).await;
+        fx.svc.force_release(x.id).await.unwrap();
+        fx.svc.force_release(c.id).await.unwrap();
+        fx.autonomy_block(auto).await;
+        // Blocked by its agent, every child closed.
+        let agent = fx.claimed("agent-blocked", None).await;
+        let a_child = fx.open_child("child a", agent.id).await;
+        fx.svc
+            .block(&fx.owner, agent.id, "waiting on the design")
+            .await
+            .unwrap();
+        // Autonomy's block, one child still open.
+        let open = fx.claimed("open", None).await;
+        let o_done = fx.open_child("child o1", open.id).await;
+        let o_open = fx.open_child("child o2", open.id).await;
+        fx.autonomy_block(open.id).await;
+        close_without_rule(&raw, &[r_child.id, x.id, c.id, a_child.id, o_done.id]).await;
+        for id in [regular.id, auto, agent.id, open.id] {
+            assert_eq!(fx.get(id).await.status, TaskStatus::Blocked);
+        }
+
+        assert_eq!(fx.svc.sweep_closed_parents().await.unwrap(), 2);
+        let regular = fx.get(regular.id).await;
+        assert_eq!(regular.status, TaskStatus::Review);
+        assert_eq!(regular.block, None);
+        assert!(
+            fx.kinds(regular.id)
+                .await
+                .contains(&TaskEventKind::ChildrenComplete)
+        );
+        let auto = fx.get(auto).await;
+        assert_eq!(auto.status, TaskStatus::Done);
+        assert_eq!(auto.block, None);
+        let agent = fx.get(agent.id).await;
+        assert_eq!(agent.status, TaskStatus::Blocked);
+        assert_eq!(agent.block.unwrap().reason, "waiting on the design");
+        assert_eq!(fx.get(open.id).await.status, TaskStatus::Blocked);
+        assert_eq!(fx.get(o_open.id).await.status, TaskStatus::Open);
+
+        let events = fx.kinds(regular.id).await.len();
+        assert_eq!(fx.svc.sweep_closed_parents().await.unwrap(), 0);
+        assert_eq!(fx.kinds(regular.id).await.len(), events);
+        assert!(
+            !fx.kinds(agent.id)
+                .await
+                .contains(&TaskEventKind::ChildrenComplete)
+        );
+    }
+);
+
 // A done task takes a late link while its own PR has not merged; the task stays done. A
 // merged one and a cancelled one refuse.
 store_matrix_raw!(

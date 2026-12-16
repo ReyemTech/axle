@@ -1417,6 +1417,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<crate::store::UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>> {
+        self.timed(
+            "sweep_closed_parents",
+            self.inner.sweep_closed_parents(now, unblock),
+        )
+        .await
+    }
+
     async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
         self.timed("task_activity", self.inner.task_activity(ids))
             .await

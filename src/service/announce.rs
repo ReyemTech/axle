@@ -374,8 +374,51 @@ impl Notifier {
         ancestors: &[Task],
     ) {
         self.changed(task, kind).await;
-        let (mut child, mut kind, mut note) = (task.clone(), kind, note);
-        while let Some(parent_id) = child.parent_id {
+        self.up_tree(
+            Some(task.clone()),
+            task.parent_id,
+            kind,
+            note,
+            actor,
+            token,
+            children_complete,
+            ancestors,
+        )
+        .await;
+    }
+
+    /// A parent the periodic sweep moved on (`Store::sweep_closed_parents`): its released
+    /// dependents, then announced up the tree as if its last child had just closed.
+    pub(crate) async fn parent_swept(&self, done: &crate::store::Transitioned) {
+        self.unblocked(&done.unblocked).await;
+        self.up_tree(
+            None,
+            Some(done.task.id),
+            TaskEventKind::ChildrenComplete,
+            None,
+            Actor::Human,
+            None,
+            &done.children_complete,
+            &done.ancestors,
+        )
+        .await;
+    }
+
+    /// `announce` from `next` up: `child` is the task whose change (`kind`) reached `next`
+    /// (`None` when the change is the parent's own, as for the sweep).
+    #[allow(clippy::too_many_arguments)]
+    async fn up_tree(
+        &self,
+        mut child: Option<Task>,
+        mut next: Option<TaskId>,
+        mut kind: TaskEventKind,
+        mut note: Option<&str>,
+        actor: Actor,
+        token: Option<TokenId>,
+        children_complete: &[TaskId],
+        ancestors: &[Task],
+    ) {
+        while let Some(parent_id) = next {
             let moved = ancestors.iter().find(|a| a.id == parent_id);
             let parent = match moved {
                 Some(p) => p.clone(),
@@ -396,8 +439,9 @@ impl Notifier {
                     | TaskEventKind::Delivered
                     | TaskEventKind::Cancelled
                     | TaskEventKind::RequestDeclined
-            ) {
-                self.child_status(&child, &parent, kind, note, actor, token)
+            ) && let Some(child) = &child
+            {
+                self.child_status(child, &parent, kind, note, actor, token)
                     .await;
             }
             let closed = children_complete.contains(&parent.id);
@@ -435,7 +479,8 @@ impl Notifier {
                     Importance::Normal,
                 )
                 .await;
-                child = parent;
+                next = parent.parent_id;
+                child = Some(parent);
                 note = None;
                 continue;
             }
@@ -472,7 +517,8 @@ impl Notifier {
                 TaskStatus::Delivering if moved => TaskEventKind::StageReached,
                 _ => return,
             };
-            child = parent;
+            next = parent.parent_id;
+            child = Some(parent);
             note = None;
         }
     }

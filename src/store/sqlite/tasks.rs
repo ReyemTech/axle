@@ -12,16 +12,16 @@ use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
     PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
-    edit_payload, eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
-    projects_added_note, projects_added_payload, subtree_step,
+    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, UnblockRule,
+    claim_event, edit_payload, eligible, like_pattern, parent_above_rows, parent_sweep_source,
+    priority_note, priority_payload, projects_added_note, projects_added_payload, subtree_step,
 };
 
 use super::SqliteStore;
 use super::common::{
     insert_blocked_by, insert_event, insert_message, insert_task_row, live_agent, live_project,
-    live_task, opt_ts, opt_uuid, parse_text, record_event, task_from, task_locked, transition_in,
-    ts, unsatisfied_in, uuid_of, write_task_rows,
+    live_task, opt_ts, opt_uuid, parse_text, record_event, sweep_parent, task_from, task_locked,
+    transition_in, ts, unsatisfied_in, uuid_of, write_task_rows,
 };
 
 /// Task ids as the JSON array `json_each` reads.
@@ -1225,6 +1225,40 @@ impl SqliteStore {
         let done = transition_in(&mut tx, in_scope, req, None).await?;
         tx.commit().await?;
         Ok(done)
+    }
+
+    pub(super) async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>> {
+        let in_scope = self.db.scope();
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT p.id FROM tasks p WHERE p.scope_id = ?1 AND p.status = 'blocked'
+                AND EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = ?1 AND c.parent_id = p.id)
+                AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.scope_id = ?1
+                                 AND c.parent_id = p.id AND c.status NOT IN ('done', 'cancelled'))
+              ORDER BY p.created_at, p.id",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut out = Vec::new();
+        for id in ids {
+            let parent: TaskId = uuid_of(&id)?;
+            let mut tx = self.db.write().await?;
+            let swept = sweep_parent(
+                &mut tx,
+                in_scope,
+                parent,
+                &parent_sweep_source(parent, now),
+                unblock,
+            )
+            .await?;
+            tx.commit().await?;
+            out.extend(swept);
+        }
+        Ok(out)
     }
 
     pub(super) async fn mark_done_subtree(

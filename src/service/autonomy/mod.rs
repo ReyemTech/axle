@@ -315,6 +315,7 @@ impl AutonomyService {
     ) -> StoreResult<TickReport> {
         let now = self.clock.now();
         self.sweep(now).await?;
+        tasks.sweep_closed_parents().await?;
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
         let mut report = TickReport::default();

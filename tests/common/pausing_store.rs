@@ -1034,6 +1034,15 @@ impl Store for PausingStore {
         self.inner.children_of(parents).await
     }
 
+    async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>> {
+        self.before("sweep_closed_parents").await;
+        self.inner.sweep_closed_parents(now, unblock).await
+    }
+
     async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
         self.before("task_activity").await;
         self.inner.task_activity(ids).await
