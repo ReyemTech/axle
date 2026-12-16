@@ -1104,3 +1104,89 @@ async fn wake_pause_shows_on_the_chip_at_once() {
         );
     }
 }
+
+// ---------------------------------------------------------------- Waiting on agents
+
+#[tokio::test]
+async fn waiting_on_agents_entry_and_wake_now() {
+    let app = app().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let task = app.task(&a, "Sits behind the usage cap", None).await;
+    set_mode(&app, &a, "pickup").await;
+    // It has sat the idle minutes; the only agent is idle but its account is at 90%.
+    app.clock.advance(time::Duration::minutes(20));
+    app.state
+        .store
+        .report_turn(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            app.clock.now() - time::Duration::minutes(16),
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .touch_heartbeat(a.session.id, app.clock.now())
+        .await
+        .unwrap();
+    reading(&app, &a, &[(300, 90.0)]).await;
+    assert_eq!(app.state.autonomy.tick().await.unwrap().routed, 0);
+    let cookie = app.login().await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let cards: Vec<String> =
+        select_texts(&page, "#needs-you .need-card[data-need=waiting-on-agents]")
+            .iter()
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+    assert_eq!(cards.len(), 1, "{}", words(&page));
+    assert!(cards[0].contains("Waiting on agents"), "{}", cards[0]);
+    assert!(
+        cards[0].contains("1 task waiting on agents"),
+        "{}",
+        cards[0]
+    );
+    assert!(cards[0].contains("Usage cap until "), "{}", cards[0]);
+    // Wake now: a labelled button in a form (keyboard reachable), with its CSRF token.
+    let project = a.agent.project_id.unwrap();
+    let action = format!("/ui/projects/{project}/autonomy/wake-now");
+    let buttons = select_texts(
+        &page,
+        &format!("#needs-you .need-card form[action=\"{action}\"] button[type=submit]"),
+    );
+    assert_eq!(buttons, vec!["Wake now"]);
+    let refused = app.post_form(&action, Some(&cookie), "").await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let csrf = csrf_for(&app, &cookie).await;
+    let done = app
+        .post_form(
+            &action,
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    let s = app
+        .state
+        .store
+        .get_session(a.session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.wake_task_id,
+        Some(task.id),
+        "Wake now routed it past the cap"
+    );
+    let routed = app
+        .state
+        .store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::Routed)
+        .and_then(|e| e.note);
+    assert_eq!(routed.as_deref(), Some("Picked: Wake now, oldest open"));
+}

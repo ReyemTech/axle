@@ -61,6 +61,16 @@ pub fn usable(l: &AccountLimit, now: OffsetDateTime) -> bool {
     now - observed <= LIMIT_FRESH && l.window.resets_at.is_none_or(|r| now < r)
 }
 
+/// The share still free in the fullest gated window of an account's newest usable reading,
+/// in percent: how much subscription headroom it has. `None` without such a reading.
+pub fn headroom(limits: &[AccountLimit], now: OffsetDateTime) -> Option<f64> {
+    newest(limits)
+        .into_iter()
+        .filter(|l| classify(l.window.minutes).gated() && usable(l, now))
+        .map(|l| 100.0 - l.window.used_percent)
+        .reduce(f64::min)
+}
+
 /// Whether an autonomous turn may start on the account.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GateVerdict {

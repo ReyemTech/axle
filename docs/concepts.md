@@ -586,27 +586,53 @@ reopen, a plan decision and **your own post in the thread** start the count agai
 
 **Pick up** (`pickup` and `chain`). An open task nobody has taken, not sanctioned (the
 [wake queue](#wake-ups) routes those), not a work request, not a parent with open subtasks,
-goes to an idle agent of the project holding nothing, highest priority first and then
-oldest, through the same guarded reservation the router uses. A new task already wakes every
-eligible session (`work.wake_on_new_task`), so pick up only takes a task that has **sat**: open (or a lapsed
-claim) for at least the idle minutes, with no wake sent for it within them. It never wakes
-anyone for a task still inside that first window, and never twice. The agent must be idle
-the idle minutes too. The wake tells it to `task_claim` with `paths`, to stop if someone else
-has it, and to submit a plan and stop if the task needs one (autonomy never approves a
-plan). A task routed `work.autonomy_max_nudges` times in a day and given back each time
-stops being offered until the next day.
+goes to an idle agent of the project holding nothing, in the **pick order** below, through
+the same guarded reservation the router uses. A new task already wakes every eligible session
+(`work.wake_on_new_task`), so pick up first offers only a task that has **sat**: open (or a
+lapsed claim) for at least the idle minutes, with no wake sent for it within them. It never
+wakes anyone for a task still inside that first window. The agent must be idle the idle
+minutes too, eligible for the task (its host and harness), and pass its gates; of several,
+the one whose account has the most subscription headroom gets it. An agent with its own work
+waiting (a deferred review, CI or conflict wake about a task it holds) is not offered a new
+one. The wake tells it to `task_claim` with `paths`, to stop if someone else has it, and to
+submit a plan and stop if the task needs one (autonomy never approves a plan; tasks that
+need a plan are offered like any other).
+
+**Re-offered until claimed.** An offered task nobody claims is offered again on the nudge
+backoff: 5, 15 and 30 minutes after the offers before it, then every 60 minutes, for as long
+as it stays open. A claim stops the offers; a release or reopen starts the count again. The
+project's autonomy panel lists such tasks under "Offered, not claimed yet" with the time of
+the next offer. A task blocked by another (`blocked_by`) is not offered until its blocker
+finishes.
+
+**Pick order.** Pick up, chain and Wake now hand out work in one order, and the routed
+event in the task's history (and the wake's lead line) says why a task came first:
+
+1. finish before start: an agent's own work (fixes on its open PRs, its claimed tasks) comes
+   before any new task ("finishes its own work first");
+2. unblockers: tasks others wait on (the target of a `blocked_by` link, a parent's remaining
+   subtask), the most waiting first ("unblocks 3 tasks");
+3. priority: urgent, high, normal, low ("high priority");
+4. a manual rank, when one is set (not yet settable);
+5. oldest first ("oldest open").
+
+**Tasks waiting on agents.** When open tasks wait to be offered and something keeps every
+agent of the project from them (the usage cap until its reset, no live session, the build
+cap, quiet hours, paused wake-ups), Needs you shows one entry per project, "N tasks waiting on
+agents", with the reason and **Wake now**. Wake now offers them at once, in the pick order,
+as your own Start now: past the session caps, the usage cap and the build cap; paused
+wake-ups and quiet hours still hold it as they hold any Start now.
 
 **Urgent tasks** (priority `urgent`, which only the human sets) do not wait out the idle
 minutes: pick up offers one after it has sat for 2 minutes with no wake sent (so the new-task
 wake gets the first chance) and routes it to an agent idle for a short settling time, as
-chain does. The daily limit per task, quiet hours and everything under "What holds it"
-still apply, and a busy agent is never interrupted for one: it gets the new-task wake when
+chain does. Quiet hours and everything under "What holds it" still apply, and a busy agent is never interrupted for one: it gets the new-task wake when
 its turn ends. To start an urgent task during quiet hours, turn on "still wake agents for
 your own mail" in `work.quiet_hours` and press **Start now** on its task page or post in its
 thread.
 
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
-in the last 10 minutes and holds nothing gets the next task picked up for it at once,
+in the last 10 minutes and holds nothing gets the next task in the pick order at once,
 without waiting out the idle minutes.
 
 **Never on a working agent.** A nudge goes only to an idle session: not mid-turn, not with a

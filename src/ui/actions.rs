@@ -1273,6 +1273,27 @@ pub async fn autonomy_off(
     })
 }
 
+/// `POST /ui/projects/{id}/autonomy/wake-now`: the Needs you entry "N tasks waiting on
+/// agents". Offers the project's waiting open tasks to free agents now as the human's Start
+/// now, past autonomy's usage and build caps; back to Needs you, or to the project's row.
+pub async fn autonomy_wake_now(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<AutonomyOffForm>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    if state.store.get_project(id).await?.is_none() {
+        return Err(UiError::NotFound("No such project."));
+    }
+    state.autonomy.wake_now(id).await?;
+    Ok(match form.back.as_str() {
+        back if needs_return(back).is_some() => back_to_needs(back),
+        _ => see_other(&format!("/ui/projects/{id}#autonomy")),
+    })
+}
+
 /// `POST /ui/projects/{id}/delivery` (`csrf`, repeated `stage`): replaces the project's
 /// delivery stages with exactly the ticked ones. An unknown stage refuses the whole save;
 /// none ticked turns stages off.

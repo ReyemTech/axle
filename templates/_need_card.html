@@ -123,6 +123,14 @@
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
     <span class="hint muted">Its agent was told to post the review request (review.request_message). To have Axle request rounds itself, <a href="/ui/tokens#github-credentials">add a write token in Tokens › GitHub</a>.</span>
+  {% else if n.need.key() == "waiting-on-agents" %}{% if let Some(pid) = n.autonomy_project %}
+    <form method="post" action="/ui/projects/{{ pid }}/autonomy/wake-now">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <button type="submit" title="Offer the waiting tasks to a free agent now, past the usage and build caps">Wake now</button>
+    </form>
+  {% endif %}
+    <a class="need-open" href="{{ n.href }}">Open autonomy</a>
   {% else if n.need.key() == "github-app" %}
     <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open the App's permissions</a>
     {% if let Some(u) = n.pr_url %}<a class="need-open" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the installation to accept</a>{% endif %}

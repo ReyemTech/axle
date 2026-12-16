@@ -17,7 +17,7 @@
       <ul class="autonomy-nudging">{% for n in p.autonomy.nudging %}<li><a href="/ui/tasks/{{ n.id }}">{{ n.title }}</a> <span class="short-id">{{ n.short_id }}</span> · nudge {{ n.nudge }} of {{ n.of }}{% if let Some(t) = n.next %} · next <time datetime="{{ t.iso }}" title="{{ t.text }}">{{ t.text }}</time>{% endif %}</li>{% endfor %}</ul>
       {% endif %}
       {% if !p.autonomy.not_offered.is_empty() %}
-      <h3 class="panel-subtitle">Not offered</h3>
+      <h3 class="panel-subtitle">Offered, not claimed yet</h3>
       <ul class="autonomy-not-offered">{% for n in p.autonomy.not_offered %}<li><a href="/ui/tasks/{{ n.id }}">{{ n.title }}</a> <span class="short-id">{{ n.short_id }}</span> · {{ n.why }}</li>{% endfor %}</ul>
       {% endif %}
       {% if !p.autonomy.recent.is_empty() %}

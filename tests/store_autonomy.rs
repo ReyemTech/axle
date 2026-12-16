@@ -433,17 +433,18 @@ store_matrix!(
         let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.title).collect::<Vec<_>>();
         assert_eq!(
             ids(store.autonomy_open_tasks(project, now, 50).await.unwrap()),
+            // "child" first: its open parent waits on it (an unblocker in the pick order).
             vec![
+                "child",
                 "oldest open",
                 "finished parent",
                 "lapsed claim",
-                "child",
                 "newer open"
             ]
         );
         assert_eq!(
             ids(store.autonomy_open_tasks(project, now, 2).await.unwrap()),
-            vec!["oldest open", "finished parent"]
+            vec!["child", "oldest open"]
         );
 
         // A task a session is reserved for is skipped until the reservation lapses.
@@ -478,7 +479,7 @@ store_matrix!(
             .autonomy_open_tasks(project, now + Duration::minutes(2), 50)
             .await
             .unwrap());
-        assert_eq!(later.first().map(String::as_str), Some("oldest open"));
+        assert_eq!(later.get(1).map(String::as_str), Some("oldest open"));
     }
 );
 
@@ -1034,5 +1035,65 @@ store_matrix!(
         };
         assert!(!store.put_autonomy_snapshot(&older).await.unwrap());
         assert_eq!(store.autonomy_snapshot().await.unwrap(), Some(later));
+    }
+);
+
+store_matrix!(
+    autonomy_unblocks_counts_waiters,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let p = a.project.as_ref().unwrap().id;
+        let at = |m: i64| T0 + Duration::minutes(m);
+        let blocker = task_in(p, "blocker", at(0));
+        let lonely = task_in(p, "nobody waits", at(1));
+        insert(&store, &blocker).await;
+        insert(&store, &lonely).await;
+        // Two open tasks and a done one wait on `blocker`.
+        let mut waiters = Vec::new();
+        for (i, status) in [TaskStatus::Open, TaskStatus::Open, TaskStatus::Done]
+            .into_iter()
+            .enumerate()
+        {
+            let mut t = task_in(p, &format!("waiter {i}"), at(2 + i as i64));
+            t.status = status;
+            let event = TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: t.id,
+                at: t.created_at,
+                actor: t.created_by,
+                kind: TaskEventKind::Created,
+                note: None,
+                payload: None,
+            };
+            let first = message(&t, Actor::Human, MessageKind::Message, t.created_at);
+            store
+                .insert_task(
+                    &t,
+                    &[],
+                    None,
+                    None,
+                    &event,
+                    &first,
+                    &[(blocker.id, axle::domain::DependUntil::Done)],
+                )
+                .await
+                .unwrap();
+            waiters.push(t);
+        }
+        // A subtask's open parent waits on it.
+        let parent = task_in(p, "parent", at(10));
+        insert(&store, &parent).await;
+        let mut child = task_in(p, "child", at(11));
+        child.parent_id = Some(parent.id);
+        insert(&store, &child).await;
+        let mut rows = store
+            .autonomy_unblocks(&[blocker.id, lonely.id, child.id])
+            .await
+            .unwrap();
+        rows.sort();
+        let mut want = vec![(blocker.id, 2), (child.id, 1)];
+        want.sort();
+        assert_eq!(rows, want);
+        assert!(store.autonomy_unblocks(&[]).await.unwrap().is_empty());
     }
 );

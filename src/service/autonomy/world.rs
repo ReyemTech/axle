@@ -22,14 +22,16 @@ use crate::settings::{AutonomySettings, Effective};
 use crate::store::{AccountKey, AccountLimit, StoreResult, TaskFilter, UsageFilter, UsageGroup};
 
 use super::limits::{self, GateVerdict};
+use super::pick::{self, Pick};
 use super::rules::{self, Hold, Mode};
 use super::{
-    AccountStatus, AutonomyService, HostLoad, Nudging, OFFER_MAX, OPEN_TASKS_READ, ProjectStatus,
-    Resolved, SessionGate, api_holds, only_account, project_gates,
+    AccountStatus, AutonomyService, HostLoad, Nudging, OPEN_TASKS_READ, ProjectStatus, Resolved,
+    SessionGate, Waiting, api_holds, only_account, project_gates, waiting_reason,
 };
 
-/// What pick up may offer in one project, and the tasks it stopped offering with why.
-pub(super) type Pickup = (Vec<Task>, Vec<(Task, String)>);
+/// What pick up may offer in one project, in the pick order, and the open tasks waiting out
+/// the backoff before their next offer, with when.
+pub(super) type Pickup = (Vec<Pick>, Vec<(Task, String)>);
 
 /// The reads every project's evaluation shares, each made once.
 pub(super) struct World {
@@ -193,15 +195,31 @@ impl AutonomyService {
             let eff = world.all.get(Some(p));
             let autonomy = eff.autonomy();
             let (accounts, sessions) = gates.remove(&p).unwrap_or_default();
+            let holds = project_gates(eff, world.wake_paused, local_now);
+            let (offer, not_offered) = pickup.remove(&p).unwrap_or_default();
+            let tasks: Vec<&Task> = offer
+                .iter()
+                .map(|o| &o.task)
+                .chain(not_offered.iter().map(|(t, _)| t))
+                .collect();
+            let waiting = tasks.iter().map(|t| t.created_at).min().and_then(|since| {
+                let reason = waiting_reason(&tasks, &holds, &sessions, local_now.offset())?;
+                Some(Waiting {
+                    count: u32::try_from(offer.len() + not_offered.len()).unwrap_or(u32::MAX),
+                    reason,
+                    since,
+                })
+            });
             out.push(ProjectStatus {
                 project: p,
                 mode: Mode::parse(autonomy.mode),
-                holds: project_gates(eff, world.wake_paused, local_now),
+                holds,
                 api_holds,
                 api_budget: budgets.remove(&p).expect("every project has a budget"),
                 api_budget_all: api_budget_all.clone(),
                 nudging: nudging.remove(&p).unwrap_or_default(),
-                not_offered: pickup.remove(&p).map(|(_, n)| n).unwrap_or_default(),
+                not_offered,
+                waiting,
                 accounts,
                 sessions,
                 limit_percent: autonomy.limit_percent,
@@ -433,9 +451,9 @@ impl AutonomyService {
         Ok(out)
     }
 
-    /// The open tasks pick up may offer in each of `projects` (with its settings), highest
-    /// priority first, then oldest, and those it stopped offering with why: the rules of
-    /// `pickup_candidates`, in four reads for every project together.
+    /// The open tasks pick up may offer now in each of `projects` (with its settings), in the
+    /// pick order ([`pick::order`]), and those waiting out the backoff before their next
+    /// offer: the rules of `pickup_candidates`, in six reads for every project together.
     pub(super) async fn pickup_many(
         &self,
         projects: &[(ProjectId, &Effective)],
@@ -488,67 +506,112 @@ impl AutonomyService {
         };
         let idle_of = |eff: &Effective| Duration::minutes(i64::from(eff.autonomy().idle_minutes));
         // The wakes of every task that has sat long enough: any sent within its sit, and the
-        // pick ups and chains sent today.
+        // pick ups and chains sent since it became open (its offers, which set the backoff).
         let mut recent_q = Vec::new();
-        let mut today_q = Vec::new();
-        let today = self.today_starts();
+        let mut offered_q = Vec::new();
         for (p, eff) in projects {
             for task in candidates.get(p).into_iter().flatten() {
                 let sit = sit_of(task, idle_of(eff));
                 if now - open_since(task) >= sit {
                     recent_q.push((task.id, now - sit));
-                    today_q.push((task.id, today));
+                    offered_q.push((task.id, open_since(task)));
                 }
             }
         }
+        let offers = [WakeTrigger::AutonomyPickup, WakeTrigger::AutonomyChain];
         let count = |rows: Vec<crate::store::TaskWakes>| -> HashMap<TaskId, u32> {
             rows.into_iter().map(|w| (w.task, w.sent)).collect()
         };
-        let (recent, picked) = if recent_q.is_empty() {
-            (HashMap::new(), HashMap::new())
+        let (recent, recent_offers, offered): (
+            HashMap<TaskId, u32>,
+            HashMap<TaskId, u32>,
+            HashMap<TaskId, crate::store::TaskWakes>,
+        ) = if recent_q.is_empty() {
+            (HashMap::new(), HashMap::new(), HashMap::new())
         } else {
             (
                 count(self.store.autonomy_wake_counts(&recent_q, None).await?),
                 count(
                     self.store
-                        .autonomy_wake_counts(
-                            &today_q,
-                            Some(&[WakeTrigger::AutonomyPickup, WakeTrigger::AutonomyChain]),
-                        )
+                        .autonomy_wake_counts(&recent_q, Some(&offers))
                         .await?,
                 ),
+                self.store
+                    .autonomy_wake_counts(&offered_q, Some(&offers))
+                    .await?
+                    .into_iter()
+                    .map(|w| (w.task, w))
+                    .collect(),
             )
         };
+        let offset = self.clock.local_offset(now);
+        let mut due: HashMap<ProjectId, Vec<Task>> = HashMap::new();
         for (p, eff) in projects {
-            let a = eff.autonomy();
-            let (mut offer, mut not_offered) = (Vec::new(), Vec::new());
-            // The cap applies to what is offered, after the filters: tasks no longer offered
-            // (or not sitting yet) never hide newer ones.
+            let mut waiting = Vec::new();
             for task in candidates.remove(p).unwrap_or_default() {
-                if offer.len() >= OFFER_MAX {
-                    break;
-                }
                 if now - open_since(&task) < sit_of(&task, idle_of(eff)) {
                     continue;
                 }
-                if recent.get(&task.id).copied().unwrap_or(0) > 0 {
-                    continue;
+                match offered.get(&task.id) {
+                    // Never offered since it became open: once no wake of any kind went out
+                    // for it within its sit (the new-task fan-out gets the first chance).
+                    None => {
+                        if recent.get(&task.id).copied().unwrap_or(0) == 0 {
+                            due.entry(*p).or_default().push(task);
+                        }
+                    }
+                    // Offered and not claimed: offered again on the nudge backoff, for as
+                    // long as it stays open, and never within its sit of another wake for it
+                    // (a Start now, the queue).
+                    Some(w) => {
+                        let next = w.last + rules::gap(w.sent);
+                        let others = recent.get(&task.id).copied().unwrap_or(0)
+                            > recent_offers.get(&task.id).copied().unwrap_or(0);
+                        if others {
+                            continue;
+                        }
+                        if now >= next {
+                            due.entry(*p).or_default().push(task);
+                        } else {
+                            let at = next.to_offset(offset);
+                            waiting.push((
+                                task,
+                                format!(
+                                    "Offered {} time{}, not claimed yet; offered again at \
+                                     {:02}:{:02}",
+                                    w.sent,
+                                    if w.sent == 1 { "" } else { "s" },
+                                    at.hour(),
+                                    at.minute()
+                                ),
+                            ));
+                        }
+                    }
                 }
-                let picked = picked.get(&task.id).copied().unwrap_or(0);
-                if picked >= a.max_nudges {
-                    not_offered.push((
-                        task,
-                        format!(
-                            "Routed {picked} time{} today and given back each time; offered \
-                             again tomorrow",
-                            if picked == 1 { "" } else { "s" }
-                        ),
-                    ));
-                    continue;
-                }
-                offer.push(task);
             }
-            out.insert(*p, (offer, not_offered));
+            out.insert(*p, (Vec::new(), waiting));
+        }
+        // Rule 2 of the pick order: how many tasks wait on each, in one read.
+        let ids: Vec<TaskId> = due.values().flatten().map(|t| t.id).collect();
+        let unblocks: HashMap<TaskId, u32> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.store
+                .autonomy_unblocks(&ids)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        for (p, tasks) in due {
+            let mut offer: Vec<Pick> = tasks
+                .into_iter()
+                .map(|t| {
+                    let n = unblocks.get(&t.id).copied().unwrap_or(0);
+                    Pick::open(t, n)
+                })
+                .collect();
+            pick::order(&mut offer);
+            out.entry(p).or_default().0 = offer;
         }
         Ok(out)
     }
@@ -671,6 +734,7 @@ impl GateCtx<'_> {
             gates.push(SessionGate {
                 session: session.id,
                 host: agent.host.clone(),
+                harness: agent.harness.clone(),
                 who,
                 billing,
                 account,

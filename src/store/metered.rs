@@ -1887,6 +1887,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn autonomy_unblocks(&self, tasks: &[TaskId]) -> StoreResult<Vec<(TaskId, u32)>> {
+        self.timed("autonomy_unblocks", self.inner.autonomy_unblocks(tasks))
+            .await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &AutonomyBlock,

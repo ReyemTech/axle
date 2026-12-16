@@ -1450,6 +1450,11 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn autonomy_unblocks(&self, tasks: &[TaskId]) -> StoreResult<Vec<(TaskId, u32)>> {
+        self.before("autonomy_unblocks").await;
+        self.inner.autonomy_unblocks(tasks).await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &AutonomyBlock,

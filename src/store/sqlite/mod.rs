@@ -1868,6 +1868,10 @@ impl Store for SqliteStore {
         SqliteStore::autonomy_open_tasks_many(self, projects, now, limit).await
     }
 
+    async fn autonomy_unblocks(&self, tasks: &[TaskId]) -> StoreResult<Vec<(TaskId, u32)>> {
+        SqliteStore::autonomy_unblocks(self, tasks).await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &crate::store::AutonomyBlock,

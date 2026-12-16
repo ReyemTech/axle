@@ -993,6 +993,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/projects/{id}/autonomy/off",
             post(actions::autonomy_off),
         )
+        .route(
+            "/ui/projects/{id}/autonomy/wake-now",
+            post(actions::autonomy_wake_now),
+        )
         .route("/ui/projects/{id}/autonomy", get(admin::autonomy_panel))
         .route(
             "/ui/projects/{id}/delivery",
