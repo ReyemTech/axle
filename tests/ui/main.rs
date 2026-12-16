@@ -58,6 +58,7 @@ mod process_metrics;
 mod project_delivery;
 mod projects;
 mod projects_app;
+mod queue;
 mod requests;
 mod reservations;
 mod session;

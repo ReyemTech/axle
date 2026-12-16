@@ -615,7 +615,10 @@ event in the task's history (and the wake's lead line) says why a task came firs
 2. unblockers: tasks others wait on (the target of a `blocked_by` link, a parent's remaining
    subtask), the most waiting first ("unblocks 3 tasks");
 3. priority: urgent, high, normal, low ("high priority");
-4. a manual rank, when one is set (not yet settable);
+4. your manual rank within the priority, set in the board's [Queue](web-ui.md#queue): ranked
+   tasks come before unranked ones, in the order you put them ("ranked by hand"); a rank
+   lasts until you clear it. Claiming the next task (`task_claim` without an id) follows
+   the same priority-then-rank order;
 5. oldest first ("oldest open").
 
 **Tasks waiting on agents.** When open tasks wait to be offered and something keeps every

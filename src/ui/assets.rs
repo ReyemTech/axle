@@ -49,7 +49,7 @@ const PNG: &str = "image/png";
 
 /// `(name, content type, bytes)`. A name may sit in a folder (`brand/favicon.svg`); the hash
 /// goes into its file name. Text and images alike are bytes.
-const FILES: [(&str, &str, &[u8]); 22] = [
+const FILES: [(&str, &str, &[u8]); 24] = [
     (
         "htmx.min.js",
         JS,
@@ -86,6 +86,14 @@ const FILES: [(&str, &str, &[u8]); 22] = [
         include_bytes!("../../static/uplot.min.css"),
     ),
     ("charts.js", JS, include_bytes!("../../static/charts.js")),
+    // SortableJS (MIT, static/sortable.LICENSE; vendored by scripts/vendor-static.sh): drag to
+    // reorder in the board's Queue view, which queue.js drives.
+    (
+        "sortable.min.js",
+        JS,
+        include_bytes!("../../static/sortable.min.js"),
+    ),
+    ("queue.js", JS, include_bytes!("../../static/queue.js")),
     // Manrope, headings only (SIL OFL 1.1, static/fonts/OFL.txt; vendored by
     // scripts/vendor-static.sh).
     (

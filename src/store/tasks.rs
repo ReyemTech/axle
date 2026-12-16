@@ -681,6 +681,9 @@ pub struct MoveRequest {
     pub event: TaskEvent,
 }
 
+/// One task's manual rank for `Store::set_task_ranks` (`None`: unranked).
+pub type RankWrite = (TaskId, Option<String>);
+
 /// A request to change a task's priority (see `Store::set_task_priority`).
 #[derive(Debug, Clone)]
 pub struct PriorityRequest {

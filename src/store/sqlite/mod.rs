@@ -20,11 +20,11 @@ use super::{
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
     Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
     PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
-    PushWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert,
-    Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied,
-    Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush, TransitionRequest,
-    Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten,
-    WorkspaceWrite,
+    PushWrite, RankWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission,
+    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved,
+    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -1024,6 +1024,14 @@ impl Store for SqliteStore {
 
     async fn move_task(&self, req: &MoveRequest) -> StoreResult<Moved> {
         SqliteStore::move_task(self, req).await
+    }
+    async fn set_task_ranks(
+        &self,
+        writes: &[RankWrite],
+        expect: &[RankWrite],
+        priority: Option<crate::domain::Priority>,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_task_ranks(self, writes, expect, priority).await
     }
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome> {
         SqliteStore::set_task_priority(self, req).await

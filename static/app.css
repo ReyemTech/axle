@@ -1936,3 +1936,22 @@ html:not(.js) [data-js-only] { display: none; }
 .chart .uplot { font-family: inherit; }
 .chart-bars { margin: 4px 0 8px; }
 .chart-readout { margin: 0; min-height: 1.4em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- queue view
+   The board's Queue (templates/queue.html): one band per priority, one row per open task in
+   pick order, with its reason and labelled rank actions; static/queue.js adds drag. */
+.queue-group { background: var(--band); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; }
+.queue-head { font-size: 13px; text-transform: uppercase; margin: 0 0 6px; }
+.queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.queue-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  background: var(--card); border: 1px solid var(--rule); border-radius: 6px; padding: 4px 8px;
+  font-size: 13px;
+}
+.queue-row.sortable-ghost { border-style: dashed; border-color: var(--rule-strong); }
+.queue-handle { cursor: grab; color: var(--muted); font-size: 12px; border: 1px dashed var(--rule-strong); border-radius: 4px; padding: 0 6px; user-select: none; }
+.queue-pos { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 2.5ch; }
+.queue-title { font-weight: 600; color: var(--text); }
+.queue-reason { color: var(--muted); font-size: 12px; }
+.queue-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.queue-actions form { margin: 0; }

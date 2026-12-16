@@ -182,6 +182,7 @@ pub const TABLES: &[TableSpec] = &[
         "priority" => Text, "waiting_until" => Text, "pushed_branch" => Text,
         "pushed_head" => Text, "pushed_unpushed" => Bool, "pushed_session" => Uuid,
         "pushed_at" => Ts, "pushed_moved_at" => Ts,
+        "rank" => Text,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
         deferred: [], identity: None, columns: [

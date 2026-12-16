@@ -41,5 +41,14 @@
       "uplot.LICENSE": "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd"
     },
     "source": "https://registry.npmjs.org/uplot/-/uplot-1.6.32.tgz"
+  },
+  "sortablejs": {
+    "version": "1.15.7",
+    "vendoredVersion": "1.15.7",
+    "files": {
+      "sortable.min.js": "bf4241bc73fef7f11c59a283a69fe8051cdd31c6d8ff5a2b9ba219e7831fcf76",
+      "sortable.LICENSE": "e94dfc31e800d169257569db270457c9f028440c9ccae41e7eb78b2db18f1298"
+    },
+    "source": "https://registry.npmjs.org/sortablejs/-/sortablejs-1.15.7.tgz"
   }
 }

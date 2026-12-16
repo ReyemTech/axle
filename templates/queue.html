@@ -1,0 +1,18 @@
+{#- The board's Queue view (src/ui/queue.rs): open tasks by priority, in pick order. -#}
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% block title %}Queue{% endblock %}
+{% block content %}
+{% let csrf = shell.csrf %}
+<h1 class="page-title board-title">Queue</h1>
+<div class="board-bar filter-bar">
+  <nav class="segmented" aria-label="Board view">
+    <a href="{{ board_href }}">Columns</a>
+    <a href="/ui/board/queue?project={{ project }}" aria-current="page">Queue</a>
+  </nav>
+  <p class="hint">Open tasks in the order autonomy offers them: tasks others wait on, then priority, then your rank, then the oldest. Drag a task, or use Move up and Move down, to rank it within its priority.</p>
+</div>
+<div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
+{% if groups.is_empty() %}{% call ui::empty("No open tasks.", board_href, "Back to the board") %}{% endcall %}{% endif %}
+{% for group in groups %}{% include "_queue_group.html" %}{% endfor %}
+{% endblock %}

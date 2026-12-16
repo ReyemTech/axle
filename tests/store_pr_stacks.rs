@@ -535,6 +535,7 @@ fn adopt_req(sx: &Sx, n: i64, at: OffsetDateTime) -> AdoptRequest {
         origin_task_id: None,
         request_chain: Vec::new(),
         request_dedupe_key: None,
+        rank: None,
         priority: Priority::Normal,
         delivery_stage: None,
     };

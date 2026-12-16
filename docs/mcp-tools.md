@@ -159,7 +159,8 @@ records nothing.
   priority.
 - **Where it counts.** Wherever Axle picks among waiting tasks it takes the highest priority
   first, then the oldest: `task_claim` with `next: true`, `fetch_inbox`'s `available_tasks`,
-  autonomy's pick up and chain, and the wake queue. `task_list` keeps its oldest-first order.
+  autonomy's pick up and chain, and the wake queue. Within a priority, all but the wake queue
+  take the tasks the human ranked in the board's [Queue](web-ui.md#queue) first. `task_list` keeps its oldest-first order.
   A wake names a task's priority when it is not `normal`, for example
   `Task <id> in <project> (urgent priority):`.
 
@@ -683,8 +684,8 @@ Errors: `task not found`, `task id "…" is not a valid id`.
 
 ### `task_claim`
 
-Claim a task by id, or the open task with the highest [priority](#priority), oldest first
-among equals, in your home project that you are eligible for.
+Claim a task by id, or the open task with the highest [priority](#priority) (among equals
+the human's [ranked](web-ui.md#queue) ones first, then the oldest), in your home project that you are eligible for.
 The lease lasts 15 minutes and renews while you keep making tool calls. Claiming a task you
 already hold renews it; claiming your own blocked task resumes it. See
 [claims and leases](concepts.md#claims-leases-and-takeover).

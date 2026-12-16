@@ -33,6 +33,7 @@ pub mod needs;
 pub mod options;
 mod process_metrics;
 pub mod projects;
+mod queue;
 pub mod reason;
 pub mod settings;
 pub mod signals;
@@ -916,6 +917,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/board/columns", get(views::board_columns))
         .route("/ui/board/autonomy", get(views::board_autonomy))
         .route("/ui/board/density", get(views::set_density))
+        .route("/ui/board/queue", get(queue::queue_page))
         .route("/ui/tasks/{id}/card", get(views::card_fragment))
         .route("/ui/activity", get(activity::activity))
         .route("/ui/history", get(activity::history_redirect))
@@ -969,6 +971,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/request/reply", post(actions::reply_request))
         .route("/ui/tasks/{id}/projects", post(actions::add_project))
         .route("/ui/tasks/{id}/priority", post(actions::set_priority))
+        .route("/ui/tasks/{id}/rank", post(queue::set_rank))
         .route("/ui/tasks/{id}/related", post(actions::add_related))
         .route("/ui/tasks/{id}/parent", post(actions::move_under))
         .route(
