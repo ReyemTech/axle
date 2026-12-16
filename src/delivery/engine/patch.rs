@@ -397,8 +397,14 @@ fn apply_review(s: &mut PrSnapshot, f: &ReviewFact) -> Result<(FieldSet, FieldSe
 /// re-entry); with no stored entry (or no queue read) nothing is written, never made up.
 fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet), &'static str> {
     let queue = FieldSet::of(&[SnapField::Queue]);
+    // What the change leaves unknown, whether or not an entry was stored.
+    let unknown = match f.change {
+        GroupChange::Merged => queue.union(FieldSet::of(&[SnapField::State])),
+        GroupChange::Dequeued => queue.union(FieldSet::of(&[SnapField::QueueRemoval])),
+        GroupChange::ChecksRequested | GroupChange::Invalidated => queue,
+    };
     let Some(entry) = s.merge_queue.as_mut().and_then(|q| q.entry.as_mut()) else {
-        return Ok((FieldSet::EMPTY, queue));
+        return Ok((FieldSet::EMPTY, unknown));
     };
     let state = match f.change {
         GroupChange::ChecksRequested => QueueState::AwaitingChecks,
@@ -407,21 +413,16 @@ fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet)
             if let Some(q) = &mut s.merge_queue {
                 q.entry = None;
             }
-            let unknown = if f.change == GroupChange::Merged {
-                SnapField::State
-            } else {
-                SnapField::QueueRemoval
-            };
             // A group payload cannot be ordered against a later re-entry: the queue stays
             // stale too, until a read confirms the exit.
-            return Ok((queue, queue.union(FieldSet::of(&[unknown]))));
+            return Ok((queue, unknown));
         }
     };
     if entry.state == state {
         return Err("already in the snapshot");
     }
     entry.state = state;
-    Ok((queue, queue))
+    Ok((queue, unknown))
 }
 
 /// The rollup the checks' items imply, the way the forge rolls them up: any failing is
@@ -1501,8 +1502,15 @@ mod tests {
             PatchOutcome::Applied { staled, .. }
                 if staled == FieldSet::of(&[SnapField::Queue, SnapField::State])
         ));
-        // No entry stored: the queue is unknown, nothing written.
+        // No entry stored: nothing written, and what the change leaves unknown is stale.
         let mut n = snap();
+        assert_eq!(
+            go_fact(&mut n.clone(), &group(GroupChange::Merged)),
+            PatchOutcome::Applied {
+                written: FieldSet::EMPTY,
+                staled: FieldSet::of(&[SnapField::Queue, SnapField::State])
+            }
+        );
         assert_eq!(
             go_fact(&mut n, &group(GroupChange::ChecksRequested)),
             PatchOutcome::Applied {
