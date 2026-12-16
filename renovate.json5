@@ -110,7 +110,7 @@
     // CI tests against Postgres 17; lift this to test 18.
     {
       matchDatasources: ['docker'],
-      matchPackageNames: ['postgres'],
+      matchPackageNames: ['postgres', 'mirror.gcr.io/library/postgres'],
       allowedVersions: '<18',
     },
   ],
