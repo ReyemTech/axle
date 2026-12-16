@@ -147,11 +147,18 @@ pub fn apply(
     let (written, mut staled) = match ordered {
         Some(std::cmp::Ordering::Less) => return PatchOutcome::Ignored("older than the snapshot"),
         Some(std::cmp::Ordering::Greater) => (diff.union(queue_written), queue_unknown),
-        // A tie, or no order to check against: what differs is unknown, not written.
-        _ => (
-            FieldSet::EMPTY,
-            diff.union(queue_written).union(queue_unknown),
-        ),
+        // A tie, or no order to check against: what differs is unknown, not written, and so
+        // is what a head or base that may have moved decides.
+        _ => {
+            let mut unknown = diff.union(queue_written).union(queue_unknown);
+            if diff.contains(SnapField::Head) {
+                unknown = unknown.union(AFTER_HEAD);
+            }
+            if diff.contains(SnapField::Base) {
+                unknown = unknown.union(AFTER_BASE);
+            }
+            (FieldSet::EMPTY, unknown)
+        }
     };
     if written.is_empty() && staled.is_empty() {
         // Newer, and the same values: only the order moves on, so an older delivery that
@@ -774,6 +781,29 @@ mod tests {
         assert_eq!(written, FieldSet::of(&[SnapField::State, SnapField::Base]));
         assert!(staled.contains(SnapField::Files));
         assert_eq!(s.change.state, CrState::Merged);
+    }
+
+    #[test]
+    fn a_tied_other_head_makes_what_it_decides_unknown() {
+        let mut s = snap();
+        let mut f = fact(T);
+        f.head_sha = "bbb".into();
+        f.target_branch = "release".into();
+        let PatchOutcome::Applied { written, staled } = go(&mut s, &f) else {
+            panic!()
+        };
+        assert!(written.is_empty());
+        for f in [
+            SnapField::Head,
+            SnapField::Base,
+            SnapField::Commits,
+            SnapField::Files,
+            SnapField::Checks,
+            SnapField::Mergeability,
+        ] {
+            assert!(staled.contains(f) && s.stale.contains(f), "{f:?}");
+        }
+        assert_eq!(s.change.head_sha, "aaa", "a tie writes nothing");
     }
 
     #[test]
