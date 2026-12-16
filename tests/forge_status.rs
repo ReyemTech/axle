@@ -159,7 +159,7 @@ fn repo<'a>(s: &'a GithubStatus, name: &str) -> &'a axle::service::forge_status:
 }
 
 const FULL_APP: &str = r#"{"metadata":"read","contents":"write","pull_requests":"write",
-    "checks":"read","statuses":"write","deployments":"read"}"#;
+    "checks":"read","statuses":"write","deployments":"read","issues":"write"}"#;
 
 #[tokio::test]
 async fn status_names_read_and_write_per_repo() {

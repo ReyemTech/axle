@@ -144,8 +144,18 @@ fn kind(rule: &str) -> ActionKind {
     }
 }
 
+fn performer_rules() -> Vec<&'static str> {
+    // Label reconciliation runs through its dedicated handler, not this suite's generic
+    // Performer fake. Its execution and permission behavior is covered in engine_labels.
+    BUILTIN_RULES
+        .iter()
+        .copied()
+        .filter(|rule| *rule != "pr_labels")
+        .collect()
+}
+
 fn rules() -> Vec<&'static str> {
-    BUILTIN_RULES.iter().copied().chain([CUSTOM]).collect()
+    performer_rules().into_iter().chain([CUSTOM]).collect()
 }
 
 fn decisions() -> Vec<Decision> {
@@ -314,11 +324,11 @@ store_matrix!(
         let fake = Arc::new(Fake::default());
         let ex = Executor::shadow(f.store.clone()).live(fake.clone());
 
-        // Default: every built-in rule performed once and recorded live; the embedder's rule
-        // recorded in shadow (no handler: skipped).
+        // Default: every generic Performer rule is performed once and recorded live; the
+        // label rule uses its dedicated handler and the embedder's rule is recorded in shadow.
         f.pass(&ex).await;
         f.pass(&ex).await;
-        for r in BUILTIN_RULES {
+        for r in performer_rules() {
             assert_eq!(fake.count(r), 1, "{r}");
             let row = f.newest(r).await;
             assert_eq!(row.mode, ActionMode::Live, "{r}");
@@ -343,13 +353,13 @@ store_matrix!(
             })
             .await
             .unwrap();
-        assert_eq!(rows.len(), BUILTIN_RULES.len());
+        assert_eq!(rows.len(), performer_rules().len());
 
         // A pre-DE 8/8 `poller` (or `shadow`) for a built-in rule is ignored.
         f.set("poller").await;
         f.clock.advance(Duration::minutes(1));
         f.pass(&ex).await;
-        for r in BUILTIN_RULES {
+        for r in performer_rules() {
             assert_eq!(f.newest(r).await.mode, ActionMode::Live, "{r}");
         }
 
