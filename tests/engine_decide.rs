@@ -2242,7 +2242,7 @@ store_matrix!(
         pass(&store, &clock).run().await;
         let (kind, reason) = latest(&store, "dequeue_note").await;
         assert_eq!(kind, DecisionKind::Skip);
-        assert_eq!(reason, "needs a fresh read: queue_removal");
+        assert_eq!(reason, "needs a fresh read: queue, queue_removal");
         // The read supplies the removal and its id: the note acts.
         let mut read = queued.clone();
         read.taken_at = T0 + Duration::minutes(2);

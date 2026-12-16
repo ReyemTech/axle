@@ -243,8 +243,9 @@ Check, review and merge-group deliveries patch the one item they name, on an ope
 - **`merge_group`:** the PR the group's branch names gets its entry state: awaiting checks
   when the group forms, waiting again when it is invalidated, out of the queue when it is
   dequeued (the removal stays unknown, so `dequeue_note` waits for the read that supplies
-  its id) or merged (the state waits for the merge). The position and the other members
-  stay stale until a read.
+  its id) or merged (the state waits for the merge). The queue itself stays stale until a
+  read (a group payload cannot be ordered against a later re-entry), and so do the position
+  and the other members.
 - **Shadow rollup.** Each patched check also derives the combined result from the stored
   checks (any failing: failing; else any pending: pending; else passing). Nothing acts on
   it yet: a full read compares it with GitHub's and counts it as the `rollup` drift field,

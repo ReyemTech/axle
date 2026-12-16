@@ -393,7 +393,8 @@ fn apply_review(s: &mut PrSnapshot, f: &ReviewFact) -> Result<(FieldSet, FieldSe
 /// - merged: the entry is gone, and the state is unknown until the merge is read (or
 ///   patched by its `pull_request`).
 ///
-/// With no stored entry (or no queue read) the queue is marked stale, never made up.
+/// The queue is always left stale (a group payload has no order to check against a later
+/// re-entry); with no stored entry (or no queue read) nothing is written, never made up.
 fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet), &'static str> {
     let queue = FieldSet::of(&[SnapField::Queue]);
     let Some(entry) = s.merge_queue.as_mut().and_then(|q| q.entry.as_mut()) else {
@@ -411,7 +412,9 @@ fn apply_group(s: &mut PrSnapshot, f: &GroupFact) -> Result<(FieldSet, FieldSet)
             } else {
                 SnapField::QueueRemoval
             };
-            return Ok((queue, FieldSet::of(&[unknown])));
+            // A group payload cannot be ordered against a later re-entry: the queue stays
+            // stale too, until a read confirms the exit.
+            return Ok((queue, queue.union(FieldSet::of(&[unknown]))));
         }
     };
     if entry.state == state {
@@ -1486,7 +1489,7 @@ mod tests {
             go_fact(&mut s, &group(GroupChange::Dequeued)),
             PatchOutcome::Applied {
                 written: queue,
-                staled: FieldSet::of(&[SnapField::QueueRemoval])
+                staled: FieldSet::of(&[SnapField::Queue, SnapField::QueueRemoval])
             }
         );
         assert!(s.merge_queue.as_ref().unwrap().entry.is_none());
@@ -1495,7 +1498,8 @@ mod tests {
         let mut m = queued();
         assert!(matches!(
             go_fact(&mut m, &group(GroupChange::Merged)),
-            PatchOutcome::Applied { staled, .. } if staled == FieldSet::of(&[SnapField::State])
+            PatchOutcome::Applied { staled, .. }
+                if staled == FieldSet::of(&[SnapField::Queue, SnapField::State])
         ));
         // No entry stored: the queue is unknown, nothing written.
         let mut n = snap();
