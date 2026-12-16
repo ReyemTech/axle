@@ -15,6 +15,7 @@
 //! `takes_new_work`: a session held at its limit is not offered new work.
 
 pub mod limits;
+pub mod pick;
 pub mod rules;
 pub mod snapshot;
 pub mod summary;
@@ -92,14 +93,79 @@ pub struct ProjectStatus {
     /// The owner-wide API budget, when `work.autonomy_daily_budget_all` sets one.
     pub api_budget_all: Option<ApiBudget>,
     pub nudging: Vec<Nudging>,
-    /// Tasks autonomy stopped offering, with why (filled by the pickup pass).
+    /// Open tasks pick up offered that are still unclaimed and wait out the backoff before
+    /// their next offer, with when (the name is kept for `/v1/autonomy`).
     pub not_offered: Vec<(Task, String)>,
+    /// Open tasks pick up would offer that a hold keeps from every session, with why: what
+    /// Needs you shows as "N tasks waiting on agents". `None` while they are being offered.
+    pub waiting: Option<Waiting>,
     /// One line per harness account the project's live sessions use.
     pub accounts: Vec<AccountStatus>,
     /// Each live session of the project and its spend gate.
     pub sessions: Vec<SessionGate>,
     /// `work.autonomy_limit_percent`: the share of a window that holds.
     pub limit_percent: u32,
+}
+
+/// Open tasks no agent is being offered, and why (see [`ProjectStatus::waiting`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waiting {
+    pub count: u32,
+    /// "Usage cap until 14:00", "No live session", "Build cap: …", "Quiet hours until 08:00".
+    pub reason: String,
+    /// When the oldest of them was created.
+    pub since: OffsetDateTime,
+}
+
+/// Why the open `tasks` wait on agents in a project that picks up, given its project
+/// `holds` and its live `sessions`: the first project hold; no live session; or, when no
+/// session may be woken, the usage cap (until its reset, in `offset`), else the build cap,
+/// else the first session's hold; or, when those that may be woken are on other machines or
+/// harnesses than every task allows, that. `None` while some session may take one.
+pub fn waiting_reason(
+    tasks: &[&Task],
+    holds: &[Hold],
+    sessions: &[SessionGate],
+    offset: time::UtcOffset,
+) -> Option<String> {
+    if let Some(h) = holds.first() {
+        return Some(h.text());
+    }
+    if sessions.is_empty() {
+        return Some("No live session".into());
+    }
+    let free: Vec<&SessionGate> = sessions
+        .iter()
+        .filter(|g| g.target == GateVerdict::Ok)
+        .collect();
+    if free
+        .iter()
+        .any(|g| tasks.iter().any(|t| fits(t, &g.host, &g.harness)))
+    {
+        return None;
+    }
+    if !free.is_empty() {
+        return Some("No live session on a machine and harness the tasks allow".into());
+    }
+    let held = |want: fn(&Hold) -> bool| {
+        sessions.iter().find_map(|g| match &g.target {
+            GateVerdict::Hold(h) if want(h) => Some(h),
+            _ => None,
+        })
+    };
+    if let Some(Hold::Limit { until, .. }) = held(|h| matches!(h, Hold::Limit { .. })) {
+        return Some(match until {
+            Some(t) => {
+                let t = t.to_offset(offset);
+                format!("Usage cap until {:02}:{:02}", t.hour(), t.minute())
+            }
+            None => "Usage cap".into(),
+        });
+    }
+    if let Some(h) = held(|h| matches!(h, Hold::HostBusy { .. })) {
+        return Some(format!("Build cap: {}", h.text()));
+    }
+    held(|_| true).map(Hold::text)
 }
 
 /// One harness account and its subscription gate, for the project's limit.
@@ -124,6 +190,8 @@ pub struct SessionGate {
     pub session: SessionId,
     /// Its agent's machine.
     pub host: String,
+    /// Its agent's harness.
+    pub harness: String,
     /// `<project>/<host>/<harness>`.
     pub who: String,
     pub billing: Billing,
@@ -140,7 +208,7 @@ pub struct SessionGate {
 
 /// The most open tasks pick up reads per project and pass.
 const OPEN_TASKS_READ: u32 = 1000;
-/// The most open tasks pick up offers per project and pass.
+/// The most recently finished tasks chain reads per project and pass.
 const OFFER_MAX: usize = 50;
 
 /// What the target check reads about machines: busy sessions per host, the project's
@@ -402,20 +470,21 @@ impl AutonomyService {
         Ok(out)
     }
 
-    /// The open tasks pick up may offer in `project`, highest priority first, then oldest,
-    /// and those it stopped offering with why. An urgent task sits only
-    /// [`rules::URGENT_SIT`] instead of the idle minutes. Spec "Pick up", with the ruling on
-    /// new-task wakes (#98): a task is offered only once it has been **sitting**, open (or a
-    /// lapsed claim) for at least the idle minutes, with no wake of any kind sent for it
-    /// within them, so a task still inside its new-task fan-out (or just routed) is never
-    /// woken for again. A task picked up K times today without being taken on stops being
-    /// offered until tomorrow. (`pickup_many` for one project.)
+    /// The open tasks pick up may offer in `project` now, in the pick order
+    /// ([`pick::order`]), and those waiting out the backoff before their next offer, with
+    /// when. An urgent task sits only [`rules::URGENT_SIT`] instead of the idle minutes.
+    /// Spec "Pick up", with the ruling on new-task wakes (#98): a task is first offered only
+    /// once it has been **sitting**, open (or a lapsed claim) for at least the idle minutes,
+    /// with no wake of any kind sent for it within them, so a task still inside its new-task
+    /// fan-out is never woken for again. An offered task that is still open is offered again
+    /// on the nudge backoff ([`rules::gap`]: 5, 15, 30, then every 60 minutes, counted since
+    /// it last became open) until someone claims it. (`pickup_many` for one project.)
     async fn pickup_candidates(
         &self,
         project: ProjectId,
         eff: &Effective,
         now: OffsetDateTime,
-    ) -> StoreResult<(Vec<Task>, Vec<(Task, String)>)> {
+    ) -> StoreResult<world::Pickup> {
         Ok(self
             .pickup_many(&[(project, eff)], now)
             .await?
@@ -425,11 +494,13 @@ impl AutonomyService {
 
     /// The pick up pass of `project` (spec "Pick up" and "Chain"): first, in chain mode, each
     /// session that finished a task of the project within [`rules::CHAIN_WINDOW`] and holds
-    /// nothing is handed the oldest offered task without waiting out the idle minutes; then
-    /// the remaining offered tasks, highest priority first, then oldest, go to idle sessions
-    /// holding nothing, each idle at least the idle minutes ([`crate::service::wake::IDLE_SETTLE`] for an urgent
-    /// task). Only sessions whose target check passes are routed to.
-    /// Stops at the first task nobody can take. Returns how many were routed.
+    /// nothing is handed the first offered task without waiting out the idle minutes; then
+    /// the remaining offered tasks, in the pick order ([`pick::order`]), go to idle sessions
+    /// holding nothing, each idle at least the idle minutes
+    /// ([`crate::service::wake::IDLE_SETTLE`] for an urgent task). Only sessions whose target
+    /// check passes are routed to, the one with the most subscription headroom first, and
+    /// never one with its own work waiting (a deferred wake about a task it holds: finish
+    /// before start). Returns how many were routed.
     async fn pickup_pass(
         &self,
         project: &crate::domain::Project,
@@ -441,6 +512,9 @@ impl AutonomyService {
         let a = eff.autonomy();
         let mode = Mode::parse(a.mode);
         let (mut offer, _) = self.pickup_candidates(project.id, eff, now).await?;
+        if offer.is_empty() {
+            return Ok(0);
+        }
         // Each route starts a turn: the machines' load is tracked through the pass, and a
         // session on a machine at `work.max_parallel_builds` drops out of the allow-list.
         let mut load = self.busy_by_host(now).await?;
@@ -450,13 +524,55 @@ impl AutonomyService {
             .iter()
             .map(|g| (g.session, g.host.clone()))
             .collect();
-        let mut allow: Vec<SessionId> = status
+        // Rule 1 of the pick order: a session with a fix of its own waiting (a deferred
+        // review, CI, conflict, restack or dequeue wake about a task it holds) does that first.
+        let own_work: HashSet<SessionId> = self
+            .store
+            .pending_wakes(None)
+            .await?
+            .into_iter()
+            .filter(|w| w.task.is_some() && own_fix(w.trigger))
+            .map(|w| w.session)
+            .collect();
+        let mut allow: Vec<(SessionId, Option<f64>)> = status
             .sessions
             .iter()
-            .filter(|g| g.target == GateVerdict::Ok)
+            .filter(|g| g.target == GateVerdict::Ok && !own_work.contains(&g.session))
             .filter(|g| load.get(&g.host).copied().unwrap_or(0) < limit)
-            .map(|g| g.session)
+            .map(|g| (g.session, self.headroom(status, g, now)))
             .collect();
+        // Only sessions idle now and not reserved: a pass never spends routes on busy ones.
+        let ids: Vec<SessionId> = allow.iter().map(|(s, _)| *s).collect();
+        let idle: HashSet<SessionId> = if ids.is_empty() {
+            HashSet::new()
+        } else {
+            self.store
+                .get_sessions(&ids)
+                .await?
+                .into_iter()
+                .filter(|s| {
+                    s.turn_state == TurnState::Idle && s.wake_until.is_none_or(|u| u <= now)
+                })
+                .map(|s| s.id)
+                .collect()
+        };
+        allow.retain(|(s, _)| idle.contains(s));
+        // The most headroom first; a session with no reading (API key, say) last.
+        allow.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut allow: Vec<SessionId> = allow.into_iter().map(|(s, _)| s).collect();
+        let who: HashMap<SessionId, (&str, &str)> = status
+            .sessions
+            .iter()
+            .map(|g| (g.session, (g.host.as_str(), g.harness.as_str())))
+            .collect();
+        // A task none of the allowed sessions' machines and harnesses may take is passed over
+        // without a route, so tasks restricted elsewhere never use up the pass's routes.
+        let fits = |task: &Task, allow: &[SessionId]| {
+            allow.iter().any(|s| {
+                who.get(s)
+                    .is_some_and(|(host, harness)| fits(task, host, harness))
+            })
+        };
         let mut started = |session: SessionId, allow: &mut Vec<SessionId>| {
             if let Some(host) = host_of.get(&session) {
                 let n = load.entry(host.clone()).or_insert(0);
@@ -475,10 +591,12 @@ impl AutonomyService {
                 if !allow.contains(&session) {
                     continue;
                 }
-                let Some(task) = offer.first().cloned() else {
-                    break;
+                let Some(at) = offer.iter().position(|p| fits(&p.task, &[session])) else {
+                    continue;
                 };
-                let (key, from) = wake.labels(&task).await?;
+                let pick = offer[at].clone();
+                let reason = pick.reason();
+                let (key, from) = wake.labels(&pick.task).await?;
                 let opts = RouteOpts {
                     idle_before: Some(now - crate::service::wake::IDLE_SETTLE),
                     allow_unsanctioned: true,
@@ -486,32 +604,45 @@ impl AutonomyService {
                     allow: Some(vec![session]),
                     text: Some(text::autonomy_wake_text(
                         WakeTrigger::AutonomyChain,
-                        &task,
+                        &pick.task,
                         &key,
                         &from,
-                        &text::AutonomyDetail::Chain { finished },
+                        &text::AutonomyDetail::Chain {
+                            finished,
+                            reason: reason.clone(),
+                        },
                     )),
                     autonomy: Some("chain"),
+                    reason: Some(reason),
                     ..RouteOpts::default()
                 };
                 if let RouteOutcome::Routed { .. } = wake
-                    .route_with(&task, WakeTrigger::AutonomyChain, None, &opts)
+                    .route_with(&pick.task, WakeTrigger::AutonomyChain, None, &opts)
                     .await?
                 {
                     routed += 1;
-                    offer.remove(0);
+                    offer.remove(at);
                     started(session, &mut allow);
                 }
             }
         }
-        for task in offer {
+        // A refusal can be about one task (its gap, a session that gave it back), so a task
+        // nobody took never stops the later ones: the pass goes on while an idle session is
+        // left.
+        for pick in offer {
             if allow.is_empty() {
                 break;
             }
-            let (key, from) = wake.labels(&task).await?;
+            let task = &pick.task;
+            let urgent = task.priority == Priority::Urgent;
+            if !fits(task, &allow) {
+                continue;
+            }
+            let reason = pick.reason();
+            let (key, from) = wake.labels(task).await?;
             // An urgent task goes to a session that has settled, not one idle the idle
             // minutes.
-            let idle_before = if task.priority == Priority::Urgent {
+            let idle_before = if urgent {
                 now - crate::service::wake::IDLE_SETTLE
             } else {
                 now - Duration::minutes(i64::from(a.idle_minutes))
@@ -523,27 +654,43 @@ impl AutonomyService {
                 allow: Some(allow.clone()),
                 text: Some(text::autonomy_wake_text(
                     WakeTrigger::AutonomyPickup,
-                    &task,
+                    task,
                     &key,
                     &from,
-                    &text::AutonomyDetail::Pickup,
+                    &text::AutonomyDetail::Pickup {
+                        reason: reason.clone(),
+                    },
                 )),
                 autonomy: Some("pickup"),
+                reason: Some(reason),
                 ..RouteOpts::default()
             };
             match wake
-                .route_with(&task, WakeTrigger::AutonomyPickup, None, &opts)
+                .route_with(task, WakeTrigger::AutonomyPickup, None, &opts)
                 .await?
             {
                 RouteOutcome::Routed { session, .. } => {
                     routed += 1;
                     started(session, &mut allow);
                 }
-                // Nobody free (or wake-ups held): the older tasks wait, so the newer do too.
+                RouteOutcome::Queued => {}
+                // Wake-ups paused or quiet hours: the later tasks wait too.
                 _ => break,
             }
         }
         Ok(routed)
+    }
+
+    /// The subscription headroom of `gate`'s account ([`limits::headroom`]), when it has one.
+    fn headroom(
+        &self,
+        status: &ProjectStatus,
+        gate: &SessionGate,
+        now: OffsetDateTime,
+    ) -> Option<f64> {
+        let key = gate.account.as_ref()?;
+        let account = status.accounts.iter().find(|a| &a.key == key)?;
+        limits::headroom(&account.limits, now)
     }
 
     /// The sessions in `allow` that finished a task of `project` (it entered `done` or
@@ -1122,6 +1269,56 @@ impl AutonomyService {
         Ok(cleared)
     }
 
+    /// Wake now (the Needs you entry "N tasks waiting on agents"): routes every open task
+    /// pick up would offer in `project`, those waiting out the backoff too, in the pick order,
+    /// as the human's `StartNow`. A human trigger skips the session caps and the task gap,
+    /// and autonomy's own holds (usage cap, build cap, API budget) do not apply; paused
+    /// wake-ups and quiet hours still hold it as they hold any Start now. Each task goes to
+    /// a free, eligible session. Returns how many were routed.
+    pub async fn wake_now(&self, project: ProjectId) -> StoreResult<u32> {
+        let Some(wake) = &self.wake else {
+            return Ok(0);
+        };
+        let now = self.clock.now();
+        let all = settings::all_effective(&*self.store).await?;
+        let (mut picks, waiting) = self
+            .pickup_candidates(project, all.get(Some(project)), now)
+            .await?;
+        let ids: Vec<TaskId> = waiting.iter().map(|(t, _)| t.id).collect();
+        let unblocks: HashMap<TaskId, u32> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.store
+                .autonomy_unblocks(&ids)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        picks.extend(waiting.into_iter().map(|(t, _)| {
+            let n = unblocks.get(&t.id).copied().unwrap_or(0);
+            pick::Pick::open(t, n)
+        }));
+        pick::order(&mut picks);
+        let mut routed = 0;
+        for p in picks {
+            let opts = RouteOpts {
+                allow_unsanctioned: true,
+                quiet: true,
+                reason: Some(format!("Wake now, {}", p.reason())),
+                ..RouteOpts::default()
+            };
+            match wake
+                .route_with(&p.task, WakeTrigger::StartNow, None, &opts)
+                .await?
+            {
+                RouteOutcome::Routed { .. } => routed += 1,
+                RouteOutcome::Queued => {}
+                _ => break,
+            }
+        }
+        Ok(routed)
+    }
+
     /// `project`'s status, evaluated alone.
     async fn status_with(
         &self,
@@ -1294,6 +1491,25 @@ fn api_holds(project: &ApiBudget, all: Option<&ApiBudget>) -> Vec<Hold> {
         });
     }
     holds
+}
+
+/// Whether an agent on `host` with `harness` meets `task`'s eligibility.
+fn fits(task: &Task, host: &str, harness: &str) -> bool {
+    let e = &task.eligibility;
+    e.host.as_deref().is_none_or(|h| h == host) && e.harness.as_deref().is_none_or(|h| h == harness)
+}
+
+/// Whether a deferred wake with `trigger` asks its session to fix a task it holds (finish
+/// before start: such a session is not offered new work).
+fn own_fix(trigger: WakeTrigger) -> bool {
+    matches!(
+        trigger,
+        WakeTrigger::ReviewActivity
+            | WakeTrigger::CiFailing
+            | WakeTrigger::PrConflict
+            | WakeTrigger::Restack
+            | WakeTrigger::Dequeued
+    )
 }
 
 /// A task the "No progress" flag can show for: one autonomy resumes.

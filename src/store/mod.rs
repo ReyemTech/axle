@@ -1830,8 +1830,8 @@ pub trait Store: Send + Sync {
     /// The progress and re-arm marks of `task` for its owner's agent `owner` (a folded agent
     /// reads as its survivor, on either side).
     async fn autonomy_marks(&self, task: TaskId, owner: AgentId) -> StoreResult<AutonomyMarks>;
-    /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, highest
-    /// priority first, then oldest (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
+    /// The tasks of `project` (a folded id reads as its survivor) autonomy may route, those
+    /// the most tasks wait on first (as `autonomy_unblocks` counts), then highest priority, then oldest (`created_at`, then id), at most `limit`: `open`, or `claimed` / `planning` with
     /// a lapsed lease; not sanctioned (those are the wake queue's); `request_depth = 0`; no
     /// child that is not `done` or `cancelled`; no session reserved for it until after `now`.
     async fn autonomy_open_tasks(
@@ -1869,6 +1869,10 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<(ProjectId, Task)>>;
+    /// For every listed task that others wait on, how many: the unclosed tasks with a
+    /// `blocked-by` link to it, plus its parent while that is not closed. In one read; a task
+    /// nobody waits on has no row.
+    async fn autonomy_unblocks(&self, tasks: &[TaskId]) -> StoreResult<Vec<(TaskId, u32)>>;
     /// Applies `req` (autonomy's `claimed → blocked`) only while `guard` holds, read in the
     /// same transaction as the write: progress or a re-arm committed after the caller's read
     /// makes it miss (`None`), even when it did not move the task's version, and so does an

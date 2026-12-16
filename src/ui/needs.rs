@@ -91,6 +91,9 @@ pub enum Need {
     /// The GitHub App lacks a permission, event or webhook setting Axle asks for, or an
     /// installation has not accepted one (`service::github_app_sync`).
     GithubApp,
+    /// Open tasks in a project that picks up which a hold keeps from every agent (usage
+    /// cap, no live session, build cap, quiet hours), with Wake now.
+    WaitingOnAgents,
 }
 
 impl Need {
@@ -105,6 +108,7 @@ impl Need {
             | Need::HandoffReady
             | Need::HandoffLoaded
             | Need::GithubApp
+            | Need::WaitingOnAgents
             | Need::ReviewCap
             | Need::ReviewRound => Class::Decision,
             Need::CiFailing
@@ -136,6 +140,7 @@ impl Need {
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
             Need::GithubApp => "github-app",
+            Need::WaitingOnAgents => "waiting-on-agents",
         }
     }
 
@@ -158,6 +163,7 @@ impl Need {
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
             Need::GithubApp => "GitHub App settings",
+            Need::WaitingOnAgents => "Waiting on agents",
         }
     }
 
@@ -182,6 +188,7 @@ impl Need {
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
+            Need::WaitingOnAgents => ("waiting on agents", "waiting on agents"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -603,10 +610,11 @@ enum Source {
     Stalled,
     Handoffs,
     GithubApp,
+    WaitingOnAgents,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 13] = [
+const EVERY_SOURCE: [Source; 14] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -619,6 +627,7 @@ const EVERY_SOURCE: [Source; 13] = [
     Source::Stalled,
     Source::Handoffs,
     Source::GithubApp,
+    Source::WaitingOnAgents,
     Source::Replies,
 ];
 
@@ -660,6 +669,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         ),
         "handoff-ready" | "handoff-loaded" => (&[Source::Handoffs], Vec::new()),
         "github-app" => (&[Source::GithubApp], Vec::new()),
+        "waiting-on-agents" => (&[Source::WaitingOnAgents], Vec::new()),
         "reply" => return reply_card(state, subject).await,
         _ => return Ok(None),
     };
@@ -955,6 +965,9 @@ async fn cards_from(
         && let Some(card) = github_app_need(state, now)
     {
         cards.push(card);
+    }
+    if want(Source::WaitingOnAgents) {
+        cards.extend(waiting_needs(state, labels, now).await?);
     }
 
     if want(Source::Replies) {
@@ -2216,6 +2229,62 @@ async fn blocked_on_you(
     Ok(cards)
 }
 
+/// "Waiting on agents" cards, one per project (from the autonomy snapshot): "N tasks waiting
+/// on agents" with why no agent is offered them, and Wake now. The fingerprint is the count
+/// and the reason, so a hide holds until either changes.
+async fn waiting_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let snap = state.autonomy.current_snapshot().await?;
+    let mut cards = Vec::new();
+    for w in &snap.waiting {
+        cards.push(NeedCard {
+            need: Need::WaitingOnAgents,
+            class: Need::WaitingOnAgents.class(),
+            aspect: "blocked",
+            title: format!(
+                "{} task{} waiting on agents",
+                w.count,
+                if w.count == 1 { "" } else { "s" }
+            ),
+            href: format!("/ui/projects/{}#autonomy", w.project),
+            project: Some(labels.project(w.project)),
+            agent: None,
+            task_title: None,
+            preview: Some(format!(
+                "{}. Autonomy offers them again once that clears; Wake now offers them to a \
+                 free agent at once, past the usage and build caps.",
+                w.reason
+            )),
+            plan_html: None,
+            waited: waited(now, w.since),
+            since: w.since.format(&Rfc3339).unwrap_or_default(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "normal",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: None,
+            autonomy_project: Some(w.project.to_string()),
+            stall: None,
+            handoff_id: None,
+            key: format!("waiting-on-agents:{}", w.project),
+            fingerprint: fingerprint(&[&w.count.to_string(), &w.reason]),
+            about: None,
+            also_unblocks: Vec::new(),
+            subject: None,
+            priority: None,
+        });
+    }
+    Ok(cards)
+}
+
 /// "No progress" cards for planning and claimed tasks autonomy nudged
 /// `work.autonomy_max_nudges` times without progress (nothing is blocked: autonomy keeps
 /// nudging them). Same actions as the blocked kind: reply, release, turn off.
@@ -2529,7 +2598,7 @@ mod tests {
         }
     }
 
-    const DECISIONS: [Need; 10] = [
+    const DECISIONS: [Need; 11] = [
         Need::ApprovePlan,
         Need::WorkRequest,
         Need::BlockedOnYou,
@@ -2540,6 +2609,7 @@ mod tests {
         Need::ReviewCap,
         Need::ReviewRound,
         Need::GithubApp,
+        Need::WaitingOnAgents,
     ];
     const PROBLEMS: [Need; 7] = [
         Need::CiFailing,

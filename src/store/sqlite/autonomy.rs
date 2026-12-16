@@ -16,6 +16,15 @@ fn json_list<T: ToString>(items: impl Iterator<Item = T>) -> String {
     serde_json::Value::from(items.map(|i| i.to_string()).collect::<Vec<_>>()).to_string()
 }
 
+/// How many tasks wait on `tasks` (unclosed tasks with a `blocked-by` link to it, plus an
+/// unclosed parent), as `autonomy_unblocks` counts: the open-task reads order by it first,
+/// so their limit keeps the pick order's unblockers (`service::autonomy::pick`).
+macro_rules! waited_on {
+    () => {
+        "((SELECT COUNT(DISTINCT wl.task_id) FROM task_links wl JOIN tasks wt ON wt.scope_id = ?1 AND wt.id = wl.task_id WHERE wl.scope_id = ?1 AND wl.kind = 'blocked-by' AND wl.target_id = tasks.id AND wt.status NOT IN ('done', 'cancelled')) + CASE WHEN EXISTS (SELECT 1 FROM tasks wp WHERE wp.scope_id = ?1 AND wp.id = tasks.parent_id AND wp.status NOT IN ('done', 'cancelled')) THEN 1 ELSE 0 END)"
+    };
+}
+
 impl SqliteStore {
     pub(super) async fn autonomy_marks(
         &self,
@@ -115,6 +124,8 @@ impl SqliteStore {
             blockers_clear!(),
             "
                ORDER BY ",
+            waited_on!(),
+            " DESC, ",
             priority_rank!(),
             " DESC, created_at, id
                LIMIT ?4"
@@ -280,6 +291,8 @@ impl SqliteStore {
              SELECT * FROM (SELECT homes.asked_id, ",
             task_cols!(),
             ", ROW_NUMBER() OVER (PARTITION BY homes.asked_id ORDER BY ",
+            waited_on!(),
+            " DESC, ",
             priority_rank!(),
             " DESC, created_at, id) AS pos
                FROM homes JOIN tasks ON tasks.scope_id = ?1 AND tasks.project_id = homes.home_id
@@ -307,6 +320,39 @@ impl SqliteStore {
         .await?;
         rows.iter()
             .map(|row| Ok((uuid_of(row.try_get("asked_id")?)?, task_from(row)?)))
+            .collect()
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn autonomy_unblocks(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, u32)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "WITH asked(id) AS (SELECT DISTINCT value FROM json_each(?2)),
+                  waits(id, waiter) AS (
+                    SELECT bl.target_id, bl.task_id FROM task_links bl
+                      JOIN tasks w ON w.scope_id = ?1 AND w.id = bl.task_id
+                     WHERE bl.scope_id = ?1 AND bl.kind = 'blocked-by'
+                       AND bl.target_id IN (SELECT id FROM asked)
+                       AND w.status NOT IN ('done', 'cancelled')
+                    UNION
+                    SELECT c.id, c.parent_id FROM tasks c
+                      JOIN tasks p ON p.scope_id = ?1 AND p.id = c.parent_id
+                     WHERE c.scope_id = ?1 AND c.id IN (SELECT id FROM asked)
+                       AND p.status NOT IN ('done', 'cancelled'))
+             SELECT id, COUNT(DISTINCT waiter) FROM waits GROUP BY id",
+        )
+        .bind(self.db.scope())
+        .bind(json_list(tasks.iter()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(t, n)| Ok((uuid_of(&t)?, u32::try_from(n).unwrap_or(u32::MAX))))
             .collect()
     }
 }

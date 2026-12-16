@@ -13,7 +13,45 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, is_subtask, task_from, task_lock, task_locked, transition_in};
 
+/// How many tasks wait on `tasks` (unclosed tasks with a `blocked-by` link to it, plus an
+/// unclosed parent), as `autonomy_unblocks` counts: the open-task reads order by it first,
+/// so their limit keeps the pick order's unblockers (`service::autonomy::pick`).
+macro_rules! waited_on {
+    () => {
+        "((SELECT COUNT(DISTINCT wl.task_id) FROM task_links wl JOIN tasks wt ON wt.id = wl.task_id WHERE wl.kind = 'blocked-by' AND wl.target_id = tasks.id AND wt.status NOT IN ('done', 'cancelled')) + CASE WHEN EXISTS (SELECT 1 FROM tasks wp WHERE wp.id = tasks.parent_id AND wp.status NOT IN ('done', 'cancelled')) THEN 1 ELSE 0 END)"
+    };
+}
+
 impl PostgresStore {
+    pub(super) async fn autonomy_unblocks(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, u32)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "WITH waits(id, waiter) AS (
+                    SELECT bl.target_id, bl.task_id FROM task_links bl
+                      JOIN tasks w ON w.id = bl.task_id
+                     WHERE bl.kind = 'blocked-by' AND bl.target_id = ANY($1)
+                       AND w.status NOT IN ('done', 'cancelled')
+                    UNION
+                    SELECT c.id, c.parent_id FROM tasks c
+                      JOIN tasks p ON p.id = c.parent_id
+                     WHERE c.id = ANY($1) AND p.status NOT IN ('done', 'cancelled'))
+             SELECT id, COUNT(DISTINCT waiter) FROM waits GROUP BY id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, n)| (t.into(), u32::try_from(n).unwrap_or(u32::MAX)))
+            .collect())
+    }
+
     pub(super) async fn autonomy_marks(
         &self,
         task: TaskId,
@@ -112,6 +150,8 @@ impl PostgresStore {
             blockers_clear!(),
             "
                ORDER BY ",
+            waited_on!(),
+            " DESC, ",
             priority_rank!(),
             " DESC, created_at, id
                LIMIT $3"
@@ -249,6 +289,8 @@ impl PostgresStore {
              SELECT * FROM (SELECT homes.asked_id, ",
             task_cols!(),
             ", ROW_NUMBER() OVER (PARTITION BY homes.asked_id ORDER BY ",
+            waited_on!(),
+            " DESC, ",
             priority_rank!(),
             " DESC, created_at, id) AS pos
                FROM homes JOIN tasks ON tasks.project_id = homes.home_id

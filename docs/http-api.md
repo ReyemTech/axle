@@ -315,7 +315,7 @@ What [autonomy](concepts.md#autonomy) does in every project, or in `?project=<ke
   "api_budget": {"spent_micros": 4100000, "limit_micros": 20000000, "unpriced": 0},
   "api_budget_all": null,
   "nudging": [{"task": "…", "short_id": "axl-1a2b3c4d", "nudge": 2, "of": 3, "next_at": "…"}],
-  "not_offered": [{"task": "…", "short_id": "axl-…", "why": "Routed 3 times today and given back each time; …"}]
+  "not_offered": [{"task": "…", "short_id": "axl-…", "why": "Offered 2 times, not claimed yet; offered again at 10:35"}]
 }]}
 ```
 

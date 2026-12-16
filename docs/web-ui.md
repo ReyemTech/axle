@@ -655,6 +655,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
 | Stalled | **Re-dispatch** for a subagent, else **Open the task** |
 | Handoff loaded | **View handoff** |
+| Waiting on agents | **Wake now** |
 | Anything else | **Open the task** |
 
 Every row also has **Snooze** and, except a Reply, **Dismiss** (see
@@ -725,6 +726,14 @@ A card is one of:
   (a reply sends the agent on, and autonomy starts counting again), **Release task**, and
   **Turn autonomy off** for the project. A parent's card goes away on its own when its last
   subtask is done or cancelled: autonomy's block lifts and the parent moves on.
+- **Waiting on agents**: one per project whose autonomy picks up, "N tasks waiting on
+  agents", when open tasks wait to be offered and something keeps every agent of the project
+  from them, with the reason: "Usage cap until 14:00", "No live session", "Build cap: 2
+  sessions busy on `mbp` (limit 2)", "Quiet hours until 08:00". Autonomy offers them again by
+  itself once that clears. **Wake now** offers them at once, in the pick order, to free
+  eligible agents as your own Start now, past the usage and build caps (paused wake-ups and
+  quiet hours still hold it). **Open autonomy** goes to the project's Autonomy section. See
+  [Autonomy](concepts.md#autonomy).
 - **Review**: a task in `review`, with a link to review the work. A review of a task you
   created shows at once; one an agent created is its agent's to finish first, so it waits the
   grace period, counted from when the task entered review (see
@@ -826,8 +835,8 @@ priority`).
 Each card kind is one of two classes:
 
 - **Decisions** show at once and are never held back: Approve plan, Work request, Blocked on
-  you, No progress, Reply, Handoff ready, Handoff loaded, Review cap reached, and a Review of
-  a task you created.
+  you, No progress, Waiting on agents, Reply, Handoff ready, Handoff loaded, Review cap
+  reached, and a Review of a task you created.
 - **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
   failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, Stalled, and a
   Review of a task an agent created. A problem shows only once it has lasted its project's
@@ -1306,8 +1315,8 @@ and button, so every act still takes a second, deliberate click.
   - "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is
     live;
   - **Holding**: every hold in words; **Nudging**: the tasks autonomy is resuming, "nudge 2
-    of 3" and when the next step is due; **Not offered**: tasks pick up stopped offering,
-    and why;
+    of 3" and when the next step is due; **Offered, not claimed yet**: open tasks pick up
+    offered that nobody claimed, with when they are offered again;
   - **Recent autonomous wakes**: the last five, with what started each one (resume, pick up,
     chain) and why;
   - **Turn autonomy off…**: the kill switch. It sets the project's `work.autonomy` to `off`

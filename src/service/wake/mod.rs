@@ -519,7 +519,7 @@ impl WakeService {
             .store
             .wake_candidates(now - self.presence_stale, idle_before, now)
             .await?;
-        let candidates: Vec<_> = candidates
+        let mut candidates: Vec<_> = candidates
             .into_iter()
             .filter(|(agent, session)| {
                 requester != Some(agent.id)
@@ -531,6 +531,9 @@ impl WakeService {
                     && eligible(task, &extra, &new_task::claimant(agent, session))
             })
             .collect();
+        if let Some(allow) = &opts.allow {
+            candidates.sort_by_key(|(_, s)| allow.iter().position(|a| *a == s.id));
+        }
         let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, Some(task.id), now).await?;
         for (agent, session) in candidates {
@@ -563,7 +566,11 @@ impl WakeService {
             if let Some(tag) = opts.autonomy {
                 payload["autonomy"] = json!(tag);
             }
-            self.note(task.id, TaskEventKind::Routed, None, Some(payload), now)
+            if let Some(reason) = &opts.reason {
+                payload["reason"] = json!(reason);
+            }
+            let note = opts.reason.as_ref().map(|r| format!("Picked: {r}"));
+            self.note(task.id, TaskEventKind::Routed, note, Some(payload), now)
                 .await?;
             match &opts.text {
                 Some(text) if self.events.is_some() => {
@@ -2998,12 +3005,16 @@ pub struct RouteOpts {
     pub allow_unsanctioned: bool,
     /// Leave no trace when nothing is routed: no `queued` event and no `skipped` rows.
     pub quiet: bool,
-    /// Only these sessions may be routed to (`None`: any candidate).
+    /// Only these sessions may be routed to, the first listed first (`None`: any
+    /// candidate, least recently woken first).
     pub allow: Option<Vec<SessionId>>,
     /// The prompt to send instead of the trigger's standard wake text.
     pub text: Option<String>,
     /// Added to the `routed` event's payload as `"autonomy": <tag>`.
     pub autonomy: Option<&'static str>,
+    /// Why this task was picked (autonomy's pick order): the `routed` event's note, and
+    /// `"reason"` in its payload.
+    pub reason: Option<String>,
     /// Never these sessions (the one that created or last released the task).
     pub exclude_sessions: Vec<SessionId>,
 }

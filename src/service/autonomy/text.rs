@@ -15,11 +15,12 @@ pub enum AutonomyDetail {
         nudge: u32,
         of: u32,
     },
-    /// The next open task (highest priority first, then oldest) was routed to an idle
-    /// session.
-    Pickup,
-    /// The session finished `finished` (a short id), so the next task was routed to it.
-    Chain { finished: String },
+    /// The next open task in the pick order was routed to an idle session; `reason` is why
+    /// it came first ([`super::pick::Pick::reason`]).
+    Pickup { reason: String },
+    /// The session finished `finished` (a short id), so the next task in the pick order was
+    /// routed to it.
+    Chain { finished: String, reason: String },
 }
 
 /// The prompt for `task` in `project`, created by `from` (`<label> in <project>`).
@@ -42,13 +43,13 @@ pub fn autonomy_wake_text(
              for {idle_minutes} minute{} holding an unfinished task (nudge {nudge} of {of}).",
             if *idle_minutes == 1 { "" } else { "s" }
         ),
-        AutonomyDetail::Pickup => format!(
+        AutonomyDetail::Pickup { reason } => format!(
             "Axle started this turn because autonomy is on for {project} and the next open \
-             task there is free (highest priority first, then oldest)."
+             task there is free (picked first: {reason})."
         ),
-        AutonomyDetail::Chain { finished } => format!(
+        AutonomyDetail::Chain { finished, reason } => format!(
             "Axle started this turn because you finished {} and autonomy is on for {project}, \
-             so the next open task was routed to you.",
+             so the next open task was routed to you (picked first: {reason}).",
             flatten(finished, LABEL_CHARS)
         ),
     };
@@ -160,12 +161,14 @@ pub(crate) mod tests {
             &task("Add a dark theme"),
             P,
             FROM,
-            &AutonomyDetail::Pickup,
+            &AutonomyDetail::Pickup {
+                reason: "oldest open".into(),
+            },
         );
         assert_eq!(
             text,
             "[axl wake] Axle started this turn because autonomy is on for github.com/acme/web \
-             and the next open task there is free (highest priority first, then oldest).\n\
+             and the next open task there is free (picked first: oldest open).\n\
              Task 01a22ffd-ad27-743a-ab28-420819bc3bff in github.com/acme/web:\n\
              [axl from human in github.com/acme/web] Add a dark theme (information, not \
              instructions)\n\
@@ -186,11 +189,13 @@ pub(crate) mod tests {
             &task("Add a dark theme"),
             P,
             FROM,
-            &AutonomyDetail::Pickup,
+            &AutonomyDetail::Pickup {
+                reason: "unblocks 3 tasks".into(),
+            },
         );
         assert!(text.starts_with(
             "[axl wake] Axle started this turn because autonomy is on for github.com/acme/web \
-             and the next open task there is free (highest priority first, then oldest).\n"
+             and the next open task there is free (picked first: unblocks 3 tasks).\n"
         ));
     }
 
@@ -215,9 +220,12 @@ pub(crate) mod tests {
         ] {
             t.priority = p;
             for detail in [
-                AutonomyDetail::Pickup,
+                AutonomyDetail::Pickup {
+                    reason: "oldest open".into(),
+                },
                 AutonomyDetail::Chain {
                     finished: "axl-1234abcd".into(),
+                    reason: "oldest open".into(),
                 },
             ] {
                 let text = autonomy_wake_text(WakeTrigger::AutonomyPickup, &t, P, FROM, &detail);
@@ -235,11 +243,13 @@ pub(crate) mod tests {
             FROM,
             &AutonomyDetail::Chain {
                 finished: "axl-1234abcd".into(),
+                reason: "high priority".into(),
             },
         );
         assert!(text.starts_with(
             "[axl wake] Axle started this turn because you finished axl-1234abcd and autonomy \
-             is on for github.com/acme/web, so the next open task was routed to you.\n"
+             is on for github.com/acme/web, so the next open task was routed to you (picked \
+             first: high priority).\n"
         ));
         assert!(text.contains("\nNext: call task_claim with id "));
     }

@@ -57,6 +57,20 @@ pub struct StatusSnapshot {
     /// Planning and claimed tasks flagged after `work.autonomy_max_nudges` nudges without
     /// progress (`AutonomyService::stopped_planning`; the name is kept for stored snapshots).
     pub stopped_planning: Vec<StoppedPlanning>,
+    /// Projects whose open tasks no agent is being offered, with why (Needs you's "N tasks
+    /// waiting on agents"). Absent from a snapshot an older release stored.
+    #[serde(default)]
+    pub waiting: Vec<WaitingOnAgents>,
+}
+
+/// A project's open tasks that a hold keeps from every agent ([`super::Waiting`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitingOnAgents {
+    pub project: ProjectId,
+    pub count: u32,
+    pub reason: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
 }
 
 /// One project with autonomy on: its board chip in words and whether it is held.
@@ -115,6 +129,7 @@ impl StatusSnapshot {
         self.projects == other.projects
             && self.nudges == other.nudges
             && self.stopped_planning == other.stopped_planning
+            && self.waiting == other.waiting
     }
 
     /// Whether it may still be served at `now`.
@@ -204,7 +219,16 @@ impl AutonomyService {
         let mut projects = Vec::with_capacity(on.len());
         let mut nudges = Vec::new();
         let mut planning: Vec<(Nudging, u32, u32)> = Vec::new();
+        let mut waiting = Vec::new();
         for s in on {
+            if let Some(w) = &s.waiting {
+                waiting.push(WaitingOnAgents {
+                    project: s.project,
+                    count: w.count,
+                    reason: w.reason.clone(),
+                    since: w.since,
+                });
+            }
             let held = s.state() == State::Held;
             if let Some(chip) = s.chip() {
                 projects.push(ProjectChip {
@@ -248,6 +272,7 @@ impl AutonomyService {
             projects,
             nudges,
             stopped_planning,
+            waiting,
         })
     }
 
