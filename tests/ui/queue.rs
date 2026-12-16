@@ -192,6 +192,15 @@ async fn rank_post_reorders_and_rerenders_the_group() {
         )]
     );
     assert!(frag.body.contains("hx-swap-oob"), "{}", frag.body);
+    // The answer holds what the forms target (`#queue-normal`), not the refresh region.
+    let page = app.get("/ui/board/queue", Some(&cookie)).await;
+    let targets = page.attrs("form[hx-post]", "hx-target");
+    assert!(
+        targets.contains(&"#queue-normal".to_string()),
+        "{targets:?}"
+    );
+    assert_eq!(frag.attrs("section#queue-normal", "id"), ["queue-normal"]);
+    assert!(!frag.body.contains("queue-groups"), "{}", frag.body);
     let mut heard = false;
     while let Ok(e) = events.try_recv() {
         heard |= e == axle::events::Event::QueueRanked { ranked: new.id };
@@ -419,6 +428,15 @@ async fn the_queue_refreshes_live_like_the_board() {
     );
     assert_eq!(page.attrs("#queue-groups", "hx-select"), ["#queue-groups"]);
     assert_eq!(page.attrs("#queue-groups", "hx-swap"), ["outerHTML"]);
+    // Its select and swap stay off the rank forms and task links inside it: each form names
+    // its own target, the group the rank POST answers with.
+    assert_eq!(page.attrs("#queue-groups", "hx-disinherit"), ["*"]);
+    for form in page.html().select(&sel("#queue-groups form[hx-post]")) {
+        let target = form.value().attr("hx-target").expect("own target");
+        assert!(target.starts_with("#queue-"), "{target}");
+        assert_eq!(form.value().attr("hx-swap"), Some("outerHTML"));
+        assert_eq!(form.value().attr("hx-select"), None);
+    }
     // Every group sits inside it; the status region stays outside, so it keeps announcing.
     let doc = page.html();
     assert_eq!(doc.select(&sel("#queue-groups .queue-group")).count(), 2);

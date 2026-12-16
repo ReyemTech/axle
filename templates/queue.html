@@ -14,9 +14,10 @@
 </div>
 <div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
 {#- Live like the board's columns: a task change re-reads this region (static/queue.js holds
-    it back while a drag is in progress). -#}
+    it back while a drag is in progress). hx-disinherit keeps its select and swap off the rank
+    forms and the boosted task links inside it. -#}
 <div id="queue-groups" hx-get="/ui/board/queue?project={{ project }}" hx-select="#queue-groups"
-     hx-trigger="sse:board delay:300ms, every 60s" hx-swap="outerHTML">
+     hx-trigger="sse:board delay:300ms, every 60s" hx-swap="outerHTML" hx-disinherit="*">
 {% if groups.is_empty() %}{% call ui::empty("No open tasks.", board_href, "Back to the board") %}{% endcall %}{% endif %}
 {% for group in groups %}{% include "_queue_group.html" %}{% endfor %}
 </div>
