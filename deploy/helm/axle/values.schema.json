@@ -252,6 +252,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "webhookUrl": { "type": "string" },
         "tokenSecret": {
           "type": "object",
           "additionalProperties": false,

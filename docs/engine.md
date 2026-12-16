@@ -107,7 +107,8 @@ is the safety net. While webhooks are healthy (a verified delivery in the last 2
 no bad signature or unreadable body since), the engine reconciles every
 `AXL_ENGINE_RECONCILE_SECS` (default 600). Otherwise it reconciles every
 `AXL_GITHUB_POLL_SECS` (default 90). Point the App's webhook (or a repository webhook) at
-`<AXL_PUBLIC_URL>/v1/forge/github/webhook`; the events to subscribe to are in
+`<AXL_PUBLIC_URL>/v1/forge/github/webhook` (or `AXL_GITHUB_WEBHOOK_URL`, when GitHub reaches
+the server at another public address); the events to subscribe to are in
 [Webhooks](delivery.md#webhooks).
 
 **Settings in the environment** (full rows in [Configuration](configuration.md#server-axl-serve)):

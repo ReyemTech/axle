@@ -424,7 +424,7 @@ pub async fn app_create(
             Level::Warning,
             format!(
                 "GitHub cannot reach {webhook_url}, so the App's webhook starts inactive; set \
-                 AXL_PUBLIC_URL on the server or pass --webhook-url, then turn it on in the App's settings"
+                 AXL_GITHUB_WEBHOOK_URL or AXL_PUBLIC_URL on the server or pass --webhook-url, then turn it on in the App's settings"
             ),
         );
     }
@@ -441,11 +441,19 @@ pub async fn app_create(
         .name
         .clone()
         .unwrap_or_else(|| format!("Axle {}", args.org.as_deref().unwrap_or("bot")));
+    // The UI's address, never an AXL_GITHUB_WEBHOOK_URL host: it may serve only the webhook
+    // path, and the App's setup and OAuth callbacks hang off this URL. An older server sends
+    // no public_url; its webhook_url is AXL_PUBLIC_URL plus the path.
     let home_url = info
-        .webhook_url
-        .as_deref()
-        .and_then(|w| w.strip_suffix(WEBHOOK_PATH))
-        .map(str::to_string)
+        .public_url
+        .clone()
+        .or_else(|| {
+            info.webhook_url
+                .as_deref()
+                .filter(|_| !info.webhook_url_override)
+                .and_then(|w| w.strip_suffix(WEBHOOK_PATH))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| client.base().to_string());
     let web_url = info.web_url.clone();
     let org = args.org.clone();

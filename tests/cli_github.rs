@@ -52,6 +52,15 @@ struct Server {
 }
 
 async fn server_with(env_read: bool, key: bool) -> Server {
+    server_with_env(env_read, key, &[]).await
+}
+
+/// [`server_with`], plus `extra` environment variables.
+async fn server_with_env(
+    env_read: bool,
+    key: bool,
+    extra: &'static [(&'static str, &'static str)],
+) -> Server {
     let (store, file) = common::sqlite_store().await;
     let stub = GithubStub::start().await;
     let url = stub.url.clone();
@@ -61,7 +70,10 @@ async fn server_with(env_read: bool, key: bool) -> Server {
         "AXL_GITHUB_API_URL" => Some(url.clone()),
         "AXL_GITHUB_TOKEN" if env_read => Some("ghp_envread".into()),
         "AXL_SECRET_KEY" if key => Some(STANDARD.encode([7u8; 32])),
-        _ => None,
+        _ => extra
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.to_string()),
     })
     .unwrap();
     let now = time::OffsetDateTime::now_utc();
@@ -1037,7 +1049,15 @@ fn installations_json(perms: &[(&str, &str)], events: &[&str]) -> serde_json::Va
 
 /// A server with a stored App (webhook secret `whsec_stored`) and installation 77 bound.
 async fn server_with_app(installation: serde_json::Value) -> Server {
-    let s = server_with(false, true).await;
+    server_with_app_env(installation, &[]).await
+}
+
+/// [`server_with_app`], plus `extra` environment variables.
+async fn server_with_app_env(
+    installation: serde_json::Value,
+    extra: &'static [(&'static str, &'static str)],
+) -> Server {
+    let s = server_with_env(false, true, extra).await;
     s.stub.on(
         "GET",
         "/app",
@@ -1114,6 +1134,50 @@ async fn app_sync_in_sync_changes_nothing() {
     // The server's drift is clear, so no card and the Health tab says in sync.
     assert!(s.state.app_drift.drift().is_none());
     assert_eq!(s.state.app_drift.summary().map(|(_, n)| n), Some(0));
+}
+
+/// A private UI (`AXL_PUBLIC_URL`) behind a public hooks host (`AXL_GITHUB_WEBHOOK_URL`):
+/// sync without `--webhook-url` keeps the hooks host, and the status names it.
+#[tokio::test]
+async fn app_sync_defaults_to_the_webhook_url_override() {
+    const PUBLIC_HOOK: &str = "https://hooks.example.com/v1/forge/github/webhook";
+    let s = server_with_app_env(
+        installations_json(&full_perms(), &full_events()),
+        &[
+            ("AXL_PUBLIC_URL", "https://axle.internal.example"),
+            ("AXL_GITHUB_WEBHOOK_URL", PUBLIC_HOOK),
+        ],
+    )
+    .await;
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(PUBLIC_HOOK, true))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let args = axle::cli::github::AppSyncArgs {
+        webhook_url: None,
+        ..sync_args()
+    };
+    let got = axle::cli::github::app_sync(&mut env(&home, &s, &mut out, &hooks), args)
+        .await
+        .unwrap();
+    assert!(got.in_sync(), "{:?}", got.report);
+    assert_eq!(got.report.webhook_url.as_deref(), Some(PUBLIC_HOOK));
+    assert!(
+        !methods(&s.stub).iter().any(|m| m.starts_with("PATCH")),
+        "{:?}",
+        methods(&s.stub)
+    );
+    let info = axle::service::forge_status::info(None, &s.state.config, true).await;
+    assert_eq!(info.webhook_url.as_deref(), Some(PUBLIC_HOOK));
+    // A new App's homepage stays the UI, not the hooks host.
+    assert_eq!(
+        info.public_url.as_deref(),
+        Some("https://axle.internal.example")
+    );
+    assert!(info.webhook_url_override);
 }
 
 #[tokio::test]

@@ -26,7 +26,8 @@ pub struct AppSyncArgs {
     pub no_browser: bool,
     /// Change nothing, open nothing; report the drift.
     pub check: bool,
-    /// The webhook URL to keep (default the server's `AXL_PUBLIC_URL` + webhook path).
+    /// The webhook URL to keep (default the server's `AXL_GITHUB_WEBHOOK_URL`, else
+    /// `AXL_PUBLIC_URL` + webhook path).
     pub webhook_url: Option<String>,
 }
 
@@ -146,8 +147,8 @@ pub(super) async fn sync_with(
         f.say(
             env.out,
             Level::Info,
-            "The webhook URL was not checked: the server has no AXL_PUBLIC_URL; pass \
-             --webhook-url to set it",
+            "The webhook URL was not checked: the server has no AXL_GITHUB_WEBHOOK_URL or \
+             AXL_PUBLIC_URL; pass --webhook-url to set it",
         );
     }
     if report.in_sync() {

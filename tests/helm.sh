@@ -272,6 +272,14 @@ expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.
   gh/merge "GitHub merge token secret key"
 expect "$(env_of --set github.tokenSecret.name=gh --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=merge | yq '.[] | select(.name == "AXL_GITHUB_TOKEN") | .valueFrom.secretKeyRef.key')" \
   token "the read token keeps its own key"
+# github.webhookUrl: AXL_GITHUB_WEBHOOK_URL only when set
+expect "$(has_env AXL_GITHUB_WEBHOOK_URL)" 0 "no AXL_GITHUB_WEBHOOK_URL by default"
+expect "$(env_val AXL_GITHUB_WEBHOOK_URL --set github.webhookUrl=https://hooks.test/v1/forge/github/webhook)" \
+  https://hooks.test/v1/forge/github/webhook "github.webhookUrl renders AXL_GITHUB_WEBHOOK_URL"
+expect "$(has_env AXL_GITHUB_WEBHOOK_URL --set github.webhookUrl=https://hooks.test/x \
+  --set 'extraEnv[0].name=AXL_GITHUB_WEBHOOK_URL' --set 'extraEnv[0].value=https://y.test/x')" 1 \
+  "extraEnv AXL_GITHUB_WEBHOOK_URL: exactly one entry"
+rejects "an unknown github value" --set github.webhookUri=x
 rejects "an empty merge token key" --set github.mergeTokenSecret.name=gh --set github.mergeTokenSecret.key=
 rejects "an unknown merge token key" --set github.mergeTokenSecret.value=x
 

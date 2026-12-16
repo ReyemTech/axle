@@ -95,8 +95,15 @@ pub struct GithubInfo {
     pub api_url: String,
     /// The browser address of that GitHub (`https://github.com`).
     pub web_url: String,
-    /// `AXL_PUBLIC_URL` + [`WEBHOOK_PATH`], when the public URL is set.
+    /// `AXL_GITHUB_WEBHOOK_URL`, else `AXL_PUBLIC_URL` + [`WEBHOOK_PATH`], when either is set.
     pub webhook_url: Option<String>,
+    /// `AXL_PUBLIC_URL`, the UI's address (a new App's homepage); absent from older servers.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Whether `webhook_url` is `AXL_GITHUB_WEBHOOK_URL` (so not on the UI's host); false from
+    /// older servers, whose `webhook_url` is always `AXL_PUBLIC_URL`-derived.
+    #[serde(default)]
+    pub webhook_url_override: bool,
     /// Whether `AXL_SECRET_KEY` is set (storing needs it).
     pub secret_key: bool,
     /// Whether the GitHub source started on (else a first stored credential needs a restart).
@@ -231,10 +238,9 @@ pub async fn info(
         host: crate::delivery::engine::github::github_host(&api_url),
         web_url: web_url(&api_url),
         api_url,
-        webhook_url: config
-            .public_url
-            .as_deref()
-            .map(|u| format!("{}{WEBHOOK_PATH}", u.trim_end_matches('/'))),
+        webhook_url: crate::service::github_app_sync::server_webhook_url(config),
+        public_url: config.public_url.clone(),
+        webhook_url_override: config.github_webhook_url.is_some(),
         secret_key: config.secret_key.is_some(),
         source_on,
         app: None,
