@@ -486,25 +486,36 @@ store_matrix!(
             )
             .await
             .unwrap();
-        // An attempt created its subtask and died before recording it on the round.
+        let child = |body: &str| NewTask {
+            project_id: task.project_id,
+            parent_id: Some(task.id),
+            title: "Restack PR #9".into(),
+            body: body.into(),
+            ..NewTask::default()
+        };
+        // An attempt created its subtask (tagged with its round) and died before recording it.
         let orphan = f
             .tasks
             .create(
                 Caller::Human,
-                NewTask {
-                    project_id: task.project_id,
-                    parent_id: Some(task.id),
-                    title: "Restack PR #9".into(),
-                    body: "b".into(),
-                    ..NewTask::default()
-                },
+                child(
+                    "b\n\nAxle follow-up round: github.com/acme/web#9 pr_followup:restack round:1",
+                ),
             )
+            .await
+            .unwrap();
+        // Someone's own task with the same title is not the round's.
+        let theirs = f
+            .tasks
+            .create(Caller::Human, child("my own restack"))
             .await
             .unwrap();
         // Restacked: the round closes, and the unrecorded subtask with it.
         f.project(&snap(HEAD2)).await;
         let t = f.store.get_task(orphan.id).await.unwrap().unwrap();
         assert_eq!(t.status, TaskStatus::Done);
+        let t = f.store.get_task(theirs.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Open);
     }
 );
 
@@ -518,4 +529,10 @@ store_matrix!(worktree_paths_name_the_pr, |store| async move {
     let sub = f.followups().await.remove(0);
     let dir = format!(".worktrees/{}-pr9-ci-1", axle::domain::short_id(f.task));
     assert!(sub.body.contains(&dir), "{}", sub.body);
+    assert!(
+        sub.body
+            .ends_with("Axle follow-up round: github.com/acme/web#9 pr_followup:ci round:1"),
+        "{}",
+        sub.body
+    );
 });

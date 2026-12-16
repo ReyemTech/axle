@@ -21,7 +21,7 @@ use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::{findings_note, main_red};
 use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot};
 use crate::delivery::engine::restack::shell_word;
-use crate::domain::{Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
+use crate::domain::{PrState, Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
 use crate::mcp::defuse;
 use crate::service::tasks::{Caller, DoneScope, NewTask, TaskService};
 use crate::store::{EngineMark, EngineMarkWrite, PrKey, cap_chars, handoff_ready};
@@ -229,6 +229,7 @@ fn body(
     pr: &TaskPr,
     branch: &str,
     facts: &str,
+    tag: &str,
 ) -> String {
     let number = pr.number.unwrap_or_default();
     let word = shell_word(branch);
@@ -251,7 +252,7 @@ fn body(
          `--force-with-lease={word}:<the head you started from>`.\n\
          - Reply on each review thread you fix with the commit, then resolve it.\n\
          - Then `task_complete` this task. Axle also completes it once the PR is clean \
-         again for this, and the task's owner keeps the task and its PR.",
+         again for this, and the task's owner keeps the task and its PR.\n\n{tag}",
         url = pr.url,
         ask = kind.ask(),
         sid = short_id(task.id),
@@ -260,6 +261,15 @@ fn body(
         } else {
             facts.to_string()
         },
+    )
+}
+
+/// The line a round's subtask body ends with, which finds a subtask created for that round
+/// but never recorded on it (`DeliveryService::unrecorded_subtask`).
+fn round_tag(key: &PrKey, mark: &EngineMark) -> String {
+    format!(
+        "Axle follow-up round: {}/{}#{} {} {}",
+        key.host, key.repo_path, key.number, mark.rule, mark.head_sha
     )
 }
 
@@ -340,10 +350,7 @@ impl DeliveryService {
                     continue;
                 }
                 // A subtask created but never recorded is closed with its round.
-                None => match self
-                    .unrecorded_subtask(task, r.kind, snap.change.number, r.mark)
-                    .await?
-                {
+                None => match self.unrecorded_subtask(task, &key, r.mark).await? {
                     Some(t) => t.id,
                     None => {
                         self.flag_closed(&key, r.mark).await?;
@@ -601,7 +608,7 @@ impl DeliveryService {
             return Ok(None);
         }
         // A subtask an earlier attempt created but could not record: adopted, not doubled.
-        let earlier = self.unrecorded_subtask(task, kind, number, mark).await?;
+        let earlier = self.unrecorded_subtask(task, key, mark).await?;
         let sub = match earlier {
             Some(t) => t,
             None => {
@@ -612,7 +619,15 @@ impl DeliveryService {
                             project_id: task.project_id,
                             parent_id: Some(task.id),
                             title: kind.title(number),
-                            body: body(kind, &mark.head_sha, task, pr, branch, facts),
+                            body: body(
+                                kind,
+                                &mark.head_sha,
+                                task,
+                                pr,
+                                branch,
+                                facts,
+                                &round_tag(key, mark),
+                            ),
                             eligibility: task.eligibility.clone(),
                             requires_plan: Some(false),
                             ..NewTask::default()
@@ -630,20 +645,44 @@ impl DeliveryService {
                 now: self.clock.now(),
             })
             .await?;
+        // The PR may have merged or closed while this was created; its row is then no longer
+        // projected, so close the subtask with its round now.
+        let state = self
+            .store
+            .task_prs(&[task.id])
+            .await?
+            .into_iter()
+            .find(|p| p.url == pr.url)
+            .map(|p| p.state);
+        if let Some(state @ (PrState::Merged | PrState::Closed)) = state {
+            let closed = if state == PrState::Closed {
+                tasks.cancel(Caller::Human, sub.id).await
+            } else {
+                tasks
+                    .mark_done_by_human(
+                        sub.id,
+                        Some(format!("PR #{number} merged")),
+                        DoneScope::Only,
+                    )
+                    .await
+            };
+            if closed.is_ok() {
+                self.flag_closed(key, mark).await?;
+            }
+        }
         Ok(Some(sub))
     }
 
     /// The live subtask an attempt created for round `mark` but never recorded on it: a
-    /// child of `task` (or of the parent put above it) with the round's title, made by Axle
-    /// since the round opened.
+    /// child of `task` (or of the parent put above it) whose body carries the round's tag
+    /// ([`round_tag`]), made by Axle since the round opened.
     async fn unrecorded_subtask(
         &self,
         task: &Task,
-        kind: FollowupKind,
-        number: i64,
+        key: &PrKey,
         mark: &EngineMark,
     ) -> Result<Option<Task>, DeliveryError> {
-        let title = kind.title(number);
+        let tag = round_tag(key, mark);
         let parents: Vec<TaskId> = [Some(task.id), task.parent_id]
             .into_iter()
             .flatten()
@@ -654,7 +693,7 @@ impl DeliveryService {
             .await?
             .into_iter()
             .find(|t| {
-                t.title == title
+                t.body.ends_with(&tag)
                     && matches!(t.created_by, crate::domain::Actor::Human)
                     && t.created_at >= mark.created_at
                     && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
