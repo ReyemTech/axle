@@ -570,22 +570,35 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
         stored.patches.iter().partition(|p| p.received_at < from);
     let later = after.iter().fold(FieldSet::EMPTY, |s, p| s.union(p.fields));
     let mut judged = Vec::new();
+    // Whether patch `q` wrote the same check or review as `p`.
+    let same_item = |p: &AppliedPatch, q: &AppliedPatch| {
+        p.check.as_ref().is_some_and(|c| {
+            q.check
+                .as_ref()
+                .is_some_and(|d| d.name == c.name && d.source == c.source)
+        }) || p
+            .review
+            .as_ref()
+            .is_some_and(|(id, _)| q.review.as_ref().is_some_and(|(d, _)| d == id))
+    };
     for (i, p) in before.iter().enumerate() {
-        // A check a later patch wrote again was superseded (pending, then finished): only the
-        // latest state is judged.
-        let superseded = p.check.as_ref().is_some_and(|c| {
-            before[i + 1..].iter().any(|q| {
-                q.check
-                    .as_ref()
-                    .is_some_and(|d| d.name == c.name && d.source == c.source)
-            })
-        }) || p.review.as_ref().is_some_and(|(id, _)| {
-            before[i + 1..]
-                .iter()
-                .any(|q| q.review.as_ref().is_some_and(|(d, _)| d == id))
-        });
-        for f in p.fields.difference(later).iter() {
-            if superseded && matches!(f, SnapField::Checks | SnapField::Reviews) {
+        // A check or review a later patch wrote again was superseded (pending, then
+        // finished): only the latest state is judged, at the read after that patch.
+        let superseded = before[i + 1..]
+            .iter()
+            .chain(after.iter())
+            .any(|q| same_item(p, q));
+        let itemised = p.check.is_some() || p.review.is_some();
+        for f in p.fields.iter() {
+            let per_item = itemised && matches!(f, SnapField::Checks | SnapField::Reviews);
+            // A field a later patch wrote waits for its read; an item-keyed one only when
+            // that patch wrote the same item.
+            let waits = if per_item {
+                superseded
+            } else {
+                later.contains(f)
+            };
+            if waits {
                 continue;
             }
             let confirmed = match (f, &p.check, &p.review) {
@@ -1636,6 +1649,37 @@ mod tests {
         read.checks.rollup = CheckRollup::Pending;
         assert!(!rebase(&mut read, &stored)[1].confirmed);
         assert!(read.stale.is_empty());
+        // A read between a patch of `ci` and one of `lint` judges `ci` (not `lint`), and
+        // keeps `lint` written on its items.
+        let mut both = stored.clone();
+        both.checks.items.push(check("lint", CheckState::Pending));
+        apply_fact(
+            &mut both,
+            &check_fact("aaa", Some(check("lint", CheckState::Failing))),
+            "check_run",
+            Some("d3"),
+            T + time::Duration::minutes(20),
+        );
+        let mut mid = snapshot("aaa");
+        mid.checks.items = vec![check("ci", CheckState::Passing)];
+        mid.taken_at = T + time::Duration::minutes(25);
+        mid.read_started_at = Some(T + time::Duration::minutes(10));
+        mid.mark_full_read(T + time::Duration::minutes(10));
+        let j = rebase(&mut mid, &both);
+        assert_eq!(
+            j,
+            vec![Judged {
+                field: "checks",
+                event: "check_run".into(),
+                confirmed: true
+            }]
+        );
+        assert!(
+            mid.checks
+                .items
+                .iter()
+                .any(|i| i.name == "lint" && i.state == CheckState::Failing)
+        );
         // A read that started before the patch keeps the checks stale for the next read.
         let mut early = snapshot("aaa");
         early.read_started_at = Some(T + time::Duration::minutes(2));
