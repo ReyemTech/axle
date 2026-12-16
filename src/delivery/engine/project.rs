@@ -501,6 +501,7 @@ impl Projector {
                         &child.pr,
                         &snap.repo.key(child_number),
                         &facts,
+                        new_head,
                     )
                     .await
                 {

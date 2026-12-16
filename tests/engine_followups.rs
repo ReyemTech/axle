@@ -21,6 +21,7 @@ use time::{Duration, OffsetDateTime};
 
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_TIP: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const HEAD2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 struct Fx {
@@ -118,6 +119,16 @@ fn failing(head: &str) -> PrSnapshot {
         state: CheckState::Failing,
         required: false,
         url: None,
+    }];
+    s
+}
+
+/// `head` rebased onto the rewritten parent: its commits hold `PARENT_TIP`.
+fn restacked(head: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.change.commits = vec![axle::delivery::engine::model::Commit {
+        sha: PARENT_TIP.into(),
+        authors: vec![],
     }];
     s
 }
@@ -389,6 +400,7 @@ store_matrix!(restack_waits_for_the_grace, |store| async move {
             &pr,
             &snap(HEAD).key(),
             "Parent PR #8 moved.",
+            PARENT_TIP,
         )
         .await
         .unwrap();
@@ -404,8 +416,11 @@ store_matrix!(restack_waits_for_the_grace, |store| async move {
     assert!(subs[0].body.contains("Parent PR #8 moved."));
     assert!(subs[0].body.contains(".worktrees/"));
 
-    // The owner's push of the restacked head settles it.
+    // A push that does not hold the rewritten parent does not settle it.
     f.project(&snap(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+    // The restacked head does.
+    f.project(&restacked(HEAD2)).await;
     assert_eq!(f.followups().await[0].status, TaskStatus::Done);
 });
 
@@ -483,6 +498,7 @@ store_matrix!(
                 &pr,
                 &snap(HEAD).key(),
                 "Parent PR #8 moved.",
+                PARENT_TIP,
             )
             .await
             .unwrap();
@@ -511,7 +527,7 @@ store_matrix!(
             .await
             .unwrap();
         // Restacked: the round closes, and the unrecorded subtask with it.
-        f.project(&snap(HEAD2)).await;
+        f.project(&restacked(HEAD2)).await;
         let t = f.store.get_task(orphan.id).await.unwrap().unwrap();
         assert_eq!(t.status, TaskStatus::Done);
         let t = f.store.get_task(theirs.id).await.unwrap().unwrap();

@@ -36,6 +36,8 @@ pub const MARK_CLOSED: &str = "closed";
 pub const MARK_HEAD: &str = "head";
 /// The mark member holding a round's facts when its subtask is created later (restack).
 pub const MARK_FACTS: &str = "facts";
+/// The mark member holding the parent tip a restack round rebases onto.
+pub const MARK_ONTO: &str = "onto";
 /// A round mark's head word (`round:<n>`): one per occurrence, so a problem that comes back
 /// on the same head gets a round of its own.
 const ROUND: &str = "round:";
@@ -142,9 +144,11 @@ fn unclean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], task: &Task
     }
 }
 
-/// Whether an open PR `s` is clean again for `kind`; `opened_at` is the head the follow-up was
-/// opened for. A state GitHub has not worked out yet is not clean.
-fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], opened_at: &str) -> bool {
+/// Whether an open PR `s` is clean again for `kind`; `round` is the follow-up's mark (the
+/// head it was opened at, and for a restack the parent tip to rebase onto). A state GitHub
+/// has not worked out yet is not clean.
+fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], round: &EngineMark) -> bool {
+    let opened_at = round.detail[MARK_HEAD].as_str().unwrap_or_default();
     let settled = !matches!(
         s.change.merge_state,
         MergeState::Conflict | MergeState::Unknown
@@ -159,8 +163,18 @@ fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], opened_at: &s
                     .any(|i| !i.re_raised)
         }
         FollowupKind::Conflict => settled,
-        // Pushed since, and not conflicting.
-        FollowupKind::Restack => !s.change.head_sha.eq_ignore_ascii_case(opened_at) && settled,
+        // Pushed since, not conflicting, and the rewritten parent's tip is in the PR's
+        // commits (an unrelated push does not count).
+        FollowupKind::Restack => {
+            !s.change.head_sha.eq_ignore_ascii_case(opened_at)
+                && settled
+                && round.detail[MARK_ONTO].as_str().is_none_or(|onto| {
+                    s.change
+                        .commits
+                        .iter()
+                        .any(|c| c.sha.eq_ignore_ascii_case(onto))
+                })
+        }
     }
 }
 
@@ -332,9 +346,8 @@ impl DeliveryService {
         let mut open = Vec::new();
         let mut pending = Vec::new();
         for r in open_rounds(&marks) {
-            let opened_at = r.mark.detail[MARK_HEAD].as_str().unwrap_or_default();
             let clean_now = match snap.change.state {
-                CrState::Open => clean(r.kind, snap, &marks, opened_at),
+                CrState::Open => clean(r.kind, snap, &marks, r.mark),
                 _ => true,
             };
             let id = match r.task {
@@ -433,7 +446,7 @@ impl DeliveryService {
         }
         for kind in wanted {
             let facts = facts(kind, snap, &marks);
-            if let Some(mark) = self.claim_round(&key, &marks, kind, pr, None).await? {
+            if let Some(mark) = self.claim_round(&key, &marks, kind, pr, None, None).await? {
                 self.create_followup(tasks, task, pr, &key, &mark, kind, &facts)
                     .await?;
             }
@@ -452,6 +465,7 @@ impl DeliveryService {
         pr: &TaskPr,
         key: &PrKey,
         guidance: &str,
+        onto: &str,
     ) -> Result<Option<Task>, DeliveryError> {
         // The PR's stored snapshot says whether its head is in a fork.
         let fork = self
@@ -471,7 +485,14 @@ impl DeliveryService {
             return Ok(None);
         }
         let Some(mark) = self
-            .claim_round(key, &marks, FollowupKind::Restack, pr, Some(guidance))
+            .claim_round(
+                key,
+                &marks,
+                FollowupKind::Restack,
+                pr,
+                Some(guidance),
+                Some(onto),
+            )
             .await?
         else {
             return Ok(None);
@@ -529,6 +550,7 @@ impl DeliveryService {
         kind: FollowupKind,
         pr: &TaskPr,
         facts: Option<&str>,
+        onto: Option<&str>,
     ) -> Result<Option<EngineMark>, DeliveryError> {
         let rule = kind.rule();
         let n = marks
@@ -540,6 +562,7 @@ impl DeliveryService {
         let detail = json!({
             MARK_HEAD: pr.head_sha.as_deref().unwrap_or_default(),
             MARK_FACTS: facts,
+            MARK_ONTO: onto,
         });
         let now = self.clock.now();
         let won = self
