@@ -150,7 +150,8 @@ fn clean(kind: FollowupKind, s: &PrSnapshot, marks: &[EngineMark], opened_at: &s
         MergeState::Conflict | MergeState::Unknown
     );
     match kind {
-        FollowupKind::Ci => matches!(s.checks.rollup, CheckRollup::Passing | CheckRollup::None),
+        // Passing only: a new head GitHub has no checks for yet is not clean.
+        FollowupKind::Ci => s.checks.rollup == CheckRollup::Passing,
         FollowupKind::Review => {
             s.threads.complete
                 && !findings_note::items_with(s, marks)
@@ -262,6 +263,14 @@ fn is_round(m: &EngineMark) -> bool {
     m.head_sha.starts_with(ROUND) && !m.head_sha.contains(CREATE)
 }
 
+/// Whether round `round` has a creation claim younger than `CREATE_STALE` in `marks`.
+fn fresh_claim(marks: &[EngineMark], round: &EngineMark, now: OffsetDateTime) -> bool {
+    let prefix = format!("{}{CREATE}:", round.head_sha);
+    marks.iter().any(|m| {
+        m.rule == round.rule && m.head_sha.starts_with(&prefix) && now - m.created_at < CREATE_STALE
+    })
+}
+
 fn open_rounds(marks: &[EngineMark]) -> Vec<OpenRound<'_>> {
     marks
         .iter()
@@ -306,7 +315,10 @@ impl DeliveryService {
                 _ => true,
             };
             let Some(id) = r.task else {
-                if clean_now {
+                if clean_now && fresh_claim(&marks, r.mark, self.clock.now()) {
+                    // Its subtask is being created: the next pass closes it with its task.
+                    open.push(r.kind);
+                } else if clean_now {
                     self.flag_closed(&key, r.mark).await?;
                 } else {
                     open.push(r.kind);
@@ -348,6 +360,17 @@ impl DeliveryService {
         let (Some(pr), CrState::Open) = (pr, snap.change.state) else {
             return Ok(());
         };
+        // CI only once its note went out at this head: the rule pass decides first whether
+        // the failure is main's ("main is red"), which no fix on the PR clears.
+        let ci_noted = unclean(FollowupKind::Ci, snap, &marks, task)
+            && self
+                .store
+                .engine_action_done(&format!(
+                    "ci_note:{}@{}",
+                    crate::delivery::engine::decide::pr_label(snap),
+                    snap.change.head_sha
+                ))
+                .await?;
         let wanted: Vec<FollowupKind> = [
             FollowupKind::Review,
             FollowupKind::Ci,
@@ -355,6 +378,7 @@ impl DeliveryService {
         ]
         .into_iter()
         .filter(|k| !open.contains(k) && unclean(*k, snap, &marks, task))
+        .filter(|k| *k != FollowupKind::Ci || ci_noted)
         .collect();
         if (wanted.is_empty() && pending.is_empty()) || !self.may_share(task, pr).await? {
             return Ok(());

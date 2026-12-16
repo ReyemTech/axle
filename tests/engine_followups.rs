@@ -122,6 +122,12 @@ fn failing(head: &str) -> PrSnapshot {
     s
 }
 
+fn passing(head: &str) -> PrSnapshot {
+    let mut s = snap(head);
+    s.checks.rollup = CheckRollup::Passing;
+    s
+}
+
 fn thread(id: i64) -> axle::delivery::engine::model::Thread {
     serde_json::from_value(serde_json::json!({
         "resolved": false, "outdated": false, "path": "src/a.rs", "line": 4,
@@ -138,8 +144,42 @@ impl Fx {
         Projector::new(self.delivery.clone(), Arc::new(Codex)).with_tasks(self.tasks.clone())
     }
 
+    /// Projects `s`; a failing head first gets its CI note sent, as the rule pass does when
+    /// the failure is not main's.
     async fn project(&self, s: &PrSnapshot) {
+        if s.checks.rollup == CheckRollup::Failing {
+            self.ci_noted(&s.change.head_sha).await;
+        }
+        self.project_raw(s).await;
+    }
+
+    async fn project_raw(&self, s: &PrSnapshot) {
         self.projector().project(s, None).await.unwrap();
+    }
+
+    async fn ci_noted(&self, head: &str) {
+        let key = snap(head).key();
+        let idem = format!("ci_note:github.com/acme/web#9@{head}");
+        self.store
+            .record_engine_action(&axle::store::EngineActionWrite {
+                key: &key,
+                head_sha: head,
+                rule: "ci_note",
+                task_id: Some(self.task.as_uuid()),
+                decision: axle::store::DecisionKind::Action,
+                action_kind: Some("note_ci_failing"),
+                idempotency_key: Some(&idem),
+                reason: "CI failing",
+                mode: axle::store::ActionMode::Live,
+                outcome: axle::store::ActionOutcome::Done,
+                error_class: None,
+                credential: None,
+                detail: &serde_json::json!({}),
+                source: None,
+                now: self.clock.now(),
+            })
+            .await
+            .unwrap();
     }
 
     /// The owner pushed `head` to the PR's branch, `unpushed` saying what was left.
@@ -290,7 +330,7 @@ store_matrix!(followups_close_when_clean_again, |store| async move {
     assert!(review.body.contains("this is wrong"));
 
     // CI green again: the CI follow-up is done, the review one stays open.
-    let mut s = snap(HEAD);
+    let mut s = passing(HEAD);
     s.threads.items = vec![thread(1)];
     f.project(&s).await;
     for t in f.followups().await {
@@ -325,7 +365,7 @@ store_matrix!(
         f.turn(TurnState::Busy).await;
         f.advance(Duration::minutes(10)).await;
         f.project(&failing(HEAD)).await;
-        f.project(&snap(HEAD)).await;
+        f.project(&passing(HEAD)).await;
         // A re-run fails again on the same head: a second round, the first stays done.
         f.project(&failing(HEAD)).await;
         let subs = f.followups().await;
@@ -387,8 +427,25 @@ store_matrix!(
             "not opened again while CI still fails"
         );
         // Clean, then failing again: a new round.
-        f.project(&snap(HEAD)).await;
+        f.project(&passing(HEAD)).await;
         f.project(&failing(HEAD)).await;
         assert_eq!(f.followups().await.len(), 2);
     }
 );
+
+store_matrix!(ci_followup_waits_for_the_ci_note, |store| async move {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    // Failing, but the rule pass has not noted it (or held it as main's failure).
+    f.project_raw(&failing(HEAD)).await;
+    assert!(f.followups().await.is_empty());
+    f.project(&failing(HEAD)).await;
+    assert_eq!(f.followups().await.len(), 1);
+    // A new head with no checks yet does not settle it.
+    f.push(HEAD2, false).await;
+    f.project(&snap(HEAD2)).await;
+    assert_eq!(f.followups().await[0].status, TaskStatus::Open);
+});
