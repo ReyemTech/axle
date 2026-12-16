@@ -142,6 +142,9 @@
   {% else if n.need.key() == "pr-fixer" %}
     <a class="button-like" href="{{ n.href }}">Open the follow-up</a>
     <span class="hint muted">Any eligible agent of the project may claim it: no live agent has yet. The task's owner keeps the task and its PR.</span>
+  {% else if n.need.key() == "repeated-dequeue" %}
+    {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% else if n.need.key() == "pr-overlap" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the first PR</a>{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the first task</a>
