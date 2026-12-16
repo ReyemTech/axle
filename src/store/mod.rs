@@ -2304,6 +2304,12 @@ pub trait Store: Send + Sync {
         &self,
         since: OffsetDateTime,
     ) -> StoreResult<Vec<EngineDequeueReasonCount>>;
+    /// Linked task PR heads with at least two distinct dequeue events first seen at or after
+    /// `since`, limited to each PR's currently stored head (a newer push resets the count).
+    async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<RepeatedDequeue>>;
     /// The newest row per (PR, rule) of `task`, ordered by forge, host, repo, number and rule.
     async fn latest_engine_actions_for_task(
         &self,

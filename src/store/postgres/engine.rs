@@ -953,6 +953,44 @@ impl PostgresStore {
             .collect())
     }
 
+    pub(super) async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::RepeatedDequeue>> {
+        let rows = sqlx::query(
+            "SELECT e.task_id, e.forge, e.host, e.repo_path, e.number, e.head_sha,
+                    COUNT(DISTINCT e.idempotency_key) AS event_count,
+                    MAX(e.first_seen_at) AS latest_at
+               FROM engine_actions e
+               JOIN task_prs p ON p.task_id = e.task_id AND p.scope_id = e.scope_id
+                    AND p.repo = e.repo_path AND p.number = e.number AND p.head_sha = e.head_sha
+              WHERE e.scope_id = axl_current_scope() AND e.rule = 'dequeue_note'
+                AND e.action_kind = 'note_dequeued' AND e.idempotency_key IS NOT NULL
+                AND e.first_seen_at >= $1
+              GROUP BY e.task_id, e.forge, e.host, e.repo_path, e.number, e.head_sha
+             HAVING COUNT(DISTINCT e.idempotency_key) >= 2",
+        )
+        .bind(since)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::store::RepeatedDequeue {
+                    task_id: row.try_get("task_id")?,
+                    key: PrKey {
+                        forge: row.try_get("forge")?,
+                        host: row.try_get("host")?,
+                        repo_path: row.try_get("repo_path")?,
+                        number: row.try_get("number")?,
+                    },
+                    head_sha: row.try_get("head_sha")?,
+                    count: row.try_get("event_count")?,
+                    latest_at: row.try_get("latest_at")?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn latest_engine_actions_for_task(
         &self,
         task: Uuid,

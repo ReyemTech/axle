@@ -567,6 +567,16 @@ pub struct EngineDequeueReasonCount {
     pub count: i64,
 }
 
+/// A linked PR head removed from its merge queue at least twice in the requested window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeatedDequeue {
+    pub task_id: Uuid,
+    pub key: PrKey,
+    pub head_sha: String,
+    pub count: i64,
+    pub latest_at: OffsetDateTime,
+}
+
 impl EngineActionFilter {
     /// The row cap a backend applies.
     pub fn row_limit(&self) -> i64 {
