@@ -26,6 +26,8 @@
     <h2 id="metrics-delivery" class="section-title">Delivery health</h2>
     <span class="muted">Merges into the default branch, release PRs left out</span>
   </div>
+  <div class="metric-block">
+  <h3>Follow-ups</h3>
   {% call layout::table("Delivery health", "") %}
       <thead>
         <tr>
@@ -62,6 +64,8 @@
         </tr>
       </tbody>
   {% endcall %}
+  <details class="metric-weeks">
+  <summary>Weekly numbers</summary>
   {% call layout::table("Follow-ups per 1,000 merges, last 12 weeks", "followup-weeks", true) %}
       <thead>
         <tr>
@@ -86,7 +90,11 @@
         </tr>
       </tbody>
   {% endcall %}
+  </details>
   <p class="muted">A merge is followed up when a revert or a fix-forward (a <code>fix</code> PR that touches the same files) merged within {{ f.window_days }} days after it; each merge counts once. Merges from the last {{ f.window_days }} days are provisional: they can still be followed up.</p>
+  </div>
+  <div class="metric-block">
+  <h3>Time waiting for you</h3>
   {% call layout::table("Time waiting for you", "owner-waits") %}
       <thead>
         <tr>
@@ -113,6 +121,8 @@
         {% endfor %}
       </tbody>
   {% endcall %}
+  <details class="metric-weeks">
+  <summary>Weekly numbers</summary>
   {% call layout::table("Time waiting for you (p50), last 12 weeks", "owner-wait-weeks", true) %}
       <thead>
         <tr>
@@ -131,9 +141,13 @@
         {% endfor %}
       </tbody>
   {% endcall %}
+  </details>
   <p class="muted">Each wait is dated by when you answered it, and the number in brackets is its sample count. <strong>Ready to merge</strong> runs from the start of the last unbroken stretch in which the board showed the PR stack Ready to merge until it merged: a push, red CI or any other blocker starts the stretch again, and PRs Axle auto-merged are left out. <strong>Plan approval</strong> runs from a plan's submission until you approved it or asked for changes. <strong>Blocked on you</strong> runs from a block waiting on you until it was unblocked or its wait changed.</p>
+  </div>
   {% let d = report.delivery.push_to_deploy %}
-  {% call layout::table("First push to deployed", "push-to-deploy", true) %}
+  <div class="metric-block">
+  <h3>First push to deployed</h3>
+  {% call layout::table("First push to deployed", "push-to-deploy") %}
       <thead>
         <tr>
           <th scope="col">Period</th>
@@ -157,6 +171,8 @@
         </tr>
       </tbody>
   {% endcall %}
+  <details class="metric-weeks">
+  <summary>Weekly numbers</summary>
   {% call layout::table("First push to deployed (p50), last 12 weeks", "push-to-deploy-weeks", true) %}
       <thead>
         <tr>
@@ -171,7 +187,9 @@
         </tr>
       </tbody>
   {% endcall %}
+  </details>
   <p class="muted">Runs from a task's first push (when its first pull request was opened or linked, whichever came first) until it was deployed: its Deployed stage, or Released when that was the project's last stage. Each sample is dated by its deployment; the number in brackets is the sample count. Projects whose stages end before Released have no samples.</p>
+  </div>
 </section>
 <section aria-labelledby="metrics-stages">
   <div class="section-head">
@@ -216,11 +234,14 @@
   {% call layout::table("Review rounds by pull request", "") %}
       <thead><tr><th scope="col">Pull request</th><th scope="col" class="num">Observed rounds</th></tr></thead>
       <tbody>
-        {% for row in report.review_rounds %}
+        {% for row in self.review_rounds() %}
         <tr><th scope="row"><a href="https://github.com/{{ row.repo }}/pull/{{ row.number }}" rel="noopener noreferrer" target="_blank">{{ row.repo }} #{{ row.number }}</a></th><td class="num">{{ row.rounds }}</td></tr>
         {% endfor %}
       </tbody>
   {% endcall %}
+  {% if report.review_rounds.len() > 10 %}
+  <p class="metric-more" data-show="rounds">{% if self.rounds_all() %}<a href="{{ self.href(false, self.checks_all(), "metrics-reviews") }}">Show top 10</a>{% else %}<span class="muted">Top 10 by rounds.</span> <a href="{{ self.href(true, self.checks_all(), "metrics-reviews") }}">Show all {{ report.review_rounds.len() }}</a>{% endif %}</p>
+  {% endif %}
   {% if let Some(p) = report.review_rounds_p95 %}<p class="muted" data-review-rounds-p95>95th percentile: {{ p }} round(s) per pull request.</p>{% endif %}
   {% endif %}
 </section>
@@ -232,11 +253,14 @@
   {% call layout::table("CI failures by check", "") %}
       <thead><tr><th scope="col">Failing check</th><th scope="col" class="num">Observations</th></tr></thead>
       <tbody>
-        {% for check in report.ci_causes %}
+        {% for check in self.ci_causes() %}
         <tr><th scope="row">{{ check.name }}</th><td class="num">{{ check.observations }}</td></tr>
         {% endfor %}
       </tbody>
   {% endcall %}
+  {% if report.ci_causes.len() > 10 %}
+  <p class="metric-more" data-show="checks">{% if self.checks_all() %}<a href="{{ self.href(self.rounds_all(), false, "metrics-ci") }}">Show top 10</a>{% else %}<span class="muted">Top 10 by observations.</span> <a href="{{ self.href(self.rounds_all(), true, "metrics-ci") }}">Show all {{ report.ci_causes.len() }}</a>{% endif %}</p>
+  {% endif %}
   {% endif %}
   <dl class="counters">
     <div class="counter"><dt class="label">Observed failure episodes</dt><dd class="value">{{ report.flakes.failure_episodes }}</dd></div>

@@ -1917,3 +1917,10 @@ html:not(.js) [data-js-only] { display: none; }
 .dialog-note textarea { width: 100%; }
 .engine-table .engine-source-cell { white-space: normal; min-width: 9rem; }
 .engine-source-detail { font: 12px var(--mono); overflow-wrap: anywhere; }
+/* Metrics page: Delivery health in sub-blocks, each with its weekly tables folded. */
+.metric-block { margin-top: 24px; }
+.metric-block > h3 { font-size: 13px; margin: 0 0 8px; }
+.metric-block .usage-scroll + .usage-scroll, .metric-block > * + details, .metric-weeks > .usage-scroll { margin-top: 12px; }
+.metric-weeks > summary { cursor: pointer; width: max-content; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.metric-weeks > summary:hover { text-decoration: underline; }
+.metric-more { margin: 8px 0 0; font-size: 12.5px; }
