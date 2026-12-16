@@ -2353,6 +2353,13 @@ impl Store for SqliteStore {
         SqliteStore::engine_dequeue_removal_counts_since(self, since).await
     }
 
+    async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::RepeatedDequeue>> {
+        SqliteStore::repeated_dequeues_since(self, since).await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,

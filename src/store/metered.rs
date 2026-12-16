@@ -3313,6 +3313,17 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<RepeatedDequeue>> {
+        self.timed(
+            "repeated_dequeues_since",
+            self.inner.repeated_dequeues_since(since),
+        )
+        .await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,
