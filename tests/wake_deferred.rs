@@ -1626,3 +1626,143 @@ store_matrix!(
         assert_eq!(env.wakes(owner.session.id).len(), 1);
     }
 );
+
+/// Links PR `number` of `acme/a` to `task` (held by `owner`), open at head `h<number>` with
+/// `mergeable` and CI `ci`.
+async fn open_pr(
+    env: &Env,
+    owner: &Resolved,
+    task: TaskId,
+    number: i64,
+    mergeable: &str,
+    ci: axle::domain::CiState,
+) {
+    env.store
+        .link_pr(&axle::store::LinkPrRequest {
+            task,
+            pr: axle::store::NewTaskPr {
+                repo: "acme/a".into(),
+                number: Some(number),
+                url: format!("https://github.com/acme/a/pull/{number}"),
+                linked_by: axle::domain::PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Agent(owner.agent.id, owner.session.id),
+            token: Some(owner.session.token_id),
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+    set_pr(env, task, number, mergeable, ci).await;
+}
+
+async fn set_pr(env: &Env, task: TaskId, number: i64, mergeable: &str, ci: axle::domain::CiState) {
+    env.store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/a".into(),
+                number,
+                state: axle::domain::PrState::Open,
+                title: "Change".into(),
+                head_ref: format!("feat/{number}"),
+                head_sha: format!("h{number}"),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some(mergeable.into()),
+                opened_at: None,
+            },
+            env.now(),
+        )
+        .await
+        .unwrap();
+    env.store
+        .set_ci(&axle::store::CiWrite {
+            task,
+            repo: "acme/a".into(),
+            number,
+            head_sha: format!("h{number}"),
+            state: ci,
+            failing: Vec::new(),
+            note: None,
+            now: env.now(),
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    a_deferred_ci_wake_checks_every_pr_of_the_stack,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::CiState;
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "ship the stack", false).await;
+        env.claim(&owner, task.id).await;
+        // The bottom PR's CI fails; the top (current) PR is green.
+        open_pr(&env, &owner, task.id, 7, "clean", CiState::Failing).await;
+        open_pr(&env, &owner, task.id, 8, "clean", CiState::Passing).await;
+        let current = env.store.task_pr(task.id).await.unwrap().unwrap();
+        assert_eq!(current.number, Some(8));
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        env.busy(&owner).await;
+        env.wake
+            .wake_owner(&t, WakeTrigger::CiFailing, None)
+            .await
+            .unwrap();
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        env.go_idle_and_tick(&owner).await;
+        assert_eq!(env.wakes(owner.session.id).len(), 1, "kept for PR 7");
+        // Once PR 7 is green too, a deferred CI wake is stale and dropped.
+        env.clock.advance(Duration::minutes(6));
+        set_pr(&env, task.id, 7, "clean", CiState::Passing).await;
+        env.busy(&owner).await;
+        env.wake
+            .wake_owner(&t, WakeTrigger::CiFailing, None)
+            .await
+            .unwrap();
+        assert_eq!(env.pending(&owner).await.len(), 1);
+        env.go_idle_and_tick(&owner).await;
+        assert!(env.pending(&owner).await.is_empty());
+        assert!(env.wakes(owner.session.id).is_empty());
+    }
+);
+
+store_matrix!(
+    a_deferred_review_wake_keeps_its_reason_when_ci_follows,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::CiState;
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the review", false).await;
+        env.claim(&owner, task.id).await;
+        open_pr(&env, &owner, task.id, 7, "clean", CiState::Passing).await;
+        assert!(
+            env.store
+                .record_review(&review(task.id, 1, vec![finding(1)], vec![], env.now()))
+                .await
+                .unwrap()
+        );
+        let t = env.store.get_task(task.id).await.unwrap().unwrap();
+        env.busy(&owner).await;
+        // Review feedback, then CI fails, both while the owner is busy.
+        env.wake
+            .wake_owner(&t, WakeTrigger::ReviewActivity, None)
+            .await
+            .unwrap();
+        set_pr(&env, task.id, 7, "clean", CiState::Failing).await;
+        env.wake
+            .wake_owner(&t, WakeTrigger::CiFailing, None)
+            .await
+            .unwrap();
+        let rows = env.pending(&owner).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].trigger, WakeTrigger::ReviewActivity);
+        // CI recovers before the session is free; the finding is still open: it goes.
+        set_pr(&env, task.id, 7, "clean", CiState::Passing).await;
+        env.go_idle_and_tick(&owner).await;
+        assert!(env.pending(&owner).await.is_empty());
+        assert_eq!(env.wakes(owner.session.id).len(), 1);
+    }
+);

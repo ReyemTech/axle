@@ -500,6 +500,16 @@ impl SqliteStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        self.defer_wake_keeping(w, &[]).await
+    }
+
+    pub(super) async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[WakeTrigger],
+    ) -> StoreResult<bool> {
+        let kept = serde_json::to_string(&keep.iter().map(|t| t.as_str()).collect::<Vec<_>>())
+            .expect("strings serialize");
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let from = w.from.map(|a| a.to_string());
@@ -521,7 +531,8 @@ impl SqliteStore {
         if !inserted {
             sqlx::query(
                 "UPDATE pending_wakes SET trigger = ?2, from_agent_id = ?3, at = ?4
-                  WHERE scope_id = ?1 AND session_id = ?5 AND task_id IS ?6",
+                  WHERE scope_id = ?1 AND session_id = ?5 AND task_id IS ?6
+                    AND trigger NOT IN (SELECT value FROM json_each(?7))",
             )
             .bind(in_scope)
             .bind(w.trigger.as_str())
@@ -529,6 +540,7 @@ impl SqliteStore {
             .bind(ts::enc(w.at))
             .bind(w.session.to_string())
             .bind(&task)
+            .bind(&kept)
             .execute(&mut *tx)
             .await?;
         }

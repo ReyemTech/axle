@@ -534,6 +534,36 @@ pub enum WakeTrigger {
     Dequeued,
 }
 
+impl WakeTrigger {
+    /// Every trigger (a match in `every_trigger_is_listed` keeps it complete).
+    pub const ALL: [WakeTrigger; 24] = [
+        WakeTrigger::HumanPost,
+        WakeTrigger::HumanReply,
+        WakeTrigger::HumanDecision,
+        WakeTrigger::StartNow,
+        WakeTrigger::ChildOfSanctioned,
+        WakeTrigger::RequestApproved,
+        WakeTrigger::AutoStart,
+        WakeTrigger::PeerPost,
+        WakeTrigger::ChildClosed,
+        WakeTrigger::Queue,
+        WakeTrigger::ReviewActivity,
+        WakeTrigger::CiFailing,
+        WakeTrigger::PrConflict,
+        WakeTrigger::Restack,
+        WakeTrigger::AutonomyResume,
+        WakeTrigger::AutonomyPickup,
+        WakeTrigger::AutonomyChain,
+        WakeTrigger::HandoffCompose,
+        WakeTrigger::HandoffContinue,
+        WakeTrigger::NewTask,
+        WakeTrigger::DirectMessage,
+        WakeTrigger::PeerMessage,
+        WakeTrigger::DependencyReady,
+        WakeTrigger::Dequeued,
+    ];
+}
+
 text_enum!(WakeTrigger {
     HumanPost => "human_post",
     HumanReply => "human_reply",
@@ -2489,5 +2519,39 @@ mod handoff_tests {
             "priority_changed".parse::<TaskEventKind>(),
             Ok(TaskEventKind::PriorityChanged)
         );
+    }
+
+    #[test]
+    fn every_trigger_is_listed() {
+        // Adding a variant fails to compile here until it is listed in `WakeTrigger::ALL`.
+        for t in WakeTrigger::ALL {
+            match t {
+                WakeTrigger::HumanPost => {}
+                WakeTrigger::HumanReply => {}
+                WakeTrigger::HumanDecision => {}
+                WakeTrigger::StartNow => {}
+                WakeTrigger::ChildOfSanctioned => {}
+                WakeTrigger::RequestApproved => {}
+                WakeTrigger::AutoStart => {}
+                WakeTrigger::PeerPost => {}
+                WakeTrigger::ChildClosed => {}
+                WakeTrigger::Queue => {}
+                WakeTrigger::ReviewActivity => {}
+                WakeTrigger::CiFailing => {}
+                WakeTrigger::PrConflict => {}
+                WakeTrigger::Restack => {}
+                WakeTrigger::AutonomyResume => {}
+                WakeTrigger::AutonomyPickup => {}
+                WakeTrigger::AutonomyChain => {}
+                WakeTrigger::HandoffCompose => {}
+                WakeTrigger::HandoffContinue => {}
+                WakeTrigger::NewTask => {}
+                WakeTrigger::DirectMessage => {}
+                WakeTrigger::PeerMessage => {}
+                WakeTrigger::DependencyReady => {}
+                WakeTrigger::Dequeued => {}
+            }
+        }
+        assert_eq!(WakeTrigger::ALL.len(), 24);
     }
 }

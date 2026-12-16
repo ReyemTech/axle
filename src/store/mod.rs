@@ -1326,6 +1326,13 @@ pub trait Store: Send + Sync {
     /// Records a wake deferred because its session was busy: inserts the `(session, task)`
     /// row, or replaces its trigger, sender and time. `true` when the row is new.
     async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool>;
+    /// `defer_wake`, except that an existing row whose trigger is in `keep` is left as it is
+    /// (guarded in the write, so a concurrent deferral cannot replace it either).
+    async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[crate::domain::WakeTrigger],
+    ) -> StoreResult<bool>;
     /// Moves an ended session's held tasks to a live session of their agent (see
     /// [`OrphanAdoption`]): the tasks moved, none when the guard fails.
     async fn adopt_orphaned(&self, a: &OrphanAdoption) -> StoreResult<Vec<TaskId>>;

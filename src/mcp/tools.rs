@@ -1036,16 +1036,23 @@ impl AxleMcp {
 
     async fn whoami_impl(&self, me: &Resolved) -> ToolResult {
         let mut labels = self.labels();
-        // Tasks its agent holds through a session that ended move to this one first.
-        self.state.wake.adopt_orphans(me.session.id).await?;
-        let held = self
-            .state
-            .tasks
-            .list(TaskFilter {
+        let list = || {
+            self.state.tasks.list(TaskFilter {
                 owner: Some(me.agent.id),
                 ..TaskFilter::default()
             })
-            .await?;
+        };
+        let mut held = list().await?;
+        // Tasks its agent holds through a session that ended move to this one first.
+        if !self
+            .state
+            .wake
+            .adopt_orphans_among(me.session.id, &held)
+            .await?
+            .is_empty()
+        {
+            held = list().await?;
+        }
         let mine: Vec<Task> = held
             .into_iter()
             .filter(|t| {

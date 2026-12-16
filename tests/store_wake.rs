@@ -2530,3 +2530,49 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(defer_wake_keeping_leaves_a_kept_reason, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::PendingWake;
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let t = task_in(a.agent.project_id.unwrap(), "t", T0);
+    insert(&store, &t).await;
+    let row = |trigger, at| PendingWake {
+        session: a.session.id,
+        task: Some(t.id),
+        trigger,
+        from: None,
+        at,
+    };
+    assert!(
+        store
+            .defer_wake_keeping(&row(WakeTrigger::HumanPost, T0), &[])
+            .await
+            .unwrap()
+    );
+    // A trigger that must not replace the human's row leaves it as it is.
+    let later = T0 + Duration::minutes(1);
+    assert!(
+        !store
+            .defer_wake_keeping(
+                &row(WakeTrigger::CiFailing, later),
+                &[WakeTrigger::HumanPost]
+            )
+            .await
+            .unwrap()
+    );
+    let rows = store.pending_wakes(Some(a.session.id)).await.unwrap();
+    assert_eq!((rows[0].trigger, rows[0].at), (WakeTrigger::HumanPost, T0));
+    // Not kept: replaced.
+    store
+        .defer_wake_keeping(&row(WakeTrigger::CiFailing, later), &[])
+        .await
+        .unwrap();
+    let rows = store.pending_wakes(Some(a.session.id)).await.unwrap();
+    assert_eq!(
+        (rows[0].trigger, rows[0].at),
+        (WakeTrigger::CiFailing, later)
+    );
+});

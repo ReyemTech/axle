@@ -1109,9 +1109,9 @@ impl WakeService {
     }
 
     /// Defers a wake of `session` about `task` for `why` (busy, or a cap): one `pending_wakes`
-    /// row per session and task (a later trigger replaces it, except that a wake the human
-    /// caused is never replaced by one they did not), a `deferred` attempt, and, when the row
-    /// is new, a `wake_deferred` history event; both carry `why`.
+    /// row per session and task (a later trigger replaces it, unless the row's own reason must
+    /// stay: see `orphans::keeps`), a `deferred` attempt, and, when the row is new, a
+    /// `wake_deferred` history event; both carry `why`.
     async fn defer(
         &self,
         task: &Task,
@@ -1121,24 +1121,24 @@ impl WakeService {
         why: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        let human_pending = !human_trigger(trigger)
-            && self
-                .store
-                .pending_wakes(Some(session))
-                .await?
-                .iter()
-                .any(|w| w.task == Some(task.id) && human_trigger(w.trigger));
-        let new = !human_pending
-            && self
-                .store
-                .defer_wake(&PendingWake {
+        // Guarded in the write: a pending row whose reason must stay is not replaced.
+        let keep: Vec<WakeTrigger> = WakeTrigger::ALL
+            .into_iter()
+            .filter(|old| orphans::keeps(*old, trigger))
+            .collect();
+        let new = self
+            .store
+            .defer_wake_keeping(
+                &PendingWake {
                     session,
                     task: Some(task.id),
                     trigger,
                     from,
                     at: now,
-                })
-                .await?;
+                },
+                &keep,
+            )
+            .await?;
         self.log(Attempt {
             trigger,
             task: Some(task.id),
@@ -2408,8 +2408,8 @@ impl WakeService {
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the
     /// session's reservation when it is task-less or for `task`, are logged with a
-    /// `wake_failed` history event, and the router never tries that session for the task
-    /// again. `Sent` (the prompt reached the harness) adds a `wake_sent` history event; the
+    /// `wake_failed` history event, and the router passes that session over for the task for
+    /// an hour. `Sent` (the prompt reached the harness) adds a `wake_sent` history event; the
     /// router already logged the `sent` row the caps count. Other outcomes are logged as they
     /// are.
     ///

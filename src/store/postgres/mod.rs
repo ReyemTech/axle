@@ -1318,6 +1318,14 @@ impl Store for PostgresStore {
         PostgresStore::defer_wake(self, w).await
     }
 
+    async fn defer_wake_keeping(
+        &self,
+        w: &super::PendingWake,
+        keep: &[crate::domain::WakeTrigger],
+    ) -> StoreResult<bool> {
+        PostgresStore::defer_wake_keeping(self, w, keep).await
+    }
+
     async fn adopt_orphaned(&self, a: &super::OrphanAdoption) -> StoreResult<Vec<TaskId>> {
         PostgresStore::adopt_orphaned(self, a).await
     }

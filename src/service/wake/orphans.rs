@@ -78,17 +78,27 @@ impl WakeService {
         let Some(me) = self.store.get_session(session).await? else {
             return Ok(Vec::new());
         };
-        let now = self.clock.now();
-        let live_since = now - self.presence_stale;
-        let mut ended: Vec<SessionId> = Vec::new();
-        for t in self
+        let tasks = self
             .store
             .list_tasks(&crate::store::TaskFilter {
                 owner: Some(me.agent_id),
                 ..crate::store::TaskFilter::default()
             })
-            .await?
-        {
+            .await?;
+        self.adopt_orphans_among(session, &tasks).await
+    }
+
+    /// [`Self::adopt_orphans`] over `tasks`, the tasks of `session`'s agent the caller already
+    /// read: no store call at all unless one of them is held through another session.
+    pub async fn adopt_orphans_among(
+        &self,
+        session: SessionId,
+        tasks: &[Task],
+    ) -> StoreResult<Vec<TaskId>> {
+        let now = self.clock.now();
+        let live_since = now - self.presence_stale;
+        let mut ended: Vec<SessionId> = Vec::new();
+        for t in tasks {
             let Some(owner) = t.owner_session_id.filter(|o| *o != session) else {
                 continue;
             };
@@ -209,47 +219,74 @@ impl WakeService {
     }
 
     /// Whether the deferred `row` about `task` still reports something true, so it is worth
-    /// sending: review feedback on a PR that is still open, unless all of it is known to be
-    /// settled (every review finding recorded on the PR answered or outdated, after the row;
-    /// the newest review comment Axle saw is one of them; no standing change request); CI
-    /// that is still failing; a conflict not known to be gone. Every other trigger stands while
-    /// the task is held. A human's row is never replaced by one of these (see `defer`), so
-    /// dropping one loses no wake the human caused.
+    /// sending. Only a GitHub row ([`droppable`]) can be stale, and only once every reason it
+    /// may carry is gone on every open PR of the task's stack (a wake can be about any of
+    /// them): CI failing, a conflict not known to be gone, and for a review row, review
+    /// feedback not known to be settled (every finding recorded on that PR answered or
+    /// outdated after the row, the newest review comment Axle saw one of them, no standing
+    /// change request). `defer` keeps the reasons: a GitHub trigger never replaces another
+    /// kind, and CI or a conflict never replaces review feedback. A task whose PRs are all
+    /// merged or closed needs none of them.
     pub(super) async fn still_needed(&self, row: &PendingWake, task: &Task) -> StoreResult<bool> {
-        if !matches!(
-            row.trigger,
-            WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict
-        ) {
+        if !droppable(row.trigger) {
             return Ok(true);
         }
-        let Some(pr) = self.store.task_pr(task.id).await? else {
+        let prs = self.store.task_prs(&[task.id]).await?;
+        if prs.is_empty() {
             return Ok(true);
+        }
+        let findings = if row.trigger == WakeTrigger::ReviewActivity {
+            self.store.review_findings(task.id).await?
+        } else {
+            Vec::new()
         };
-        if pr.state != PrState::Open {
-            return Ok(false);
-        }
-        Ok(match row.trigger {
-            WakeTrigger::CiFailing => pr.ci_state == crate::domain::CiState::Failing,
-            WakeTrigger::PrConflict => pr.mergeable.as_deref().is_none_or(|m| m == "dirty"),
-            // A person's comment is no finding: newer than the last finding, it keeps the row.
-            _ => {
-                let findings: Vec<_> = self
-                    .store
-                    .review_findings(task.id)
-                    .await?
-                    .into_iter()
-                    .filter(|f| Some(f.number) == pr.number)
-                    .collect();
-                let settled = !findings.is_empty()
-                    && findings.iter().all(|f| f.state != FindingState::Open)
-                    && findings.iter().map(|f| f.updated_at).max() > Some(row.at)
-                    && findings.iter().map(|f| f.comment_id).max()
-                        >= Some(pr.review_comment_cursor)
-                    && pr.review_state != crate::domain::ReviewState::ChangesRequested;
-                !settled
+        for pr in prs.iter().filter(|p| p.state == PrState::Open) {
+            // A conflict wake was sent at a `dirty` reading; an unread one counts only for a
+            // conflict row itself.
+            let conflict = match pr.mergeable.as_deref() {
+                None => row.trigger == WakeTrigger::PrConflict,
+                Some(m) => m == "dirty",
+            };
+            if pr.ci_state == crate::domain::CiState::Failing || conflict {
+                return Ok(true);
             }
-        })
+            if row.trigger != WakeTrigger::ReviewActivity {
+                continue;
+            }
+            // A person's comment is no finding: newer than the last finding, it keeps the row.
+            let mine: Vec<_> = findings
+                .iter()
+                .filter(|f| Some(f.number) == pr.number)
+                .collect();
+            let settled = !mine.is_empty()
+                && mine.iter().all(|f| f.state != FindingState::Open)
+                && mine.iter().map(|f| f.updated_at).max() > Some(row.at)
+                && mine.iter().map(|f| f.comment_id).max() >= Some(pr.review_comment_cursor)
+                && pr.review_state != crate::domain::ReviewState::ChangesRequested;
+            if !settled {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+}
+
+/// A trigger whose deferred wake is dropped once what it reports is gone (`still_needed`).
+pub(super) fn droppable(t: WakeTrigger) -> bool {
+    matches!(
+        t,
+        WakeTrigger::ReviewActivity | WakeTrigger::CiFailing | WakeTrigger::PrConflict
+    )
+}
+
+/// Whether a deferred wake for `new` must leave the pending row of `old` (same session and
+/// task) as it is, so the row keeps every reason it was deferred for: the human's wake is
+/// never replaced by one they did not cause, a GitHub wake never replaces another kind, and
+/// CI or a conflict never replaces review feedback.
+pub(super) fn keeps(old: WakeTrigger, new: WakeTrigger) -> bool {
+    (super::human_trigger(old) && !super::human_trigger(new))
+        || (droppable(new) && !droppable(old))
+        || (old == WakeTrigger::ReviewActivity && droppable(new) && new != old)
 }
 
 /// A session's short id for a thread note.

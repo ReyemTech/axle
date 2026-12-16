@@ -432,6 +432,15 @@ impl PostgresStore {
     }
 
     pub(super) async fn defer_wake(&self, w: &PendingWake) -> StoreResult<bool> {
+        self.defer_wake_keeping(w, &[]).await
+    }
+
+    pub(super) async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[WakeTrigger],
+    ) -> StoreResult<bool> {
+        let kept: Vec<&str> = keep.iter().map(|t| t.as_str()).collect();
         let mut tx = begin(&self.db).await?;
         let from = w.from.map(|a| a.as_uuid());
         let task = w.task.map(|t| t.as_uuid());
@@ -451,13 +460,15 @@ impl PostgresStore {
         if !inserted {
             sqlx::query(
                 "UPDATE pending_wakes SET trigger = $1, from_agent_id = $2, at = $3
-                  WHERE session_id = $4 AND task_id IS NOT DISTINCT FROM $5",
+                  WHERE session_id = $4 AND task_id IS NOT DISTINCT FROM $5
+                    AND NOT (trigger = ANY($6))",
             )
             .bind(w.trigger.as_str())
             .bind(from)
             .bind(w.at)
             .bind(w.session.as_uuid())
             .bind(task)
+            .bind(&kept)
             .execute(&mut *tx)
             .await?;
         }

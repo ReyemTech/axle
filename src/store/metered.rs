@@ -1248,6 +1248,15 @@ impl Store for MeteredStore {
         self.timed("defer_wake", self.inner.defer_wake(w)).await
     }
 
+    async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[crate::domain::WakeTrigger],
+    ) -> StoreResult<bool> {
+        self.timed("defer_wake_keeping", self.inner.defer_wake_keeping(w, keep))
+            .await
+    }
+
     async fn adopt_orphaned(&self, a: &super::OrphanAdoption) -> StoreResult<Vec<TaskId>> {
         self.timed("adopt_orphaned", self.inner.adopt_orphaned(a))
             .await

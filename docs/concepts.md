@@ -394,8 +394,11 @@ dropped once its task is done, cancelled, released or held by another session, a
 deferred GitHub wake once what it reports went away: the PR was merged or closed, CI is no
 longer failing, the conflict is gone, or (for review feedback) all of it is known settled:
 every review finding recorded on the PR was answered or went outdated after the wake was
-deferred, no newer review comment came in, and no change request stands. A deferred wake the
-human caused is never replaced by a later one they did not cause. A session
+deferred, no newer review comment came in, and no change request stands. Every open PR of
+the task's stack is checked, not only the current one, and a pending wake keeps every reason
+it was deferred for: one the human caused is never replaced by one they did not cause, a
+GitHub wake never replaces another kind, and failing CI or a conflict never replaces review
+feedback, so a wake is dropped only when none of its reasons holds any more. A session
 that cannot be woken at all (no wake channel, never reported its turn, or no heartbeat) gets
 nothing pending: the wake is logged `skipped` with why (for example "session offline" or
 "session has no wake channel").

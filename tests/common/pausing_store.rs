@@ -887,6 +887,15 @@ impl Store for PausingStore {
         self.inner.defer_wake(w).await
     }
 
+    async fn defer_wake_keeping(
+        &self,
+        w: &PendingWake,
+        keep: &[axle::domain::WakeTrigger],
+    ) -> StoreResult<bool> {
+        self.before("defer_wake_keeping").await;
+        self.inner.defer_wake_keeping(w, keep).await
+    }
+
     async fn adopt_orphaned(&self, a: &axle::store::OrphanAdoption) -> StoreResult<Vec<TaskId>> {
         self.before("adopt_orphaned").await;
         self.inner.adopt_orphaned(a).await
