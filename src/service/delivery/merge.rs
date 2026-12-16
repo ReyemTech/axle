@@ -30,6 +30,9 @@ use crate::domain::{
 use crate::service::settings;
 use crate::store::PendingPrMerge;
 
+/// How often the leader checks merge requests GitHub accepted but had not finished.
+pub const PENDING_MERGE_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Who asks `merge_pr` for a merge.
 #[derive(Debug, Clone, Copy)]
 pub enum MergeCaller<'a> {
@@ -107,7 +110,8 @@ pub struct MergeOffer {
     /// The PR may still be blocked by approvals or other branch rules; GitHub decides
     /// whether the async request can merge or enter the queue.
     pub branch_rules_may_block: bool,
-    /// The next click checks the accepted request's status.
+    /// GitHub accepted a merge request that has not finished: the button is disabled while
+    /// the background check (`check_pending_merges`) waits for it to end.
     pub pending: bool,
 }
 
@@ -141,9 +145,11 @@ pub enum MergeError {
     Refused(MergeRefused),
     #[error("Could not read the PR from GitHub ({0}); nothing was merged. Try again shortly.")]
     Read(GhError),
-    #[error("Could not check GitHub's merge request ({0}). Press Merge PR to check again.")]
+    #[error(
+        "Could not check GitHub's merge request ({0}). Axle checks it again in the background."
+    )]
     PendingResult(MergeRefused),
-    #[error("A merge request is already pending for this task. Press Merge PR to check it.")]
+    #[error("A merge request is already pending for this task; Axle checks it in the background.")]
     AlreadyPending,
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
@@ -336,6 +342,73 @@ impl DeliveryService {
         id: TaskId,
         merger: Option<&GithubClient>,
     ) -> Result<MergeOutcome, MergeError> {
+        self.merge_or_check(id, merger, true)
+            .await?
+            .ok_or(MergeError::NoPr)
+    }
+
+    /// Checks `id`'s pending merge request by UUID, as **Merge PR** would, and records how it
+    /// ended. Never submits a new request: `None` when the task has no pending request.
+    pub async fn check_pending_merge(
+        &self,
+        id: TaskId,
+        merger: Option<&GithubClient>,
+    ) -> Result<Option<MergeOutcome>, MergeError> {
+        self.merge_or_check(id, merger, false).await
+    }
+
+    /// One pass of the background check: every pending merge request is checked once
+    /// (`check_pending_merge`). A failed check is logged and tried again on the next pass.
+    pub async fn check_pending_merges(
+        &self,
+        merger: Option<&GithubClient>,
+    ) -> Result<(), crate::store::StoreError> {
+        if merger.is_none() {
+            return Ok(());
+        }
+        for id in self.store.pending_pr_merge_tasks().await? {
+            match self.check_pending_merge(id, merger).await {
+                Ok(_) => {}
+                // Nothing GitHub can answer until the owner gives a merge credential.
+                Err(MergeError::NoCredential) => {}
+                Err(e) => eprintln!("axl: checking the pending merge of task {id} failed: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `check_pending_merges` every [`PENDING_MERGE_CHECK`] until `term` fires, so a
+    /// merge request GitHub accepted from **Merge PR** ends without another click.
+    pub async fn run_pending_merge_checks(
+        self: std::sync::Arc<Self>,
+        merger: Option<std::sync::Arc<GithubClient>>,
+        term: crate::http::Shutdown,
+    ) {
+        let Some(merger) = merger else {
+            return;
+        };
+        let mut every = tokio::time::interval(PENDING_MERGE_CHECK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.check_pending_merges(Some(&merger)).await {
+                        eprintln!("axl: pending merge check failed: {e}");
+                    }
+                }
+                () = term.wait() => break,
+            }
+        }
+    }
+
+    /// `submit`: **Merge PR** (a new request when none is pending); otherwise only a pending
+    /// request is checked, and `None` says there was none.
+    async fn merge_or_check(
+        &self,
+        id: TaskId,
+        merger: Option<&GithubClient>,
+        submit: bool,
+    ) -> Result<Option<MergeOutcome>, MergeError> {
         let lock = id.as_uuid().as_u128() as usize % self.merge_locks.len();
         let _guard = self.merge_locks[lock].lock().await;
         // Every replica on the database: one submission per task at a time, so two clicks
@@ -348,11 +421,15 @@ impl DeliveryService {
             crate::service::tasks::TaskError::NotFound,
         ))?;
         let pending = self.store.pending_pr_merge(id).await?;
+        if pending.is_none() && !submit {
+            return Ok(None);
+        }
         if pending.is_none() && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(MergeError::Finished);
         }
         let effective = settings::effective(&*self.store, Some(task.project_id)).await?;
-        if !effective.allow_ui_merge() {
+        // The setting gates new requests; one GitHub already accepted is still followed.
+        if !effective.allow_ui_merge() && pending.is_none() {
             return Err(MergeError::Off);
         }
         let pr = self
@@ -400,6 +477,17 @@ impl DeliveryService {
                 if !self.store.start_pr_merge(id, &pending).await? {
                     return Err(MergeError::AlreadyPending);
                 }
+                let note = self.system_note(
+                    &task,
+                    format!("Merge requested for PR #{number}"),
+                    format!(
+                        "Merge requested from the UI for #{number}; GitHub is still processing \
+                         it."
+                    ),
+                    false,
+                );
+                let note = self.store.insert_message(&note, None).await?;
+                self.notifier().message_created(&note).await;
                 (head.clone(), Some(method))
             } else {
                 (attempted_head, attempted_method)
@@ -422,7 +510,8 @@ impl DeliveryService {
                                 &head,
                                 method.unwrap_or(MergeMethod::Merge),
                             )
-                            .await;
+                            .await
+                            .map(Some);
                     }
                     Err(error) => return Err(MergeError::PendingResult(error)),
                 };
@@ -464,7 +553,7 @@ impl DeliveryService {
                 return Err(error);
             }
         };
-        match result {
+        Ok(Some(match result {
             AsyncMergeResult::Merged { sha } => {
                 let merged = Merged {
                     number,
@@ -477,7 +566,7 @@ impl DeliveryService {
                 self.record_ui_merge(&task, &pr, &head, &merged, pending_uuid.as_deref())
                     .await?;
                 self.refresh_merged(merger, &repo, number).await;
-                Ok(MergeOutcome::Merged(merged))
+                MergeOutcome::Merged(merged)
             }
             AsyncMergeResult::Enqueued { state, position } => {
                 let queued = Queued {
@@ -491,9 +580,9 @@ impl DeliveryService {
                 };
                 self.record_ui_enqueue(&task, &pr, &head, &queued, pending_uuid.as_deref())
                     .await?;
-                Ok(MergeOutcome::Queued(queued))
+                MergeOutcome::Queued(queued)
             }
-            AsyncMergeResult::Pending { uuid, .. } => Ok(MergeOutcome::Pending { number, uuid }),
+            AsyncMergeResult::Pending { uuid, .. } => MergeOutcome::Pending { number, uuid },
             AsyncMergeResult::Failed { message } => {
                 let event = TaskEvent {
                     id: Uuid::now_v7(),
@@ -509,9 +598,9 @@ impl DeliveryService {
                 };
                 self.record_merge_outcome(&task, &event, None, pending_uuid.as_deref())
                     .await?;
-                Ok(MergeOutcome::Failed { number })
+                MergeOutcome::Failed { number }
             }
-        }
+        }))
     }
 
     /// GitHub retains async merge results for only 24 hours. A 404 therefore means the UUID
@@ -626,6 +715,12 @@ impl DeliveryService {
         if let Some((task, pr, cutoff)) = ui {
             if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
                 return Some(Err(MergeError::Finished));
+            }
+            // The enqueue is a new request: Merge PR turned off since stops it.
+            match settings::effective(&*self.store, Some(task.project_id)).await {
+                Ok(e) if !e.allow_ui_merge() => return Some(Err(MergeError::Off)),
+                Ok(_) => {}
+                Err(e) => return Some(Err(e.into())),
             }
             if pr.head_sha.as_deref() != Some(head) {
                 return Some(Err(MergeError::Stale));

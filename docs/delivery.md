@@ -1101,8 +1101,12 @@ The request sends the head commit in `sha` and sets
 `merge_action: default` to `PUT /pulls/{number}/merge-async`. GitHub decides whether to merge
 directly or enqueue according to branch rules. A 202 response, or a 409 naming an existing
 async request, is saved against the submitted PR before Axle checks it through
-`GET /pulls/{number}/merge-async/{uuid}`. While it is pending, **Merge PR** checks that
-same request, including after a reload or server restart. For a 409, Axle stores the
+`GET /pulls/{number}/merge-async/{uuid}`. While it is pending, the task thread gets a system
+note ("Merge requested from the UI for #12; GitHub is still processing it."), **Merge PR** is
+disabled, and the server checks that same request every
+10 seconds in the background (on the leader replica), including after a server restart; it
+never submits a new one. Turning `delivery.allow_ui_merge` off stops new requests, not the
+follow-up of one GitHub accepted. For a 409, Axle stores the
 existing request's returned method and expected head SHA; a 202 uses returned options when
 present and otherwise retains the values Axle submitted. Axle clears the pending request
 when GitHub reports a merge, an enqueue, or a failure. GitHub keeps async merge results for
@@ -1110,7 +1114,7 @@ when GitHub reports a merge, an enqueue, or a failure. GitHub keeps async merge 
 original PR, then reads its merge-queue entry if the PR remains open, before clearing the
 saved UUID: it records a merge or enqueue already visible at GitHub, and only marks the request
 failed when the PR is neither merged nor queued. If a required reconciliation read fails or
-GitHub returns an unrecognized PR state, Axle keeps the UUID so a later click can check again
+GitHub returns an unrecognized PR state, Axle keeps the UUID, and the background check tries again
 without submitting another merge request.
 On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
 refreshes the merged PR immediately, with the engine's next read as a fallback if that refresh fails.

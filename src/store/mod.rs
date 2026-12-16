@@ -666,6 +666,8 @@ pub trait Store: Send + Sync {
     async fn put_etag(&self, key: &str, etag: &str, now: OffsetDateTime) -> StoreResult<()>;
     /// The task's pending GitHub merge, if any, linked to the PR that was submitted.
     async fn pending_pr_merge(&self, task: TaskId) -> StoreResult<Option<PendingPrMerge>>;
+    /// Every task with a pending GitHub merge, for the background check that resolves them.
+    async fn pending_pr_merge_tasks(&self) -> StoreResult<Vec<TaskId>>;
     /// Records an accepted GitHub request if the task has no pending request already.
     async fn start_pr_merge(&self, task: TaskId, pending: &PendingPrMerge) -> StoreResult<bool>;
     /// Records a terminal GitHub merge outcome. For an async request, removes the matching

@@ -549,6 +549,10 @@ impl AppState {
                                 .autonomy
                                 .clone()
                                 .run_publisher(state.bus.clone(), term.clone()),
+                            state
+                                .delivery
+                                .clone()
+                                .run_pending_merge_checks(state.merger.clone(), term.clone()),
                             crate::service::stats::run_reconciler(
                                 state.store.clone(),
                                 state.clock.clone(),
@@ -586,8 +590,8 @@ impl AppState {
         }
     }
 
-    /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff and
-    /// autonomy, in that order. Every loop runs even when an earlier one fails; the first
+    /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff,
+    /// autonomy and the pending merge check, in that order. Every loop runs even when an earlier one fails; the first
     /// error is returned. For an embedder that drives a scope's loops itself instead of
     /// spawning their tickers: call it at `WakeService::next_due`, and at least every
     /// `service::wake::TICK`. The handoff bus subscriber (`HandoffService::spawn_subscriber`)
@@ -597,7 +601,11 @@ impl AppState {
         let wake = self.wake.tick().await;
         let handoff = self.handoff.tick().await;
         let autonomy = self.autonomy.tick().await.map(|_| ());
-        wake.and(handoff).and(autonomy)
+        let merges = self
+            .delivery
+            .check_pending_merges(self.merger.as_deref())
+            .await;
+        wake.and(handoff).and(autonomy).and(merges)
     }
 
     /// The owner's "Move tasks and history to it" (see `IdentityService::adopt`). A merge

@@ -1695,3 +1695,123 @@ async fn the_queue_fallback_sends_nothing_for_a_cancelled_task() {
     );
     assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
 }
+
+/// A pending request whose PR was closed meanwhile is settled by the background check from
+/// GitHub's answer, also after Merge PR was turned off: recorded as failed, its pending row
+/// gone, never checked again.
+#[tokio::test]
+async fn the_background_check_settles_a_closed_prs_request_after_merge_pr_is_off() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000796";
+    let result = format!("{MERGE}/{uuid}");
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &result,
+        vec![StubResponse::ok(json!({ "status": "pending" }))],
+    );
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Closed,
+                title: "Change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            f.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    f.stub.clear();
+    f.stub.get(
+        &result,
+        vec![StubResponse::ok(
+            json!({ "status": "failed", "details": { "message": "closed" } }),
+        )],
+    );
+    // Turning Merge PR off stops new requests, not the follow-up of this one.
+    f.allow(false).await;
+    f.state
+        .delivery
+        .check_pending_merges(f.state.merger.as_deref())
+        .await
+        .unwrap();
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+    assert!(
+        f.store
+            .task_events(t.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == TaskEventKind::MergeFailedFromUi)
+    );
+    assert!(f.stub.requests().iter().all(|r| r.method == "GET"));
+    // Nothing pending: the next pass checks nothing.
+    assert!(
+        f.state
+            .delivery
+            .check_pending_merge(t.id, f.state.merger.as_deref())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A pending request GitHub fails because the merge queue refused its parameters is not
+/// followed by an enqueue once Merge PR was turned off: that would be a new request.
+#[tokio::test]
+async fn the_queue_fallback_sends_nothing_once_merge_pr_is_off() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000797";
+    let result = format!("{MERGE}/{uuid}");
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &result,
+        vec![StubResponse::ok(json!({ "status": "pending" }))],
+    );
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { .. }
+    ));
+    f.stub.clear();
+    f.stub.get(
+        &result,
+        vec![StubResponse::ok(json!({
+            "status": "failed",
+            "details": { "message": "Merge queue does not support merge parameters" }
+        }))],
+    );
+    f.allow(false).await;
+    assert!(matches!(
+        f.state
+            .delivery
+            .check_pending_merge(t.id, f.state.merger.as_deref())
+            .await,
+        Err(MergeError::Off)
+    ));
+    assert!(f.posts().is_empty(), "no enqueue");
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_none());
+}

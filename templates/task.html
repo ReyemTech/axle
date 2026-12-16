@@ -280,14 +280,14 @@
     {% endif %}
     {% if let Some(q) = delivery.queue_state %}<p class="merge-queue-state" role="status">Merge queue: <span>{{ q }}</span></p>{% endif %}
     {% if let Some(m) = delivery.merge %}
-    <div class="merge-pr" data-merge="{% if m.not_ready.is_empty() %}ready{% else %}not-ready{% endif %}">
+    <div class="merge-pr" data-merge="{% if m.pending %}pending{% else if m.not_ready.is_empty() %}ready{% else %}not-ready{% endif %}">
       {% if let Some(token) = shell.csrf %}
       <form method="post" action="/ui/tasks/{{ task.id }}/merge">
         {% call ui::csrf(token) %}{% endcall %}
-        <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
+        {% if m.pending %}<button type="submit" disabled aria-describedby="merge-pending">Merge in progress</button>{% else %}<button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>{% endif %}
       </form>
       {% endif %}
-      {% if m.pending %}<span class="muted" role="status">GitHub accepted the merge request. Press Merge PR to check its status.</span>{% else if m.not_ready.is_empty() %}{% if m.branch_rules_may_block %}<span class="muted">GitHub may queue or reject this request under branch rules.</span>{% else %}<span class="muted">Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules.</span>{% endif %}{% else %}
+      {% if m.pending %}<span id="merge-pending" class="muted" role="status">GitHub accepted the merge request and is still processing it; this page updates when it's queued or merged.</span>{% else if m.not_ready.is_empty() %}{% if m.branch_rules_may_block %}<span class="muted">GitHub may queue or reject this request under branch rules.</span>{% else %}<span class="muted">Ready: GitHub will merge this PR directly or add it to the merge queue according to the branch rules.</span>{% endif %}{% else %}
       <ul id="merge-why" class="merge-why">{% for w in m.not_ready %}<li>{{ w }}</li>{% endfor %}</ul>
       {% endif %}
     </div>
