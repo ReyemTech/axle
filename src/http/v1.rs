@@ -383,6 +383,21 @@ pub struct ReservationsCheckResponse {
     /// Short ids of the live tasks in this project the request's session holds (none without
     /// a session of this token): the guard warns when they are committed on `main`.
     pub held: Vec<String>,
+    /// The branches whose PR a follow-up is fixing, held by a session other than the
+    /// request's (one pusher per PR): the guard warns when they are committed or pushed.
+    pub fixing: Vec<FixingBranch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FixingBranch {
+    pub branch: String,
+    /// The PR's repository, `owner/name`.
+    pub repo: String,
+    pub pr: i64,
+    /// The follow-up's short id.
+    pub followup: String,
+    /// Its holder's label.
+    pub agent: String,
 }
 
 /// The git guard's read-only check: the other live tasks in the repository's project whose
@@ -408,6 +423,7 @@ async fn reservations_check(
             skipped: 0,
             overlaps: Vec::new(),
             held: Vec::new(),
+            fixing: Vec::new(),
         }));
     };
     let session = match req.session_id {
@@ -467,12 +483,36 @@ async fn reservations_check(
             .collect(),
         None => Vec::new(),
     };
+    let claimed = state
+        .store
+        .list_tasks(&crate::store::TaskFilter {
+            project: Some(project.id),
+            status: Some(crate::domain::TaskStatus::Claimed),
+            ..Default::default()
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    let fixing =
+        crate::service::delivery::followup::pushers(&*state.store, claimed, state.clock.now())
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .filter(|p| p.followup.owner_session_id != session)
+            .map(|p| FixingBranch {
+                followup: crate::domain::short_id(p.followup.id),
+                branch: p.branch,
+                repo: p.repo,
+                pr: p.number,
+                agent: p.agent,
+            })
+            .collect();
     Ok(Json(ReservationsCheckResponse {
         project: Some(project.key),
         checked: check.checked,
         skipped: check.skipped,
         overlaps,
         held,
+        fixing,
     }))
 }
 

@@ -4,7 +4,9 @@
 //! overlapping paths (`POST /v1/reservations/check`), and prints a short warning on stderr.
 //!
 //! On `main` or `master` it also names each task the session holds (the reply's `held`): that
-//! work belongs in the task's own worktree.
+//! work belongs in the task's own worktree. On a branch whose PR another session's follow-up
+//! is fixing (the reply's `fixing`), it says so: one pusher per PR. `axl guard pre-push`, the
+//! pre-push hook, prints only that line.
 //!
 //! It never blocks a commit: the process always exits 0, and any problem (no token, no server,
 //! a timeout, bad input) prints at most one short line. Tasks the committing agent's session
@@ -37,6 +39,8 @@ const MAX_PAIRS: usize = 3;
 const GUARD_DEPTH: usize = 8;
 /// Every line ends with this, so no reader takes the warning for a failed commit.
 pub const TAIL: &str = "warning only; commit continues";
+/// The pre-push guard's tail.
+pub const PUSH_TAIL: &str = "warning only; push continues";
 
 #[derive(Debug, Deserialize)]
 struct CheckReply {
@@ -45,6 +49,20 @@ struct CheckReply {
     /// The tasks this session holds in the project; absent from older servers (no warning).
     #[serde(default)]
     held: Vec<String>,
+    /// Branches another session's follow-up is fixing; absent from older servers.
+    #[serde(default)]
+    fixing: Vec<Fixing>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Fixing {
+    branch: String,
+    /// The PR's `owner/name`; absent from servers before it was sent.
+    #[serde(default)]
+    repo: Option<String>,
+    pr: i64,
+    followup: String,
+    agent: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,17 +95,51 @@ struct CheckOverlap {
 /// One guard run in `cwd` (git runs hooks at the top of the work tree): the lines to print on
 /// stderr, empty when nothing overlaps. Never fails; a problem is one line.
 pub async fn pre_commit(cwd: &Path, home: Option<&Path>, env: &Env) -> Vec<String> {
-    match check(cwd, home, env).await {
+    // No staged files (an empty commit) still gets the branch checks.
+    let files = match staged(cwd) {
+        Ok(f) => f,
+        Err(why) => return vec![format!("axl guard: {why}; skipped ({TAIL})")],
+    };
+    let branch = current_branch(cwd).into_iter().collect();
+    match check(cwd, home, env, false, files, branch, None).await {
         Ok(lines) => lines,
         Err(why) => vec![format!("axl guard: {why}; skipped ({TAIL})")],
     }
 }
 
-async fn check(cwd: &Path, home: Option<&Path>, env: &Env) -> Result<Vec<String>, String> {
-    let files = staged(cwd)?;
-    if files.is_empty() {
-        return Ok(Vec::new());
+/// `axl guard pre-push`: only the one-pusher warning (another session's follow-up is fixing
+/// the PR of a branch this push updates). `refs` is what git gives the hook on stdin
+/// ([`pushed_branches`]); when it is empty (a run by hand), the checked-out branch counts.
+/// Never fails; a problem is one line.
+pub async fn pre_push(
+    cwd: &Path,
+    home: Option<&Path>,
+    env: &Env,
+    refs: &str,
+    remote_url: Option<&str>,
+) -> Vec<String> {
+    let mut branches = pushed_branches(refs);
+    if refs.trim().is_empty() {
+        branches.extend(current_branch(cwd));
     }
+    if branches.is_empty() {
+        return Vec::new();
+    }
+    match check(cwd, home, env, true, Vec::new(), branches, remote_url).await {
+        Ok(lines) => lines,
+        Err(why) => vec![format!("axl guard: {why}; skipped ({PUSH_TAIL})")],
+    }
+}
+
+async fn check(
+    cwd: &Path,
+    home: Option<&Path>,
+    env: &Env,
+    pushing: bool,
+    files: Vec<String>,
+    branches: Vec<String>,
+    remote_url: Option<&str>,
+) -> Result<Vec<String>, String> {
     let home = home.ok_or("no HOME, so no token")?;
     let dir = AxlDir::new(home);
     let session = find_any_session(home);
@@ -144,9 +196,69 @@ async fn check(cwd: &Path, home: Option<&Path>, env: &Env) -> Result<Vec<String>
     let reply = tokio::time::timeout(GUARD_TIMEOUT, send)
         .await
         .map_err(|_| "axle server timed out".to_string())??;
-    let mut out = main_lines(current_branch(cwd).as_deref(), &reply.held);
+    let tail = if pushing { PUSH_TAIL } else { TAIL };
+    if pushing {
+        return Ok(fixing_lines(&branches, remote_url, &reply.fixing, tail));
+    }
+    let mut out = main_lines(branches.first().map(String::as_str), &reply.held);
+    out.extend(fixing_lines(&branches, None, &reply.fixing, tail));
     out.extend(lines(&reply.overlaps));
     Ok(out)
+}
+
+/// One line per branch of `branches` another session's follow-up is fixing the PR of (one
+/// pusher per PR); the server leaves out a follow-up this session holds. With the push's
+/// `remote_url`, a remote that is plainly another repository than the PR's is left out.
+fn fixing_lines(
+    branches: &[String],
+    remote_url: Option<&str>,
+    fixing: &[Fixing],
+    tail: &str,
+) -> Vec<String> {
+    fixing
+        .iter()
+        .filter(|f| branches.contains(&f.branch))
+        .filter(|f| match (remote_url, &f.repo) {
+            (Some(url), Some(repo)) => same_repo(url, repo),
+            _ => true,
+        })
+        .map(|f| {
+            format!(
+                "axl guard: PR #{}'s branch is being fixed by {} under follow-up {}; pushing now \
+                 can race their push ({tail})",
+                f.pr,
+                clean(&f.agent, LABEL_CHARS),
+                clean(&f.followup, LABEL_CHARS),
+            )
+        })
+        .collect()
+}
+
+/// Whether the remote `url` may be the PR's repository `repo` (`owner/name`): a URL that does
+/// not read as `host/path` (a local path) counts, since the warning is only a hint.
+fn same_repo(url: &str, repo: &str) -> bool {
+    match crate::bridge::project::normalize_origin(url) {
+        Some(key) => key.ends_with(&format!("/{}", repo.to_lowercase())),
+        None => true,
+    }
+}
+
+/// The branches a push updates, from the pre-push hook's stdin (`<local ref> <local sha>
+/// <remote ref> <remote sha>` per line): each remote ref under `refs/heads/`, deletions left
+/// out.
+pub fn pushed_branches(refs: &str) -> Vec<String> {
+    refs.lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let [_, local_sha, remote, _] = w.as_slice() else {
+                return None;
+            };
+            if local_sha.bytes().all(|b| b == b'0') {
+                return None;
+            }
+            remote.strip_prefix("refs/heads/").map(str::to_string)
+        })
+        .collect()
 }
 
 /// The checked-out branch (`git symbolic-ref --short -q HEAD`); `None` when HEAD is detached
@@ -311,7 +423,31 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckOverlap, MAX_LISTED, TAIL, lines, main_lines};
+    use super::{CheckOverlap, MAX_LISTED, TAIL, lines, main_lines, pushed_branches, same_repo};
+
+    #[test]
+    fn another_repository_is_not_the_prs() {
+        assert!(same_repo("git@github.com:Acme/Web.git", "acme/web"));
+        assert!(same_repo("https://github.com/acme/web", "acme/web"));
+        assert!(!same_repo("https://github.com/acme/web-fork", "acme/web"));
+        assert!(!same_repo("https://github.com/other/web", "acme/web"));
+        assert!(
+            same_repo("/srv/git/web.git", "acme/web"),
+            "a local path may be it"
+        );
+    }
+
+    #[test]
+    fn pushed_branches_are_the_remote_heads_updated() {
+        let z = "0".repeat(40);
+        let a = "a".repeat(40);
+        let refs = format!(
+            "HEAD {a} refs/heads/fix-me {z}\nrefs/heads/x {z} refs/heads/gone {a}\n\
+             refs/tags/v1 {a} refs/tags/v1 {z}\nodd line\n"
+        );
+        assert_eq!(pushed_branches(&refs), ["fix-me"]);
+        assert!(pushed_branches("").is_empty());
+    }
 
     fn overlap(title: &str) -> CheckOverlap {
         CheckOverlap {

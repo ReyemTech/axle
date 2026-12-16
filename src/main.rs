@@ -87,10 +87,11 @@ enum Command {
     /// Wait for this session's next wake and print it: the receiver an agent (or an
     /// asyncRewake hook) runs in harnesses Axle cannot wake from outside
     Watch(axle::cli::watch::WatchArgs),
-    /// The git pre-commit guard `axl install --git-guard` installs: warns when staged files
-    /// are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+    /// The git pre-commit and pre-push guards `axl install --git-guard` installs: warn when
+    /// staged files are reserved by other live work in the project, or when another agent's
+    /// follow-up is fixing this branch's PR. Always exits 0 (never blocks a commit or push)
     Guard {
-        /// pre-commit (anything else is ignored)
+        /// pre-commit or pre-push (anything else is ignored)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -159,8 +160,9 @@ enum Command {
         /// Name this machine (the host part of its agents' labels) instead of asking
         #[arg(long, value_name = "NAME")]
         host: Option<String>,
-        /// Only install the git pre-commit guard in the current repository (it warns when
-        /// staged files are reserved by other live work; it never blocks a commit)
+        /// Only install the git pre-commit and pre-push guards in the current repository (they
+        /// warn when staged files are reserved by other live work, or when another agent's
+        /// follow-up is fixing the branch's PR; they never block a commit or push)
         #[arg(
             long,
             conflicts_with_all = ["server", "code", "local", "port", "harness", "force", "host", "codex_launcher"]
@@ -729,11 +731,13 @@ async fn main() -> ExitCode {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),
-                "axl guard: internal error; commit continues"
+                "axl guard: internal error; warning only, git continues"
             );
         }));
-        if std::env::args().nth(2).as_deref() == Some("pre-commit") {
-            guard_pre_commit().await;
+        match std::env::args().nth(2).as_deref() {
+            Some("pre-commit") => guard_run(false).await,
+            Some("pre-push") => guard_run(true).await,
+            _ => {}
         }
         std::process::exit(0);
     }
@@ -916,27 +920,47 @@ async fn main() -> ExitCode {
 }
 
 /// Never fails: every problem is at most one stderr line, and stdout stays empty.
-/// `axl guard pre-commit`: the warning on stderr, under a hard ceiling; always exit 0.
-async fn guard_pre_commit() {
+/// `axl guard pre-commit` (or `pre-push`, with `push`): the warning on stderr, under a hard
+/// ceiling; always exit 0.
+async fn guard_run(push: bool) {
     use std::io::Write;
-    let work = async {
+    let tail = if push {
+        axle::hook::guard::PUSH_TAIL
+    } else {
+        axle::hook::guard::TAIL
+    };
+    let work = async move {
         let cwd = std::env::current_dir().ok()?;
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let env = axle::bridge::project::Env::from_process();
-        Some(axle::hook::guard::pre_commit(&cwd, home.as_deref(), &env).await)
+        Some(if push {
+            // The refs git is about to update; nothing from a terminal (a run by hand).
+            // SAFETY: isatty has no preconditions.
+            let refs = if unsafe { libc::isatty(0) } == 1 {
+                String::new()
+            } else {
+                tokio::task::spawn_blocking(|| {
+                    use std::io::Read;
+                    let mut buf = String::new();
+                    let _ = std::io::stdin().take(1 << 16).read_to_string(&mut buf);
+                    buf
+                })
+                .await
+                .unwrap_or_default()
+            };
+            // `axl guard pre-push <remote> <url>`, as git runs the hook.
+            let url = std::env::args().nth(4);
+            axle::hook::guard::pre_push(&cwd, home.as_deref(), &env, &refs, url.as_deref()).await
+        } else {
+            axle::hook::guard::pre_commit(&cwd, home.as_deref(), &env).await
+        })
     };
     let lines =
         match tokio::time::timeout(axle::hook::guard::GUARD_CEILING, tokio::spawn(work)).await {
             Ok(Ok(Some(lines))) => lines,
-            Ok(Ok(None)) => vec![format!(
-                "axl guard: no working directory; skipped ({})",
-                axle::hook::guard::TAIL
-            )],
+            Ok(Ok(None)) => vec![format!("axl guard: no working directory; skipped ({tail})")],
             Ok(Err(_)) => Vec::new(), // the panic hook already wrote the one line
-            Err(_) => vec![format!(
-                "axl guard: timed out; skipped ({})",
-                axle::hook::guard::TAIL
-            )],
+            Err(_) => vec![format!("axl guard: timed out; skipped ({tail})")],
         };
     let mut err = std::io::stderr().lock();
     for l in lines {

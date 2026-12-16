@@ -156,23 +156,39 @@ fn install_creates_an_executable_hook_and_uninstall_deletes_it() {
     assert!(text.contains(&format!("'{}'", axl().display())), "{text}");
     let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
     assert_eq!(mode & 0o111, 0o111, "executable: {mode:o}");
+    // The pre-push hook runs the push guard.
+    let push_hook = repo.join(".git/hooks/pre-push");
+    let push_text = std::fs::read_to_string(&push_hook).unwrap();
+    assert!(
+        push_text.contains("guard pre-push \"$@\" || :"),
+        "{push_text}"
+    );
+    let mode = std::fs::metadata(&push_hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111, "executable: {mode:o}");
     assert_eq!(
         guards(&t),
-        vec![GitGuardEntry {
-            hook: hook.clone(),
-            created: true
-        }]
+        vec![
+            GitGuardEntry {
+                hook: hook.clone(),
+                created: true
+            },
+            GitGuardEntry {
+                hook: push_hook.clone(),
+                created: true
+            }
+        ]
     );
 
     // Idempotent: a second run changes nothing and keeps the first record.
     let again = install(&t, &repo).unwrap();
     assert!(again.contains("already installed"), "{again}");
     assert_eq!(std::fs::read_to_string(&hook).unwrap(), text);
-    assert_eq!(guards(&t).len(), 1);
+    assert_eq!(guards(&t).len(), 2);
 
     let out = uninstall(&t).unwrap();
     assert!(out.contains("Git guard: removed"), "{out}");
     assert!(!hook.exists(), "a hook the guard created is deleted");
+    assert!(!push_hook.exists(), "both hooks");
     assert!(backups(&repo.join(".git/hooks")).is_empty());
     // Nothing left to record: the manifest file goes.
     assert!(
@@ -604,4 +620,286 @@ async fn warns_when_committing_to_main_while_holding_a_task() {
     let c = commit_async(&t, &["docs/d.md"], &envs).await;
     ok(&c);
     assert_eq!(String::from_utf8_lossy(&c.stderr), "", "detached");
+}
+
+/// `git push` of the checked-out branch to a local bare remote, through the pre-push hook.
+fn push(repo: &Path, home: &Path, envs: &[(&str, &str)]) -> Output {
+    push_to(repo, home, "HEAD", envs)
+}
+
+fn push_to(repo: &Path, home: &Path, refspec: &str, envs: &[(&str, &str)]) -> Output {
+    git(repo, home, &["push", "-q", "local", refspec], envs)
+}
+
+/// `push` off the async runtime.
+async fn push_async(t: &Temp, envs: &[(&str, &str)]) -> Output {
+    push_spec_async(t, "HEAD", envs).await
+}
+
+async fn push_spec_async(t: &Temp, refspec: &str, envs: &[(&str, &str)]) -> Output {
+    let refspec = refspec.to_string();
+    let (repo, home) = (t.repo(), t.home());
+    let envs: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        push_to(&repo, &home, &refspec, &envs)
+    })
+    .await
+    .unwrap()
+}
+
+/// A bare repository as the `local` remote of `repo`.
+fn bare_remote(t: &Temp, repo: &Path) {
+    let bare = t.0.join("remote.git");
+    ok(&git(
+        &t.0,
+        &t.home(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+        &[],
+    ));
+    ok(&git(
+        repo,
+        &t.home(),
+        &["remote", "add", "local", bare.to_str().unwrap()],
+        &[],
+    ));
+}
+
+fn as_session(t: &Temp, server: &str, session: SessionId) {
+    let session_file = axle::bridge::session_file::path(&t.home(), std::process::id());
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_file,
+        json!({
+            "session_id": session,
+            "project_key": PROJECT,
+            "server_url": server,
+            "harness": "claude-code",
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// A task `owner` holds with PR #7 on branch `fix-me`, and its follow-up `fixer` holds.
+async fn followup_held(state: &AppState, owner: SessionId, fixer: SessionId) -> TaskId {
+    use axle::service::identity::IdentityService;
+    use axle::service::tasks::{Caller, NewTask};
+    let project = state
+        .store
+        .get_project_by_key(PROJECT)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let load = |s| async move {
+        IdentityService::load(&*state.store, s)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let parent = state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "parent".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .tasks
+        .claim(&load(owner).await, parent.id)
+        .await
+        .unwrap();
+    state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            parent.id,
+            "https://github.com/acme/platform-infra/pull/7",
+        )
+        .await
+        .unwrap();
+    let now = state.clock.now();
+    state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/platform-infra".into(),
+                number: 7,
+                state: axle::domain::PrState::Open,
+                title: "Change".into(),
+                head_ref: "fix-me".into(),
+                head_sha: "aa1".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("the task holds the PR");
+    let sub = state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                parent_id: Some(parent.id),
+                title: "Fix CI on PR #7".into(),
+                body: "Fix it.\n\nAxle follow-up round: github.com/acme/platform-infra#7 \
+                       pr_followup:ci round:1"
+                    .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    state.tasks.claim(&load(fixer).await, sub.id).await.unwrap();
+    sub.id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warns_on_a_branch_another_sessions_followup_is_fixing() {
+    let (state, token, server, mine, other, _db) = live().await;
+    let t = Temp::new();
+    let repo = repo(&t);
+    install(&t, &repo).unwrap();
+    bare_remote(&t, &repo);
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "fix-me"], &[]));
+    let sub = followup_held(&state, mine, other).await;
+    let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")];
+    let want = format!(
+        "axl guard: PR #7's branch is being fixed by github.com/acme/platform-infra/mac/claude-code \
+         under follow-up {}; pushing now can race their push",
+        axle::domain::short_id(sub)
+    );
+
+    // The task's owner pushes (and commits) to the branch: one warning, and git goes on.
+    as_session(&t, &server, mine);
+    let p = push_async(&t, &envs).await;
+    ok(&p);
+    let err = String::from_utf8_lossy(&p.stderr).to_string();
+    let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("axl guard")).collect();
+    assert_eq!(
+        lines,
+        [format!("{want} (warning only; push continues)")],
+        "{err}"
+    );
+    let c = commit_async(&t, &["docs/a.md"], &envs).await;
+    ok(&c);
+    let err = String::from_utf8_lossy(&c.stderr).to_string();
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [format!("{want} (warning only; commit continues)")],
+        "{err}"
+    );
+
+    // The follow-up's holder commits and pushes without a warning.
+    as_session(&t, &server, other);
+    let c = commit_async(&t, &["docs/b.md"], &envs).await;
+    ok(&c);
+    assert_eq!(String::from_utf8_lossy(&c.stderr), "", "the holder");
+    let p = push_async(&t, &envs).await;
+    ok(&p);
+    let err = String::from_utf8_lossy(&p.stderr).to_string();
+    assert!(!err.contains("axl guard"), "{err}");
+
+    // Another branch: nothing.
+    as_session(&t, &server, mine);
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "elsewhere"], &[]));
+    let p = push_async(&t, &envs).await;
+    ok(&p);
+    assert!(!String::from_utf8_lossy(&p.stderr).contains("axl guard"));
+
+    // From that other branch, a push whose refspec names the held branch warns.
+    let c = commit_async(&t, &["docs/c.md"], &envs).await;
+    ok(&c);
+    let p = push_spec_async(&t, "HEAD:fix-me", &envs).await;
+    ok(&p);
+    let err = String::from_utf8_lossy(&p.stderr).to_string();
+    assert!(err.contains(&want), "{err}");
+}
+
+#[test]
+fn a_chained_pre_push_hook_still_reads_the_refs() {
+    let t = Temp::new();
+    let repo = repo(&t);
+    let hook = repo.join(".git/hooks/pre-push");
+    let seen = t.0.join("seen");
+    std::fs::write(&hook, format!("#!/bin/sh\ncat > '{}'\n", seen.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install(&t, &repo).unwrap();
+    bare_remote(&t, &repo);
+    ok(&push(&repo, &t.home(), &[]));
+    let refs = std::fs::read_to_string(&seen).unwrap();
+    assert!(refs.contains("refs/heads/main"), "{refs:?}");
+}
+
+#[test]
+fn push_guard_fails_open_when_axle_is_down() {
+    let t = Temp::new();
+    let repo = repo(&t);
+    install(&t, &repo).unwrap();
+    bare_remote(&t, &repo);
+    let p = push(
+        &repo,
+        &t.home(),
+        &[
+            ("AXL_TOKEN", "tok"),
+            ("AXL_SERVER_URL", "http://127.0.0.1:9"),
+        ],
+    );
+    ok(&p);
+    let err = String::from_utf8_lossy(&p.stderr);
+    let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("axl guard")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].contains("push continues"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warns_when_the_owner_holds_its_own_followup_and_on_empty_commits() {
+    let (state, token, server, mine, other, _db) = live().await;
+    let t = Temp::new();
+    let repo = repo(&t);
+    install(&t, &repo).unwrap();
+    bare_remote(&t, &repo);
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "fix-me"], &[]));
+    // The PR's owner session took its own follow-up: still the one pusher for anyone else.
+    let sub = followup_held(&state, other, other).await;
+    let envs = [("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")];
+    as_session(&t, &server, mine);
+    let p = push_async(&t, &envs).await;
+    ok(&p);
+    let err = String::from_utf8_lossy(&p.stderr).to_string();
+    assert!(err.contains(&axle::domain::short_id(sub)), "{err}");
+    // An empty commit on the branch is checked too.
+    let (r, h) = (t.repo(), t.home());
+    let envs2: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let c = tokio::task::spawn_blocking(move || {
+        let envs: Vec<(&str, &str)> = envs2
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        git(&r, &h, &["commit", "-q", "--allow-empty", "-m", "e"], &envs)
+    })
+    .await
+    .unwrap();
+    ok(&c);
+    let err = String::from_utf8_lossy(&c.stderr).to_string();
+    assert!(err.contains("pushing now can race their push"), "{err}");
 }

@@ -1027,11 +1027,13 @@ impl WakeService {
             return Ok(());
         };
         let (key, from) = self.labels(task).await?;
+        let text = wake_text(WakeTrigger::Restack, Some((task, &key, &from)))
+            + &self.pusher_lines(task).await;
         bus.publish(wake_event(
             session,
             Some(task.id),
             WakeTrigger::Restack,
-            wake_text(WakeTrigger::Restack, Some((task, &key, &from))),
+            text,
             steer_ok(WakeTrigger::Restack, true),
             Some(id.to_string()),
         ))
@@ -2829,7 +2831,7 @@ impl WakeService {
             Some(t) if trigger == WakeTrigger::DependencyReady => self.ready_detail(t).await,
             _ => None,
         };
-        let text = match task {
+        let mut text = match task {
             Some(t) => match self.labels(t).await {
                 Ok((key, from)) => wake_text_ready(trigger, Some((t, &key, &from)), ready.as_ref()),
                 Err(e) => {
@@ -2839,6 +2841,9 @@ impl WakeService {
             },
             None => wake_text(trigger, None),
         };
+        if let Some(t) = task.filter(|_| owns_task) {
+            text.push_str(&self.pusher_lines(t).await);
+        }
         self.emit(wake_event(
             session,
             task.map(|t| t.id),
@@ -2898,6 +2903,12 @@ impl WakeService {
             return;
         };
         let mut text = deferred_wake_text_ready(&entries, &ready);
+        for (_, task, ..) in entries
+            .iter()
+            .filter(|e| e.1.owner_session_id == Some(session))
+        {
+            text.push_str(&self.pusher_lines(task).await);
+        }
         if inbox_due {
             text.push_str("\nThere is also a taskless inbox wake; call fetch_inbox.");
         }
@@ -2911,6 +2922,12 @@ impl WakeService {
             Some(new_wake_id()),
         ))
         .await;
+    }
+
+    /// One pusher per PR: a line per follow-up of `task` another session holds, naming the
+    /// branch its owner must not push to (each after a newline; empty when none).
+    async fn pusher_lines(&self, task: &Task) -> String {
+        crate::service::delivery::followup::owner_lines(&*self.store, task, self.clock.now()).await
     }
 
     /// The task's project key, and its author as `<label> in <project>` for the title's frame

@@ -60,12 +60,12 @@ flowchart TB
 | Health window | `src/health.rs`, `ui::admin_health` | The last hour of request timings by route, pool waits, background loop passes and slow UI requests, in one-minute slots with bounded routes; owned by `Metrics` and fed from the same calls, read by `/ui/admin/health` without Prometheus. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
 | Bridge | `src/bridge/` | Stdio MCP proxy, project detection, presence loop, session file, per-request chat sessions for shared-process harnesses such as OpenCode (`natives.rs`), wake listener and per-harness wake adapters (`adapters/`). |
-| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit guard (`axl guard pre-commit`, `POST /v1/reservations/check`), also fail-open. |
+| Hook | `src/hook/` | Claude Code and Codex hooks; strictly fail-open. Each sends an activity report (`POST /v1/activity`): a heartbeat, plus what it saw of subagents. `guard.rs` is the git pre-commit and pre-push guard (`axl guard pre-commit|pre-push`, `POST /v1/reservations/check`), also fail-open. |
 | Delegations | `src/service/delegations.rs`, `src/store/delegations.rs` | The subagents a session dispatched, recorded from the hooks' activity reports. |
 | File reservations | `src/store/reservations.rs` (validation and the overlap rule), `src/service/tasks.rs` (`declare_paths`) | The paths a task declares it touches; overlaps with other live tasks are reported, never blocked. |
 | Review jobs | `src/store/review_jobs.rs` | The local reviewer fallback: review jobs a reviewer worker claims under a lease (never the author's agent or its tokens), and the append-only receipts it posts, bound to the job's head and lease holder. |
 | Token usage | `src/usage/`, `src/service/usage.rs` | `src/usage/` runs on agent machines (log parsers, cursor, billing detection, report) and holds the price table; `src/service/usage.rs` validates and stores what `POST /v1/usage` receives. |
-| Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. `git_guard.rs` (with `src/cli/git_guard.rs`) writes and removes the git pre-commit guard. |
+| Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. `git_guard.rs` (with `src/cli/git_guard.rs`) writes and removes the git pre-commit and pre-push guards. |
 | Enrollment | `src/http/enroll.rs`, `src/http/install_script.rs`, `src/ui/connect.rs` | Unauthenticated `/v1/enroll` and `/v1/login/*` (per-IP limited), `GET /install.sh`, and the Connect a machine and `/ui/connect` pages. |
 
 ### Vendored web UI scripts and font

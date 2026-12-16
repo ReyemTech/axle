@@ -141,6 +141,99 @@ impl Notifier {
         if nudges_engine(kind) {
             self.nudge_engine(task).await;
         }
+        if crate::service::delivery::followup::followup_pr(task).is_some() {
+            self.pusher_note(task).await;
+        }
+    }
+
+    /// One pusher per PR: when follow-up `task` comes to be held by a session other than the
+    /// owner of the task holding its PR, that task's thread is told who now pushes to the
+    /// PR's branch; when it no longer is (done, cancelled, released, taken by the owner), that
+    /// the owner may push again, or who still holds the branch when another follow-up of that
+    /// PR does. Each note is posted once, against the newest such note about `task`. No wake:
+    /// the owner's next wake about the task carries the line too.
+    pub(crate) async fn pusher_note(&self, task: &Task) {
+        use crate::service::delivery::followup::{
+            FREE_SUBJECT, HELD_SUBJECT, pr_task, pushers, pushers_of,
+        };
+        let now = self.clock.now();
+        let read = async {
+            let Some((owner, pr)) = pr_task(&*self.store, task).await? else {
+                return Ok(None);
+            };
+            let mut held = pushers(&*self.store, vec![task.clone()], now).await?;
+            held.retain(|p| !p.owner_held());
+            // Another follow-up of the same PR still holding its branch.
+            let other = pushers_of(&*self.store, &owner, now)
+                .await?
+                .into_iter()
+                .find(|p| {
+                    p.followup.id != task.id
+                        && Some(p.number) == pr.number
+                        && p.repo.eq_ignore_ascii_case(&pr.repo)
+                });
+            let thread = self.store.task_thread(owner.id).await?;
+            Ok::<_, crate::store::StoreError>(Some((owner.id, held, other, thread)))
+        };
+        let (parent, held, other, thread) = match read.await {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!(
+                    "axl: cannot read follow-up {} for its owner note: {e}",
+                    task.id
+                );
+                return;
+            }
+        };
+        let id = crate::domain::short_id(task.id);
+        // A note's own follow-up: a held note names it once, a free note starts with it (and
+        // may name another holder after).
+        let last = thread.iter().rev().find(|m| match m.subject.as_deref() {
+            Some(HELD_SUBJECT) => m.body.contains(&format!("(follow-up {id})")),
+            Some(FREE_SUBJECT) => m.body.starts_with(&format!("Follow-up {id} ")),
+            _ => false,
+        });
+        let (subject, body) = match (held.first(), last) {
+            (Some(p), last) => {
+                let body = p.owner_line();
+                if last.is_some_and(|m| m.body == body) {
+                    return;
+                }
+                (HELD_SUBJECT, body)
+            }
+            (None, Some(m)) if m.subject.as_deref() == Some(HELD_SUBJECT) => {
+                let state = match task.status {
+                    TaskStatus::Done | TaskStatus::Delivering => "done",
+                    TaskStatus::Cancelled => "cancelled",
+                    _ => "no longer held by another session",
+                };
+                let body = match other {
+                    Some(o) => format!("Follow-up {id} is {state}. {}", o.owner_line()),
+                    None => format!("Follow-up {id} is {state}: you can push again."),
+                };
+                (FREE_SUBJECT, body)
+            }
+            _ => return,
+        };
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(parent),
+            subject: Some(subject.to_string()),
+            body,
+            importance: Importance::Normal,
+            task_id: Some(parent),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        match self.store.insert_message(&message, None).await {
+            Ok(stored) => self.message_created(&stored).await,
+            Err(e) => eprintln!("axl: cannot post the pusher note on task {parent}: {e}"),
+        }
     }
 
     /// Recheck the task's remaining current PR after an unlink changes its tracked PR set.
