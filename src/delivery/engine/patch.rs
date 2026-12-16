@@ -181,8 +181,10 @@ pub fn apply(
                 check: None,
                 review: None,
                 head: None,
+                folded: false,
             });
-            super::model::trim_patches(&mut s.patches);
+            let lost = super::model::trim_patches(&mut s.patches);
+            s.stale = s.stale.union(lost);
             return PatchOutcome::Applied { written, staled };
         }
         return PatchOutcome::Ignored("already in the snapshot");
@@ -244,6 +246,7 @@ pub fn apply(
         check: None,
         review: None,
         head: None,
+        folded: false,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -305,6 +308,7 @@ pub fn apply_fact(
             _ => None,
         },
         head: Some(s.change.head_sha.clone()),
+        folded: false,
     });
     PatchOutcome::Applied { written, staled }
 }
@@ -643,6 +647,7 @@ pub fn rebase(read: &mut PrSnapshot, stored: &PrSnapshot) -> Vec<Judged> {
         && !later.contains(SnapField::Checks)
         && at_head(p, &read.change.head_sha)
         && at_head(p, &stored.change.head_sha)
+        && !before.iter().any(|p| p.folded)
     {
         judged.push(Judged {
             field: ROLLUP_FIELD,

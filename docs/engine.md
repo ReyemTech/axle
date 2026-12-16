@@ -263,7 +263,9 @@ Check, review and merge-group deliveries patch the one item they name, on an ope
 - **Shadow rollup.** Each patched check also derives the combined result from the stored
   checks (any failing: failing; else any pending: pending; else passing). Nothing acts on
   it yet: a full read compares it with GitHub's and counts it as the `rollup` drift field,
-  which decides whether a later release can trust it.
+  which decides whether a later release can trust it. A snapshot keeps the last 20 patches;
+  when an older check or review patch is folded out of that history, the checks (or
+  reviews) are marked stale and the next read judges neither those items nor the rollup.
 
 - **Order.** A payload whose `updated_at` is newer than the snapshot's writes the fields it
   changes; an older one is ignored; one in the same second that states other values marks

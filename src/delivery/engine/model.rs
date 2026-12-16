@@ -898,7 +898,8 @@ impl PrSnapshot {
                 .map_or(p.received_at, |t| t.max(p.received_at)),
         );
         self.patches.push(p);
-        trim_patches(&mut self.patches);
+        let lost = trim_patches(&mut self.patches);
+        self.stale = self.stale.union(lost);
     }
 
     /// The landing view that describes this snapshot (`LandingView::describes`).
@@ -1167,7 +1168,11 @@ mod fresh_serde {
 /// newest, else the oldest entry. The next entry takes its fields, stale marks and the
 /// later of the two watermarks, so the newest entry is never dropped and a read in flight
 /// still re-applies every field and the latest order since it started.
-pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
+///
+/// Returns the item fields (checks, reviews) whose patch lost its item to a fold: the next
+/// entry is marked `folded` and stales them, so a read replays and judges no incomplete set.
+pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) -> FieldSet {
+    let mut lost = FieldSet::EMPTY;
     while patches.len() > PATCH_HISTORY_MAX {
         let last = patches.len() - 1;
         let i = patches[..last]
@@ -1179,7 +1184,20 @@ pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
         next.fields = next.fields.union(gone.fields);
         next.staled = next.staled.union(gone.staled);
         next.updated_at = next.updated_at.max(gone.updated_at);
+        let mut items = FieldSet::EMPTY;
+        if gone.check.is_some() {
+            items.insert(SnapField::Checks);
+        }
+        if gone.review.is_some() {
+            items.insert(SnapField::Reviews);
+        }
+        if gone.folded || !items.is_empty() {
+            next.folded = true;
+            next.staled = next.staled.union(items);
+            lost = lost.union(items);
+        }
     }
+    lost
 }
 
 /// How many applied patches a snapshot keeps (`PrSnapshot::record_patch`).
@@ -1217,6 +1235,10 @@ pub struct AppliedPatch {
     /// The head the check or review was patched at: replayed or judged only at that head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// An older patch with a check or review was folded into this one (`trim_patches`): its
+    /// item is lost, so the next read judges neither those items nor the shadow rollup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
 }
 
 #[cfg(test)]
@@ -1458,6 +1480,7 @@ mod tests {
                 check: None,
                 review: None,
                 head: None,
+                folded: false,
                 fields: FieldSet::of(&[SnapField::Checks]),
             });
         }
@@ -1799,5 +1822,36 @@ mod tests {
         assert!(!threads(vec![settled.clone(), reworded.clone()]).re_raised(&reworded, asked));
         let later = thread("codex[bot]", 9, 10, true, false);
         assert!(!threads(vec![later, again.clone()]).re_raised(&again, asked));
+    }
+
+    #[test]
+    fn a_fold_that_loses_a_check_stales_the_checks() {
+        let mut s = crate::delivery::engine::review::tests::snapshot("aaa");
+        let at = datetime!(2026-12-09 12:00 UTC);
+        for i in 0..21 {
+            s.record_patch(AppliedPatch {
+                event: "check_run".into(),
+                delivery: None,
+                received_at: at + time::Duration::seconds(i),
+                updated_at: None,
+                fields: FieldSet::of(&[SnapField::Checks]),
+                staled: FieldSet::EMPTY,
+                check: Some(Check {
+                    name: format!("job{i}"),
+                    source: None,
+                    state: CheckState::Passing,
+                    required: false,
+                    url: None,
+                }),
+                review: None,
+                head: Some("aaa".into()),
+                folded: false,
+            });
+        }
+        assert_eq!(s.patches.len(), PATCH_HISTORY_MAX);
+        assert!(s.patches[0].folded);
+        assert!(s.patches[0].staled.contains(SnapField::Checks));
+        assert!(s.stale.contains(SnapField::Checks));
+        assert!(!s.stale.contains(SnapField::Reviews));
     }
 }
