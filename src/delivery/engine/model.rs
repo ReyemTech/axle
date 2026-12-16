@@ -1162,24 +1162,23 @@ mod fresh_serde {
     }
 }
 
-/// Keeps `patches` at most `PATCH_HISTORY_MAX` long: the oldest order-only entries (no field
-/// written or marked stale) go first; then the oldest, whose fields fold into the next one,
-/// so a read in flight still re-applies every field a patch changed since it started.
+/// Keeps `patches` at most `PATCH_HISTORY_MAX` long by folding an entry into the one after
+/// it: the oldest order-only entry (no field written or marked stale) that is not the
+/// newest, else the oldest entry. The next entry takes its fields, stale marks and the
+/// later of the two watermarks, so the newest entry is never dropped and a read in flight
+/// still re-applies every field and the latest order since it started.
 pub(crate) fn trim_patches(patches: &mut Vec<AppliedPatch>) {
     while patches.len() > PATCH_HISTORY_MAX {
-        match patches
+        let last = patches.len() - 1;
+        let i = patches[..last]
             .iter()
             .position(|p| p.fields.is_empty() && p.staled.is_empty())
-        {
-            Some(i) => {
-                patches.remove(i);
-            }
-            None => {
-                let first = patches.remove(0);
-                patches[0].fields = patches[0].fields.union(first.fields);
-                patches[0].staled = patches[0].staled.union(first.staled);
-            }
-        }
+            .unwrap_or(0);
+        let gone = patches.remove(i);
+        let next = &mut patches[i];
+        next.fields = next.fields.union(gone.fields);
+        next.staled = next.staled.union(gone.staled);
+        next.updated_at = next.updated_at.max(gone.updated_at);
     }
 }
 

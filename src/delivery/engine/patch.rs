@@ -805,6 +805,37 @@ mod tests {
     }
 
     #[test]
+    fn a_repeat_after_a_full_history_keeps_the_newest_watermark() {
+        let mut s = snap();
+        // 20 field changes fill the history.
+        for i in 1..=super::super::model::PATCH_HISTORY_MAX as i64 {
+            let mut d = fact(T + time::Duration::minutes(i));
+            d.draft = i % 2 == 1;
+            go(&mut s, &d);
+        }
+        assert!(s.patches.iter().all(|p| !p.fields.is_empty()));
+        // A newer repeat: kept as the newest entry with its watermark.
+        let at = T + time::Duration::minutes(50);
+        let mut r = fact(at);
+        r.draft = s.change.draft;
+        go(&mut s, &r);
+        assert_eq!(s.patches.len(), super::super::model::PATCH_HISTORY_MAX);
+        let newest = s.patches.last().unwrap();
+        assert_eq!(newest.updated_at, Some(at));
+        assert!(newest.fields.is_empty());
+        // The oldest field change folded into the next, not lost.
+        assert!(s.patches[0].fields.contains(SnapField::Draft));
+        // A read that started before all of them keeps the newest order.
+        let mut read = snapshot("aaa");
+        read.change.updated_at = Some(T);
+        read.read_started_at = Some(T);
+        read.taken_at = T + time::Duration::hours(1);
+        read.mark_full_read(T);
+        rebase(&mut read, &s);
+        assert_eq!(read.change.updated_at, Some(at));
+    }
+
+    #[test]
     fn a_retarget_drops_the_cached_diff() {
         let mut s = snap();
         s.change.files_listed = true;
