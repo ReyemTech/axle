@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use time::OffsetDateTime;
 
-use super::merges;
+use super::merges::MergeRecord;
 use super::model::{AppliedPatch, CrState, FieldSet, PrSnapshot, SnapField};
 use super::project::Projector;
 use super::webhook::{PrFact, QueueMove};
@@ -421,10 +421,10 @@ pub enum ReadStored {
 
 /// Stores `snap`, a full read whose data came from `source`: inserted while no row exists,
 /// else rebased onto the stored row (`rebase`) and written under its revision, so a webhook
-/// patch received during the read is kept. Its merge is recorded before each write
-/// (`merges::record`, upserted by PR, so a later winning write records over a losing one,
-/// and a failed record leaves nothing stored for the retry to skip), and the patches it
-/// judged are counted at `now`.
+/// patch received during the read is kept. Its merge is recorded in the write's own
+/// transaction (`Store::write_pr_snapshot_merge`): only a winning write records, and a
+/// failure stores neither, so the retry records it. The patches it judged are counted at
+/// `now`.
 pub async fn store_read(
     store: &dyn Store,
     snap: &PrSnapshot,
@@ -442,9 +442,13 @@ pub async fn store_read(
     for _ in 0..CAS_TRIES {
         let Some(row) = store.pr_snapshot(&key).await? else {
             let value = value_of(snap);
-            merges::record(store, snap).await?;
+            let merge = MergeRecord::of(snap);
             if store
-                .insert_pr_snapshot(&snapshot_write(snap, &key, &value))
+                .write_pr_snapshot_merge(
+                    &snapshot_write(snap, &key, &value),
+                    None,
+                    merge.as_ref().map(|m| m.write(snap)).as_ref(),
+                )
                 .await?
             {
                 return Ok(ReadStored::Stored);
@@ -460,9 +464,13 @@ pub async fn store_read(
             Err(_) => Vec::new(),
         };
         let value = value_of(&out);
-        merges::record(store, &out).await?;
+        let merge = MergeRecord::of(&out);
         if store
-            .replace_pr_snapshot(&snapshot_write(&out, &key, &value), row.revision)
+            .write_pr_snapshot_merge(
+                &snapshot_write(&out, &key, &value),
+                Some(row.revision),
+                merge.as_ref().map(|m| m.write(&out)).as_ref(),
+            )
             .await?
         {
             record_judged(store, &judged, now).await;
@@ -570,12 +578,15 @@ pub async fn apply_facts(
                     o.insert("source".into(), src.clone());
                 }
             }
-            // Before the write (upserted by PR): a failure fails the delivery with nothing
-            // stored, so its redelivery records it; a losing write's record is replaced by
-            // the winner's.
-            merges::record(store, &snap).await?;
+            // With the write, in one transaction: a failure stores neither, so the
+            // redelivery records it, and a losing write records nothing.
+            let merge = MergeRecord::of(&snap);
             if !store
-                .replace_pr_snapshot(&snapshot_write(&snap, &key, &value), row.revision)
+                .write_pr_snapshot_merge(
+                    &snapshot_write(&snap, &key, &value),
+                    Some(row.revision),
+                    merge.as_ref().map(|m| m.write(&snap)).as_ref(),
+                )
                 .await?
             {
                 continue;

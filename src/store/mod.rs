@@ -2173,6 +2173,16 @@ pub trait Store: Send + Sync {
         s: &SnapshotWrite<'_>,
         expected_revision: i64,
     ) -> StoreResult<bool>;
+    /// Writes snapshot `s` as `insert_pr_snapshot` does (`expected_revision` `None`) or as
+    /// `replace_pr_snapshot` does (`Some`), and in the same transaction records `merge` as
+    /// `record_delivery_merge` does, only when the write won: a lost write records nothing,
+    /// and a failure stores neither. Whether it wrote.
+    async fn write_pr_snapshot_merge(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: Option<i64>,
+        merge: Option<&DeliveryMergeWrite<'_>>,
+    ) -> StoreResult<bool>;
     // ---- patch drift (see `store::patch_drift`) ----
 
     /// Adds each write's counts to its (day, field, event) row, creating it at zero first.

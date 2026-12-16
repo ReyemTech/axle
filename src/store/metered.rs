@@ -3138,6 +3138,20 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn write_pr_snapshot_merge(
+        &self,
+        s: &SnapshotWrite<'_>,
+        expected_revision: Option<i64>,
+        merge: Option<&DeliveryMergeWrite<'_>>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "write_pr_snapshot_merge",
+            self.inner
+                .write_pr_snapshot_merge(s, expected_revision, merge),
+        )
+        .await
+    }
+
     async fn record_patch_drift(&self, rows: &[super::PatchDriftWrite<'_>]) -> StoreResult<()> {
         self.timed("record_patch_drift", self.inner.record_patch_drift(rows))
             .await

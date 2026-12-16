@@ -201,6 +201,141 @@ async fn facts_between(
     Ok(out)
 }
 
+/// Records `w` inside the caller's write transaction `tx` (`Store::record_delivery_merge`).
+pub(super) async fn record_merge(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    w: &DeliveryMergeWrite<'_>,
+) -> StoreResult<()> {
+    let seen: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT observed_at FROM delivery_merges
+          WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+    )
+    .bind(in_scope)
+    .bind(w.repo)
+    .bind(w.number)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let seen = seen.flatten().as_deref().map(ts::dec).transpose()?;
+    if stale_write(seen, w.observed_at) {
+        return Ok(());
+    }
+    let existing = merge_of(tx, in_scope, w.repo, w.number).await?;
+    let project = project_of(tx, in_scope, w.repo, w.number).await?;
+    let kind = match existing.as_ref().map(|e| e.merged_by_kind) {
+        Some(k) if k != MergedByKind::Forge => k,
+        _ if w.merged_by.is_some() => MergedByKind::Forge,
+        _ => axle_kind(tx, in_scope, w.repo, w.number).await?,
+    };
+    let row = merged_row(existing.as_ref(), w, project, kind);
+    if existing.as_ref() == Some(&row) {
+        if let Some(at) = w.observed_at {
+            sqlx::query(
+                "UPDATE delivery_merges SET observed_at = ?4
+                  WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+            )
+            .bind(in_scope)
+            .bind(w.repo)
+            .bind(w.number)
+            .bind(ts::enc(at))
+            .execute(&mut *tx)
+            .await?;
+        }
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO delivery_merges (scope_id, project_id, repo, number, title, merge_sha,
+             merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
+             observed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (scope_id, repo, number) DO UPDATE SET
+             project_id = excluded.project_id, title = excluded.title,
+             merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
+             merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
+             is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
+             reverts_number = excluded.reverts_number,
+             observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
+    )
+    .bind(in_scope)
+    .bind(row.project_id.map(|p| p.to_string()))
+    .bind(&row.repo)
+    .bind(row.number)
+    .bind(&row.title)
+    .bind(&row.merge_sha)
+    .bind(ts::enc(row.merged_at))
+    .bind(row.merged_by_kind.as_str())
+    .bind(row.is_release)
+    .bind(row.is_revert)
+    .bind(&row.reverts_sha)
+    .bind(row.reverts_number)
+    .bind(w.observed_at.map(ts::enc))
+    .execute(&mut *tx)
+    .await?;
+    if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
+        sqlx::query(
+            "DELETE FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(&row.repo)
+        .bind(row.number)
+        .execute(&mut *tx)
+        .await?;
+        for path in &row.files {
+            sqlx::query(
+                "INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(in_scope)
+            .bind(&row.repo)
+            .bind(row.number)
+            .bind(path)
+            .bind(ts::enc(row.merged_at))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE delivery_merge_files SET merged_at = ?4
+          WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+    )
+    .bind(in_scope)
+    .bind(&row.repo)
+    .bind(row.number)
+    .bind(ts::enc(row.merged_at))
+    .execute(&mut *tx)
+    .await?;
+    let near = facts_between(
+        tx,
+        in_scope,
+        &row.repo,
+        row.merged_at - FOLLOWUP_WINDOW,
+        row.merged_at + FOLLOWUP_WINDOW,
+    )
+    .await?;
+    let facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
+    for (number, link) in relink(&facts, row.merged_at) {
+        let stored = near
+            .iter()
+            .find(|m| m.number == number)
+            .and_then(|m| m.followup);
+        if stored == link {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(&row.repo)
+        .bind(number)
+        .bind(link.map(|l| l.of))
+        .bind(link.map(|l| l.kind.as_str()))
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     pub(super) async fn record_delivery_merge(
         &self,
@@ -208,134 +343,7 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let seen: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT observed_at FROM delivery_merges
-              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
-        )
-        .bind(in_scope)
-        .bind(w.repo)
-        .bind(w.number)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let seen = seen.flatten().as_deref().map(ts::dec).transpose()?;
-        if stale_write(seen, w.observed_at) {
-            tx.rollback().await?;
-            return Ok(());
-        }
-        let existing = merge_of(&mut tx, in_scope, w.repo, w.number).await?;
-        let project = project_of(&mut tx, in_scope, w.repo, w.number).await?;
-        let kind = match existing.as_ref().map(|e| e.merged_by_kind) {
-            Some(k) if k != MergedByKind::Forge => k,
-            _ if w.merged_by.is_some() => MergedByKind::Forge,
-            _ => axle_kind(&mut tx, in_scope, w.repo, w.number).await?,
-        };
-        let row = merged_row(existing.as_ref(), w, project, kind);
-        if existing.as_ref() == Some(&row) {
-            if let Some(at) = w.observed_at {
-                sqlx::query(
-                    "UPDATE delivery_merges SET observed_at = ?4
-                      WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
-                )
-                .bind(in_scope)
-                .bind(w.repo)
-                .bind(w.number)
-                .bind(ts::enc(at))
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            return Ok(());
-        }
-        sqlx::query(
-            "INSERT INTO delivery_merges (scope_id, project_id, repo, number, title, merge_sha,
-                 merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
-                 observed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT (scope_id, repo, number) DO UPDATE SET
-                 project_id = excluded.project_id, title = excluded.title,
-                 merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
-                 merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
-                 is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
-                 reverts_number = excluded.reverts_number,
-                 observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
-        )
-        .bind(in_scope)
-        .bind(row.project_id.map(|p| p.to_string()))
-        .bind(&row.repo)
-        .bind(row.number)
-        .bind(&row.title)
-        .bind(&row.merge_sha)
-        .bind(ts::enc(row.merged_at))
-        .bind(row.merged_by_kind.as_str())
-        .bind(row.is_release)
-        .bind(row.is_revert)
-        .bind(&row.reverts_sha)
-        .bind(row.reverts_number)
-        .bind(w.observed_at.map(ts::enc))
-        .execute(&mut *tx)
-        .await?;
-        if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
-            sqlx::query(
-                "DELETE FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
-            )
-            .bind(in_scope)
-            .bind(&row.repo)
-            .bind(row.number)
-            .execute(&mut *tx)
-            .await?;
-            for path in &row.files {
-                sqlx::query(
-                    "INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .bind(in_scope)
-                .bind(&row.repo)
-                .bind(row.number)
-                .bind(path)
-                .bind(ts::enc(row.merged_at))
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-        sqlx::query(
-            "UPDATE delivery_merge_files SET merged_at = ?4
-              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
-        )
-        .bind(in_scope)
-        .bind(&row.repo)
-        .bind(row.number)
-        .bind(ts::enc(row.merged_at))
-        .execute(&mut *tx)
-        .await?;
-        let near = facts_between(
-            &mut tx,
-            in_scope,
-            &row.repo,
-            row.merged_at - FOLLOWUP_WINDOW,
-            row.merged_at + FOLLOWUP_WINDOW,
-        )
-        .await?;
-        let facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
-        for (number, link) in relink(&facts, row.merged_at) {
-            let stored = near
-                .iter()
-                .find(|m| m.number == number)
-                .and_then(|m| m.followup);
-            if stored == link {
-                continue;
-            }
-            sqlx::query(
-                "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5
-                  WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
-            )
-            .bind(in_scope)
-            .bind(&row.repo)
-            .bind(number)
-            .bind(link.map(|l| l.of))
-            .bind(link.map(|l| l.kind.as_str()))
-            .execute(&mut *tx)
-            .await?;
-        }
+        record_merge(&mut tx, in_scope, w).await?;
         tx.commit().await?;
         Ok(())
     }

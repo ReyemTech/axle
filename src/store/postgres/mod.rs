@@ -2243,6 +2243,15 @@ impl Store for PostgresStore {
         PostgresStore::replace_pr_snapshot(self, s, expected_revision).await
     }
 
+    async fn write_pr_snapshot_merge(
+        &self,
+        s: &super::SnapshotWrite<'_>,
+        expected_revision: Option<i64>,
+        merge: Option<&DeliveryMergeWrite<'_>>,
+    ) -> StoreResult<bool> {
+        PostgresStore::write_pr_snapshot_merge(self, s, expected_revision, merge).await
+    }
+
     async fn record_patch_drift(&self, rows: &[super::PatchDriftWrite<'_>]) -> StoreResult<()> {
         PostgresStore::record_patch_drift(self, rows).await
     }

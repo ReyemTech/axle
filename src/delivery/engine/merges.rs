@@ -4,7 +4,7 @@
 
 use super::model::{CrState, PrSnapshot, SnapField};
 use super::project::{files_of, row_repo};
-use crate::delivery::followups::{is_release_branch, revert_marks};
+use crate::delivery::followups::{RevertMarks, is_release_branch, revert_marks};
 use crate::store::{DeliveryMergeWrite, Store, StoreResult};
 
 /// The branch `snap` names as its repo's default: the change's own, else the one read with
@@ -16,39 +16,67 @@ fn default_branch(snap: &PrSnapshot) -> Option<&str> {
         .or(snap.main.as_ref().map(|m| m.branch.as_str()))
 }
 
-/// Records `snap` when it is a merge into its repo's default branch; anything else is left
-/// alone. The forge does not say who merged yet, so the merger comes from Axle's records.
-/// A snapshot whose files are stale (a webhook patch after a push) waits for the full read
-/// that lists them.
-pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
-    if snap.stale.contains(SnapField::Files) {
-        return Ok(false);
+/// The owned parts of `snap`'s merge record (`MergeRecord::write` borrows them).
+pub struct MergeRecord {
+    repo: String,
+    merged_at: time::OffsetDateTime,
+    revert: RevertMarks,
+    files: Vec<String>,
+}
+
+impl MergeRecord {
+    /// The record `snap` makes when it is a merge into its repo's default branch; `None`
+    /// for anything else. A snapshot whose files are stale (a webhook patch after a push)
+    /// makes none: it waits for the full read that lists them.
+    pub fn of(snap: &PrSnapshot) -> Option<Self> {
+        let c = &snap.change;
+        let merged_at = c.merged_at?;
+        if snap.stale.contains(SnapField::Files)
+            || c.state != CrState::Merged
+            || default_branch(snap) != Some(c.target_branch.as_str())
+        {
+            return None;
+        }
+        let repo = row_repo(&snap.repo.path);
+        let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
+        // A renamed file names its old path too, so a fix to either path overlaps it.
+        let (files, _) = files_of(snap);
+        Some(Self {
+            repo,
+            merged_at,
+            revert,
+            files,
+        })
     }
-    let c = &snap.change;
-    let Some(merged_at) = c.merged_at else {
-        return Ok(false);
-    };
-    if c.state != CrState::Merged || default_branch(snap) != Some(c.target_branch.as_str()) {
-        return Ok(false);
-    }
-    let repo = row_repo(&snap.repo.path);
-    let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
-    // A renamed file names its old path too, so a fix to either path overlaps it.
-    let (files, _) = files_of(snap);
-    store
-        .record_delivery_merge(&DeliveryMergeWrite {
-            repo: &repo,
+
+    /// The store write of this record for `snap`, the snapshot it came from. The forge does
+    /// not say who merged yet, so the merger comes from Axle's records.
+    pub fn write<'a>(&'a self, snap: &'a PrSnapshot) -> DeliveryMergeWrite<'a> {
+        let c = &snap.change;
+        DeliveryMergeWrite {
+            repo: &self.repo,
             number: c.number,
             title: &c.title,
             merge_sha: c.merge_commit_sha.as_deref(),
-            merged_at,
+            merged_at: self.merged_at,
             merged_by: None,
             is_release: is_release_branch(&c.source_branch),
-            revert: &revert,
+            revert: &self.revert,
             body_read: c.body.is_some(),
-            files: &files,
+            files: &self.files,
             observed_at: Some(snap.taken_at),
-        })
+        }
+    }
+}
+
+/// Records `snap` when it is a merge into its repo's default branch (`MergeRecord::of`);
+/// anything else is left alone. Whether it recorded.
+pub async fn record(store: &dyn Store, snap: &PrSnapshot) -> StoreResult<bool> {
+    let Some(m) = MergeRecord::of(snap) else {
+        return Ok(false);
+    };
+    store
+        .record_delivery_merge(&m.write(snap))
         .await
         .map(|()| true)
 }
