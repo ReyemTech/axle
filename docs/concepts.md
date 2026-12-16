@@ -540,7 +540,9 @@ stops being nudged. A parent with a subtask being worked on (planning, claimed, 
 review or delivering) is never nudged: its progress is its subtasks'. When the last subtask of
 a parent autonomy blocked is done or cancelled, that block lifts and the parent moves on as a
 claimed one would (it finishes on its own if Axle created it, else goes to review); a block an
-agent or you set stays. The wake says why and what to do:
+agent or you set stays. Each autonomy pass also sweeps for parents autonomy blocked whose
+subtasks all closed earlier (before this rule existed) and moves them on the same way. The wake
+says why and what to do:
 
 ```
 [axl wake] Axle started this turn because autonomy is on for <project> and you have been idle for 15 minutes holding an unfinished task (nudge 2 of 3).

@@ -1414,6 +1414,14 @@ impl Store for SqliteStore {
         SqliteStore::children_of(self, parents).await
     }
 
+    async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<crate::store::UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>> {
+        SqliteStore::sweep_closed_parents(self, now, unblock).await
+    }
+
     async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::store::TaskActivity>> {
         SqliteStore::task_activity(self, ids).await
     }

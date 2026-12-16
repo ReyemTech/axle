@@ -13,16 +13,16 @@ use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
     PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
-    edit_payload, eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
-    projects_added_note, projects_added_payload, subtree_step,
+    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, UnblockRule,
+    claim_event, edit_payload, eligible, like_pattern, parent_above_rows, parent_sweep_source,
+    priority_note, priority_payload, projects_added_note, projects_added_payload, subtree_step,
 };
 
 use super::PostgresStore;
 use super::common::{
     begin, insert_blocked_by, insert_event, insert_message, insert_task_row, is_subtask,
-    live_agent, live_project, live_task, opt_id, parse_text, record_event, task_from, task_lock,
-    task_locked, transition_in, unsatisfied_in, write_task_rows,
+    live_agent, live_project, live_task, opt_id, parse_text, record_event, sweep_parent, task_from,
+    task_lock, task_locked, transition_in, unsatisfied_in, write_task_rows,
 };
 
 /// `t` as RFC 3339, how the done cutoffs travel (cast back with `::timestamptz`).
@@ -1124,6 +1124,46 @@ impl PostgresStore {
         let done = transition_in(&mut tx, req, None).await?;
         tx.commit().await?;
         Ok(done)
+    }
+
+    pub(super) async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT p.id FROM tasks p WHERE p.status = 'blocked'
+                AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = p.id)
+                AND NOT EXISTS (SELECT 1 FROM tasks c
+                                 WHERE c.parent_id = p.id AND c.status NOT IN ('done', 'cancelled'))
+                -- Only autonomy's block (as `lift_autonomy_block` reads it), so a deliberate
+                -- block never costs a write transaction; the lift checks again under the lock.
+                AND (SELECT e.kind = 'blocked'
+                            AND COALESCE(e.payload->>'by' = 'autonomy', false)
+                       FROM task_events e
+                      WHERE e.task_id = p.id AND e.kind IN ('blocked', 'block_updated')
+                      ORDER BY e.created_at DESC, e.id DESC LIMIT 1)
+              ORDER BY p.created_at, p.id",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One transaction for the batch, so the caller announces every committed move or
+        // none. The lock order (see `TASK_LOCK`): before any row lock, as it locks several
+        // parents, their ancestors and the tasks waiting on them.
+        let mut tx = begin(&self.db).await?;
+        task_lock(&mut tx).await?;
+        let mut out = Vec::new();
+        for id in ids {
+            let parent: TaskId = id.into();
+            let swept =
+                sweep_parent(&mut tx, parent, &parent_sweep_source(parent, now), unblock).await?;
+            out.extend(swept);
+        }
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub(super) async fn mark_done_subtree(

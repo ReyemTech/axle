@@ -1018,6 +1018,21 @@ pub fn closes_child(source: &TaskEvent) -> bool {
     )
 }
 
+/// The change the periodic parent sweep (`Store::sweep_closed_parents`) runs the parent rule
+/// for at `now`: Axle's own, like the autonomy block it lifts. Never appended itself; the
+/// events the rule records take its time and actor.
+pub fn parent_sweep_source(parent: TaskId, now: OffsetDateTime) -> TaskEvent {
+    TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: parent,
+        at: now,
+        actor: Actor::Human,
+        kind: TaskEventKind::ChildrenComplete,
+        note: Some("parent sweep".to_string()),
+        payload: None,
+    }
+}
+
 /// The event recorded on a parent whose children are all `done` / `cancelled`.
 pub fn children_complete_event(parent: TaskId, source: &TaskEvent) -> TaskEvent {
     TaskEvent {

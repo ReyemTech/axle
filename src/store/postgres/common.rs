@@ -1003,6 +1003,21 @@ pub(super) async fn parent_step(
         } else {
             status
         };
+    close_parent(conn, parent, &row, status, source, token).await
+}
+
+/// The tail of the parent rule, once none of `parent`'s children is open: records
+/// `children_complete` and moves a `claimed` parent to `review`, or finishes a `claimed`
+/// parent Axle created (`auto_parent`, see `auto_finish`). `row` is the parent's row as
+/// `parent_step` reads (and locks) it; `status` its status after any lifted autonomy block.
+async fn close_parent(
+    conn: &mut PgConnection,
+    parent: TaskId,
+    row: &PgRow,
+    status: TaskStatus,
+    source: &TaskEvent,
+    token: Option<TokenId>,
+) -> StoreResult<ParentStep> {
     if status == TaskStatus::Claimed && row.try_get::<bool, _>("auto_parent")? {
         let project: ProjectId = row.try_get::<Uuid, _>("project_id")?.into();
         let finish = auto_finish(
@@ -1041,6 +1056,61 @@ pub(super) async fn parent_step(
     };
     insert_event(conn, &children_complete_event(parent, source), token).await?;
     Ok(ParentStep::ChildrenComplete(updated))
+}
+
+/// The parent rule for a `blocked` parent whose children all closed before the rule lifted
+/// autonomy's block (the periodic sweep, see `Store::sweep_closed_parents`), at `source`
+/// (`parent_sweep_source`): while it is still `blocked` with no open child and its block is
+/// autonomy's, lifts the block and moves the parent on as its last child closing would have,
+/// up the tree. `None` when it stays. The caller holds `TASK_LOCK`; the parent row is locked
+/// first and its children read after the lock, as in `parent_step`.
+pub(super) async fn sweep_parent(
+    conn: &mut PgConnection,
+    parent: TaskId,
+    source: &TaskEvent,
+    unblock: Option<UnblockRule>,
+) -> StoreResult<Option<Transitioned>> {
+    let Some(row) = sqlx::query(
+        "SELECT status, delivery_stage, project_id, auto_parent FROM tasks
+          WHERE id = $1 AND status = 'blocked'
+            FOR UPDATE",
+    )
+    .bind(parent.as_uuid())
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE parent_id = $1 AND status NOT IN ('done', 'cancelled')",
+    )
+    .bind(parent.as_uuid())
+    .fetch_one(&mut *conn)
+    .await?;
+    if open > 0 || !lift_autonomy_block(conn, parent, source).await? {
+        return Ok(None);
+    }
+    let (mut moved, mut closed) = (Vec::new(), vec![parent]);
+    let task = match close_parent(conn, parent, &row, TaskStatus::Claimed, source, None).await? {
+        ParentStep::ChildrenComplete(Some(p)) => {
+            push_moved(&mut moved, p.clone());
+            p
+        }
+        ParentStep::Finished(p, ev) => {
+            push_moved(&mut moved, p.clone());
+            closed.extend(record_event_into(conn, &p, &ev, None, &mut moved).await?);
+            p
+        }
+        // Unreachable: the lift left it `claimed` in this transaction.
+        _ => return Ok(None),
+    };
+    let unblocked = unblock_done(conn, &moved, source.at, source.actor, None, unblock).await?;
+    Ok(Some(Transitioned {
+        task,
+        children_complete: closed,
+        unblocked,
+        ancestors: moved,
+    }))
 }
 
 /// Lifts autonomy's "no progress" block from `parent` once its children are all closed: back

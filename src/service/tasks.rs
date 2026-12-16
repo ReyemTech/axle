@@ -4438,6 +4438,20 @@ impl TaskService {
             .map(|m| m.id))
     }
 
+    /// The periodic parent sweep (`Store::sweep_closed_parents`): moves on every parent
+    /// autonomy blocked whose children all closed before the parent rule lifted such blocks,
+    /// and announces each as its last child closing would have. Returns how many moved.
+    pub async fn sweep_closed_parents(&self) -> crate::store::StoreResult<usize> {
+        let swept = self
+            .store
+            .sweep_closed_parents(self.clock.now(), Some(self.unblock_rule()))
+            .await?;
+        for done in &swept {
+            self.notifier().parent_swept(done).await;
+        }
+        Ok(swept.len())
+    }
+
     /// How a finished task unblocks its dependents: like the task's owner reclaiming it while
     /// its session is live, else like a release.
     fn unblock_rule(&self) -> UnblockRule {

@@ -1401,6 +1401,18 @@ pub trait Store: Send + Sync {
     /// The children of every listed task, as `list_tasks` with `parent` set gives each
     /// task's (every status, oldest first), for all the tasks in one read.
     async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>>;
+    /// The parent rule for parents whose children all closed before it lifted autonomy's
+    /// block (#468): every `blocked` task with at least one child and none open whose newest
+    /// block is autonomy's is lifted and moved on at `now` as its last child closing would
+    /// have (`children_complete`, then `review`, or finished when Axle created it, up the
+    /// tree), applying `unblock` to what a finished task releases. A block an agent or the
+    /// human set stays. One transaction for the batch; returns each moved parent (`task`) with
+    /// what the rule did, oldest parent first. Leader-only, from the autonomy pass.
+    async fn sweep_closed_parents(
+        &self,
+        now: OffsetDateTime,
+        unblock: Option<crate::store::UnblockRule>,
+    ) -> StoreResult<Vec<Transitioned>>;
     /// For each listed task that exists, what its stall check reads (`TaskActivity`), in
     /// one read.
     async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::store::TaskActivity>>;
