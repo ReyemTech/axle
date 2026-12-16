@@ -1179,7 +1179,12 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         .lines()
         .filter_map(Watched::parse)
         .collect();
-    let send = |body: Value| report_activity(harness, stdin, home, env_token, "push", Some(body));
+    // `sent_at` is the hook's clock at sending: the server shifts `observed_at` by the gap
+    // to its own clock, so every comparison is in one clock domain.
+    let send = |mut body: Value| {
+        body["sent_at"] = json!(push::observed_now());
+        report_activity(harness, stdin, home, env_token, "push", Some(body))
+    };
     let mut fresh: Vec<Watched> = Vec::new();
     let pushes = push::pushes(stdin);
     for pushed in &pushes {

@@ -3540,6 +3540,7 @@ impl TaskService {
         unpushed: bool,
         watched: bool,
         observed_at: Option<time::OffsetDateTime>,
+        sent_at: Option<time::OffsetDateTime>,
     ) -> Result<Vec<TaskId>, TaskError> {
         let ws = WorkspaceInput::new(path, Some(branch))?;
         let now = self.clock.now();
@@ -3565,9 +3566,14 @@ impl TaskService {
                 head: &head.to_ascii_lowercase(),
                 unpushed,
                 watched,
-                // A hook clock ahead of the server's is capped, so it cannot lock out later
-                // reports; absent (an older hook) is now.
-                observed: observed_at.map_or(now, |t| t.min(now)),
+                // Every comparison is in the server's clock (workspace moves are): the
+                // hook's observation is shifted by its skew, `now - sent_at` (none without
+                // `sent_at`), and capped at now. Absent (an older hook) is now.
+                observed: observed_at
+                    .map_or(now, |o| {
+                        o + sent_at.map_or(time::Duration::ZERO, |s| now - s)
+                    })
+                    .min(now),
             })
             .await?)
     }
