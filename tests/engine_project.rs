@@ -1365,6 +1365,56 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_child_already_based_on_the_new_parent_head_completes_projection,
+    |store| async move {
+        let f = fx(store).await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        *forge.contains.lock().unwrap() = Some(false);
+
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp2222"
+            )
+            .await
+            .len(),
+            1
+        );
+
+        // Before the next poll, the child owner rebases directly onto the parent's second
+        // force-push. Its current head contains pppp3333, though it contains neither the old
+        // nor intermediate parent tip.
+        parent.change.head_sha = "pppp3333".into();
+        kid.change.head_sha = "aaaa3333".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        forge.contains_results.lock().unwrap().push_back((
+            "pppp3333".into(),
+            "aaaa3333".into(),
+            Some(true),
+        ));
+        f.next_drain(&obs).await;
+
+        assert!(
+            f.notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp3333"
+            )
+            .await
+            .is_empty()
+        );
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp3333"));
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.restack_sha.as_deref(), Some("pppp3333"));
+        assert_eq!(f.events_of(child, TaskEventKind::Restack).await, 2);
+    }
+);
+
+store_matrix!(
     files_apply_when_an_observed_pr_is_linked_later,
     |store| async move {
         // PR 12 was observed before any task held it; linked later, its next projection (same

@@ -406,9 +406,17 @@ impl Projector {
             if !seen.insert(child.pr.url.as_str()) {
                 continue;
             }
+            let latest_child = store
+                .pr_snapshot(&snap.repo.key(child_number))
+                .await?
+                .and_then(|stored| PrSnapshot::from_stored(&stored).ok());
+            let child_head = latest_child
+                .as_ref()
+                .map(|latest| latest.change.head_sha.as_str())
+                .or(child.pr.head_sha.as_deref());
             branches.push((
                 child_ref.to_string(),
-                child.pr.head_sha.clone().unwrap_or_default(),
+                child_head.unwrap_or_default().to_string(),
             ));
             // Nobody would push an ownerless branch: exactly one PR above it carries it (the
             // lowest number among those that reach an owner), so no two owners rewrite it; the
@@ -472,6 +480,31 @@ impl Projector {
                         Err(_) => return Ok(false),
                         Ok(Some(false) | None) => {}
                     }
+                }
+            }
+            // The child may have been rebased onto this exact parent head before this
+            // observation. Treat that as a completed restack so the parent projection can
+            // advance instead of retrying forever because no old parent tip remains in the
+            // child's history.
+            if let (Some(forge), Some(child_head)) = (&self.forge, child_head) {
+                match forge.contains(&snap.repo, new_head, child_head).await {
+                    Ok(Some(true)) => {
+                        self.delivery
+                            .record_restack_marker(
+                                &child.task,
+                                child_number,
+                                &[],
+                                number,
+                                parent_ref,
+                                old_head,
+                                new_head,
+                            )
+                            .await?;
+                        store.claim_restack(&child.pr.url, new_head).await?;
+                        continue;
+                    }
+                    Err(_) => return Ok(false),
+                    Ok(Some(false) | None) => {}
                 }
             }
             let branches: Vec<(&str, &str)> = branches
