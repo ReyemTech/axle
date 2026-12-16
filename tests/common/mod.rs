@@ -610,7 +610,7 @@ pub mod pg {
 
         /// `AXL_TEST_PG_URL` on this test's schema, plus `-c` options.
         pub fn url_with(&self, extra: &str) -> String {
-            let url = std::env::var("AXL_TEST_PG_URL").expect("AXL_TEST_PG_URL");
+            let url = pg_url();
             let sep = if url.contains('?') { '&' } else { '?' };
             format!("{url}{sep}options=-c%20search_path%3D{}{extra}", self.name)
         }
@@ -718,10 +718,66 @@ pub mod pg {
         outcome
     }
 
+    /// The database URL `pg_bare_schema` chose for this process (see `resolve_pg_url`).
+    static PG_URL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+    fn base_pg_url() -> String {
+        std::env::var("AXL_TEST_PG_URL")
+            .expect("AXL_TEST_PG_URL must be set when running with --features pg-tests")
+    }
+
+    /// The URL this process's test schemas live under: `AXL_TEST_PG_URL`, or under nextest
+    /// the slot's database (see `resolve_pg_url`).
+    pub fn pg_url() -> String {
+        PG_URL.get().cloned().unwrap_or_else(base_pg_url)
+    }
+
+    /// Under nextest, `AXL_TEST_PG_URL` on a database of the test's slot,
+    /// `axl_nextest_<slot>`, created unless it exists and kept for later runs. The
+    /// migrator's advisory lock is per database, so tests in concurrent processes would
+    /// otherwise queue on it. A role that may not create or use it keeps the configured one.
+    async fn resolve_pg_url() -> String {
+        let base = base_pg_url();
+        let Ok(slot) = std::env::var("NEXTEST_TEST_GLOBAL_SLOT") else {
+            return base;
+        };
+        let mut url = url::Url::parse(&base).expect("parse AXL_TEST_PG_URL");
+        // A fixed name: short, needs no escaping, and every test schema in it is unique.
+        let name = format!("axl_nextest_{slot}");
+        url.set_path(&format!("/{name}"));
+        let mut conn = PgConnection::connect(&base)
+            .await
+            .expect("connect to AXL_TEST_PG_URL");
+        // None: missing. Some(false): another role's, which this one cannot use.
+        let access: Option<bool> = sqlx::query_scalar(
+            "SELECT has_database_privilege(oid, 'CONNECT') AND has_database_privilege(oid, 'CREATE')
+               FROM pg_database WHERE datname = $1",
+        )
+        .bind(&name)
+        .fetch_optional(&mut conn)
+        .await
+        .expect("look up the slot database");
+        let mut usable = access.unwrap_or(true);
+        if access.is_none()
+            && let Err(e) = sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+                .execute(&mut conn)
+                .await
+        {
+            let code = e.as_database_error().and_then(|d| d.code());
+            match code.as_deref() {
+                // Another run on the same server created it first.
+                Some("42P04" | "23505") => {}
+                Some("42501") => usable = false,
+                _ => panic!("create the slot database {name}: {e}"),
+            }
+        }
+        let _ = conn.close().await;
+        if usable { url.into() } else { base }
+    }
+
     /// A fresh, empty schema: created, but no migrations run.
     pub async fn pg_bare_schema() -> TestSchema {
-        let url = std::env::var("AXL_TEST_PG_URL")
-            .expect("AXL_TEST_PG_URL must be set when running with --features pg-tests");
+        let url = PG_URL.get_or_init(resolve_pg_url).await.clone();
         let admin = PgConnectOptions::from_str(&url).expect("parse AXL_TEST_PG_URL");
         let name = format!("axl_test_{}", uuid::Uuid::now_v7().simple());
 

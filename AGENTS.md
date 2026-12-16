@@ -14,8 +14,10 @@ the admin and onboarding CLI (`install`, `login`, `status`, `service`, `token`, 
 just lint                                                       # fmt --check + the CI clippy line; run once, at the end
 cargo fmt --check
 cargo clippy --all-targets --features pg-tests -- -D warnings   # CI runs this exact line
-cargo test                                                      # SQLite backend only
-AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests
+AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo nextest run --features pg-tests   # full run
+cargo test --doc                                                # doctests (nextest does not run them)
+cargo test                                                      # fallback without nextest; SQLite backend only
+AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests   # fallback, full
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker; AXL_SMOKE_IMAGE reuses an image)
 AXL_BENCH_SCALE=1 cargo test --test bench_stats -- --ignored --nocapture   # stats read timings (default scale 0.1)
@@ -26,14 +28,20 @@ DATABASE_URL=sqlite://./axl.db cargo run -- serve   # local server on 127.0.0.1:
 Single test binary / single test:
 
 ```sh
-cargo test --test store_tasks                 # one file under tests/
-cargo test --test store_tasks lease_boundary              # filter by name
-cargo test --test store_tasks lease_boundary::sqlite      # one backend
+cargo nextest run --features pg-tests -E 'binary(store_tasks)'                          # one file under tests/
+cargo nextest run --features pg-tests -E 'binary(store_tasks) & test(lease_boundary)'   # filter by name
+cargo test --test store_tasks lease_boundary::sqlite      # fallback: one backend with cargo test
 ```
+
+nextest runs each test in its own process, four at a time (`[profile.default]` in
+`.config/nextest.toml`); CI runs the same suite with `--profile ci` in four shards. Under
+nextest each slot's Postgres tests use their own database, `axl_nextest_<slot>`
+(created on first use, kept; a role without `CREATEDB` keeps the configured one), because
+the migrator's advisory lock is per database.
 
 **No clippy while iterating.** Clippy over every target is slow and pegs the CPU. After each
 edit, check with `cargo check --all-targets` (add `--features pg-tests` when you touched
-pg-gated code) and run only the affected test file (`cargo test --test <file>`). Run
+pg-gated code) and run only the affected test file (`cargo nextest run -E 'binary(<file>)'`). Run
 `just lint` once, at the end of the task, before committing or pushing.
 
 Store tests are written once with `store_matrix!(name, |store| async move { … })`
