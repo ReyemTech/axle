@@ -670,13 +670,21 @@ impl ServicePerformer {
             }
             ActionKind::DequeueBlocked {
                 head: decided,
-                threads,
+                threads: blocking_threads,
             } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_auto_merge_dequeue(client, t.key, task, pr, decided, threads, since)
-                    .await?
+                d.engine_auto_merge_dequeue(
+                    client,
+                    t.key,
+                    task,
+                    pr,
+                    decided,
+                    blocking_threads,
+                    since,
+                )
+                .await?
             }
             ActionKind::MergePr { .. }
             | ActionKind::MergeStack { .. }

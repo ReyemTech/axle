@@ -292,9 +292,12 @@ pub enum ActionKind {
     NoteAutoMergeBlocked { reason: String },
     /// Auto-merge (on): take the PR out of its merge queue, whoever queued it, while review
     /// threads at or above `review.blocking_severity` are unresolved on it (`threads`, their
-    /// finding titles), whatever head they were raised on. `head` is the head the decision
-    /// read.
-    DequeueBlocked { head: String, threads: Vec<String> },
+    /// first-comment IDs and finding titles), whatever head they were raised on. `head` is
+    /// the head the decision read.
+    DequeueBlocked {
+        head: String,
+        threads: Vec<BlockingReviewThread>,
+    },
     /// Auto-merge's audit (comments, note, event) for a merge or enqueue it requested whose
     /// result arrived only through a later observation (the PR is merged or queued at the
     /// requested head). The fields are the request's, from its mark.
@@ -314,6 +317,14 @@ pub enum ActionKind {
         kind: String,
         payload: serde_json::Value,
     },
+}
+
+/// One decision-time blocking thread. The first-comment ID is its stable identity; the title
+/// is retained for the dequeue note shown to the task.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlockingReviewThread {
+    pub comment_id: String,
+    pub title: String,
 }
 
 /// Persisted detail for `NoteDequeued`. New fields default when replaying ledger rows

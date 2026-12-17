@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::merge::{MergeCaller, MergeError};
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::BlockingReviewThread;
 use crate::delivery::engine::decide::auto_merge::{PENDING_READS, REQUEST_METHOD, REQUEST_UUID};
 use crate::delivery::engine::perform::gh_class;
 use crate::delivery::github::api::PullRequest;
@@ -1225,7 +1226,7 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         decided_head: &str,
-        threads: &[String],
+        threads: &[BlockingReviewThread],
         since: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or(key.number);
@@ -1264,6 +1265,32 @@ impl DeliveryService {
                 short(&live.head.sha)
             )));
         }
+        // A thread can be resolved after the engine's snapshot. Confirm that at least one
+        // of the decision-time blocking threads is still unresolved before mutating GitHub.
+        let live_threads = match client.unresolved_review_threads(&repo, number).await {
+            Ok(threads) => threads,
+            Err(e) => {
+                return Ok(Effect::Failed {
+                    class: "review_threads_unread".into(),
+                    message: format!(
+                        "PR #{number}'s review threads could not be read live; Axle will retry ({})",
+                        defuse(&e.to_string())
+                    ),
+                    retry: true,
+                });
+            }
+        };
+        let live_ids: std::collections::HashSet<_> =
+            live_threads.iter().map(|(id, _)| id.as_str()).collect();
+        let still_blocked: Vec<_> = threads
+            .iter()
+            .filter(|thread| live_ids.contains(thread.comment_id.as_str()))
+            .collect();
+        if still_blocked.is_empty() {
+            return Ok(Effect::Moved(format!(
+                "PR #{number} has no unresolved blocking review threads now; the next pass decides again"
+            )));
+        }
         // Recorded before the dequeue: should the dequeue land and anything after it fail,
         // the removal still reads as Axle's own once the observer sees it.
         if live.is_ok() {
@@ -1291,9 +1318,14 @@ impl DeliveryService {
                 });
             }
         };
-        let list: String = threads
+        let list: String = still_blocked
             .iter()
-            .map(|t| format!("- {}\n", defuse(&t.chars().take(160).collect::<String>())))
+            .map(|t| {
+                format!(
+                    "- {}\n",
+                    defuse(&t.title.chars().take(160).collect::<String>())
+                )
+            })
             .collect();
         let body = format!(
             "PR #{number} ({}) was in the merge queue with {} unresolved review thread(s) at or \
@@ -1303,7 +1335,7 @@ impl DeliveryService {
              does not resolve an older thread. Then auto-merge queues the PR again once every \
              auto-merge gate passes, or you add it to the queue yourself.",
             pr.url,
-            threads.len(),
+            still_blocked.len(),
             &head[..head.len().min(7)],
         );
         let note = self.system_note(task, subject.clone(), body, true);

@@ -2365,15 +2365,30 @@ store_matrix!(
 
 store_matrix!(
     a_queued_pr_with_an_unresolved_blocking_thread_is_taken_out_once,
-    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false).await }
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, "open").await }
 );
 
 store_matrix!(
     a_dequeue_decided_on_an_older_head_sends_nothing,
-    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true).await }
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true, "open").await }
 );
 
-async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
+store_matrix!(
+    a_live_resolved_thread_returns_pending_and_can_be_reconsidered,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, "reopen").await }
+);
+
+store_matrix!(
+    a_live_title_edit_does_not_hide_the_same_blocking_thread,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, "edit").await }
+);
+
+store_matrix!(
+    duplicate_titles_do_not_make_a_resolved_thread_look_open,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, "duplicate").await }
+);
+
+async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool, live_case: &str) {
     {
         // #453: queued (by anyone) while a P1 thread raised on an earlier head is still
         // unresolved, with a clean Codex round on the new head.
@@ -2404,6 +2419,47 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
         if !moved {
             f.live(9, &head, "clean");
         }
+        let thread = |id: &str, resolved: bool, body: &str| {
+            json!({
+                "id": id,
+                "isResolved": resolved,
+                "isOutdated": true,
+                "path": "docs/guide.md",
+                "comments": {"nodes": [{"id": id, "body": body}]}
+            })
+        };
+        let normal_body = "**![P1 Badge](x) Land stateless MCP first**\n\nWhy.";
+        let live_nodes = match live_case {
+            "reopen" => vec![thread("T1", true, normal_body)],
+            "edit" => vec![thread(
+                "T1",
+                false,
+                "**![P1 Badge](x) Revised title after review**\n\nWhy.",
+            )],
+            "duplicate" => vec![
+                thread("T1", true, normal_body),
+                thread("T2", false, normal_body),
+            ],
+            _ => vec![thread("T1", false, normal_body)],
+        };
+        let response = |nodes| {
+            StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": nodes
+                }}}}
+            }))
+        };
+        let mut live_reads = vec![response(live_nodes)];
+        if live_case == "reopen" {
+            live_reads.push(response(vec![thread("T1", false, normal_body)]));
+        }
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "query($owner: String!, $name: String!, $n: Int!, $after: String)",
+            live_reads,
+        );
         f.stub.on_body(
             "POST",
             "/graphql",
@@ -2428,6 +2484,24 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
             return;
         }
         f.pass().await;
+        if live_case == "reopen" {
+            assert!(
+                dequeues().is_empty(),
+                "resolved live thread must not dequeue"
+            );
+            assert_eq!(f.newest(9).await.outcome, ActionOutcome::Pending);
+            f.clock.advance(time::Duration::hours(1));
+            f.pass().await;
+            assert_eq!(dequeues(), vec![json!("PR_kwDOacme9")]);
+        }
+        if live_case == "duplicate" {
+            assert!(
+                dequeues().is_empty(),
+                "a different thread ID must not match"
+            );
+            assert_eq!(f.newest(9).await.outcome, ActionOutcome::Pending);
+            return;
+        }
         assert_eq!(
             dequeues(),
             vec![json!("PR_kwDOacme9")],
