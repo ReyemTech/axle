@@ -183,7 +183,7 @@ for each pair of tasks the worst kind over all their branches counts:
   places and the recommended order for the two branches that meet: the older open PR first, a task with an open PR before
   one without (it is closer to merge), else the task created first. The first task is told
   to carry on. The second gets the command to stack on the first:
-  `git fetch origin && git rebase origin/<first> && git push --force-with-lease origin <yours>
+  `git fetch origin && git checkout <yours> && git rebase origin/<first> && git push --force-with-lease origin <yours>
   && gh pr edit <n> --base <first>`, or, with no PR yet, to start its branch from the first's
   and open its PR with that base. Either may disagree in the other's thread (`task_post`).
   The note is posted once per pair and thread (by its subject), without a wake; a later push

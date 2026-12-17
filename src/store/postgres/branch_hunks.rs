@@ -79,14 +79,21 @@ impl PostgresStore {
                JOIN tasks t ON t.id = h.task_id
               WHERE ($1::uuid IS NULL OR t.project_id = $1)
                 AND t.status NOT IN ('done', 'cancelled')
+                -- A branch whose PRs all merged or closed is done; one with an open PR
+                -- stacked on another task's open PR is already ordered.
+                AND (EXISTS (SELECT 1 FROM task_prs p
+                              WHERE p.task_id = h.task_id AND p.head_ref = h.branch
+                                AND p.state = 'open')
+                     OR NOT EXISTS (SELECT 1 FROM task_prs p
+                                     WHERE p.task_id = h.task_id AND p.head_ref = h.branch))
                 AND NOT EXISTS (SELECT 1 FROM task_prs p
                                  WHERE p.task_id = h.task_id AND p.head_ref = h.branch
-                                   AND (p.state <> 'open'
-                                        OR EXISTS (SELECT 1 FROM task_prs q
-                                                    WHERE q.task_id <> p.task_id
-                                                      AND q.repo = p.repo
-                                                      AND q.head_ref = p.base_ref
-                                                      AND q.state = 'open')))
+                                   AND p.state = 'open'
+                                   AND EXISTS (SELECT 1 FROM task_prs q
+                                                WHERE q.task_id <> p.task_id
+                                                  AND q.repo = p.repo
+                                                  AND q.head_ref = p.base_ref
+                                                  AND q.state = 'open'))
               ORDER BY h.task_id, h.branch",
         )
         .bind(project)

@@ -623,5 +623,15 @@ store_matrix!(
             .map(|(_, r)| (r.task, r.branch))
             .collect();
         assert_eq!(got, vec![(parent, "feat/parent".to_string())]);
+        // A branch whose closed PR was followed by an open one from it stays.
+        pr(&*store, parent, 4, "feat/old", "main", PrState::Open).await;
+        let got: Vec<_> = store
+            .live_branch_hunks(Some(project))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r.branch)
+            .collect();
+        assert_eq!(got, vec!["feat/old".to_string(), "feat/parent".to_string()]);
     }
 );

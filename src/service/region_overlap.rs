@@ -182,6 +182,7 @@ pub fn note_body(me: &Side, them: &Side, shared: &RegionOverlap) -> String {
         places.push(format!("{more} more"));
     }
     let fb = shell_word(&first.branch);
+    let mb = shell_word(&me.branch);
     let mut body = format!(
         "Task {} changes the same code as this task: both change {} (from the branches' \
          changed hunks). Recommended order: {} first ({why}), then {}.",
@@ -199,13 +200,12 @@ pub fn note_body(me: &Side, them: &Side, shared: &RegionOverlap) -> String {
     } else {
         match &me.pr {
             Some((n, _)) => body.push_str(&format!(
-                " Stack on it: `git fetch origin && git rebase origin/{fb} && git push \
-                 --force-with-lease origin {} && gh pr edit {n} --base {fb}`.",
-                shell_word(&me.branch)
+                " Stack on it: `git fetch origin && git checkout {mb} && git rebase origin/{fb} \
+                 && git push --force-with-lease origin {mb} && gh pr edit {n} --base {fb}`."
             )),
             None => body.push_str(&format!(
                 " You have no PR yet: start your branch from `{fb}` (`git fetch origin && git \
-                 rebase origin/{fb}` on your branch) and open your PR with base `{fb}`."
+                 checkout {mb} && git rebase origin/{fb}`) and open your PR with base `{fb}`."
             )),
         }
         body.push_str(&format!(
@@ -430,8 +430,9 @@ mod tests {
         let to_second = note_body(&second, &first, &shared);
         assert!(
             to_second.contains(
-                "`git fetch origin && git rebase origin/feat/axl-1-a && git push \
-                 --force-with-lease origin feat/axl-2-b && gh pr edit 400 --base feat/axl-1-a`"
+                "`git fetch origin && git checkout feat/axl-2-b && git rebase origin/feat/axl-1-a \
+                 && git push --force-with-lease origin feat/axl-2-b && gh pr edit 400 --base \
+                 feat/axl-1-a`"
             ),
             "{to_second}"
         );
