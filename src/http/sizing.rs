@@ -43,9 +43,9 @@ pub(super) fn routes() -> Router<AppState> {
 fn sizing_error(e: SizingError) -> ApiError {
     match e {
         SizingError::Store(e) => ApiError::internal(e),
-        e @ (SizingError::NotProfileOwner
-        | SizingError::NotEstimator
-        | SizingError::NotOwner) => ApiError::new(StatusCode::FORBIDDEN, e.to_string()),
+        e @ (SizingError::NotProfileOwner | SizingError::NotEstimator | SizingError::NotOwner) => {
+            ApiError::new(StatusCode::FORBIDDEN, e.to_string())
+        }
         e @ (SizingError::AgentNotFound | SizingError::TaskNotFound) => {
             ApiError::new(StatusCode::NOT_FOUND, e.to_string())
         }

@@ -253,85 +253,89 @@ store_matrix!(legacy_create_defaults_and_lists_show_size, |store: Arc<
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tasks"][1]["size"], "L");
-    assert_eq!(body["tasks"][1]["requirements"], json!(["postgres", "rust"]));
-    a.cancel().await.unwrap();
-});
-
-store_matrix!(revise_estimate_and_requirements_via_task_update, |store: Arc<
-    dyn Store,
->| async move {
-    let server = start(store).await;
-    let a = server.agent("mac").await;
-    let b = server.agent("linux").await;
-    let task = create(&a, json!({"size": "S"})).await;
-    let id = task["id"].clone();
-
-    let text = err(&a, "task_update", json!({"id": id, "size": "L"})).await;
-    assert!(text.contains("rationale"), "{text}");
-    let text = err(
-        &a,
-        "task_update",
-        json!({"id": id, "estimate_rationale": "why"}),
-    )
-    .await;
-    assert!(text.contains("`size`"), "{text}");
-    // Another agent may not revise the creator's estimate.
-    let text = err(
-        &b,
-        "task_update",
-        json!({"id": id, "size": "L", "estimate_rationale": "bigger"}),
-    )
-    .await;
-    assert!(text.contains("created the task"), "{text}");
-
-    let revised = ok(
-        &a,
-        "task_update",
-        json!({"id": id, "size": "L", "estimate_rationale": "Found a migration."}),
-    )
-    .await;
-    assert_eq!(revised["size"], "L");
-    let text = err(
-        &a,
-        "task_update",
-        json!({"id": id, "size": "L", "estimate_rationale": "again"}),
-    )
-    .await;
-    assert!(text.contains("already sized"), "{text}");
-
-    let required = ok(
-        &a,
-        "task_update",
-        json!({"id": id, "requirements": ["rust"]}),
-    )
-    .await;
-    assert_eq!(required["requirements"], json!(["rust"]));
-    let text = err(&b, "task_update", json!({"id": id, "requirements": []})).await;
-    assert!(text.contains("owner"), "{text}");
-
-    let got = ok(&a, "task_get", json!({"id": id})).await;
-    let history = got["estimate_history"].as_array().unwrap();
-    assert_eq!(history.len(), 2, "{history:?}");
-    assert_eq!(history[1]["previous_size"], "S");
-    assert_eq!(history[1]["size"], "L");
-    assert_eq!(history[1]["source"], "revision");
-    assert!(
-        history[1]["rationale"]
-            .as_str()
-            .unwrap()
-            .contains("Found a migration.")
+    assert_eq!(
+        body["tasks"][1]["requirements"],
+        json!(["postgres", "rust"])
     );
-    let kinds: Vec<&str> = got["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["kind"].as_str().unwrap())
-        .collect();
-    assert!(kinds.contains(&"estimate_revised"), "{kinds:?}");
-    assert!(kinds.contains(&"requirements_changed"), "{kinds:?}");
     a.cancel().await.unwrap();
-    b.cancel().await.unwrap();
 });
+
+store_matrix!(
+    revise_estimate_and_requirements_via_task_update,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let a = server.agent("mac").await;
+        let b = server.agent("linux").await;
+        let task = create(&a, json!({"size": "S"})).await;
+        let id = task["id"].clone();
+
+        let text = err(&a, "task_update", json!({"id": id, "size": "L"})).await;
+        assert!(text.contains("rationale"), "{text}");
+        let text = err(
+            &a,
+            "task_update",
+            json!({"id": id, "estimate_rationale": "why"}),
+        )
+        .await;
+        assert!(text.contains("`size`"), "{text}");
+        // Another agent may not revise the creator's estimate.
+        let text = err(
+            &b,
+            "task_update",
+            json!({"id": id, "size": "L", "estimate_rationale": "bigger"}),
+        )
+        .await;
+        assert!(text.contains("created the task"), "{text}");
+
+        let revised = ok(
+            &a,
+            "task_update",
+            json!({"id": id, "size": "L", "estimate_rationale": "Found a migration."}),
+        )
+        .await;
+        assert_eq!(revised["size"], "L");
+        let text = err(
+            &a,
+            "task_update",
+            json!({"id": id, "size": "L", "estimate_rationale": "again"}),
+        )
+        .await;
+        assert!(text.contains("already sized"), "{text}");
+
+        let required = ok(
+            &a,
+            "task_update",
+            json!({"id": id, "requirements": ["rust"]}),
+        )
+        .await;
+        assert_eq!(required["requirements"], json!(["rust"]));
+        let text = err(&b, "task_update", json!({"id": id, "requirements": []})).await;
+        assert!(text.contains("owner"), "{text}");
+
+        let got = ok(&a, "task_get", json!({"id": id})).await;
+        let history = got["estimate_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(history[1]["previous_size"], "S");
+        assert_eq!(history[1]["size"], "L");
+        assert_eq!(history[1]["source"], "revision");
+        assert!(
+            history[1]["rationale"]
+                .as_str()
+                .unwrap()
+                .contains("Found a migration.")
+        );
+        let kinds: Vec<&str> = got["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"estimate_revised"), "{kinds:?}");
+        assert!(kinds.contains(&"requirements_changed"), "{kinds:?}");
+        a.cancel().await.unwrap();
+        b.cancel().await.unwrap();
+    }
+);
 
 store_matrix!(capability_profile_is_the_callers_own, |store: Arc<
     dyn Store,
@@ -433,88 +437,105 @@ store_matrix!(capability_profile_is_the_callers_own, |store: Arc<
     b.cancel().await.unwrap();
 });
 
-store_matrix!(fit_show_all_and_refused_claims, |store: Arc<dyn Store>| async move {
-    let server = start(store).await;
-    let creator = server.agent("mac").await;
-    let worker = server.agent("linux").await;
-    ok(
-        &worker,
-        "capability_profile",
-        json!({"capabilities": [
-            {"capability": "rust", "state": "capable", "note": SECRET},
-            {"capability": "postgres", "state": "incapable", "note": SECRET},
-        ]}),
-    )
-    .await;
-    let plain = create(&creator, json!({"title": "Plain"})).await;
-    let rusty = create(&creator, json!({"title": "Rusty", "requirements": ["rust"]})).await;
-    let unknown = create(&creator, json!({"title": "Go", "requirements": ["go"]})).await;
-    let pg = create(&creator, json!({"title": "Pg", "requirements": ["postgres"]})).await;
-
-    let ids = |v: &Value, key: &str| -> Vec<String> {
-        v[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["id"].as_str().unwrap().to_string())
-            .collect()
-    };
-    let inbox = ok(&worker, "fetch_inbox", json!({})).await;
-    assert_eq!(
-        ids(&inbox, "available_tasks"),
-        [rusty["id"].as_str().unwrap(), plain["id"].as_str().unwrap()]
-    );
-    assert_eq!(inbox["available_total"], 3);
-    assert!(
-        inbox["available_note"].as_str().unwrap().contains("1 more"),
-        "{inbox}"
-    );
-    assert_eq!(inbox["available_tasks"][0]["fit"]["category"], "match");
-    assert_eq!(inbox["available_tasks"][0]["fit"]["matched"], json!(["rust"]));
-    assert!(!inbox.to_string().contains(SECRET), "{inbox}");
-
-    let all = ok(&worker, "fetch_inbox", json!({"show_all": true})).await;
-    let listed = ids(&all, "available_tasks");
-    assert_eq!(listed.len(), 3, "{all}");
-    assert!(listed.contains(&unknown["id"].as_str().unwrap().to_string()));
-    assert!(!listed.contains(&pg["id"].as_str().unwrap().to_string()));
-    assert!(all.get("available_note").is_none());
-    assert!(!all.to_string().contains(SECRET));
-
-    // The same view over `/v1`.
-    let session = server.register(&server.token, "linux").await;
-    let (status, body) = server
-        .http(
-            &server.token,
-            "GET",
-            &format!("/v1/tasks/recommended?session={session}"),
-            None,
+store_matrix!(
+    fit_show_all_and_refused_claims,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let creator = server.agent("mac").await;
+        let worker = server.agent("linux").await;
+        ok(
+            &worker,
+            "capability_profile",
+            json!({"capabilities": [
+                {"capability": "rust", "state": "capable", "note": SECRET},
+                {"capability": "postgres", "state": "incapable", "note": SECRET},
+            ]}),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["tasks"].as_array().unwrap().len(), 2);
-    assert_eq!(body["hidden_lower_fit"], 1);
-    assert_eq!(body["tasks"][0]["fit"]["summary"], "matches all 1 requirements");
-    assert!(!body.to_string().contains(SECRET));
-    let (_, body) = server
-        .http(
-            &server.token,
-            "GET",
-            &format!("/v1/tasks/recommended?session={session}&show_all=true"),
-            None,
+        let plain = create(&creator, json!({"title": "Plain"})).await;
+        let rusty = create(
+            &creator,
+            json!({"title": "Rusty", "requirements": ["rust"]}),
         )
         .await;
-    assert_eq!(body["tasks"].as_array().unwrap().len(), 3);
-    assert_eq!(body["hidden_lower_fit"], 0);
+        let unknown = create(&creator, json!({"title": "Go", "requirements": ["go"]})).await;
+        let pg = create(
+            &creator,
+            json!({"title": "Pg", "requirements": ["postgres"]}),
+        )
+        .await;
 
-    // A claim the profile rules out names the requirement; an unknown one is claimable.
-    let text = err(&worker, "task_claim", json!({"id": pg["id"]})).await;
-    assert!(text.contains("postgres"), "{text}");
-    assert!(!text.contains(SECRET), "{text}");
-    let claimed = ok(&worker, "task_claim", json!({"id": unknown["id"]})).await;
-    assert_eq!(claimed["status"], "claimed");
-    assert_eq!(claimed["fit"]["category"], "unknown");
-    assert_eq!(claimed["fit"]["unknown"], json!(["go"]));
-    creator.cancel().await.unwrap();
-    worker.cancel().await.unwrap();
-});
+        let ids = |v: &Value, key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let inbox = ok(&worker, "fetch_inbox", json!({})).await;
+        assert_eq!(
+            ids(&inbox, "available_tasks"),
+            [rusty["id"].as_str().unwrap(), plain["id"].as_str().unwrap()]
+        );
+        assert_eq!(inbox["available_total"], 3);
+        assert!(
+            inbox["available_note"].as_str().unwrap().contains("1 more"),
+            "{inbox}"
+        );
+        assert_eq!(inbox["available_tasks"][0]["fit"]["category"], "match");
+        assert_eq!(
+            inbox["available_tasks"][0]["fit"]["matched"],
+            json!(["rust"])
+        );
+        assert!(!inbox.to_string().contains(SECRET), "{inbox}");
+
+        let all = ok(&worker, "fetch_inbox", json!({"show_all": true})).await;
+        let listed = ids(&all, "available_tasks");
+        assert_eq!(listed.len(), 3, "{all}");
+        assert!(listed.contains(&unknown["id"].as_str().unwrap().to_string()));
+        assert!(!listed.contains(&pg["id"].as_str().unwrap().to_string()));
+        assert!(all.get("available_note").is_none());
+        assert!(!all.to_string().contains(SECRET));
+
+        // The same view over `/v1`.
+        let session = server.register(&server.token, "linux").await;
+        let (status, body) = server
+            .http(
+                &server.token,
+                "GET",
+                &format!("/v1/tasks/recommended?session={session}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(body["hidden_lower_fit"], 1);
+        assert_eq!(
+            body["tasks"][0]["fit"]["summary"],
+            "matches all 1 requirements"
+        );
+        assert!(!body.to_string().contains(SECRET));
+        let (_, body) = server
+            .http(
+                &server.token,
+                "GET",
+                &format!("/v1/tasks/recommended?session={session}&show_all=true"),
+                None,
+            )
+            .await;
+        assert_eq!(body["tasks"].as_array().unwrap().len(), 3);
+        assert_eq!(body["hidden_lower_fit"], 0);
+
+        // A claim the profile rules out names the requirement; an unknown one is claimable.
+        let text = err(&worker, "task_claim", json!({"id": pg["id"]})).await;
+        assert!(text.contains("postgres"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+        let claimed = ok(&worker, "task_claim", json!({"id": unknown["id"]})).await;
+        assert_eq!(claimed["status"], "claimed");
+        assert_eq!(claimed["fit"]["category"], "unknown");
+        assert_eq!(claimed["fit"]["unknown"], json!(["go"]));
+        creator.cancel().await.unwrap();
+        worker.cancel().await.unwrap();
+    }
+);

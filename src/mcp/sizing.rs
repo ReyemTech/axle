@@ -290,8 +290,7 @@ pub(super) async fn estimate_history(
                 Some(size) => (
                     Value::Null,
                     size,
-                    field("estimate_rationale")
-                        .and_then(|r| r.as_str().map(str::to_owned)),
+                    field("estimate_rationale").and_then(|r| r.as_str().map(str::to_owned)),
                     field("estimate_source").unwrap_or(Value::Null),
                 ),
                 None => continue,
