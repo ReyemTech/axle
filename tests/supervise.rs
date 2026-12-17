@@ -41,8 +41,11 @@ fn quick() -> Policy {
     }
 }
 
+/// The lines a capturing sink kept, with their stream.
+type Captured = Arc<Mutex<Vec<(Stream, String)>>>;
+
 /// A sink that keeps every line.
-fn capture() -> (Sink, Arc<Mutex<Vec<(Stream, String)>>>) {
+fn capture() -> (Sink, Captured) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let kept = lines.clone();
     let sink: Sink = Arc::new(move |stream, line| {
