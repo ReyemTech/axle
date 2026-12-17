@@ -1,0 +1,370 @@
+//! Region-level overlap between live tasks (fewer rebases, step 2): which live tasks in a
+//! project change the same code, from their branches' stored hunks
+//! (`delivery::regions`), computed on read; and the one-time note in both threads when two
+//! tasks start changing the same region.
+//!
+//! Severity: the same region gets a note in both threads with a recommended order (the
+//! older PR first; a task with an open PR before one without; else the older task) and,
+//! for the second task, the exact command to stack on the first. The same file in
+//! different code gets no note: the task page lists it as "no action".
+
+use std::collections::BTreeMap;
+
+use time::OffsetDateTime;
+
+use crate::delivery::engine::restack::shell_word;
+use crate::delivery::regions::{RegionOverlap, Severity, compare};
+use crate::domain::{
+    Actor, Address, Importance, Message, MessageId, MessageKind, PrState, ProjectId, Task,
+    TaskEventKind, TaskId, TaskPr, TaskStatus, short_id,
+};
+use crate::mcp::defuse;
+use crate::store::{BranchHunks, Store, StoreResult};
+
+use super::announce::Notifier;
+
+/// Regions a note names; the rest are counted.
+const NOTE_REGIONS: usize = 3;
+
+/// Every pair of tasks of the same project in `rows` (`Store::live_branch_hunks`) whose
+/// branches share a file, with what they share across all their branches: `(a, b,
+/// overlap)` with `a < b`.
+pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<(TaskId, TaskId, RegionOverlap)> {
+    let mut by_task: BTreeMap<(ProjectId, TaskId), Vec<&BranchHunks>> = BTreeMap::new();
+    for (project, r) in rows {
+        by_task.entry((*project, r.task)).or_default().push(r);
+    }
+    let tasks: Vec<_> = by_task.into_iter().collect();
+    let mut out = Vec::new();
+    for (i, ((project, a), mine)) in tasks.iter().enumerate() {
+        for ((theirs_project, b), theirs) in &tasks[i + 1..] {
+            if theirs_project != project {
+                continue;
+            }
+            let mut shared = RegionOverlap::default();
+            for m in mine {
+                for t in theirs {
+                    shared.absorb(compare(&m.set, &t.set));
+                }
+            }
+            if shared.severity().is_some() {
+                out.push((*a, *b, shared));
+            }
+        }
+    }
+    out
+}
+
+/// The live tasks whose branches share files with `task`'s, worst first, with what they
+/// share (seen from `task`: paths are the same on both sides).
+pub async fn of_task(store: &dyn Store, task: &Task) -> StoreResult<Vec<(TaskId, RegionOverlap)>> {
+    let rows = store.live_branch_hunks(Some(task.project_id)).await?;
+    if !rows.iter().any(|(_, r)| r.task == task.id) {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(TaskId, RegionOverlap)> = pairs(&rows)
+        .into_iter()
+        .filter_map(|(a, b, o)| match (a == task.id, b == task.id) {
+            (true, _) => Some((b, o)),
+            (_, true) => Some((a, o)),
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|(id, o)| (std::cmp::Reverse(o.severity()), *id));
+    Ok(out)
+}
+
+/// One task of a same-region pair, as the order and the stack command need it.
+#[derive(Debug, Clone)]
+pub struct Side {
+    pub id: TaskId,
+    pub created_at: OffsetDateTime,
+    /// Its lowest-numbered open PR and that PR's head branch.
+    pub pr: Option<(i64, Option<String>)>,
+    /// The branch its work is on: the open PR's head, else its first hunk branch.
+    pub branch: String,
+}
+
+impl Side {
+    fn of(task: &Task, prs: &[TaskPr], rows: &[(ProjectId, BranchHunks)]) -> Self {
+        let pr = prs
+            .iter()
+            .filter(|p| p.task_id == task.id && p.state == PrState::Open)
+            .filter_map(|p| p.number.map(|n| (n, p.head_ref.clone())))
+            .min_by_key(|(n, _)| *n);
+        let branch = pr
+            .as_ref()
+            .and_then(|(_, h)| h.clone())
+            .or_else(|| {
+                rows.iter()
+                    .find(|(_, r)| r.task == task.id)
+                    .map(|(_, r)| r.branch.clone())
+            })
+            .unwrap_or_default();
+        Self {
+            id: task.id,
+            created_at: task.created_at,
+            pr,
+            branch,
+        }
+    }
+}
+
+/// The recommended order of a same-region pair: `(first, second, why)`. The older open
+/// PR goes first; a task with an open PR goes before one without (it is closer to merge);
+/// without PRs, the older task.
+pub fn order<'a>(a: &'a Side, b: &'a Side) -> (&'a Side, &'a Side, &'static str) {
+    match (&a.pr, &b.pr) {
+        (Some((x, _)), Some((y, _))) if x <= y => (a, b, "its PR is older"),
+        (Some(_), Some(_)) => (b, a, "its PR is older"),
+        (Some(_), None) => (a, b, "it has an open PR"),
+        (None, Some(_)) => (b, a, "it has an open PR"),
+        (None, None) if (a.created_at, a.id) <= (b.created_at, b.id) => {
+            (a, b, "it was created first")
+        }
+        (None, None) => (b, a, "it was created first"),
+    }
+}
+
+/// The subject of the note in `task`'s thread about `other`: one per pair and thread.
+pub fn subject(other: TaskId) -> String {
+    format!("Same code as task {}", short_id(other))
+}
+
+/// The note's body for `me`'s thread about the pair `(me, them)`.
+pub fn note_body(me: &Side, them: &Side, shared: &RegionOverlap) -> String {
+    let (first, second, why) = order(me, them);
+    let mut places: Vec<String> = shared
+        .same_region
+        .iter()
+        .take(NOTE_REGIONS)
+        .map(|r| r.describe())
+        .collect();
+    let more = shared.same_region.len().saturating_sub(NOTE_REGIONS);
+    if more > 0 {
+        places.push(format!("{more} more"));
+    }
+    let fb = shell_word(&first.branch);
+    let mut body = format!(
+        "Task {} changes the same code as this task: both change {} (from the branches' \
+         changed hunks). Recommended order: {} first ({why}), then {}.",
+        short_id(them.id),
+        places.join(", "),
+        short_id(first.id),
+        short_id(second.id),
+    );
+    if me.id == first.id {
+        body.push_str(&format!(
+            " You go first: carry on. Task {} is told to stack on your branch `{fb}`; do not \
+             rebase onto it. If you disagree with the order, say so in its thread (task_post).",
+            short_id(second.id),
+        ));
+    } else {
+        match &me.pr {
+            Some((n, _)) => body.push_str(&format!(
+                " Stack on it: `git fetch origin && git rebase origin/{fb} && git push \
+                 --force-with-lease origin {} && gh pr edit {n} --base {fb}`.",
+                shell_word(&me.branch)
+            )),
+            None => body.push_str(&format!(
+                " You have no PR yet: start your branch from `{fb}` (`git fetch origin && git \
+                 rebase origin/{fb}` on your branch) and open your PR with base `{fb}`."
+            )),
+        }
+        body.push_str(&format!(
+            " If you disagree with the order, say so in task {}'s thread (task_post) first.",
+            short_id(first.id)
+        ));
+    }
+    defuse(&body)
+}
+
+impl Notifier {
+    /// After `task`'s hunks changed: for each live task that now changes the same region,
+    /// a note in both threads (each thread once per pair, by subject), and a board refresh
+    /// for `task` and every task it shares files with. Failures are logged.
+    pub(crate) async fn region_overlap_notes(&self, task: TaskId) {
+        if let Err(e) = self.post_region_notes(task).await {
+            eprintln!("axl: region overlap notes of task {task} failed: {e}");
+        }
+    }
+
+    async fn post_region_notes(&self, id: TaskId) -> StoreResult<()> {
+        let store = self.store();
+        let Some(task) = store.get_task(id).await? else {
+            return Ok(());
+        };
+        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            return Ok(());
+        }
+        let rows = store.live_branch_hunks(Some(task.project_id)).await?;
+        let shared = of_task(store, &task).await?;
+        if shared.is_empty() {
+            return Ok(());
+        }
+        self.changed(&task, TaskEventKind::PrPaths).await;
+        for (other, overlap) in shared {
+            let Some(other) = store.get_task(other).await? else {
+                continue;
+            };
+            self.changed(&other, TaskEventKind::PrPaths).await;
+            if overlap.severity() != Some(Severity::SameRegion) {
+                continue;
+            }
+            let prs = store.task_prs(&[task.id, other.id]).await?;
+            let me = Side::of(&task, &prs, &rows);
+            let them = Side::of(&other, &prs, &rows);
+            // shortcut: two passes at once can both post (read, then insert); a guarded
+            // insert would close it, upgrade if duplicates show up.
+            for (to, from, about) in [(&task, &me, &them), (&other, &them, &me)] {
+                let subject = subject(about.id);
+                if store
+                    .task_thread(to.id)
+                    .await?
+                    .iter()
+                    .any(|m| m.subject.as_deref() == Some(subject.as_str()))
+                {
+                    continue;
+                }
+                let note = Message {
+                    id: MessageId::new(),
+                    project_id: Some(to.project_id),
+                    from: Actor::Human,
+                    to: Address::Task(to.id),
+                    subject: Some(subject),
+                    body: note_body(from, about, &overlap),
+                    importance: Importance::Normal,
+                    task_id: Some(to.id),
+                    reply_to: None,
+                    created_at: self.now(),
+                    kind: MessageKind::System,
+                    options: Vec::new(),
+                };
+                let stored = store.insert_message(&note, None).await?;
+                self.message_created(&stored).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delivery::hunks::{FileHunks, HunkSet};
+    use crate::delivery::regions::SharedRegion;
+    use crate::store::HunkSource;
+    use uuid::Uuid;
+
+    fn id(n: u128) -> TaskId {
+        Uuid::from_u128(n).into()
+    }
+
+    fn row(task: TaskId, branch: &str, path: &str, range: [u32; 2]) -> (ProjectId, BranchHunks) {
+        let project: ProjectId = Uuid::from_u128(if task == id(5) { 9 } else { 8 }).into();
+        (
+            project,
+            BranchHunks {
+                task,
+                branch: branch.into(),
+                head: "abc".into(),
+                source: HunkSource::Hook,
+                set: HunkSet {
+                    base: None,
+                    files: vec![FileHunks {
+                        path: path.into(),
+                        old_path: None,
+                        status: "modified".into(),
+                        ranges: vec![range],
+                    }],
+                    truncated: false,
+                },
+                observed_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+            },
+        )
+    }
+
+    fn side(n: u128, pr: Option<i64>, branch: &str, at: i64) -> Side {
+        Side {
+            id: id(n),
+            created_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(at),
+            pr: pr.map(|n| (n, Some(branch.to_string()))),
+            branch: branch.into(),
+        }
+    }
+
+    #[test]
+    fn pairs_take_the_worst_kind_over_every_branch() {
+        let rows = vec![
+            row(id(1), "a", "src/x.rs", [1, 10]),
+            row(id(2), "b1", "src/x.rs", [20, 30]),
+            row(id(2), "b2", "src/x.rs", [5, 6]),
+            row(id(3), "c", "src/x.rs", [40, 50]),
+            row(id(4), "d", "src/y.rs", [1, 10]),
+            // Another project's file of the same name shares nothing.
+            row(id(5), "e", "src/x.rs", [1, 10]),
+        ];
+        let p = pairs(&rows);
+        let find = |a, b| p.iter().find(|(x, y, _)| *x == id(a) && *y == id(b));
+        assert_eq!(find(1, 2).unwrap().2.severity(), Some(Severity::SameRegion));
+        assert_eq!(find(1, 3).unwrap().2.severity(), Some(Severity::SameFile));
+        assert_eq!(find(2, 3).unwrap().2.severity(), Some(Severity::SameFile));
+        assert!(find(1, 4).is_none());
+        assert!(
+            p.iter()
+                .all(|(a, b, _)| ![id(4), id(5)].contains(a) && ![id(4), id(5)].contains(b))
+        );
+    }
+
+    #[test]
+    fn order_prefers_the_older_pr_then_any_pr_then_the_older_task() {
+        let (a, b) = (side(1, Some(12), "a", 5), side(2, Some(9), "b", 0));
+        assert_eq!(order(&a, &b).0.id, id(2));
+        let (a, b) = (side(1, None, "a", 0), side(2, Some(9), "b", 5));
+        assert_eq!(order(&a, &b).0.id, id(2));
+        assert_eq!(order(&b, &a).0.id, id(2));
+        let (a, b) = (side(1, None, "a", 9), side(2, None, "b", 3));
+        let (first, second, why) = order(&a, &b);
+        assert_eq!(
+            (first.id, second.id, why),
+            (id(2), id(1), "it was created first")
+        );
+    }
+
+    #[test]
+    fn notes_tell_the_second_task_how_to_stack() {
+        let shared = RegionOverlap {
+            same_region: vec![SharedRegion {
+                path: "src/http/mod.rs".into(),
+                lines: Some([120, 180]),
+            }],
+            same_file: Vec::new(),
+        };
+        let first = side(1, Some(390), "feat/axl-1-a", 0);
+        let second = side(2, Some(400), "feat/axl-2-b", 0);
+        let to_first = note_body(&first, &second, &shared);
+        assert!(
+            to_first.contains("lines 120–180 of `src/http/mod.rs`"),
+            "{to_first}"
+        );
+        assert!(to_first.contains("You go first"), "{to_first}");
+        let to_second = note_body(&second, &first, &shared);
+        assert!(
+            to_second.contains(
+                "`git fetch origin && git rebase origin/feat/axl-1-a && git push \
+                 --force-with-lease origin feat/axl-2-b && gh pr edit 400 --base feat/axl-1-a`"
+            ),
+            "{to_second}"
+        );
+        let no_pr = side(2, None, "feat/axl-2-b", 0);
+        let to_new = note_body(&no_pr, &first, &shared);
+        assert!(
+            to_new.contains("start your branch from `feat/axl-1-a`"),
+            "{to_new}"
+        );
+        // A branch name a shell would read is quoted in the command.
+        let odd = side(1, Some(1), "x;rm", 0);
+        assert!(note_body(&second, &odd, &shared).contains("origin/'x;rm'"));
+    }
+}

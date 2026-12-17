@@ -1786,7 +1786,7 @@ a.chip:hover { text-decoration: underline; }
 .overlap-list .overlap-paths { grid-column: 2; font-size: 12px; overflow-wrap: anywhere; }
 .pr-paths > summary { cursor: pointer; }
 .pr-paths > summary h3 { display: inline; }
-.chip[data-chip="overlap-source"] { border-color: var(--rule); background: transparent; color: var(--muted); }
+.chip:is([data-chip="overlap-source"], [data-chip="same-file"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 
 /* Autonomy: the Projects panel, the board-bar chip and the card's nudge chip. */
 .autonomy-panel ul { margin: 0 0 0.5rem; padding-left: 1.2em; overflow-wrap: anywhere; }

@@ -971,11 +971,13 @@ impl Projector {
                 now: self.delivery.clock().now(),
             };
             // Hunks are a hint: a failed write never fails the observation.
-            if let Err(e) = self.delivery.store().record_branch_hunks(&write).await {
-                eprintln!(
+            match self.delivery.store().record_branch_hunks(&write).await {
+                Ok(true) => self.delivery.region_overlap_notes(task.id).await,
+                Ok(false) => {}
+                Err(e) => eprintln!(
                     "axl: engine: storing PR hunks of task {} failed: {e}",
                     task.id
-                );
+                ),
             }
         }
         // The CI write may have moved the row; read it again for the review write.

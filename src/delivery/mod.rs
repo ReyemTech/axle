@@ -8,6 +8,7 @@ pub mod hunks;
 pub mod install_state;
 pub mod links;
 pub mod patch;
+pub mod regions;
 pub mod seal;
 pub mod signal;
 pub mod stages;

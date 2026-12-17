@@ -2038,6 +2038,14 @@ impl Store for PausingStore {
         self.inner.task_branch_hunks(task).await
     }
 
+    async fn live_branch_hunks(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(ProjectId, axle::store::BranchHunks)>> {
+        self.before("live_branch_hunks").await;
+        self.inner.live_branch_hunks(project).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.before("declare_paths").await;
         self.inner.declare_paths(d).await

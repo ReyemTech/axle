@@ -411,3 +411,129 @@ store_matrix!(
         assert_eq!(rows[0].observed_at, env.clock.now() - Duration::seconds(10));
     }
 );
+
+store_matrix!(
+    live_hunks_are_the_open_tasks_of_the_project,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let project = me.project.as_ref().unwrap().id;
+        let a = env.claimed(&me).await.id;
+        let b = env.claimed(&me).await.id;
+        let gone = env.claimed(&me).await.id;
+        let s = set("src/a.rs", &[[1, 2]]);
+        for (t, branch) in [(a, "feat/a"), (b, "feat/b"), (gone, "feat/c")] {
+            assert!(write(&*store, t, branch, SHA1, HunkSource::Hook, &s, T0).await);
+        }
+        env.svc.cancel(Caller::Agent(&me), gone).await.unwrap();
+        let mut got: Vec<_> = store
+            .live_branch_hunks(Some(project))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(p, r)| (p, r.task))
+            .collect();
+        got.sort();
+        let mut want = vec![(project, a), (project, b)];
+        want.sort();
+        assert_eq!(got, want, "the cancelled task's branch is left out");
+        let all = store.live_branch_hunks(None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let other = axle::domain::ProjectId::new();
+        assert!(
+            store
+                .live_branch_hunks(Some(other))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    same_code_pushes_post_one_note_in_each_thread,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let first = env.claimed(&me).await.id;
+        env.clock.advance(Duration::seconds(5));
+        let second = env.claimed(&me).await.id;
+        let third = env.claimed(&me).await.id;
+        let notes = |t: TaskId| {
+            let store = store.clone();
+            async move {
+                store
+                    .task_thread(t)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|m| {
+                        m.subject
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("Same code as task"))
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let push = |t: TaskId, branch: &'static str, s: HunkSet| {
+            let svc = env.svc.clone();
+            async move {
+                svc.record_push_hunks(&[t], branch, SHA1, s, None, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            push(first, "feat/first", set("src/a.rs", &[[10, 20]])).await,
+            1
+        );
+        // Same file, different code: no note.
+        assert_eq!(
+            push(third, "feat/third", set("src/a.rs", &[[40, 50]])).await,
+            1
+        );
+        assert!(notes(first).await.is_empty() && notes(third).await.is_empty());
+        // Same region: one note in each thread, the second told to stack on the first.
+        assert_eq!(
+            push(second, "feat/second", set("src/a.rs", &[[15, 30]])).await,
+            1
+        );
+        let (to_first, to_second) = (notes(first).await, notes(second).await);
+        assert_eq!((to_first.len(), to_second.len()), (1, 1));
+        assert!(
+            to_first[0].body.contains("lines 15–20 of `src/a.rs`"),
+            "{}",
+            to_first[0].body
+        );
+        assert!(
+            to_first[0].body.contains("You go first"),
+            "{}",
+            to_first[0].body
+        );
+        assert!(
+            to_second[0]
+                .body
+                .contains("start your branch from `feat/first`"),
+            "{}",
+            to_second[0].body
+        );
+        assert!(notes(third).await.is_empty());
+        // A newer push of the same code is not noted again.
+        env.clock.advance(Duration::seconds(5));
+        env.svc
+            .record_push_hunks(
+                &[second],
+                "feat/second",
+                SHA2,
+                set("src/a.rs", &[[16, 30]]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (notes(first).await.len(), notes(second).await.len()),
+            (1, 1)
+        );
+    }
+);

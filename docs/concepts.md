@@ -347,6 +347,18 @@ commit time too: a pre-commit hook warns when the staged files overlap another l
 reservations, leaving out the tasks the committing session holds, with the same stacking
 advice when a branch is known. It warns and the commit always goes through.
 
+Once a task's branch has commits, Axle also compares **regions**, not only files: the lines
+each branch changes, from its [changed hunks](delivery.md#changed-hunks), each widened to its
+enclosing Rust `fn` or `impl` (or by 5 lines). Two live tasks in a project whose branches
+change the **same region** of a file get one note in each task thread, naming where ("lines
+120–180 of `src/http/mod.rs`") and recommending an order: the older open PR first, a task with
+an open PR before one without, else the older task. The second task's note carries the exact
+command to stack on the first (rebase onto its branch, push, and set the PR's base), or, with
+no PR yet, to start its branch from the first. The board card shows **overlaps #390 (same
+code)**. Two branches that change the **same file in different code** get no note: the task
+page lists them as "touches the same file, different code: no action". See
+[region overlap](delivery.md#region-overlap).
+
 ## Wake-ups
 
 Axle can start a turn in an idle session instead of waiting for it to poll. A session is

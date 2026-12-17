@@ -23,6 +23,7 @@ pub(crate) mod overlap;
 pub mod process_metrics;
 pub mod rank;
 pub mod receiver;
+pub mod region_overlap;
 pub mod review_local;
 pub mod review_thread_reply;
 pub mod settings;

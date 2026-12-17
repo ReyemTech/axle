@@ -2,11 +2,11 @@
 
 use sqlx::Row;
 
-use crate::domain::TaskId;
+use crate::domain::{ProjectId, TaskId};
 use crate::store::{BranchHunks, BranchHunksWrite, HunkSource, StoreError, StoreResult};
 
 use super::SqliteStore;
-use super::common::{ts, uuid_of};
+use super::common::{live_project, ts, uuid_of};
 
 impl SqliteStore {
     pub(super) async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool> {
@@ -63,25 +63,57 @@ impl SqliteStore {
         .bind(task.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
+        rows.iter().map(row).collect()
+    }
+
+    pub(super) async fn live_branch_hunks(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(ProjectId, BranchHunks)>> {
+        let in_scope = self.db.scope();
+        let mut c = self.db.read().await?;
+        let project = match project {
+            Some(p) => Some(live_project(&mut c, in_scope, p).await?.to_string()),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT t.project_id, h.task_id, h.branch, h.head, h.source, h.hunks,
+                    h.observed_at, h.updated_at
+               FROM task_branch_hunks h
+               JOIN tasks t ON t.scope_id = ?1 AND t.id = h.task_id
+              WHERE h.scope_id = ?1 AND (?2 IS NULL OR t.project_id = ?2)
+                AND t.status NOT IN ('done', 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM task_prs p
+                                 WHERE p.scope_id = ?1 AND p.task_id = h.task_id
+                                   AND p.head_ref = h.branch AND p.state <> 'open')
+              ORDER BY h.task_id, h.branch",
+        )
+        .bind(in_scope)
+        .bind(project)
+        .fetch_all(&mut *c)
+        .await?;
         rows.iter()
-            .map(|r| {
-                let task: String = r.try_get("task_id")?;
-                let source: String = r.try_get("source")?;
-                let hunks: String = r.try_get("hunks")?;
-                let observed: String = r.try_get("observed_at")?;
-                let updated: String = r.try_get("updated_at")?;
-                Ok(BranchHunks {
-                    task: uuid_of(&task)?,
-                    branch: r.try_get("branch")?,
-                    head: r.try_get("head")?,
-                    source: HunkSource::parse(&source)
-                        .ok_or_else(|| StoreError::Corrupt(format!("hunk source {source}")))?,
-                    set: serde_json::from_str(&hunks)
-                        .map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?,
-                    observed_at: ts::dec(&observed)?,
-                    updated_at: ts::dec(&updated)?,
-                })
-            })
+            .map(|r| Ok((uuid_of(r.try_get::<&str, _>("project_id")?)?, row(r)?)))
             .collect()
     }
+}
+
+/// A `task_branch_hunks` row.
+fn row(r: &sqlx::sqlite::SqliteRow) -> StoreResult<BranchHunks> {
+    let task: String = r.try_get("task_id")?;
+    let source: String = r.try_get("source")?;
+    let hunks: String = r.try_get("hunks")?;
+    let observed: String = r.try_get("observed_at")?;
+    let updated: String = r.try_get("updated_at")?;
+    Ok(BranchHunks {
+        task: uuid_of(&task)?,
+        branch: r.try_get("branch")?,
+        head: r.try_get("head")?,
+        source: HunkSource::parse(&source)
+            .ok_or_else(|| StoreError::Corrupt(format!("hunk source {source}")))?,
+        set: serde_json::from_str(&hunks)
+            .map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?,
+        observed_at: ts::dec(&observed)?,
+        updated_at: ts::dec(&updated)?,
+    })
 }

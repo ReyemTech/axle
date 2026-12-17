@@ -3700,6 +3700,9 @@ impl TaskService {
                 })
                 .await?;
             took += usize::from(written);
+            if written {
+                self.notifier().region_overlap_notes(task).await;
+            }
         }
         Ok(took)
     }

@@ -1733,6 +1733,13 @@ impl Store for PostgresStore {
         PostgresStore::task_branch_hunks(self, task).await
     }
 
+    async fn live_branch_hunks(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, super::BranchHunks)>> {
+        PostgresStore::live_branch_hunks(self, project).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         PostgresStore::declare_paths(self, d).await
     }

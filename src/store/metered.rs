@@ -2578,6 +2578,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn live_branch_hunks(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, super::BranchHunks)>> {
+        self.timed("live_branch_hunks", self.inner.live_branch_hunks(project))
+            .await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.timed("declare_paths", self.inner.declare_paths(d))
             .await

@@ -3,11 +3,11 @@
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::domain::TaskId;
+use crate::domain::{ProjectId, TaskId};
 use crate::store::{BranchHunks, BranchHunksWrite, HunkSource, StoreError, StoreResult};
 
 use super::PostgresStore;
-use super::common::begin;
+use super::common::{begin, live_project};
 
 impl PostgresStore {
     pub(super) async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool> {
@@ -60,22 +60,52 @@ impl PostgresStore {
         .bind(task.as_uuid())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
+        rows.iter().map(row).collect()
+    }
+
+    pub(super) async fn live_branch_hunks(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(ProjectId, BranchHunks)>> {
+        let mut c = self.db.read().await?;
+        let project: Option<Uuid> = match project {
+            Some(p) => Some(live_project(&mut c, p).await?.as_uuid()),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT t.project_id, h.task_id, h.branch, h.head, h.source, h.hunks,
+                    h.observed_at, h.updated_at
+               FROM task_branch_hunks h
+               JOIN tasks t ON t.id = h.task_id
+              WHERE ($1::uuid IS NULL OR t.project_id = $1)
+                AND t.status NOT IN ('done', 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM task_prs p
+                                 WHERE p.task_id = h.task_id
+                                   AND p.head_ref = h.branch AND p.state <> 'open')
+              ORDER BY h.task_id, h.branch",
+        )
+        .bind(project)
+        .fetch_all(&mut *c)
+        .await?;
         rows.iter()
-            .map(|r| {
-                let source: String = r.try_get("source")?;
-                let hunks: serde_json::Value = r.try_get("hunks")?;
-                Ok(BranchHunks {
-                    task: r.try_get::<Uuid, _>("task_id")?.into(),
-                    branch: r.try_get("branch")?,
-                    head: r.try_get("head")?,
-                    source: HunkSource::parse(&source)
-                        .ok_or_else(|| StoreError::Corrupt(format!("hunk source {source}")))?,
-                    set: serde_json::from_value(hunks)
-                        .map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?,
-                    observed_at: r.try_get("observed_at")?,
-                    updated_at: r.try_get("updated_at")?,
-                })
-            })
+            .map(|r| Ok((r.try_get::<Uuid, _>("project_id")?.into(), row(r)?)))
             .collect()
     }
+}
+
+/// A `task_branch_hunks` row.
+fn row(r: &sqlx::postgres::PgRow) -> StoreResult<BranchHunks> {
+    let source: String = r.try_get("source")?;
+    let hunks: serde_json::Value = r.try_get("hunks")?;
+    Ok(BranchHunks {
+        task: r.try_get::<Uuid, _>("task_id")?.into(),
+        branch: r.try_get("branch")?,
+        head: r.try_get("head")?,
+        source: HunkSource::parse(&source)
+            .ok_or_else(|| StoreError::Corrupt(format!("hunk source {source}")))?,
+        set: serde_json::from_value(hunks)
+            .map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?,
+        observed_at: r.try_get("observed_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
 }

@@ -84,6 +84,14 @@ impl Notifier {
         self
     }
 
+    pub(super) fn store(&self) -> &dyn Store {
+        &*self.store
+    }
+
+    pub(super) fn now(&self) -> time::OffsetDateTime {
+        self.clock.now()
+    }
+
     pub(crate) async fn changed(&self, task: &Task, kind: TaskEventKind) {
         // Every change that hands a session a lease is published here: a claim, a takeover,
         // an approved plan, a new parent, a reopen back to `claimed`, and a dependent that
