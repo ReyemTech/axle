@@ -1217,6 +1217,7 @@ impl DeliveryService {
     /// pause mark (so the dequeue note is not sent for it, and the gates may queue it again
     /// at this head once the threads are resolved), and tells the task's thread. A retry
     /// (`since`) whose note is already in the thread sends nothing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn engine_auto_merge_dequeue(
         &self,
         client: &GithubClient,
@@ -1263,6 +1264,11 @@ impl DeliveryService {
                 short(&live.head.sha)
             )));
         }
+        // Recorded before the dequeue: should the dequeue land and anything after it fail,
+        // the removal still reads as Axle's own once the observer sees it.
+        if live.is_ok() {
+            self.record_own_dequeue(key, decided_head).await?;
+        }
         let dequeued = match live {
             Ok(live) => client
                 .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
@@ -1285,7 +1291,6 @@ impl DeliveryService {
                 });
             }
         };
-        self.record_own_dequeue(key, &head).await?;
         let list: String = threads
             .iter()
             .map(|t| format!("- {}\n", defuse(&t.chars().take(160).collect::<String>())))
