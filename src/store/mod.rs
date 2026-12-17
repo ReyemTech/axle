@@ -133,6 +133,10 @@ pub enum StoreError {
     /// replica held one throughout.
     #[error("timed out waiting for a cluster lock")]
     LockTimedOut,
+    /// `Store::cluster_lock` could not take its locks at all (on SQLite, its lock files
+    /// cannot be created or locked): the caller does not proceed unlocked.
+    #[error("cannot take a cluster lock: {0}")]
+    LockFailed(String),
     /// A stored value could not be decoded (bad uuid / timestamp text).
     #[error("corrupt stored value: {0}")]
     Corrupt(String),

@@ -27,6 +27,9 @@ pub mod metrics;
 /// Set on each child: it is supervised, and stops when its stdin closes.
 pub const SUPERVISED_ENV: &str = "AXL_SUPERVISED";
 
+/// The line a supervisor writes to a child's stdin to tell it the worker's address.
+const WORKER_ADDR_LINE: &str = "worker-addr ";
+
 /// One child process.
 #[derive(Debug, Clone)]
 pub struct ChildSpec {
@@ -36,6 +39,26 @@ pub struct ChildSpec {
     pub args: Vec<OsString>,
     /// Variables set (`Some`) or removed (`None`) on top of the supervisor's environment.
     pub env: Vec<(OsString, Option<OsString>)>,
+    /// Gets the address this child reports it listens on (its `axl: starting on http://…`
+    /// or `axl: listening on http://…` line), each time it starts.
+    pub reports: Option<watch::Sender<Option<String>>>,
+    /// Is told, on its stdin, every address `reports` of another child carries: at start
+    /// and on each change.
+    pub hears: Option<watch::Receiver<Option<String>>>,
+}
+
+impl ChildSpec {
+    /// A child with nothing to report or hear.
+    pub fn new(name: &'static str, program: PathBuf, args: Vec<OsString>) -> Self {
+        Self {
+            name,
+            program,
+            args,
+            env: Vec::new(),
+            reports: None,
+            hears: None,
+        }
+    }
 }
 
 /// Restart and stop timings.
@@ -190,8 +213,8 @@ async fn keep(
         }
         let started = Instant::now();
         let failed = match spawn(&spec, &sink) {
-            // `_stdin` stays open while the child runs (`Child::wait` would close it).
-            Ok((mut child, _stdin)) => {
+            // `stdin` stays open while the child runs (`Child::wait` would close it).
+            Ok((mut child, mut stdin)) => {
                 tokio::select! {
                     status = child.wait() => match status {
                         Ok(status) if status.success() => {
@@ -202,6 +225,8 @@ async fn keep(
                         Err(e) => format!("could not be waited for: {e}"),
                     },
                     () = stopped(&mut stop) => {
+                        // EOF on stdin is a stop too: close it with the signal.
+                        stdin.close();
                         terminate(&mut child, policy.grace, spec.name, &sink).await;
                         return None;
                     }
@@ -267,12 +292,60 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
+/// A running child's stdin: held open, or fed by a task that writes what the child hears.
+struct ChildIn {
+    held: Option<tokio::process::ChildStdin>,
+    feeder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ChildIn {
+    fn close(&mut self) {
+        self.held = None;
+        if let Some(feeder) = self.feeder.take() {
+            feeder.abort();
+        }
+    }
+}
+
+impl Drop for ChildIn {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Writes each address `hears` carries to `stdin` as a `worker-addr` line, until the
+/// channel closes (the stdin then stays open until the task is aborted).
+async fn feed(mut stdin: tokio::process::ChildStdin, mut hears: watch::Receiver<Option<String>>) {
+    use tokio::io::AsyncWriteExt;
+    loop {
+        let addr = hears.borrow_and_update().clone();
+        if let Some(addr) = addr {
+            let line = format!("{WORKER_ADDR_LINE}{addr}\n");
+            if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                return;
+            }
+        }
+        if hears.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// The address in a child's `axl: starting on http://ADDR …` or `axl: listening on
+/// http://ADDR` line.
+fn reported_addr(line: &str) -> Option<String> {
+    let rest = line
+        .trim()
+        .strip_prefix("axl: starting on http://")
+        .or_else(|| line.trim().strip_prefix("axl: listening on http://"))?;
+    let addr = rest.split_whitespace().next()?;
+    addr.parse::<std::net::SocketAddr>().ok()?;
+    Some(addr.to_string())
+}
+
 /// Starts `spec`'s process with its output going through `sink`; its stdin is returned to be
 /// held for as long as it runs.
-fn spawn(
-    spec: &ChildSpec,
-    sink: &Sink,
-) -> std::io::Result<(Child, Option<tokio::process::ChildStdin>)> {
+fn spawn(spec: &ChildSpec, sink: &Sink) -> std::io::Result<(Child, ChildIn)> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .env(SUPERVISED_ENV, "1")
@@ -289,19 +362,44 @@ fn spawn(
     let mut child = cmd.spawn()?;
     let prefix = format!("[{}] ", spec.name);
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(copy_lines(out, prefix.clone(), Stream::Out, sink.clone()));
+        tokio::spawn(copy_lines(
+            out,
+            prefix.clone(),
+            Stream::Out,
+            sink.clone(),
+            spec.reports.clone(),
+        ));
     }
     if let Some(err) = child.stderr.take() {
-        tokio::spawn(copy_lines(err, prefix, Stream::Err, sink.clone()));
+        tokio::spawn(copy_lines(
+            err,
+            prefix,
+            Stream::Err,
+            sink.clone(),
+            spec.reports.clone(),
+        ));
     }
     // Held by the caller, not left in the `Child`: `Child::wait` closes the stdin it holds,
     // and a supervised child stops at EOF. It closes when the child exited, and when this
     // process dies.
     let stdin = child.stdin.take();
-    Ok((child, stdin))
+    let input = match (stdin, spec.hears.clone()) {
+        (Some(stdin), Some(hears)) => ChildIn {
+            held: None,
+            feeder: Some(tokio::spawn(feed(stdin, hears))),
+        },
+        (held, _) => ChildIn { held, feeder: None },
+    };
+    Ok((child, input))
 }
 
-async fn copy_lines(from: impl AsyncRead + Unpin, prefix: String, stream: Stream, sink: Sink) {
+async fn copy_lines(
+    from: impl AsyncRead + Unpin,
+    prefix: String,
+    stream: Stream,
+    sink: Sink,
+    reports: Option<watch::Sender<Option<String>>>,
+) {
     let mut reader = BufReader::new(from);
     let mut line = Vec::new();
     loop {
@@ -311,6 +409,15 @@ async fn copy_lines(from: impl AsyncRead + Unpin, prefix: String, stream: Stream
             Ok(_) => {
                 if line.last() != Some(&b'\n') {
                     line.push(b'\n');
+                }
+                if let Some(reports) = &reports
+                    && let Some(addr) = reported_addr(&String::from_utf8_lossy(&line))
+                {
+                    reports.send_if_modified(|old| {
+                        let changed = old.as_deref() != Some(addr.as_str());
+                        *old = Some(addr);
+                        changed
+                    });
                 }
                 let mut out = Vec::with_capacity(prefix.len() + line.len());
                 out.extend_from_slice(prefix.as_bytes());
@@ -346,19 +453,47 @@ async fn terminate(child: &mut Child, grace: Duration, name: &str, sink: &Sink) 
     }
 }
 
-/// In a supervised child: resolves when stdin reaches EOF (the supervisor is gone, or
-/// closed it). Never resolves when the process is not supervised.
-pub async fn supervisor_gone() {
-    if std::env::var_os(SUPERVISED_ENV).is_none_or(|v| v != "1") {
-        return std::future::pending().await;
+static WORKER_ADDR: std::sync::RwLock<Option<std::net::SocketAddr>> = std::sync::RwLock::new(None);
+
+/// In a supervised web child: the worker child's address, as the supervisor last said
+/// (`None` until it has).
+pub fn supervised_worker_addr() -> Option<std::net::SocketAddr> {
+    *WORKER_ADDR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// In a supervised child (`AXL_SUPERVISED=1`): reads stdin on a plain thread, which
+/// neither the runtime's shutdown nor process exit waits for, keeping each `worker-addr`
+/// line the supervisor sends ([`supervised_worker_addr`]). The future resolves at EOF (the
+/// supervisor closed it to stop this child, or is gone). Never resolves otherwise.
+pub fn supervisor_gone() -> impl Future<Output = ()> + Send + 'static {
+    let supervised = std::env::var_os(SUPERVISED_ENV).is_some_and(|v| v == "1");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    if supervised {
+        let spawned = std::thread::Builder::new()
+            .name("axl-supervisor-stdin".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::stdin().lock().lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(addr) = line.strip_prefix(WORKER_ADDR_LINE)
+                        && let Ok(addr) = addr.trim().parse()
+                    {
+                        *WORKER_ADDR
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
+                    }
+                }
+                let _ = tx.send(());
+            });
+        if let Err(e) = spawned {
+            eprintln!("axl: cannot watch the supervisor's pipe: {e}");
+        }
     }
-    use tokio::io::AsyncReadExt;
-    let mut stdin = tokio::io::stdin();
-    let mut buf = [0u8; 64];
-    loop {
-        match stdin.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+    async move {
+        if !supervised || rx.await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -374,41 +509,28 @@ pub fn supervises(config: &crate::config::ServerConfig) -> bool {
     config.role == ServerRole::All && config.supervise && cfg!(unix) && shared
 }
 
-/// The worker child's probe address: `AXL_WORKER_BIND`, else loopback on the port after
-/// `bind`'s, else (that port taken, or `bind` on port 0) a free loopback port.
-pub fn worker_bind(config: &crate::config::ServerConfig) -> std::io::Result<std::net::SocketAddr> {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-    if let Some(addr) = config.worker_bind {
-        return Ok(addr);
-    }
-    let next = config
-        .bind
-        .port()
-        .checked_add(1)
-        .filter(|_| config.bind.port() != 0);
-    if let Some(port) = next {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        if TcpListener::bind(addr).is_ok() {
-            return Ok(addr);
-        }
-        eprintln!("axl: supervisor: {addr} is taken; the worker listens on a free port instead");
-    }
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()
+/// The worker child's probe address: `AXL_WORKER_BIND`, else a free loopback port the
+/// worker picks itself (port 0); the worker then reports where it listens, and the
+/// supervisor tells the web child.
+pub fn worker_bind(config: &crate::config::ServerConfig) -> std::net::SocketAddr {
+    config
+        .worker_bind
+        .unwrap_or_else(|| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
 }
 
-/// The two children of `axl serve --role all`: `serve --role web` on `config.bind` (with
+/// The two children of `axl serve --role all`: `serve --role web` on `web` (with
 /// `--trusted-header` when given on the command line) and `serve --role worker` on
-/// `worker`. The web child learns the worker's address; the worker child gets
-/// `AXL_WORKER_METRICS_BIND` (or nothing) as its metrics listener.
+/// [`worker_bind`]. The worker reports its address, which the web child hears on its stdin;
+/// the worker child gets `AXL_WORKER_METRICS_BIND` (or nothing) as its metrics listener.
 pub fn children(
     program: PathBuf,
     config: &crate::config::ServerConfig,
     trusted_header: Option<&str>,
-    worker: std::net::SocketAddr,
+    web: std::net::SocketAddr,
 ) -> Vec<ChildSpec> {
     let os = |s: &str| OsString::from(s);
     let mut web_args = vec![os("serve"), os("--role"), os("web"), os("--bind")];
-    web_args.push(config.bind.to_string().into());
+    web_args.push(web.to_string().into());
     if let Some(name) = trusted_header {
         web_args.extend([os("--trusted-header"), os(name)]);
     }
@@ -417,56 +539,55 @@ pub fn children(
         os("--role"),
         os("worker"),
         os("--bind"),
-        worker.to_string().into(),
+        worker_bind(config).to_string().into(),
     ];
+    let (reports, hears) = watch::channel(None);
     vec![
         ChildSpec {
-            name: "web",
-            program: program.clone(),
-            args: web_args,
-            env: vec![
-                (os("AXL_ROLE"), None),
-                (os("AXL_SUPERVISED_WORKER"), Some(worker.to_string().into())),
-            ],
+            env: vec![(os("AXL_ROLE"), None)],
+            hears: Some(hears),
+            ..ChildSpec::new("web", program.clone(), web_args)
         },
         ChildSpec {
-            name: "worker",
-            program,
-            args: worker_args,
             env: vec![
                 (os("AXL_ROLE"), None),
-                (os("AXL_SUPERVISED_WORKER"), None),
                 (
                     os("AXL_METRICS_BIND"),
                     config.worker_metrics_bind.map(|a| a.to_string().into()),
                 ),
             ],
+            reports: Some(reports),
+            ..ChildSpec::new("worker", program, worker_args)
         },
     ]
 }
 
 /// `axl serve` as the supervisor: binds `config.bind` with the startup listener (`/healthz`
 /// 200, `/readyz` 503) while it runs the migrations once, then releases the port and runs
-/// the two children until `stop`.
+/// the two children until `stop`. The web child binds the address the startup listener
+/// got, so `--bind 127.0.0.1:0` names one port throughout.
 pub async fn serve_all(
     config: &crate::config::ServerConfig,
     trusted_header: Option<&str>,
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let worker = worker_bind(config)?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let web = listener.local_addr()?;
     let (listener, starting) = crate::http::starting::serve_while_starting(listener)?;
     eprintln!(
-        "axl: supervisor: migrating on http://{} (/healthz ok, /readyz 503), then starting the \
-         web process there and the worker process on http://{worker}",
-        listener.local_addr()?
+        "axl: supervisor: migrating on http://{web} (/healthz ok, /readyz 503), then starting \
+         the web process there and the worker process on {}",
+        match config.worker_bind {
+            Some(addr) => format!("http://{addr}"),
+            None => "a free loopback port".to_string(),
+        }
     );
     crate::store::run_migrations(&config.backend).await?;
     starting.stop().await?;
     drop(listener);
     let program = std::env::current_exe()?;
     let outcome = run(
-        children(program, config, trusted_header, worker),
+        children(program, config, trusted_header, web),
         Policy::default(),
         stop,
         std_sink(),
@@ -493,6 +614,23 @@ mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
         assert_eq!(b.after_failure(Duration::from_secs(61)).as_secs(), 1);
         assert_eq!(b.after_failure(quick).as_secs(), 2);
+    }
+
+    #[test]
+    fn reads_the_address_a_child_reports() {
+        assert_eq!(
+            reported_addr("axl: starting on http://127.0.0.1:41234 (/healthz ok, …)\n"),
+            Some("127.0.0.1:41234".into())
+        );
+        assert_eq!(
+            reported_addr("axl: listening on http://[::1]:7421\n"),
+            Some("[::1]:7421".into())
+        );
+        assert_eq!(
+            reported_addr("axl: metrics: http://0.0.0.0:9420/metrics"),
+            None
+        );
+        assert_eq!(reported_addr("axl: listening on http://nonsense"), None);
     }
 
     #[test]

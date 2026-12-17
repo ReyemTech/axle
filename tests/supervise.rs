@@ -22,12 +22,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn child(dir: &Path, name: &'static str, body: &str) -> ChildSpec {
     let program = common::fake_bin::fake_bin(dir, name, &format!("#!/bin/sh\n{body}\n"));
-    ChildSpec {
-        name,
-        program,
-        args: Vec::new(),
-        env: Vec::new(),
-    }
+    ChildSpec::new(name, program, Vec::new())
 }
 
 fn quick() -> Policy {
@@ -258,5 +253,45 @@ async fn a_child_is_told_it_is_supervised_and_gets_its_env() {
     assert!(
         lines.contains(&(Stream::Out, "[worker] 1/unset/yes\n".into())),
         "{lines:?}"
+    );
+}
+
+/// What one child reports it listens on reaches another's stdin as a `worker-addr` line,
+/// at its start and again when the first restarts on another address.
+#[tokio::test]
+async fn a_reported_address_reaches_the_other_childs_stdin() {
+    let dir = temp_dir("hears");
+    let mut worker = child(
+        &dir,
+        "worker",
+        "echo 'axl: starting on http://127.0.0.1:45678 (/healthz ok)' >&2\nwhile :; do sleep 0.05; done",
+    );
+    let mut web = child(
+        &dir,
+        "web",
+        "while read -r line; do echo \"$line\" >> \"$(dirname \"$0\")/heard\"; done",
+    );
+    let (reports, hears) = tokio::sync::watch::channel(None);
+    worker.reports = Some(reports);
+    web.hears = Some(hears);
+    let (sink, _) = capture();
+    let heard = dir.join("heard");
+    let outcome = run(
+        vec![web, worker],
+        quick(),
+        async {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !std::fs::read_to_string(&heard).is_ok_and(|t| t.contains("45678")) {
+                assert!(Instant::now() < deadline, "nothing heard");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+        sink,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Stopped);
+    assert_eq!(
+        std::fs::read_to_string(&heard).unwrap(),
+        "worker-addr 127.0.0.1:45678\n"
     );
 }

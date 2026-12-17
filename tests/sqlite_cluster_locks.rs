@@ -71,3 +71,39 @@ async fn an_in_memory_database_locks_in_its_process_only() {
         .unwrap();
     assert!(!guard.is_shared());
 }
+
+/// A lock directory that cannot be made is an error, never a lock held in this process
+/// only (two processes would then both proceed).
+#[tokio::test]
+async fn an_unusable_lock_directory_fails_closed() {
+    let url = temp_db();
+    let store = SqliteStore::connect(&url).await.unwrap();
+    let db = url.strip_prefix("sqlite://").unwrap();
+    // A plain file where the directory should be: create_dir_all fails, even for root.
+    std::fs::write(format!("{db}.locks"), b"not a directory").unwrap();
+    let got = store
+        .cluster_lock(ClusterLock::UiMerge, &["task".to_string()])
+        .await;
+    assert!(
+        matches!(got, Err(axle::store::StoreError::LockFailed(_))),
+        "{got:?}"
+    );
+}
+
+/// However many keys lock, the directory keeps at most `BUCKETS` files per kind.
+#[tokio::test]
+async fn lock_files_stay_bounded() {
+    let url = temp_db();
+    let store = SqliteStore::connect(&url).await.unwrap();
+    for n in 0..2000 {
+        drop(
+            store
+                .cluster_lock(ClusterLock::UiMerge, &[format!("task-{n}")])
+                .await
+                .unwrap(),
+        );
+    }
+    let dir = format!("{}.locks", url.strip_prefix("sqlite://").unwrap());
+    let files = std::fs::read_dir(dir).unwrap().count() as u64;
+    assert!(files <= 256, "{files} lock files (256 buckets per kind)");
+}

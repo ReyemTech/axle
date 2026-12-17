@@ -560,7 +560,9 @@ By default `axl serve --role all` is a small supervisor (`src/supervise/`), on S
 Postgres alike. It binds `AXL_BIND` with the startup listener (`/healthz` 200, `/readyz` 503)
 while it runs the pending migrations once, under the usual lock, then releases the port and
 starts two children of the same binary: `serve --role web` on `AXL_BIND`, and `serve --role
-worker` on `AXL_WORKER_BIND` (loopback, the next port, by default). Each child still opens
+worker` on `AXL_WORKER_BIND` (by default loopback port 0: the kernel picks a free port, and
+the worker's `starting on` line tells the supervisor, which passes it to the web child on its
+stdin). Each child still opens
 the store the usual way and finds nothing pending.
 
 - **Logs:** each child's lines are prefixed `[web] ` or `[worker] `.
@@ -588,6 +590,15 @@ relay polls it every 250 ms on SQLite (which has no `LISTEN`), reading only rows
 cursor, since SQLite commits outbox rows in order. Cluster locks (`Store::cluster_lock`,
 wake routing and **Merge PR**) are OS file locks in `<database>.locks/`, so they hold across
 both processes.
+
+**Upgrading to a release with the supervisor.** `axl serve` with role `all` (the default,
+and what `axl service` and the chart's single Deployment run) now starts two processes where
+it started one. Each opens its own database pool, so on Postgres the connections per host
+roughly double: two runtime pools (`AXL_DB_POOL_SIZE` each), and the leader connection and
+relay listener per process; size `max_connections` for it, or set `AXL_SUPERVISE=off` to keep
+one process. The worker listens on a free loopback port of its own, and leftover backup
+files are swept only when 15 minutes old. Nothing else changes for clients: the API, MCP
+and UI stay on `AXL_BIND`.
 
 On Kubernetes with Postgres, the chart's `worker.enabled` splits the roles into two
 Deployments ([kubernetes](deploy/kubernetes.md)): `<fullname>` runs `web` behind the

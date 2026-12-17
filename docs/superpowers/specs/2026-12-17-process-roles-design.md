@@ -114,11 +114,19 @@ migrates under the same advisory lock, which is safe).
 
 ## Binding
 
-- The web child binds `AXL_BIND` / `--bind`, and the metrics listener `AXL_METRICS_BIND` if
-  set.
-- The worker child binds `AXL_WORKER_BIND`, default loopback, `AXL_BIND`'s port + 1
-  (`127.0.0.1:7421`), serving `/healthz`, `/readyz` and `/metrics`. When the variable is
-  unset and that port is taken, the supervisor picks a free loopback port and logs it.
+- The web child binds the address the supervisor's startup listener got for `AXL_BIND` /
+  `--bind` (so `--bind 127.0.0.1:0` names one real port throughout), and the metrics
+  listener `AXL_METRICS_BIND` if set.
+- The worker child binds `AXL_WORKER_BIND` as given; unset, loopback port 0, so the kernel
+  picks a free port: nothing to collide with (a metrics listener on the next port, a second
+  local server on `:7421`), and no check-then-bind race. A fixed port is the operator's
+  choice and fails like any taken port (the supervisor restarts the worker).
+- The worker reports where it listens: its own `axl: starting on http://ADDR` line, which
+  the supervisor already reads to prefix it. The supervisor writes `worker-addr ADDR` to the
+  web child's stdin (the pipe it already holds), at each web start and whenever a restarted
+  worker reports a new address. The web child keeps the last one and asks it for readiness
+  and metrics; before it knows one, its JSON `/readyz` says the worker is unreachable. No
+  file, no environment variable, so nothing goes stale across restarts.
 - The worker child gets no `AXL_METRICS_BIND`: the web child's `/metrics` appends the worker's
   series (fetched from the worker port), every sample labelled `role="web"` or
   `role="worker"`, so the one scrape target the chart and existing scrape configs know keeps
@@ -139,8 +147,13 @@ migrates under the same advisory lock, which is safe).
   `Restart=on-failure`, launchd `KeepAlive`, Kubernetes) takes over.
 - Each child's stdout and stderr lines are prefixed `[web] ` / `[worker] `.
 - Each child's stdin is a pipe the supervisor holds; a supervised child (`AXL_SUPERVISED=1`)
-  shuts down when it reads EOF, so a supervisor killed with SIGKILL leaves no orphan holding
-  the ports.
+  reads it on a plain thread (not the runtime's blocking pool, which runtime shutdown would
+  wait for) and shuts down at EOF, so a supervisor killed with SIGKILL leaves no orphan
+  holding the ports. The supervisor closes it together with the SIGTERM, and a child whose
+  `serve` fails exits at once and is restarted.
+- Only a process that serves backups (web, or one-process `all`) sweeps leftover backup
+  files at start, and only those untouched for 15 minutes: a restarting worker never
+  deletes a backup the web child is writing.
 
 ## Service units
 

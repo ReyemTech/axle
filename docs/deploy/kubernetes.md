@@ -313,7 +313,7 @@ resources:
   `worker.resources` and `worker.probes` are its own; above one replica it gets a PDB.
 - With `worker.enabled: false` (the default) the chart renders what it always did: one
   Deployment whose pods run every role. Each pod's `axl serve` is then the supervisor, with a
-  web and a worker process in the one container (the worker on loopback port 7421); with
+  web and a worker process in the one container (the worker on a free loopback port); with
   `metrics.enabled` the pod's `/metrics` carries both, labelled `role`. Add
   `AXL_SUPERVISE=off` to `extraEnv` for one process per pod.
 

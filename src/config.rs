@@ -446,9 +446,6 @@ pub struct ServerConfig {
     pub worker_metrics_bind: Option<SocketAddr>,
     /// This process is a supervised child (`AXL_SUPERVISED=1`, set by the supervisor).
     pub supervised: bool,
-    /// In a supervised web child: the worker child's address (`AXL_SUPERVISED_WORKER`, set
-    /// by the supervisor), asked for its readiness and metrics.
-    pub supervised_worker: Option<SocketAddr>,
     /// Serve the UI component gallery at `/ui/components` (`AXL_UI_GALLERY`, default off): a
     /// development page that renders every component in every state, for visual review.
     pub ui_gallery: bool,
@@ -738,7 +735,6 @@ impl ServerConfig {
             worker_bind: optional_addr(&get, "AXL_WORKER_BIND")?,
             worker_metrics_bind: optional_addr(&get, "AXL_WORKER_METRICS_BIND")?,
             supervised: get(crate::supervise::SUPERVISED_ENV).is_some_and(|v| v.trim() == "1"),
-            supervised_worker: optional_addr(&get, "AXL_SUPERVISED_WORKER")?,
             ui_gallery: boolean(&get, "AXL_UI_GALLERY", false)?,
         })
     }

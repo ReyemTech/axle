@@ -498,7 +498,7 @@ fn worker_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
         (Some("ok"), Some(true)) => {
             line("worker", "ready (holds the leader lease)", None).kind(Kind::Ok)
         }
-        (Some("ok"), _) => line("worker", "ready (standby)", None).kind(Kind::Ok),
+        (Some("ok"), _) => line("worker", "ready (not leading)", None).kind(Kind::Ok),
         (Some("unavailable"), _) => {
             line("worker", "not ready (its database check fails)", None).kind(Kind::Warn)
         }

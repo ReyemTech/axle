@@ -1083,8 +1083,8 @@ remembered for later installs).
 
 The unit runs `axl serve`, which supervises two processes, the web server and the worker
 ([process roles](architecture.md#process-roles)); the service manager sees one. Their lines
-in the log start with `[web]` and `[worker]`. The worker listens on loopback, the port after
-the service's.
+in the log start with `[web]` and `[worker]`. The worker listens on a free loopback port (its
+`starting on` line in the log names it).
 
 ## `axl engine`
 
@@ -1297,7 +1297,7 @@ axl stats rebuild [--domain usage|task_flow|ci_episodes] [--since DATE]
 an alias), `worker` (the background work, with only the probes and metrics on `--bind`) or
 `all` (both, the default). With `all`, `axl serve` is a small supervisor: it runs the
 migrations once, then starts `axl serve --role web` on `--bind` and `axl serve --role worker`
-on `AXL_WORKER_BIND` (loopback, the next port, by default), prefixes their log lines with
+on `AXL_WORKER_BIND` (a free loopback port by default), prefixes their log lines with
 `[web]` and `[worker]`, restarts a child that fails (after 1 s, doubling to 30 s) and exits 1
 when one fails 5 times within 5 minutes. SIGTERM or Ctrl-C stops both (a child still running
 after 12 s is killed). `AXL_SUPERVISE=off` runs everything in one process instead; see

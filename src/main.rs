@@ -1078,6 +1078,9 @@ async fn serve(
         };
     }
     eprintln!("axl: role: {}", config.role);
+    // A supervised child: its stdin is the supervisor's pipe (EOF: stop; the web child also
+    // hears the worker's address on it). Read from the start, on a plain thread.
+    let supervisor_gone = axle::supervise::supervisor_gone();
     eprintln!("axl: UI sign-in: {}", config.ui_auth.name());
     if config.ui_exposed_without_auth() {
         eprintln!(
@@ -1125,7 +1128,13 @@ async fn serve(
         },
     )
     .await?;
-    let swept = axle::http::backup::sweep_stale(&config.backend);
+    // Only a process that serves backups sweeps their leftovers: a worker restarting beside a
+    // web process must not delete a backup in flight.
+    let swept = if config.role.serves_web() {
+        axle::http::backup::sweep_stale(&config.backend)
+    } else {
+        0
+    };
     if swept > 0 {
         eprintln!("axl: removed {swept} unfinished backup file(s) next to the database");
     }
@@ -1174,7 +1183,7 @@ async fn serve(
         .serve(listener, async {
             tokio::select! {
                 () = stop_signal() => {}
-                () = axle::supervise::supervisor_gone() => {
+                () = supervisor_gone => {
                     eprintln!("axl: the supervisor is gone; shutting down");
                 }
             }

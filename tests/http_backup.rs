@@ -275,7 +275,13 @@ async fn start_sweeps_stale_temp_files_only() {
     let stale_dir = PathBuf::from(format!("{}.axl-backup-dir.tmp", db.display()));
     std::fs::create_dir(&stale_dir).unwrap();
     std::fs::write(stale_dir.join("backup.db"), b"x").unwrap();
-    assert_eq!(axle::http::backup::sweep_stale(&backend), 2);
+    // Fresh leftovers may belong to a backup in flight (another process): kept.
+    assert_eq!(axle::http::backup::sweep_stale(&backend), 0);
+    assert!(stale.exists() && stale_dir.exists());
+    assert_eq!(
+        axle::http::backup::sweep_older_than(&backend, std::time::Duration::ZERO),
+        2
+    );
     assert!(!stale.exists());
     assert!(!stale_dir.exists());
     assert!(other.exists());

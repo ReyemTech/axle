@@ -268,13 +268,16 @@ async fn metrics(State(state): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
 }
 
-/// The supervised worker child's address, as a web child sees it (loopback for an
-/// unspecified address).
+/// The supervised worker child's address, as the supervisor last told this web child
+/// (loopback for an unspecified address).
 fn supervised_worker(state: &AppState) -> Option<std::net::SocketAddr> {
     if state.config.role != ServerRole::Web {
         return None;
     }
-    let mut addr = state.config.supervised_worker?;
+    if !state.config.supervised {
+        return None;
+    }
+    let mut addr = crate::supervise::supervised_worker_addr()?;
     if addr.ip().is_unspecified() {
         addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }
@@ -289,6 +292,7 @@ async fn ask_worker(
     accept: Option<&str>,
 ) -> Option<String> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(if accept.is_some() { 1 } else { 2 }))
         .build()
         .ok()?;
