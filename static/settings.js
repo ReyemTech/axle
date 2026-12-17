@@ -1,9 +1,10 @@
 // The Settings list editor (DESIGN.md "Settings list editor"): checks each line of a
-// `textarea[data-list-editor]` as you type and names every bad line, in words, in the
-// `[data-list-editor-check]` line under it. It only catches the usual slips early: the save
-// checks every rule again on the server (src/store/reservations.rs, `normalize_glob`), and
-// saving works the same without this script. It also keeps a settings row's newer typing
-// from being replaced by an earlier save's answer (below). No library; delegated
+// `textarea[data-list-editor]` (a glob, or `key = Name` with `data-list-keys`) as you type
+// and names every bad line, in words, in the `[data-list-editor-check]` line under it. It
+// only catches the usual slips early: the save checks every rule again on the server
+// (src/store/reservations.rs, `normalize_glob`; src/settings.rs, `label_policy_from_lines`),
+// and saving works the same without this script. It also keeps a settings row's newer
+// typing from being replaced by an earlier save's answer (below). No library; delegated
 // listeners, so rows that htmx swaps in later are covered too.
 (function () {
   'use strict';
@@ -59,15 +60,37 @@
     return '';
   }
 
+  // Why one `key = Name` line would be refused, or '' when it looks fine; `keys` are the
+  // known keys and `seen` the keys of earlier lines. Mirrors `label_policy_from_lines` in
+  // src/settings.rs.
+  function whyName(line, keys, seen) {
+    var at = line.indexOf('=');
+    if (at < 0) return 'write key = Name';
+    var key = line.slice(0, at).trim();
+    if (keys.indexOf(key) < 0) return 'unknown label key "' + key + '"';
+    if (!line.slice(at + 1).trim()) return key + ' has no name';
+    if (seen[key]) return key + ' is named twice';
+    seen[key] = true;
+    return '';
+  }
+
   function check(field) {
     var out = document.getElementById(field.getAttribute('aria-describedby') || '');
     if (!out) return;
     var bad = [];
+    // A list of `key = Name` lines names its keys (data-list-keys); any other list is globs.
+    var keys = field.hasAttribute('data-list-keys') ? field.getAttribute('data-list-keys').split(' ') : null;
+    var seen = {};
     field.value.split('\n').forEach(function (line, at) {
-      var glob = line.trim();
-      if (!glob) return;
-      var reason = why(glob);
-      if (reason) bad.push('Line ' + (at + 1) + ': invalid glob "' + glob + '": ' + reason + '.');
+      var entry = line.trim();
+      if (!entry) return;
+      if (keys) {
+        var wrong = whyName(entry, keys, seen);
+        if (wrong) bad.push('Line ' + (at + 1) + ': ' + wrong + '.');
+        return;
+      }
+      var reason = why(entry);
+      if (reason) bad.push('Line ' + (at + 1) + ': invalid glob "' + entry + '": ' + reason + '.');
     });
     out.textContent = '';
     bad.slice(0, SHOWN).forEach(function (text) {
