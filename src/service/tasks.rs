@@ -1345,8 +1345,13 @@ impl TaskService {
                 task.request_chain = r.lineage.chain;
                 task.request_dedupe_key = Some(r.dedupe_key);
             }
-            let event =
-                self.event(task.id, by.actor(), kind, None, new.estimate.created_payload());
+            let event = self.event(
+                task.id,
+                by.actor(),
+                kind,
+                None,
+                new.estimate.created_payload(),
+            );
             let mut first = first_message(&task, reply_to);
             first.importance = importance;
             // The covering rule was read from a snapshot; the store re-checks it under the

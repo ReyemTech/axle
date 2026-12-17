@@ -126,16 +126,15 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let updated = sqlx::query(
-            "UPDATE agents SET capabilities_json = ?3 WHERE scope_id = ?1 AND id = ?2",
-        )
-        .bind(in_scope)
-        .bind(id.to_string())
-        .bind(profile.to_stored())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
+        let updated =
+            sqlx::query("UPDATE agents SET capabilities_json = ?3 WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
+                .bind(id.to_string())
+                .bind(profile.to_stored())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                == 1;
         tx.commit().await?;
         Ok(updated)
     }

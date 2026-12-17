@@ -6,18 +6,18 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::domain::{
     Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId,
-    TaskStatus, TokenId,
+    TaskId, TaskStatus, TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
-    EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, RankWrite, CapabilityProfile, RequirementsOutcome, RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult,
-    TaskRequirements, incapable_requirements, requirements_payload,
-    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
+    Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
+    PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
+    RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult, SubtreeDone,
+    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TaskRequirements,
     TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
-    like_pattern, parent_above_rows, parent_sweep_source, priority_note, priority_payload,
-    projects_added_note, projects_added_payload, subtree_step,
+    incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source, priority_note,
+    priority_payload, projects_added_note, projects_added_payload, requirements_payload,
+    subtree_step,
 };
 
 use super::SqliteStore;
@@ -326,13 +326,12 @@ async fn requirements_met(
     if requirements.is_empty() {
         return Ok(true);
     }
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT capabilities_json FROM agents WHERE scope_id = ?1 AND id = ?2",
-    )
-    .bind(in_scope)
-    .bind(agent.to_string())
-    .fetch_optional(&mut *conn)
-    .await?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT capabilities_json FROM agents WHERE scope_id = ?1 AND id = ?2")
+            .bind(in_scope)
+            .bind(agent.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
     let profile = stored
         .as_deref()
         .map(CapabilityProfile::from_stored)

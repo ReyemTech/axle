@@ -1724,8 +1724,11 @@ impl Store for MeteredStore {
         &self,
         req: &RequirementsRequest,
     ) -> StoreResult<RequirementsOutcome> {
-        self.timed("set_task_requirements", self.inner.set_task_requirements(req))
-            .await
+        self.timed(
+            "set_task_requirements",
+            self.inner.set_task_requirements(req),
+        )
+        .await
     }
 
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {

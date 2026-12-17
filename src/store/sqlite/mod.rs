@@ -15,16 +15,17 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use super::DatabasePoolOptions;
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
-    AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
-    Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
-    InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
-    Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
-    PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
-    PushWrite, RankWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission,
-    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, CapabilityProfile, RequirementsOutcome, RequirementsRequest,
-    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
-    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
-    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
+    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest,
+    InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
+    MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
+    ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
+    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RelateRequest, Related,
+    RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest,
+    Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, StageMove,
+    StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
+    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
+    UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};

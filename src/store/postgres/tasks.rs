@@ -7,18 +7,18 @@ use uuid::Uuid;
 
 use crate::domain::{
     Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId,
-    TaskStatus, TokenId,
+    TaskId, TaskStatus, TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
-    EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, RankWrite, CapabilityProfile, RequirementsOutcome, RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult,
-    TaskRequirements, incapable_requirements, requirements_payload,
-    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
+    Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
+    PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
+    RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult, SubtreeDone,
+    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TaskRequirements,
     TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
-    like_pattern, parent_above_rows, parent_sweep_source, priority_note, priority_payload,
-    projects_added_note, projects_added_payload, subtree_step,
+    incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source, priority_note,
+    priority_payload, projects_added_note, projects_added_payload, requirements_payload,
+    subtree_step,
 };
 
 use super::PostgresStore;
@@ -1454,11 +1454,13 @@ impl PostgresStore {
         let previous: TaskRequirements = serde_json::from_str(&previous)
             .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?;
         if previous == req.requirements {
-            return Ok(RequirementsOutcome::Unchanged(task_in(&mut tx, req.task).await?));
+            return Ok(RequirementsOutcome::Unchanged(
+                task_in(&mut tx, req.task).await?,
+            ));
         }
-        let (agent, session) = req
-            .editor
-            .map_or((None, None), |(a, s)| (Some(a.as_uuid()), Some(s.as_uuid())));
+        let (agent, session) = req.editor.map_or((None, None), |(a, s)| {
+            (Some(a.as_uuid()), Some(s.as_uuid()))
+        });
         let updated = sqlx::query(concat!(
             "UPDATE tasks
                 SET requirements_json = $1::jsonb, version = version + 1, updated_at = $2

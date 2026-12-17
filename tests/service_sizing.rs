@@ -145,7 +145,10 @@ fn validation_refuses_bad_sizes_requirements_and_profiles() {
     assert_eq!(parse_size(" M ").unwrap(), TaskSize::M);
     for bad in ["", "XXL", "medium", "3"] {
         assert!(
-            matches!(parse_size(bad), Err(SizingError::Invalid { field: "size", .. })),
+            matches!(
+                parse_size(bad),
+                Err(SizingError::Invalid { field: "size", .. })
+            ),
             "{bad}"
         );
     }
@@ -204,152 +207,189 @@ fn validation_refuses_bad_sizes_requirements_and_profiles() {
     assert_eq!(p.0.values().next().unwrap().note, None);
 }
 
-store_matrix!(create_validates_and_records_the_estimate, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let home = project(&me);
+store_matrix!(
+    create_validates_and_records_the_estimate,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let home = project(&me);
 
-    // A legacy create: M, no requirements, nothing extra in the created event.
-    let legacy = env
-        .create(Caller::Agent(&me), home, "legacy", NewEstimate::default())
-        .await
-        .unwrap();
-    assert_eq!(legacy.size, TaskSize::M);
-    assert!(legacy.requirements.is_empty());
-    let created = env.events(legacy.id, TaskEventKind::Created).await;
-    assert_eq!(created[0].payload, None);
+        // A legacy create: M, no requirements, nothing extra in the created event.
+        let legacy = env
+            .create(Caller::Agent(&me), home, "legacy", NewEstimate::default())
+            .await
+            .unwrap();
+        assert_eq!(legacy.size, TaskSize::M);
+        assert!(legacy.requirements.is_empty());
+        let created = env.events(legacy.id, TaskEventKind::Created).await;
+        assert_eq!(created[0].payload, None);
 
-    // An explicit estimate is stored with the task; the rationale is in the created event.
-    let sized = env
-        .create(
-            Caller::Agent(&me),
-            home,
-            "sized",
-            NewEstimate {
-                size: Some(TaskSize::L),
-                rationale: Some("  migration plus two backends  ".into()),
-                requirements: vec!["rust".into(), "postgres".into()],
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(sized.size, TaskSize::L);
-    let reqs: Vec<&str> = sized.requirements.as_slice().iter().map(|c| c.as_str()).collect();
-    assert_eq!(reqs, ["postgres", "rust"]);
-    let created = env.events(sized.id, TaskEventKind::Created).await;
-    let payload = created[0].payload.clone().unwrap();
-    assert_eq!(payload["size"], "L");
-    assert_eq!(payload["estimate_source"], "creator");
-    assert_eq!(payload["estimate_rationale"], "migration plus two backends");
+        // An explicit estimate is stored with the task; the rationale is in the created event.
+        let sized = env
+            .create(
+                Caller::Agent(&me),
+                home,
+                "sized",
+                NewEstimate {
+                    size: Some(TaskSize::L),
+                    rationale: Some("  migration plus two backends  ".into()),
+                    requirements: vec!["rust".into(), "postgres".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sized.size, TaskSize::L);
+        let reqs: Vec<&str> = sized
+            .requirements
+            .as_slice()
+            .iter()
+            .map(|c| c.as_str())
+            .collect();
+        assert_eq!(reqs, ["postgres", "rust"]);
+        let created = env.events(sized.id, TaskEventKind::Created).await;
+        let payload = created[0].payload.clone().unwrap();
+        assert_eq!(payload["size"], "L");
+        assert_eq!(payload["estimate_source"], "creator");
+        assert_eq!(payload["estimate_rationale"], "migration plus two backends");
 
-    // Invalid input is refused before anything is written.
-    let before = env.store.count_tasks(&Default::default()).await.unwrap();
-    let bad = env
-        .create(Caller::Agent(&me), home, "bad", requires(&["Not Valid"]))
-        .await;
-    assert!(
-        matches!(
-            bad,
+        // Invalid input is refused before anything is written.
+        let before = env.store.count_tasks(&Default::default()).await.unwrap();
+        let bad = env
+            .create(Caller::Agent(&me), home, "bad", requires(&["Not Valid"]))
+            .await;
+        assert!(
+            matches!(
+                bad,
+                Err(TaskError::InvalidField {
+                    field: "requirements",
+                    ..
+                })
+            ),
+            "{bad:?}"
+        );
+        let long = env
+            .create(
+                Caller::Agent(&me),
+                home,
+                "bad",
+                NewEstimate {
+                    rationale: Some("r".repeat(501)),
+                    ..NewEstimate::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            long,
             Err(TaskError::InvalidField {
-                field: "requirements",
+                field: "rationale",
                 ..
             })
-        ),
-        "{bad:?}"
-    );
-    let long = env
-        .create(
-            Caller::Agent(&me),
-            home,
-            "bad",
-            NewEstimate {
-                rationale: Some("r".repeat(501)),
-                ..NewEstimate::default()
-            },
-        )
-        .await;
-    assert!(matches!(
-        long,
-        Err(TaskError::InvalidField {
-            field: "rationale",
-            ..
-        })
-    ));
-    assert_eq!(
-        env.store.count_tasks(&Default::default()).await.unwrap(),
-        before
-    );
-});
-
-store_matrix!(estimate_revision_needs_a_rationale_and_an_estimator, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let peer = env.session(HOME, "desktop").await;
-    let task = env
-        .create(Caller::Agent(&me), project(&me), "t", NewEstimate::default())
-        .await
-        .unwrap();
-
-    // No rationale: refused, nothing written.
-    for blank in ["", "   \n"] {
-        let refused = env
-            .sizing
-            .revise_estimate(Caller::Agent(&me), task.id, TaskSize::L, blank)
-            .await;
-        assert!(matches!(refused, Err(SizingError::RationaleRequired)), "{refused:?}");
+        ));
+        assert_eq!(
+            env.store.count_tasks(&Default::default()).await.unwrap(),
+            before
+        );
     }
-    // The same size is not a revision.
-    let same = env
-        .sizing
-        .revise_estimate(Caller::Agent(&me), task.id, TaskSize::M, "still medium")
-        .await;
-    assert!(matches!(same, Err(SizingError::SizeUnchanged(TaskSize::M))));
-    // Another agent (not the creator) may not revise it.
-    let other = env
-        .sizing
-        .revise_estimate(Caller::Agent(&peer), task.id, TaskSize::L, "looks bigger")
-        .await;
-    assert!(matches!(other, Err(SizingError::NotEstimator)), "{other:?}");
-    assert_eq!(env.store.get_task(task.id).await.unwrap().unwrap().size, TaskSize::M);
-    assert!(env.events(task.id, TaskEventKind::EstimateRevised).await.is_empty());
+);
 
-    // The creator revises with a rationale; then the human does.
-    env.clock.advance(Duration::minutes(1));
-    let revised = env
-        .sizing
-        .revise_estimate(Caller::Agent(&me), task.id, TaskSize::L, "  found a migration ")
-        .await
-        .unwrap();
-    assert_eq!(revised.size, TaskSize::L);
-    env.clock.advance(Duration::minutes(1));
-    env.sizing
-        .revise_estimate(Caller::Human, task.id, TaskSize::Xl, "three subsystems")
-        .await
-        .unwrap();
-    let history = env.events(task.id, TaskEventKind::EstimateRevised).await;
-    assert_eq!(history.len(), 2);
-    let first = history[0].payload.clone().unwrap();
-    assert_eq!(first["previous_size"], "M");
-    assert_eq!(first["size"], "L");
-    assert_eq!(first["rationale"], "found a migration");
-    assert_eq!(history[0].actor, axle::domain::Actor::Agent(me.agent.id, me.session.id));
-    assert_eq!(history[0].at, T0 + Duration::minutes(1));
-    assert_eq!(history[1].payload.clone().unwrap()["previous_size"], "L");
-    assert_eq!(history[1].actor, axle::domain::Actor::Human);
+store_matrix!(
+    estimate_revision_needs_a_rationale_and_an_estimator,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let peer = env.session(HOME, "desktop").await;
+        let task = env
+            .create(
+                Caller::Agent(&me),
+                project(&me),
+                "t",
+                NewEstimate::default(),
+            )
+            .await
+            .unwrap();
 
-    // A closed task keeps its estimate.
-    env.tasks.cancel(Caller::Human, task.id).await.unwrap();
-    let closed = env
-        .sizing
-        .revise_estimate(Caller::Human, task.id, TaskSize::S, "smaller after all")
-        .await;
-    assert!(matches!(closed, Err(SizingError::Closed(TaskStatus::Cancelled))));
-    let missing = env
-        .sizing
-        .revise_estimate(Caller::Human, TaskId::new(), TaskSize::S, "x")
-        .await;
-    assert!(matches!(missing, Err(SizingError::TaskNotFound)));
-});
+        // No rationale: refused, nothing written.
+        for blank in ["", "   \n"] {
+            let refused = env
+                .sizing
+                .revise_estimate(Caller::Agent(&me), task.id, TaskSize::L, blank)
+                .await;
+            assert!(
+                matches!(refused, Err(SizingError::RationaleRequired)),
+                "{refused:?}"
+            );
+        }
+        // The same size is not a revision.
+        let same = env
+            .sizing
+            .revise_estimate(Caller::Agent(&me), task.id, TaskSize::M, "still medium")
+            .await;
+        assert!(matches!(same, Err(SizingError::SizeUnchanged(TaskSize::M))));
+        // Another agent (not the creator) may not revise it.
+        let other = env
+            .sizing
+            .revise_estimate(Caller::Agent(&peer), task.id, TaskSize::L, "looks bigger")
+            .await;
+        assert!(matches!(other, Err(SizingError::NotEstimator)), "{other:?}");
+        assert_eq!(
+            env.store.get_task(task.id).await.unwrap().unwrap().size,
+            TaskSize::M
+        );
+        assert!(
+            env.events(task.id, TaskEventKind::EstimateRevised)
+                .await
+                .is_empty()
+        );
+
+        // The creator revises with a rationale; then the human does.
+        env.clock.advance(Duration::minutes(1));
+        let revised = env
+            .sizing
+            .revise_estimate(
+                Caller::Agent(&me),
+                task.id,
+                TaskSize::L,
+                "  found a migration ",
+            )
+            .await
+            .unwrap();
+        assert_eq!(revised.size, TaskSize::L);
+        env.clock.advance(Duration::minutes(1));
+        env.sizing
+            .revise_estimate(Caller::Human, task.id, TaskSize::Xl, "three subsystems")
+            .await
+            .unwrap();
+        let history = env.events(task.id, TaskEventKind::EstimateRevised).await;
+        assert_eq!(history.len(), 2);
+        let first = history[0].payload.clone().unwrap();
+        assert_eq!(first["previous_size"], "M");
+        assert_eq!(first["size"], "L");
+        assert_eq!(first["rationale"], "found a migration");
+        assert_eq!(
+            history[0].actor,
+            axle::domain::Actor::Agent(me.agent.id, me.session.id)
+        );
+        assert_eq!(history[0].at, T0 + Duration::minutes(1));
+        assert_eq!(history[1].payload.clone().unwrap()["previous_size"], "L");
+        assert_eq!(history[1].actor, axle::domain::Actor::Human);
+
+        // A closed task keeps its estimate.
+        env.tasks.cancel(Caller::Human, task.id).await.unwrap();
+        let closed = env
+            .sizing
+            .revise_estimate(Caller::Human, task.id, TaskSize::S, "smaller after all")
+            .await;
+        assert!(matches!(
+            closed,
+            Err(SizingError::Closed(TaskStatus::Cancelled))
+        ));
+        let missing = env
+            .sizing
+            .revise_estimate(Caller::Human, TaskId::new(), TaskSize::S, "x")
+            .await;
+        assert!(matches!(missing, Err(SizingError::TaskNotFound)));
+    }
+);
 
 store_matrix!(requirement_edits_follow_the_edit_rule, |store| async move {
     let env = Env::new(store);
@@ -382,10 +422,15 @@ store_matrix!(requirement_edits_follow_the_edit_rule, |store| async move {
         .set_requirements(Caller::Agent(&me), task.id, &["rust".into(), "go".into()])
         .await
         .unwrap();
-    let events = env.events(task.id, TaskEventKind::RequirementsChanged).await;
+    let events = env
+        .events(task.id, TaskEventKind::RequirementsChanged)
+        .await;
     assert_eq!(events.len(), 1);
     let payload = events[0].payload.clone().unwrap();
-    assert_eq!(payload["previous_requirements"], serde_json::json!(["rust"]));
+    assert_eq!(
+        payload["previous_requirements"],
+        serde_json::json!(["rust"])
+    );
     assert_eq!(payload["requirements"], serde_json::json!(["go", "rust"]));
 
     // The human may edit any open task, but nobody a closed one.
@@ -404,115 +449,129 @@ store_matrix!(requirement_edits_follow_the_edit_rule, |store| async move {
     );
 });
 
-store_matrix!(only_the_agent_or_the_human_edits_a_profile, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let peer = env.session(HOME, "desktop").await;
+store_matrix!(
+    only_the_agent_or_the_human_edits_a_profile,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let peer = env.session(HOME, "desktop").await;
 
-    // The default profile is empty: unknown everywhere.
-    let empty = env
-        .sizing
-        .profile(Caller::Agent(&me), me.agent.id)
-        .await
-        .unwrap();
-    assert_eq!(empty, CapabilityProfile::default());
-
-    let entries = profile_input(&[("rust", "capable", Some(SECRET))]);
-    let refused = env
-        .sizing
-        .set_profile(Caller::Agent(&peer), me.agent.id, &entries)
-        .await;
-    assert!(matches!(refused, Err(SizingError::NotProfileOwner)), "{refused:?}");
-    let read = env.sizing.profile(Caller::Agent(&peer), me.agent.id).await;
-    assert!(matches!(read, Err(SizingError::NotProfileOwner)));
-    assert_eq!(
-        env.store.agent_capabilities(me.agent.id).await.unwrap(),
-        Some(CapabilityProfile::default())
-    );
-
-    let mine = env
-        .sizing
-        .set_profile(Caller::Agent(&me), me.agent.id, &entries)
-        .await
-        .unwrap();
-    assert_eq!(
-        env.sizing
+        // The default profile is empty: unknown everywhere.
+        let empty = env
+            .sizing
             .profile(Caller::Agent(&me), me.agent.id)
             .await
-            .unwrap(),
-        mine
-    );
-    // The human may edit any agent's profile.
-    env.sizing
-        .set_profile(
-            Caller::Human,
-            peer.agent.id,
-            &profile_input(&[("go", "incapable", None)]),
-        )
-        .await
-        .unwrap();
-    let peers = env.sizing.profile(Caller::Human, peer.agent.id).await.unwrap();
-    assert_eq!(peers.0.len(), 1);
-    let unknown_agent = env
-        .sizing
-        .set_profile(Caller::Human, axle::domain::AgentId::new(), &entries)
-        .await;
-    assert!(matches!(unknown_agent, Err(SizingError::AgentNotFound)));
-});
+            .unwrap();
+        assert_eq!(empty, CapabilityProfile::default());
 
-store_matrix!(unknown_stays_eligible_and_incapable_fails_the_claim, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let home = project(&me);
-    env.clock.advance(Duration::seconds(1));
-    let rust = env.needs(home, "rust work", &["rust"]).await;
-    env.clock.advance(Duration::seconds(1));
-    let go = env.needs(home, "go work", &["go"]).await;
-    env.clock.advance(Duration::seconds(1));
+        let entries = profile_input(&[("rust", "capable", Some(SECRET))]);
+        let refused = env
+            .sizing
+            .set_profile(Caller::Agent(&peer), me.agent.id, &entries)
+            .await;
+        assert!(
+            matches!(refused, Err(SizingError::NotProfileOwner)),
+            "{refused:?}"
+        );
+        let read = env.sizing.profile(Caller::Agent(&peer), me.agent.id).await;
+        assert!(matches!(read, Err(SizingError::NotProfileOwner)));
+        assert_eq!(
+            env.store.agent_capabilities(me.agent.id).await.unwrap(),
+            Some(CapabilityProfile::default())
+        );
 
-    // Nothing declared: both are claimable (unknown is not a failure).
-    let listed = env.tasks.claimable(&me, home, 10).await.unwrap();
-    assert_eq!(listed.total, 2);
-    assert!(
+        let mine = env
+            .sizing
+            .set_profile(Caller::Agent(&me), me.agent.id, &entries)
+            .await
+            .unwrap();
+        assert_eq!(
+            env.sizing
+                .profile(Caller::Agent(&me), me.agent.id)
+                .await
+                .unwrap(),
+            mine
+        );
+        // The human may edit any agent's profile.
         env.sizing
+            .set_profile(
+                Caller::Human,
+                peer.agent.id,
+                &profile_input(&[("go", "incapable", None)]),
+            )
+            .await
+            .unwrap();
+        let peers = env
+            .sizing
+            .profile(Caller::Human, peer.agent.id)
+            .await
+            .unwrap();
+        assert_eq!(peers.0.len(), 1);
+        let unknown_agent = env
+            .sizing
+            .set_profile(Caller::Human, axle::domain::AgentId::new(), &entries)
+            .await;
+        assert!(matches!(unknown_agent, Err(SizingError::AgentNotFound)));
+    }
+);
+
+store_matrix!(
+    unknown_stays_eligible_and_incapable_fails_the_claim,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let home = project(&me);
+        env.clock.advance(Duration::seconds(1));
+        let rust = env.needs(home, "rust work", &["rust"]).await;
+        env.clock.advance(Duration::seconds(1));
+        let go = env.needs(home, "go work", &["go"]).await;
+        env.clock.advance(Duration::seconds(1));
+
+        // Nothing declared: both are claimable (unknown is not a failure).
+        let listed = env.tasks.claimable(&me, home, 10).await.unwrap();
+        assert_eq!(listed.total, 2);
+        assert!(
+            env.sizing
+                .unmet_requirements(me.agent.id, rust.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Declared incapable of rust: that task drops out of every claim path; go stays.
+        env.declare(&me, &[("rust", "incapable", Some(SECRET))])
+            .await;
+        let listed = env.tasks.claimable(&me, home, 10).await.unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.tasks[0].id, go.id);
+        let unmet = env
+            .sizing
             .unmet_requirements(me.agent.id, rust.id)
             .await
-            .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+        assert_eq!(unmet.len(), 1);
+        assert_eq!(unmet[0].as_str(), "rust");
+        assert!(matches!(
+            env.tasks.claim(&me, rust.id).await.unwrap(),
+            ClaimOutcome::NotEligible
+        ));
+        assert_eq!(
+            env.store.get_task(rust.id).await.unwrap().unwrap().status,
+            TaskStatus::Open
+        );
+        // `claim_next` skips the failing (older) task and takes the next one.
+        let next = env.tasks.claim_next(&me, home).await.unwrap().unwrap();
+        assert_eq!(next.id, go.id);
+        assert!(env.tasks.claim_next(&me, home).await.unwrap().is_none());
 
-    // Declared incapable of rust: that task drops out of every claim path; go stays.
-    env.declare(&me, &[("rust", "incapable", Some(SECRET))]).await;
-    let listed = env.tasks.claimable(&me, home, 10).await.unwrap();
-    assert_eq!(listed.total, 1);
-    assert_eq!(listed.tasks[0].id, go.id);
-    let unmet = env
-        .sizing
-        .unmet_requirements(me.agent.id, rust.id)
-        .await
-        .unwrap();
-    assert_eq!(unmet.len(), 1);
-    assert_eq!(unmet[0].as_str(), "rust");
-    assert!(matches!(
-        env.tasks.claim(&me, rust.id).await.unwrap(),
-        ClaimOutcome::NotEligible
-    ));
-    assert_eq!(
-        env.store.get_task(rust.id).await.unwrap().unwrap().status,
-        TaskStatus::Open
-    );
-    // `claim_next` skips the failing (older) task and takes the next one.
-    let next = env.tasks.claim_next(&me, home).await.unwrap().unwrap();
-    assert_eq!(next.id, go.id);
-    assert!(env.tasks.claim_next(&me, home).await.unwrap().is_none());
-
-    // Capable satisfies it.
-    env.declare(&me, &[("rust", "capable", None)]).await;
-    assert!(matches!(
-        env.tasks.claim(&me, rust.id).await.unwrap(),
-        ClaimOutcome::Claimed(_)
-    ));
-});
+        // Capable satisfies it.
+        env.declare(&me, &[("rust", "capable", None)]).await;
+        assert!(matches!(
+            env.tasks.claim(&me, rust.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+);
 
 store_matrix!(existing_claim_behaviour_is_unchanged, |store| async move {
     let env = Env::new(store);
@@ -521,8 +580,11 @@ store_matrix!(existing_claim_behaviour_is_unchanged, |store| async move {
     let stranger = env.session(OTHER, "laptop").await;
     let home = project(&me);
     // A task without requirements, for an agent with a profile full of incapable entries.
-    env.declare(&me, &[("rust", "incapable", None), ("go", "incapable", None)])
-        .await;
+    env.declare(
+        &me,
+        &[("rust", "incapable", None), ("go", "incapable", None)],
+    )
+    .await;
     let plain = env.needs(home, "plain", &[]).await;
     // Another project's agent is still not eligible, whatever its profile.
     assert!(matches!(
@@ -589,129 +651,152 @@ store_matrix!(existing_claim_behaviour_is_unchanged, |store| async move {
     );
 });
 
-store_matrix!(fit_ranking_is_deterministic_with_aging_and_show_all, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let home = project(&me);
-    env.declare(
-        &me,
-        &[
-            ("rust", "capable", Some(SECRET)),
-            ("go", "incapable", Some(SECRET)),
-            ("sql", "capable", None),
-        ],
-    )
-    .await;
+store_matrix!(
+    fit_ranking_is_deterministic_with_aging_and_show_all,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let home = project(&me);
+        env.declare(
+            &me,
+            &[
+                ("rust", "capable", Some(SECRET)),
+                ("go", "incapable", Some(SECRET)),
+                ("sql", "capable", None),
+            ],
+        )
+        .await;
 
-    // Day 0: an unknown-fit task (docs only), and an incapable one.
-    let old_unknown = env.needs(home, "old unknown", &["docs"]).await;
-    let incapable_task = env.needs(home, "incapable", &["go"]).await;
-    env.clock.advance(Duration::days(5));
-    // Day 5: the rest, two of them created at the same instant (a tie down to the id).
-    let full = env.needs(home, "full match", &["rust", "sql"]).await;
-    let tie_a = env.needs(home, "tie", &[]).await;
-    let tie_b = env.needs(home, "tie", &[]).await;
-    let partial = env.needs(home, "partial", &["rust", "docs", "ci"]).await;
-    let new_unknown = env.needs(home, "new unknown", &["docs"]).await;
-    let all = || {
-        [&old_unknown, &full, &tie_a, &tie_b, &partial, &new_unknown]
-            .map(|t| (*t).clone())
-            .to_vec()
-    };
-    let profile = env.store.agent_capabilities(me.agent.id).await.unwrap().unwrap();
-    let now = env.clock.now();
+        // Day 0: an unknown-fit task (docs only), and an incapable one.
+        let old_unknown = env.needs(home, "old unknown", &["docs"]).await;
+        let incapable_task = env.needs(home, "incapable", &["go"]).await;
+        env.clock.advance(Duration::days(5));
+        // Day 5: the rest, two of them created at the same instant (a tie down to the id).
+        let full = env.needs(home, "full match", &["rust", "sql"]).await;
+        let tie_a = env.needs(home, "tie", &[]).await;
+        let tie_b = env.needs(home, "tie", &[]).await;
+        let partial = env.needs(home, "partial", &["rust", "docs", "ci"]).await;
+        let new_unknown = env.needs(home, "new unknown", &["docs"]).await;
+        let all = || {
+            [&old_unknown, &full, &tie_a, &tie_b, &partial, &new_unknown]
+                .map(|t| (*t).clone())
+                .to_vec()
+        };
+        let profile = env
+            .store
+            .agent_capabilities(me.agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = env.clock.now();
 
-    // Ordinary view: the fresh unknown-fit task is hidden (counted), the old one has aged
-    // in; the incapable one is never listed.
-    let mut with_incapable = all();
-    with_incapable.push(incapable_task.clone());
-    let view = rank_tasks(&profile, with_incapable.clone(), false, now);
-    assert_eq!(view.hidden_unknown, 1);
-    assert_eq!(view.incapable, 1);
-    assert_eq!(
-        titles(&view),
-        ["full match", "tie", "tie", "old unknown", "partial"]
-    );
-    // Scores: full 100; ties neutral 50; old unknown 0 + 4 days of aging = 40; partial 33.
-    let scores: Vec<u8> = view.tasks.iter().map(|t| t.aged_score).collect();
-    assert_eq!(scores, [100, 50, 50, 40, 33]);
-    // The tie is broken by id, ascending, whatever the input order.
-    let (first, second) = if tie_a.id.as_uuid() < tie_b.id.as_uuid() {
-        (tie_a.id, tie_b.id)
-    } else {
-        (tie_b.id, tie_a.id)
-    };
-    assert_eq!(view.tasks[1].task.id, first);
-    assert_eq!(view.tasks[2].task.id, second);
-    let mut reversed = with_incapable;
-    reversed.reverse();
-    assert_eq!(rank_tasks(&profile, reversed, false, now), view);
+        // Ordinary view: the fresh unknown-fit task is hidden (counted), the old one has aged
+        // in; the incapable one is never listed.
+        let mut with_incapable = all();
+        with_incapable.push(incapable_task.clone());
+        let view = rank_tasks(&profile, with_incapable.clone(), false, now);
+        assert_eq!(view.hidden_unknown, 1);
+        assert_eq!(view.incapable, 1);
+        assert_eq!(
+            titles(&view),
+            ["full match", "tie", "tie", "old unknown", "partial"]
+        );
+        // Scores: full 100; ties neutral 50; old unknown 0 + 4 days of aging = 40; partial 33.
+        let scores: Vec<u8> = view.tasks.iter().map(|t| t.aged_score).collect();
+        assert_eq!(scores, [100, 50, 50, 40, 33]);
+        // The tie is broken by id, ascending, whatever the input order.
+        let (first, second) = if tie_a.id.as_uuid() < tie_b.id.as_uuid() {
+            (tie_a.id, tie_b.id)
+        } else {
+            (tie_b.id, tie_a.id)
+        };
+        assert_eq!(view.tasks[1].task.id, first);
+        assert_eq!(view.tasks[2].task.id, second);
+        let mut reversed = with_incapable;
+        reversed.reverse();
+        assert_eq!(rank_tasks(&profile, reversed, false, now), view);
 
-    // Show-all lists every eligible task, the incapable one still excepted.
-    let everything = rank_tasks(&profile, all(), true, now);
-    assert_eq!(everything.hidden_unknown, 0);
-    assert_eq!(everything.tasks.len(), 6);
-    assert_eq!(everything.tasks.last().unwrap().task.id, new_unknown.id);
+        // Show-all lists every eligible task, the incapable one still excepted.
+        let everything = rank_tasks(&profile, all(), true, now);
+        assert_eq!(everything.hidden_unknown, 0);
+        assert_eq!(everything.tasks.len(), 6);
+        assert_eq!(everything.tasks.last().unwrap().task.id, new_unknown.id);
 
-    // Aging: four days on, the new unknown task has aged into the ordinary view (0 -> 40),
-    // the older one first at the cap; every other task gained its bonus too.
-    let later = now + Duration::days(4);
-    let aged = rank_tasks(&profile, all(), false, later);
-    assert_eq!(aged.hidden_unknown, 0);
-    assert_eq!(
-        titles(&aged),
-        ["full match", "tie", "tie", "partial", "old unknown", "new unknown"]
-    );
-    let scores: Vec<u8> = aged.tasks.iter().map(|t| t.aged_score).collect();
-    assert_eq!(scores, [100, 90, 90, 73, 40, 40]);
+        // Aging: four days on, the new unknown task has aged into the ordinary view (0 -> 40),
+        // the older one first at the cap; every other task gained its bonus too.
+        let later = now + Duration::days(4);
+        let aged = rank_tasks(&profile, all(), false, later);
+        assert_eq!(aged.hidden_unknown, 0);
+        assert_eq!(
+            titles(&aged),
+            [
+                "full match",
+                "tie",
+                "tie",
+                "partial",
+                "old unknown",
+                "new unknown"
+            ]
+        );
+        let scores: Vec<u8> = aged.tasks.iter().map(|t| t.aged_score).collect();
+        assert_eq!(scores, [100, 90, 90, 73, 40, 40]);
 
-    // The service view over the claim gates: the incapable task is not even a candidate.
-    let recommended = env.sizing.recommend(&me, home, 10, false).await.unwrap();
-    assert_eq!(recommended.incapable, 0);
-    assert_eq!(recommended.hidden_unknown, 1);
-    assert_eq!(recommended.tasks[0].task.id, full.id);
-    let shown = env.sizing.recommend(&me, home, 10, true).await.unwrap();
-    assert_eq!(shown.tasks.len(), 6);
-    let limited = env.sizing.recommend(&me, home, 2, true).await.unwrap();
-    assert_eq!(limited.tasks.len(), 2);
-});
-
-store_matrix!(fit_explanations_never_include_profile_notes, |store| async move {
-    let env = Env::new(store);
-    let me = env.session(HOME, "laptop").await;
-    let home = project(&me);
-    env.declare(
-        &me,
-        &[
-            ("rust", "capable", Some(SECRET)),
-            ("go", "incapable", Some(SECRET)),
-            ("docs", "unknown", Some(SECRET)),
-        ],
-    )
-    .await;
-    let profile = env.store.agent_capabilities(me.agent.id).await.unwrap().unwrap();
-    // The note is stored, for the agent and the human.
-    assert!(format!("{profile:?}").contains(SECRET));
-
-    for (reqs, category) in [
-        (vec!["rust"], FitCategory::Match),
-        (vec!["rust", "docs"], FitCategory::Partial),
-        (vec!["docs"], FitCategory::Unknown),
-        (vec!["go", "rust"], FitCategory::Incapable),
-        (vec![], FitCategory::NoRequirements),
-    ] {
-        let task = env.needs(home, "t", &reqs).await;
-        let (_, explanation) = explain(&task.requirements, &profile);
-        assert_eq!(explanation.category, category);
-        let json = serde_json::to_string(&explanation).unwrap();
-        assert!(!json.contains(SECRET), "{json}");
-        assert!(!explanation.summary().contains(SECRET));
-        assert!(!format!("{explanation:?}").contains(SECRET));
+        // The service view over the claim gates: the incapable task is not even a candidate.
+        let recommended = env.sizing.recommend(&me, home, 10, false).await.unwrap();
+        assert_eq!(recommended.incapable, 0);
+        assert_eq!(recommended.hidden_unknown, 1);
+        assert_eq!(recommended.tasks[0].task.id, full.id);
+        let shown = env.sizing.recommend(&me, home, 10, true).await.unwrap();
+        assert_eq!(shown.tasks.len(), 6);
+        let limited = env.sizing.recommend(&me, home, 2, true).await.unwrap();
+        assert_eq!(limited.tasks.len(), 2);
     }
-    let view = env.sizing.recommend(&me, home, 10, true).await.unwrap();
-    assert!(!view.tasks.is_empty());
-    for ranked in &view.tasks {
-        assert!(!format!("{:?}", ranked.explanation).contains(SECRET));
-        assert!(!ranked.explanation.summary().contains(SECRET));
+);
+
+store_matrix!(
+    fit_explanations_never_include_profile_notes,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let home = project(&me);
+        env.declare(
+            &me,
+            &[
+                ("rust", "capable", Some(SECRET)),
+                ("go", "incapable", Some(SECRET)),
+                ("docs", "unknown", Some(SECRET)),
+            ],
+        )
+        .await;
+        let profile = env
+            .store
+            .agent_capabilities(me.agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        // The note is stored, for the agent and the human.
+        assert!(format!("{profile:?}").contains(SECRET));
+
+        for (reqs, category) in [
+            (vec!["rust"], FitCategory::Match),
+            (vec!["rust", "docs"], FitCategory::Partial),
+            (vec!["docs"], FitCategory::Unknown),
+            (vec!["go", "rust"], FitCategory::Incapable),
+            (vec![], FitCategory::NoRequirements),
+        ] {
+            let task = env.needs(home, "t", &reqs).await;
+            let (_, explanation) = explain(&task.requirements, &profile);
+            assert_eq!(explanation.category, category);
+            let json = serde_json::to_string(&explanation).unwrap();
+            assert!(!json.contains(SECRET), "{json}");
+            assert!(!explanation.summary().contains(SECRET));
+            assert!(!format!("{explanation:?}").contains(SECRET));
+        }
+        let view = env.sizing.recommend(&me, home, 10, true).await.unwrap();
+        assert!(!view.tasks.is_empty());
+        for ranked in &view.tasks {
+            assert!(!format!("{:?}", ranked.explanation).contains(SECRET));
+            assert!(!ranked.explanation.summary().contains(SECRET));
+        }
     }
-});
+);

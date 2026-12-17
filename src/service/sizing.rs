@@ -34,15 +34,13 @@ use crate::events::EventBus;
 use crate::service::announce::Notifier;
 use crate::service::identity::Resolved;
 use crate::service::task_fit::{
-    FIT_AGE_STEP, FIT_MAX_AGE_BONUS, Fit, FitBucket, RequirementMatch, aged_score,
-    capability_fit,
+    FIT_AGE_STEP, FIT_MAX_AGE_BONUS, Fit, FitBucket, RequirementMatch, aged_score, capability_fit,
 };
 use crate::service::tasks::{Caller, TaskError};
 use crate::store::{
     CAPABILITY_ID_MAX, CAPABILITY_LIST_MAX, CapabilityEntry, CapabilityId, CapabilityProfile,
-    CapabilityState, Claimant, RequirementsOutcome, RequirementsRequest,
-    ReviseTaskEstimateRequest, Store, StoreError, TaskRequirements, TaskSize,
-    incapable_requirements,
+    CapabilityState, Claimant, RequirementsOutcome, RequirementsRequest, ReviseTaskEstimateRequest,
+    Store, StoreError, TaskRequirements, TaskSize, incapable_requirements,
 };
 
 /// Longest estimate rationale, in characters.
@@ -148,7 +146,10 @@ fn check_text(field: &'static str, text: &str, max: usize) -> Result<(), SizingE
             reason: "at most 500 characters",
         });
     }
-    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
         return Err(SizingError::Invalid {
             field,
             reason: "control characters are not allowed",
@@ -370,7 +371,10 @@ impl FitExplanation {
 }
 
 /// The fit of `requirements` for `profile` (`task_fit::capability_fit`) and its explanation.
-pub fn explain(requirements: &TaskRequirements, profile: &CapabilityProfile) -> (Fit, FitExplanation) {
+pub fn explain(
+    requirements: &TaskRequirements,
+    profile: &CapabilityProfile,
+) -> (Fit, FitExplanation) {
     let fit = capability_fit(requirements, &profile.states());
     let mut explanation = FitExplanation {
         category: FitCategory::NoRequirements,
