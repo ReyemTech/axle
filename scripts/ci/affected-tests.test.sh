@@ -160,6 +160,16 @@ else
   failures=$((failures + 1))
 fi
 
+# Queue deltas use literal names and include all tests, including slow timing cases.
+got=$(bash "$script" --only 'lib axl store_tasks' </dev/null)
+if grep -qxF 'filter=(kind(lib) | kind(bin) | binary(=store_tasks))' <<<"$got" &&
+   ! grep -qF 'leader_lease_queries_per_minute' <<<"$got"; then
+  echo "ok   --only runs complete literal binary selection"
+else
+  echo "FAIL --only filter: $(grep '^filter=' <<<"$got")"
+  failures=$((failures + 1))
+fi
+
 # A bad argument is a usage error, not a silent full run.
 if bash "$script" --bogus </dev/null >/dev/null 2>&1; then
   echo "FAIL bad argument exits 0"

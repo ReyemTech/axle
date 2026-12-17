@@ -34,6 +34,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       code: ${{ steps.affected.outputs.code }}
       filter: ${{ steps.affected.outputs.filter }}
@@ -43,6 +44,7 @@ jobs:
       helm: ${{ steps.affected.outputs.helm }}
       docker: ${{ steps.affected.outputs.docker }}
       deps: ${{ steps.affected.outputs.deps }}
+      delta_empty: ${{ steps.affected.outputs.delta_empty }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,6 +55,8 @@ jobs:
         run: bash scripts/ci/affected-tests.test.sh
       - name: Test the release-only check
         run: bash scripts/ci/release-only.test.sh
+      - name: Test the merge-queue delta selector
+        run: bash scripts/ci/select-test-delta.test.sh
       - name: Shellcheck the CI scripts and harness checks
         run: shellcheck scripts/ci/*.sh tests/harness/*.sh
       - name: Pick what to run
@@ -64,6 +68,7 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          EVENT_PATH: ${{ github.event_path }}
         run: |
           # A merge group that is only a release bump skips everything; any other change in
           # the group (or any doubt) takes the full run below.
@@ -77,8 +82,26 @@ jobs:
           # cargo-deny-advisories.yml reports those. The queue and main skip it; the PR
           # run already checked the same Cargo.lock.
           if [[ $EVENT != pull_request ]]; then
+            if [[ $EVENT == merge_group ]]; then
+              scripts/ci/merge-queue-delta.sh > merge-delta.env || true
+              cat merge-delta.env
+              if grep -qx 'mode=delta' merge-delta.env; then
+                binaries=$(sed -n 's/^binaries=//p' merge-delta.env)
+                if [[ -z $binaries ]]; then
+                  echo 'delta_empty=true' >> "$GITHUB_OUTPUT"
+                  printf 'code=true\nfilter=\ntests=\npg=true\nshards=[]\nhelm=true\ndocker=true\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                echo "merge queue delta: $binaries"
+                scripts/ci/affected-tests.sh --only "$binaries" </dev/null | tee -a "$GITHUB_OUTPUT"
+                echo 'delta_empty=false' >> "$GITHUB_OUTPUT"
+                echo "deps=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             echo "$EVENT: full run"
             scripts/ci/affected-tests.sh --all | tee -a "$GITHUB_OUTPUT"
+            echo 'delta_empty=false' >> "$GITHUB_OUTPUT"
             echo "deps=false" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -154,7 +177,7 @@ jobs:
   # Docker-only changes build just axl for smoke.
   build-tests:
     needs: changes
-    if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' }}
+    if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' && (github.event_name != 'merge_group' || needs.changes.outputs.delta_empty != 'true') }}
     runs-on: ubuntu-24.04
     env:
       # Every shard downloads the archive, so its size is the shards' start-up time. Strip
@@ -562,6 +585,14 @@ jobs:
     needs: [changes, lint, msrv, build-tests, test, test-inline, helm, smoke, docker, supply-chain, upgrade-previous-release, upgrade]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: manifest_checkout
+        if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
+        continue-on-error: true
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Check every job
         env:
           RESULTS: ${{ toJSON(needs) }}
@@ -572,3 +603,23 @@ jobs:
             echo "::error::Failed or cancelled: $bad"
             exit 1
           fi
+      - name: Prepare passed test binary manifest
+        if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' && steps.manifest_checkout.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          TESTS: ${{ needs.changes.outputs.tests }}
+          PG: ${{ needs.changes.outputs.pg }}
+          FILTER: ${{ needs.changes.outputs.filter }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse "$PR_HEAD_SHA^{tree}")
+          scripts/ci/write-test-manifest.sh "$tree" "$TESTS" "$PG" "$FILTER" > manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
+        continue-on-error: true
+        with:
+          name: passed-test-manifest
+          path: manifest.json
+          retention-days: 14
+          compression-level: 0

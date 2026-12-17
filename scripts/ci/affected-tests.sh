@@ -38,11 +38,14 @@
 set -euo pipefail
 
 all=false
+only=""
+only_mode=false
 case "${1:-}" in
   --all) all=true ;;
+  --only) only=${2-}; shift; only_mode=true ;;
   "") ;;
   *)
-    echo "usage: $0 [--all] < changed-paths" >&2
+    echo "usage: $0 [--all | --only 'binary ...'] < changed-paths" >&2
     exit 2
     ;;
 esac
@@ -119,7 +122,20 @@ store_area() {
   rust store_scope pg_rls sqlite_scope_lint query_count
 }
 
-if [[ $all == false ]]; then
+if [[ $only_mode == true ]]; then
+  code=true
+  pg=true
+  docker=true
+  helm=true
+  for t in $only; do
+    case $t in
+      lib|axl) ;;
+      *) matches "$t" || { echo "unknown test binary in delta: $t" >&2; exec "$0" --all; } ;;
+    esac
+    add "$t"
+  done
+  all=true
+elif [[ $all == false ]]; then
   while IFS= read -r path || [[ -n $path ]]; do
     [[ -z $path ]] && continue
     case $path in
@@ -245,7 +261,7 @@ weight() {
     { grep -oE '#\[(tokio::)?test|(store|backend|pg_scope)_matrix!\(' || true; } | wc -l | tr -d ' '
 }
 
-if [[ $all == true ]]; then
+if [[ $all == true && -z $only ]]; then
   echo "code=true"
   if [[ ${1:-} == --all ]]; then
     echo "filter=all()"
@@ -281,11 +297,24 @@ if [[ $code == true ]]; then
   fi
 
   # Unit tests in the library and the binary are fast; always run them with any subset.
-  base="kind(lib) | kind(bin)"
+  base=""
+  case $'\n'$globs in *$'\n'lib$'\n'*) base="kind(lib)" ;; esac
+  case $'\n'$globs in *$'\n'axl$'\n'*)
+    [[ -z $base ]] || base+=" | "
+    base+="kind(bin)"
+    ;;
+  esac
+  if [[ $only_mode == false ]]; then base="kind(lib) | kind(bin)"; fi
   while IFS= read -r g; do
-    if [[ -n $g ]]; then base+=" | binary($g)"; fi
+    if [[ -n $g && $g != lib && $g != axl ]]; then
+      [[ -z $base ]] || base+=" | "
+      if [[ $only_mode == true ]]; then base+="binary(=$g)"; else base+="binary($g)"; fi
+    fi
   done <<<"$globs"
-  filter="($base) - ($(exclusions))"
+  if [[ -n $base ]]; then
+    if [[ $only_mode == true ]]; then filter="($base)"
+    else filter="($base) - ($(exclusions))"; fi
+  fi
 
   size=0
   for t in $tests; do

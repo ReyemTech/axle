@@ -201,7 +201,7 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 | Pull request | Builds only the affected test binaries plus unit tests, in 1, 2 or 4 shards (one shard runs inline, without an archive); skips Postgres variants unless a Postgres path changed, and the two slow timing tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the `axl` the test build already compiled when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | No CodeQL; zizmor for `.github/**` (skips release-plz PRs) |
 | Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No | No | No |
 | Pull request labelled `ci:full` | Everything | No | Yes | Smoke from the compiled `axl`; no full image build | Yes | The same path filters apply |
-| Merge queue | Everything, Postgres and slow timing tests included, in 4 shards | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
+| Merge queue | Test binaries not already passed by the matching PR CI run when the group has one PR and the trees match; otherwise everything, Postgres and slow timing tests included | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
 | Push to `main` | Nothing: the queue already tested the merge commit | No | No | No | No | CodeQL and zizmor, filtered to their paths |
 | Nightly CI (on `main`) | Everything, in 4 shards; saves the Rust cache pull requests restore | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
 
@@ -244,10 +244,20 @@ request the filter also drops:
 - the slow timing tests `leader_lease postgres::two_replicas_share_the_resolved_schema_lock_and_drain_on_failover`
   and `idle_polls leader_lease_queries_per_minute`.
 
-The merge queue, `ci:full` and nightly run both. The map can miss a dependency (a
-`src/store` change that breaks a UI test); the merge queue's full run catches that before
-it reaches `main`, at the cost of the PR bouncing out of the queue. Widen the map when that
-happens. `bash scripts/ci/affected-tests.test.sh` tests the map and runs in CI.
+The PR CI run publishes a versioned manifest of the integration-test binaries it passed.
+For a one-PR merge group, CI reuses that manifest only when the PR head tree exactly matches
+the merge-group tree and that PR's `ci-ok` run passed. It then runs the remaining binaries;
+the path selector re-bins them into shards. Missing, invalid or incompatible manifests,
+multiple PRs, tree mismatches, and unsuccessful or unavailable CI runs all trigger the full
+queue test suite. An empty delta skips only `build-tests` and test shards. The production
+Docker build, both database upgrade checks, the previous-release upgrade check and MSRV
+still run.
+
+The map can miss a dependency (a `src/store` change that breaks a UI test); a full queue run
+catches that before it reaches `main`, at the cost of the PR bouncing out of the queue.
+Widen the map when that happens. CI tests the map with
+`bash scripts/ci/affected-tests.test.sh` and the fail-closed delta selection with
+`bash scripts/ci/select-test-delta.test.sh`.
 
 **Shards.** Each shard costs about 1.5–2 minutes of fixed overhead (runner, Postgres,
 archive download and extract). The script counts the test definitions (`#[test]`,
@@ -269,7 +279,8 @@ scope, so later pushes to that PR can reuse cached dependency artifacts without 
 already compiled.
 
 **Full run on a pull request:** add the `ci:full` label, then re-run the workflow (or push).
-The label is read when the run starts.
+The label is read when the run starts. A successful `ci:full` run publishes coverage of all
+test binaries, so a matching one-PR queue group can skip just the test build and shards.
 
 ### Stacked pull requests
 
