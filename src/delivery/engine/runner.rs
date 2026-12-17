@@ -299,7 +299,8 @@ impl Engine {
         // A done task whose PR was linked late, before links started delivery themselves,
         // goes back to delivering, so this pass's rules act on its PR. Only on a snapshot
         // this tick took (since `now`): an older one may miss a merge or close.
-        match self.store.resume_late_links(&self.host, now, now).await {
+        // Boxed: the leader loop's stack is tight.
+        match Box::pin(self.delivery.resume_late_links(now)).await {
             Ok(moved) => {
                 for t in moved {
                     (self.log)(format!(

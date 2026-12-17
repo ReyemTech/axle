@@ -547,6 +547,23 @@ impl DeliveryService {
             .await
     }
 
+    /// `Store::resume_late_links` on this service's GitHub host, announcing each task it
+    /// moved as a link does (`linked`): `TaskChanged` on the bus. `since` is the oldest
+    /// snapshot that proves a PR still open.
+    pub async fn resume_late_links(
+        &self,
+        since: time::OffsetDateTime,
+    ) -> Result<Vec<Task>, DeliveryError> {
+        let moved = self
+            .store
+            .resume_late_links(&self.engine_host, self.clock.now(), since)
+            .await?;
+        for t in &moved {
+            self.notifier().changed(t, TaskEventKind::PrLinked).await;
+        }
+        Ok(moved)
+    }
+
     /// Announces a link the store made for `req` and turns a refusal into its error. A PR
     /// in another project's repository makes that project take part in the top-level task
     /// (also when the link was already there, so a retry completes an addition that failed).
