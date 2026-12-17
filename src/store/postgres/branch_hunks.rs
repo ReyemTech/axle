@@ -80,8 +80,11 @@ impl PostgresStore {
               WHERE ($1::uuid IS NULL OR t.project_id = $1)
                 AND t.status NOT IN ('done', 'cancelled')
                 AND NOT EXISTS (SELECT 1 FROM task_prs p
-                                 WHERE p.task_id = h.task_id
-                                   AND p.head_ref = h.branch AND p.state <> 'open')
+                                 WHERE p.task_id = h.task_id AND p.head_ref = h.branch
+                                   AND (p.state <> 'open'
+                                        OR EXISTS (SELECT 1 FROM task_prs q
+                                                    WHERE q.task_id <> p.task_id
+                                                      AND q.head_ref = p.base_ref)))
               ORDER BY h.task_id, h.branch",
         )
         .bind(project)

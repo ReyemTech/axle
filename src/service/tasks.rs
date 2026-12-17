@@ -3687,6 +3687,7 @@ impl TaskService {
             .min(now);
         let mut took = 0;
         for &task in tasks {
+            let before = self.notifier().region_partners(task).await;
             let written = self
                 .store
                 .record_branch_hunks(&crate::store::BranchHunksWrite {
@@ -3701,7 +3702,7 @@ impl TaskService {
                 .await?;
             took += usize::from(written);
             if written {
-                self.notifier().region_overlap_notes(task).await;
+                self.notifier().region_overlap_notes(task, &before).await;
             }
         }
         Ok(took)

@@ -1683,8 +1683,9 @@ pub trait Store: Send + Sync {
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<BranchHunks>>;
     /// The hunk sets of every live task in `project` (a folded one reads as its survivor;
     /// `None`: every project), each with its task's project: tasks not `done` or
-    /// `cancelled`, leaving out a branch whose PR of that task merged or closed. Ordered by
-    /// task, then branch.
+    /// `cancelled`, leaving out a branch whose PR of that task merged or closed, or is
+    /// stacked on another task's PR (its lines are against that branch, not the default
+    /// one). Ordered by task, then branch.
     async fn live_branch_hunks(
         &self,
         project: Option<ProjectId>,

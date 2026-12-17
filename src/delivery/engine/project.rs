@@ -970,9 +970,10 @@ impl Projector {
                 observed: snap.taken_at,
                 now: self.delivery.clock().now(),
             };
+            let before = self.delivery.region_partners(task.id).await;
             // Hunks are a hint: a failed write never fails the observation.
             match self.delivery.store().record_branch_hunks(&write).await {
-                Ok(true) => self.delivery.region_overlap_notes(task.id).await,
+                Ok(true) => self.delivery.region_overlap_notes(task.id, &before).await,
                 Ok(false) => {}
                 Err(e) => eprintln!(
                     "axl: engine: storing PR hunks of task {} failed: {e}",

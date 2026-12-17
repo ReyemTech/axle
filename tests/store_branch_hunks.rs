@@ -537,3 +537,91 @@ store_matrix!(
         );
     }
 );
+
+/// Links PR `number` of `acme/hunks` to `task` and records it as the forge shows it.
+async fn pr(
+    store: &dyn Store,
+    task: TaskId,
+    number: i64,
+    head: &str,
+    base: &str,
+    state: axle::domain::PrState,
+) {
+    use axle::store::{LinkPrRequest, NewTaskPr, PrSnapshot};
+    store
+        .link_pr(&LinkPrRequest {
+            task,
+            pr: NewTaskPr {
+                repo: "acme/hunks".into(),
+                number: Some(number),
+                url: format!("https://github.com/acme/hunks/pull/{number}"),
+                linked_by: axle::domain::PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: axle::domain::Actor::Human,
+            token: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/hunks".into(),
+                number,
+                state,
+                title: "x".into(),
+                head_ref: head.into(),
+                head_sha: SHA1.into(),
+                base_ref: base.into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    live_hunks_leave_out_merged_and_stacked_branches,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::PrState;
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let project = me.project.as_ref().unwrap().id;
+        let parent = env.claimed(&me).await.id;
+        let child = env.claimed(&me).await.id;
+        let s = set("src/a.rs", &[[1, 2]]);
+        for (t, branch) in [
+            (parent, "feat/parent"),
+            (parent, "feat/old"),
+            (child, "feat/child"),
+        ] {
+            assert!(write(&*store, t, branch, SHA1, HunkSource::Hook, &s, T0).await);
+        }
+        pr(&*store, parent, 1, "feat/parent", "main", PrState::Open).await;
+        pr(&*store, parent, 2, "feat/old", "main", PrState::Merged).await;
+        // Stacked on the parent's PR: its lines are against `feat/parent`.
+        pr(
+            &*store,
+            child,
+            3,
+            "feat/child",
+            "feat/parent",
+            PrState::Open,
+        )
+        .await;
+        let got: Vec<_> = store
+            .live_branch_hunks(Some(project))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| (r.task, r.branch))
+            .collect();
+        assert_eq!(got, vec![(parent, "feat/parent".to_string())]);
+    }
+);

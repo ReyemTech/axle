@@ -221,8 +221,17 @@ impl DeliveryService {
 
     /// After `task`'s branch hunks changed: the same-region notes and board refreshes
     /// (`service::region_overlap`).
-    pub async fn region_overlap_notes(&self, task: crate::domain::TaskId) {
-        self.notifier().region_overlap_notes(task).await;
+    pub async fn region_overlap_notes(
+        &self,
+        task: crate::domain::TaskId,
+        before: &[crate::domain::TaskId],
+    ) {
+        self.notifier().region_overlap_notes(task, before).await;
+    }
+
+    /// `task`'s region-overlap partners now, read before its hunks change.
+    pub async fn region_partners(&self, task: crate::domain::TaskId) -> Vec<crate::domain::TaskId> {
+        self.notifier().region_partners(task).await
     }
 
     fn notifier(&self) -> Notifier {

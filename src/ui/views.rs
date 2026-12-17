@@ -1297,10 +1297,10 @@ impl OverlapCounts {
         let name = |t: TaskId| prs.get(&t).map_or_else(|| short_id(t), |n| format!("#{n}"));
         let mut same: HashMap<TaskId, Vec<String>> = HashMap::new();
         let hunks = store.live_branch_hunks(project).await?;
-        for (a, b, o) in crate::service::region_overlap::pairs(&hunks) {
-            if o.severity() == Some(crate::delivery::regions::Severity::SameRegion) {
-                same.entry(a).or_default().push(name(b));
-                same.entry(b).or_default().push(name(a));
+        for p in crate::service::region_overlap::pairs(&hunks) {
+            if p.overlap.severity() == Some(crate::delivery::regions::Severity::SameRegion) {
+                same.entry(p.a).or_default().push(name(p.b));
+                same.entry(p.b).or_default().push(name(p.a));
             }
         }
         Ok(Self(counts, HashMap::new(), same))

@@ -1458,8 +1458,9 @@ pub(super) async fn render_task_page_with(
     }
 
     let mut regions = Vec::new();
-    for (other, o) in crate::service::region_overlap::of_task(&*state.store, &task).await? {
-        let Some(t) = state.store.get_task(other).await? else {
+    for s in crate::service::region_overlap::of_task(&*state.store, &task).await? {
+        let o = s.overlap;
+        let Some(t) = state.store.get_task(s.other).await? else {
             continue;
         };
         let owner = match t.owner_agent_id {

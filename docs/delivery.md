@@ -170,14 +170,17 @@ same head the hook's set replaces a PR's whichever was read first, never the rev
 
 Each time a task's hunks change (a push report, or a PR's patches read at a new head), Axle
 compares them with the hunks of every other live task in the project: tasks not `done` or
-`cancelled`, leaving out a branch whose PR merged or closed. It compares on read, nothing
-extra is stored. Files are matched by their path at the merge base (a rename's old path), and
+`cancelled`, leaving out a branch whose PR merged or closed, or is stacked on another task's
+PR (already ordered; its lines are not against the default branch). It compares on read,
+nothing extra is stored. Line numbers are compared as they are: two branches cut from
+different commits of the default branch are compared as if from the same one, which is close
+unless the default branch changed that file in between. Files are matched by their path at the merge base (a rename's old path), and
 for each pair of tasks the worst kind over all their branches counts:
 
 - **Same region:** a range of one branch meets a range of the other (the same `fn` or
   `impl`, or lines within the 5-line widening of each other), or both add the same new file.
   Each task's thread gets one system note, "Same code as task axl-…", naming up to three
-  places and the recommended order: the older open PR first, a task with an open PR before
+  places and the recommended order for the two branches that meet: the older open PR first, a task with an open PR before
   one without (it is closer to merge), else the task created first. The first task is told
   to carry on. The second gets the command to stack on the first:
   `git fetch origin && git rebase origin/<first> && git push --force-with-lease origin <yours>

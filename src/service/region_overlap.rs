@@ -26,10 +26,21 @@ use super::announce::Notifier;
 /// Regions a note names; the rest are counted.
 const NOTE_REGIONS: usize = 3;
 
+/// Two tasks of one project whose branches share files (`a < b`), with what they share
+/// across all their branches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub a: TaskId,
+    pub b: TaskId,
+    pub overlap: RegionOverlap,
+    /// The branches (`a`'s, `b`'s) of the first branch pair that changes the same region:
+    /// the ones the order note names.
+    pub branches: Option<(String, String)>,
+}
+
 /// Every pair of tasks of the same project in `rows` (`Store::live_branch_hunks`) whose
-/// branches share a file, with what they share across all their branches: `(a, b,
-/// overlap)` with `a < b`.
-pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<(TaskId, TaskId, RegionOverlap)> {
+/// branches share a file.
+pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<Pair> {
     let mut by_task: BTreeMap<(ProjectId, TaskId), Vec<&BranchHunks>> = BTreeMap::new();
     for (project, r) in rows {
         by_task.entry((*project, r.task)).or_default().push(r);
@@ -41,36 +52,67 @@ pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<(TaskId, TaskId, RegionOv
             if theirs_project != project {
                 continue;
             }
-            let mut shared = RegionOverlap::default();
+            let mut overlap = RegionOverlap::default();
+            let mut branches = None;
             for m in mine {
                 for t in theirs {
-                    shared.absorb(compare(&m.set, &t.set));
+                    let o = compare(&m.set, &t.set);
+                    if branches.is_none() && o.severity() == Some(Severity::SameRegion) {
+                        branches = Some((m.branch.clone(), t.branch.clone()));
+                    }
+                    overlap.absorb(o);
                 }
             }
-            if shared.severity().is_some() {
-                out.push((*a, *b, shared));
+            if overlap.severity().is_some() {
+                out.push(Pair {
+                    a: *a,
+                    b: *b,
+                    overlap,
+                    branches,
+                });
             }
         }
     }
     out
 }
 
-/// The live tasks whose branches share files with `task`'s, worst first, with what they
-/// share (seen from `task`: paths are the same on both sides).
-pub async fn of_task(store: &dyn Store, task: &Task) -> StoreResult<Vec<(TaskId, RegionOverlap)>> {
+/// Another live task whose branches share files with a task's (`of_task`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub other: TaskId,
+    pub overlap: RegionOverlap,
+    /// The task's branch and the other's that change the same region.
+    pub branches: Option<(String, String)>,
+}
+
+/// The live tasks whose branches share files with `task`'s, worst first (paths are the
+/// same on both sides).
+pub async fn of_task(store: &dyn Store, task: &Task) -> StoreResult<Vec<Shared>> {
     let rows = store.live_branch_hunks(Some(task.project_id)).await?;
     if !rows.iter().any(|(_, r)| r.task == task.id) {
         return Ok(Vec::new());
     }
-    let mut out: Vec<(TaskId, RegionOverlap)> = pairs(&rows)
+    let mut out: Vec<Shared> = pairs(&rows)
         .into_iter()
-        .filter_map(|(a, b, o)| match (a == task.id, b == task.id) {
-            (true, _) => Some((b, o)),
-            (_, true) => Some((a, o)),
-            _ => None,
+        .filter_map(|p| {
+            if p.a == task.id {
+                Some(Shared {
+                    other: p.b,
+                    overlap: p.overlap,
+                    branches: p.branches,
+                })
+            } else if p.b == task.id {
+                Some(Shared {
+                    other: p.a,
+                    overlap: p.overlap,
+                    branches: p.branches.map(|(a, b)| (b, a)),
+                })
+            } else {
+                None
+            }
         })
         .collect();
-    out.sort_by_key(|(id, o)| (std::cmp::Reverse(o.severity()), *id));
+    out.sort_by_key(|s| (std::cmp::Reverse(s.overlap.severity()), s.other));
     Ok(out)
 }
 
@@ -79,33 +121,28 @@ pub async fn of_task(store: &dyn Store, task: &Task) -> StoreResult<Vec<(TaskId,
 pub struct Side {
     pub id: TaskId,
     pub created_at: OffsetDateTime,
-    /// Its lowest-numbered open PR and that PR's head branch.
+    /// The open PR of `branch` (the lowest number if several), with its head branch.
     pub pr: Option<(i64, Option<String>)>,
-    /// The branch its work is on: the open PR's head, else its first hunk branch.
+    /// The branch that changes the same region.
     pub branch: String,
 }
 
 impl Side {
-    fn of(task: &Task, prs: &[TaskPr], rows: &[(ProjectId, BranchHunks)]) -> Self {
+    fn of(task: &Task, prs: &[TaskPr], branch: &str) -> Self {
         let pr = prs
             .iter()
-            .filter(|p| p.task_id == task.id && p.state == PrState::Open)
+            .filter(|p| {
+                p.task_id == task.id
+                    && p.state == PrState::Open
+                    && p.head_ref.as_deref() == Some(branch)
+            })
             .filter_map(|p| p.number.map(|n| (n, p.head_ref.clone())))
             .min_by_key(|(n, _)| *n);
-        let branch = pr
-            .as_ref()
-            .and_then(|(_, h)| h.clone())
-            .or_else(|| {
-                rows.iter()
-                    .find(|(_, r)| r.task == task.id)
-                    .map(|(_, r)| r.branch.clone())
-            })
-            .unwrap_or_default();
         Self {
             id: task.id,
             created_at: task.created_at,
             pr,
-            branch,
+            branch: branch.to_string(),
         }
     }
 }
@@ -179,43 +216,74 @@ pub fn note_body(me: &Side, them: &Side, shared: &RegionOverlap) -> String {
     defuse(&body)
 }
 
+/// One note pass at a time in this process, so two pushes of a pair do not both find the
+/// threads without the note. shortcut: replicas on Postgres can still race (read, then
+/// insert); a guarded insert would close it, upgrade if duplicates show up.
+static NOTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl Notifier {
+    /// The live tasks whose branches share files with `task`'s now: read before its hunks
+    /// change, so `region_overlap_notes` refreshes the boards of partners it loses.
+    pub(crate) async fn region_partners(&self, task: TaskId) -> Vec<TaskId> {
+        let read = async {
+            let Some(task) = self.store().get_task(task).await? else {
+                return Ok(Vec::new());
+            };
+            Ok::<_, crate::store::StoreError>(
+                of_task(self.store(), &task)
+                    .await?
+                    .into_iter()
+                    .map(|s| s.other)
+                    .collect(),
+            )
+        };
+        read.await.unwrap_or_else(|e| {
+            eprintln!("axl: region partners of task {task} failed: {e}");
+            Vec::new()
+        })
+    }
+
     /// After `task`'s hunks changed: for each live task that now changes the same region,
     /// a note in both threads (each thread once per pair, by subject), and a board refresh
-    /// for `task` and every task it shares files with. Failures are logged.
-    pub(crate) async fn region_overlap_notes(&self, task: TaskId) {
-        if let Err(e) = self.post_region_notes(task).await {
+    /// for `task`, every task it shares files with, and every one in `before` (its partners
+    /// before the change). Failures are logged.
+    pub(crate) async fn region_overlap_notes(&self, task: TaskId, before: &[TaskId]) {
+        if let Err(e) = self.post_region_notes(task, before).await {
             eprintln!("axl: region overlap notes of task {task} failed: {e}");
         }
     }
 
-    async fn post_region_notes(&self, id: TaskId) -> StoreResult<()> {
+    async fn post_region_notes(&self, id: TaskId, before: &[TaskId]) -> StoreResult<()> {
+        let _one = NOTES.lock().await;
         let store = self.store();
         let Some(task) = store.get_task(id).await? else {
             return Ok(());
         };
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-            return Ok(());
-        }
-        let rows = store.live_branch_hunks(Some(task.project_id)).await?;
-        let shared = of_task(store, &task).await?;
-        if shared.is_empty() {
-            return Ok(());
-        }
+        let shared = if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            Vec::new()
+        } else {
+            of_task(store, &task).await?
+        };
         self.changed(&task, TaskEventKind::PrPaths).await;
-        for (other, overlap) in shared {
-            let Some(other) = store.get_task(other).await? else {
+        for gone in before
+            .iter()
+            .filter(|b| !shared.iter().any(|s| s.other == **b))
+        {
+            if let Some(t) = store.get_task(*gone).await? {
+                self.changed(&t, TaskEventKind::PrPaths).await;
+            }
+        }
+        for s in shared {
+            let Some(other) = store.get_task(s.other).await? else {
                 continue;
             };
             self.changed(&other, TaskEventKind::PrPaths).await;
-            if overlap.severity() != Some(Severity::SameRegion) {
+            let Some((mine, theirs)) = &s.branches else {
                 continue;
-            }
+            };
             let prs = store.task_prs(&[task.id, other.id]).await?;
-            let me = Side::of(&task, &prs, &rows);
-            let them = Side::of(&other, &prs, &rows);
-            // shortcut: two passes at once can both post (read, then insert); a guarded
-            // insert would close it, upgrade if duplicates show up.
+            let me = Side::of(&task, &prs, mine);
+            let them = Side::of(&other, &prs, theirs);
             for (to, from, about) in [(&task, &me, &them), (&other, &them, &me)] {
                 let subject = subject(about.id);
                 if store
@@ -232,7 +300,7 @@ impl Notifier {
                     from: Actor::Human,
                     to: Address::Task(to.id),
                     subject: Some(subject),
-                    body: note_body(from, about, &overlap),
+                    body: note_body(from, about, &s.overlap),
                     importance: Importance::Normal,
                     task_id: Some(to.id),
                     reply_to: None,
@@ -306,14 +374,24 @@ mod tests {
             row(id(5), "e", "src/x.rs", [1, 10]),
         ];
         let p = pairs(&rows);
-        let find = |a, b| p.iter().find(|(x, y, _)| *x == id(a) && *y == id(b));
-        assert_eq!(find(1, 2).unwrap().2.severity(), Some(Severity::SameRegion));
-        assert_eq!(find(1, 3).unwrap().2.severity(), Some(Severity::SameFile));
-        assert_eq!(find(2, 3).unwrap().2.severity(), Some(Severity::SameFile));
+        let find = |a, b| p.iter().find(|x| x.a == id(a) && x.b == id(b));
+        let one_two = find(1, 2).unwrap();
+        assert_eq!(one_two.overlap.severity(), Some(Severity::SameRegion));
+        // The note names the branch that meets, not the task's first one.
+        assert_eq!(one_two.branches, Some(("a".into(), "b2".into())));
+        assert_eq!(
+            find(1, 3).unwrap().overlap.severity(),
+            Some(Severity::SameFile)
+        );
+        assert_eq!(find(1, 3).unwrap().branches, None);
+        assert_eq!(
+            find(2, 3).unwrap().overlap.severity(),
+            Some(Severity::SameFile)
+        );
         assert!(find(1, 4).is_none());
         assert!(
             p.iter()
-                .all(|(a, b, _)| ![id(4), id(5)].contains(a) && ![id(4), id(5)].contains(b))
+                .all(|x| ![id(4), id(5)].contains(&x.a) && ![id(4), id(5)].contains(&x.b))
         );
     }
 
