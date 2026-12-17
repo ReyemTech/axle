@@ -291,8 +291,15 @@ impl DeliveryService {
     /// (`landing::parent_of`) among the linked open PRs whose head is that base, else a
     /// recorded finished parent, else an open PR no task links on that head (the engine's
     /// stored snapshots, as its `parents()` falls back to), else an established finished
-    /// parent. Once GitHub retargets `pr` to the default branch, there is none.
-    async fn stack_parent(&self, pr: &TaskPr) -> Result<Option<(i64, PrState)>, MergeError> {
+    /// parent. Once GitHub retargets `pr` to the default branch, there is none. An unlinked
+    /// candidate is read again with `merger` (its snapshot may be stale while the engine is
+    /// off or failing) and counts only if it is still open on that head; a failed read keeps
+    /// the snapshot's word.
+    async fn stack_parent(
+        &self,
+        pr: &TaskPr,
+        merger: &GithubClient,
+    ) -> Result<Option<(i64, PrState)>, MergeError> {
         let Some(base) = pr.base_ref.clone() else {
             return Ok(None);
         };
@@ -342,6 +349,15 @@ impl DeliveryService {
             .into_iter()
             .map(|s| s.key.number)
             .find(|n| Some(*n) != pr.number && !linked.contains(n));
+        if let Some(n) = unlinked
+            && let Some(repo) = RepoRef::parse(&pr.repo)
+            && let Ok(Fetched::Fresh { body, .. }) = merger
+                .get_fresh::<PullRequest>(&repo, &format!("/pulls/{n}"))
+                .await
+            && (body.state != "open" || body.merged_at.is_some() || body.head.ref_ != base)
+        {
+            return Ok(finished);
+        }
         Ok(unlinked.map(|n| (n, PrState::Open)).or(finished))
     }
 
@@ -399,7 +415,7 @@ impl DeliveryService {
             }));
         }
         let findings = self.store.review_findings(task.id).await?;
-        let parent = self.stack_parent(&pr).await?;
+        let parent = self.stack_parent(&pr, merger).await?;
         let mut reasons = not_ready(&pr, &findings, effective.blocking_severity(), parent);
         if merger.is_github_enterprise_server()
             && pr.mergeable.as_deref() == Some("blocked")
@@ -815,7 +831,7 @@ impl DeliveryService {
                 Ok(f) => f,
                 Err(e) => return Some(Err(e.into())),
             };
-            let parent = match self.stack_parent(pr).await {
+            let parent = match self.stack_parent(pr, merger).await {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
@@ -862,7 +878,7 @@ impl DeliveryService {
                 // A finished parent is judged below, against the base GitHub reads now: the
                 // stored one may predate the retarget to the default branch.
                 let parent = self
-                    .stack_parent(pr)
+                    .stack_parent(pr, merger)
                     .await?
                     .filter(|(_, state)| *state == PrState::Open);
                 let why = not_ready(pr, &findings, cutoff, parent);
@@ -898,7 +914,7 @@ impl DeliveryService {
             let mut now = pr.clone();
             now.base_ref = Some(live.base.ref_.clone());
             now.default_branch = live.base.repo.as_ref().map(|r| r.default_branch.clone());
-            if let Some((parent, state)) = self.stack_parent(&now).await? {
+            if let Some((parent, state)) = self.stack_parent(&now, merger).await? {
                 self.apply_change(&rest_snapshot(repo, &live)).await?;
                 return Err(MergeError::NotReady(vec![stack_reason(parent, state)]));
             }

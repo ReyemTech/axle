@@ -1920,6 +1920,8 @@ async fn a_pr_stacked_on_an_unlinked_open_pr_merges_nothing() {
     let t = f.linked("clean", CiState::Passing).await;
     f.allow(true).await;
     f.unlinked_open(11, "feat/parent").await;
+    f.stub
+        .get(PARENT, vec![StubResponse::ok(parent_live("open"))]);
     let mut stacked = live("aa1", "clean");
     stacked["base"]["ref"] = json!("feat/parent");
     f.stub.get(PULL, vec![StubResponse::ok(stacked)]);
@@ -1949,4 +1951,34 @@ async fn a_base_no_pr_heads_still_merges() {
     f.stub.get(PULL, vec![StubResponse::ok(based)]);
     f.merge(&t).await.unwrap();
     assert_eq!(f.puts().len(), 1);
+}
+
+/// An unlinked parent whose stored snapshot is stale (GitHub reads it closed now, and no
+/// repository read has dropped the snapshot) does not hold the merge back.
+#[tokio::test]
+async fn a_stale_unlinked_parent_snapshot_does_not_block() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.unlinked_open(11, "feat/parent").await;
+    f.stub
+        .get(PARENT, vec![StubResponse::ok(parent_live("closed"))]);
+    f.github("aa1", "clean", merged());
+    let mut stacked = live("aa1", "clean");
+    stacked["base"]["ref"] = json!("feat/parent");
+    f.stub.get(PULL, vec![StubResponse::ok(stacked)]);
+    f.merge(&t).await.unwrap();
+    assert_eq!(f.puts().len(), 1);
+}
+
+const PARENT: &str = "/repos/acme/web/pulls/11";
+
+/// GitHub's view of PR #11 (head `feat/parent`) in `state`.
+fn parent_live(state: &str) -> Value {
+    json!({
+        "number": 11, "state": state, "title": "Parent",
+        "merged_at": null, "merge_commit_sha": null,
+        "head": { "ref": "feat/parent", "sha": "dd1" },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    })
 }
