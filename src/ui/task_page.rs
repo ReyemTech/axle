@@ -1117,8 +1117,7 @@ pub(super) async fn render_task_page_with(
         .task_events_page(id, Some(TaskEventKind::EstimateRevised), None, 1)
         .await?
         .into_iter()
-        .next()
-        .or_else(|| None);
+        .next();
     let estimate_rationale = match estimate_event {
         Some(event) => event
             .payload
