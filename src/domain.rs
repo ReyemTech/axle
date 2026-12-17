@@ -852,6 +852,10 @@ pub struct Task {
     pub request_dedupe_key: Option<String>,
     /// How soon this should be worked on; waiting work is picked by priority, then age.
     pub priority: Priority,
+    /// Advisory planning estimate; it does not affect claim eligibility.
+    pub size: crate::store::TaskSize,
+    /// Explicit capability requirements declared for this task.
+    pub requirements: crate::store::TaskRequirements,
     /// The owner's manual order within the priority (the Queue view): a fractional index
     /// (`service::rank`), lowest first, ahead of every unranked task. `None`: unranked.
     pub rank: Option<String>,
@@ -1591,6 +1595,7 @@ pub enum TaskEventKind {
     ChildrenComplete,
     /// The title and/or body was changed (the previous values are in the payload).
     Edited,
+    EstimateRevised,
     PriorityChanged,
     /// The owner submitted a plan for approval (the plan is a `plan` message in the thread).
     PlanSubmitted,
@@ -1733,6 +1738,7 @@ text_enum!(TaskEventKind {
     ChildCancelled => "child_cancelled",
     ChildrenComplete => "children_complete",
     Edited => "edited",
+    EstimateRevised => "estimate_revised",
     PriorityChanged => "priority_changed",
     PlanSubmitted => "plan_submitted",
     PlanApproved => "plan_approved",
@@ -2143,6 +2149,8 @@ mod tests {
             request_chain: Vec::new(),
             request_dedupe_key: None,
             priority: Priority::Normal,
+            size: crate::store::TaskSize::default(),
+            requirements: crate::store::TaskRequirements::default(),
             rank: None,
         };
         let done = |at| task(TaskStatus::Done, Some(at), None);

@@ -12,11 +12,11 @@ use crate::domain::{
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, RankWrite, StoreError, StoreResult, SubtreeDone,
-    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest,
-    Transitioned, UnblockRule, claim_event, edit_payload, eligible, like_pattern,
-    parent_above_rows, parent_sweep_source, priority_note, priority_payload, projects_added_note,
-    projects_added_payload, subtree_step,
+    PriorityRequest, ProjectsAdded, RankWrite, ReviseTaskEstimateRequest, StoreError, StoreResult,
+    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
+    like_pattern, parent_above_rows, parent_sweep_source, priority_note, priority_payload,
+    projects_added_note, projects_added_payload, subtree_step,
 };
 
 use super::PostgresStore;
@@ -302,6 +302,57 @@ async fn claim_locked(
 }
 
 impl PostgresStore {
+    pub(super) async fn revise_task_estimate(
+        &self,
+        req: &ReviseTaskEstimateRequest,
+    ) -> StoreResult<Option<Task>> {
+        if req.rationale.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut tx = begin(&self.db).await?;
+        let previous: Option<String> =
+            sqlx::query_scalar("SELECT size FROM tasks WHERE id=$1 FOR UPDATE")
+                .bind(req.task.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
+        let size = match req.size {
+            crate::store::TaskSize::Xs => "XS",
+            crate::store::TaskSize::S => "S",
+            crate::store::TaskSize::M => "M",
+            crate::store::TaskSize::L => "L",
+            crate::store::TaskSize::Xl => "XL",
+        };
+        if previous == size {
+            return Ok(None);
+        }
+        let updated = sqlx::query(concat!(
+            "UPDATE tasks SET size=$1, version=version+1, updated_at=$2 WHERE id=$3 RETURNING ",
+            task_cols!()
+        ))
+        .bind(size)
+        .bind(req.event.at)
+        .bind(req.task.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        if updated.is_some() {
+            let mut event = req.event.clone();
+            event.kind = TaskEventKind::EstimateRevised;
+            event.note = Some(req.rationale.clone());
+            event.payload = Some(
+                serde_json::json!({"previous_size": previous, "size": size, "rationale": req.rationale}),
+            );
+            insert_event(&mut tx, &event, req.token).await?;
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn insert_task(
         &self,

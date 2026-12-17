@@ -1573,6 +1573,12 @@ pub trait Store: Send + Sync {
     /// (`previous_title` / `previous_body`, read under the lock). `None` when the guard did not
     /// match (callers re-read to explain why).
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>>;
+    /// Changes the current estimate and appends its revision event atomically. Returns `None`
+    /// when the task is absent, the rationale is blank, or the size is unchanged.
+    async fn revise_task_estimate(
+        &self,
+        req: &ReviseTaskEstimateRequest,
+    ) -> StoreResult<Option<Task>>;
     /// Whether `session` ever claimed `task` (distinguishes "lost the lease" from "never
     /// owned it").
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool>;

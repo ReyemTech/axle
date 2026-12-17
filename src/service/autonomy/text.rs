@@ -118,6 +118,8 @@ pub(crate) mod tests {
             request_dedupe_key: None,
             rank: None,
             priority: crate::domain::Priority::Normal,
+            size: crate::store::TaskSize::default(),
+            requirements: crate::store::TaskRequirements::default(),
             delivery_stage: None,
             block: None,
         }

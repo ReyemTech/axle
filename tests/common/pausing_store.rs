@@ -1273,6 +1273,14 @@ impl Store for PausingStore {
         self.inner.edit_task(req).await
     }
 
+    async fn revise_task_estimate(
+        &self,
+        req: &ReviseTaskEstimateRequest,
+    ) -> StoreResult<Option<Task>> {
+        self.before("revise_task_estimate").await;
+        self.inner.revise_task_estimate(req).await
+    }
+
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
         self.before("session_held_task").await;
         self.inner.session_held_task(task, session).await

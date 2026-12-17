@@ -390,6 +390,8 @@ fn task_in(a: &Resolved, status: TaskStatus) -> Task {
         request_dedupe_key: None,
         rank: None,
         priority: axle::domain::Priority::Normal,
+        size: axle::store::TaskSize::default(),
+        requirements: axle::store::TaskRequirements::default(),
         delivery_stage: None,
         block: None,
     }

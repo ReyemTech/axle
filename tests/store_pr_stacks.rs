@@ -537,6 +537,8 @@ fn adopt_req(sx: &Sx, n: i64, at: OffsetDateTime) -> AdoptRequest {
         request_dedupe_key: None,
         rank: None,
         priority: Priority::Normal,
+        size: axle::store::TaskSize::default(),
+        requirements: axle::store::TaskRequirements::default(),
         delivery_stage: None,
     };
     let event = TaskEvent {

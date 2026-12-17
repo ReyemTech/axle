@@ -35,7 +35,9 @@ pub enum TaskSize {
 }
 
 /// Stable, user-declared capability identifiers; free-form metadata is intentionally excluded.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub struct CapabilityId(String);
 
@@ -65,7 +67,7 @@ impl CapabilityId {
 }
 
 /// Explicit task requirements. One capability identifier is one required capability.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct TaskRequirements(Vec<CapabilityId>);
 
@@ -995,6 +997,16 @@ pub struct EditRequest<'a> {
     pub token: Option<TokenId>,
     /// Appended on success (`at` is also the new `updated_at`); its payload is filled in.
     pub event: TaskEvent,
+}
+
+/// Atomically changes a task estimate and appends its historical revision event.
+#[derive(Debug, Clone)]
+pub struct ReviseTaskEstimateRequest {
+    pub task: TaskId,
+    pub size: TaskSize,
+    pub rationale: String,
+    pub event: TaskEvent,
+    pub token: Option<TokenId>,
 }
 
 /// `previous_title` / `previous_body` for the fields an edit replaces.

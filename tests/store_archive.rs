@@ -887,8 +887,8 @@ pair_matrix!(truncation_rolls_back, truncated_rolls_back);
 pair_matrix!(empty_round_trips, empty_round_trip);
 pair_matrix!(archive_carries_priority, carries_priority);
 pair_matrix!(
-    archive_without_priority_imports_normal,
-    without_priority_imports_normal
+    archive_without_task_extensions_import_defaults,
+    without_task_extensions_import_defaults
 );
 
 // The outbox counter moves past the source's highest seq even when no row moves: SQLite
@@ -960,8 +960,8 @@ async fn carries_priority(
     }
 }
 
-/// An archive written before tasks had a priority (no `priority` key) imports as `normal`.
-async fn without_priority_imports_normal(
+/// An older archive without priority, size or requirements imports their schema defaults.
+async fn without_task_extensions_import_defaults(
     src: Arc<dyn Store>,
     src_raw: RawDb,
     dst: Arc<dyn Store>,
@@ -972,6 +972,8 @@ async fn without_priority_imports_normal(
     for (table, row) in &mut sink.rows {
         if table == "tasks" {
             row.remove("priority");
+            row.remove("size");
+            row.remove("requirements_json");
         }
     }
     let seq = sink.snapshot.as_ref().unwrap().outbox_seq;
@@ -981,6 +983,12 @@ async fn without_priority_imports_normal(
     assert_eq!(
         dst_raw
             .count("SELECT COUNT(*) FROM tasks WHERE priority = 'normal'")
+            .await,
+        tasks
+    );
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM tasks WHERE size = 'M' AND requirements_json = '[]'")
             .await,
         tasks
     );

@@ -1695,6 +1695,14 @@ impl Store for MeteredStore {
         self.timed("edit_task", self.inner.edit_task(req)).await
     }
 
+    async fn revise_task_estimate(
+        &self,
+        req: &ReviseTaskEstimateRequest,
+    ) -> StoreResult<Option<Task>> {
+        self.timed("revise_task_estimate", self.inner.revise_task_estimate(req))
+            .await
+    }
+
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
         self.timed(
             "session_held_task",

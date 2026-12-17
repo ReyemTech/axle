@@ -17,10 +17,10 @@ use super::{
     Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
     PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
     PushWrite, RankWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission,
-    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved,
-    StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
-    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
-    UsageWritten, WorkspaceWrite,
+    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
+    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
+    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
+    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -1635,6 +1635,13 @@ impl Store for PostgresStore {
 
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         PostgresStore::edit_task(self, req).await
+    }
+
+    async fn revise_task_estimate(
+        &self,
+        req: &ReviseTaskEstimateRequest,
+    ) -> StoreResult<Option<Task>> {
+        PostgresStore::revise_task_estimate(self, req).await
     }
 
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {
