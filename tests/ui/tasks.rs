@@ -163,12 +163,12 @@ async fn create_form_saves_estimate_and_capability_requirements() {
             .iter()
             .map(|id| id.as_str())
             .collect::<Vec<_>>(),
-        ["rust", "postgres"]
+        ["postgres", "rust"]
     );
     let detail = app.get(&format!("/ui/tasks/{id}"), Some(&cookie)).await;
     assert!(detail.body.contains("Size rubric"), "{}", detail.body);
     assert!(detail.body.contains("Several coupled migrations"));
-    assert!(detail.body.contains("requires: rust, postgres"));
+    assert!(detail.body.contains("requires: postgres, rust"));
 }
 
 #[tokio::test]
