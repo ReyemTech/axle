@@ -31,7 +31,7 @@ else
     [[ $pg == true ]] || {
       sources=("$root/tests/$name.rs")
       [[ -d $root/tests/$name ]] && sources=("$root/tests/$name"/*.rs)
-      if rg -q '(store|backend|pg_scope)_matrix(_raw)?!|pg_storage_matrix!|::postgres|postgres::' "${sources[@]}" 2>/dev/null; then
+      if grep -Eq '(store|backend|pg_scope)_matrix(_raw)?!|pg_storage_matrix!|::postgres|postgres::' "${sources[@]}" 2>/dev/null; then
         continue
       fi
     }
