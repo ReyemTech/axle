@@ -686,3 +686,47 @@ mod postgres {
         common::resume(outcome);
     }
 }
+
+/// `/readyz` stays plain `ok` for probes; asked for JSON it names the role, and where
+/// background work runs, whether this process leads.
+#[tokio::test]
+async fn readiness_names_the_role_and_the_lease_when_asked_for_json() {
+    let (store, _file) = common::sqlite_store().await;
+    for (role, name, leader) in [
+        (None, "all", Some(true)),
+        (Some("api"), "web", None),
+        (Some("web"), "web", None),
+        (Some("worker"), "worker", Some(true)),
+    ] {
+        let router = axle::http::router(state(store.clone(), "sqlite::memory:", role));
+        let plain = router
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(plain.status(), axum::http::StatusCode::OK);
+        let body = plain.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"ok", "{name}: the probe body is unchanged");
+
+        let json = router
+            .oneshot(
+                Request::get("/readyz")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json.status(), axum::http::StatusCode::OK);
+        let body = json.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], "ok", "{name}");
+        assert_eq!(body["role"], name);
+        assert_eq!(body["version"], VERSION);
+        assert_eq!(
+            body.get("leader").and_then(|l| l.as_bool()),
+            leader,
+            "{name}"
+        );
+    }
+}

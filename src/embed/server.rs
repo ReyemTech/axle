@@ -122,7 +122,11 @@ impl Server {
                 builtin::reconcile_repositories(projects),
             );
         }
+        let background = self.state.config.role.runs_background();
         for spec in startup.jobs.iter().chain(&self.jobs) {
+            if spec.placement == super::job::Placement::Workers && !background {
+                continue;
+            }
             match spec.per {
                 Per::Server => supervisor.spawn_job(spec, ctx.clone(), None),
                 Per::Scope => {

@@ -1,6 +1,7 @@
 {{- include "axle.validateUi" . }}
+{{- include "axle.validateWorker" . }}
 {{- $sqlite := eq .Values.database.mode "sqlite" }}
-{{- $ha := gt (int .Values.replicaCount) 1 }}
+{{- $ha := gt (int (include "axle.webMinReplicas" .)) 1 }}
 {{- if and $ha (ne .Values.database.mode "postgres") }}
 {{- fail "replicaCount > 1 needs database.mode=postgres: SQLite is one file on one volume, served by one process" }}
 {{- end }}
@@ -14,7 +15,9 @@ metadata:
   labels:
     {{- include "axle.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   {{- if $sqlite }}
   strategy:
     type: Recreate
@@ -99,6 +102,10 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- if .Values.worker.enabled }}
+            - name: AXL_ROLE
+              value: web
+            {{- end }}
             - name: DATABASE_URL
               {{- if $sqlite }}
               value: sqlite:///data/axl.db

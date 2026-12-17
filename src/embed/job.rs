@@ -18,6 +18,11 @@ pub type JobError = Box<dyn std::error::Error + Send + Sync>;
 pub enum Placement {
     /// On every replica (every process that starts the server).
     EveryReplica,
+    /// On every process that runs background work: `--role worker`, and `--role all`
+    /// (whose supervisor runs it in the worker child). Never on a `web` process. Not
+    /// leader-elected: with several worker replicas each runs it, so a job that must run
+    /// once guards its work in the store (a claim, a lock, an idempotent write).
+    Workers,
     /// Once in the cluster, on the replica that holds the leader lease. Not supported yet:
     /// `build()` refuses it (`BuildError::PlacementNotSupported`).
     OncePerCluster,
@@ -84,6 +89,13 @@ impl JobSpec {
             schedule: Schedule::Loop,
             job,
         }
+    }
+
+    /// Runs only where background work runs ([`Placement::Workers`]): the seam for a
+    /// periodic job a `web` process must not start.
+    pub fn on_workers(mut self) -> Self {
+        self.placement = Placement::Workers;
+        self
     }
 
     /// One instance per served scope instead of one for the server.

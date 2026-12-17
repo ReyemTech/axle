@@ -118,3 +118,80 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/* The worker Deployment's selector labels: another name, so the main Service, PDB and
+metrics Service never select worker pods. */}}
+{{- define "axle.workerSelectorLabels" -}}
+{{ include "axle.workerBaseLabels" . }}
+app.kubernetes.io/component: worker
+{{- end }}
+
+{{/* The worker's name and instance labels, without a component: each object adds its own
+component exactly once. */}}
+{{- define "axle.workerBaseLabels" -}}
+app.kubernetes.io/name: {{ include "axle.name" . | trunc 56 | trimSuffix "-" }}-worker
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* The worker objects' labels without a component (see axle.workerBaseLabels). */}}
+{{- define "axle.workerCommonLabels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "axle.workerBaseLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "axle.workerLabels" -}}
+{{ include "axle.workerCommonLabels" . }}
+app.kubernetes.io/component: worker
+{{- end }}
+
+{{/* The worker Deployment's name: the fullname cut to 56 characters plus -worker. */}}
+{{- define "axle.workerName" -}}
+{{- printf "%s-worker" (include "axle.fullname" . | trunc 56 | trimSuffix "-") }}
+{{- end }}
+
+{{/* The worker metrics Service: the fullname cut to 48 characters plus -worker-metrics. */}}
+{{- define "axle.workerMetricsServiceName" -}}
+{{- printf "%s-worker-metrics" (include "axle.fullname" . | trunc 48 | trimSuffix "-") }}
+{{- end }}
+
+{{/* The web Deployment's smallest replica count: autoscaling.minReplicas while the
+autoscaler is on, else replicaCount. */}}
+{{- define "axle.webMinReplicas" -}}
+{{- if .Values.autoscaling.enabled }}{{ int .Values.autoscaling.minReplicas }}{{ else }}{{ int .Values.replicaCount }}{{ end -}}
+{{- end }}
+
+{{/* Fails the render on worker and autoscaling settings that cannot work. */}}
+{{- define "axle.validateWorker" -}}
+{{- if and .Values.worker.enabled (ne .Values.database.mode "postgres") -}}
+{{- fail "worker.enabled needs database.mode=postgres: SQLite is one file on one volume, which a separate worker pod cannot share" -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (not .Values.worker.enabled) -}}
+{{- fail "autoscaling.enabled needs worker.enabled: the autoscaler scales the web Deployment, whose pods then run no background work" -}}
+{{- end -}}
+{{- if .Values.autoscaling.enabled -}}
+{{- /* Read only here: resources or requests may be null when the autoscaler is off.
+The request must be positive. Rather than list zero spellings (0, +0, -0, 0.0, .0, 000m,
+0e3, 0n, 0u, 0Ki, ...), take the mantissa: trim, refuse a sign of minus, drop a plus, cut at
+the first letter (an exponent or a suffix), and require a digit from 1 to 9 in what is left.
+Anything else renders; the API server validates the quantity. A numeric zero is empty after
+`default`, so it is refused as missing. */ -}}
+{{- $requests := (.Values.resources | default dict).requests | default dict -}}
+{{- $cpu := trim (toString (get $requests "cpu" | default "")) -}}
+{{- $mantissa := regexReplaceAll "[A-Za-z].*$" (trimPrefix "+" $cpu) "" -}}
+{{- if or (hasPrefix "-" $cpu) (hasPrefix "-" $mantissa) (not (regexMatch "[1-9]" $mantissa)) -}}
+{{- fail "autoscaling.enabled needs a positive resources.requests.cpu (such as 250m or 1): the autoscaler scales on CPU use as a share of the request, so without one it never scales" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) -}}
+{{- fail "autoscaling.minReplicas must not exceed autoscaling.maxReplicas" -}}
+{{- end -}}
+{{- if .Values.worker.enabled -}}
+{{- range .Values.extraEnv -}}
+{{- if eq .name "AXL_ROLE" -}}
+{{- fail "extraEnv must not set AXL_ROLE with worker.enabled: the chart sets web and worker on the two Deployments" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

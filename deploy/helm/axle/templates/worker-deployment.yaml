@@ -1,0 +1,239 @@
+{{- if .Values.worker.enabled }}
+{{- include "axle.validateWorker" . }}
+{{- $probes := mergeOverwrite (deepCopy .Values.probes) (.Values.worker.probes | default dict) }}
+{{- $resources := .Values.worker.resources | default .Values.resources }}
+{{- $extraNames := list }}
+{{- range .Values.extraEnv }}{{- $extraNames = append $extraNames .name }}{{- end }}
+# The background work (AXL_ROLE=worker): the tickers, the autonomy publisher and the
+# delivery engine, behind the Postgres leader lease. It serves only /healthz, /readyz and
+# metrics, and no Service routes to it. The web Deployment's init container migrates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "axle.workerName" . }}
+  labels:
+    {{- include "axle.workerLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "axle.workerSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "axle.workerSelectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "axle.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: axle-worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--role", "worker", "--bind", "0.0.0.0:7420"]
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: probes
+              containerPort: 7420
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          env:
+            - name: AXL_ROLE
+              value: worker
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: {{ .Values.database.urlKey }}
+            {{- if .Values.database.migrateUrlKey }}
+            - name: AXL_MIGRATE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.migrateUrlKey | quote }}
+            {{- end }}
+            {{- with include "axle.publicUrl" . }}
+            {{- if not (has "AXL_PUBLIC_URL" $extraNames) }}
+            - name: AXL_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.github.webhookUrl | trim }}
+            {{- if not (has "AXL_GITHUB_WEBHOOK_URL" $extraNames) }}
+            - name: AXL_GITHUB_WEBHOOK_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.github.tokenSecret }}
+            {{- if .name }}
+            - name: AXL_GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.github.mergeTokenSecret }}
+            {{- if .name }}
+            - name: AXL_GITHUB_MERGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.secretKeySecret }}
+            {{- if .name }}
+            - name: AXL_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .name }}
+                  key: {{ .key }}
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.metrics.enabled (not (has "AXL_METRICS_BIND" $extraNames)) }}
+            - name: AXL_METRICS_BIND
+              value: {{ printf "0.0.0.0:%v" .Values.metrics.port | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 7420
+            periodSeconds: {{ $probes.startup.periodSeconds }}
+            failureThreshold: {{ $probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 7420
+            periodSeconds: {{ $probes.liveness.periodSeconds }}
+            failureThreshold: {{ $probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 7420
+            periodSeconds: {{ $probes.readiness.periodSeconds }}
+            failureThreshold: {{ $probes.readiness.failureThreshold }}
+          {{- with $resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if gt (int .Values.worker.replicaCount) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "axle.workerSelectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if gt (int .Values.worker.replicaCount) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "axle.workerName" . }}
+  labels:
+    {{- include "axle.workerLabels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "axle.workerSelectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if .Values.metrics.enabled }}
+---
+{{- /* The worker's metrics (its job loops and the leader gauge), ClusterIP only. */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "axle.workerMetricsServiceName" . }}
+  labels:
+    {{- include "axle.workerCommonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-metrics
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "axle.workerSelectorLabels" . | nindent 4 }}
+{{- end }}
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+{{- $sm := .Values.metrics.serviceMonitor }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "axle.workerName" . }}
+  namespace: {{ $sm.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "axle.workerLabels" . | nindent 4 }}
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "axle.workerBaseLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker-metrics
+  namespaceSelector:
+    {{- if $sm.namespaceSelector }}
+    {{- toYaml $sm.namespaceSelector | nindent 4 }}
+    {{- else }}
+    matchNames:
+      - {{ .Release.Namespace }}
+    {{- end }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: http
+      {{- with $sm.interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with $sm.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -99,7 +99,7 @@ pub struct LeaderLease {
 impl LeaderLease {
     pub(crate) fn new(config: &ServerConfig, store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
         let election = match (&config.role, &config.backend) {
-            (ServerRole::Api, _) => Election::Disabled,
+            (ServerRole::Web, _) => Election::Disabled,
             (_, Backend::Sqlite(_)) => Election::Local,
             (_, Backend::Postgres(urls)) => Election::Postgres(urls.url.clone()),
         };

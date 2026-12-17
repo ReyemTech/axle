@@ -534,6 +534,31 @@ answer 405: the server pushes nothing over MCP. Wakes and live updates travel on
 stdio, and the Claude Code socket wake is written by the bridge on the agent's machine.
 Each tool call is a POST answered with one short SSE stream that carries the result.
 
+## Process roles
+
+`axl serve` runs in one of three roles (`--role`, else `AXL_ROLE`, default `all`):
+
+| Role | Serves | Runs |
+|---|---|---|
+| `web` (alias `api`) | `/v1`, `/mcp`, `/ui`, the SSE streams, the probes | no background work: no tickers, no delivery engine, no `JobSpec::on_workers` job; it never campaigns for the leader lease |
+| `worker` | `/healthz`, `/readyz` and metrics only | the background work: the wake, handoff and autonomy tickers, the autonomy snapshot publisher, the stats reconciler, the credential refresh and the delivery engine, behind the leader lease on Postgres (on SQLite it always leads), plus every `on_workers` job |
+| `all` | everything `web` serves | everything `worker` runs |
+
+The two halves meet only through the database: a change made by a `web` process reaches a
+`worker` (and back) as rows plus an outbox event (see [Running more than one
+replica](#running-more-than-one-replica)), never through process memory. The UI reads the
+autonomy snapshot the leader publishes, so a `web` process never computes autonomy itself.
+
+`GET /readyz` answers plain `ok` for probes. Asked for JSON (`Accept: application/json`) it
+answers `{"status":"ok","role":"web","version":"…"}`, and where background work runs also
+`"leader": true|false`, whether this process holds the lease now. `axl status` asks for it
+and shows the role.
+
+On Kubernetes with Postgres, the chart's `worker.enabled` splits the roles into two
+Deployments ([kubernetes](deploy/kubernetes.md)): `<fullname>` runs `web` behind the
+Service and may autoscale; `<fullname>-worker` runs `worker`, with no Service port beyond
+its probes and metrics.
+
 ## Running more than one replica
 
 With Postgres, Axle runs as several replicas behind one Service. SQLite stays one replica:

@@ -4,6 +4,34 @@
 # PodDisruptionBudget (minAvailable 1) and spreads pods across nodes (ScheduleAnyway).
 replicaCount: 1
 
+# A separate worker Deployment (docs/architecture.md#process-roles). Postgres only: the
+# schema and the template refuse it with SQLite. Off: one Deployment whose pods run every
+# role (`axl serve`, role all), exactly as before. On: the main Deployment `<fullname>`
+# runs AXL_ROLE=web (the API, MCP, UI and event streams; replicaCount and autoscaling apply
+# to it, and only it runs the migrate init container), and `<fullname>-worker` runs
+# AXL_ROLE=worker (the background work behind the leader lease, one leader at a time). The
+# worker pods are not behind the Service: they serve only /healthz, /readyz and, with
+# metrics.enabled, /metrics (on their own <fullname>-worker-metrics Service).
+worker:
+  enabled: false
+  # Two or more keep a standby that takes the lease over within about 30 s; the chart then
+  # adds a PodDisruptionBudget for the workers.
+  replicaCount: 1
+  # Empty: the same as `resources`.
+  resources: {}
+  # Empty entries take the top-level `probes` values.
+  probes: {}
+
+# A HorizontalPodAutoscaler for the web Deployment only (CPU). Needs worker.enabled, so the
+# pods it adds and removes never run background work, and resources.requests.cpu, which the
+# target utilisation is a share of (the chart refuses it without one). While on, the
+# Deployment's replicas are left to it (replicaCount is not rendered).
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+
 image:
   repository: ghcr.io/reyemtech/axle
   # Defaults to the chart appVersion.

@@ -182,6 +182,26 @@ impl Api {
         Ok(res)
     }
 
+    /// `GET /readyz` asking for JSON: what the server says of itself when it is ready. An
+    /// older server answers plain `ok`, which reads as a `Readiness` with nothing known.
+    pub async fn readiness(&self) -> Result<Readiness, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .get(self.url("/readyz"))
+                    .header(reqwest::header::ACCEPT, "application/json"),
+            )
+            .await?;
+        if !res.status().is_success() {
+            return Err(ClientError::Http(format!(
+                "{} is not ready (HTTP {})",
+                self.base,
+                res.status().as_u16()
+            )));
+        }
+        Ok(serde_json::from_value(body_json(res).await).unwrap_or_default())
+    }
+
     pub async fn readyz(&self) -> Result<(), ClientError> {
         let res = self.send(self.client.get(self.url("/readyz"))).await?;
         if res.status().is_success() {
@@ -352,6 +372,20 @@ impl Api {
             .await?;
         ok_body(res).await.map(|_| ())
     }
+}
+
+/// The JSON `/readyz` body (`http::readiness_json`). Every field is optional: an older
+/// server sends none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Readiness {
+    /// `web`, `worker` or `all`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Whether the process holds the leader lease; absent on a `web` process.
+    #[serde(default)]
+    pub leader: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 async fn body_json(res: reqwest::Response) -> Value {

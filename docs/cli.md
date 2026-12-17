@@ -378,6 +378,7 @@ Axle status
 Connection
   Server     · https://axle.example.com
   Reachable  ✓ yes (/readyz)
+  Role       ✓ all (holds the leader lease: background work runs here)
   Token      ✓ valid (laptop)
   Version    ✓ 0.1.13 (server and axl match)
 
@@ -404,6 +405,10 @@ Summary: ✗ 1 problem. Run the fix above.
 It exits 1 when any row has a fix and 0 otherwise; warnings (`!`) do not fail it. It is the
 first thing to run when an agent cannot reach Axle. On a terminal it is coloured; see
 [Colors and NO_COLOR](#colors-and-no_color).
+
+The `role` line is the server process's role as its `/readyz` reports it (`web`, `worker`
+or `all`) and, where background work runs, whether that process holds the leader lease now (`not leading` says only that; another process may be taking over). A
+server older than this `axl` does not report it, and the line is left out.
 
 The `service` line is about the local `axl service` (a server on `127.0.0.1`). When the
 configured server is remote, the service is not used: status says `not used (the server is
@@ -1270,7 +1275,7 @@ An older target that cannot merge is refused before anything is sent; upgrade it
 ## Server and tokens
 
 ```sh
-axl serve [--bind ADDR] [--trusted-header NAME]
+axl serve [--bind ADDR] [--trusted-header NAME] [--role web|worker|all]
 axl token create --label NAME | list | revoke ID
 axl token scopes ID | grant ID SCOPE | ungrant ID SCOPE
 axl usage reprice [--since DATE] [--unpriced]
@@ -1278,7 +1283,10 @@ axl stats rebuild [--domain usage|task_flow|ci_episodes] [--since DATE]
 ```
 
 `axl serve` runs the server in the foreground and needs `DATABASE_URL`; the flags override
-`AXL_BIND` and `AXL_TRUSTED_HEADER` (see [configuration](configuration.md)). `axl token`
+`AXL_BIND`, `AXL_TRUSTED_HEADER` and `AXL_ROLE` (see [configuration](configuration.md)).
+`--role` picks which parts run: `web` (the API, MCP, the UI and the event streams; `api` is
+an alias), `worker` (the background work, with only the probes and metrics on `--bind`) or
+`all` (both, the default); see [Process roles](architecture.md#process-roles). `axl token`
 also needs `DATABASE_URL`. It is the manual and admin path: `create` prints a token once
 (redirect it into `~/.axl/token` with mode 0600), `list` shows id, label, creation, last use
 and revocation (tab-separated when piped, a table on a terminal), and `revoke` cuts one off by id. For normal onboarding use `axl install` or

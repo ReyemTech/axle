@@ -15,7 +15,7 @@ helm lint "$CHART" -f "$CHART/ci/postgres-ha-values.yaml"
 # kind of every document, and one document selected by kind
 render() { helm template t "$CHART" "$@"; }
 doc() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\")"; }
-count() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\") | .kind" | grep -c . || true; }
+count() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\") | .kind" | grep -c "^$kind\$" || true; }
 
 probes() {
   local f="$1"; shift
@@ -498,5 +498,118 @@ out="$(render -f "$CHART/ci/sqlite-values.yaml" --set replicaCount=3 --skip-sche
 has "$out" "replicaCount > 1 needs database.mode=postgres" || fail "sqlite replicas message: $out"
 if helm template t "$CHART" --set database.mode=mysql >/dev/null 2>&1; then fail "database.mode=mysql was accepted"; fi
 if helm template t "$CHART" --set database.mode=postgres >/dev/null 2>&1; then fail "postgres without existingSecret was accepted"; fi
+
+# worker.enabled (Postgres only): a web Deployment (AXL_ROLE=web, behind the Service, with the
+# migrate init container) and a worker Deployment (AXL_ROLE=worker, no Service, its own
+# replicas, resources, probes and PDB); off, the chart renders exactly what it did before.
+P="$CHART/ci/postgres-values.yaml"
+expect "$(render -f "$P" --set worker.enabled=false)" "$(render -f "$P")" "worker.enabled=false renders the same"
+S=(-f "$CHART/ci/sqlite-values.yaml" --set ui.auth.secret.value=fixed-secret-0123456789)
+expect "$(render "${S[@]}" --set autoscaling.enabled=false --set worker.enabled=false)" "$(render "${S[@]}")" \
+  "sqlite renders the same with the worker and autoscaling off"
+expect "$(count Deployment -f "$P")" 1 "one Deployment without the worker"
+expect "$(doc Deployment -f "$P" | yq '.spec.template.spec.containers[0].env[] | select(.name == "AXL_ROLE")')" "" \
+  "no AXL_ROLE without the worker"
+W=(-f "$P" --set worker.enabled=true --set replicaCount=2 --set worker.replicaCount=2 \
+  --set worker.resources.limits.memory=128Mi --set resources.limits.memory=512Mi \
+  --set worker.probes.readiness.periodSeconds=9 --set metrics.enabled=true)
+dep() { render "${W[@]}" "${@:2}" | yq "select(.kind == \"Deployment\" and .metadata.name == \"$1\")"; }
+expect "$(count Deployment "${W[@]}")" 2 "two Deployments with the worker"
+web="$(dep t-axle)"; wrk="$(dep t-axle-worker)"
+envof() { echo "$1" | yq ".spec.template.spec.containers[0].env[] | select(.name == \"$2\") | .value"; }
+expect "$(envof "$web" AXL_ROLE)" web "web role"
+expect "$(envof "$wrk" AXL_ROLE)" worker "worker role"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].args | join(" ")')" "serve --role worker --bind 0.0.0.0:7420" "worker args"
+expect "$(echo "$web" | yq '.spec.replicas')" 2 "web replicas"
+expect "$(echo "$wrk" | yq '.spec.replicas')" 2 "worker replicas"
+expect "$(echo "$web" | yq '.spec.template.spec.initContainers | length')" 1 "web runs the migrate init container"
+expect "$(echo "$wrk" | yq '.spec.template.spec.initContainers')" null "worker has no init container"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].resources.limits.memory')" 128Mi "worker resources"
+expect "$(echo "$web" | yq '.spec.template.spec.containers[0].resources.limits.memory')" 512Mi "web resources"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].readinessProbe.periodSeconds')" 9 "worker readiness override"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].livenessProbe.periodSeconds')" 10 "worker liveness default"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path')" /readyz "worker readiness path"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].ports[].name' | tr '\n' ' ')" "probes metrics " "worker ports"
+# selects SELECTOR LABELS: whether a selector (JSON) matches pod labels (JSON) exactly.
+selects() { yq -n "($2) as \$l | ($1) | to_entries | map(.value == \$l[.key]) | all"; }
+# Only the worker metrics Service selects worker pods; every other Service selects web pods.
+wl="$(echo "$wrk" | yq -o=json -I=0 '.spec.template.metadata.labels')"
+webl="$(echo "$web" | yq -o=json -I=0 '.spec.template.metadata.labels')"
+for svc in $(render "${W[@]}" | yq -N 'select(.kind == "Service") | .metadata.name'); do
+  sel="$(render "${W[@]}" | yq -N -o=json -I=0 "select(.kind == \"Service\" and .metadata.name == \"$svc\") | .spec.selector")"
+  if [ "$svc" = t-axle-worker-metrics ]; then
+    expect "$(selects "$sel" "$wl")" true "$svc selects worker pods"
+    expect "$(selects "$sel" "$webl")" false "$svc does not select web pods"
+  else
+    expect "$(selects "$sel" "$wl")" false "$svc does not select worker pods"
+    expect "$(selects "$sel" "$webl")" true "$svc selects web pods"
+  fi
+done
+expect "$(selects "$(echo "$web" | yq -o=json -I=0 '.spec.selector.matchLabels')" "$wl")" false \
+  "the web selector does not match worker pods"
+pdbs="$(render "${W[@]}" | yq -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' | tr '\n' ' ')"
+expect "$pdbs" "t-axle t-axle-worker " "a PDB per Deployment with 2 replicas each"
+expect "$(render "${W[@]}" --set worker.replicaCount=1 | yq -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' | tr '\n' ' ')" \
+  "t-axle " "no worker PDB with one worker"
+expect "$(count ServiceMonitor "${W[@]}" --set metrics.serviceMonitor.enabled=true)" 2 "a ServiceMonitor per Deployment"
+# autoscaling: an HPA on the web Deployment only, which then renders no replicas
+expect "$(count HorizontalPodAutoscaler "${W[@]}")" 0 "no HPA by default"
+HPA=(--set autoscaling.enabled=true --set resources.requests.cpu=250m)
+hpa="$(doc HorizontalPodAutoscaler "${W[@]}" "${HPA[@]}" --set autoscaling.minReplicas=3)"
+expect "$(echo "$hpa" | yq '.spec.scaleTargetRef.name')" t-axle "HPA targets the web Deployment"
+expect "$(echo "$hpa" | yq '.spec.minReplicas')" 3 "HPA minReplicas"
+expect "$(dep t-axle "${HPA[@]}" | yq '.spec | has("replicas")')" false "web replicas left to the HPA"
+expect "$(dep t-axle-worker "${HPA[@]}" | yq '.spec.replicas')" 2 "worker replicas kept"
+expect "$(dep t-axle "${HPA[@]}" | yq '.spec.template.spec.containers[0].resources.requests.cpu')" 250m "web CPU request"
+# The CPU autoscaler needs a CPU request to scale on (schema and template).
+if render "${W[@]}" --set autoscaling.enabled=true >/dev/null 2>&1; then fail "autoscaling without a CPU request rendered"; fi
+out="$(render "${W[@]}" --set autoscaling.enabled=true --skip-schema-validation 2>&1)" \
+  && fail "autoscaling without a CPU request rendered without the schema"
+has "$out" "autoscaling.enabled needs a positive resources.requests.cpu" || fail "CPU request message: $out"
+# A zero or negative request, in any spelling, is refused by the template (the schema leaves
+# quantities to Kubernetes); every positive quantity renders.
+for bad in -0 -0m 0n 0u 0Ki +0 0e3 .0 000m 0 0m 0.0 -1 " 0 " "-1m" "+-1"; do
+  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$bad" 2>&1)" \
+    && fail "autoscaling with cpu=\"$bad\" rendered"
+  has "$out" "needs a positive resources.requests.cpu" || fail "CPU message ($bad): $out"
+done
+for bad in 0 0.0 -1 -0.5; do
+  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$bad" >/dev/null 2>&1; then
+    fail "autoscaling with cpu=$bad (a number) rendered"
+  fi
+done
+for good in 1 0.5 250m 1.5 100 1e3 100n 1Ki; do
+  render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$good" >/dev/null \
+    || fail "autoscaling with cpu=$good refused"
+done
+for good in 1 0.5 250m 5e-1 +1 1e3 100n 1Ki 500m 0.001 2.5Gi; do
+  render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$good" >/dev/null \
+    || fail "autoscaling with cpu=\"$good\" refused"
+done
+# With the autoscaler off, nothing reads the request: null requests render.
+render -f "$P" --set resources.requests=null >/dev/null || fail "resources.requests=null refused with autoscaling off"
+render -f "$P" --set worker.enabled=true --set resources.requests=null >/dev/null \
+  || fail "resources.requests=null refused with the worker and autoscaling off"
+# refused: the worker with SQLite (schema and template), autoscaling without the worker,
+# AXL_ROLE in extraEnv with the worker
+if render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true >/dev/null 2>&1; then fail "sqlite with a worker rendered"; fi
+out="$(render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true --skip-schema-validation 2>&1)" \
+  && fail "sqlite with a worker rendered without the schema"
+has "$out" "worker.enabled needs database.mode=postgres" || fail "sqlite worker message: $out"
+if render -f "$P" "${HPA[@]}" >/dev/null 2>&1; then fail "autoscaling without the worker rendered"; fi
+out="$(render -f "$P" "${HPA[@]}" --skip-schema-validation 2>&1)" \
+  && fail "autoscaling without the worker rendered without the schema"
+has "$out" "autoscaling.enabled needs worker.enabled" || fail "autoscaling message: $out"
+out="$(render -f "$P" --set worker.enabled=true --set 'extraEnv[0].name=AXL_ROLE' --set 'extraEnv[0].value=all' 2>&1)" \
+  && fail "AXL_ROLE in extraEnv rendered with the worker"
+has "$out" "extraEnv must not set AXL_ROLE" || fail "extraEnv role message: $out"
+
+# No rendered mapping sets a key twice (yq and Kubernetes would keep the last silently).
+for args in "-f $CHART/ci/sqlite-values.yaml" "-f $CHART/ci/postgres-values.yaml" "-f $CHART/ci/metrics-values.yaml" \
+  "-f $CHART/ci/postgres-ha-values.yaml" \
+  "-f $P --set worker.enabled=true --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true --set worker.replicaCount=2 --set autoscaling.enabled=true --set resources.requests.cpu=1"; do
+  # shellcheck disable=SC2086
+  render $args | python3 tests/helm/dupkeys.py || fail "duplicate keys rendering $args"
+done
 
 echo "helm: ok"

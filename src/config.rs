@@ -19,7 +19,7 @@ pub enum ConfigError {
     BadNumber(&'static str, String),
     #[error("invalid AXL_BIND address: {0}")]
     BadBind(String),
-    #[error("AXL_ROLE must be api, worker or all, got {0:?}")]
+    #[error("--role and AXL_ROLE must be web, worker or all (api is an alias of web), got {0:?}")]
     BadRole(String),
     #[error("invalid AXL_METRICS_BIND address: {0}")]
     BadMetricsBind(String),
@@ -213,6 +213,8 @@ fn allowed_hosts(bind: SocketAddr, extra: Option<&str>) -> Vec<String> {
 pub struct Overrides {
     pub bind: Option<SocketAddr>,
     pub trusted_header: Option<String>,
+    /// `axl serve --role`: takes precedence over `AXL_ROLE`.
+    pub role: Option<String>,
 }
 
 /// Shortest accepted `AXL_ADMIN_SECRET`, in characters (ignoring surrounding whitespace).
@@ -313,22 +315,53 @@ impl Backend {
     }
 }
 
-/// Which parts of `axl serve` run in this process.
+/// Which parts of `axl serve` run in this process (`--role`, else `AXL_ROLE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerRole {
-    Api,
+    /// Serves `/v1`, `/mcp`, `/ui` and the event streams; runs no background work.
+    /// `api` is accepted as an alias (its name before 0.3).
+    Web,
+    /// Runs the background work (behind the leader lease on PostgreSQL) and serves only
+    /// the probes and metrics.
     Worker,
+    /// Both.
     All,
 }
 
 impl ServerRole {
-    fn parse(raw: String) -> Result<Self, ConfigError> {
+    /// Parses `web` (or its alias `api`), `worker` or `all`, ignoring surrounding space.
+    pub fn parse(raw: String) -> Result<Self, ConfigError> {
         match raw.trim() {
-            "api" => Ok(Self::Api),
+            "web" | "api" => Ok(Self::Web),
             "worker" => Ok(Self::Worker),
             "all" => Ok(Self::All),
             _ => Err(ConfigError::BadRole(raw)),
         }
+    }
+
+    /// The canonical name: `web`, `worker` or `all`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Worker => "worker",
+            Self::All => "all",
+        }
+    }
+
+    /// Whether this process serves the API, the UI and the event streams.
+    pub fn serves_web(self) -> bool {
+        self != Self::Worker
+    }
+
+    /// Whether this process runs background work (jobs, tickers, the delivery engine).
+    pub fn runs_background(self) -> bool {
+        self != Self::Web
+    }
+}
+
+impl std::fmt::Display for ServerRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -552,7 +585,10 @@ impl ServerConfig {
         overrides: Overrides,
     ) -> Result<Self, ConfigError> {
         let url = required(&get, "DATABASE_URL")?;
-        let role = get("AXL_ROLE")
+        let role = overrides
+            .role
+            .clone()
+            .or_else(|| get("AXL_ROLE"))
             .map(ServerRole::parse)
             .transpose()?
             .unwrap_or(ServerRole::All);
@@ -1381,6 +1417,7 @@ mod tests {
             Overrides {
                 bind: Some("0.0.0.0:7420".parse().unwrap()),
                 trusted_header: None,
+                role: None,
             },
         )
         .unwrap_err();
@@ -1391,11 +1428,47 @@ mod tests {
             Overrides {
                 bind: Some("0.0.0.0:7420".parse().unwrap()),
                 trusted_header: Some("X-User".into()),
+                role: None,
             },
         )
         .unwrap();
         assert_eq!(c.ui_auth.trusted_header(), Some("X-User"));
         assert_eq!(c.bind.to_string(), "0.0.0.0:7420");
+    }
+
+    #[test]
+    fn role_flag_wins_over_env_and_api_is_an_alias_of_web() {
+        let role = |env: Option<&str>, flag: Option<&str>| {
+            let mut vars = vec![("DATABASE_URL", "sqlite://./axl.db")];
+            if let Some(env) = env {
+                vars.push(("AXL_ROLE", env));
+            }
+            ServerConfig::from_lookup_with(
+                lookup(&vars),
+                Overrides {
+                    role: flag.map(String::from),
+                    ..Overrides::default()
+                },
+            )
+            .map(|c| c.role)
+        };
+        assert_eq!(role(None, None).unwrap(), ServerRole::All);
+        assert_eq!(role(Some("api"), None).unwrap(), ServerRole::Web);
+        assert_eq!(role(Some(" web "), None).unwrap(), ServerRole::Web);
+        assert_eq!(role(Some("worker"), None).unwrap(), ServerRole::Worker);
+        assert_eq!(role(Some("worker"), Some("web")).unwrap(), ServerRole::Web);
+        assert_eq!(role(Some("web"), Some("all")).unwrap(), ServerRole::All);
+        assert_eq!(role(None, Some("api")).unwrap(), ServerRole::Web);
+        // A bad flag is refused even when the variable is fine, and the error names both.
+        let e = role(Some("web"), Some("api-only")).unwrap_err();
+        assert!(matches!(e, ConfigError::BadRole(_)), "{e}");
+        let text = e.to_string();
+        for word in ["--role", "AXL_ROLE", "web", "worker", "all", "api"] {
+            assert!(text.contains(word), "{text}");
+        }
+        assert_eq!(ServerRole::Web.to_string(), "web");
+        assert!(ServerRole::All.serves_web() && ServerRole::All.runs_background());
+        assert!(!ServerRole::Web.runs_background() && !ServerRole::Worker.serves_web());
     }
 
     #[test]
