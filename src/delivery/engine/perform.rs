@@ -617,7 +617,7 @@ impl ServicePerformer {
                     *lower,
                     base,
                     *order_task,
-                    fallback.map(|to| (*order_task, to)),
+                    *fallback,
                 )
                 .await?
             }
@@ -627,8 +627,7 @@ impl ServicePerformer {
                 order_task,
                 fallback,
             } => {
-                let to = fallback.map(|c| (*order_task, c));
-                d.engine_stack_order_retarget(None, task, pr, *lower, base, *order_task, to)
+                d.engine_stack_order_retarget(None, task, pr, *lower, base, *order_task, *fallback)
                     .await?
             }
             ActionKind::NoteStackOrderLocked {

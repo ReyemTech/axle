@@ -531,7 +531,7 @@ impl DeliveryService {
         lower: i64,
         base: &str,
         order_task: Uuid,
-        fallback: Option<(Uuid, Coordinator)>,
+        fallback: Option<Coordinator>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
         if let Some(client) = client {
@@ -558,9 +558,7 @@ impl DeliveryService {
                 );
                 self.stack_note(task, subject.clone(), body.clone(), true)
                     .await?;
-                if let Some((fallback_task, to)) = fallback
-                    && fallback_task == order_task
-                {
+                if let Some(to) = fallback {
                     let sent = self
                         .order_fallback(
                             task,

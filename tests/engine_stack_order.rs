@@ -179,7 +179,7 @@ impl Fx {
         let t = self
             .tasks
             .create(
-                Caller::Agent(&creator.agent),
+                Caller::Agent(creator),
                 NewTask {
                     project_id: self.project.id,
                     title: format!("t{n}"),
@@ -190,7 +190,7 @@ impl Fx {
             .unwrap();
         self.delivery
             .link_pr(
-                Caller::Agent(&creator.agent),
+                Caller::Agent(creator),
                 t.id,
                 &format!("https://github.com/acme/web/pull/{n}"),
             )
