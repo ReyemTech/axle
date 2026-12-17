@@ -978,7 +978,9 @@ pub async fn pushers_of(
 /// wake or note about `parent` ends with. Empty when there is none or the read fails (a hint
 /// only).
 pub async fn owner_lines(store: &dyn Store, parent: &Task, now: OffsetDateTime) -> String {
-    match pushers_of(store, parent, now).await {
+    // Boxed: inline, its reads grow every wake and note future by enough to overflow the
+    // leader loop's stack in a debug build (#494).
+    match Box::pin(pushers_of(store, parent, now)).await {
         Ok(p) => p.iter().map(|p| format!("\n{}", p.owner_line())).collect(),
         Err(e) => {
             eprintln!("axl: cannot read the follow-ups of task {}: {e}", parent.id);
