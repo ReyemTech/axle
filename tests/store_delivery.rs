@@ -4580,3 +4580,22 @@ store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
         assert_eq!(fx.get(id).await.status, TaskStatus::Done);
     }
 });
+
+// With In PR as the only stage, a late link has already reached the last stage: nothing
+// is left to deliver, so the task stays done.
+store_matrix!(resume_late_links_needs_a_stage_after_in_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    let task = old_late_link(&fx, "in PR only", 7).await;
+    fx.stages(&[DeliveryStage::InPr]).await;
+    observed(&*store, 7, "open", T2).await;
+    assert!(
+        store
+            .resume_late_links("github.com", T2, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
+});

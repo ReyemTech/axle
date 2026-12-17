@@ -236,11 +236,13 @@ async fn record_link(
 }
 
 /// The `done` tasks `resume_late_links` moves, with the URL of each one's newest open late
-/// link: one a snapshot taken since `since` still shows open. Binds: scope, since, host.
+/// link: one a snapshot taken since `since` still shows open, in a project with a stage
+/// after In PR (with In PR alone, the link already reached the last stage). Binds: scope,
+/// since, host.
 const LATE_DONE_SQL: &str = "SELECT t.id, p.url FROM tasks t
        JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
        JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
-      WHERE t.scope_id = ?1 AND t.status = 'done' AND d.stages <> '[]'
+      WHERE t.scope_id = ?1 AND t.status = 'done' AND d.stages NOT IN ('[]', '[\"in_pr\"]')
         AND p.number IS NOT NULL AND p.state = 'open' AND p.linked_at > t.done_at
         AND EXISTS (SELECT 1 FROM pr_snapshots snap
              WHERE snap.scope_id = ?1 AND snap.forge = 'github' AND snap.host = ?3
@@ -257,7 +259,8 @@ static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
                 version = version + 1, updated_at = ?2
           WHERE scope_id = ?1 AND id = ?3 AND status = 'done'
             AND EXISTS (SELECT 1 FROM project_delivery d
-                 WHERE d.scope_id = ?1 AND d.project_id = tasks.project_id AND d.stages <> '[]')
+                 WHERE d.scope_id = ?1 AND d.project_id = tasks.project_id
+                   AND d.stages NOT IN ('[]', '[\"in_pr\"]'))
             AND EXISTS (SELECT 1 FROM task_prs p
                  WHERE p.scope_id = ?1 AND p.task_id = tasks.id AND p.number IS NOT NULL
                    AND p.state = 'open' AND p.linked_at > tasks.done_at
