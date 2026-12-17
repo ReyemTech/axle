@@ -5,13 +5,15 @@ use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
+    Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
+    TaskId,
     TaskStatus, TokenId,
 };
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, RankWrite, ReviseTaskEstimateRequest, StoreError, StoreResult,
+    PriorityRequest, ProjectsAdded, RankWrite, CapabilityProfile, RequirementsOutcome, RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult,
+    TaskRequirements, incapable_requirements, requirements_payload,
     SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
     TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
     like_pattern, parent_above_rows, parent_sweep_source, priority_note, priority_payload,
@@ -277,9 +279,10 @@ macro_rules! eligible {
 /// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
 /// claims the claimant is eligible for and no unsatisfied blocker gates, on `tasks` already
 /// filtered on the scope `?1`. Binds, in order: scope, project, now, then `eligible!`'s
-/// harness, host, home project, home project. `claimable_tasks` lists the same set.
+/// harness, host, home project, home project, and the claimant agent at the position the
+/// caller passes (`requirements_clear!`). `claimable_tasks` lists the same set.
 macro_rules! claimable {
-    () => {
+    ($agent:literal) => {
         concat!(
             "project_id = ?2
              AND (status = 'open'
@@ -287,9 +290,54 @@ macro_rules! claimable {
              AND ",
             eligible!(),
             " AND ",
-            blockers_clear!()
+            blockers_clear!(),
+            " AND ",
+            requirements_clear!($agent)
         )
     };
+}
+
+/// `store::incapable_requirements` is empty, as SQL over the `tasks` row in scope: the
+/// claimant agent (bound at `$agent`) declares none of the task's explicit requirements
+/// `incapable`. Unknown or undeclared capabilities pass. The claim itself decides with the
+/// Rust rule (`requirements_met`); this keeps `claim_next_task` and `claimable_tasks` to
+/// the same set.
+macro_rules! requirements_clear {
+    ($agent:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM agents ca, json_each(ca.capabilities_json) cp,
+                                   json_each(tasks.requirements_json) cr
+                          WHERE ca.scope_id = ?1 AND ca.id = ",
+            $agent,
+            " AND cp.key = cr.value
+                            AND json_extract(cp.value, '$.state') = 'incapable')"
+        )
+    };
+}
+
+/// The task requirement hard gate, read in the claim's transaction: the claimant declares
+/// none of `requirements` incapable (`store::incapable_requirements`). Unknown passes.
+async fn requirements_met(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    agent: AgentId,
+    requirements: &TaskRequirements,
+) -> StoreResult<bool> {
+    if requirements.is_empty() {
+        return Ok(true);
+    }
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT capabilities_json FROM agents WHERE scope_id = ?1 AND id = ?2",
+    )
+    .bind(in_scope)
+    .bind(agent.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let profile = stored
+        .as_deref()
+        .map(CapabilityProfile::from_stored)
+        .unwrap_or_default();
+    Ok(incapable_requirements(requirements, &profile).is_empty())
 }
 
 /// The guarded claim on an already-open write transaction.
@@ -332,7 +380,9 @@ async fn claim_locked(
     .iter()
     .map(|p| uuid_of(p))
     .collect::<StoreResult<_>>()?;
-    if !eligible(&previous, &extra, c) {
+    if !eligible(&previous, &extra, c)
+        || !requirements_met(conn, in_scope, c.agent, &previous.requirements).await?
+    {
         return Ok(ClaimAttempt {
             previous: Some(previous),
             eligible: false,
@@ -1253,7 +1303,7 @@ impl SqliteStore {
         // abandoned (expired) claims. `claim_locked` then applies the full guard.
         let picked: Option<String> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE scope_id = ?1 AND ",
-            claimable!(),
+            claimable!("?8"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id LIMIT 1"
@@ -1265,6 +1315,7 @@ impl SqliteStore {
         .bind(&c.host)
         .bind(&home)
         .bind(&home)
+        .bind(c.agent.to_string())
         .fetch_optional(&mut *tx)
         .await?;
         let claimed = match picked {
@@ -1344,7 +1395,7 @@ impl SqliteStore {
             "SELECT ",
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE scope_id = ?1 AND ",
-            claimable!(),
+            claimable!("?9"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id LIMIT ?8"
@@ -1357,6 +1408,7 @@ impl SqliteStore {
         .bind(&home)
         .bind(&home)
         .bind(i64::from(limit))
+        .bind(claimant.agent.to_string())
         .fetch_all(&mut *conn)
         .await?;
         let total = match rows.first() {
@@ -1491,6 +1543,69 @@ impl SqliteStore {
         };
         tx.commit().await?;
         Ok(Some(SubtreeDone { transitions, root }))
+    }
+
+    pub(super) async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT requirements_json FROM tasks WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(previous) = previous else {
+            return Ok(RequirementsOutcome::NotFound);
+        };
+        let previous: TaskRequirements = serde_json::from_str(&previous)
+            .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?;
+        if previous == req.requirements {
+            return Ok(RequirementsOutcome::Unchanged(
+                task_in(&mut tx, in_scope, req.task).await?,
+            ));
+        }
+        let (agent, session) = req.editor.map_or((None, None), |(a, s)| {
+            (Some(a.to_string()), Some(s.to_string()))
+        });
+        let updated = sqlx::query(concat!(
+            "UPDATE tasks
+                SET requirements_json = ?2, version = version + 1, updated_at = ?3
+              WHERE scope_id = ?1 AND id = ?4
+                AND status NOT IN ('done', 'cancelled')
+                AND (?5 IS NULL
+                     OR created_by_agent_id = ?5
+                     OR (owner_session_id = ?6
+                         AND status IN ('planning', 'claimed', 'blocked', 'review')))
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(in_scope)
+        .bind(
+            serde_json::to_string(&req.requirements)
+                .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?,
+        )
+        .bind(ts::enc(req.event.at))
+        .bind(req.task.to_string())
+        .bind(agent)
+        .bind(session)
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        let Some(task) = updated else {
+            return Ok(RequirementsOutcome::Refused);
+        };
+        let mut event = req.event.clone();
+        event.kind = TaskEventKind::RequirementsChanged;
+        event.payload = Some(requirements_payload(&previous, &req.requirements));
+        insert_event(&mut tx, in_scope, &event, req.token).await?;
+        tx.commit().await?;
+        Ok(RequirementsOutcome::Changed(task))
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {

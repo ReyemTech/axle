@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{SessionPrune, StoreError, StoreResult};
+use crate::store::{CapabilityProfile, SessionPrune, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::{agent_from, live_project, session_from, ts};
@@ -102,6 +102,42 @@ impl SqliteStore {
         .as_ref()
         .map(|row| agent_from(row, ""))
         .transpose()
+    }
+
+    pub(super) async fn agent_capabilities(
+        &self,
+        id: AgentId,
+    ) -> StoreResult<Option<CapabilityProfile>> {
+        let in_scope = self.db.scope();
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT capabilities_json FROM agents WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        Ok(stored.as_deref().map(CapabilityProfile::from_stored))
+    }
+
+    pub(super) async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let updated = sqlx::query(
+            "UPDATE agents SET capabilities_json = ?3 WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(id.to_string())
+        .bind(profile.to_stored())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {

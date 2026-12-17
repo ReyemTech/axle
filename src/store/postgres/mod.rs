@@ -17,7 +17,7 @@ use super::{
     Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
     PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
     PushWrite, RankWrite, Recipient, RelateRequest, Related, RepriceRow, RequestAdmission,
-    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
+    RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, CapabilityProfile, RequirementsOutcome, RequirementsRequest,
     SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
     TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
     UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
@@ -997,6 +997,18 @@ impl Store for PostgresStore {
         PostgresStore::get_agent(self, id).await
     }
 
+    async fn agent_capabilities(&self, id: AgentId) -> StoreResult<Option<CapabilityProfile>> {
+        PostgresStore::agent_capabilities(self, id).await
+    }
+
+    async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_agent_capabilities(self, id, profile).await
+    }
+
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
         PostgresStore::list_agents(self, limit).await
     }
@@ -1642,6 +1654,13 @@ impl Store for PostgresStore {
         req: &ReviseTaskEstimateRequest,
     ) -> StoreResult<Option<Task>> {
         PostgresStore::revise_task_estimate(self, req).await
+    }
+
+    async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome> {
+        PostgresStore::set_task_requirements(self, req).await
     }
 
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {

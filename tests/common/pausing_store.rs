@@ -561,6 +561,20 @@ impl Store for PausingStore {
         self.inner.get_agent(id).await
     }
 
+    async fn agent_capabilities(&self, id: AgentId) -> StoreResult<Option<CapabilityProfile>> {
+        self.before("agent_capabilities").await;
+        self.inner.agent_capabilities(id).await
+    }
+
+    async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool> {
+        self.before("set_agent_capabilities").await;
+        self.inner.set_agent_capabilities(id, profile).await
+    }
+
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
         self.before("list_agents").await;
         self.inner.list_agents(limit).await
@@ -1279,6 +1293,14 @@ impl Store for PausingStore {
     ) -> StoreResult<Option<Task>> {
         self.before("revise_task_estimate").await;
         self.inner.revise_task_estimate(req).await
+    }
+
+    async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome> {
+        self.before("set_task_requirements").await;
+        self.inner.set_task_requirements(req).await
     }
 
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool> {

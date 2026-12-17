@@ -848,6 +848,23 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn agent_capabilities(&self, id: AgentId) -> StoreResult<Option<CapabilityProfile>> {
+        self.timed("agent_capabilities", self.inner.agent_capabilities(id))
+            .await
+    }
+
+    async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_agent_capabilities",
+            self.inner.set_agent_capabilities(id, profile),
+        )
+        .await
+    }
+
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
         let ticket = self.cache.as_ref().map(|c| c.identity_ticket());
         let rows = self
@@ -1700,6 +1717,14 @@ impl Store for MeteredStore {
         req: &ReviseTaskEstimateRequest,
     ) -> StoreResult<Option<Task>> {
         self.timed("revise_task_estimate", self.inner.revise_task_estimate(req))
+            .await
+    }
+
+    async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome> {
+        self.timed("set_task_requirements", self.inner.set_task_requirements(req))
             .await
     }
 
