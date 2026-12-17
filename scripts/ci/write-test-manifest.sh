@@ -8,7 +8,10 @@ pg=$3
 filter=$4
 [[ $pg == true || $pg == false ]] || exit 2
 root=${AFFECTED_TESTS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
-binaries=(lib axl)
+# Library PG tests are feature-gated too, so a SQLite-only run cannot attest the lib
+# binary as complete queue coverage.
+binaries=(axl)
+[[ $pg == true ]] && binaries+=(lib)
 if [[ $filter == all\(\) ]]; then
   for f in "$root"/tests/*.rs "$root"/tests/*/main.rs; do
     [[ -e $f ]] || continue
@@ -31,7 +34,7 @@ else
     [[ $pg == true ]] || {
       sources=("$root/tests/$name.rs")
       [[ -d $root/tests/$name ]] && sources=("$root/tests/$name"/*.rs)
-      if grep -Eq '(store|backend|pg_scope)_matrix(_raw)?!|pg_storage_matrix!|::postgres|postgres::' "${sources[@]}" 2>/dev/null; then
+      if grep -Eq '(store|backend|pg_scope)_matrix(_raw)?!|pg_storage_matrix!|::postgres|postgres::|feature[[:space:]]*=[[:space:]]*"pg-tests"' "${sources[@]}" 2>/dev/null; then
         continue
       fi
     }

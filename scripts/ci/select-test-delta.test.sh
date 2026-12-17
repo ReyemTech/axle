@@ -46,11 +46,12 @@ check 'incompatible schema falls back' mode=full 1 true success "$tmp/version.js
 check 'manifest tree mismatch falls back' mode=full 1 true success "$tmp/tree.json"
 check 'unknown binary falls back' mode=full 1 true success "$tmp/unknown.json"
 
-# PR manifests attest only binary-complete coverage. Without PG, matrix binaries are omitted;
-# slow queue cases are omitted unless the PR used an unfiltered full run.
+# PR manifests attest only binary-complete coverage. Without PG, library and matrix binaries
+# are omitted; feature-gated integration binaries are omitted too. Slow queue cases are omitted
+# unless the PR used an unfiltered full run.
 writer="$(dirname "$script")/write-test-manifest.sh"
 "$writer" tree 'store_tasks store_scope leader_lease idle_polls pg_round_trips' false 'filter' > "$tmp/pr-nopg.json"
-if jq -e '.binaries == ["axl","lib"]' "$tmp/pr-nopg.json" >/dev/null; then
+if jq -e '.binaries == ["axl"]' "$tmp/pr-nopg.json" >/dev/null; then
   echo 'ok   PR manifest excludes PG and slow binaries'
 else
   echo "FAIL PR manifest PG/slow coverage: $(cat "$tmp/pr-nopg.json")" >&2
@@ -76,10 +77,19 @@ mkdir -p "$tmp/project/tests"
 printf 'store_matrix_raw!(fixture_case);\n' > "$tmp/project/tests/raw_fixture.rs"
 printf 'pg_storage_matrix!(fixture_case);\n' > "$tmp/project/tests/storage_fixture.rs"
 AFFECTED_TESTS_ROOT="$tmp/project" "$writer" tree 'raw_fixture storage_fixture' false filter > "$tmp/macro-fixtures.json"
-if jq -e '.binaries == ["axl","lib"]' "$tmp/macro-fixtures.json" >/dev/null; then
+if jq -e '.binaries == ["axl"]' "$tmp/macro-fixtures.json" >/dev/null; then
   echo 'ok   raw/storage matrix macros require PG coverage'
 else
   echo "FAIL matrix macro coverage: $(cat "$tmp/macro-fixtures.json")" >&2
+  exit 1
+fi
+
+printf '#[cfg(feature = "pg-tests")]\n#[test]\nfn postgres_fixture() {}\n' > "$tmp/project/tests/events.rs"
+AFFECTED_TESTS_ROOT="$tmp/project" "$writer" tree events false filter > "$tmp/feature-fixture.json"
+if jq -e '.binaries == ["axl"]' "$tmp/feature-fixture.json" >/dev/null; then
+  echo 'ok   feature-gated integration binary requires PG coverage'
+else
+  echo "FAIL feature-gated coverage: $(cat "$tmp/feature-fixture.json")" >&2
   exit 1
 fi
 

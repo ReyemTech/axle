@@ -177,7 +177,7 @@ jobs:
   # Docker-only changes build just axl for smoke.
   build-tests:
     needs: changes
-    if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' && needs.changes.outputs.shards != '[]' }}
+    if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' && (github.event_name != 'merge_group' || needs.changes.outputs.delta_empty != 'true') }}
     runs-on: ubuntu-24.04
     env:
       # Every shard downloads the archive, so its size is the shards' start-up time. Strip
