@@ -4,7 +4,7 @@
 
 ## Findings and measurements
 
-The inspected checkout is a single `axle-mcp` package. It has 202 top-level Rust files under `tests/`, which Cargo compiles as integration-test targets, and 296 Rust test/support files across `tests/`; `tests/ui/main.rs` is an example of grouping related tests as modules in one target. The source tree has 815 Rust files across `src/` and `tests/`.
+The inspected checkout is a single `axle-mcp` package. It has 202 top-level Rust files under `tests/`, which Cargo compiles as integration-test targets, and 296 Rust test/support files across `tests/`; `tests/ui/main.rs` is an example of grouping related tests as modules in one target. The source tree has 767 Rust files across `src/` and `tests/`.
 
 On the inspected Linux builder (x86_64-unknown-linux-gnu, Rust/Cargo 1.100.1, Homebrew toolchain), the shell had no visible `CARGO_INCREMENTAL`, `RUSTFLAGS`, or target-dir override, and the repository had no `.cargo/config.toml`. Thus the effective Cargo default is incremental compilation enabled for dev/test profiles unless the invoking harness overrides it. This does not establish the setting on every agent slot: check the actual process environment and Cargo config (`cargo -vV`, `cargo metadata`, `env | grep '^CARGO'`) on each runner. The repository has a target sweeper (`scripts/sweep-target.sh`), evidence that target disk use is managed, but no checked-in rationale for globally setting incremental off. Keep CI's settings unchanged.
 
