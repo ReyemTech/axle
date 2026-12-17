@@ -700,6 +700,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | Reply | **Reply**: opens the quick replies, if any, and a reply box |
 | Review | **Review the work** |
 | CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
+| Repeated queue removals | **Open the PR** |
 | Stalled | **Re-dispatch** for a subagent, else **Open the task** |
 | Handoff loaded | **View handoff** |
 | Waiting on agents | **Wake now** |
@@ -832,6 +833,11 @@ CI escalation applies using the configured delay.
   it; the task's owner is away.") and **Open the follow-up**. It goes away once an agent
   claims it. When cards about the same PR are already shown (CI failing, PR conflict, Review
   cap reached), each gets the reason instead of a card of its own.
+- **Repeated queue removals**: a claimed or delivering task's open linked PR was removed from
+  its merge queue at least twice in the last 24 hours on the current head. The card names the
+  PR and removal count, with **Open the PR** and **Open the task**. A newer push resets the
+  count; retrying the same dequeue note does not count twice. The card uses structured engine
+  actions, not task-thread note text.
 - **Review cap reached**: an open task whose open PR has as many review rounds (commits Codex
   reviewed, counted by the [GitHub source](delivery.md#review-rounds-and-findings)) as its
   project's [`review.max_rounds`](#settings), or more: "5 of 5 review rounds on PR #12", with

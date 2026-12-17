@@ -985,6 +985,55 @@ impl SqliteStore {
             .collect())
     }
 
+    pub(super) async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::RepeatedDequeue>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "WITH removals AS (
+                 SELECT task_id, forge, host, repo_path, number, head_sha, idempotency_key,
+                        COALESCE(strftime('%Y-%m-%dT%H:%M:%f', json_extract(detail, '$.at')) || '000Z', first_seen_at) AS removed_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY forge, host, repo_path, number, idempotency_key
+                            ORDER BY first_seen_at ASC, id ASC
+                        ) AS observation
+                   FROM engine_actions
+                  WHERE scope_id = ?1 AND rule = 'dequeue_note'
+                    AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
+             )
+             SELECT r.task_id, r.forge, r.host, r.repo_path, r.number, r.head_sha,
+                    COUNT(DISTINCT r.idempotency_key) AS event_count,
+                    MAX(r.removed_at) AS latest_at
+               FROM removals r
+               JOIN task_prs p ON p.task_id = r.task_id AND p.scope_id = ?1
+                    AND p.repo = r.repo_path AND p.number = r.number AND p.head_sha = r.head_sha
+              WHERE r.observation = 1 AND r.removed_at >= ?2
+              GROUP BY r.task_id, r.forge, r.host, r.repo_path, r.number, r.head_sha
+             HAVING COUNT(DISTINCT r.idempotency_key) >= 2",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(since))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::store::RepeatedDequeue {
+                    task_id: uuid_of(row.try_get("task_id")?)?,
+                    key: PrKey {
+                        forge: row.try_get("forge")?,
+                        host: row.try_get("host")?,
+                        repo_path: row.try_get("repo_path")?,
+                        number: row.try_get("number")?,
+                    },
+                    head_sha: row.try_get("head_sha")?,
+                    count: row.try_get("event_count")?,
+                    latest_at: ts::dec(&row.try_get::<String, _>("latest_at")?)?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn latest_engine_actions_for_task(
         &self,
         task: Uuid,

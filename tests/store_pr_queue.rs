@@ -13,9 +13,12 @@ use axle::domain::{PrQueue, PrState, SessionId, Task};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{PrQueueWrite, PrSnapshot, Store};
-use time::OffsetDateTime;
+use axle::store::{
+    ActionMode, ActionOutcome, DecisionKind, EngineActionWrite, PrKey, PrQueueWrite, PrSnapshot,
+    Store,
+};
 use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
 
 const T0: OffsetDateTime = datetime!(2026-12-12 05:00 UTC);
 
@@ -92,6 +95,197 @@ async fn head(store: &Arc<dyn Store>, repo: &str, sha: &str) {
         .await
         .unwrap();
 }
+
+async fn dequeue_action(
+    store: &Arc<dyn Store>,
+    task: &Task,
+    repo: &str,
+    head: &str,
+    event: &str,
+    now: OffsetDateTime,
+) {
+    let detail = serde_json::json!({"reason": "checks_failed"});
+    dequeue_action_with(
+        store,
+        task,
+        repo,
+        head,
+        event,
+        now,
+        ActionOutcome::Done,
+        &detail,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dequeue_action_with(
+    store: &Arc<dyn Store>,
+    task: &Task,
+    repo: &str,
+    head: &str,
+    event: &str,
+    now: OffsetDateTime,
+    outcome: ActionOutcome,
+    detail: &serde_json::Value,
+) {
+    let key = PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: repo.into(),
+        number: 7,
+    };
+    store
+        .record_engine_action(&EngineActionWrite {
+            key: &key,
+            head_sha: head,
+            rule: "dequeue_note",
+            task_id: Some(task.id.as_uuid()),
+            decision: DecisionKind::Action,
+            action_kind: Some("note_dequeued"),
+            idempotency_key: Some(event),
+            reason: "removed from queue",
+            mode: ActionMode::Live,
+            outcome,
+            error_class: None,
+            credential: None,
+            detail,
+            now,
+            source: None,
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    repeated_dequeues_are_scoped_to_current_linked_pr_head,
+    |store: Arc<dyn Store>| async move {
+        let first = linked(&store, "github.com/acme/dequeue-one").await;
+        let second = linked(&store, "github.com/acme/dequeue-two").await;
+        let expired = linked(&store, "github.com/acme/dequeue-expired").await;
+        let first_repo = axle::delivery::links::repo_of_key("github.com/acme/dequeue-one")
+            .unwrap()
+            .to_string();
+        let second_repo = axle::delivery::links::repo_of_key("github.com/acme/dequeue-two")
+            .unwrap()
+            .to_string();
+        let expired_repo = axle::delivery::links::repo_of_key("github.com/acme/dequeue-expired")
+            .unwrap()
+            .to_string();
+
+        // A retry of one event bumps the ledger row's seen_count, not its distinct-event count.
+        dequeue_action(&store, &first, &first_repo, "aaa", "event-a", T0).await;
+        dequeue_action(
+            &store,
+            &first,
+            &first_repo,
+            "aaa",
+            "event-a",
+            T0 + Duration::minutes(1),
+        )
+        .await;
+        assert!(store.repeated_dequeues_since(T0).await.unwrap().is_empty());
+        dequeue_action(
+            &store,
+            &first,
+            &first_repo,
+            "aaa",
+            "event-b",
+            T0 + Duration::minutes(2),
+        )
+        .await;
+
+        // A second linked PR is counted independently.
+        dequeue_action(
+            &store,
+            &second,
+            &second_repo,
+            "aaa",
+            "event-a",
+            T0 + Duration::hours(1),
+        )
+        .await;
+        dequeue_action(
+            &store,
+            &second,
+            &second_repo,
+            "aaa",
+            "event-b",
+            T0 + Duration::hours(1) + Duration::minutes(1),
+        )
+        .await;
+
+        // Two old events do not count when they precede the caller's rolling window.
+        dequeue_action(&store, &expired, &expired_repo, "aaa", "event-a", T0).await;
+        dequeue_action(
+            &store,
+            &expired,
+            &expired_repo,
+            "aaa",
+            "event-b",
+            T0 + Duration::minutes(1),
+        )
+        .await;
+
+        // Recording those old events again (a new outcome writes a new ledger row) inside the
+        // window does not bring them back: each event counts from its first observation.
+        let detail = serde_json::json!({"reason": "checks_failed"});
+        for event in ["event-a", "event-b"] {
+            dequeue_action_with(
+                &store,
+                &expired,
+                &expired_repo,
+                "aaa",
+                event,
+                T0 + Duration::hours(2),
+                ActionOutcome::Failed,
+                &detail,
+            )
+            .await;
+        }
+
+        // Removals observed late count from when they happened (`detail.at`), not when seen.
+        let late = linked(&store, "github.com/acme/dequeue-late").await;
+        let late_repo = axle::delivery::links::repo_of_key("github.com/acme/dequeue-late")
+            .unwrap()
+            .to_string();
+        let old = serde_json::json!({"reason": "checks_failed", "at": "2026-12-12T04:00:00Z"});
+        for event in ["event-a", "event-b"] {
+            dequeue_action_with(
+                &store,
+                &late,
+                &late_repo,
+                "aaa",
+                event,
+                T0 + Duration::hours(3),
+                ActionOutcome::Done,
+                &old,
+            )
+            .await;
+        }
+
+        // A new observed head resets the first PR's evidence to the new head's events.
+        head(&store, &first_repo, "bbb").await;
+        dequeue_action(
+            &store,
+            &first,
+            &first_repo,
+            "bbb",
+            "event-c",
+            T0 + Duration::hours(24),
+        )
+        .await;
+        let rows = store
+            .repeated_dequeues_since(T0 + Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_id, second.id.as_uuid());
+        assert_eq!(rows[0].key.repo_path, second_repo);
+        assert_eq!(rows[0].head_sha, "aaa");
+        assert_eq!(rows[0].count, 2);
+    }
+);
 
 fn q(state: &str, position: i64) -> Option<PrQueue> {
     Some(PrQueue {

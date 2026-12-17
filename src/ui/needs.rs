@@ -17,6 +17,8 @@
 //!   overlap", naming both PRs and the shared files);
 //! - an open task whose open PR reached its project's `review.max_rounds` ("Review cap
 //!   reached", with a link to the PR);
+//! - a claimed or delivering task whose open PR was removed from its merge queue at least
+//!   twice in 24 hours at its current head ("Repeated queue removals");
 //! - an open follow-up subtask on a PR (`service::delivery::followup`) that no agent has
 //!   claimed for its project's `work.followup_owner_grace` ("PR needs a fixer"; folded into
 //!   a card already about the same PR, such as CI failing, PR conflict or review cap);
@@ -80,6 +82,8 @@ pub enum Need {
     PrOverlap,
     /// An open PR reached its project's `review.max_rounds`.
     ReviewCap,
+    /// A linked PR has been removed from its merge queue at least twice on the current head.
+    RepeatedDequeue,
     /// A review round is due on an open PR and Axle has no write token to request it.
     ReviewRound,
     /// Autonomy nudged the holder K times without progress and blocked the task on the
@@ -115,6 +119,7 @@ impl Need {
             | Need::GithubApp
             | Need::WaitingOnAgents
             | Need::ReviewCap
+            | Need::RepeatedDequeue
             | Need::ReviewRound => Class::Decision,
             Need::CiFailing
             | Need::PrClosedUnmerged
@@ -140,6 +145,7 @@ impl Need {
             Need::PrConflict => "pr-conflict",
             Need::PrOverlap => "pr-overlap",
             Need::ReviewCap => "review-cap",
+            Need::RepeatedDequeue => "repeated-dequeue",
             Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
             Need::PrFixer => "pr-fixer",
@@ -164,6 +170,7 @@ impl Need {
             Need::PrConflict => "PR conflict",
             Need::PrOverlap => "PR overlap",
             Need::ReviewCap => "Review cap reached",
+            Need::RepeatedDequeue => "Repeated queue removals",
             Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
             Need::PrFixer => "PR needs a fixer",
@@ -190,6 +197,7 @@ impl Need {
             Need::PrConflict => ("PR conflict", "PR conflicts"),
             Need::PrOverlap => ("PR overlap", "PR overlaps"),
             Need::ReviewCap => ("review cap reached", "review caps reached"),
+            Need::RepeatedDequeue => ("repeated queue removal", "repeated queue removals"),
             Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
             Need::PrFixer => ("PR needs a fixer", "PRs need a fixer"),
@@ -617,6 +625,7 @@ enum Source {
     Conflict,
     Overlap,
     ReviewCap,
+    RepeatedDequeue,
     Fixers,
     Stalled,
     Handoffs,
@@ -625,7 +634,7 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 15] = [
+const EVERY_SOURCE: [Source; 16] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -635,6 +644,7 @@ const EVERY_SOURCE: [Source; 15] = [
     Source::Conflict,
     Source::Overlap,
     Source::ReviewCap,
+    Source::RepeatedDequeue,
     Source::Fixers,
     Source::Stalled,
     Source::Handoffs,
@@ -672,6 +682,14 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "pr-conflict" => (&[Source::Conflict], ids(subject)),
         "pr-overlap" => (&[Source::Overlap], ids(subject)),
         "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
+        "repeated-dequeue" => (
+            &[Source::RepeatedDequeue],
+            subject
+                .split_once(':')
+                .and_then(|(id, _)| id.parse().ok())
+                .into_iter()
+                .collect(),
+        ),
         "pr-fixer" => (&[Source::Fixers], ids(subject)),
         "stalled" => (
             &[Source::Stalled],
@@ -699,11 +717,12 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
 }
 
 /// The builders whose cards name a PR, which a "PR needs a fixer" reason folds into.
-const PR_SOURCES: [Source; 4] = [
+const PR_SOURCES: [Source; 5] = [
     Source::Delivery,
     Source::Conflict,
     Source::Overlap,
     Source::ReviewCap,
+    Source::RepeatedDequeue,
 ];
 
 /// A reply card's identity, from its message: what `card_by_key` checks for `reply:<id>`.
@@ -981,6 +1000,9 @@ async fn cards_from(
     if want(Source::ReviewCap) {
         cards.extend(review_cap_needs(state, labels, &all, now).await?);
     }
+    if want(Source::RepeatedDequeue) {
+        cards.extend(repeated_dequeue_needs(state, labels, now).await?);
+    }
     if want(Source::Fixers) {
         fixer_needs(labels, &all, now, &mut cards).await?;
     }
@@ -1178,6 +1200,104 @@ fn escalated(
     now: OffsetDateTime,
 ) -> bool {
     escalate_after(all.get(Some(project)), kind).is_some_and(|after| now - start >= after)
+}
+
+/// Linked PRs removed from their merge queue at least twice on the current head in 24 hours.
+/// Only claimed and delivering tasks belong in Needs-you; the Store query additionally checks
+/// that each action still matches the task's current linked PR head.
+async fn repeated_dequeue_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    // The evidence first: it is usually empty, and then no task list is read for it.
+    let evidence = state
+        .store
+        .repeated_dequeues_since(now - Duration::hours(24))
+        .await?;
+    if evidence.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut active = Vec::new();
+    for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+        active.extend(labels.tasks_in(status).await?);
+    }
+    let by_id: std::collections::HashMap<TaskId, Task> =
+        active.into_iter().map(|task| (task.id, task)).collect();
+    let ids: Vec<TaskId> = by_id.keys().copied().collect();
+    let linked = labels.task_prs(&ids).await?;
+    let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+    let mut cards = Vec::new();
+    for removal in evidence {
+        let task_id = TaskId::from(removal.task_id);
+        let Some(task) = by_id.get(&task_id) else {
+            continue;
+        };
+        let Some(pr) = linked.iter().find(|pr| {
+            pr.task_id == task_id
+                && pr.number == Some(removal.key.number)
+                && pr.repo.eq_ignore_ascii_case(&removal.key.repo_path)
+                && pr.head_sha.as_deref() == Some(removal.head_sha.as_str())
+                && pr.state == crate::domain::PrState::Open
+        }) else {
+            continue;
+        };
+        let latest = since(removal.latest_at);
+        let identity = fingerprint(&[
+            &removal.key.forge,
+            &removal.key.host,
+            &removal.key.repo_path,
+            &removal.key.number.to_string(),
+        ]);
+        let key = format!("repeated-dequeue:{task_id}:{identity}");
+        let fingerprint = fingerprint(&[
+            &removal.key.forge,
+            &removal.key.host,
+            &removal.key.repo_path,
+            &removal.key.number.to_string(),
+            &removal.head_sha,
+            &removal.count.to_string(),
+            &latest,
+        ]);
+        cards.push(NeedCard {
+            need: Need::RepeatedDequeue,
+            class: Need::RepeatedDequeue.class(),
+            aspect: "review",
+            title: task.title.clone(),
+            href: format!("/ui/tasks/{task_id}"),
+            project: Some(labels.project(task.project_id)),
+            agent: None,
+            task_title: None,
+            preview: Some(format!(
+                "PR #{} has been removed from its merge queue {} times in the last 24 hours.",
+                removal.key.number, removal.count
+            )),
+            plan_html: None,
+            waited: waited(now, removal.latest_at),
+            since: latest,
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: Some(pr.url.clone()),
+            autonomy_project: None,
+            stall: None,
+            handoff_id: None,
+            priority: Some(task.priority),
+            also_unblocks: Vec::new(),
+            subject: None,
+            key,
+            fingerprint,
+            about: Some(task_id),
+        });
+    }
+    cards.sort_by_key(|card| card.since.clone());
+    Ok(cards)
 }
 
 /// "PR needs a fixer": open follow-up subtasks (`service::delivery::followup`) no agent has
@@ -2743,7 +2863,7 @@ mod tests {
         }
     }
 
-    const DECISIONS: [Need; 11] = [
+    const DECISIONS: [Need; 12] = [
         Need::ApprovePlan,
         Need::WorkRequest,
         Need::BlockedOnYou,
@@ -2752,6 +2872,7 @@ mod tests {
         Need::HandoffReady,
         Need::HandoffLoaded,
         Need::ReviewCap,
+        Need::RepeatedDequeue,
         Need::ReviewRound,
         Need::GithubApp,
         Need::WaitingOnAgents,

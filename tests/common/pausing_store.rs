@@ -2702,6 +2702,14 @@ impl Store for PausingStore {
         self.inner.engine_dequeue_removal_counts_since(since).await
     }
 
+    async fn repeated_dequeues_since(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<RepeatedDequeue>> {
+        self.before("repeated_dequeues_since").await;
+        self.inner.repeated_dequeues_since(since).await
+    }
+
     async fn latest_engine_actions_for_task(
         &self,
         task: uuid::Uuid,

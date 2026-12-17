@@ -704,8 +704,10 @@ async fn store_calls_per_route() {
     // whose top bar computes the shared counts here pays that one call.
     // Needs you's "PR needs a fixer" reads the open tasks (one list, for every follow-up):
     // one more call on each page whose top bar computes the shared counts.
-    budget("top bar", &pulse, 24);
-    budget("top bar, computed", &pulse_cold, 24);
+    // Needs you's "Repeated queue removals" reads the last 24 hours' repeated dequeues (one
+    // grouped read; the task lists only when it finds any): one more call on the same pages.
+    budget("top bar", &pulse, 25);
+    budget("top bar, computed", &pulse_cold, 25);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -720,46 +722,46 @@ async fn store_calls_per_route() {
     // its agents' sessions and Recent (the shared counts include the unread count). The
     // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
     // waits, first push to deployed).
-    budget("home", &overview, 41);
+    budget("home", &overview, 42);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 18);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 29);
-    budget("activity, all messages", &activity_all, 29);
+    budget("activity", &activity, 30);
+    budget("activity, all messages", &activity_all, 30);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 26);
+    budget("activity, finished", &finished, 27);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 60);
+    budget("board", &board_page, 61);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 35);
+    budget("projects", &projects, 36);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
-    budget("project page", &project_page, 40);
+    budget("project page", &project_page, 41);
     budget("project page, boosted", &project_boosted, 17);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 24);
-    budget("settings, a project", &settings_project, 24);
+    budget("settings", &settings, 25);
+    budget("settings, a project", &settings_project, 25);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 5);
-    budget("needs", &needs, 23);
+    budget("needs", &needs, 24);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 49);
+    budget("task page", &task, 50);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice.
-    budget("engine", &engine, 35);
+    budget("engine", &engine, 36);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
