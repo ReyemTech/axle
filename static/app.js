@@ -572,14 +572,34 @@
     var sel = region.getAttribute("data-drafts-also");
     return sel ? Array.prototype.slice.call(document.querySelectorAll(sel)) : [];
   }
+  // A control whose own action asks its region to refresh (data-refocus="<key>", e.g. Check
+  // again) stays focused after a click or key press. Once its form is sent, that focus no
+  // longer holds the refresh, and after the swap focus returns to its replacement.
+  var refocus = null;
+  document.addEventListener("submit", function (e) {
+    var b = e.target.querySelector && e.target.querySelector("[data-refocus]");
+    if (b) refocus = b.getAttribute("data-refocus");
+  }, true);
+  // Focus moved to another control: the exemption ends there.
+  document.addEventListener("focusin", function (e) {
+    if (refocus !== null && e.target.getAttribute("data-refocus") !== refocus) refocus = null;
+  });
+  function refocusAfterSwap() {
+    if (refocus === null) return;
+    var active = document.activeElement;
+    if (active && active !== document.body && document.contains(active)) return;
+    var b = document.querySelector('[data-refocus="' + CSS.escape(refocus) + '"]');
+    refocus = null;
+    if (b) b.focus();
+  }
+  document.addEventListener("htmx:afterSettle", refocusAfterSwap);
   // The Needs you strip's own open state and its summary's focus are not drafts: the strip
-  // keeps refreshing while it is open. An open row's Reply is one. Neither is a control
-  // whose own action asks for the refresh (data-not-draft, e.g. Check again), which stays
-  // focused after a click or key press.
+  // keeps refreshing while it is open. An open row's Reply is one.
   function regionHasDraft(region) {
     var active = document.activeElement;
     if (region.contains(active) && active !== region &&
-        !active.matches("details[data-needs-strip] > summary, [data-not-draft]")) {
+        !active.matches("details[data-needs-strip] > summary") &&
+        !(refocus !== null && active.getAttribute("data-refocus") === refocus)) {
       return true;
     }
     // A list hidden because its live count reached 0 is not a disclosure being read.

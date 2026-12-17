@@ -2928,7 +2928,7 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
     assert_eq!(
         select_texts(
             &page,
-            "#needs-you[data-keep-drafts] form[action='/ui/github-app/check'] button[data-not-draft]"
+            "#needs-you[data-keep-drafts] form[action='/ui/github-app/check'] button[data-refocus='check-github-app:4242']"
         ),
         ["Check again"]
     );
@@ -2982,12 +2982,12 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     assert_eq!(checks(), before + 2);
     // The button sits in the Needs you region that refreshes on axl:refresh, and stays
-    // focused after a click: it is marked as no draft, so its own refresh runs, while other
-    // focused controls still hold a live refresh.
+    // focused after a click: once its form is sent, its focus no longer holds that refresh,
+    // and focus returns to its replacement (other focused controls still hold a refresh).
     let js = include_str!("../../static/app.js");
-    assert!(
-        js.contains(r#"!active.matches("details[data-needs-strip] > summary, [data-not-draft]")"#)
-    );
+    assert!(js.contains(r#"active.getAttribute("data-refocus") === refocus"#));
+    assert!(js.contains(r#"e.target.getAttribute("data-refocus") !== refocus) refocus = null"#));
+    assert!(js.contains(r#"addEventListener("htmx:afterSettle", refocusAfterSwap)"#));
     assert!(app.state.app_drift.drift().is_none());
 }
 

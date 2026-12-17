@@ -137,7 +137,7 @@
     <form method="post" action="/ui/github-app/check" hx-post="/ui/github-app/check" hx-swap="none">
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="secondary" data-not-draft title="Check the App's settings on GitHub now (at most once every 30 seconds)">Check again</button>
+      <button type="submit" class="secondary" data-refocus="check-{{ n.key }}" title="Check the App's settings on GitHub now (at most once every 30 seconds)">Check again</button>
     </form>
     <span class="hint muted">Or from a terminal: <code>axl github app sync</code> fixes the webhook, opens these pages and checks again.</span>
   {% else if n.need.key() == "pr-conflict" %}
