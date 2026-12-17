@@ -39,6 +39,7 @@ jobs:
       code: ${{ steps.affected.outputs.code }}
       filter: ${{ steps.affected.outputs.filter }}
       tests: ${{ steps.affected.outputs.tests }}
+      units: ${{ steps.affected.outputs.units }}
       pg: ${{ steps.affected.outputs.pg }}
       shards: ${{ steps.affected.outputs.shards }}
       helm: ${{ steps.affected.outputs.helm }}
@@ -89,7 +90,7 @@ jobs:
                 binaries=$(sed -n 's/^binaries=//p' merge-delta.env)
                 if [[ -z $binaries ]]; then
                   echo 'delta_empty=true' >> "$GITHUB_OUTPUT"
-                  printf 'code=true\nfilter=\ntests=\npg=true\nshards=[]\nhelm=true\ndocker=true\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"
+                  printf 'code=true\nfilter=\ntests=\nunits=\npg=true\nshards=[]\nhelm=true\ndocker=true\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"
                   exit 0
                 fi
                 echo "merge queue delta: $binaries"
@@ -607,14 +608,14 @@ jobs:
         if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' && steps.manifest_checkout.outcome == 'success' }}
         continue-on-error: true
         env:
-          TESTS: ${{ needs.changes.outputs.tests }}
+          UNITS: ${{ needs.changes.outputs.units }}
           PG: ${{ needs.changes.outputs.pg }}
           FILTER: ${{ needs.changes.outputs.filter }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           tree=$(git rev-parse "$PR_HEAD_SHA^{tree}")
-          scripts/ci/write-test-manifest.sh "$tree" "$TESTS" "$PG" "$FILTER" > manifest.json
+          scripts/ci/write-test-manifest.sh "$tree" "$UNITS" "$PG" "$FILTER" > manifest.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
         continue-on-error: true

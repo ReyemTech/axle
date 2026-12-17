@@ -6,11 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 EXPECTED_TREE=tree
 export EXPECTED_TREE
 all=(lib axl)
-for f in tests/*.rs tests/*/main.rs; do
-  [[ -e $f ]] || continue
-  name=${f#tests/}; name=${name%.rs}; name=${name%/main}
-  all+=("$name")
-done
+while read -r unit _; do all+=("$unit"); done < <("$(dirname "$0")/test-units.sh")
 printf '%s\n' "${all[@]}" | sort -u > "$tmp/all"
 printf '{"schema":1,"tree":"tree","binaries":["lib","axl"]}\n' > "$tmp/partial.json"
 printf '{"schema":1,"tree":"tree","binaries":[]}\n' > "$tmp/empty.json"

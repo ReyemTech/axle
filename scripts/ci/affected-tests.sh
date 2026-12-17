@@ -11,8 +11,10 @@
 #   tests=all|<names>   the integration test binaries to build: `all`, or a space-separated
 #                       list for `cargo nextest archive --lib --bins --test <name>…` (may be
 #                       empty: then only the unit tests are built)
+#   units=all|<names>   the test units (scripts/ci/test-units.sh) the filter runs in full,
+#                       for the passed-test manifest
 #   pg=true|false       run the Postgres variants of the tests (`name::postgres`,
-#                       `postgres::name`, the `pg_*` binaries)
+#                       `<unit>::postgres::name`, the `pg_*` units)
 #   shards=<json>       the test shard matrix: [], [1], [1,2] or [1,2,3,4]
 #   helm=true|false     run the Helm chart job
 #   docker=true|false   run the Docker smoke test
@@ -20,7 +22,12 @@
 # `--all` (merge queue, nightly, the `ci:full` label) turns everything on and ignores stdin:
 # every binary, the Postgres variants, the slow timing tests and four shards.
 #
-# Without `--all` (pull requests) the run is a subset: the binaries the map below selects
+# The map below selects test units, the files `tests/<unit>.rs` and directories
+# `tests/<unit>/` (scripts/ci/test-units.sh). Each unit is a module of an area test binary,
+# so a unit becomes `binary(=<area>) & test(/^<unit>::/)` in the filter and its area in
+# `tests`.
+#
+# Without `--all` (pull requests) the run is a subset: the units the map below selects
 # plus the unit tests, without the slow timing tests in SLOW, and without the Postgres
 # variants unless a Postgres path changed. A core path or a path this map does not know
 # selects every binary, still without SLOW and (unless it is a Postgres path) without the
@@ -31,7 +38,7 @@
 # Shards: each costs about 1.5–2 minutes of fixed overhead (runner, Postgres, archive
 # download and extract), so a subset gets fewer. The script estimates the selection's size
 # by counting test definitions (`#[test]`, `#[tokio::test]`, `store_matrix!(` and its
-# siblings) in the selected binaries' sources: under 300 is one shard, under 1000 two,
+# siblings) in the selected units' sources: under 300 is one shard, under 1000 two,
 # more (or everything) four. No code change is `[]`.
 #
 # The table test is scripts/ci/affected-tests.test.sh; it runs in CI.
@@ -45,7 +52,7 @@ case "${1:-}" in
   --only) only=${2-}; shift; only_mode=true ;;
   "") ;;
   *)
-    echo "usage: $0 [--all | --only 'binary ...'] < changed-paths" >&2
+    echo "usage: $0 [--all | --only 'unit ...'] < changed-paths" >&2
     exit 2
     ;;
 esac
@@ -53,13 +60,21 @@ esac
 # The repository root, for the list of test binaries. AFFECTED_TESTS_ROOT overrides it.
 root=${AFFECTED_TESTS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 
+# Every test unit and its binary, in the order test-units.sh lists them.
+targets=()
+declare -A bin_of=()
+while read -r unit bin; do
+  targets+=("$unit")
+  bin_of[$unit]=$bin
+done < <(AFFECTED_TESTS_ROOT=$root "$(dirname "${BASH_SOURCE[0]}")/test-units.sh")
+
 # Slow timing tests that only the merge queue and nightly run (filterset terms).
 SLOW=(
-  'binary(=leader_lease) & test(=postgres::two_replicas_share_the_resolved_schema_lock_and_drain_on_failover)'
-  'binary(=idle_polls) & test(=leader_lease_queries_per_minute)'
+  "binary(=${bin_of[leader_lease]:-leader_lease}) & test(=leader_lease::postgres::two_replicas_share_the_resolved_schema_lock_and_drain_on_failover)"
+  "binary(=${bin_of[idle_polls]:-idle_polls}) & test(=idle_polls::leader_lease_queries_per_minute)"
 )
 # The Postgres variants pull requests skip unless pg=true.
-PG_ONLY=('test(/::postgres$/)' 'test(/^postgres::/)' 'binary(/^pg_/)')
+PG_ONLY=('test(/::postgres$/)' 'kind(test) & test(/^[^:]+::postgres::/)' 'test(/^pg_[^:]*::/)')
 
 # Shard thresholds, in counted test definitions.
 ONE_SHARD_UNDER=300
@@ -89,17 +104,6 @@ rust() {
   add "$@"
 }
 
-# Every integration test binary: tests/<name>.rs and tests/<name>/main.rs.
-targets=()
-for f in "$root"/tests/*.rs "$root"/tests/*/main.rs; do
-  [[ -e $f ]] || continue
-  case $f in
-    */main.rs) f=${f%/main.rs} ;;
-    *) f=${f%.rs} ;;
-  esac
-  targets+=("${f##*/}")
-done
-
 matches() {
   local t
   for t in "${targets[@]}"; do
@@ -107,6 +111,38 @@ matches() {
     [[ $t == $1 ]] && return 0
   done
   return 1
+}
+
+# A changed test unit runs itself. One that exists but no area binary declares runs
+# everything (the misc binary's coverage test then fails); a deleted one selects nothing.
+unit() {
+  if ! matches "$1" && [[ -e $root/tests/$1.rs || -e $root/tests/$1/main.rs ]]; then
+    all=true
+  else
+    rust "$1"
+  fi
+}
+
+# The filterset term for one selected glob: its units in each binary they are in. `ui` is a
+# whole binary (its own modules are not prefixed).
+term() {
+  local g=$1 t bins=() b out=""
+  if [[ $g == ui ]]; then
+    printf 'binary(=ui)'
+    return
+  fi
+  for t in "${targets[@]}"; do
+    # shellcheck disable=SC2053 # $g is a glob on purpose
+    if [[ $t == $g ]]; then
+      b=${bin_of[$t]}
+      case " ${bins[*]} " in *" $b "*) ;; *) bins+=("$b") ;; esac
+    fi
+  done
+  for b in "${bins[@]}"; do
+    [[ -z $out ]] || out+=" | "
+    out+="(binary(=$b) & test(/^${g//\*/[^:]*}::/))"
+  done
+  printf '%s' "$out"
 }
 
 # A store area (src/store/<area>.rs, src/store/{sqlite,postgres}/<area>.rs, or a directory
@@ -130,7 +166,7 @@ if [[ $only_mode == true ]]; then
   for t in $only; do
     case $t in
       lib|axl) ;;
-      *) matches "$t" || { echo "unknown test binary in delta: $t" >&2; exec "$0" --all; } ;;
+      *) matches "$t" || { echo "unknown test unit in delta: $t" >&2; exec "$0" --all; } ;;
     esac
     add "$t"
   done
@@ -159,15 +195,17 @@ elif [[ $all == false ]]; then
 
       # Nightly harness checks (harness-compat.yml): no Rust; the `changes` job shellchecks them.
       tests/harness/*) ;;
-      # A test file runs its own binary; a directory with a `main.rs` (`tests/ui/`,
-      # `tests/store_isolation/`) is one binary named after the directory.
+      # The area binaries' roots decide what runs where.
+      tests/areas/*) all=true ;;
+      # A test file is its own unit; a directory with a `main.rs` (`tests/ui/`,
+      # `tests/store_isolation/`) is one unit named after the directory.
       tests/*/*)
         name=${path#tests/}
-        rust "${name%%/*}"
+        unit "${name%%/*}"
         ;;
       tests/*.rs)
         name=${path#tests/}
-        rust "${name%.rs}"
+        unit "${name%.rs}"
         ;;
       tests/helm.sh | deploy/helm/*) helm=true ;;
       tests/smoke.sh | Dockerfile | .dockerignore) docker=true ;;
@@ -253,7 +291,7 @@ exclusions() {
   fi
 }
 
-# Counted test definitions in one binary's sources.
+# Counted test definitions in one unit's sources.
 weight() {
   local src=("$root/tests/$1.rs")
   if [[ -d $root/tests/$1 ]]; then src=("$root/tests/$1"/*.rs); fi
@@ -270,6 +308,7 @@ if [[ $all == true && -z $only ]]; then
     echo "filter=all() - ($(exclusions))"
   fi
   echo "tests=all"
+  echo "units=all"
   echo "pg=$pg"
   echo "shards=[1,2,3,4]"
   echo "helm=true"
@@ -279,9 +318,10 @@ fi
 
 filter=""
 tests=""
+units=""
 shards="[]"
 if [[ $code == true ]]; then
-  # The selected binaries that exist (a deleted test file selects nothing), sorted.
+  # The selected units that exist (a deleted test file selects nothing), sorted.
   names=()
   for t in "${targets[@]}"; do
     while IFS= read -r g; do
@@ -293,7 +333,8 @@ if [[ $code == true ]]; then
     done <<<"$globs"
   done
   if ((${#names[@]} > 0)); then
-    tests=$(printf '%s\n' "${names[@]}" | sort | paste -sd ' ' -)
+    units=$(printf '%s\n' "${names[@]}" | sort | paste -sd ' ' -)
+    tests=$(for t in "${names[@]}"; do echo "${bin_of[$t]}"; done | sort -u | paste -sd ' ' -)
   fi
 
   # Unit tests in the library and the binary are fast; always run them with any subset.
@@ -307,8 +348,10 @@ if [[ $code == true ]]; then
   if [[ $only_mode == false ]]; then base="kind(lib) | kind(bin)"; fi
   while IFS= read -r g; do
     if [[ -n $g && $g != lib && $g != axl ]]; then
+      t=$(term "$g")
+      [[ -n $t ]] || continue
       [[ -z $base ]] || base+=" | "
-      if [[ $only_mode == true ]]; then base+="binary(=$g)"; else base+="binary($g)"; fi
+      base+=$t
     fi
   done <<<"$globs"
   if [[ -n $base ]]; then
@@ -317,7 +360,7 @@ if [[ $code == true ]]; then
   fi
 
   size=0
-  for t in $tests; do
+  for t in $units; do
     size=$((size + $(weight "$t")))
   done
   if ((size < ONE_SHARD_UNDER)); then
@@ -332,6 +375,7 @@ fi
 echo "code=$code"
 echo "filter=$filter"
 echo "tests=$tests"
+echo "units=$units"
 echo "pg=$pg"
 echo "shards=$shards"
 echo "helm=$helm"
