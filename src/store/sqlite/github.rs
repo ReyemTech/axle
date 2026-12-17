@@ -258,17 +258,21 @@ impl SqliteStore {
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
               WHERE t.scope_id = ?1 AND t.status <> 'cancelled' AND p.number IS NOT NULL
-                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR json_extract(done.payload, '$.delivering') IS NULL
+                                      THEN done.created_at END
                        FROM task_events done
                       WHERE done.scope_id = ?1 AND done.task_id = t.id
-                        AND done.kind = 'done'))
+                        AND done.kind IN ('done', 'delivered')
+                      ORDER BY done.created_at DESC, done.id DESC LIMIT 1))
                     AND EXISTS (SELECT 1 FROM task_prs late
                       WHERE late.scope_id = ?1 AND late.task_id = t.id
                         AND late.number IS NOT NULL AND late.state <> 'closed'
-                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR json_extract(done.payload, '$.delivering') IS NULL
+                                       THEN done.created_at END
                           FROM task_events done
                          WHERE done.scope_id = ?1 AND done.task_id = t.id
-                           AND done.kind = 'done'))))
+                           AND done.kind IN ('done', 'delivered')
+                         ORDER BY done.created_at DESC, done.id DESC LIMIT 1))))
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL
                 AND (t.status <> 'done' OR t.updated_at >= ?2
                      OR (p.state <> 'closed' AND p.linked_at > t.done_at))",
@@ -354,17 +358,21 @@ impl SqliteStore {
                             AND (ot.status NOT IN ('done', 'cancelled')
                               OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1)))
                 AND p.number IS NOT NULL
-                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR json_extract(done.payload, '$.delivering') IS NULL
+                                      THEN done.created_at END
                        FROM task_events done
                       WHERE done.scope_id = ?1 AND done.task_id = t.id
-                        AND done.kind = 'done'))
+                        AND done.kind IN ('done', 'delivered')
+                      ORDER BY done.created_at DESC, done.id DESC LIMIT 1))
                     AND EXISTS (SELECT 1 FROM task_prs late
                       WHERE late.scope_id = ?1 AND late.task_id = t.id
                         AND late.number IS NOT NULL AND late.state <> 'closed'
-                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR json_extract(done.payload, '$.delivering') IS NULL
+                                       THEN done.created_at END
                           FROM task_events done
                          WHERE done.scope_id = ?1 AND done.task_id = t.id
-                           AND done.kind = 'done'))))
+                           AND done.kind IN ('done', 'delivered')
+                         ORDER BY done.created_at DESC, done.id DESC LIMIT 1))))
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
         .bind(in_scope)
@@ -468,8 +476,9 @@ impl SqliteStore {
             }
             let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
                 sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT MAX(created_at) FROM task_events
-                      WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'done'",
+                    "SELECT CASE WHEN kind = 'delivered' OR json_extract(payload, '$.delivering') IS NULL THEN created_at END
+                      FROM task_events WHERE scope_id = ?1 AND task_id = ?2 AND kind IN ('done', 'delivered')
+                      ORDER BY created_at DESC, id DESC LIMIT 1",
                 )
                 .bind(in_scope)
                 .bind(task.id.to_string())

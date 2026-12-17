@@ -2044,7 +2044,15 @@ impl RulePass {
             // delivery itself.
             .find(|e| e.kind == TaskEventKind::Done)
             .map(|e| e.at);
-        let stack = self.stack(f, &key, now, completed_at).await?;
+        let terminal_done_at = events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, TaskEventKind::Done | TaskEventKind::Delivered))
+            .filter(|e| {
+                e.kind == TaskEventKind::Delivered || !crate::store::completes_into_delivering(e)
+            })
+            .map(|e| e.at);
+        let stack = self.stack(f, &key, now, terminal_done_at).await?;
         let Parents {
             prs: parents,
             unlinked: unlinked_parents,
