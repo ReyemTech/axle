@@ -3036,15 +3036,22 @@ impl WakeService {
     /// For a wake about `task` while it is in `planning`: the model `session`'s agent writes
     /// the plan on (`work.planning_model`), so the bridge can start the turn on it. `None`
     /// for any other task, and when the lookups fail (the wake goes out without it).
+    ///
+    /// Its lookups are boxed: this runs on the leader's wake ticker, whose future is
+    /// already near the test threads' stack limit in a debug build.
     async fn planning_model(&self, session: SessionId, task: &Task) -> Option<String> {
         if task.status != crate::domain::TaskStatus::Planning {
             return None;
         }
-        let session = self.store.get_session(session).await.ok()??;
-        let agent = self.store.get_agent(session.agent_id).await.ok()??;
-        crate::service::settings::planning_model(&*self.store, task.project_id, &agent)
-            .await
-            .ok()?
+        let project = task.project_id;
+        Box::pin(async move {
+            let session = self.store.get_session(session).await.ok()??;
+            let agent = self.store.get_agent(session.agent_id).await.ok()??;
+            crate::service::settings::planning_model(&*self.store, project, &agent)
+                .await
+                .ok()?
+        })
+        .await
     }
 }
 
