@@ -78,6 +78,8 @@ fn request(by: &Resolved, key: &str, at: OffsetDateTime) -> (Task, TaskEvent, Me
         request_dedupe_key: Some(key.into()),
         rank: None,
         priority: axle::domain::Priority::Normal,
+        size: axle::store::TaskSize::default(),
+        requirements: axle::store::TaskRequirements::default(),
         delivery_stage: None,
         block: None,
     };
