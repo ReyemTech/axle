@@ -887,11 +887,22 @@ fn decide_set(
             ),
         );
     }
+    // A stale snapshot cancels nothing: the live PR may be open again, or back in the set.
+    let stale = |n: i64| {
+        skip(format!(
+            "PR #{n}'s snapshot is out of date: waiting for a fresh read before cancelling the \
+             ordering task {}",
+            ask.task
+        ))
+    };
     for m in &set.members {
         let Some(ms) = &m.snapshot else {
             return skip(format!("PR #{} is not read yet", m.number));
         };
         if ms.change.state != CrState::Open {
+            if m.stale {
+                return stale(m.number);
+            }
             return close(
                 false,
                 format!(
@@ -913,6 +924,9 @@ fn decide_set(
                         .is_some_and(|os| os.change.source_branch == target)
             });
         if !inside {
+            if m.stale {
+                return stale(m.number);
+            }
             return close(
                 false,
                 format!(
@@ -2040,6 +2054,42 @@ mod tests {
         assert!(d.reason().starts_with("PR #8 is at the bottom"), "{d:?}");
         let d = decide_with(&member(&c, 9), &c, true);
         assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_stale_sibling_snapshot_cancels_nothing() {
+        let ask = asked(Some(COORD), &[]);
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        let closed = |s: &SiblingSet| {
+            let c = with(s.clone());
+            decide_with(&member(&c, 8), &c, true)
+        };
+        // Closed, or moved outside the set: a fresh snapshot cancels the ordering task, a
+        // stale one waits for a fresh read.
+        s.members[1].snapshot.as_mut().unwrap().change.state = CrState::Closed;
+        assert!(matches!(
+            acted(closed(&s)).kind,
+            ActionKind::CloseStackOrder { done: false, .. }
+        ));
+        s.members[1].stale = true;
+        let d = closed(&s);
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
+        s.members[1].snapshot.as_mut().unwrap().change.state = CrState::Open;
+        s.members[1].snapshot.as_mut().unwrap().change.target_branch = "elsewhere".into();
+        let d = closed(&s);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
+        s.members[1].stale = false;
+        assert!(matches!(
+            acted(closed(&s)).kind,
+            ActionKind::CloseStackOrder { done: false, .. }
+        ));
     }
 
     #[test]
