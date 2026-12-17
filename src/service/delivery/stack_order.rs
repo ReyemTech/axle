@@ -219,7 +219,7 @@ impl DeliveryService {
     /// lost attempt's; `None`: not looked for). Returns whether it was sent; an agent `to`
     /// is woken by the caller.
     #[allow(clippy::too_many_arguments)]
-    async fn order_fallback(
+    pub(super) async fn order_fallback(
         &self,
         task: &Task,
         number: i64,

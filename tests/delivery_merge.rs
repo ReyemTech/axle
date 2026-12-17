@@ -11,7 +11,8 @@ use axle::clock::TestClock;
 use axle::config::ServerConfig;
 use axle::delivery::github::client::{MergeMethod, MergeRefused};
 use axle::domain::{
-    CiState, DeliveryStage, MessageKind, PrState, Project, SessionId, Severity, Task, TaskEventKind,
+    Actor, Address, CiState, DeliveryStage, Importance, Message, MessageId, MessageKind, PrState,
+    Project, SessionId, Severity, Task, TaskEventKind,
 };
 use axle::http::AppState;
 use axle::service::delivery::merge::{MergeError, MergeOutcome};
@@ -122,6 +123,89 @@ async fn fx() -> Fx {
 
 async fn fx_ghes() -> Fx {
     fx_with_api(Some("w0k"), true).await
+}
+
+#[tokio::test]
+async fn an_unowned_human_created_stack_command_reaches_the_human_once() {
+    let f = fx_with(None).await;
+    let task = f
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: f.project.id,
+                title: "Unowned stacked PR".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            task.id,
+            "https://github.com/acme/web/pull/12",
+        )
+        .await
+        .unwrap();
+    let pr = f.store.task_pr(task.id).await.unwrap().unwrap();
+
+    // A lost attempt may have written the task-thread note before it routed the fallback.
+    // That note must not suppress the separately keyed human inbox message.
+    let subject = "Register stacked PR #12 as a GitHub stack";
+    f.store
+        .insert_message(
+            &Message {
+                id: MessageId::new(),
+                project_id: Some(task.project_id),
+                from: Actor::Human,
+                to: Address::Task(task.id),
+                subject: Some(subject.into()),
+                body: "previous stack command note".into(),
+                importance: Importance::Normal,
+                task_id: Some(task.id),
+                reply_to: None,
+                created_at: T0,
+                kind: MessageKind::System,
+                options: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        f.state
+            .delivery
+            .engine_stack_command(
+                &task,
+                &pr,
+                "gh stack init --base main feat/a feat/b && gh stack submit",
+                Some(T0),
+            )
+            .await
+            .unwrap();
+    }
+
+    let thread = f.store.task_thread(task.id).await.unwrap();
+    assert_eq!(
+        thread
+            .iter()
+            .filter(|m| m.subject.as_deref() == Some(subject))
+            .count(),
+        1
+    );
+    assert_eq!(
+        thread
+            .iter()
+            .filter(|m| m.to == Address::Human
+                && m.subject.as_deref()
+                    == Some("Coordinator: Register stacked PR #12 as a GitHub stack"))
+            .count(),
+        1
+    );
 }
 
 impl Fx {

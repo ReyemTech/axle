@@ -22,7 +22,7 @@ use crate::delivery::github::stacks::RemoteStack;
 use crate::delivery::links::RepoRef;
 use crate::delivery::signal::{DeploySignal, ReleaseSignal, TaskRef};
 use crate::domain::{
-    DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task, TaskEventKind, TaskPr,
+    Actor, DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task, TaskEventKind, TaskPr,
     WakeTrigger,
 };
 use crate::mcp::defuse;
@@ -894,19 +894,40 @@ impl DeliveryService {
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
         let subject = format!("Register stacked PR #{number} as a GitHub stack");
-        if self.noted_since(task, &subject, since).await? {
-            return Ok(Effect::Already(format!(
-                "\"{subject}\" was posted by an earlier attempt"
-            )));
-        }
         let body = format!(
             "Axle has no write credential for this repository, so it did not register PR \
              #{number}'s stack on GitHub. From the PR's checkout, run:\n\n`{}`\n\nPR: {}",
             defuse(&command.replace('`', "")),
             pr.url
         );
+        // An unowned, human-created task's own thread does not deliver a system note to the
+        // human. Route the command through the same coordinator fallback used by stack order,
+        // with its own subject so the task-thread note cannot dedupe it accidentally.
+        let fallback_sent = if task.owner_agent_id.is_none() && task.created_by == Actor::Human {
+            self.order_fallback(
+                task,
+                number,
+                task.id.as_uuid(),
+                crate::delivery::engine::decide::stack_order::Coordinator::Human,
+                &format!("Coordinator: {subject}"),
+                &body,
+                since,
+            )
+            .await?
+        } else {
+            false
+        };
+        if self.noted_since(task, &subject, since).await? {
+            return Ok(Effect::Already(format!(
+                "\"{subject}\" was posted by an earlier attempt"
+            )));
+        }
         self.stack_note(task, subject.clone(), body, false).await?;
-        Ok(Effect::Done(format!("posted \"{subject}\"")))
+        Ok(Effect::Done(if fallback_sent {
+            format!("sent the stack command to the human coordinator for PR #{number}")
+        } else {
+            format!("posted \"{subject}\"")
+        }))
     }
 
     /// A system note without a wake; with `once`, only when the thread has none under
