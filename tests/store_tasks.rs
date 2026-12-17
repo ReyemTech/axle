@@ -45,7 +45,7 @@ store_matrix!(estimate_revision_is_atomic_and_append_only, |store: Arc<
             size: TaskSize::L,
             rationale: "split implementation and integration work".into(),
             event,
-            token: Some(creator.token.id),
+            token: Some(creator.session.token_id),
         })
         .await
         .unwrap()
