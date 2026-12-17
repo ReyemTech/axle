@@ -462,7 +462,9 @@ pub trait Store: Send + Sync {
     // ---- delivery: PR links and completion ----
 
     /// Adds `req.pr` to `req.task`'s stack in one transaction (the task row is locked
-    /// first). Refused (`Closed`) for a `done` / `cancelled` task. A PR the task already holds
+    /// first). Refused (`Closed`) for a `cancelled` task. A done task may take a late PR link;
+    /// when it is numbered and the project has delivery stages, the task starts `delivering`.
+    /// A PR the task already holds
     /// is `Unchanged`; a task whose own stage reached `merged` gives `AlreadyMerged` (its
     /// current PR's number). A PR whose `(repo, number)` or `url` belongs to another task
     /// gives `TakenBy`. On link: appends a row (`linked_at = now`), keeps every other row,

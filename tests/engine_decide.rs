@@ -2016,9 +2016,8 @@ store_matrix!(
     }
 );
 
-// A task marked done with its PR still open, then given a late link in another repository:
-// the late link delivers on its own. The PR from before the task was done is behind it (it is
-// no longer followed), so it does not hold the late link's Merged back.
+// A task marked done with PR #9 still open; a later link in another repository delivers
+// independently, without being held back by the earlier PR.
 store_matrix!(
     a_late_link_is_not_held_by_a_pr_from_before_done,
     |store: Arc<dyn Store>| async move {
@@ -2028,6 +2027,7 @@ store_matrix!(
             .complete(&owner, task, Completion::default())
             .await
             .unwrap();
+        clock.advance(Duration::minutes(1));
         delivery.mark_done(task).await.unwrap();
         store_snapshot(&store, &snapshot("passing")).await;
         clock.advance(Duration::minutes(1));
@@ -2044,7 +2044,7 @@ store_matrix!(
         api.change.number = 3;
         api.change.state = axle::delivery::engine::model::CrState::Merged;
         api.change.merge_commit_sha = Some("mmmmmmmm3".into());
-        api.change.merged_at = Some(T0 + Duration::minutes(1));
+        api.change.merged_at = Some(T0 + Duration::minutes(2));
         store_snapshot(&store, &api).await;
         pass(&store, &clock).run().await;
         let rows = store
@@ -2059,6 +2059,58 @@ store_matrix!(
             .find(|r| r.key.repo_path == "acme/api" && r.key.number == 3)
             .expect("the late link is decided");
         assert_eq!(row.decision, DecisionKind::Action, "{}", row.reason);
+    }
+);
+
+// A PR linked before ordinary completion into `delivering` stays in the stack when a second
+// PR is linked afterwards; the unresolved first PR blocks the second one's Merged stage.
+store_matrix!(
+    pre_completion_pr_remains_in_stack_after_another_pr_is_linked,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        tasks
+            .complete(&owner, task, Completion::default())
+            .await
+            .unwrap();
+        delivery
+            .link_pr(Caller::Human, task, "https://github.com/acme/web/pull/10")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.task.id == task && row.pr.number == Some(9)),
+            "the pre-completion PR remains in delivery tracking"
+        );
+        store_snapshot(&store, &snapshot("passing")).await;
+        let mut second = snapshot("passing");
+        second.change.number = 10;
+        second.change.state = axle::delivery::engine::model::CrState::Merged;
+        second.change.merge_commit_sha = Some("mmmmmmmm10".into());
+        second.change.merged_at = Some(T0 + Duration::minutes(1));
+        store_snapshot(&store, &second).await;
+        pass(&store, &clock).run().await;
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("stage_merged".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.key.number == 10)
+            .expect("PR #10 is decided");
+        assert_eq!(row.decision, DecisionKind::Skip, "{}", row.reason);
+        assert!(
+            row.reason.contains("stack") || row.reason.contains("PR #9"),
+            "{}",
+            row.reason
+        );
     }
 );
 

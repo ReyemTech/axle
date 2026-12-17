@@ -40,8 +40,7 @@ use super::review::ReviewService;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
-use crate::domain::{MessageKind, TaskPr};
-use crate::store::completes_into_delivering;
+use crate::domain::{MessageKind, TaskEventKind, TaskPr};
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
     InFlight, PrKey, ReadPath, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
@@ -557,12 +556,22 @@ impl RulePass {
         f: &InFlight,
         key: &PrKey,
         now: time::OffsetDateTime,
+        completed_at: Option<time::OffsetDateTime>,
     ) -> StoreResult<Vec<StackMember>> {
         let mut out = Vec::new();
         let prs = self.store.task_prs(&[f.task.id]).await?;
-        let late = prs.iter().any(|p| crate::store::late_link(&f.task, p));
+        let late_cutoff = if f.task.status == crate::domain::TaskStatus::Delivering {
+            completed_at
+        } else {
+            f.task.done_at
+        };
+        let late = prs.iter().any(|p| crate::store::late_link(&f.task, p))
+            || (f.task.status == crate::domain::TaskStatus::Delivering
+                && late_cutoff.is_some_and(|done| {
+                    prs.iter().any(|p| p.number.is_some() && p.linked_at > done)
+                }));
         for pr in prs {
-            if late && f.task.done_at.is_some_and(|done| pr.linked_at <= done) {
+            if late && late_cutoff.is_some_and(|done| pr.linked_at <= done) {
                 continue;
             }
             let Some(number) = pr.number else { continue };
@@ -2029,9 +2038,21 @@ impl RulePass {
         let completed_at = events
             .iter()
             .rev()
-            .find(|e| completes_into_delivering(e))
+            // A task may be completed before its PR is linked. Linking a numbered PR
+            // later starts delivery tracking, so its unresolved-review check needs the
+            // original completion time too, even though the Done event did not start
+            // delivery itself.
+            .find(|e| e.kind == TaskEventKind::Done)
             .map(|e| e.at);
-        let stack = self.stack(f, &key, now).await?;
+        let terminal_done_at = events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, TaskEventKind::Done | TaskEventKind::Delivered))
+            .filter(|e| {
+                e.kind == TaskEventKind::Delivered || !crate::store::completes_into_delivering(e)
+            })
+            .map(|e| e.at);
+        let stack = self.stack(f, &key, now, terminal_done_at).await?;
         let Parents {
             prs: parents,
             unlinked: unlinked_parents,

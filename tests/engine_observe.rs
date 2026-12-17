@@ -2380,7 +2380,7 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
     assert!(paths.contains(&"hivepipe/site".to_string()), "{paths:?}");
     assert_eq!(
         store.get_task(done.id).await.unwrap().unwrap().status,
-        axle::domain::TaskStatus::Done
+        axle::domain::TaskStatus::Delivering
     );
 
     let f = fx(store.clone());

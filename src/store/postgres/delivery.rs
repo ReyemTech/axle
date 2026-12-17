@@ -167,13 +167,20 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
         };
     }
     let after = prs_of(conn, task.id).await?;
+    let starts_delivery = task.status == TaskStatus::Done
+        && req.pr.number.is_some()
+        && !project_stages(conn, task.project_id).await?.is_empty();
     let updated = sqlx::query(concat!(
         "UPDATE tasks SET delivery_stage = COALESCE(delivery_stage, 'in_pr'),
-                version = version + 1, updated_at = $1
-          WHERE id = $2
+                status = CASE WHEN $1 THEN 'delivering' ELSE status END,
+                done_at = CASE WHEN $1 THEN NULL ELSE done_at END,
+                acked_at = CASE WHEN $1 THEN NULL ELSE acked_at END,
+                version = version + 1, updated_at = $2
+          WHERE id = $3
           RETURNING ",
         task_cols!()
     ))
+    .bind(starts_delivery)
     .bind(req.now)
     .bind(task.id.as_uuid())
     .fetch_one(&mut *conn)

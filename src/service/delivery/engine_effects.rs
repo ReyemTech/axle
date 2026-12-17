@@ -1053,9 +1053,9 @@ impl DeliveryService {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
         };
-        if task.owner_session_id.is_none() {
-            return Ok(Effect::Already("no session holds the task".into()));
-        }
+        // Completed tasks release their session. A late PR link can start delivery while
+        // the original owner is between sessions; the reopen transition may still claim
+        // it without a session and `wake_for_github` will notify the owner agent.
         // Decided on one completion: a task completed again since (perhaps after resolving
         // the threads) is judged afresh by the next pass, not reopened on this read.
         if let Some(decided) = found.completed_at {
@@ -1065,7 +1065,7 @@ impl DeliveryService {
                 .await?
                 .iter()
                 .rev()
-                .find(|e| crate::store::completes_into_delivering(e))
+                .find(|e| e.kind == crate::domain::TaskEventKind::Done)
                 .map(|e| e.at);
             if latest.is_some_and(|l| l != decided) {
                 return Ok(Effect::Already(
