@@ -17,8 +17,89 @@ use axle::service::tasks::{
 };
 use axle::store::{
     InboxFilter, LinkOutcome, LinkPrRequest, NewTaskPr, PriorityOutcome, PriorityRequest,
-    Recipient, Store, TaskFilter, TaskInsert, TaskOrder, priority_payload,
+    Recipient, ReviseTaskEstimateRequest, Store, TaskFilter, TaskInsert, TaskOrder,
+    TaskRequirements, TaskSize, priority_payload,
 };
+
+store_matrix!(estimate_revision_is_atomic_and_append_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let creator = env.session("creator", "claude-code").await;
+    let task = env.task(&creator, Eligibility::default()).await;
+    assert_eq!(task.size, TaskSize::M);
+    assert!(task.requirements.is_empty());
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task.id,
+        at: env.clock.now(),
+        actor: Actor::Agent(creator.agent.id, creator.session.id),
+        kind: TaskEventKind::EstimateRevised,
+        note: None,
+        payload: None,
+    };
+    let revised = env
+        .store
+        .revise_task_estimate(&ReviseTaskEstimateRequest {
+            task: task.id,
+            size: TaskSize::L,
+            rationale: "split implementation and integration work".into(),
+            event,
+            token: Some(creator.token.id),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(revised.size, TaskSize::L);
+    let events = env.store.task_events(task.id).await.unwrap();
+    let revision = events
+        .iter()
+        .find(|e| e.kind == TaskEventKind::EstimateRevised)
+        .unwrap();
+    assert_eq!(revision.payload.as_ref().unwrap()["previous_size"], "M");
+    assert_eq!(revision.payload.as_ref().unwrap()["size"], "L");
+    assert_eq!(
+        revision.note.as_deref(),
+        Some("split implementation and integration work")
+    );
+    assert!(
+        env.store
+            .revise_task_estimate(&ReviseTaskEstimateRequest {
+                task: task.id,
+                size: TaskSize::L,
+                rationale: "same estimate".into(),
+                event: TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: task.id,
+                    at: env.clock.now(),
+                    actor: Actor::Human,
+                    kind: TaskEventKind::EstimateRevised,
+                    note: None,
+                    payload: None
+                },
+                token: None,
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(
+    task_size_and_requirements_round_trip_on_insert,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session("creator", "claude-code").await;
+        let mut task = env.task(&creator, Eligibility::default()).await;
+        task.size = TaskSize::Xl;
+        task.requirements =
+            TaskRequirements::parse(&["rust".to_owned(), "sql".to_owned()]).unwrap();
+        let inserted = raw_insert(&env, task.clone(), "sized task", Priority::Normal).await;
+        let read = task_of(&env, inserted.id).await;
+        assert_eq!(read.size, TaskSize::Xl);
+        assert_eq!(read.requirements, task.requirements);
+    }
+);
 use common::pausing_store::PausingStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};

@@ -1581,6 +1581,8 @@ impl TaskService {
             request_dedupe_key: None,
             rank: None,
             priority: new.priority.unwrap_or_default(),
+            size: crate::store::TaskSize::default(),
+            requirements: crate::store::TaskRequirements::default(),
         }
     }
 
