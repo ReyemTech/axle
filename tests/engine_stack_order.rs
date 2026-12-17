@@ -510,6 +510,16 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         f.task_pr(7, Some(&other)).await
     };
     f.set(tp, t6, t7).await;
+    if retarget_refused {
+        // #7 sits in stack 3: `gh stack unstack` takes that number, not the PR's.
+        f.stub.get(
+            "/repos/acme/web/stacks?pull_request=7",
+            vec![StubResponse::ok(json!([{
+                "id": 3, "number": 3, "open": true,
+                "pull_requests": [{"number": 5, "state": "open"}, {"number": 7, "state": "open"}]
+            }]))],
+        );
+    }
     f.stub.on(
         "PATCH",
         "/repos/acme/web/pulls/7",
@@ -591,9 +601,11 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         // GitHub refused retargeting: the coordinator gets relink commands and a wake.
         let relink = f.notes(t7, "Relink stack for PR #7 (order ").await;
         assert_eq!(relink.len(), 1, "{relink:?}");
-        assert!(relink[0].contains("gh stack unstack 7"), "{relink:?}");
-        assert!(relink[0].contains("gh stack link 6..7"), "{relink:?}");
-        let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 7").await;
+        assert!(
+            relink[0].contains("gh stack unstack 3 && gh stack link 6 7"),
+            "{relink:?}"
+        );
+        let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 3").await;
         assert_eq!(addressed.len(), 1, "{addressed:?}");
         assert_eq!(addressed[0].to, Address::Agent(f.owner.agent.id));
         // An agent wake carries no task, so it is read by session.
@@ -604,6 +616,17 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
             .unwrap()
             .filter(|w| w.trigger == WakeTrigger::Restack && Some(w.id) != coordinator_wake_before);
         assert!(woken.is_some(), "agent coordinator was not woken");
+        // Once the stack is relinked, the refused retarget is tried again and goes through;
+        // the guidance is not posted twice.
+        f.stub.on(
+            "PATCH",
+            "/repos/acme/web/pulls/7",
+            vec![StubResponse::ok(json!({}))],
+        );
+        f.clock.advance(Duration::hours(1));
+        f.run(true).await;
+        assert_eq!(f.patches().len(), 2, "the retarget was not retried");
+        assert_eq!(f.notes(t7, "Relink stack for PR #7 (order ").await.len(), 1);
         return;
     }
     assert_eq!(

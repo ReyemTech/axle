@@ -398,21 +398,26 @@ pub fn bottom_in_place_with_ancestry(
     members: &[SetMember],
     ancestry: &[(i64, i64)],
 ) -> Option<i64> {
-    members
-        .iter()
-        .find(|b| {
-            let Some(bs) = &b.snapshot else {
-                return false;
-            };
-            members.iter().any(|m| {
-                m.number != b.number
-                    && m.snapshot.as_ref().is_some_and(|s| {
-                        s.change.target_branch == bs.change.source_branch
-                            || pushed(s, bs)
-                            || ancestry.contains(&(b.number, m.number))
-                    })
+    // `b` is directly or by ancestry below `m`.
+    let below = |b: &SetMember, m: &SetMember| {
+        m.number != b.number
+            && b.snapshot.as_ref().is_some_and(|bs| {
+                m.snapshot.as_ref().is_some_and(|s| {
+                    s.change.target_branch == bs.change.source_branch
+                        || pushed(s, bs)
+                        || ancestry.contains(&(b.number, m.number))
+                })
             })
-        })
+    };
+    let lowers: Vec<&SetMember> = members
+        .iter()
+        .filter(|b| members.iter().any(|m| below(b, m)))
+        .collect();
+    // In a chain of three or more, the root: a lower that is not itself above another.
+    lowers
+        .iter()
+        .find(|b| !members.iter().any(|m| below(m, b)))
+        .or(lowers.first())
         .map(|b| b.number)
 }
 
@@ -1175,6 +1180,17 @@ mod tests {
         assert_eq!(
             bottom_in_place_with_ancestry(&s.members, &s.ancestry),
             Some(8)
+        );
+    }
+
+    #[test]
+    fn the_root_of_an_ancestry_chain_is_the_bottom() {
+        // 7 is below 6, which is below 8: the lowest number is not the bottom.
+        let mut s = set(&[6, 7, 8], Coordinator::Human, None);
+        s.ancestry = vec![(6, 8), (7, 6), (7, 8)];
+        assert_eq!(
+            bottom_in_place_with_ancestry(&s.members, &s.ancestry),
+            Some(7)
         );
     }
 

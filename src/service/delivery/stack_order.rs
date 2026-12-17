@@ -561,11 +561,17 @@ impl DeliveryService {
                 // 422 does not expose a stable machine-readable reason, so phrase the
                 // recovery command conditionally.
                 let subject = format!("Relink stack for PR #{number} (order {order_task})");
+                // `gh stack unstack` takes the stack's number, not a PR's.
+                let stack = match client.stack_for_pr(&repo, number).await {
+                    Ok(Some(st)) => st.number.to_string(),
+                    _ => "<stack-number>".to_string(),
+                };
                 let body = format!(
                     "GitHub refused to retarget PR #{number} onto PR #{lower}'s branch `{}`: \
-                     {e}. If this PR is in a registered GitHub stack, unstack it and link it \
-                     again in the chosen order, bottom to top:\n\n`gh stack unstack {number} && \
-                     gh stack link {lower}..{number}`\n\nPR: {}",
+                     {e}. If this PR is in a registered GitHub stack, unstack it (the stack \
+                     number GitHub's stack page shows) and link it again in the chosen \
+                     order, bottom to top:\n\n`gh stack unstack {stack} && \
+                     gh stack link {lower} {number}`\n\nAxle retries the retarget.\n\nPR: {}",
                     plain(base),
                     pr.url
                 );
@@ -587,9 +593,14 @@ impl DeliveryService {
                         self.order_wake(agent).await;
                     }
                 }
-                return Ok(Effect::Done(format!(
-                    "GitHub refused to retarget PR #{number}; posted stack relinking guidance"
-                )));
+                // Retryable: once the stack is relinked, the retarget goes through.
+                return Ok(Effect::Failed {
+                    class: "retarget_refused".into(),
+                    message: format!(
+                        "GitHub refused to retarget PR #{number}; posted stack relinking guidance"
+                    ),
+                    retry: true,
+                });
             }
         }
         let b = plain(base);
