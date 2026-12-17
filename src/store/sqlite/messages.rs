@@ -120,6 +120,57 @@ macro_rules! human_open_rows {
     };
 }
 
+/// `inbox` for the human (binds as `inbox`'s; `?2`, `?3` unused): `inbox_rows` for the human
+/// is its open rows of mail an agent sent. The rows with a sequence are walked in
+/// `message_recipients_human_open_seq` order up to the limit, then (only under a filter, as
+/// `inbox`) the rows still without one by message, so a long unread list is never sorted.
+#[doc(hidden)]
+pub fn human_inbox_sql() -> &'static str {
+    macro_rules! part {
+        ($seq:literal, $order:literal) => {
+            concat!(
+                "SELECT * FROM (SELECT ",
+                message_cols!(),
+                ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at,
+                   r.inbox_seq AS r_seq, m.seq AS m_seq
+                 FROM message_recipients r INDEXED BY message_recipients_human_open_seq
+                 JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+                WHERE r.scope_id = ?1 AND r.recipient_agent_id IS NULL
+                  AND r.recipient_session_id IS NULL AND r.acked_at IS NULL
+                  AND m.from_agent_id IS NOT NULL AND ",
+                $seq,
+                " AND (?4 IS NULL OR m.project_id = ?4)
+                  AND (?5 IS NULL OR m.task_id = ?5)
+                  AND (?6 IS NULL OR m.importance = ?6)
+                  AND (?8 IS NULL
+                       OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                          >= ?8)
+                  AND (?9 IS NULL OR r.inbox_seq IS NULL OR r.inbox_seq > COALESCE((
+                       SELECT r.inbox_seq FROM messages m
+                         JOIN message_recipients r ON r.scope_id = ?1 AND r.message_id = m.id
+                        WHERE m.scope_id = ?1 AND m.id = ?9 AND r.inbox_seq IS NOT NULL
+                          AND r.recipient_agent_id IS NULL AND r.recipient_session_id IS NULL
+                          AND m.from_agent_id IS NOT NULL
+                        LIMIT 1), 0))
+                ORDER BY ",
+                $order,
+                " LIMIT ?7)"
+            )
+        };
+    }
+    concat!(
+        "SELECT * FROM (",
+        part!("r.inbox_seq IS NOT NULL", "r.inbox_seq"),
+        " UNION ALL ",
+        part!(
+            "r.inbox_seq IS NULL AND (?4 IS NOT NULL OR ?5 IS NOT NULL OR ?6 IS NOT NULL
+               OR ?8 IS NOT NULL)",
+            "m.seq"
+        ),
+        ") ORDER BY (r_seq IS NULL), r_seq, m_seq LIMIT ?7"
+    )
+}
+
 /// `unread_count` for the human (`?2` importance or NULL): its open rows of mail an agent sent.
 #[doc(hidden)]
 pub fn human_unread_sql() -> &'static str {
@@ -272,8 +323,16 @@ impl SqliteStore {
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         materialize(&mut tx, in_scope, to).await?;
-        assign_inbox_sequences(&mut tx, in_scope, &agent, &session).await?;
-        let rows = sqlx::query(concat!(
+        let human = to == Recipient::Human;
+        if human {
+            assign_human_inbox_sequences(&mut tx, in_scope).await?;
+        } else {
+            assign_inbox_sequences(&mut tx, in_scope, &agent, &session).await?;
+        }
+        let sql = if human {
+            human_inbox_sql()
+        } else {
+            concat!(
             "SELECT ",
             message_cols!(),
             ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at
@@ -297,18 +356,20 @@ impl SqliteStore {
             " LIMIT 1
               ), 0))
              ORDER BY (r.inbox_seq IS NULL), r.inbox_seq, m.seq LIMIT ?7"
-        ))
-        .bind(in_scope)
-        .bind(&agent)
-        .bind(&session)
-        .bind(filter.project.map(|p| p.to_string()))
-        .bind(filter.task.map(|t| t.to_string()))
-        .bind(filter.importance.map(|i| i.as_str()))
-        .bind(filter.limit.map_or(-1, i64::from))
-        .bind(filter.min_importance.map(|i| i.rank()))
-        .bind(filter.after.map(|id| id.to_string()))
-        .fetch_all(&mut *tx)
-        .await?;
+            )
+        };
+        let rows = sqlx::query(sql)
+            .bind(in_scope)
+            .bind(&agent)
+            .bind(&session)
+            .bind(filter.project.map(|p| p.to_string()))
+            .bind(filter.task.map(|t| t.to_string()))
+            .bind(filter.importance.map(|i| i.as_str()))
+            .bind(filter.limit.map_or(-1, i64::from))
+            .bind(filter.min_importance.map(|i| i.rank()))
+            .bind(filter.after.map(|id| id.to_string()))
+            .fetch_all(&mut *tx)
+            .await?;
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
             let delivered: Option<&str> = row.try_get("r_delivered_at")?;
@@ -651,6 +712,53 @@ impl SqliteStore {
 /// Assign recipient delivery order after materialization. The scope row write lock serializes
 /// inbox reads until they commit the sequence assignments and read their page. Messages that
 /// commit after this statement keep a NULL sequence and join a later page after this cursor.
+/// `assign_inbox_sequences` for the human: its open rows of mail an agent sent that have no
+/// sequence yet, found through `message_recipients_human_open_seq`.
+async fn assign_human_inbox_sequences(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+) -> StoreResult<()> {
+    const BATCH: i64 = 1000;
+    sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq WHERE id = ?1")
+        .bind(in_scope)
+        .execute(&mut *tx)
+        .await?;
+    let start: i64 = sqlx::query_scalar("SELECT inbox_seq FROM scopes WHERE id = ?1")
+        .bind(in_scope)
+        .fetch_one(&mut *tx)
+        .await?;
+    let assigned = sqlx::query(
+        "WITH candidates AS MATERIALIZED (
+             SELECT r.rowid AS rid,
+                    ROW_NUMBER() OVER (ORDER BY m.seq, r.rowid) AS ordinal
+               FROM message_recipients r INDEXED BY message_recipients_human_open_seq
+               JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+              WHERE r.scope_id = ?1 AND r.recipient_agent_id IS NULL
+                AND r.recipient_session_id IS NULL AND r.acked_at IS NULL
+                AND r.inbox_seq IS NULL AND m.from_agent_id IS NOT NULL
+              ORDER BY m.seq LIMIT ?3
+         )
+         UPDATE message_recipients
+            SET inbox_seq = ?2 + (SELECT c.ordinal FROM candidates c
+                                  WHERE c.rid = message_recipients.rowid)
+          WHERE scope_id = ?1 AND rowid IN (SELECT rid FROM candidates)",
+    )
+    .bind(in_scope)
+    .bind(start)
+    .bind(BATCH)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    if assigned > 0 {
+        sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq + ?2 WHERE id = ?1")
+            .bind(in_scope)
+            .bind(assigned)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn assign_inbox_sequences(
     tx: &mut SqliteConnection,
     in_scope: &str,

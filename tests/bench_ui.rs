@@ -170,3 +170,58 @@ bench_matrix!(
         }
     }
 );
+
+bench_matrix!(for_you, |store: Arc<dyn axle::store::Store>,
+                        raw: common::RawDb| async move {
+    let token = common::token(&*store).await;
+    let scale = common::bench::scale() / 0.1;
+    let n = |x: f64| (x * scale) as i64;
+    let mut sizes = Sizes::at(0.0);
+    sizes.tasks = n(500.0);
+    sizes.sessions = n(600.0);
+    let seeder = Seeder::new(raw, token, sizes).await;
+    let backend = seeder.backend();
+    seeder.base().await;
+    seeder.tasks().await;
+    // One message in five is the human's: 30,000 unread at the default scale.
+    seeder.ui(1, n(150_000.0), 1).await;
+    seeder.human_unread().await;
+    seeder.analyze().await;
+    let clock = Arc::new(axle::clock::TestClock::new(seeder.now));
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_UI_AUTH" => Some("none".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store.clone(), clock, config);
+    let filter = axle::store::InboxFilter {
+        limit: Some(axle::ui::activity::INBOX_LIMIT),
+        ..Default::default()
+    };
+    common::bench::timed(backend, "inbox(Human)", RUNS, || {
+        let (store, filter) = (store.clone(), filter.clone());
+        async move {
+            store
+                .inbox(
+                    axle::store::Recipient::Human,
+                    &filter,
+                    time::OffsetDateTime::now_utc(),
+                )
+                .await
+                .unwrap()
+        }
+    })
+    .await;
+    let mut best = f64::MAX;
+    let mut calls = Vec::new();
+    for _ in 0..RUNS {
+        let (ms, c) = get(&state, "/ui/activity").await;
+        best = best.min(ms);
+        calls = c;
+    }
+    println!("BENCH {backend:<8} /ui/activity  best {best:>9.1} ms");
+    for (m, n, ms) in calls.iter().take(6) {
+        println!("      {m:<40} {n:>5} calls {ms:>9.1} ms");
+    }
+});

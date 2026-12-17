@@ -529,6 +529,58 @@ store_matrix!(human_inbox, |store: Arc<dyn Store>| async move {
     );
 });
 
+store_matrix!(human_inbox_pages_past_a_sequence_batch, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let x = env.session(INFRA, "mac").await;
+    let w = env.session(WEB_APP, "mac").await;
+    // Over two batches of inbox sequences (1000 a read): the first reads leave some without.
+    let mut sent = Vec::new();
+    for i in 0..2010 {
+        let from = if i % 2 == 0 { &x } else { &w };
+        sent.push(env.send(from, Address::Human, &format!("m{i}")).await);
+    }
+    let ids = |items: Vec<axle::domain::InboxItem>| -> Vec<MessageId> {
+        items.into_iter().map(|i| i.message.id).collect()
+    };
+    let page = |limit, project, after| InboxFilter {
+        limit,
+        project,
+        after,
+        ..InboxFilter::default()
+    };
+    // A filter also lists the rows without a sequence, after the rest, in send order.
+    let web: Vec<MessageId> = sent.iter().skip(1).step_by(2).copied().collect();
+    let proj = Some(project_of(&w));
+    let all = ids(env.msgs.human_inbox(page(None, proj, None)).await.unwrap());
+    assert_eq!(all, web);
+    // No filter: the first page, in send order.
+    let first = ids(env
+        .msgs
+        .human_inbox(page(Some(100), None, None))
+        .await
+        .unwrap());
+    assert_eq!(first, sent[..100]);
+    let after = ids(env
+        .msgs
+        .human_inbox(page(Some(3), proj, Some(web[500])))
+        .await
+        .unwrap());
+    assert_eq!(after, web[501..504]);
+    // Every row has a sequence now; the unfiltered list is the whole inbox.
+    let whole = ids(env.msgs.human_inbox(page(None, None, None)).await.unwrap());
+    assert_eq!(whole, sent);
+    // An acked cursor still marks the place.
+    env.msgs.ack(Caller::Human, &[web[500]]).await.unwrap();
+    let after = ids(env
+        .msgs
+        .human_inbox(page(Some(3), proj, Some(web[500])))
+        .await
+        .unwrap());
+    assert_eq!(after, web[501..504]);
+});
+
 store_matrix!(
     unread_counts_by_importance,
     |store: Arc<dyn Store>| async move {
@@ -1973,7 +2025,8 @@ store_matrix!(
 #[tokio::test]
 async fn human_reads_use_the_human_open_index_sqlite() {
     use axle::store::sqlite::{
-        SqliteStore, human_attention_sql, human_unread_sql, urgent_attention_tasks_sql,
+        SqliteStore, human_attention_sql, human_inbox_sql, human_unread_sql,
+        urgent_attention_tasks_sql,
     };
     use sqlx::Row;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -1989,6 +2042,7 @@ async fn human_reads_use_the_human_open_index_sqlite() {
         human_unread_sql(),
         human_attention_sql(),
         urgent_attention_tasks_sql(),
+        human_inbox_sql(),
     ] {
         let plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
             .fetch_all(&pool)
