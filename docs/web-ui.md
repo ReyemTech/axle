@@ -966,8 +966,8 @@ conversation.
   head branch, not the default branch) says "Stacked on #458, which hasn't merged yet. Merge
   that one first.": merging it would land it in the parent's branch. After the parent merges
   (or closes), the button stays disabled until GitHub retargets the child to the default
-  branch. Axle reads the parent from the PRs it follows; a parent PR no task links is not
-  seen. It checks again and merges on GitHub, guarded by the
+  branch. Axle reads the parent from the PRs it follows and, for a parent PR no task links,
+  from the delivery engine's last read of the repository's open PRs. It checks again and merges on GitHub, guarded by the
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and, while the PR is in

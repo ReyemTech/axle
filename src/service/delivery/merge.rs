@@ -286,11 +286,12 @@ fn rest_snapshot(repo: &RepoRef, pr: &PullRequest) -> crate::store::PrSnapshot {
 }
 
 impl DeliveryService {
-    /// The PR `pr` is stacked on and its state, from the PR rows Axle stores (no GitHub
-    /// read): when its base is not the repository's default branch, the stack parent
-    /// (`landing::parent_of`) among the open PRs whose head is that base, else its
-    /// established finished parent. Once GitHub retargets `pr` to the default branch, there
-    /// is none.
+    /// The PR `pr` is stacked on and its state, from what Axle stores (no GitHub read): when
+    /// its base is not the repository's default branch, the stack parent
+    /// (`landing::parent_of`) among the linked open PRs whose head is that base, else a
+    /// recorded finished parent, else an open PR no task links on that head (the engine's
+    /// stored snapshots, as its `parents()` falls back to), else an established finished
+    /// parent. Once GitHub retargets `pr` to the default branch, there is none.
     async fn stack_parent(&self, pr: &TaskPr) -> Result<Option<(i64, PrState)>, MergeError> {
         let Some(base) = pr.base_ref.clone() else {
             return Ok(None);
@@ -298,7 +299,11 @@ impl DeliveryService {
         if pr.default_branch.as_deref() == Some(base.as_str()) {
             return Ok(None);
         }
-        let known = self.store.prs_by_heads(&[(pr.repo.clone(), base)]).await?;
+        let known = self
+            .store
+            .prs_by_heads(&[(pr.repo.clone(), base.clone())])
+            .await?;
+        let linked: Vec<i64> = known.iter().filter_map(|p| p.number).collect();
         // An open one first: a reused branch's merged PR must not hide a later open one. A
         // finished one counts only as an established parent (recorded by the engine, or an
         // earlier PR of the same task), not a long-lived branch's old PR (`release`).
@@ -313,9 +318,31 @@ impl DeliveryService {
                         .is_some_and(|(t, n)| t == p.task_id && Some(n) == p.number)
             })
             .collect();
-        Ok(super::landing::parent_of(pr, &open)
-            .or_else(|| super::landing::parent_of(pr, &done))
-            .and_then(|p| Some((p.number?, p.state))))
+        if let Some(p) = super::landing::parent_of(pr, &open) {
+            return Ok(p.number.map(|n| (n, p.state)));
+        }
+        let finished =
+            super::landing::parent_of(pr, &done).and_then(|p| Some((p.number?, p.state)));
+        let recorded = |n: i64| pr.stacked_on.is_some_and(|(_, r)| r == n);
+        if finished.is_some_and(|(n, _)| recorded(n)) {
+            return Ok(finished);
+        }
+        // Highest number first; the store leaves out snapshots a newer repository read
+        // did not list (no longer open).
+        let unlinked = self
+            .store
+            .open_snapshots_by_branch(
+                "github",
+                &self.engine_host,
+                &pr.repo.to_ascii_lowercase(),
+                &base,
+                crate::store::BranchSide::Head,
+            )
+            .await?
+            .into_iter()
+            .map(|s| s.key.number)
+            .find(|n| Some(*n) != pr.number && !linked.contains(n));
+        Ok(unlinked.map(|n| (n, PrState::Open)).or(finished))
     }
 
     /// A pending request is checked for its original PR even if the engine has since moved the
