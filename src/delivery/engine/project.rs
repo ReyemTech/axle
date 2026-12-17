@@ -485,8 +485,8 @@ impl Projector {
             // The child may have been rebased onto this exact parent head before this
             // observation. Treat that as a completed restack so the parent projection can
             // advance instead of retrying forever because no old parent tip remains in the
-            // child's history.
-            if let (Some(forge), Some(child_head)) = (&self.forge, child_head) {
+            // child's history. Not with ownerless branches below it: they still need the note.
+            if let (Some(forge), Some(child_head), 1) = (&self.forge, child_head, branches.len()) {
                 match forge.contains(&snap.repo, new_head, child_head).await {
                     Ok(Some(true)) => {
                         self.delivery
@@ -649,7 +649,9 @@ impl Projector {
                 Err(_) => return Ok(None),
             }
         }
-        Ok(None)
+        // No recorded tip is in the child's history (it was rebased elsewhere): still tell
+        // the owner, from the parent's previous head, rather than retry forever in silence.
+        Ok(Some(current_parent_tip.to_string()))
     }
 
     /// The forge retargeted a stacked PR itself after its parent merged: its owner is told

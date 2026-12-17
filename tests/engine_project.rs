@@ -928,6 +928,40 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_child_rebased_elsewhere_still_gets_a_note,
+    |store| async move {
+        let f = fx(store).await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        *forge.contains.lock().unwrap() = Some(false);
+
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        f.next_drain(&obs).await;
+
+        // The child moved onto a base holding none of the parent's recorded tips.
+        kid.change.head_sha = "kkkk2222".into();
+        parent.change.head_sha = "pppp3333".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        f.next_drain(&obs).await;
+
+        let notes = f
+            .notes_titled(
+                child,
+                "Restack PR #12 after parent PR #9 was force-pushed to pppp3333",
+            )
+            .await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("git rebase --onto origin/feat/parent pppp2222 &&"),
+            "{}",
+            notes[0]
+        );
+    }
+);
+
+store_matrix!(
     force_pushed_parent_notes_each_child_bottom_up,
     |store| async move {
         // 9 ← 12 (task `child`) ← 15 (task `grand`): a force-push of 9 tells only 12's
@@ -1195,6 +1229,31 @@ store_matrix!(
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(f.events_of(middle, TaskEventKind::Restack).await, 1);
+    }
+);
+
+store_matrix!(
+    a_carrier_on_the_new_parent_head_still_gets_the_carried_note,
+    |store| async move {
+        let f = fx(store).await;
+        let (owner, forge, mut parent, a, b, carrier) = f.carried_stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        *forge.contains.lock().unwrap() = Some(false);
+
+        // 18 already contains 9's new head, but ownerless 12 and 15 do not.
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, a, b, carrier];
+        *forge.contains_results.lock().unwrap() =
+            std::collections::VecDeque::from([("pppp2222".into(), "cccc1111".into(), Some(true))]);
+        f.next_drain(&obs).await;
+
+        assert_eq!(
+            f.notes_titled(owner, "Restack PR #18 after parent PR #9")
+                .await
+                .len(),
+            1
+        );
     }
 );
 
