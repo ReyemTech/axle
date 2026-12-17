@@ -3889,6 +3889,52 @@ store_matrix_raw!(
     }
 );
 
+// Human-marked Done events have a SQL NULL payload. A later PR must still be recognized as
+// a late link by both delivery query backends.
+store_matrix_raw!(
+    null_payload_done_event_keeps_late_link_in_delivery_tracking,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store).await;
+        fx.stages(&[InPr, Merged]).await;
+        let task = fx.claimed("human done", None).await;
+        fx.complete(task.id, T0).await;
+        raw.execute(&format!(
+            "UPDATE task_events SET payload = NULL WHERE task_id = '{}' AND kind = 'done'",
+            task.id
+        ))
+        .await;
+        assert!(
+            fx.store
+                .task_events(task.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == TaskEventKind::Done && event.payload.is_none())
+        );
+
+        assert!(matches!(
+            fx.link(task.id, 91).await,
+            LinkOutcome::Linked { .. }
+        ));
+        let in_flight = fx.store.delivery_in_flight().await.unwrap();
+        assert!(
+            in_flight
+                .iter()
+                .any(|row| row.task.id == task.id && row.pr.number == Some(91)),
+            "the late link stays in flight when the latest Done payload is NULL"
+        );
+        assert!(
+            fx.store
+                .followed_pr_repos(T2)
+                .await
+                .unwrap()
+                .contains(&(fx.project.id, "reyemtech/axle".to_string())),
+            "the late link's repository remains followed"
+        );
+    }
+);
+
 impl Dx {
     /// A registered GitHub project for `repo` (`owner/name`).
     async fn registered(&self, repo: &str) -> Project {

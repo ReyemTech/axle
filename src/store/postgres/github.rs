@@ -246,7 +246,7 @@ impl PostgresStore {
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
               WHERE t.status <> 'cancelled' AND p.number IS NOT NULL
-                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT (done.payload ? 'delivering')
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT COALESCE(done.payload ? 'delivering', false)
                                       THEN done.created_at END
                        FROM task_events done
                       WHERE done.task_id = t.id AND done.kind IN ('done', 'delivered')
@@ -254,7 +254,7 @@ impl PostgresStore {
                     AND EXISTS (SELECT 1 FROM task_prs late
                       WHERE late.task_id = t.id AND late.number IS NOT NULL
                         AND late.state <> 'closed'
-                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT (done.payload ? 'delivering')
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT COALESCE(done.payload ? 'delivering', false)
                                        THEN done.created_at END
                           FROM task_events done
                          WHERE done.task_id = t.id AND done.kind IN ('done', 'delivered')
@@ -339,7 +339,7 @@ impl PostgresStore {
                             AND (ot.status NOT IN ('done', 'cancelled')
                               OR o.detail->>'closing' = 'true')))
                 AND p.number IS NOT NULL
-                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT (done.payload ? 'delivering')
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT COALESCE(done.payload ? 'delivering', false)
                                       THEN done.created_at END
                        FROM task_events done
                       WHERE done.task_id = t.id AND done.kind IN ('done', 'delivered')
@@ -347,7 +347,7 @@ impl PostgresStore {
                     AND EXISTS (SELECT 1 FROM task_prs late
                       WHERE late.task_id = t.id
                         AND late.number IS NOT NULL AND late.state <> 'closed'
-                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT (done.payload ? 'delivering')
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT CASE WHEN done.kind = 'delivered' OR NOT COALESCE(done.payload ? 'delivering', false)
                                        THEN done.created_at END
                           FROM task_events done
                          WHERE done.task_id = t.id AND done.kind IN ('done', 'delivered')
@@ -460,7 +460,7 @@ impl PostgresStore {
             }
             let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
                 sqlx::query_scalar::<_, Option<OffsetDateTime>>(
-                    "SELECT CASE WHEN kind = 'delivered' OR NOT (payload ? 'delivering') THEN created_at END
+                    "SELECT CASE WHEN kind = 'delivered' OR NOT COALESCE(payload ? 'delivering', false) THEN created_at END
                       FROM task_events WHERE task_id = $1 AND kind IN ('done', 'delivered')
                       ORDER BY created_at DESC, id DESC LIMIT 1",
                 )
