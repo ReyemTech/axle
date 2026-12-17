@@ -711,7 +711,7 @@ wakes it for each outbox row and its outbox poll is only a 30-second safety net 
 Postgres while `LISTEN` is down or reconnecting, poll every 1.5 seconds). The wake and
 handoff tickers start each Postgres pass with one `EXISTS` read (`Store::wake_tick_due`,
 `Store::handoff_tick_due`) and skip the rest of the pass when it finds nothing; SQLite runs
-every pass in full. `cargo test --test idle_polls -- --ignored --nocapture` prints the store
+every pass in full. `cargo test --test server idle_polls:: -- --ignored --nocapture` prints the store
 calls per minute of the background loops on an idle store.
 
 The background leader lease (`service::leader`, one advisory lock on a dedicated

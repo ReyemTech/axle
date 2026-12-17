@@ -211,10 +211,14 @@ unrelated work; `cargo-deny-advisories.yml` checks advisories daily and opens an
 one appears. CodeQL and zizmor do not run in the merge queue: path-filtered `main` pushes
 and the weekly scans cover those changes.
 
-`scripts/ci/affected-tests.sh` holds the path map, in one place. It prints the test
-binaries to build (`tests`), the nextest filter, `pg`, and the shard matrix (`shards`):
+`scripts/ci/affected-tests.sh` holds the path map, in one place. The map selects test
+units: each `tests/<unit>.rs` file and `tests/<unit>/` directory is a module of one area test
+binary (`tests/areas/<area>.rs`, or `tests/ui/main.rs`), listed by `scripts/ci/test-units.sh`.
+The script prints the area binaries to build (`tests`), the selected units (`units`), the
+nextest filter (a unit is `binary(=<area>) & test(/^<unit>::/)`), `pg`, and the shard matrix
+(`shards`):
 
-| Changed path | Test binaries |
+| Changed path | Test units |
 |---|---|
 | `src/lib.rs`, `src/main.rs`, `src/config*`, `src/store/mod.rs`, `src/store/metered.rs`, `src/store/{sqlite,postgres}/{mod,common}.rs`, `src/http/mod.rs`, `Cargo.*`, `build.rs`, `tests/common/**`, `tests/fixtures/**` | everything |
 | `src/store/<area>.rs`, `src/store/{sqlite,postgres}/<area>.rs` | `store_<area>*` (every `store_*` when none exists), `store_scope`, `pg_rls`, `sqlite_scope_lint`, `query_count` |
@@ -229,7 +233,8 @@ binaries to build (`tests`), the nextest filter, `pg`, and the shard matrix (`sh
 | `src/http/**` (not `mod.rs`) | `http_*` |
 | `src/embed/**` | `server_builder`, `engine_extend` |
 | `src/cli/**` | `cli`, `cli_*` |
-| `tests/<name>.rs`, `tests/<dir>/**` | that test's own binary |
+| `tests/<name>.rs`, `tests/<dir>/**` | that unit (everything when no area declares it) |
+| `tests/areas/**` | everything |
 | `docs/**`, `*.md` outside `src/`, `LICENSE` | none |
 | `tests/harness/**` | none (the `changes` job shellchecks them on every PR) |
 | anything else (`.github/**`, `.config/**`, the rest of `src/`) | everything |
@@ -270,7 +275,7 @@ archive download and extract). The script counts the test definitions (`#[test]`
 | under 1000 tests | `[1,2]` | `build-tests` archive, then `test (1/2)`, `test (2/2)` |
 | more, or everything (always off pull requests) | `[1,2,3,4]` | `build-tests` archive, then four shards |
 
-The archive path compiles the selected binaries once with `pg-tests` into a nextest archive
+The archive path compiles the selected area binaries once with `pg-tests` into a nextest archive
 (`build-tests`) and runs it in shards, each with its own Postgres, using the `ci` profile in
 `.config/nextest.toml`. One retry is allowed; a recovered failure remains visible in the
 nextest summary and uploaded JUnit report. Rust build caches are saved in each PR's own cache
