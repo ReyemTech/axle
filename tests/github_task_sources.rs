@@ -284,7 +284,8 @@ async fn projects_v2_reader_filters_current_todo_status_and_repo() {
             "nodes": [
                 {"content":{"id":"I_1","number":1,"repository":{"nameWithOwner":"acme/web"}},"fieldValueByName":{"name":"Todo"}},
                 {"content":{"id":"I_2","number":2,"repository":{"nameWithOwner":"acme/web"}},"fieldValueByName":{"name":"Done"}},
-                {"content":{"id":"I_3","number":3,"repository":{"nameWithOwner":"other/web"}},"fieldValueByName":{"name":"Todo"}}
+                {"content":{"id":"I_3","number":3,"repository":{"nameWithOwner":"other/web"}},"fieldValueByName":{"name":"Todo"}},
+                {"content":{},"fieldValueByName":{"name":"Todo"}}
             ],
             "pageInfo":{"hasNextPage":false,"endCursor":null}
         }}}
@@ -310,6 +311,19 @@ async fn projects_v2_reader_filters_current_todo_status_and_repo() {
         stub.requests()[0].authorization.as_deref(),
         Some("Bearer ghp_read")
     );
+}
+
+#[tokio::test]
+async fn issue_access_probe_accepts_pr_only_issues_response() {
+    let stub = GithubStub::start().await;
+    let mut pr = issue_with(11, "PR_11", &[], "open");
+    pr["pull_request"] = json!({"url":"https://api.github.com/repos/acme/web/pulls/11"});
+    stub.get(
+        "/repos/acme/web/issues?state=open&per_page=1&page=1",
+        vec![StubResponse::ok(json!([pr]))],
+    );
+    let (client, _db) = client(&stub).await;
+    assert_eq!(client.probe_issue_access(&repo()).await, Ok(()));
 }
 
 #[tokio::test]

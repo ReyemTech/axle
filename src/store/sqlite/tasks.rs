@@ -28,16 +28,16 @@ use super::common::{
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
     scope: &str,
-    transitioned: &Transitioned,
+    task: &Task,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    let (key, kind) = match transitioned.task.status {
+    let (key, kind) = match task.status {
         TaskStatus::Claimed => ("started", "comment_started"),
         TaskStatus::Done => ("completed", "comment_completed_close"),
         _ => return Ok(()),
     };
     let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id=?1 AND task_id=?2")
-        .bind(scope).bind(transitioned.task.id.to_string()).fetch_all(&mut *tx).await?;
+        .bind(scope).bind(task.id.to_string()).fetch_all(&mut *tx).await?;
     for r in refs {
         let source: String = r.try_get("source")?;
         if source != "github" {
@@ -47,10 +47,10 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let external_id: String = r.try_get("external_id")?;
         let url: String = r.try_get("canonical_url")?;
         let metadata: String = r.try_get("metadata_json")?;
-        let payload = serde_json::json!({"task_id": transitioned.task.id, "task_title": transitioned.task.title, "url": url, "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
         sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,0,?8,?8)")
             .bind(scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
-            .bind(format!("task:{}:{key}:{host}:{external_id}", transitioned.task.id))
+            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
             .bind(kind).bind(payload).bind(ts::enc(now))
             .execute(&mut *tx).await?;
     }
@@ -400,18 +400,7 @@ async fn claim_locked(
         )
         .await?;
         if task.status == TaskStatus::Claimed {
-            enqueue_source_lifecycle_in(
-                conn,
-                in_scope,
-                &Transitioned {
-                    task: task.clone(),
-                    children_complete: Vec::new(),
-                    unblocked: Vec::new(),
-                    ancestors: Vec::new(),
-                },
-                req.now,
-            )
-            .await?;
+            enqueue_source_lifecycle_in(conn, in_scope, task, req.now).await?;
         }
     } else {
         blocked_by = unsatisfied_in(conn, in_scope, task).await?;
@@ -1344,7 +1333,7 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let done = transition_in(&mut tx, in_scope, req, None).await?;
         if let Some(done) = &done {
-            enqueue_source_lifecycle_in(&mut tx, in_scope, done, req.now).await?;
+            enqueue_source_lifecycle_in(&mut tx, in_scope, &done.task, req.now).await?;
         }
         tx.commit().await?;
         Ok(done)
@@ -1443,7 +1432,7 @@ impl SqliteStore {
             let step = subtree_step(&req.root, id, task.status);
             match transition_in(&mut tx, in_scope, &step, None).await? {
                 Some(t) => {
-                    enqueue_source_lifecycle_in(&mut tx, in_scope, &t, req.root.now).await?;
+                    enqueue_source_lifecycle_in(&mut tx, in_scope, &t.task, req.root.now).await?;
                     transitions.push(t);
                 }
                 None => {

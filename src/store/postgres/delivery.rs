@@ -457,6 +457,9 @@ async fn apply_project_delivery(
             });
         }
     }
+    for task in &moved {
+        super::tasks::enqueue_source_lifecycle_in(conn, task, d.updated_at).await?;
+    }
     let unblocked = unblock_done(conn, &moved, d.updated_at, Actor::Human, token, unblock).await?;
     Ok(StagesApplied {
         stages: d.stages.clone(),
@@ -616,7 +619,7 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(LinkedTransition::Missed);
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, req.now).await?;
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned.task, req.now).await?;
         tx.commit().await?;
         Ok(LinkedTransition::Applied {
             link: outcome,
@@ -826,7 +829,7 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(None);
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, t.now).await?;
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned.task, t.now).await?;
         if let Some(link) = linked {
             insert_stage(&mut tx, task.id, DeliveryStage::InPr, t.now).await?;
             let event = pr_linked_event(task.id, &link.url, t.event.actor, t.now);
@@ -844,6 +847,11 @@ impl PostgresStore {
         // The lock order (see `TASK_LOCK`): finishing a task locks the tasks waiting on it.
         task_lock(&mut tx).await?;
         let moved = advance_locked(&mut tx, m).await?;
+        if let Some(moved) = &moved {
+            for task in std::iter::once(&moved.task).chain(&moved.ancestors) {
+                super::tasks::enqueue_source_lifecycle_in(&mut tx, task, m.now).await?;
+            }
+        }
         if moved.is_some() {
             tx.commit().await?;
         } else {
@@ -895,7 +903,7 @@ impl PostgresStore {
             unblocked,
             ancestors: moved,
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, now).await?;
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned.task, now).await?;
         tx.commit().await?;
         Ok(Some(transitioned))
     }

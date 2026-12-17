@@ -450,6 +450,9 @@ async fn apply_project_delivery(
             });
         }
     }
+    for task in &moved {
+        super::tasks::enqueue_source_lifecycle_in(conn, in_scope, task, d.updated_at).await?;
+    }
     let unblocked = unblock_done(
         conn,
         in_scope,
@@ -621,7 +624,7 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(LinkedTransition::Missed);
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned, req.now)
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned.task, req.now)
             .await?;
         tx.commit().await?;
         Ok(LinkedTransition::Applied {
@@ -814,7 +817,8 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned, t.now).await?;
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned.task, t.now)
+            .await?;
         if let Some(link) = linked {
             insert_stage(&mut tx, in_scope, task.id, DeliveryStage::InPr, t.now).await?;
             let event = pr_linked_event(task.id, &link.url, t.event.actor, t.now);
@@ -831,6 +835,11 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let moved = advance_locked(&mut tx, in_scope, m).await?;
+        if let Some(moved) = &moved {
+            for task in std::iter::once(&moved.task).chain(&moved.ancestors) {
+                super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, task, m.now).await?;
+            }
+        }
         if moved.is_some() {
             tx.commit().await?;
         } else {
@@ -882,7 +891,8 @@ impl SqliteStore {
             unblocked,
             ancestors: moved,
         };
-        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned, now).await?;
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &transitioned.task, now)
+            .await?;
         tx.commit().await?;
         Ok(Some(transitioned))
     }

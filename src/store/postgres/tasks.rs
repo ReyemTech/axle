@@ -28,16 +28,16 @@ use super::common::{
 
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut PgConnection,
-    transitioned: &Transitioned,
+    task: &Task,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
-    let (key, kind) = match transitioned.task.status {
+    let (key, kind) = match task.status {
         TaskStatus::Claimed => ("started", "comment_started"),
         TaskStatus::Done => ("completed", "comment_completed_close"),
         _ => return Ok(()),
     };
     let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE task_id=$1")
-        .bind(transitioned.task.id.as_uuid()).fetch_all(&mut *tx).await?;
+        .bind(task.id.as_uuid()).fetch_all(&mut *tx).await?;
     for r in refs {
         let source: String = r.try_get("source")?;
         if source != "github" {
@@ -47,10 +47,10 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let external_id: String = r.try_get("external_id")?;
         let url: String = r.try_get("canonical_url")?;
         let metadata: serde_json::Value = r.try_get("metadata_json")?;
-        let payload = serde_json::json!({"task_id": transitioned.task.id, "task_title": transitioned.task.title, "url": url, "metadata": metadata});
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": metadata});
         sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,$5,$6,0,$7,$8) ON CONFLICT (scope_id,effect_key) DO NOTHING")
             .bind(Uuid::new_v4()).bind(&host).bind(&external_id)
-            .bind(format!("task:{}:{key}:{host}:{external_id}", transitioned.task.id))
+            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
             .bind(kind).bind(payload).bind(now).bind(now)
             .execute(&mut *tx).await?;
     }
@@ -288,17 +288,7 @@ async fn claim_locked(
     if let Some(task) = &claimed {
         record_event(conn, task, &claim_event(&previous, req), Some(c.token)).await?;
         if task.status == TaskStatus::Claimed {
-            enqueue_source_lifecycle_in(
-                conn,
-                &Transitioned {
-                    task: task.clone(),
-                    children_complete: Vec::new(),
-                    unblocked: Vec::new(),
-                    ancestors: Vec::new(),
-                },
-                req.now,
-            )
-            .await?;
+            enqueue_source_lifecycle_in(conn, task, req.now).await?;
         }
     } else {
         blocked_by = unsatisfied_in(conn, task).await?;
@@ -1241,7 +1231,7 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         let done = transition_in(&mut tx, req, None).await?;
         if let Some(done) = &done {
-            enqueue_source_lifecycle_in(&mut tx, done, req.now).await?;
+            enqueue_source_lifecycle_in(&mut tx, &done.task, req.now).await?;
         }
         tx.commit().await?;
         Ok(done)
@@ -1330,7 +1320,7 @@ impl PostgresStore {
             let step = subtree_step(&req.root, id, task.status);
             match transition_in(&mut tx, &step, None).await? {
                 Some(t) => {
-                    enqueue_source_lifecycle_in(&mut tx, &t, req.root.now).await?;
+                    enqueue_source_lifecycle_in(&mut tx, &t.task, req.root.now).await?;
                     transitions.push(t);
                 }
                 None => {

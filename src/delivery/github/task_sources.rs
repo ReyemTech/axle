@@ -218,7 +218,9 @@ impl GithubTaskSource {
                         field.clone(),
                         todo.clone(),
                     );
-                    if !project_items.contains_key(&key) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        project_items.entry(key)
+                    {
                         let current = self
                             .client
                             .list_project_issues(
@@ -229,8 +231,7 @@ impl GithubTaskSource {
                             )
                             .await
                             .map_err(adapter_error)?;
-                        project_items
-                            .insert(key, current.into_iter().map(|item| item.number).collect());
+                        entry.insert(current.into_iter().map(|item| item.number).collect());
                     }
                 }
             }

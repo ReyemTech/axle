@@ -18,9 +18,9 @@ use axle::service::delivery::{DeliveryError, DeliveryService};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskError, TaskService};
 use axle::store::{
-    CompleteRequest, DoneFilter, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition,
-    NewTaskPr, SignalInsert, StageMove, StageMoved, Store, StoreError, TaskFilter, TaskInsert,
-    TransitionRequest,
+    CompleteRequest, DoneFilter, ExternalRef, LeaseUpdate, LinkOutcome, LinkPrRequest,
+    LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, Store, StoreError,
+    TaskFilter, TaskInsert, TaskSourceEffectClaim, TransitionRequest,
 };
 use time::macros::datetime;
 use uuid::Uuid;
@@ -2347,6 +2347,20 @@ store_matrix!(last_stage_delivers, |store: Arc<dyn Store>| async move {
     let fx = Fx::new(store).await;
     fx.stages(&[InPr, Merged]).await;
     let task = fx.delivering("ship", None, 12).await;
+    fx.store
+        .insert_external_ref(&ExternalRef {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "final-stage-issue".into(),
+            task_id: task.id,
+            project_id: task.project_id,
+            canonical_url: "https://github.com/owner/repo/issues/12".into(),
+            metadata_json: r#"{"repository":"owner/repo","number":12}"#.into(),
+            created_at: T1,
+            updated_at: T1,
+        })
+        .await
+        .unwrap();
     assert_eq!(task.delivery_stage, Some(InPr));
 
     let moved = fx.advance(task.id, Merged, T2).await.expect("moves");
@@ -2366,10 +2380,76 @@ store_matrix!(last_stage_delivers, |store: Arc<dyn Store>| async move {
     );
     assert_eq!(ev.at, T2);
     assert_eq!(ev.payload, Some(serde_json::json!({ "stage": "merged" })));
+    let effects = fx
+        .store
+        .claim_task_source_effects(TaskSourceEffectClaim {
+            now: T2,
+            lease: time::Duration::minutes(1),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|e| e.kind == "comment_completed_close")
+            .count(),
+        1
+    );
+    assert!(effects.iter().any(|e| e.effect_key.contains("completed")));
 
     // A done task never moves again.
     assert!(fx.advance(task.id, Released, T3).await.is_none());
 });
+
+store_matrix!(
+    project_delivery_completion_enqueues_source_effect,
+    |store: Arc<dyn Store>| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store).await;
+        fx.stages(&[InPr, Merged]).await;
+        let task = fx.delivering("ship from project delivery", None, 14).await;
+        fx.store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "project-delivery-issue".into(),
+                task_id: task.id,
+                project_id: task.project_id,
+                canonical_url: "https://github.com/owner/repo/issues/14".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":14}"#.into(),
+                created_at: T1,
+                updated_at: T1,
+            })
+            .await
+            .unwrap();
+        let mut delivery = ProjectDelivery::defaults(&fx.project, T2);
+        delivery.stages = vec![InPr];
+        let applied = fx
+            .store
+            .set_project_delivery(&delivery, None, None)
+            .await
+            .unwrap();
+        assert!(applied.finished.iter().any(|f| f.task.id == task.id));
+        assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
+        let effects = fx
+            .store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: T2,
+                lease: time::Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| e.kind == "comment_completed_close")
+                .count(),
+            1
+        );
+    }
+);
 
 store_matrix!(
     done_at_only_at_final_stage,

@@ -134,9 +134,9 @@ struct ProjectsV2Item {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectsV2Content {
-    id: String,
-    number: i64,
-    repository: ProjectsV2Repository,
+    id: Option<String>,
+    number: Option<i64>,
+    repository: Option<ProjectsV2Repository>,
 }
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -816,12 +816,8 @@ impl GithubClient {
             .get_fresh::<Vec<GithubIssue>>(repo, "/issues?state=open&per_page=1&page=1")
             .await?
         {
-            Fetched::Fresh { body, .. }
-                if body.iter().all(|issue| issue.pull_request.is_none()) =>
-            {
-                Ok(())
-            }
-            Fetched::Fresh { .. } | Fetched::NotModified => Err(GhError::Decode),
+            Fetched::Fresh { .. } => Ok(()),
+            Fetched::NotModified => Err(GhError::Decode),
         }
     }
 
@@ -879,8 +875,12 @@ impl GithubClient {
                 let Some(content) = item.content else {
                     continue;
                 };
-                if content
-                    .repository
+                let (Some(node_id), Some(number), Some(repository)) =
+                    (content.id, content.number, content.repository)
+                else {
+                    continue;
+                };
+                if repository
                     .name_with_owner
                     .eq_ignore_ascii_case(&expected_repo)
                     && item
@@ -889,8 +889,8 @@ impl GithubClient {
                         .is_some_and(|v| v.name == todo_value)
                 {
                     issues.push(GithubProjectIssue {
-                        node_id: content.id,
-                        number: content.number,
+                        node_id,
+                        number,
                         status: item.field_value_by_name.map(|v| v.name),
                     });
                 }
