@@ -363,37 +363,6 @@ pub async fn supervisor_gone() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backoff_doubles_to_the_cap_and_resets_after_a_stable_run() {
-        let policy = Policy {
-            first_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
-            stable_after: Duration::from_secs(60),
-            ..Policy::default()
-        };
-        let mut b = Backoff::new(policy);
-        let quick = Duration::from_secs(2);
-        let waits: Vec<u64> = (0..7).map(|_| b.after_failure(quick).as_secs()).collect();
-        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
-        assert_eq!(b.after_failure(Duration::from_secs(61)).as_secs(), 1);
-        assert_eq!(b.after_failure(quick).as_secs(), 2);
-    }
-
-    #[test]
-    fn exit_codes() {
-        assert_eq!(Outcome::Stopped.exit_code(), 0);
-        let gave_up = Outcome::GaveUp {
-            child: "web",
-            failures: 5,
-        };
-        assert_eq!(gave_up.exit_code(), 1);
-    }
-}
-
 /// Whether `axl serve` with `config` runs as the supervisor: role `all`, `AXL_SUPERVISE`
 /// not off, on Unix, and a database two processes can share (not in-memory SQLite).
 pub fn supervises(config: &crate::config::ServerConfig) -> bool {
@@ -504,4 +473,35 @@ pub async fn serve_all(
     )
     .await;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_to_the_cap_and_resets_after_a_stable_run() {
+        let policy = Policy {
+            first_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            stable_after: Duration::from_secs(60),
+            ..Policy::default()
+        };
+        let mut b = Backoff::new(policy);
+        let quick = Duration::from_secs(2);
+        let waits: Vec<u64> = (0..7).map(|_| b.after_failure(quick).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(b.after_failure(Duration::from_secs(61)).as_secs(), 1);
+        assert_eq!(b.after_failure(quick).as_secs(), 2);
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(Outcome::Stopped.exit_code(), 0);
+        let gave_up = Outcome::GaveUp {
+            child: "web",
+            failures: 5,
+        };
+        assert_eq!(gave_up.exit_code(), 1);
+    }
 }
