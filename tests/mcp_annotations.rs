@@ -41,6 +41,9 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("task_renew", (false, false, false, false)),
     ("task_release", (false, false, false, false)),
     ("task_complete", (false, false, false, false)),
+    // Without `capabilities` it only reads; with them it replaces the whole profile, and the
+    // same list again changes nothing.
+    ("capability_profile", (false, true, true, false)),
 ];
 
 const READ_ONLY: &[&str] = &[

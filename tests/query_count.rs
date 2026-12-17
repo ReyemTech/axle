@@ -768,7 +768,8 @@ async fn store_calls_per_route() {
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
-    budget("mcp fetch_inbox", &fetch_inbox, 7);
+    // `available_tasks` is ranked by fit: one read of the caller's capability profile.
+    budget("mcp fetch_inbox", &fetch_inbox, 8);
     budget("mcp task_list", &task_list, 11);
     // Every authenticated call checks its token and grants in one read, and an MCP call
     // resolves its caller with two more (its machine alias and its session); projects and
