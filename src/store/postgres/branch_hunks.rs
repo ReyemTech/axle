@@ -16,7 +16,8 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // The rule is the `WHERE`: another head not older than the stored set, or the same
         // head from the hook over a PR's patches whenever it was read (a webhook-driven PR
-        // read can land between the hook's read and its report).
+        // read can land between the hook's read and its report). The later read time stays,
+        // so an older read of another head never replaces a head seen since.
         let done = sqlx::query(
             "INSERT INTO task_branch_hunks
                     (task_id, branch, head, source, hunks, observed_at, updated_at)
@@ -24,7 +25,8 @@ impl PostgresStore {
               WHERE EXISTS (SELECT 1 FROM tasks WHERE id = $1)
              ON CONFLICT (scope_id, task_id, branch) DO UPDATE
                 SET head = excluded.head, source = excluded.source, hunks = excluded.hunks,
-                    observed_at = excluded.observed_at, updated_at = excluded.updated_at
+                    observed_at = GREATEST(task_branch_hunks.observed_at, excluded.observed_at),
+                    updated_at = excluded.updated_at
               WHERE (task_branch_hunks.head <> excluded.head
                      AND task_branch_hunks.observed_at <= excluded.observed_at)
                  OR (task_branch_hunks.head = excluded.head

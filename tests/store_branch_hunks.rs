@@ -217,7 +217,27 @@ store_matrix!(
         );
         let rows = store.task_branch_hunks(task).await.unwrap();
         assert_eq!((rows[0].source, &rows[0].set), (HunkSource::Hook, &widened));
-        assert_eq!(rows[0].observed_at, T0);
+        // The later read time stays: the server saw this head at T0 + 5 s.
+        assert_eq!(rows[0].observed_at, t1);
+        // So a delayed read of another head from before that is refused.
+        let t_mid = T0 + Duration::seconds(3);
+        assert!(
+            !write(
+                &*store,
+                task,
+                "feat/a",
+                SHA2,
+                HunkSource::Hook,
+                &padded,
+                t_mid
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!(
+            (rows[0].head.as_str(), rows[0].source),
+            (SHA1, HunkSource::Hook)
+        );
     }
 );
 
