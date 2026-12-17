@@ -2403,7 +2403,10 @@ store_matrix!(resumed_late_link_is_decided_again, |store: Arc<
     assert!(round.reason.contains("task is done"), "{round:?}");
 
     clock.advance(Duration::minutes(1));
-    let moved = store.resume_late_links(clock.now()).await.unwrap();
+    let moved = store
+        .resume_late_links(clock.now(), clock.now() - Duration::minutes(5))
+        .await
+        .unwrap();
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].status, axle::domain::TaskStatus::Delivering);
     let mut s = s.clone();

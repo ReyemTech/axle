@@ -297,9 +297,14 @@ impl Engine {
         report.finished = finished;
         report.failed = failed;
         // A done task whose PR was linked late, before links started delivery themselves,
-        // goes back to delivering, so this pass's rules act on its PR.
+        // goes back to delivering, so this pass's rules act on its PR. Only on a snapshot
+        // from the last two reconciles: one this drain could not refresh may be stale.
         if reconcile {
-            match self.store.resume_late_links(now).await {
+            match self
+                .store
+                .resume_late_links(now, now - 2 * self.reconcile_gap())
+                .await
+            {
                 Ok(moved) => {
                     for t in moved {
                         (self.log)(format!(
