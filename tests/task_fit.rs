@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use axle_mcp::service::task_fit::{
+use axle::service::task_fit::{
     CapabilityState, FitBucket, RankedFit, aged_score, capability_fit, compare_ranked,
     include_candidate,
 };
-use axle_mcp::store::{CapabilityId, TaskRequirements, TaskSize};
+use axle::store::{CapabilityId, TaskRequirements, TaskSize};
 use time::OffsetDateTime;
 
 fn req(ids: &[&str]) -> TaskRequirements {
@@ -46,7 +46,7 @@ fn capable_unknown_and_incapable_have_distinct_semantics() {
     profile.insert(git, CapabilityState::Incapable);
     assert_eq!(
         capability_fit(&requirements, &profile).match_state,
-        axle_mcp::service::task_fit::RequirementMatch::Incapable
+        axle::service::task_fit::RequirementMatch::Incapable
     );
     assert_eq!(
         capability_fit(&req(&["unknown"]), &BTreeMap::new()).score,
