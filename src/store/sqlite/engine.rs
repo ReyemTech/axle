@@ -995,7 +995,7 @@ impl SqliteStore {
                     COUNT(DISTINCT e.idempotency_key) AS event_count,
                     MAX(e.first_seen_at) AS latest_at
                FROM engine_actions e
-               JOIN task_prs p ON p.task_id = e.task_id AND p.scope_id = e.scope_id
+               JOIN task_prs p ON p.task_id = e.task_id AND p.scope_id = ?1
                     AND p.repo = e.repo_path AND p.number = e.number AND p.head_sha = e.head_sha
               WHERE e.scope_id = ?1 AND e.rule = 'dequeue_note'
                 AND e.action_kind = 'note_dequeued' AND e.idempotency_key IS NOT NULL

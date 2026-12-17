@@ -1210,21 +1210,22 @@ async fn repeated_dequeue_needs(
     labels: &mut Labels<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
+    // The evidence first: it is usually empty, and then no task list is read for it.
+    let evidence = state
+        .store
+        .repeated_dequeues_since(now - Duration::hours(24))
+        .await?;
+    if evidence.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut active = Vec::new();
     for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
         active.extend(labels.tasks_in(status).await?);
-    }
-    if active.is_empty() {
-        return Ok(Vec::new());
     }
     let by_id: std::collections::HashMap<TaskId, Task> =
         active.into_iter().map(|task| (task.id, task)).collect();
     let ids: Vec<TaskId> = by_id.keys().copied().collect();
     let linked = labels.task_prs(&ids).await?;
-    let evidence = state
-        .store
-        .repeated_dequeues_since(now - Duration::hours(24))
-        .await?;
     let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
     for removal in evidence {
@@ -1274,7 +1275,7 @@ async fn repeated_dequeue_needs(
             plan_html: None,
             waited: waited(now, removal.latest_at),
             since: latest,
-            task_id: Some(task_id.to_string()),
+            task_id: None,
             plan_id: None,
             message_id: None,
             importance: "high",
