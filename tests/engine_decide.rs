@@ -2402,17 +2402,27 @@ store_matrix!(resumed_late_link_is_decided_again, |store: Arc<
     assert_eq!(round.decision, DecisionKind::Skip, "{round:?}");
     assert!(round.reason.contains("task is done"), "{round:?}");
 
+    // The PR has not been read since: nothing resumes on the older snapshot.
     clock.advance(Duration::minutes(1));
+    let tick = clock.now();
+    assert!(
+        store
+            .resume_late_links("github.com", tick, tick)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A read in this tick (a new head) shows it open.
+    let mut s = s.clone();
+    s.change.head_sha = "aaaaaaaa2".into();
+    s.taken_at = tick;
+    store_snapshot(&store, &s).await;
     let moved = store
-        .resume_late_links(clock.now(), clock.now() - Duration::minutes(5))
+        .resume_late_links("github.com", tick, tick)
         .await
         .unwrap();
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].status, axle::domain::TaskStatus::Delivering);
-    let mut s = s.clone();
-    s.change.head_sha = "aaaaaaaa2".into();
-    s.taken_at = clock.now();
-    store_snapshot(&store, &s).await;
     pass(&store, &clock).run().await;
     let round = newest(store.clone(), "review_round").await.unwrap();
     assert_eq!(round.decision, DecisionKind::Action, "{round:?}");

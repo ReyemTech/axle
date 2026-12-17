@@ -224,19 +224,20 @@ async fn record_link(
 }
 
 /// The `done` tasks `resume_late_links` moves, with the URL of each one's newest open late
-/// link: one a snapshot taken since `since` still shows open. Binds: since.
+/// link: one a snapshot taken since `since` still shows open. Binds: since, host.
 const LATE_DONE_SQL: &str = "SELECT t.id, p.url FROM tasks t
        JOIN task_prs p ON p.task_id = t.id
        JOIN project_delivery d ON d.project_id = t.project_id
       WHERE t.status = 'done' AND d.stages <> '[]'::jsonb
         AND p.number IS NOT NULL AND p.state = 'open' AND p.linked_at > t.done_at
         AND EXISTS (SELECT 1 FROM pr_snapshots snap
-             WHERE snap.forge = 'github' AND snap.repo_path = p.repo
+             WHERE snap.forge = 'github' AND snap.host = $2 AND snap.repo_path = p.repo
                AND snap.number = p.number AND snap.state = 'open' AND snap.taken_at >= $1)
       ORDER BY t.id, p.linked_at DESC";
 
 /// `resume_late_links`' move of one task, guarded by the same rule as `LATE_DONE_SQL`, so a
-/// task moves once (a concurrent mover re-reads `status` and misses). Binds: now, id, since.
+/// task moves once (a concurrent mover re-reads `status` and misses). Binds: now, id, since,
+/// host.
 static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE tasks SET status = 'delivering', done_at = NULL, acked_at = NULL,
@@ -249,7 +250,7 @@ static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
                  WHERE p.task_id = tasks.id AND p.number IS NOT NULL
                    AND p.state = 'open' AND p.linked_at > tasks.done_at
                    AND EXISTS (SELECT 1 FROM pr_snapshots snap
-                        WHERE snap.forge = 'github' AND snap.repo_path = p.repo
+                        WHERE snap.forge = 'github' AND snap.host = $4 AND snap.repo_path = p.repo
                           AND snap.number = p.number AND snap.state = 'open'
                           AND snap.taken_at >= $3))
             AND NOT EXISTS (SELECT 1 FROM task_stages s
@@ -640,6 +641,7 @@ impl PostgresStore {
 
     pub(super) async fn resume_late_links(
         &self,
+        host: &str,
         now: OffsetDateTime,
         since: OffsetDateTime,
     ) -> StoreResult<Vec<Task>> {
@@ -648,6 +650,7 @@ impl PostgresStore {
         task_lock(&mut tx).await?;
         let rows: Vec<(Uuid, String)> = sqlx::query_as(LATE_DONE_SQL)
             .bind(since)
+            .bind(host)
             .fetch_all(&mut *tx)
             .await?;
         let mut moved = Vec::new();
@@ -662,6 +665,7 @@ impl PostgresStore {
                 .bind(now)
                 .bind(id)
                 .bind(since)
+                .bind(host)
                 .fetch_optional(&mut *tx)
                 .await?
             else {

@@ -4437,7 +4437,13 @@ store_matrix!(resume_late_links_moves_old_late_link_once, |store: Arc<
     assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
     // Only a snapshot taken since `since` that shows the PR open counts.
     observed(&*store, 7, "open", T1).await;
-    assert!(store.resume_late_links(T2, T2).await.unwrap().is_empty());
+    assert!(
+        store
+            .resume_late_links("github.com", T2, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         fx.get(task.id).await.status,
         TaskStatus::Done,
@@ -4445,7 +4451,7 @@ store_matrix!(resume_late_links_moves_old_late_link_once, |store: Arc<
     );
     observed(&*store, 7, "open", T2).await;
 
-    let moved = store.resume_late_links(T2, T2).await.unwrap();
+    let moved = store.resume_late_links("github.com", T2, T2).await.unwrap();
     assert_eq!(
         moved.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![task.id]
@@ -4472,7 +4478,13 @@ store_matrix!(resume_late_links_moves_old_late_link_once, |store: Arc<
         .count();
     assert_eq!(done, 1, "no completion or delivery event is added");
 
-    assert!(store.resume_late_links(T3, T2).await.unwrap().is_empty());
+    assert!(
+        store
+            .resume_late_links("github.com", T3, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let events = store.task_events(task.id).await.unwrap();
     assert_eq!(resumed_events(&events), 1, "a second pass is a no-op");
 
@@ -4497,11 +4509,23 @@ store_matrix_raw!(
             .await;
         observed(&*store, 7, "merged", T2).await;
         observed(&*store, 8, "closed", T2).await;
-        assert!(store.resume_late_links(T2, T2).await.unwrap().is_empty());
+        assert!(
+            store
+                .resume_late_links("github.com", T2, T2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A row still open whose fresh snapshot says merged is not resumed either.
         raw.execute("UPDATE task_prs SET state = 'open' WHERE number = 7")
             .await;
-        assert!(store.resume_late_links(T2, T2).await.unwrap().is_empty());
+        assert!(
+            store
+                .resume_late_links("github.com", T2, T2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         for id in [merged.id, closed.id] {
             assert_eq!(fx.get(id).await.status, TaskStatus::Done);
             assert_eq!(resumed_events(&store.task_events(id).await.unwrap()), 0);
@@ -4545,7 +4569,13 @@ store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
     for n in [11, 12] {
         observed(&*store, n, "open", T3).await;
     }
-    assert!(store.resume_late_links(T3, T3).await.unwrap().is_empty());
+    assert!(
+        store
+            .resume_late_links("github.com", T3, T3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for id in [early.id, bare.id, delivered.id] {
         assert_eq!(fx.get(id).await.status, TaskStatus::Done);
     }

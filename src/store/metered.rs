@@ -2776,12 +2776,13 @@ impl Store for MeteredStore {
 
     async fn resume_late_links(
         &self,
+        host: &str,
         now: OffsetDateTime,
         since: OffsetDateTime,
     ) -> StoreResult<Vec<Task>> {
         self.timed(
             "resume_late_links",
-            self.inner.resume_late_links(now, since),
+            self.inner.resume_late_links(host, now, since),
         )
         .await
     }

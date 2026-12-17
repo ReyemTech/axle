@@ -750,12 +750,14 @@ pub trait Store: Send + Sync {
     /// Moves each `done` task with an open late link (a numbered PR linked after `done_at`,
     /// state `open`), in a project with delivery stages and whose own stage has not reached
     /// Merged, into `delivering`, as `link_pr` now does on such a link: for links made
-    /// before it did. The PR's GitHub snapshot must show it open and be taken at or after
-    /// `since`, so a PR that merged or closed unseen is never resumed. Writes what that
+    /// before it did. The PR's GitHub snapshot on `host` must show it open and be taken at
+    /// or after `since` (the engine passes its tick's start: an observation this tick made),
+    /// so a PR that merged or closed unseen is not resumed. Writes what that
     /// link writes (stage In PR, a `pr_linked` event with `resumed`, the parent rule).
     /// Guarded on `status = 'done'`, so a task moves once; returns the tasks it moved.
     async fn resume_late_links(
         &self,
+        host: &str,
         now: OffsetDateTime,
         since: OffsetDateTime,
     ) -> StoreResult<Vec<Task>>;
