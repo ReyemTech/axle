@@ -25,10 +25,11 @@ struct Fixture {
     owner: Resolved,
     other: Resolved,
     task: TaskId,
+    _file: common::TempDb,
 }
 
 async fn fixture() -> Fixture {
-    let (store, _file) = common::sqlite_store().await;
+    let (store, file) = common::sqlite_store().await;
     let clock = Arc::new(TestClock::new(NOW));
     let token = common::token(&*store).await;
     let owner = IdentityService::resolve(
@@ -118,6 +119,7 @@ async fn fixture() -> Fixture {
         owner,
         other,
         task: task.id,
+        _file: file,
     }
 }
 
