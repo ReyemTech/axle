@@ -642,9 +642,10 @@ pub static KEYS: [KeySpec; 52] = [
         label: "Planning model",
         help: "The model a plan you approve is written on, per harness: the agent drafts it in \
                a subagent on this model, whatever model it runs itself. A harness not listed, \
-               or best, uses the best model Axle knows for it (claude-code: claude-opus-5-5; \
-               others: the agent's most capable model). On this page, one harness = model per \
-               line.",
+               or best, uses the best model its machine reports (claude-code: the highest of \
+               mythos, fable, opus, sonnet and haiku, else fable; codex: the app-server's \
+               default; others: the agent's most capable model). On this page, one harness = \
+               model per line.",
         kind: Kind::PlanningModels,
         per_project: true,
         enforced: true,
@@ -1319,11 +1320,29 @@ pub fn risk_presets_from_fields(groups: &[PresetFields<'_>]) -> Result<Value, St
 /// The longest model name `work.planning_model` takes.
 const MAX_MODEL_NAME: usize = 100;
 
-/// The model `best` plans on for `harness`, where Axle knows one; `None` leaves the choice
-/// to the agent (its most capable model).
-pub fn best_planning_model(harness: &str) -> Option<&'static str> {
+/// Claude Code's model lines, most capable first. Neither Claude Code nor Codex says which
+/// model is the most capable, and Claude Code's `default` is the everyday model (Opus), not
+/// the top one, so the order is fixed here.
+const CLAUDE_LINES: &[&str] = &["mythos", "fable", "opus", "sonnet", "haiku"];
+
+/// The model `best` plans on for `harness`, given the models its machine reported
+/// (`reported`, possibly none). Claude Code: the reported alias of the highest line in
+/// `CLAUDE_LINES`, else `fable` (the Agent tool maps an alias to the newest model of its
+/// line). Codex: the model its app-server marks default. Others, or nothing reported for
+/// Codex: `None`, the agent's most capable model.
+pub fn best_planning_model(
+    harness: &str,
+    reported: &[crate::store::ReportedModel],
+) -> Option<String> {
     match harness {
-        "claude-code" => Some("claude-opus-5-5"),
+        "claude-code" => Some(
+            CLAUDE_LINES
+                .iter()
+                .find(|line| reported.iter().any(|m| m.id == **line))
+                .unwrap_or(&"fable")
+                .to_string(),
+        ),
+        "codex" => reported.iter().find(|m| m.is_default).map(|m| m.id.clone()),
         _ => None,
     }
 }
@@ -1869,13 +1888,23 @@ impl Effective {
             .filter(|n| *n > 0)
     }
 
+    /// The model `work.planning_model` sets for `harness`; `None` for `best` or none set.
+    pub fn planning_model_set(&self, harness: &str) -> Option<String> {
+        self.value("work.planning_model")[harness]
+            .as_str()
+            .filter(|m| *m != "best")
+            .map(str::to_string)
+    }
+
     /// `work.planning_model` for `harness`: its model, or for `best` (or none set) the best
-    /// one Axle knows (`best_planning_model`); `None` means the agent's most capable model.
-    pub fn planning_model(&self, harness: &str) -> Option<String> {
-        match self.value("work.planning_model")[harness].as_str() {
-            Some(m) if m != "best" => Some(m.to_string()),
-            _ => best_planning_model(harness).map(str::to_string),
-        }
+    /// of `reported` (`best_planning_model`); `None` means the agent's most capable model.
+    pub fn planning_model(
+        &self,
+        harness: &str,
+        reported: &[crate::store::ReportedModel],
+    ) -> Option<String> {
+        self.planning_model_set(harness)
+            .or_else(|| best_planning_model(harness, reported))
     }
 
     /// `work.max_parallel_builds`: autonomy's busy-session limit per machine.
@@ -2309,11 +2338,31 @@ mod tests {
         assert!(spec.validate(&json!("x")).is_err());
         let d = Effective::defaults();
         assert_eq!(
-            d.planning_model("claude-code").as_deref(),
-            Some("claude-opus-5-5")
+            d.planning_model("claude-code", &[]).as_deref(),
+            Some("fable")
         );
-        assert_eq!(d.planning_model("codex"), None);
-        assert_eq!(d.planning_model("nonesuch"), None);
+        assert_eq!(d.planning_model("codex", &[]), None);
+        assert_eq!(d.planning_model("nonesuch", &[]), None);
+        let m = |id: &str, is_default| crate::store::ReportedModel {
+            id: id.into(),
+            display_name: String::new(),
+            resolved: None,
+            is_default,
+        };
+        // Claude Code: the highest line reported, whatever its `default` is.
+        let claude = [m("default", true), m("opus", false), m("sonnet", false)];
+        assert_eq!(
+            d.planning_model("claude-code", &claude).as_deref(),
+            Some("opus")
+        );
+        let claude = [m("sonnet", false), m("fable", false), m("mythos", false)];
+        assert_eq!(
+            d.planning_model("claude-code", &claude).as_deref(),
+            Some("mythos")
+        );
+        // Codex: the app-server's default.
+        let codex = [m("gpt-a", false), m("gpt-b", true)];
+        assert_eq!(d.planning_model("codex", &codex).as_deref(), Some("gpt-b"));
     }
 
     #[test]

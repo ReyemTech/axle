@@ -894,6 +894,24 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "put_agent_models",
+            self.inner.put_agent_models(agent, models, now),
+        )
+        .await
+    }
+
+    async fn reported_models(&self) -> StoreResult<Vec<HarnessModels>> {
+        self.timed("reported_models", self.inner.reported_models())
+            .await
+    }
+
     async fn create_session(
         &self,
         id: SessionId,

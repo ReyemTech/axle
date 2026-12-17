@@ -178,6 +178,8 @@ struct Behaviour {
     /// Answer `account/rateLimits/read` with `tests/fixtures/codex/rate_limits_read.json`
     /// (otherwise it is "method not found", as on an app-server without it).
     rate_limits: bool,
+    /// Answer `model/list` (otherwise "method not found").
+    models: bool,
 }
 
 /// A `thread/resume` answer of a little over `pad` bytes, built in one buffer (no second
@@ -221,6 +223,19 @@ impl Stub {
                             continue;
                         }
                         let answer = match method {
+                            "model/list" if behaviour.models => json!({"id": id, "result": {
+                                "data": [
+                                    {"id": "gpt-6.3-astra", "model": "gpt-6.3-astra",
+                                     "displayName": "GPT-6.3 Astra", "isDefault": true,
+                                     "hidden": false},
+                                    {"id": "gpt-hidden", "model": "gpt-hidden",
+                                     "displayName": "Hidden", "isDefault": false, "hidden": true},
+                                    {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol",
+                                     "displayName": "GPT-6.2 Sol", "isDefault": false,
+                                     "hidden": false},
+                                ],
+                                "nextCursor": null,
+                            }}),
                             "account/rateLimits/read" if behaviour.rate_limits => {
                                 json!({"id": id, "result": fixture("rate_limits_read.json")})
                             }
@@ -243,6 +258,7 @@ impl Stub {
                                 };
                                 json!({"id": id, "result": {
                                     "thread": {"id": THREAD, "turns": []},
+                                    "model": "gpt-own",
                                     "initialTurnsPage": {"data": data, "nextCursor": null},
                                 }})
                             }
@@ -964,4 +980,85 @@ async fn codex_unsupported_stops_polling() {
     // The wake channel is not touched.
     assert!(a.check().await);
     assert_eq!(a.reason(), None);
+}
+
+#[tokio::test]
+async fn codex_reports_its_models_once_per_connection() {
+    let behaviour = Behaviour {
+        models: true,
+        ..Behaviour::default()
+    };
+    let (_dir, stub, a) = connected_with(behaviour, Duration::from_secs(300)).await;
+    let models = a.models().await.expect("the app-server's models");
+    let got: Vec<_> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.is_default))
+        .collect();
+    assert_eq!(got, [("gpt-6.3-astra", true), ("gpt-6.2-sol", false)]);
+    assert_eq!(models[0].display_name, "GPT-6.3 Astra");
+    assert!(a.models().await.is_none(), "asked once per connection");
+    let asked = stub.methods().iter().filter(|m| *m == "model/list").count();
+    assert_eq!(asked, 1);
+}
+
+#[tokio::test]
+async fn codex_without_model_list_fails_open() {
+    // The stub answers `model/list` with "method not found".
+    let (_dir, stub, a) = connected_with(Behaviour::default(), Duration::from_secs(300)).await;
+    assert!(a.models().await.is_none());
+    assert!(stub.methods().iter().any(|m| m == "model/list"));
+    // The wake channel is untouched and still delivers.
+    assert!(a.check().await);
+    assert_eq!(a.reason(), None);
+    assert_eq!(
+        a.deliver(&Delivery::new("hi", None, false)).await,
+        PokeOutcome::Sent
+    );
+}
+
+#[tokio::test]
+async fn codex_planning_wake_starts_the_turn_on_its_model() {
+    let (_dir, stub, a) = connected().await;
+    // An ordinary wake: no model, the thread keeps its own.
+    assert_eq!(
+        a.deliver(&Delivery::new("mail", None, false)).await,
+        PokeOutcome::Sent
+    );
+    assert!(
+        stub.last("turn/start").unwrap()["params"]
+            .get("model")
+            .is_none()
+    );
+    stub.turn("turn/completed", "turn-1");
+    wait_turn(&a, TurnState::Idle).await;
+    // A planning wake: on the planning model.
+    let mut plan = Delivery::new("plan it", None, false);
+    plan.model = Some("gpt-6.3-astra".into());
+    assert_eq!(a.deliver(&plan).await, PokeOutcome::Sent);
+    assert_eq!(
+        stub.last("turn/start").unwrap()["params"]["model"],
+        "gpt-6.3-astra"
+    );
+    stub.turn("turn/completed", "turn-2");
+    wait_turn(&a, TurnState::Idle).await;
+    // The next other wake switches the thread back to its own model, once.
+    assert_eq!(
+        a.deliver(&Delivery::new("build", None, false)).await,
+        PokeOutcome::Sent
+    );
+    assert_eq!(
+        stub.last("turn/start").unwrap()["params"]["model"],
+        "gpt-own"
+    );
+    stub.turn("turn/completed", "turn-3");
+    wait_turn(&a, TurnState::Idle).await;
+    assert_eq!(
+        a.deliver(&Delivery::new("more", None, false)).await,
+        PokeOutcome::Sent
+    );
+    assert!(
+        stub.last("turn/start").unwrap()["params"]
+            .get("model")
+            .is_none()
+    );
 }

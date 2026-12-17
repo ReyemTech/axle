@@ -252,6 +252,29 @@ struct Conn {
     /// The running turn's id, or `None` when idle.
     turn: watch::Receiver<Option<String>>,
     watcher: tokio::task::JoinHandle<()>,
+    /// The thread's model when it was resumed (`thread/resume`'s `model`).
+    own_model: Option<String>,
+    /// A planning wake switched the thread to another model (`turn/start`'s `model` holds
+    /// for later turns too), so the next other wake switches it back to `own_model`.
+    switched: StdMutex<bool>,
+}
+
+impl Conn {
+    /// `turn/start` for `d`: on a planning wake's model, or back on the thread's own model
+    /// after one, else on whatever the thread runs.
+    async fn turn_start(&self, d: &Delivery) -> Result<(), RpcError> {
+        let switched = *self.switched.lock().expect("switched lock");
+        let model = match &d.model {
+            Some(m) => Some(m.as_str()),
+            None if switched => self.own_model.as_deref(),
+            None => None,
+        };
+        self.rpc
+            .request("turn/start", start_params(&self.thread, d, model))
+            .await?;
+        *self.switched.lock().expect("switched lock") = d.model.is_some();
+        Ok(())
+    }
 }
 
 impl Drop for Conn {
@@ -282,6 +305,8 @@ pub struct CodexAdapter {
     /// The account's rate limits; shared with the connection's notification watcher.
     rate_limits: Arc<StdMutex<RateLimits>>,
     limit_poll: Duration,
+    /// `model/list` was asked on the current connection (reset when one opens).
+    models_asked: StdMutex<bool>,
 }
 
 impl CodexAdapter {
@@ -307,6 +332,7 @@ impl CodexAdapter {
             retry: StdMutex::new(Backoff::default()),
             rate_limits: Arc::new(StdMutex::new(RateLimits::default())),
             limit_poll: LIMIT_POLL,
+            models_asked: StdMutex::new(false),
         }
     }
 
@@ -457,6 +483,11 @@ impl CodexAdapter {
             thread: thread.to_string(),
             turn,
             watcher,
+            own_model: resumed
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            switched: StdMutex::new(false),
         })
     }
 
@@ -472,13 +503,8 @@ impl CodexAdapter {
         if !self.still_bound(&conn.thread) {
             return self.unbound();
         }
-        let params = json!({
-            "threadId": conn.thread,
-            "input": [{ "type": "text", "text": d.text }],
-            "clientUserMessageId": d.id,
-        });
-        match conn.rpc.request("turn/start", params).await {
-            Ok(_) => PokeOutcome::Sent,
+        match conn.turn_start(d).await {
+            Ok(()) => PokeOutcome::Sent,
             Err(e) => self.failed(&e, "turn/start"),
         }
     }
@@ -491,6 +517,20 @@ impl CodexAdapter {
         }
         PokeOutcome::Failed(format!("Codex {what} failed: {e}"))
     }
+}
+
+/// `turn/start` for delivery `d` on `thread`, on `model` when one is given (Codex keeps it
+/// for the thread's later turns too).
+pub fn start_params(thread: &str, d: &Delivery, model: Option<&str>) -> Value {
+    let mut params = json!({
+        "threadId": thread,
+        "input": [{ "type": "text", "text": d.text }],
+        "clientUserMessageId": d.id,
+    });
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    params
 }
 
 /// `thread/resume` without the thread's history: `excludeTurns` leaves `thread.turns` empty,
@@ -621,6 +661,7 @@ impl WakeAdapter for CodexAdapter {
         match self.open(&thread, &via).await {
             Ok(c) => {
                 *conn = Some(Arc::new(c));
+                *self.models_asked.lock().expect("models lock") = false;
                 *self.reason.lock().expect("reason lock") = None;
                 self.retry.lock().expect("retry lock").succeeded();
                 true
@@ -793,6 +834,25 @@ impl WakeAdapter for CodexAdapter {
             windows,
         })
     }
+
+    /// Asks `model/list` once per connection. Fail open: an app-server without it, an error
+    /// or an empty list reports nothing, and the wake channel is left alone.
+    async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
+        let conn = self.current().await?;
+        {
+            let mut asked = self.models_asked.lock().expect("models lock");
+            if *asked {
+                return None;
+            }
+            *asked = true;
+        }
+        let answer = conn
+            .rpc
+            .request_within("model/list", json!({"limit": 100}), LIMIT_READ_TIMEOUT)
+            .await
+            .ok()?;
+        Some(crate::bridge::models::codex_models(&answer)).filter(|m| !m.is_empty())
+    }
 }
 
 impl CodexAdapter {
@@ -808,13 +868,8 @@ impl CodexAdapter {
         if !validity.is_valid().await {
             return None;
         }
-        let params = json!({
-            "threadId": conn.thread,
-            "input": [{ "type": "text", "text": d.text }],
-            "clientUserMessageId": d.id,
-        });
-        match conn.rpc.request("turn/start", params).await {
-            Ok(_) => Some(PokeOutcome::Sent),
+        match conn.turn_start(d).await {
+            Ok(()) => Some(PokeOutcome::Sent),
             Err(e) => Some(self.failed(&e, "turn/start")),
         }
     }

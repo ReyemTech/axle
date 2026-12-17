@@ -34,6 +34,7 @@ struct Env {
     wake: Arc<WakeService>,
     tasks: Arc<TaskService>,
     messages: Arc<MessageService>,
+    bus: EventBus,
     _db: common::TempDb,
 }
 
@@ -71,7 +72,7 @@ impl Env {
         );
         let messages = Arc::new(
             MessageService::new(store.clone(), clock.clone())
-                .with_events(bus)
+                .with_events(bus.clone())
                 .with_wake(wake.clone()),
         );
         Self {
@@ -80,6 +81,7 @@ impl Env {
             wake,
             tasks,
             messages,
+            bus,
             _db: db,
         }
     }
@@ -428,6 +430,66 @@ async fn plan_decision_wakes_owner_and_sanctions() {
     assert!(!task.sanctioned, "requesting changes sanctions nothing");
     assert_eq!(env.woken(&b, WakeTrigger::HumanDecision).await, 1);
     assert_eq!(env.sent().await, 2);
+}
+
+/// A wake about a task in `planning` names the model to plan on (Claude Code with nothing
+/// reported: `fable`); a wake about a task past its plan names none.
+#[tokio::test]
+async fn planning_wakes_carry_the_planning_model() {
+    let env = Env::new().await;
+    let mut events = env.bus.subscribe();
+    let a = env.session_of(PA, "a").await;
+    let b = env.session_of(PB, "b").await;
+    let gated = |key: &'static str| {
+        let env = &env;
+        async move {
+            env.human_task_with(
+                key,
+                NewTask {
+                    title: "plan first".into(),
+                    requires_plan: Some(true),
+                    ..NewTask::default()
+                },
+            )
+            .await
+        }
+    };
+    let approved = gated(PA).await;
+    let revised = gated(PB).await;
+    env.claim(&a, approved.id).await;
+    env.claim(&b, revised.id).await;
+    let (_, plan_a) = env
+        .tasks
+        .propose_plan(&a, approved.id, "1".into(), None)
+        .await
+        .unwrap();
+    let (_, plan_b) = env
+        .tasks
+        .propose_plan(&b, revised.id, "1".into(), None)
+        .await
+        .unwrap();
+    env.idle(&a).await;
+    env.idle(&b).await;
+    env.tasks
+        .approve_plan(approved.id, plan_a.id)
+        .await
+        .unwrap();
+    env.tasks
+        .request_plan_changes(revised.id, plan_b.id, "split it")
+        .await
+        .unwrap();
+    let mut models = std::collections::HashMap::new();
+    while let Ok(e) = events.try_recv() {
+        if let axle::events::Event::WakeRequested { session, model, .. } = e {
+            models.insert(session, model);
+        }
+    }
+    assert_eq!(models.get(&a.session.id), Some(&None), "{models:?}");
+    assert_eq!(
+        models.get(&b.session.id),
+        Some(&Some("fable".to_string())),
+        "{models:?}"
+    );
 }
 
 #[tokio::test]

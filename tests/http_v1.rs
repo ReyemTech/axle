@@ -1232,6 +1232,7 @@ async fn events_wait_for_relay_startup_before_subscribing() {
             text: "after relay startup".into(),
             steer_ok: true,
             id: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1261,6 +1262,7 @@ async fn wake_requested_reaches_only_its_session() {
             text: "[axl from the human] hi".into(),
             steer_ok: true,
             id: None,
+            model: None,
         })
         .await
         .unwrap();
@@ -1273,6 +1275,7 @@ async fn wake_requested_reaches_only_its_session() {
             text: "autonomy prompt".into(),
             steer_ok: false,
             id: Some("wake-autonomy-1".into()),
+            model: None,
         })
         .await
         .unwrap();

@@ -710,7 +710,8 @@ async fn store_calls_per_route() {
     // Plan cards read their tasks' newest `plan_submitted` events in one read, for the model
     // each plan was written on: one more call on every page whose top bar computes the
     // shared counts (home, activity, board, projects, project page, settings, needs, task
-    // page, engine), and on hiding a card in place.
+    // page, engine), and on hiding a card in place. The settings page also reads the models
+    // each machine reported (`reported_models`, one read) for the planning-model row.
     budget("top bar", &pulse, 26);
     budget("top bar, computed", &pulse_cold, 26);
     budget("top bar, shared", &pulse_shared, 1);
@@ -754,8 +755,8 @@ async fn store_calls_per_route() {
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 26);
-    budget("settings, a project", &settings_project, 26);
+    budget("settings", &settings, 27);
+    budget("settings, a project", &settings_project, 27);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.

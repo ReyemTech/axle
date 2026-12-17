@@ -13,6 +13,7 @@ pub mod codex_rpc;
 pub mod copilot_rpc;
 pub mod drivers;
 pub mod embedding;
+pub mod models;
 pub mod natives;
 pub mod opencode_api;
 pub mod project;
@@ -410,6 +411,8 @@ struct Inner {
     /// The server has no `POST /v1/wake/pending` (it answered 404): an older server, never
     /// asked again by this process.
     wake_pending_missing: std::sync::atomic::AtomicBool,
+    /// Claude Code's models were asked for (`models::probe_claude`): once per process.
+    claude_models_asked: std::sync::atomic::AtomicBool,
     events_too_old: std::sync::atomic::AtomicBool,
     /// The warnings logged so far (`Bridge::warn`), oldest first.
     warnings: StdMutex<Vec<String>>,
@@ -522,6 +525,7 @@ impl Bridge {
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
                 wake_pending_missing: std::sync::atomic::AtomicBool::new(false),
+                claude_models_asked: std::sync::atomic::AtomicBool::new(false),
                 warnings: StdMutex::default(),
             }),
         }
@@ -1184,15 +1188,48 @@ impl Bridge {
     /// is not a bridge problem, and the reading is dropped (a newer one follows).
     async fn report_limits(&self, http: &reqwest::Client) {
         let adapter = self.inner.adapter.lock().expect("adapter lock").clone();
-        if let Some(adapter) = adapter
+        if let Some(adapter) = &adapter
             && let Some(reading) = adapter.limits().await
             && let Ok(body) = serde_json::to_value(&reading)
         {
             let _ = self.post(http, "limits", body).await;
         }
+        if let Some(adapter) = &adapter
+            && let Some(models) = adapter.models().await
+        {
+            self.report_models(http, models).await;
+        }
+        // Claude Code lists its models only to a probe of its own, run once per process in
+        // the background (it can take seconds).
+        if self.inner.config.harness == "claude-code"
+            && !self
+                .inner
+                .claude_models_asked
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            && let Some(bin) = models::find_claude(std::env::var("PATH").ok().as_deref())
+        {
+            let (bridge, http) = (self.clone(), http.clone());
+            tokio::spawn(async move {
+                if let Some(models) = models::probe_claude(&bin, models::CLAUDE_PROBE_TIMEOUT).await
+                {
+                    bridge.report_models(&http, models).await;
+                }
+            });
+        }
         if let Some(body) = self.statusline_limits() {
             let _ = self.post(http, "limits", body).await;
         }
+    }
+
+    /// Sends the harness's models (`POST /v1/models`); fail-open like the limits.
+    async fn report_models(
+        &self,
+        http: &reqwest::Client,
+        models: Vec<crate::store::ReportedModel>,
+    ) {
+        let session = self.inner.config.session_id;
+        let body = json!({ "session_id": session, "models": models });
+        let _ = self.post(http, "models", body).await;
     }
 
     /// The statusline's limits file as a `POST /v1/limits` body, when it changed since it

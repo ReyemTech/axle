@@ -1014,6 +1014,19 @@ impl Store for PostgresStore {
         PostgresStore::list_agents(self, limit).await
     }
 
+    async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[super::ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::put_agent_models(self, agent, models, now).await
+    }
+
+    async fn reported_models(&self) -> StoreResult<Vec<super::HarnessModels>> {
+        PostgresStore::reported_models(self).await
+    }
+
     async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
         PostgresStore::agent_options(self, search).await
     }

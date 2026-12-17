@@ -153,6 +153,7 @@ pub const TABLES: &[TableSpec] = &[
         identity: None, columns: [
         "id" => Uuid, "project_id" => Uuid, "host" => Text, "harness" => Text,
         "created_at" => Ts, "merged_into" => Uuid, "capabilities_json" => Json,
+        "models" => Json, "models_at" => Ts,
     ]),
     export!("agent_cursors", key: ["agent_id", "project_id"], order: "agent_id, project_id",
         deferred: [], identity: None, columns: [

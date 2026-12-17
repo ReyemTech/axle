@@ -46,6 +46,7 @@ fn wake_event(
     text: String,
     steer_ok: bool,
     id: Option<String>,
+    model: Option<String>,
 ) -> Event {
     let autonomy = matches!(
         trigger,
@@ -59,6 +60,7 @@ fn wake_event(
             text,
             steer_ok,
             id,
+            model,
         }
     } else {
         Event::WakeRequested {
@@ -68,6 +70,7 @@ fn wake_event(
             text,
             steer_ok,
             id,
+            model,
         }
     }
 }
@@ -581,6 +584,7 @@ impl WakeService {
                         text.clone(),
                         false,
                         self.wake_id(session.id, trigger).await,
+                        self.planning_model(session.id, task).await,
                     ))
                     .await;
                 }
@@ -916,6 +920,7 @@ impl WakeService {
                 text,
                 false,
                 self.wake_id(session, trigger).await,
+                self.planning_model(session, task).await,
             ))
             .await;
         }
@@ -1036,6 +1041,7 @@ impl WakeService {
             text,
             steer_ok(WakeTrigger::Restack, true),
             Some(id.to_string()),
+            None,
         ))
         .await
     }
@@ -1733,6 +1739,7 @@ impl WakeService {
             wake_text(WakeTrigger::Restack, None),
             false,
             Some(id.to_string()),
+            None,
         ))
         .await
     }
@@ -1917,6 +1924,7 @@ impl WakeService {
             text,
             false,
             self.wake_id(session, trigger).await,
+            None,
         ))
         .await;
         Ok(Some(session))
@@ -2851,6 +2859,10 @@ impl WakeService {
             text,
             steer_ok(trigger, owns_task),
             self.wake_id(session, trigger).await,
+            match task {
+                Some(t) => self.planning_model(session, t).await,
+                None => None,
+            },
         ))
         .await;
     }
@@ -2920,6 +2932,7 @@ impl WakeService {
             // Sent once the session is idle: nothing to steer.
             false,
             Some(new_wake_id()),
+            None,
         ))
         .await;
     }
@@ -3010,6 +3023,20 @@ impl WakeService {
         if let Some(bus) = &self.events {
             bus.emit(event).await;
         }
+    }
+
+    /// For a wake about `task` while it is in `planning`: the model `session`'s agent writes
+    /// the plan on (`work.planning_model`), so the bridge can start the turn on it. `None`
+    /// for any other task, and when the lookups fail (the wake goes out without it).
+    async fn planning_model(&self, session: SessionId, task: &Task) -> Option<String> {
+        if task.status != crate::domain::TaskStatus::Planning {
+            return None;
+        }
+        let session = self.store.get_session(session).await.ok()??;
+        let agent = self.store.get_agent(session.agent_id).await.ok()??;
+        crate::service::settings::planning_model(&*self.store, task.project_id, &agent)
+            .await
+            .ok()?
     }
 }
 

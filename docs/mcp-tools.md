@@ -704,14 +704,16 @@ status is `planning` and the result adds `next_step`:
 {
   "status": "planning",
   "plan_state": "drafting",
-  "next_step": "This task needs a plan the human approves before any work. Draft the spec or plan in a subagent on `claude-opus-5-5` (work.planning_model), then submit it with task_propose_plan, passing `model` (for a parent spanning projects, list the subtasks per project), and wait for the approval message. Until then you cannot create subtasks, block, review or complete it.",
+  "next_step": "This task needs a plan the human approves before any work. Draft the spec or plan in a subagent on `fable` (work.planning_model), then submit it with task_propose_plan, passing `model` (for a parent spanning projects, list the subtasks per project), and wait for the approval message. Until then you cannot create subtasks, block, review or complete it.",
   "…": "…"
 }
 ```
 
 The model is the one [`work.planning_model`](configuration.md#settings-in-the-database)
 names for your harness in the task's project; where it names none (`best` on a harness Axle
-knows no best model for) the step says "your most capable model".
+knows no best model for, or Codex before its app-server reported a list) the step says
+"your most capable model". For Codex it adds that turns Axle wakes the agent for on this
+task already run on the model.
 
 When `next` finds nothing: `{ "task": null, "note": "no open task you are eligible for in github.com/acme/web-app" }`.
 

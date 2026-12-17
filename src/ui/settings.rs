@@ -191,6 +191,9 @@ pub struct SettingRow {
     pub error: Option<String>,
     /// The risk-tiers row's "Test a path" answer and "What this covers"; `None` elsewhere.
     pub cover: Option<Cover>,
+    /// The planning-model row: the models each machine's harness reported, one line per
+    /// host and harness, in words; empty elsewhere.
+    pub reported: Vec<String>,
 }
 
 /// What a `delivery.auto_merge_tiers` value covers: each preset it names, then its own
@@ -424,10 +427,14 @@ struct RowContext {
     /// Key → the projects that set it, `(name, link)`.
     overridden_in: HashMap<String, Vec<(String, String)>>,
     effective: crate::settings::Effective,
+    /// What each host's harnesses reported they can run (the planning-model row).
+    reported: Vec<crate::store::HarnessModels>,
 }
 
 impl RowContext {
-    async fn load(state: &AppState, scope: SettingScope) -> UiResult<Self> {
+    /// `reported`: read what the machines reported, for a page or row showing the
+    /// planning-model row.
+    async fn load(state: &AppState, scope: SettingScope, reported: bool) -> UiResult<Self> {
         let mut all = state.store.list_projects().await?;
         all.sort_by(|a, b| {
             a.display_name
@@ -462,6 +469,11 @@ impl RowContext {
             all,
             overridden_in,
             effective,
+            reported: if reported {
+                state.store.reported_models().await?
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -493,6 +505,9 @@ impl RowContext {
                 .collect();
             r.fields = preset_fields(&e.value, &order);
         }
+        if matches!(e.spec.kind, Kind::PlanningModels) {
+            r.reported = reported_lines(&self.reported);
+        }
         if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
             r.cover = Some(cover(&e.value, custom, test));
             if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {
@@ -515,6 +530,31 @@ fn project_of(scope: SettingScope) -> Option<ProjectId> {
         SettingScope::User => None,
         SettingScope::Project(p) => Some(p),
     }
+}
+
+/// One line per host and harness: `codex on mac: gpt-6.3-astra (default), gpt-6.2-sol`; a
+/// Claude Code alias names the model it maps to (`fable = claude-fable-5-2`).
+fn reported_lines(reported: &[crate::store::HarnessModels]) -> Vec<String> {
+    reported
+        .iter()
+        .map(|h| {
+            let models: Vec<String> = h
+                .models
+                .iter()
+                .map(|m| {
+                    let mut t = m.id.clone();
+                    if let Some(r) = m.resolved.as_deref().filter(|r| *r != m.id) {
+                        t.push_str(&format!(" = {r}"));
+                    }
+                    if m.is_default {
+                        t.push_str(" (default)");
+                    }
+                    t
+                })
+                .collect();
+            format!("{} on {}: {}", h.harness, h.host, models.join(", "))
+        })
+        .collect()
 }
 
 /// `delivery.auto_merge_presets` in effect.
@@ -549,7 +589,7 @@ async fn page_with(
 ) -> UiResult<Response> {
     let q = SettingsQuery { scope: None, q };
     let (scope, project) = scope_of(state, raw.as_deref()).await?;
-    let ctx = RowContext::load(state, scope).await?;
+    let ctx = RowContext::load(state, scope, true).await?;
     let needle = q.q.as_deref().unwrap_or_default().trim().to_lowercase();
     let mut sections: Vec<Section> = SECTIONS
         .iter()
@@ -1251,7 +1291,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                     .collect(),
                 rows: lines_rows(&models),
                 value: models,
-                placeholder: "claude-code = claude-opus-5-5",
+                placeholder: "claude-code = fable",
                 ..Field::default()
             }]
         }
@@ -1484,6 +1524,7 @@ fn row(
         },
         error: None,
         cover: None,
+        reported: Vec::new(),
     }
 }
 
@@ -1765,7 +1806,7 @@ async fn answer(
         Err(UiError::BadRequest(why)) => return Ok(super::transport::item_refused(why)),
         Err(e) => return Err(e),
     };
-    let ctx = RowContext::load(state, scope).await?;
+    let ctx = RowContext::load(state, scope, spec.key == "work.planning_model").await?;
     let view = ctx
         .view(spec.key, &session.csrf, true, posted)
         .ok_or(UiError::BadRequest("Unknown setting."))?;

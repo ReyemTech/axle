@@ -38,6 +38,7 @@ mod links;
 mod locks;
 mod messages;
 mod metrics;
+mod models;
 mod needs_you;
 mod notices;
 mod options;
@@ -79,6 +80,7 @@ pub use links::*;
 pub use locks::*;
 pub use messages::*;
 pub use metrics::*;
+pub use models::*;
 pub use needs_you::*;
 pub use notices::*;
 pub use options::*;
@@ -954,6 +956,15 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Up to `limit` agents, newest first (one row per agent, however many sessions).
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>>;
+    /// Records the models `agent`'s harness reports it can run, replacing its last report.
+    async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// The newest reported models of each host and harness, by host then harness.
+    async fn reported_models(&self) -> StoreResult<Vec<HarnessModels>>;
     /// A picker's agents (`OptionSearch`): unmerged agents whose `harness@host`, or whose
     /// home project's name or key, contains the text; home project `project` when set.
     /// Those whose `harness@host` or host starts with the text come first, then the most

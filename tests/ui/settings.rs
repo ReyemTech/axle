@@ -1673,20 +1673,17 @@ async fn planning_model_edits_as_harness_lines() {
         &app,
         &cookie,
         "/ui/settings/set",
-        save("claude-code = claude-opus-5-5\r\n\r\ncodex = best\r\n"),
+        save("claude-code = fable\r\n\r\ncodex = best\r\n"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{html}");
     assert_eq!(
         stored(&app, SettingScope::User, KEY).await,
-        Some(json!({"claude-code": "claude-opus-5-5", "codex": "best"}))
+        Some(json!({"claude-code": "fable", "codex": "best"}))
     );
     let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
     let text = raw_text(&page, &models);
-    assert!(
-        text[0].contains("claude-code = claude-opus-5-5"),
-        "{text:?}"
-    );
+    assert!(text[0].contains("claude-code = fable"), "{text:?}");
     let (_, headers, _) = hx_post(
         &app,
         &cookie,
@@ -1702,6 +1699,35 @@ async fn planning_model_edits_as_harness_lines() {
     assert_eq!(
         stored(&app, SettingScope::User, KEY).await.unwrap()["codex"],
         json!("best")
+    );
+    // What the machines reported shows under the editor, the default marked in words.
+    assert!(select_texts(&page, &format!("{r} .setting-reported li")).is_empty());
+    let now = app.state.clock.now();
+    let agent = app
+        .state
+        .store
+        .upsert_agent(None, "studio", "codex", now)
+        .await
+        .unwrap();
+    let model = |id: &str, is_default| axle::store::ReportedModel {
+        id: id.into(),
+        display_name: String::new(),
+        resolved: None,
+        is_default,
+    };
+    app.state
+        .store
+        .put_agent_models(
+            agent.id,
+            &[model("gpt-6.3-astra", true), model("gpt-6.2-sol", false)],
+            now,
+        )
+        .await
+        .unwrap();
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-reported li")),
+        ["codex on studio: gpt-6.3-astra (default), gpt-6.2-sol"]
     );
 }
 

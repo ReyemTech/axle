@@ -29,6 +29,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
+| `POST /v1/models` | bearer token | Report the models a session's harness can run (`work.planning_model`'s "best") |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
 | `POST /v1/forge/{forge}/webhook` | forge signature | A forge event for the delivery engine (`github` only) |
@@ -1204,6 +1205,29 @@ curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: applicat
 
 A failed check answers `400` with `{"error": "<why>"}` and stores nothing; a token that does
 not own the session gets `403`.
+
+## `POST /v1/models`
+
+Reports the models the session's harness can run, for `work.planning_model`'s "best" (see
+[configuration](configuration.md#settings-in-the-database)). The bridge sends them: Codex
+from its app-server's `model/list` (hidden models left out) once per connection, Claude
+Code from a probe at bridge start (`claude -p` in stream-json mode answering an
+`initialize` control request, which calls no model; older pinned `overflow` entries left
+out). The list is stored on the session's agent and replaces its last one.
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:7420/v1/models -d '{
+    "session_id": "0199a000-0000-7000-8000-000000000001",
+    "models": [{"id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "is_default": true},
+               {"id": "fable", "display_name": "Fable", "resolved": "claude-fable-5-2"}]
+  }'
+```
+
+Answers `204`. Each entry: `id` (required, one word, at most 100 characters: Codex's model
+slug or Claude Code's alias), `display_name`, `resolved` (the model an alias maps to) and
+`is_default`; entries that break these are dropped, and at most 50 are kept. A token that
+does not own the session gets `403`.
 
 ## `GET /v1/events`
 
