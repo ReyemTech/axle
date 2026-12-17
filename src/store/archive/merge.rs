@@ -185,6 +185,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("projects", "merged_into", &["projects"], C),
         ("project_aliases", "project_id", &["projects"], C),
         ("project_forge_repos", "project_id", &["projects"], C),
+        ("project_task_sources", "project_id", &["projects"], C),
         ("tokens", "replaced_by", &["tokens"], C),
         ("host_aliases", "token_id", &["tokens"], C),
         ("host_releases", "token_id", &["tokens"], C),
@@ -222,6 +223,13 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
             &["tasks", "projects", "agents"],
             J,
         ),
+        ("external_refs", "task_id", &["tasks"], C),
+        ("external_refs", "project_id", &["projects"], C),
+        // Source identity is a composite natural key (source, host, external_id), not a
+        // database UUID. Preserve its three columns when moving the dependent effect row.
+        ("task_source_effects", "source", &["external_refs"], C),
+        ("task_source_effects", "host", &["external_refs"], C),
+        ("task_source_effects", "external_id", &["external_refs"], C),
         ("task_workspaces", "task_id", &["tasks"], C),
         ("task_workspaces", "pin_session", &["sessions"], C),
         ("file_reservations", "task_id", &["tasks"], C),

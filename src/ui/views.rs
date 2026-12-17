@@ -1167,8 +1167,18 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
 
 async fn source_links(store: &dyn Store, tasks: &[Task]) -> StoreResult<HashMap<TaskId, String>> {
     let ids: Vec<_> = tasks.iter().map(|task| task.id).collect();
+    source_links_for_ids(store, &ids).await
+}
+
+async fn source_links_for_ids(
+    store: &dyn Store,
+    ids: &[TaskId],
+) -> StoreResult<HashMap<TaskId, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut links = HashMap::new();
-    for reference in store.list_external_refs_for_tasks(&ids).await? {
+    for reference in store.list_external_refs_for_tasks(ids).await? {
         if reference.source != "github" {
             continue;
         }
@@ -2076,7 +2086,6 @@ async fn columns(
         }
         // One read of the blockers of every open card in the column.
         let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
-        let links_for_cards = source_links(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
         labels.prefetch_children(&tasks).await?;
         for t in &tasks {
@@ -2089,7 +2098,6 @@ async fn columns(
             c.show_project = project.is_none();
             cards.push(c);
         }
-        apply_source_links(&mut cards, &links_for_cards);
         stages.decorate(&mut cards).await?;
         let total = cards.len();
         let key = status.as_str();
@@ -2136,7 +2144,6 @@ async fn columns(
             for t in &asks {
                 requested.push(card(labels, ctx, t).await?);
             }
-            apply_source_links(&mut requested, &source_links(&*state.store, &asks).await?);
         }
         out.push(ColumnView {
             status: key,
@@ -2166,6 +2173,25 @@ async fn columns(
             gated_expanded,
             done,
         });
+    }
+    // Resolve links once for the complete board. The status and delivery columns are rendered
+    // in separate loops, but source refs are a single batched read for all visible cards.
+    let ids: Vec<_> = out
+        .iter()
+        .flat_map(|column| {
+            column
+                .cards
+                .iter()
+                .chain(&column.requested)
+                .chain(&column.gated)
+        })
+        .filter_map(|card| card.id.parse::<TaskId>().ok())
+        .collect();
+    let links = source_links_for_ids(&*state.store, &ids).await?;
+    for column in &mut out {
+        apply_source_links(&mut column.cards, &links);
+        apply_source_links(&mut column.requested, &links);
+        apply_source_links(&mut column.gated, &links);
     }
     Ok(out)
 }
@@ -2513,18 +2539,8 @@ impl StageBoard {
                 .filter_map(|(t, _)| stacks.get(&t.id).map(Vec::as_slice)),
         )
         .await?;
-        let source_links = source_links(
-            &*self.store,
-            &self
-                .tagged
-                .iter()
-                .map(|(t, _)| t.clone())
-                .collect::<Vec<_>>(),
-        )
-        .await?;
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
-            c.source_link = source_links.get(&t.id).cloned();
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
             let tag = tag
@@ -2601,7 +2617,6 @@ impl StageBoard {
     ) -> StoreResult<Vec<ColumnView>> {
         let mut out = Vec::with_capacity(self.stages.len());
         let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
-        let source_links = source_links(&*self.store, &tasks).await?;
         labels.prefetch_children(&tasks).await?;
         for stage in &self.stages {
             let mut cards = Vec::new();
@@ -2610,7 +2625,6 @@ impl StageBoard {
             here.sort_by_key(|(_, _, t, _)| Reverse(t.priority.rank()));
             for (_, own, t, waiting) in here {
                 let mut c = card(labels, ctx, t).await?;
-                c.source_link = source_links.get(&t.id).cloned();
                 c.stage = Some(own.label());
                 c.waiting_for = waiting.then(|| own.label());
                 c.compact = compact;

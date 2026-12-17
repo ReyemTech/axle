@@ -1027,7 +1027,8 @@ async fn foreign_keys(raw: &RawDb) -> Vec<(String, String, String)> {
     match raw {
         RawDb::Sqlite(pool) => sqlx::query_as(
             "SELECT m.name, p.\"from\", p.\"table\" FROM sqlite_master m, \
-             pragma_foreign_key_list(m.name) p WHERE m.type = 'table'",
+             pragma_foreign_key_list(m.name) p WHERE m.type = 'table' \
+               AND p.\"from\" <> 'scope_id'",
         )
         .fetch_all(pool)
         .await
