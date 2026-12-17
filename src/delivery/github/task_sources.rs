@@ -1,6 +1,9 @@
 //! GitHub Issues adapter for the source-neutral task import boundary.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -168,21 +171,18 @@ impl GithubTaskSource {
         &self,
         binding: &Binding,
         number: i64,
+        current_project_items: Option<&HashSet<i64>>,
+        check_project_membership: bool,
     ) -> Result<Option<GithubIssue>, TaskSourceError> {
-        // Projects v2 membership is the trigger. Re-read it before requesting issue details so
-        // an item that has already left Todo is rejected without an unnecessary REST call.
-        if let Trigger::ProjectStatus { field, todo } = &binding.trigger {
-            let current = self
-                .client
-                .list_project_issues(
-                    &binding.repo,
-                    &binding.config.external_project_id,
-                    field,
-                    todo,
-                )
-                .await
-                .map_err(adapter_error)?;
-            if !current.iter().any(|item| item.number == number) {
+        // For webhook observations, Projects v2 membership is refreshed once per binding before
+        // issue details are read. Reconcile candidates already came from a complete fresh list.
+        if check_project_membership && matches!(&binding.trigger, Trigger::ProjectStatus { .. }) {
+            let Some(current_project_items) = current_project_items else {
+                return Err(TaskSourceError::Adapter(
+                    "current Projects v2 membership was not loaded".into(),
+                ));
+            };
+            if !current_project_items.contains(&number) {
                 return Ok(None);
             }
         }
@@ -204,13 +204,57 @@ impl GithubTaskSource {
     async fn import_candidates(
         &self,
         candidates: Vec<Candidate>,
+        check_project_membership: bool,
     ) -> Result<usize, TaskSourceError> {
+        // Webhook candidates are refreshed once per binding. Reconcile candidates came from a
+        // complete fresh Project v2 listing; repeating that listing per candidate is wasteful.
+        let mut project_items = HashMap::<(String, String, String, String), HashSet<i64>>::new();
+        if check_project_membership {
+            for candidate in &candidates {
+                if let Trigger::ProjectStatus { field, todo } = &candidate.binding.trigger {
+                    let key = (
+                        candidate.binding.repo.to_string(),
+                        candidate.binding.config.external_project_id.clone(),
+                        field.clone(),
+                        todo.clone(),
+                    );
+                    if !project_items.contains_key(&key) {
+                        let current = self
+                            .client
+                            .list_project_issues(
+                                &candidate.binding.repo,
+                                &candidate.binding.config.external_project_id,
+                                field,
+                                todo,
+                            )
+                            .await
+                            .map_err(adapter_error)?;
+                        project_items
+                            .insert(key, current.into_iter().map(|item| item.number).collect());
+                    }
+                }
+            }
+        }
         // Resolve all fresh issue reads before importing anything. A failed read cannot make
         // a partial reconcile appear complete, and an incomplete list is rejected earlier.
         let mut ready = Vec::new();
         for candidate in candidates {
+            let current_project_items = match &candidate.binding.trigger {
+                Trigger::ProjectStatus { field, todo } => project_items.get(&(
+                    candidate.binding.repo.to_string(),
+                    candidate.binding.config.external_project_id.clone(),
+                    field.clone(),
+                    todo.clone(),
+                )),
+                Trigger::Label(_) => None,
+            };
             if let Some(issue) = self
-                .is_currently_eligible(&candidate.binding, candidate.number)
+                .is_currently_eligible(
+                    &candidate.binding,
+                    candidate.number,
+                    current_project_items,
+                    check_project_membership,
+                )
                 .await?
             {
                 ready.push((candidate.binding, issue));
@@ -226,7 +270,11 @@ impl GithubTaskSource {
                 .import(
                     NewTask {
                         project_id: binding.project.id,
-                        title: issue.title.clone(),
+                        title: issue
+                            .title
+                            .chars()
+                            .take(crate::service::messages::SUBJECT_MAX)
+                            .collect(),
                         body: issue.body.clone().unwrap_or_default(),
                         priority: issue_priority(&issue, &binding.priority_labels),
                         ..NewTask::default()
@@ -406,7 +454,7 @@ impl TaskSourceAdapter for GithubTaskSource {
             )
         });
         candidates.dedup_by(|a, b| a.binding.repo == b.binding.repo && a.number == b.number);
-        self.import_candidates(candidates).await
+        self.import_candidates(candidates, false).await
     }
 
     async fn observe(&self, hint: SourceHint) -> Result<usize, TaskSourceError> {
@@ -433,7 +481,7 @@ impl TaskSourceAdapter for GithubTaskSource {
             })
             .map(|binding| Candidate { binding, number })
             .collect();
-        self.import_candidates(candidates).await
+        self.import_candidates(candidates, true).await
     }
 }
 
