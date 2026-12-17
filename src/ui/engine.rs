@@ -184,6 +184,11 @@ impl EnginePage {
         ago(self.now, *t)
     }
 
+    /// `t` for a `<time datetime>`.
+    fn iso(&self, t: &OffsetDateTime) -> String {
+        iso(t)
+    }
+
     fn short<'a>(&self, sha: &'a str) -> &'a str {
         &sha[..sha.len().min(7)]
     }
@@ -681,6 +686,11 @@ impl HealthPanel {
         ago(self.h.now, *t)
     }
 
+    /// `t` for a `<time datetime>`.
+    fn iso(&self, t: &OffsetDateTime) -> String {
+        iso(t)
+    }
+
     fn until(&self, t: &OffsetDateTime) -> String {
         until(self.h.now, *t)
     }
@@ -897,4 +907,9 @@ pub(super) async fn activity_page(
 /// query is dropped.
 pub(super) async fn shadow_redirect() -> Response {
     Redirect::permanent("/ui/engine/activity").into_response()
+}
+
+fn iso(t: &OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }

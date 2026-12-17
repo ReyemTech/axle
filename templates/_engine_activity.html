@@ -65,7 +65,7 @@
       <tbody>
         {% for row in a.rows %}
         <tr>
-          <td><time datetime="{{ row.last_seen_at }}" title="{{ row.last_seen_at }}">{{ self.ago(row.last_seen_at) }}</time></td>
+          <td><time datetime="{{ self.iso(row.last_seen_at) }}" title="{{ self.iso(row.last_seen_at) }}">{{ self.ago(row.last_seen_at) }}</time></td>
           <td class="mono">{{ self.pr(row.key) }}</td>
           <td class="mono" title="{{ row.head_sha }}">{{ self.short(row.head_sha) }}</td>
           <td>{{ self.rule_label(row.rule) }}</td>

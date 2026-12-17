@@ -466,6 +466,36 @@
   setInterval(tickCountdowns, 1000);
   document.addEventListener("htmx:load", tickCountdowns);
 
+  // A `<time datetime>` the server rendered as a relative time ("5m ago", `views::ago`) keeps
+  // counting in the viewer's locale, and its title shows the viewer's local date and time.
+  // Other `<time>`s (dates, durations) keep their text; without JS the server's text stays.
+  var agoSeen = new WeakMap();
+  var agoUnits = [["day", 86400], ["hour", 3600], ["minute", 60], ["second", 1]];
+  var relTime = window.Intl && Intl.RelativeTimeFormat
+    ? new Intl.RelativeTimeFormat() // numeric: an elapsed day is "1 day ago", not "yesterday"
+    : null;
+  var localTime = relTime && new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+  function tickAgo() {
+    if (!relTime) return;
+    var now = Date.now();
+    document.querySelectorAll("time[datetime]").forEach(function (el) {
+      if (!agoSeen.has(el)) agoSeen.set(el, /^\d+[smhd] ago$/.test(el.textContent.trim()));
+      var t = new Date(el.getAttribute("datetime"));
+      if (!agoSeen.get(el) || isNaN(t)) return;
+      // Like the server: a time slightly ahead of this clock reads as now, units round down.
+      var secs = Math.max(0, Math.floor((now - t) / 1000));
+      var u = agoUnits.filter(function (u) { return secs >= u[1]; })[0] || agoUnits[3];
+      var text = relTime.format(-Math.floor(secs / u[1]), u[0]);
+      var title = localTime.format(t);
+      if (el.textContent !== text) el.textContent = text;
+      if (el.title !== title) el.title = title;
+    });
+  }
+  tickAgo();
+  setInterval(tickAgo, 30000);
+  document.addEventListener("htmx:load", tickAgo);
+
   // Copy buttons (`data-copy` names the element whose text to copy). The button says what
   // happened: "Copied", or "Press Ctrl+C" when the browser blocks clipboard access and the
   // text is selected instead.
