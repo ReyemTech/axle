@@ -557,6 +557,17 @@ impl AutonomyService {
                 .collect()
         };
         allow.retain(|(s, _)| idle.contains(s));
+        // A session with an unfinished task it still holds must finish that work before
+        // pick up or chain. Blocked and review tasks stop holding for this purpose, and a
+        // claim whose lease elapsed no longer reserves its owner.
+        let held_sessions: HashSet<SessionId> = self
+            .resume_tasks(project.id)
+            .await?
+            .into_iter()
+            .filter(|task| task.lease_expires_at.is_some_and(|until| until > now))
+            .filter_map(|task| task.owner_session_id)
+            .collect();
+        allow.retain(|(session, _)| !held_sessions.contains(session));
         // The most headroom first; a session with no reading (API key, say) last.
         allow.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
         let mut allow: Vec<SessionId> = allow.into_iter().map(|(s, _)| s).collect();
