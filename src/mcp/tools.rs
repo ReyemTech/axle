@@ -2167,7 +2167,13 @@ impl AxleMcp {
         if task.status != TaskStatus::Planning {
             return Ok(None);
         }
-        Ok(settings::planning_model(&*self.state.store, task.project_id, &me.agent).await?)
+        // The claim has committed: a failed lookup only loses the model from the step.
+        Ok(
+            settings::planning_model(&*self.state.store, task.project_id, &me.agent)
+                .await
+                .ok()
+                .flatten(),
+        )
     }
 
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {

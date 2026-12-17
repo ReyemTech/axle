@@ -852,23 +852,26 @@ impl WakeAdapter for CodexAdapter {
         })
     }
 
-    /// Asks `model/list` once per connection. Fail open: an app-server without it, an error
-    /// or an empty list reports nothing, and the wake channel is left alone.
+    /// Asks `model/list` once per connection (again after a failed read). Fail open: an
+    /// app-server without it, an error or an empty list reports nothing, and the wake
+    /// channel is left alone.
     async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
         let conn = self.current().await?;
-        {
-            let mut asked = self.models_asked.lock().expect("models lock");
-            if *asked {
-                return None;
-            }
-            *asked = true;
+        if *self.models_asked.lock().expect("models lock") {
+            return None;
         }
+        // Asked again after a failed read (at the next heartbeat), not after an answer or
+        // an app-server without the method.
         let answer = conn
             .rpc
             .request_within("model/list", json!({"limit": 100}), LIMIT_READ_TIMEOUT)
-            .await
-            .ok()?;
-        Some(crate::bridge::models::codex_models(&answer)).filter(|m| !m.is_empty())
+            .await;
+        let done = match &answer {
+            Ok(_) => true,
+            Err(e) => e.unsupported(),
+        };
+        *self.models_asked.lock().expect("models lock") = done;
+        Some(crate::bridge::models::codex_models(&answer.ok()?)).filter(|m| !m.is_empty())
     }
 }
 
