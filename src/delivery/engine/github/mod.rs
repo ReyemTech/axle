@@ -296,6 +296,9 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
+            // NOTE: GitHub's patches are against the PR's base branch, so a stacked PR's
+            // ranges are against its parent's branch, while the hook's are against the
+            // default branch. Follow-up: tell the two apart before comparing them.
             let page_hunks = crate::delivery::hunks::from_patches(
                 &got.iter()
                     .map(|f| crate::delivery::hunks::PatchFile {

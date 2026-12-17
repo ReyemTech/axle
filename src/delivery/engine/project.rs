@@ -951,6 +951,9 @@ impl Projector {
                 )
                 .await?;
         }
+        // NOTE: a PR whose stored snapshot already carried its file list before hunks were
+        // read gets none until its head (or target) moves and the files are read again.
+        // Follow-up: read them once for such PRs.
         // The branch's changed hunks from the PR's patches (pushes from machines without
         // the hook), at a new head, a head whose files were not yet applied, or once first
         // read. The store keeps a newer set, and the hook's over a PR's at the same head.

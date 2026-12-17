@@ -5506,6 +5506,49 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_push_short_of_budget_is_reported_without_hunks,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("ship it").await;
+        hunk_repo(&l, &home.0, task, true).await;
+        // Under 1.5 s of budget leaves under 300 ms past the send allowance: no time for hunks.
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let stdin = json!({
+            "session_id": "s1",
+            "cwd": home.0,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cd work && git push origin feat/a"},
+            "tool_response": {},
+        })
+        .to_string();
+        let o = tokio::task::spawn_blocking(move || {
+            hook_envs(
+                &h,
+                &["post-tool-use"],
+                &stdin,
+                Some(&t),
+                &[("AXL_HOOK_BUDGET_MS", "1490")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+        let push = l.state.store.task_push(task).await.unwrap().expect("push");
+        assert_eq!(push.branch, "feat/a");
+        assert!(
+            l.state
+                .store
+                .task_branch_hunks(task)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
 store_matrix!(a_push_whose_hunks_fail_is_still_reported, |store: Arc<
     dyn Store,
 >| async move {

@@ -1039,6 +1039,10 @@ async fn report_activity(
 /// How long a hook waits for the watch lock before parking its pushes for the next one.
 const PUSH_LOCK_WAIT: Duration = Duration::from_millis(1000);
 
+/// What a push report keeps of the network budget for the watch lock and the send: the
+/// branch's hunks are read only in the time before it.
+const PUSH_SEND_ALLOWANCE: Duration = Duration::from_millis(1200);
+
 /// At most this many worktrees are watched after pushes; the oldest is dropped.
 const PUSH_WATCH_MAX: usize = 16;
 
@@ -1170,6 +1174,9 @@ fn save_watched(marker: &Path, watched: &[Watched]) {
 /// worktree stops being watched once the server took a report of unpushed work. So a clean push never outlives the work that
 /// follows it. The fresh push goes first, and the watch list is saved after each change.
 async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_token: Option<&str>) {
+    // `report_push` runs under the network budget: hunks may use only what is left of it
+    // past `PUSH_SEND_ALLOWANCE`, so reading them never costs the report itself.
+    let deadline = tokio::time::Instant::now() + network_budget();
     let Some(home_dir) = home else { return };
     let Some((pid, info)) = find_session(home_dir, harness) else {
         return;
@@ -1199,7 +1206,10 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         {
             // The branch's changed hunks ride along on a fresh push; any failure sends the
             // report without them.
-            if let Some(hunks) = push::hunks(&pushed.dir, &w.head).await {
+            let spare = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(PUSH_SEND_ALLOWANCE);
+            if let Some(hunks) = push::hunks(&pushed.dir, &w.head, spare).await {
                 body["hunks"] = hunks;
             }
             reads.push((w, body));

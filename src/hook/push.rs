@@ -310,8 +310,10 @@ pub async fn body(dir: &Path) -> Option<Value> {
     }))
 }
 
-/// How long reading one push's hunks may take; past it the report goes without them.
+/// The most reading one push's hunks may take; less when the hook's budget runs short.
 pub const HUNKS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Below this much time to spare, hunks are not read at all.
+pub const HUNKS_MIN: std::time::Duration = std::time::Duration::from_millis(300);
 /// Rust files whose content at the merge base is read for widening, at most (the rest
 /// widen by `hunks::PAD`).
 const MAX_CONTENT_FILES: usize = 64;
@@ -322,12 +324,26 @@ const MAX_DIFF_BYTES: usize = 8 << 20;
 
 /// The `hunks` of a push report: the changed hunks of `head` against its merge base with
 /// origin's default branch (`origin/HEAD`, else `origin/main` or `origin/master`), as a
-/// `delivery::hunks::HunkSet`. `None` on any failure or past `HUNKS_TIMEOUT`: the report
-/// is sent without them (fail-open).
-pub async fn hunks(dir: &Path, head: &str) -> Option<Value> {
-    let set = tokio::time::timeout(HUNKS_TIMEOUT, read_hunks(dir, head))
-        .await
-        .ok()??;
+/// `delivery::hunks::HunkSet`. Read for at most `spare` (capped at `HUNKS_TIMEOUT`; nothing
+/// is read under `HUNKS_MIN`) on a task of its own, so a failure, a timeout or even a panic
+/// only leaves them out: the report is sent without them (fail-open).
+pub async fn hunks(dir: &Path, head: &str, spare: std::time::Duration) -> Option<Value> {
+    let limit = spare.min(HUNKS_TIMEOUT);
+    if limit < HUNKS_MIN {
+        return None;
+    }
+    let (dir, head) = (dir.to_path_buf(), head.to_string());
+    let mut task = tokio::spawn(async move { read_hunks(&dir, &head).await });
+    let set = match tokio::time::timeout(limit, &mut task).await {
+        Ok(Ok(set)) => set?,
+        // A panic in the read: no hunks.
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            // Its git children are killed as the task drops.
+            task.abort();
+            return None;
+        }
+    };
     serde_json::to_value(set).ok()
 }
 
@@ -376,6 +392,9 @@ async fn read_hunks(dir: &Path, head: &str) -> Option<crate::delivery::hunks::Hu
             "--unified=0",
             "--no-color",
             "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
             "--no-textconv",
             "-M",
             &base,

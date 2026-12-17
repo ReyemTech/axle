@@ -148,8 +148,10 @@ branch, in `task_branch_hunks`; nothing shows them yet). Two sources feed it:
   `impl` block (doc comments and attributes included), found with a brace scan of the file
   at the merge base that skips strings, chars and comments; any other file's range, and a
   Rust range no block encloses, widens by 5 lines. Binary files are left out, an added
-  file has no base lines. The read is capped (one second, 64 Rust files read, 8 MiB of
-  diff, 300 files and 64 KiB sent) and fail-open: any failure sends the report without it.
+  file has no base lines. The read is capped (one second, and only the hook's network
+  budget left past 1.2 s kept for sending the report, skipped under 300 ms; 64 Rust files
+  read, 8 MiB of diff, 300 files and 64 KiB sent) and fail-open: any failure, even a crash
+  of the read, sends the report without it.
 - **A linked PR's patches,** for pushes from machines without the hook. When the delivery
   engine reads a PR's files it derives the ranges from GitHub's per-file patches. No file
   content is at hand there, so every range, Rust included, widens by 5 lines; a file
@@ -157,7 +159,7 @@ branch, in `task_branch_hunks`; nothing shows them yet). Two sources feed it:
   truncated.
 
 A newer set (a later read time) for another head replaces the stored one; at the same head
-the hook's set replaces a PR's, never the reverse.
+the hook's set replaces a PR's whichever was read first, never the reverse.
 
 ### Follow-ups any agent can claim
 
