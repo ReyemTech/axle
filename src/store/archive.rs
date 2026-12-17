@@ -152,7 +152,7 @@ pub const TABLES: &[TableSpec] = &[
     export!("agents", key: ["id"], order: "created_at, id", deferred: ["merged_into"],
         identity: None, columns: [
         "id" => Uuid, "project_id" => Uuid, "host" => Text, "harness" => Text,
-        "created_at" => Ts, "merged_into" => Uuid,
+        "created_at" => Ts, "merged_into" => Uuid, "capabilities_json" => Json,
     ]),
     export!("agent_cursors", key: ["agent_id", "project_id"], order: "agent_id, project_id",
         deferred: [], identity: None, columns: [
@@ -935,6 +935,10 @@ pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
     }
     if table == "tasks" && is_null(row, "requirements_json") {
         row.insert("requirements_json".into(), serde_json::json!([]));
+    }
+    // Archives written before declared capability profiles: empty, the migration default.
+    if table == "agents" && is_null(row, "capabilities_json") {
+        row.insert("capabilities_json".into(), serde_json::json!({}));
     }
 }
 

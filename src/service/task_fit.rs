@@ -10,12 +10,8 @@ use crate::store::{CapabilityId, TaskRequirements};
 pub const FIT_AGE_STEP: Duration = Duration::hours(24);
 pub const FIT_MAX_AGE_BONUS: u8 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapabilityState {
-    Capable,
-    Incapable,
-    Unknown,
-}
+/// The declared state of one capability; the store owns it (profiles are persisted).
+pub use crate::store::CapabilityState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequirementMatch {

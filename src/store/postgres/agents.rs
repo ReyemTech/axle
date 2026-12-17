@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{SessionPrune, StoreError, StoreResult};
+use crate::store::{CapabilityProfile, SessionPrune, StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, live_project, session_from};
@@ -90,6 +90,35 @@ impl PostgresStore {
         .as_ref()
         .map(|row| agent_from(row, ""))
         .transpose()
+    }
+
+    pub(super) async fn agent_capabilities(
+        &self,
+        id: AgentId,
+    ) -> StoreResult<Option<CapabilityProfile>> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT capabilities_json::text FROM agents WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_optional(&mut *self.db.read().await?)
+                .await?;
+        Ok(stored.as_deref().map(CapabilityProfile::from_stored))
+    }
+
+    pub(super) async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let updated = sqlx::query("UPDATE agents SET capabilities_json = $2::jsonb WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(profile.to_stored())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {

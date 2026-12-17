@@ -1595,7 +1595,10 @@ pub enum TaskEventKind {
     ChildrenComplete,
     /// The title and/or body was changed (the previous values are in the payload).
     Edited,
+    /// The estimate (size) changed; the payload has the previous and new size and the rationale.
     EstimateRevised,
+    /// The explicit capability requirements changed; the payload has the previous and new lists.
+    RequirementsChanged,
     PriorityChanged,
     /// The owner submitted a plan for approval (the plan is a `plan` message in the thread).
     PlanSubmitted,
@@ -1739,6 +1742,7 @@ text_enum!(TaskEventKind {
     ChildrenComplete => "children_complete",
     Edited => "edited",
     EstimateRevised => "estimate_revised",
+    RequirementsChanged => "requirements_changed",
     PriorityChanged => "priority_changed",
     PlanSubmitted => "plan_submitted",
     PlanApproved => "plan_approved",

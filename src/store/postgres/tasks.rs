@@ -6,17 +6,20 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskStatus, TokenId,
+    Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
+    TaskId, TaskStatus, TokenId,
 };
+use crate::store::requirements_editable;
 use crate::store::{
-    AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
-    EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
-    PriorityRequest, ProjectsAdded, RankWrite, ReviseTaskEstimateRequest, StoreError, StoreResult,
-    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
+    Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
+    PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
+    RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult, SubtreeDone,
+    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TaskRequirements,
     TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
-    like_pattern, parent_above_rows, parent_sweep_source, priority_note, priority_payload,
-    projects_added_note, projects_added_payload, subtree_step,
+    incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source, priority_note,
+    priority_payload, projects_added_note, projects_added_payload, requirements_payload,
+    subtree_step,
 };
 
 use super::PostgresStore;
@@ -182,10 +185,11 @@ macro_rules! eligible {
 
 /// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
 /// claims the claimant is eligible for and no unsatisfied blocker gates. Uses `$1` project,
-/// `$5` now and `eligible!`'s `$2` harness, `$3` host, `$4` home project. `claimable_tasks`
-/// lists the same set.
+/// `$5` now, `eligible!`'s `$2` harness, `$3` host, `$4` home project, and the claimant agent
+/// at the position the caller passes (`requirements_clear!`). `claimable_tasks` lists the
+/// same set.
 macro_rules! claimable {
-    () => {
+    ($agent:literal) => {
         concat!(
             "project_id = $1
              AND (status = 'open'
@@ -193,9 +197,51 @@ macro_rules! claimable {
              AND ",
             eligible!(),
             " AND ",
-            blockers_clear!()
+            blockers_clear!(),
+            " AND ",
+            requirements_clear!($agent)
         )
     };
+}
+
+/// `store::incapable_requirements` is empty, as SQL over the `tasks` row in scope: the
+/// claimant agent (bound at `$agent`) declares none of the task's explicit requirements
+/// `incapable`. Unknown or undeclared capabilities pass. The claim itself decides with the
+/// Rust rule (`requirements_met`); this keeps `claim_next_task` and `claimable_tasks` to
+/// the same set.
+macro_rules! requirements_clear {
+    ($agent:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM agents ca,
+                                   jsonb_array_elements_text(tasks.requirements_json) cr(cap)
+                          WHERE ca.id = ",
+            $agent,
+            "::uuid AND ca.capabilities_json -> cr.cap ->> 'state' = 'incapable')"
+        )
+    };
+}
+
+/// The task requirement hard gate, read in the claim's transaction: the claimant declares
+/// none of `requirements` incapable (`store::incapable_requirements`). Unknown passes. The
+/// agent row is share-locked, so a concurrent profile change waits for the claim to commit.
+async fn requirements_met(
+    conn: &mut PgConnection,
+    agent: AgentId,
+    requirements: &TaskRequirements,
+) -> StoreResult<bool> {
+    if requirements.is_empty() {
+        return Ok(true);
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT capabilities_json::text FROM agents WHERE id = $1 FOR SHARE")
+            .bind(agent.as_uuid())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let profile = stored
+        .as_deref()
+        .map(CapabilityProfile::from_stored)
+        .unwrap_or_default();
+    Ok(incapable_requirements(requirements, &profile).is_empty())
 }
 
 /// The guarded claim inside an open transaction. A `requires_plan` task is claimed into
@@ -234,7 +280,9 @@ async fn claim_locked(
             .into_iter()
             .map(Into::into)
             .collect();
-    if !eligible(&previous, &extra, c) {
+    if !eligible(&previous, &extra, c)
+        || !requirements_met(conn, c.agent, &previous.requirements).await?
+    {
         return Ok(ClaimAttempt {
             previous: Some(previous),
             eligible: false,
@@ -329,7 +377,7 @@ impl PostgresStore {
             return Ok(None);
         }
         let updated = sqlx::query(concat!(
-            "UPDATE tasks SET size=$1, version=version+1, updated_at=$2 WHERE id=$3 RETURNING ",
+            "UPDATE tasks SET size=$1, version=version+1, updated_at=$2 WHERE id=$3 AND status NOT IN ('done', 'cancelled') RETURNING ",
             task_cols!()
         ))
         .bind(size)
@@ -1175,7 +1223,7 @@ impl PostgresStore {
         // `claim_locked` then applies the full guard to the row we locked.
         let picked: Option<Uuid> = sqlx::query_scalar(concat!(
             "SELECT id FROM tasks WHERE ",
-            claimable!(),
+            claimable!("$6"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id
@@ -1187,6 +1235,7 @@ impl PostgresStore {
         .bind(&c.host)
         .bind(c.project.map(|p| p.as_uuid()))
         .bind(req.now)
+        .bind(c.agent.as_uuid())
         .fetch_optional(&mut *tx)
         .await?;
         let claimed = match picked {
@@ -1252,7 +1301,7 @@ impl PostgresStore {
             "SELECT ",
             task_cols!(),
             ", COUNT(*) OVER () AS claimable_total FROM tasks WHERE ",
-            claimable!(),
+            claimable!("$7"),
             " ORDER BY ",
             priority_rank!(),
             " DESC, rank IS NULL, rank, created_at, id LIMIT $6"
@@ -1263,6 +1312,7 @@ impl PostgresStore {
         .bind(home)
         .bind(now)
         .bind(i64::from(limit))
+        .bind(claimant.agent.as_uuid())
         .fetch_all(&mut *conn)
         .await?;
         let total = match rows.first() {
@@ -1386,6 +1436,70 @@ impl PostgresStore {
         };
         tx.commit().await?;
         Ok(Some(SubtreeDone { transitions, root }))
+    }
+
+    pub(super) async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome> {
+        let mut tx = begin(&self.db).await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT requirements_json::text FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(req.task.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(previous) = previous else {
+            return Ok(RequirementsOutcome::NotFound);
+        };
+        let previous: TaskRequirements = serde_json::from_str(&previous)
+            .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?;
+        if previous == req.requirements {
+            // Authorization and status first: an unchanged list is no way around them.
+            let task = task_in(&mut tx, req.task).await?;
+            return Ok(if requirements_editable(&task, req.editor) {
+                RequirementsOutcome::Unchanged(task)
+            } else {
+                RequirementsOutcome::Refused
+            });
+        }
+        let (agent, session) = req.editor.map_or((None, None), |(a, s)| {
+            (Some(a.as_uuid()), Some(s.as_uuid()))
+        });
+        let updated = sqlx::query(concat!(
+            "UPDATE tasks
+                SET requirements_json = $1::jsonb, version = version + 1, updated_at = $2
+              WHERE id = $3
+                AND status NOT IN ('done', 'cancelled')
+                AND ($4::uuid IS NULL
+                     OR created_by_agent_id = $4
+                     OR (owner_session_id = $5::uuid
+                         AND status IN ('planning', 'claimed', 'blocked', 'review')))
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(
+            serde_json::to_string(&req.requirements)
+                .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?,
+        )
+        .bind(req.event.at)
+        .bind(req.task.as_uuid())
+        .bind(agent)
+        .bind(session)
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(task_from)
+        .transpose()?;
+        let Some(task) = updated else {
+            return Ok(RequirementsOutcome::Refused);
+        };
+        let mut event = req.event.clone();
+        event.kind = TaskEventKind::RequirementsChanged;
+        event.payload = Some(requirements_payload(&previous, &req.requirements));
+        insert_event(&mut tx, &event, req.token).await?;
+        tx.commit().await?;
+        Ok(RequirementsOutcome::Changed(task))
     }
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {

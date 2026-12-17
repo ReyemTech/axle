@@ -21,6 +21,7 @@ pub mod sqlite;
 mod admin_grants;
 mod auth;
 mod autonomy;
+mod capabilities;
 mod delegations;
 mod delivery;
 mod delivery_merges;
@@ -61,6 +62,7 @@ mod workspace;
 pub use admin_grants::*;
 pub use auth::*;
 pub use autonomy::*;
+pub use capabilities::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use delivery_merges::*;
@@ -937,6 +939,17 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Agent>;
     async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>>;
+    /// Agent `id`'s declared capability profile (exactly that agent, merges are not
+    /// followed); `None` when there is no such agent. A malformed stored profile reads as
+    /// empty (`CapabilityProfile::from_stored`).
+    async fn agent_capabilities(&self, id: AgentId) -> StoreResult<Option<CapabilityProfile>>;
+    /// Replaces agent `id`'s declared capability profile. `false` when there is no such agent.
+    /// Callers validate and authorize (`service::sizing`).
+    async fn set_agent_capabilities(
+        &self,
+        id: AgentId,
+        profile: &CapabilityProfile,
+    ) -> StoreResult<bool>;
     /// Up to `limit` agents, newest first (one row per agent, however many sessions).
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>>;
     /// A picker's agents (`OptionSearch`): unmerged agents whose `harness@host`, or whose
@@ -1574,11 +1587,21 @@ pub trait Store: Send + Sync {
     /// match (callers re-read to explain why).
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>>;
     /// Changes the current estimate and appends its revision event atomically. Returns `None`
-    /// when the task is absent, the rationale is blank, or the size is unchanged.
+    /// when the task is absent, `done` or `cancelled` (checked in the guarded update), the
+    /// rationale is blank, or the size is unchanged.
     async fn revise_task_estimate(
         &self,
         req: &ReviseTaskEstimateRequest,
     ) -> StoreResult<Option<Task>>;
+    /// A guarded change of a task's explicit requirements, in one transaction: applies only
+    /// if the task is not `done` / `cancelled` and the editor is the human, created it, or
+    /// holds it (the `edit_task` rule). Bumps `version` / `updated_at` and appends
+    /// `req.event` (`requirements_changed`) with the previous and new lists. The same list
+    /// writes nothing (`Unchanged`).
+    async fn set_task_requirements(
+        &self,
+        req: &RequirementsRequest,
+    ) -> StoreResult<RequirementsOutcome>;
     /// Whether `session` ever claimed `task` (distinguishes "lost the lease" from "never
     /// owned it").
     async fn session_held_task(&self, task: TaskId, session: SessionId) -> StoreResult<bool>;

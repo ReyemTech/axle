@@ -85,6 +85,55 @@ store_matrix!(estimate_revision_is_atomic_and_append_only, |store: Arc<
     );
 });
 
+store_matrix!(estimate_revision_refuses_a_closed_task, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let task = env.task(&a, Eligibility::default()).await;
+    assert!(matches!(
+        env.svc.claim(&a, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    let done = env
+        .svc
+        .complete(&a, task.id, Completion::default())
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Done);
+    let revised = env
+        .store
+        .revise_task_estimate(&ReviseTaskEstimateRequest {
+            task: task.id,
+            size: TaskSize::Xl,
+            rationale: "too late".into(),
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task.id,
+                at: env.clock.now(),
+                actor: Actor::Human,
+                kind: TaskEventKind::EstimateRevised,
+                note: None,
+                payload: None,
+            },
+            token: None,
+        })
+        .await
+        .unwrap();
+    assert!(revised.is_none());
+    let after = env.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(after.size, TaskSize::M);
+    assert_eq!(after.status, TaskStatus::Done);
+    assert!(
+        !env.store
+            .task_events(task.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == TaskEventKind::EstimateRevised)
+    );
+});
+
 store_matrix!(
     task_size_and_requirements_round_trip_on_insert,
     |store: Arc<dyn Store>| async move {
