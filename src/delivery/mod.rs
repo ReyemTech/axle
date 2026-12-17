@@ -4,6 +4,7 @@
 pub mod engine;
 pub mod followups;
 pub mod github;
+pub mod hunks;
 pub mod install_state;
 pub mod links;
 pub mod patch;
