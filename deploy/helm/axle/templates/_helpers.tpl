@@ -170,9 +170,15 @@ autoscaler is on, else replicaCount. */}}
 {{- if and .Values.autoscaling.enabled (not .Values.worker.enabled) -}}
 {{- fail "autoscaling.enabled needs worker.enabled: the autoscaler scales the web Deployment, whose pods then run no background work" -}}
 {{- end -}}
-{{- $cpu := toString (dig "requests" "cpu" "" (.Values.resources | default dict)) -}}
-{{- if and .Values.autoscaling.enabled (not (regexMatch "^([0-9]*[1-9][0-9]*(\\.[0-9]+)?|[0-9]*\\.[0-9]*[1-9][0-9]*)m?$" $cpu)) -}}
+{{- if .Values.autoscaling.enabled -}}
+{{- /* Read only here: resources or requests may be null when the autoscaler is off. A
+missing or zero quantity (0, +0, 0.0, .0, 000m, 0e3, 0Ki, ...) is refused; any other value is
+left to the API server to validate. A numeric zero is empty after `default`. */ -}}
+{{- $requests := (.Values.resources | default dict).requests | default dict -}}
+{{- $cpu := toString (get $requests "cpu" | default "") -}}
+{{- if or (eq $cpu "") (regexMatch "^\\+?(0+(\\.0*)?|\\.0+)([eE][+-]?[0-9]+|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$" $cpu) -}}
 {{- fail "autoscaling.enabled needs a positive resources.requests.cpu (such as 250m or 1): the autoscaler scales on CPU use as a share of the request, so without one it never scales" -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) -}}
 {{- fail "autoscaling.minReplicas must not exceed autoscaling.maxReplicas" -}}

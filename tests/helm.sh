@@ -566,24 +566,30 @@ if render "${W[@]}" --set autoscaling.enabled=true >/dev/null 2>&1; then fail "a
 out="$(render "${W[@]}" --set autoscaling.enabled=true --skip-schema-validation 2>&1)" \
   && fail "autoscaling without a CPU request rendered without the schema"
 has "$out" "autoscaling.enabled needs a positive resources.requests.cpu" || fail "CPU request message: $out"
-# A zero request, in any spelling, is no request: refused by the schema and the template.
-for zero in 0 0m 0.0 000m .0; do
-  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$zero" >/dev/null 2>&1; then
-    fail "autoscaling with cpu=$zero rendered"
-  fi
-  if render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" >/dev/null 2>&1; then
-    fail "autoscaling with cpu=\"$zero\" rendered"
-  fi
-  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" --skip-schema-validation 2>&1)" \
-    && fail "autoscaling with cpu=\"$zero\" rendered without the schema"
+# A zero request, in any spelling, is no request: the template refuses it (the schema leaves
+# quantities to Kubernetes). Every other quantity renders.
+for zero in 0 0m 0.0 000m .0 0e3 +0; do
+  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" 2>&1)" \
+    && fail "autoscaling with cpu=\"$zero\" rendered"
   has "$out" "needs a positive resources.requests.cpu" || fail "zero CPU message ($zero): $out"
 done
-for good in 1 0.5 250m 1.5 100; do
+for zero in 0 0.0; do
+  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$zero" >/dev/null 2>&1; then
+    fail "autoscaling with cpu=$zero (a number) rendered"
+  fi
+done
+for good in 1 0.5 250m 1.5 100 1e3; do
   render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$good" >/dev/null \
     || fail "autoscaling with cpu=$good refused"
+done
+for good in 5e-1 +1 500m 1 0.5; do
   render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$good" >/dev/null \
     || fail "autoscaling with cpu=\"$good\" refused"
 done
+# With the autoscaler off, nothing reads the request: null requests render.
+render -f "$P" --set resources.requests=null >/dev/null || fail "resources.requests=null refused with autoscaling off"
+render -f "$P" --set worker.enabled=true --set resources.requests=null >/dev/null \
+  || fail "resources.requests=null refused with the worker and autoscaling off"
 # refused: the worker with SQLite (schema and template), autoscaling without the worker,
 # AXL_ROLE in extraEnv with the worker
 if render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true >/dev/null 2>&1; then fail "sqlite with a worker rendered"; fi
