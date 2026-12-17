@@ -170,7 +170,7 @@ same head the hook's set replaces a PR's whichever was read first, never the rev
 
 Each time a task's hunks change (a push report, or a PR's patches read at a new head), Axle
 compares them with the hunks of every other live task in the project: tasks not `done` or
-`cancelled`, leaving out a branch whose PR merged or closed, or is stacked on another task's
+`cancelled`, leaving out a branch whose PR merged or closed, or is stacked on another task's open
 PR (already ordered; its lines are not against the default branch). It compares on read,
 nothing extra is stored. Line numbers are compared as they are: two branches cut from
 different commits of the default branch are compared as if from the same one, which is close

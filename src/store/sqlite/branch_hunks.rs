@@ -88,7 +88,9 @@ impl SqliteStore {
                                    AND (p.state <> 'open'
                                         OR EXISTS (SELECT 1 FROM task_prs q
                                                     WHERE q.scope_id = ?1 AND q.task_id <> p.task_id
-                                                      AND q.head_ref = p.base_ref)))
+                                                      AND q.repo = p.repo
+                                                      AND q.head_ref = p.base_ref
+                                                      AND q.state = 'open')))
               ORDER BY h.task_id, h.branch",
         )
         .bind(in_scope)
