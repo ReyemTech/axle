@@ -81,6 +81,8 @@ pub fn gh_class(e: &GhError) -> String {
         GhError::Unreachable => "unreachable".into(),
         GhError::Decode => "decode".into(),
         GhError::Graphql => "graphql".into(),
+        GhError::MissingPullRequestWrite => "missing_pull_request_write".into(),
+        GhError::ReplyPostedResolveFailed => "reply_posted_resolve_failed".into(),
         GhError::Store(_) => "store".into(),
     }
 }

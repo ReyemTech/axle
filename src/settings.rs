@@ -204,6 +204,8 @@ pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
 /// `review.request_as`: who posts Axle's review request.
 pub const REVIEW_REQUEST_AS: &[&str] = &["app", "pat", "none"];
+/// `review.reply_as`: who posts Axle's replies to PR review threads.
+pub const REVIEW_REPLY_AS: &[&str] = &["app", "pat", "agent"];
 /// `review.request_message` when nothing sets it.
 pub const DEFAULT_REVIEW_REQUEST_MESSAGE: &str = "@codex review";
 /// `review.reviewer_login` when nothing sets it: the Codex connector's account.
@@ -283,7 +285,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 52] = [
+pub static KEYS: [KeySpec; 53] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -367,6 +369,15 @@ pub static KEYS: [KeySpec; 52] = [
                your own token makes them answer. With pat and no token, Axle posts with the App \
                and says so in the comment.",
         kind: Kind::Choice(REVIEW_REQUEST_AS),
+        per_project: true,
+        enforced: true,
+        default: || json!("app"),
+    },
+    KeySpec {
+        key: "review.reply_as",
+        label: "Post review replies as",
+        help: "Who posts replies to review threads: app (the GitHub App, or the write token where there is no App), pat (your own stored token, else AXL_GITHUB_MERGE_TOKEN), or agent (the agent posts with its own GitHub login). This is independent of review.request_as.",
+        kind: Kind::Choice(REVIEW_REPLY_AS),
         per_project: true,
         enforced: true,
         default: || json!("app"),
@@ -1944,6 +1955,16 @@ impl Effective {
             .unwrap_or("app")
     }
 
+    /// `review.reply_as`: `app`, `pat` or `agent`.
+    pub fn review_reply_as(&self) -> &'static str {
+        let v = self.value("review.reply_as");
+        REVIEW_REPLY_AS
+            .iter()
+            .copied()
+            .find(|w| v.as_str() == Some(*w))
+            .unwrap_or("app")
+    }
+
     /// `review.reviewer_login`: the account whose review answers a request.
     pub fn reviewer_login(&self) -> String {
         self.value("review.reviewer_login")
@@ -2121,6 +2142,7 @@ mod tests {
         let d = Effective::defaults();
         assert_eq!(d.review_request_message(), "@codex review");
         assert_eq!(d.review_request_as(), "app");
+        assert_eq!(d.review_reply_as(), "app");
         assert_eq!(d.reviewer_login(), "chatgpt-codex-connector[bot]");
         let project = SettingScope::Project(ProjectId::new());
         // The message: trimmed, not empty, bounded, no control characters but line breaks.
@@ -2148,6 +2170,15 @@ mod tests {
         assert!(check(project, "review.request_as", &json!("pat")).is_ok());
         assert!(check(project, "review.request_as", &json!("none")).is_ok());
         assert!(check(project, "review.request_as", &json!("bot")).is_err());
+        for ok in ["app", "pat", "agent"] {
+            assert!(check(project, "review.reply_as", &json!(ok)).is_ok());
+        }
+        assert!(check(project, "review.reply_as", &json!("none")).is_err());
+        let reply = [row("review.reply_as", json!("agent"))];
+        assert_eq!(
+            Effective::resolve(&[], Some(&reply)).review_reply_as(),
+            "agent"
+        );
         // The reviewer's login, with or without [bot].
         for ok in ["coderabbitai[bot]", "octo-cat", "gemini-code-assist"] {
             assert!(

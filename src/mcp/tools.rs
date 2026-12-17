@@ -353,6 +353,18 @@ pub struct TaskPostParams {
     pub body: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PrThreadReplyParams {
+    /// Active task you own, as a UUID.
+    pub task: String,
+    /// GitHub GraphQL review-thread node id.
+    pub thread: String,
+    /// Reply text (at most 10,000 bytes).
+    pub body: String,
+    /// Resolve the thread after posting the reply (default false).
+    pub resolve: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateStatusParam {
@@ -677,6 +689,24 @@ impl AxleMcp {
     ) -> CallToolResult {
         let me = me!(self, parts);
         render(self.ack_impl(&me, p).await)
+    }
+
+    #[tool(
+        description = described!("Identity is automatic; never pass ids or tokens for yourself. Reply to and optionally resolve a review thread on a PR linked to a task you actively own. The server checks ownership and thread-to-PR linkage. If reply_as is agent, or the App lacks write permission, it returns the GitHub CLI fallback."),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn pr_thread_reply(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<PrThreadReplyParams>,
+    ) -> CallToolResult {
+        let me = me!(self, parts);
+        render(self.pr_thread_reply_impl(&me, p).await)
     }
 
     #[tool(
@@ -1791,6 +1821,26 @@ impl AxleMcp {
             )
             .await?;
         Ok(json!({ "id": message.id, "task": id }))
+    }
+
+    async fn pr_thread_reply_impl(&self, me: &Resolved, p: PrThreadReplyParams) -> ToolResult {
+        let task = parse_id("task", &p.task)?;
+        let github = self
+            .state
+            .review_client
+            .as_ref()
+            .ok_or_else(|| ToolError::invalid("no GitHub read credential is configured"))?;
+        let service = crate::service::review_thread_reply::ReviewThreadReplyService::new(
+            self.state.store.clone(),
+            github.clone(),
+            self.state.clock.clone(),
+        );
+        let outcome = service
+            .reply(me, task, &p.thread, &p.body, p.resolve.unwrap_or(false))
+            .await
+            .map_err(|e| ToolError::invalid(e.to_string()))?;
+        Ok(serde_json::to_value(outcome)
+            .unwrap_or_else(|_| json!({"error":"could not encode reply result"})))
     }
 
     /// Every input is validated before the first write (title, body, reason, project names),

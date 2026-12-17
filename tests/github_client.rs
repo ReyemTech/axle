@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::delivery::github::client::{
-    AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod,
+    AsyncMergeResult, Fetched, GhError, GithubClient, MergeMethod, Poster,
 };
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
@@ -17,6 +17,46 @@ use common::github_stub::{GithubStub, StubResponse};
 use time::macros::datetime;
 
 const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
+
+#[tokio::test]
+async fn review_thread_reply_then_resolve_uses_graphql_mutations() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![
+        StubResponse::ok(serde_json::json!({"data":{"node":{"pullRequest":{"number":7,"repository":{"nameWithOwner":"acme/web"}}}}})),
+        StubResponse::ok(serde_json::json!({"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"reply"}}}})),
+        StubResponse::ok(serde_json::json!({"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}})),
+    ]);
+    let c = client(&stub.url, store, Some("token"));
+    assert_eq!(c.review_thread_pr(&repo(), "thread").await.unwrap(), 7);
+    assert!(
+        c.reply_review_thread(&repo(), "thread", "fixed", true, Poster::Write)
+            .await
+            .unwrap()
+    );
+    assert_eq!(stub.requests().len(), 3);
+    assert!(
+        stub.requests()
+            .iter()
+            .all(|r| r.authorization.as_deref() == Some("Bearer token"))
+    );
+}
+
+#[tokio::test]
+async fn review_thread_resolve_failure_reports_posted_reply() {
+    let (store, _db) = common::sqlite_store().await;
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![
+        StubResponse::ok(serde_json::json!({"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"reply"}}}})),
+        StubResponse::ok(serde_json::json!({"errors":[{"type":"FORBIDDEN","message":"forbidden"}]})),
+    ]);
+    let c = client(&stub.url, store, Some("token"));
+    assert_eq!(
+        c.reply_review_thread(&repo(), "thread", "fixed", true, Poster::Write)
+            .await,
+        Err(GhError::ReplyPostedResolveFailed)
+    );
+}
 
 fn repo() -> RepoRef {
     RepoRef::parse("acme/web").unwrap()

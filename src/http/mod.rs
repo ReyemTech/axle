@@ -122,6 +122,9 @@ pub struct AppState {
     /// The delivery engine's handle (Recheck now, link candidates, token expiry); `None`
     /// without a GitHub credential.
     pub engine_handle: Option<crate::delivery::engine::handle::EngineHandle>,
+    /// GitHub client for review-thread operations: always uses the read credential for
+    /// ownership/link checks, and uses a write credential for mutations when configured.
+    pub review_client: Option<Arc<crate::delivery::github::client::GithubClient>>,
     /// The client the task page's **Merge PR** uses: set only with both a read provider (it
     /// reads the PR again first) and a merge provider (`AXL_GITHUB_TOKEN` and
     /// `AXL_GITHUB_MERGE_TOKEN` in the binary).
@@ -425,6 +428,7 @@ impl AppState {
             github: None,
             credentials,
             engine_handle: None,
+            review_client: None,
             merger: None,
             admin_grants: Arc::new(admin::AdminGrants::new(store.clone())),
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -507,14 +511,14 @@ impl AppState {
     ) -> Self {
         use crate::delivery::github::credentials::{ByPurpose, GithubProviders};
         let providers = GithubProviders { read, merge };
-        self.merger = providers.merge.is_some().then(|| {
-            Arc::new(crate::delivery::github::client::GithubClient::new(
-                self.config.github.api_url.clone(),
-                Arc::new(ByPurpose(providers.clone())),
-                self.store.clone(),
-                self.clock.clone(),
-            ))
-        });
+        let client = Arc::new(crate::delivery::github::client::GithubClient::new(
+            self.config.github.api_url.clone(),
+            Arc::new(ByPurpose(providers.clone())),
+            self.store.clone(),
+            self.clock.clone(),
+        ));
+        self.review_client = Some(client.clone());
+        self.merger = providers.merge.is_some().then_some(client);
         let engine_handle = crate::delivery::engine::handle::EngineHandle::new();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let mut events = self.bus.subscribe();

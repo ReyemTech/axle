@@ -219,14 +219,14 @@ async fn tools_list_has_the_core_tools_then_the_extensions() {
         .into_iter()
         .map(|t| t.name.into_owned())
         .collect();
-    assert_eq!(core.len(), 22);
+    assert_eq!(core.len(), 23);
     assert_eq!(
-        names[..22],
+        names[..23],
         core[..],
         "core tools first, in the catalog's order"
     );
     assert_eq!(
-        names[22..],
+        names[23..],
         ["acme_whoami", "acme_quote", "acme_fail", "zeta_first"],
         "then the extension tools, in registration order"
     );

@@ -196,6 +196,10 @@ pub enum GhError {
     Decode,
     #[error("GitHub GraphQL query failed")]
     Graphql,
+    #[error("GitHub App cannot write pull requests")]
+    MissingPullRequestWrite,
+    #[error("reply posted, but GitHub could not resolve the review thread")]
+    ReplyPostedResolveFailed,
     #[error("storage error: {0}")]
     Store(String),
 }
@@ -495,6 +499,127 @@ fn label_color(name: &str) -> &'static str {
 }
 
 impl GithubClient {
+    /// Return the repository and pull request number that own a review-thread node.
+    pub async fn review_thread_pr(&self, repo: &RepoRef, thread_id: &str) -> Result<i64, GhError> {
+        const QUERY: &str = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { pullRequest { number repository { nameWithOwner } } } } }";
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Response {
+            data: Option<Data>,
+            #[serde(default)]
+            errors: Vec<GqlError>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Data {
+            node: Option<Node>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Node {
+            pull_request: Option<PullRequestNode>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PullRequestNode {
+            number: i64,
+            repository: RepositoryNode,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RepositoryNode {
+            name_with_owner: String,
+        }
+        let response: Response = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                QUERY,
+                serde_json::json!({"id":thread_id}),
+            )
+            .await?;
+        if !response.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
+        let pr = response
+            .data
+            .and_then(|d| d.node)
+            .and_then(|n| n.pull_request)
+            .ok_or(GhError::NotFound)?;
+        if !pr
+            .repository
+            .name_with_owner
+            .eq_ignore_ascii_case(&format!("{}/{}", repo.owner, repo.name))
+        {
+            return Err(GhError::NotFound);
+        }
+        Ok(pr.number)
+    }
+
+    /// Reply to a review thread, optionally resolving it after GitHub accepts the reply.
+    /// The two mutations are sequential; a resolve error is returned after the reply exists.
+    pub async fn reply_review_thread(
+        &self,
+        repo: &RepoRef,
+        thread_id: &str,
+        body: &str,
+        resolve: bool,
+        poster: Poster,
+    ) -> Result<bool, GhError> {
+        const REPLY: &str = "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $thread, body: $body }) { comment { id } } }";
+        const RESOLVE: &str = "mutation($thread: ID!) { resolveReviewThread(input: { threadId: $thread }) { thread { isResolved } } }";
+        #[derive(serde::Deserialize)]
+        struct Response {
+            #[serde(default)]
+            errors: Vec<GqlError>,
+            data: Option<serde_json::Value>,
+        }
+        let reply: Response = self
+            .graphql_as(
+                repo,
+                REPLY,
+                serde_json::json!({"thread":thread_id,"body":body}),
+                poster,
+            )
+            .await?;
+        if let Some(error) = reply.errors.first() {
+            return Err(graphql_mutation_error(error));
+        }
+        if reply
+            .data
+            .and_then(|d| {
+                d.pointer("/addPullRequestReviewThreadReply/comment/id")
+                    .cloned()
+            })
+            .is_none()
+        {
+            return Err(GhError::Graphql);
+        }
+        if !resolve {
+            return Ok(false);
+        }
+        let resolved: Response = self
+            .graphql_as(
+                repo,
+                RESOLVE,
+                serde_json::json!({"thread":thread_id}),
+                poster,
+            )
+            .await
+            .map_err(|_| GhError::ReplyPostedResolveFailed)?;
+        if !resolved.errors.is_empty()
+            || !resolved
+                .data
+                .and_then(|d| {
+                    d.pointer("/resolveReviewThread/thread/isResolved")
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .unwrap_or(false)
+        {
+            return Err(GhError::ReplyPostedResolveFailed);
+        }
+        Ok(true)
+    }
+
     /// The unresolved review threads currently present on `number`, as their first-comment
     /// IDs and finding titles. A partial read is an error: callers that use this as a mutation
     /// guard must never act on an incomplete thread list.
@@ -1814,6 +1939,51 @@ impl GithubClient {
         serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)
     }
 
+    async fn graphql_as<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+        variables: serde_json::Value,
+        poster: Poster,
+    ) -> Result<T, GhError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        let resolved = match poster {
+            Poster::Write => self.creds.resolve(repo, TokenPurpose::Merge).await,
+            Poster::Pat => self.creds.resolve_pat(repo).await,
+        }
+        .map_err(cred_err)?
+        .ok_or(GhError::NoToken)?;
+        let Resolved { token, source } = resolved;
+        let req = self
+            .http
+            .post(graphql_url(&self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({"query":query,"variables":variables}));
+        drop(token);
+        let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
+        self.count(crate::metrics::GithubResult::Sent);
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        self.reject(&source, status).await;
+        let now = self.clock.now();
+        let bytes = resp.bytes().await.map_err(|_| GhError::Unreachable)?;
+        if !status.is_success() {
+            if status == StatusCode::FORBIDDEN
+                && poster == Poster::Write
+                && matches!(source, CredentialSource::App { .. })
+                && rate_limit(status.as_u16(), &headers, &bytes, now).is_none()
+            {
+                return Err(GhError::MissingPullRequestWrite);
+            }
+            return Err(classify(status, &headers, now));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)
+    }
+
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
     /// a merge is sent).
     /// Whether a merge credential exists for `repo`, without minting or opening one.
@@ -1987,6 +2157,18 @@ fn valid_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
         })
+}
+
+fn graphql_mutation_error(error: &GqlError) -> GhError {
+    let message = error.message.to_ascii_lowercase();
+    if error.kind.as_deref() == Some("FORBIDDEN")
+        || message.contains("resource not accessible by integration")
+        || message.contains("pull requests permission")
+    {
+        GhError::MissingPullRequestWrite
+    } else {
+        GhError::Graphql
+    }
 }
 
 fn valid_sha(value: &str) -> bool {

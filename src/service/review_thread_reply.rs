@@ -1,0 +1,146 @@
+//! Guarded replies to GitHub review threads.
+
+use std::sync::Arc;
+
+use crate::clock::Clock;
+use crate::delivery::github::client::{GhError, GithubClient, Poster};
+use crate::delivery::links::RepoRef;
+use crate::domain::{TaskId, TaskStatus};
+use crate::service::identity::Resolved;
+use crate::store::Store;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplyError {
+    #[error("task not found")]
+    NotFound,
+    #[error("the caller must own the active task")]
+    NotOwner,
+    #[error("task has no linked GitHub pull request")]
+    NoLinkedPr,
+    #[error("review thread does not belong to the task's linked pull request")]
+    ThreadMismatch,
+    #[error("reply body must contain between 1 and 10000 bytes")]
+    InvalidBody,
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+    #[error(transparent)]
+    GitHub(#[from] GhError),
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReplyOutcome {
+    pub reply_as: &'static str,
+    pub replied: bool,
+    pub resolved: bool,
+    pub fallback: Option<String>,
+    pub partial: bool,
+}
+
+pub struct ReviewThreadReplyService {
+    store: Arc<dyn Store>,
+    github: Arc<GithubClient>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ReviewThreadReplyService {
+    pub fn new(store: Arc<dyn Store>, github: Arc<GithubClient>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            store,
+            github,
+            clock,
+        }
+    }
+
+    pub async fn reply(
+        &self,
+        me: &Resolved,
+        task_id: TaskId,
+        thread: &str,
+        body: &str,
+        resolve: bool,
+    ) -> Result<ReplyOutcome, ReplyError> {
+        if body.trim().is_empty() || body.len() > 10_000 {
+            return Err(ReplyError::InvalidBody);
+        }
+        let task = self
+            .store
+            .get_task(task_id)
+            .await?
+            .ok_or(ReplyError::NotFound)?;
+        let current_owner = task.owner_agent_id == Some(me.agent.id)
+            && task.owner_session_id == Some(me.session.id);
+        let active = match task.status {
+            TaskStatus::Claimed => task
+                .lease_expires_at
+                .is_some_and(|until| until > self.clock.now()),
+            // Review tasks keep their owner session but deliberately have no running lease.
+            TaskStatus::Review => true,
+            _ => false,
+        };
+        if !current_owner || !active {
+            return Err(ReplyError::NotOwner);
+        }
+        let pr = self
+            .store
+            .task_pr(task_id)
+            .await?
+            .ok_or(ReplyError::NoLinkedPr)?;
+        let number = pr.number.ok_or(ReplyError::NoLinkedPr)?;
+        let repo = RepoRef::parse(&pr.repo).ok_or(ReplyError::NoLinkedPr)?;
+        if self.github.review_thread_pr(&repo, thread).await? != number {
+            return Err(ReplyError::ThreadMismatch);
+        }
+        let effective =
+            crate::service::settings::effective(self.store.as_ref(), Some(task.project_id)).await?;
+        let reply_as = effective.review_reply_as();
+        if reply_as == "agent" {
+            return Ok(ReplyOutcome {
+                reply_as: "agent",
+                replied: false,
+                resolved: false,
+                fallback: Some("Reply and resolve with your GitHub login.".into()),
+                partial: false,
+            });
+        }
+        let attributed = format!(
+            "{}\n\n— {}/{} · {}\n{}",
+            body.trim(),
+            me.agent.host,
+            me.agent.harness,
+            crate::domain::short_id(task_id),
+            crate::delivery::engine::review::AXLE_REVIEW_REPLY_MARKER
+        );
+        let poster = if reply_as == "pat" {
+            Poster::Pat
+        } else {
+            Poster::Write
+        };
+        // The PR lookup and settings read above may take time. Re-read ownership and the
+        // lease immediately before crossing the GitHub mutation boundary so a task handed
+        // to another session cannot be acted on by its former owner.
+        let latest = self
+            .store
+            .get_task(task_id)
+            .await?
+            .ok_or(ReplyError::NotFound)?;
+        let still_active = match latest.status {
+            TaskStatus::Claimed => latest
+                .lease_expires_at
+                .is_some_and(|until| until > self.clock.now()),
+            TaskStatus::Review => true,
+            _ => false,
+        };
+        if latest.owner_agent_id != Some(me.agent.id)
+            || latest.owner_session_id != Some(me.session.id)
+            || !still_active
+        {
+            return Err(ReplyError::NotOwner);
+        }
+        match self.github.reply_review_thread(&repo, thread, &attributed, resolve, poster).await {
+            Ok(resolved) => Ok(ReplyOutcome { reply_as, replied: true, resolved, fallback: None, partial: false }),
+            Err(GhError::MissingPullRequestWrite) if reply_as == "app" => Ok(ReplyOutcome { reply_as: "agent", replied: false, resolved: false, fallback: Some("The GitHub App lacks Pull requests: write; reply and resolve with your GitHub login.".into()), partial: false }),
+            Err(GhError::ReplyPostedResolveFailed) => Ok(ReplyOutcome { reply_as, replied: true, resolved: false, fallback: Some("The reply was posted, but resolving the thread failed.".into()), partial: true }),
+            Err(e) => Err(e.into()),
+        }
+    }
+}

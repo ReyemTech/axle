@@ -1021,6 +1021,10 @@ repository's open PRs. A repository without reviewers turns the setting off; the
 Axle requests review rounds itself; agents do not post `@codex review`. The reviewer is
 Codex by default; `review.reviewer_login`, `review.request_message` and `review.request_as`
 ([settings](configuration.md)) point Axle at another review bot and say who posts.
+Agents reply to review comments with `pr_thread_reply`; `review.reply_as` independently
+chooses whether Axle posts as the App or stored token, or tells the agent to use its own
+GitHub login. Axle adds agent/task attribution and ignores these marked replies as review
+findings and round replies.
 [`review.blocking_severity`](web-ui.md#settings) is applied by agents through the installed
 rules; the server counts and shows what they act on.
 

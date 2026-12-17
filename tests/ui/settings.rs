@@ -57,7 +57,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Interface 5",
             "Work and wake-ups 10",
             "Autonomy 6",
-            "Review 9",
+            "Review 10",
             "Delivery 13",
             "Needs you 3",
             "Handoff 5",
@@ -103,11 +103,12 @@ async fn the_review_request_settings_render_with_the_tooltip_and_save() {
     let csrf = csrf_for(&app, &cookie).await;
     let page = app.get("/ui/settings", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&page, "#section-review li.setting .row-key")[..4],
+        select_texts(&page, "#section-review li.setting .row-key")[..5],
         [
             "review.max_rounds",
             "review.request_message",
             "review.request_as",
+            "review.reply_as",
             "review.reviewer_login"
         ]
     );

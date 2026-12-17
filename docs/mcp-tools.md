@@ -1,10 +1,10 @@
 # MCP tools
 
-Axle serves 22 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 23 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
-A server built as a library can serve more tools after these 22 (`with_mcp_tools`, see
+A server built as a library can serve more tools after these 23 (`with_mcp_tools`, see
 [embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
 tools, and they follow the same conventions below.
 
@@ -12,7 +12,7 @@ tools, and they follow the same conventions below.
 |---|---|
 | Identity and discovery | [`whoami`](#whoami), [`settings_get`](#settings_get), [`project_list`](#project_list), [`agent_list`](#agent_list) |
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
-| Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
+| Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Session handoff | [`session_handoff`](#session_handoff) |
 
@@ -749,6 +749,24 @@ and sent once they allow). Human mail bypasses the session caps and task gap. A 
 ```json
 { "id": "01a21e49-2ab1-7782-b68a-4deae8e35420", "task": "01a21e49-0e09-77db-8833-c454a159bf8e" }
 ```
+
+### `pr_thread_reply`
+
+Reply to a GitHub review thread on a PR linked to a task you actively own. The server checks
+task ownership and verifies the review-thread node belongs to that PR before writing. The
+reply includes agent/task attribution and a hidden Axle marker. `review.reply_as` controls the
+posting identity; `agent` mode and missing App write permission return a CLI fallback. Set
+`resolve` to true to resolve the thread after the reply.
+
+| Parameter | Required | Description |
+|---|---|---|
+| `task` | yes | Task UUID. |
+| `thread` | yes | GitHub GraphQL review-thread node id. |
+| `body` | yes | Reply text, at most 10,000 bytes. |
+| `resolve` | no | Resolve after replying (default false). |
+
+The result reports `reply_as`, `replied`, `resolved`, `fallback`, and `partial`. If reply
+succeeds but resolve fails, `replied` is true and `partial` is true.
 
 ### `task_update`
 
