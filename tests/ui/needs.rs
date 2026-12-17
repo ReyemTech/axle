@@ -2928,7 +2928,7 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
     assert_eq!(
         select_texts(
             &page,
-            "#needs-you[data-keep-drafts] form[action='/ui/github-app/check'] button"
+            "#needs-you[data-keep-drafts] form[action='/ui/github-app/check'] button[data-not-draft]"
         ),
         ["Check again"]
     );
@@ -2981,17 +2981,13 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
         .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     assert_eq!(checks(), before + 2);
-    // The button sits in the Needs you region that refreshes on axl:refresh; a focused
-    // button there is no draft, so that refresh runs (only text fields hold it).
+    // The button sits in the Needs you region that refreshes on axl:refresh, and stays
+    // focused after a click: it is marked as no draft, so its own refresh runs, while other
+    // focused controls still hold a live refresh.
     let js = include_str!("../../static/app.js");
-    let fields = js
-        .split("var DRAFT_FIELDS = ")
-        .nth(1)
-        .and_then(|r| r.split(';').next())
-        .expect("app.js names the draft fields");
-    assert!(fields.contains("textarea") && fields.contains(":not([type=submit])"));
-    assert!(!fields.contains("button,") && !fields.contains("summary"));
-    assert!(js.contains("active.matches(DRAFT_FIELDS)"));
+    assert!(
+        js.contains(r#"!active.matches("details[data-needs-strip] > summary, [data-not-draft]")"#)
+    );
     assert!(app.state.app_drift.drift().is_none());
 }
 
