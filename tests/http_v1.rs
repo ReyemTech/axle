@@ -220,6 +220,89 @@ async fn next_event(
 }
 
 #[tokio::test]
+async fn pr_thread_reply_route_rejects_non_owner() {
+    let mut app = app().await;
+    let token = app.token().await;
+    let (owner_session, _) = app.register(&token, "github.com/acme/reply-test").await;
+    let other_session = SessionId::new();
+    let (registered, _) = app
+        .post(
+            &token,
+            "/v1/register",
+            json!({
+                "session_id": other_session,
+                "host": "other-host",
+                "harness": "claude-code",
+                "project_key": "github.com/acme/reply-test",
+            }),
+        )
+        .await;
+    assert_eq!(registered, StatusCode::OK);
+    let owner = IdentityService::load(&*app.state.store, owner_session)
+        .await
+        .unwrap()
+        .unwrap();
+    let project = app.project_id("github.com/acme/reply-test").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "guard the review reply".into(),
+                requires_plan: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&owner, task.id).await.unwrap();
+    let creds: Arc<dyn axle::delivery::github::credentials::GithubCredentials> =
+        Arc::new(axle::delivery::github::credentials::StaticToken(Some(
+            axle::delivery::github::credentials::SecretToken::new("test-token".into()),
+        )));
+    app.state = app.state.with_github(creds.clone(), Some(creds));
+    app.router = router(app.state.clone());
+
+    let (bad_request, _) = app
+        .post(
+            &token,
+            "/v1/pr/thread/reply",
+            json!({
+                "session_id": owner_session,
+                "task": task.id,
+                "thread": "PRRT_test",
+                "body": "   ",
+                "resolve": true,
+            }),
+        )
+        .await;
+    assert_eq!(bad_request, StatusCode::BAD_REQUEST);
+
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/pr/thread/reply",
+            json!({
+                "session_id": other_session,
+                "task": task.id,
+                "thread": "PRRT_test",
+                "body": "fixed",
+                "resolve": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("caller must own")
+    );
+}
+
+#[tokio::test]
 async fn revoke_self_revokes_caller_only() {
     let app = app().await;
     let mine = app.token().await;

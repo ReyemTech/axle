@@ -70,8 +70,74 @@ pub fn routes() -> Router<AppState> {
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
         .route("/delivery/report", post(super::delivery::report))
+        .route("/pr/thread/reply", post(pr_thread_reply))
         .route("/handoff/check", post(handoff_check))
         .route("/handoff/reset", post(handoff_reset))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrThreadReplyRequest {
+    pub session_id: SessionId,
+    pub task: TaskId,
+    pub thread: String,
+    pub body: String,
+    #[serde(default)]
+    pub resolve: bool,
+}
+
+async fn pr_thread_reply(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PrThreadReplyRequest>,
+) -> Result<Json<crate::service::review_thread_reply::ReplyOutcome>, ApiError> {
+    let me = session_for(&state, token, req.session_id).await?;
+    let github = state.review_client.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no GitHub read credential is configured",
+        )
+    })?;
+    let svc = crate::service::review_thread_reply::ReviewThreadReplyService::new(
+        state.store.clone(),
+        github.clone(),
+        state.clock.clone(),
+    );
+    let result = svc
+        .reply(&me, req.task, &req.thread, &req.body, req.resolve)
+        .await
+        .map_err(reply_api_error)?;
+    Ok(Json(result))
+}
+
+fn reply_api_error(error: crate::service::review_thread_reply::ReplyError) -> ApiError {
+    use crate::delivery::github::client::GhError;
+    use crate::service::review_thread_reply::ReplyError;
+    let status = match &error {
+        ReplyError::NotOwner => StatusCode::FORBIDDEN,
+        ReplyError::NotFound | ReplyError::GitHub(GhError::NotFound) => StatusCode::NOT_FOUND,
+        ReplyError::InvalidBody => StatusCode::BAD_REQUEST,
+        ReplyError::NoLinkedPr | ReplyError::ThreadMismatch => StatusCode::CONFLICT,
+        ReplyError::GitHub(GhError::RateLimited { .. } | GhError::Secondary) => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        ReplyError::GitHub(GhError::NoToken | GhError::Credentials | GhError::Credential(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        ReplyError::GitHub(GhError::MissingPullRequestWrite) => StatusCode::FORBIDDEN,
+        ReplyError::Store(_) | ReplyError::GitHub(GhError::Store(_)) => {
+            return ApiError::internal(error);
+        }
+        ReplyError::GitHub(GhError::ReplyPostedResolveFailed) => StatusCode::BAD_GATEWAY,
+        ReplyError::GitHub(
+            GhError::Unauthorized
+            | GhError::Server(_)
+            | GhError::Unexpected(_)
+            | GhError::Unreachable
+            | GhError::Decode
+            | GhError::Graphql,
+        ) => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, error.to_string())
 }
 
 // ---------------------------------------------------------------- tasks

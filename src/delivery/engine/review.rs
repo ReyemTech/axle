@@ -11,6 +11,28 @@ use crate::domain::Severity;
 use crate::service::delivery::auto_complete::receipts;
 use crate::service::delivery::review_rounds::{CAP_MARKER, REQUEST_MARKER};
 
+/// Hidden marker on replies authored through Axle.
+pub const AXLE_REVIEW_REPLY_MARKER: &str = "<!-- axl:review-thread-reply -->";
+
+/// The marker is third-party text once posted to GitHub. Require the bot author and Axle's
+/// terminal attribution too, so a reviewer quoting the marker cannot suppress a finding.
+fn is_axle_reply(comment: &Comment) -> bool {
+    if !comment.author.as_ref().is_some_and(|author| author.bot) {
+        return false;
+    }
+    let suffix = format!("\n{AXLE_REVIEW_REPLY_MARKER}");
+    let Some(body) = comment.body.strip_suffix(&suffix) else {
+        return false;
+    };
+    let Some(footer) = body.lines().last() else {
+        return false;
+    };
+    let Some((author, task)) = footer.rsplit_once(" · axl-") else {
+        return false;
+    };
+    author.starts_with("— ") && task.len() == 8 && task.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// One commit a reviewer reviewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewRound {
@@ -42,6 +64,9 @@ pub trait ReviewService: Send + Sync {
     /// When `c` is this reviewer's reply that is no review (a setup message, a usage or rate
     /// limit, an error: `non_review_line`), its first line, short enough for a reason.
     fn non_review_reply(&self, c: &Comment) -> Option<String> {
+        if is_axle_reply(c) {
+            return None;
+        }
         c.author
             .as_ref()
             .filter(|a| a.bot && self.is_reviewer(a))
@@ -252,6 +277,9 @@ impl ReviewService for Reviewer {
             {
                 continue;
             }
+            if is_axle_reply(c) {
+                continue;
+            }
             for r in receipts(&c.body) {
                 let clean = !r.summary || r.findings.map_or_else(|| !findings_on(&r.sha), |f| !f);
                 add_round(&mut seen, r.sha, clean, Some(c.created_at));
@@ -274,6 +302,9 @@ impl ReviewService for Reviewer {
     }
 
     fn finding(&self, c: &Comment) -> Option<Severity> {
+        if is_axle_reply(c) {
+            return None;
+        }
         c.author
             .as_ref()
             .filter(|a| self.is_reviewer(a))
@@ -321,6 +352,9 @@ impl ReviewService for Codex {
     }
 
     fn finding(&self, c: &Comment) -> Option<Severity> {
+        if is_axle_reply(c) {
+            return None;
+        }
         codex().finding(c)
     }
 
@@ -677,5 +711,60 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(Codex.finding(&comment("t3", codex(), "nit", at)), None);
+    }
+
+    #[test]
+    fn configured_reviewer_ignores_attributed_axle_replies_only() {
+        let reviewer = Codex
+            .configured(&ReviewerConfig {
+                message: "@axle review".into(),
+                login: "axle[bot]".into(),
+            })
+            .unwrap();
+        let at = datetime!(2026-12-09 10:00 UTC);
+        let app = person("axle[bot]", true);
+        let badge = "![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat) Finding";
+        assert_eq!(
+            reviewer.finding(&comment(
+                "marked",
+                app.clone(),
+                &format!("{badge}\n\n— host/codex · axl-12345678\n{AXLE_REVIEW_REPLY_MARKER}"),
+                at
+            )),
+            None
+        );
+        assert_eq!(
+            reviewer.finding(&comment(
+                "quoted-marker",
+                app.clone(),
+                &format!("{badge}\n{AXLE_REVIEW_REPLY_MARKER}"),
+                at
+            )),
+            Some(Severity::P1)
+        );
+        assert_eq!(
+            reviewer.finding(&comment("unmarked", app, badge, at)),
+            Some(Severity::P1)
+        );
+
+        let receipt = "Reviewed commit: `aaaaaaaa1`";
+        let mut snap = snapshot("aaaaaaaa1");
+        snap.conversation
+            .comments
+            .push(comment("receipt", person("axle[bot]", true), receipt, at));
+        assert_eq!(reviewer.rounds(&snap).len(), 1);
+        snap.conversation.comments[0].body.push_str(&format!(
+            "\n\n— host/codex · axl-12345678\n{AXLE_REVIEW_REPLY_MARKER}"
+        ));
+        assert!(reviewer.rounds(&snap).is_empty());
+
+        let mut quoted = snapshot("aaaaaaaa1");
+        quoted.conversation.comments.push(comment(
+            "quoted-marker",
+            person("axle[bot]", true),
+            &format!("{receipt}\n{AXLE_REVIEW_REPLY_MARKER}"),
+            at,
+        ));
+        assert_eq!(reviewer.rounds(&quoted).len(), 1);
     }
 }
