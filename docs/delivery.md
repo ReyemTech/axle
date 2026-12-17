@@ -1405,7 +1405,11 @@ child's branch (`git switch <branch> && git merge --ff-only origin/<branch> && g
 --onto origin/<parent> <old-parent-tip>`) and pushes only it, never the parent's; it does not use `gh stack rebase --upstack`, so a
 conflict in a branch above cannot stop the push. It fetches the old parent tip by its id when
 the clone lacks it, and if the parent is force-pushed again before the child moves, the next
-note still rebases from the tip the child is actually based on. A PR stacked higher up is told once the PR
+note still rebases from the tip the child is actually based on, even after the child gained
+commits of its own. A child that already contains the new parent head needs no note. A child
+whose branch holds none of the parent's earlier heads (rebased elsewhere) gets a note with no
+command, asking for a manual rebase, since a rebase from a tip it never contained would replay
+unrelated commits. A PR stacked higher up is told once the PR
 below it is pushed again (that push is a rewrite too), so the stack restacks bottom up and no
 owner force-pushes a branch that belongs to another task. The exception is a child whose task
 nobody holds: nobody would push it, so one PR stacked on it is told instead (the

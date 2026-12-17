@@ -191,7 +191,10 @@ impl DeliveryService {
     /// (last), after any ownerless branches stacked between it and the parent. The command
     /// touches only those branches, so a conflict in a branch above them cannot stop the push
     /// that tells the next owner. The engine advances the restack cursor only after the
-    /// stable-ID wake is published.
+    /// stable-ID wake is published. `base_tip`: the parent tip the child's history still
+    /// contains, the rebase upstream unless an earlier note names one (`None`: no known tip
+    /// is, so the note asks for a manual restack); the note reports the rewrite from
+    /// `old_parent_tip`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_restack(
         &self,
@@ -200,7 +203,7 @@ impl DeliveryService {
         branches: &[(&str, &str)],
         parent_number: i64,
         parent_ref: &str,
-        old_parent_tip: &str,
+        (old_parent_tip, base_tip): (&str, Option<&str>),
         new_parent_tip: &str,
     ) -> Result<(), DeliveryError> {
         use crate::delivery::engine::restack::shell_word;
@@ -229,8 +232,10 @@ impl DeliveryService {
                     && payload["first_head"] == *first_head
             })
             .and_then(|payload| payload["old_parent_tip"].as_str())
-            .unwrap_or(old_parent_tip)
-            .to_string();
+            .or(base_tip)
+            .map(str::to_string);
+        let known_upstream = upstream.is_some();
+        let upstream = upstream.unwrap_or_else(|| old_parent_tip.to_string());
         // Each branch is rebased onto the (already rebased and pushed) one below it, from
         // that base's old head; the first onto the new parent from the parent's old tip. Each
         // is pushed before the next one starts, so a conflict higher up never holds back a
@@ -258,6 +263,17 @@ impl DeliveryService {
             base = (branch.to_string(), cap_chars(head, 64));
         }
         let command = defuse(&format!("`{}`", steps.join(" && ")));
+        let instruction = if known_upstream {
+            format!("run {command}.")
+        } else {
+            // A rebase from a tip the branch never contained would replay unrelated commits.
+            format!(
+                "its branch contains none of the parent's earlier heads, so there is no safe \
+                 command: rebase it by hand onto `origin/{}`, keeping only your own commits, \
+                 and push it with `--force-with-lease`.",
+                defuse(&shell_word(parent_ref))
+            )
+        };
         let parent_label = defuse(&shell_word(parent_ref));
         let child_label = defuse(&shell_word(child_ref));
         let carried_note = if between.is_empty() {
@@ -267,9 +283,13 @@ impl DeliveryService {
                 .iter()
                 .map(|(b, _)| format!("`{}`", defuse(&shell_word(b))))
                 .collect();
+            let how = if known_upstream {
+                "so this command restacks and pushes them too"
+            } else {
+                "so restack and push them the same way first, bottom up"
+            };
             format!(
-                " The PRs on {} between yours and the parent have no owner, so this command \
-                 restacks and pushes them too.",
+                " The PRs on {} between yours and the parent have no owner, {how}.",
                 labels.join(", ")
             )
         };
@@ -301,7 +321,7 @@ impl DeliveryService {
                 format!(
                     "Parent PR #{parent_number} (`{parent_label}`) was force-pushed from \
                      `{old_tip}` to `{new_tip}`. Restack your PR #{child_number} \
-                     (`{child_label}`) onto it: run {command}.{carried_note} Never push \
+                     (`{child_label}`) onto it: {instruction}{carried_note} Never push \
                      `{parent_label}`, and leave the branches above yours alone (no \
                      `gh stack rebase --upstack` here): a PR stacked on yours gets its own \
                      note once your branch moves."
