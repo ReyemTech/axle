@@ -14,8 +14,9 @@ impl PostgresStore {
         let hunks =
             serde_json::to_value(w.set).map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?;
         let mut tx = begin(&self.db).await?;
-        // The rule is the `WHERE`: another head not older than the stored set, or the same
-        // head from the hook over a PR's patches whenever it was read (a webhook-driven PR
+        // The rule is the `WHERE`: another head not older than the stored set; the same head
+        // from the same source, read no earlier (a retargeted PR's new merge base); or the
+        // same head from the hook over a PR's patches whenever it was read (a webhook-driven PR
         // read can land between the hook's read and its report). The later read time stays,
         // so an older read of another head never replaces a head seen since.
         let done = sqlx::query(
@@ -28,6 +29,9 @@ impl PostgresStore {
                     observed_at = GREATEST(task_branch_hunks.observed_at, excluded.observed_at),
                     updated_at = excluded.updated_at
               WHERE (task_branch_hunks.head <> excluded.head
+                     AND task_branch_hunks.observed_at <= excluded.observed_at)
+                 OR (task_branch_hunks.head = excluded.head
+                     AND excluded.source = task_branch_hunks.source
                      AND task_branch_hunks.observed_at <= excluded.observed_at)
                  OR (task_branch_hunks.head = excluded.head
                      AND excluded.source = 'hook' AND task_branch_hunks.source = 'pr')",

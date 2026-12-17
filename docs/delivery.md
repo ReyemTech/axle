@@ -158,8 +158,9 @@ branch, in `task_branch_hunks`; nothing shows them yet). Two sources feed it:
   GitHub shows no patch for (binary or too large) is left out and the set is marked
   truncated.
 
-A newer set (a later read time) for another head replaces the stored one; at the same head
-the hook's set replaces a PR's whichever was read first, never the reverse.
+A newer set (a later read time) replaces the stored one for another head, or for the same
+head from the same source (a retargeted PR's patches change without a new head); at the
+same head the hook's set replaces a PR's whichever was read first, never the reverse.
 
 ### Follow-ups any agent can claim
 

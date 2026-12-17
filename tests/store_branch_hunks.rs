@@ -137,8 +137,20 @@ store_matrix!(
         assert_eq!(rows[0].set, first);
         assert_eq!(rows[0].observed_at, T0);
 
-        // The same head again from the same source: nothing to change.
-        assert!(!write(&*store, task, "feat/a", SHA1, HunkSource::Hook, &first, T0).await);
+        // The same head from the same source, read earlier: refused.
+        let before = T0 - Duration::seconds(1);
+        assert!(
+            !write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Hook,
+                &first,
+                before
+            )
+            .await
+        );
 
         // A newer head replaces the set whole.
         let second = set("src/b.rs", &[[1, 4]]);
@@ -238,6 +250,82 @@ store_matrix!(
             (rows[0].head.as_str(), rows[0].source),
             (SHA1, HunkSource::Hook)
         );
+    }
+);
+
+store_matrix!(
+    a_retargeted_pr_replaces_its_set_at_the_same_head,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let task = env.claimed(&me).await.id;
+        let old_target = set("src/a.rs", &[[1, 14]]);
+        let new_target = set("src/a.rs", &[[20, 40]]);
+        // A PR read against its first target, then a newer read after a retarget: same head,
+        // same source, so the newer set replaces it.
+        assert!(
+            write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Pr,
+                &old_target,
+                T0
+            )
+            .await
+        );
+        let t1 = T0 + Duration::minutes(1);
+        assert!(
+            write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Pr,
+                &new_target,
+                t1
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!((&rows[0].set, rows[0].observed_at), (&new_target, t1));
+        // An older PR read of the same head does not.
+        assert!(
+            !write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Pr,
+                &old_target,
+                T0
+            )
+            .await
+        );
+        assert_eq!(
+            store.task_branch_hunks(task).await.unwrap()[0].set,
+            new_target
+        );
+        // Once the hook's set is stored, a later PR read at that head never replaces it.
+        let hook = set("src/a.rs", &[[2, 30]]);
+        let t2 = T0 + Duration::minutes(2);
+        assert!(write(&*store, task, "feat/a", SHA1, HunkSource::Hook, &hook, t2).await);
+        let t3 = T0 + Duration::minutes(3);
+        assert!(
+            !write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Pr,
+                &new_target,
+                t3
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!((rows[0].source, &rows[0].set), (HunkSource::Hook, &hook));
     }
 );
 
