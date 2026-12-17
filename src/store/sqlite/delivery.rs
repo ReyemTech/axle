@@ -183,6 +183,7 @@ async fn link_locked(
         "UPDATE tasks SET delivery_stage = COALESCE(delivery_stage, 'in_pr'),
                 status = CASE WHEN ?3 THEN 'delivering' ELSE status END,
                 done_at = CASE WHEN ?3 THEN NULL ELSE done_at END,
+                acked_at = CASE WHEN ?3 THEN NULL ELSE acked_at END,
                 version = version + 1, updated_at = ?2
           WHERE scope_id = ?1 AND id = ?4
           RETURNING ",

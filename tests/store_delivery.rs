@@ -4163,6 +4163,11 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
     let (done, target) = fx.complete(task.id, T0).await;
     assert_eq!(done.status, TaskStatus::Done);
     assert!(matches!(target, CompletionTarget::Done));
+    assert_eq!(
+        store.ack_done_tasks(&[task.id], T1).await.unwrap(),
+        vec![task.id]
+    );
+    assert_eq!(fx.get(task.id).await.acked_at, Some(T1));
     // Done without a PR: no stage moves it.
     assert!(
         fx.advance(task.id, DeliveryStage::Merged, T1)
@@ -4175,6 +4180,11 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
         fx.link(task.id, 7).await,
         LinkOutcome::Linked { task: ref linked, .. } if linked.status == TaskStatus::Delivering
     ));
+    assert_eq!(
+        fx.get(task.id).await.acked_at,
+        None,
+        "delivery has a fresh completion to acknowledge"
+    );
     let in_flight = |rows: Vec<axle::store::InFlight>| {
         rows.iter()
             .filter(|f| f.task.id == task.id)
@@ -4250,6 +4260,10 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
     assert_eq!(released.task.status, TaskStatus::Done);
     assert_eq!(released.task.delivery_stage, Some(DeliveryStage::Released));
     assert_eq!(released.task.done_at, Some(T3));
+    assert_eq!(
+        released.task.acked_at, None,
+        "the prior completion acknowledgment was cleared"
+    );
     assert!(
         in_flight(store.delivery_in_flight().await.unwrap()).is_empty(),
         "at the last stage it is no longer in flight"

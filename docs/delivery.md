@@ -61,13 +61,16 @@ last 30 minutes), so such a PR is followed even when its project has no stages o
 or the GitHub App sync).
 
 The owner or creator may report a PR in any status except `cancelled`. A `done` task takes a
-late link while its own PR has not merged: the link is recorded (stage In PR) and the task
-stays done. Delivery then follows that PR as usual: its merge, release and deploy move the
-task's stage to Merged, Released and Deployed, up to the project's last enabled stage, while
-the task stays `done` (no `delivered` event, nothing reopened). A late-linked PR closed
-without merging is no longer followed. The late links alone decide: a PR linked before the
-task was done (still open when it was marked done, say) is not followed and does not hold
-them back. A task holds a stack of PRs: each PR reported is added to it, never replacing
+late link while its own PR has not merged. When the PR is numbered and the task's project has
+delivery stages, linking starts delivery at In PR: the task returns to `delivering`, and its
+previous completion time and acknowledgment are cleared. Merge, release and deploy advance
+the task through the enabled stages; reaching the last enabled stage completes it again and
+records a new `delivered` event. New unresolved review findings before delivery completes
+send the task back to `claimed` and wake its owner. Without delivery stages (or for an
+unnumbered link), the task stays `done`. A late-linked PR closed without merging is no longer
+followed. The late links alone decide: a PR linked before the task was done (still open when
+it was marked done, say) is not followed and does not hold them back. A task holds a stack of
+PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
 PR sits last. The delivery engine follows every PR of the stack

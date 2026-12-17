@@ -174,6 +174,7 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
         "UPDATE tasks SET delivery_stage = COALESCE(delivery_stage, 'in_pr'),
                 status = CASE WHEN $1 THEN 'delivering' ELSE status END,
                 done_at = CASE WHEN $1 THEN NULL ELSE done_at END,
+                acked_at = CASE WHEN $1 THEN NULL ELSE acked_at END,
                 version = version + 1, updated_at = $2
           WHERE id = $3
           RETURNING ",
