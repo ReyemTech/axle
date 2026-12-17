@@ -13,21 +13,25 @@ use super::notices::NoticeKind;
 
 /// Coarse planning estimate. Size is advisory and never participates in claim eligibility.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[serde(rename_all = "UPPERCASE")]
 pub enum TaskSize {
     Xs,
     S,
+    #[default]
     M,
     L,
     Xl,
-}
-
-impl Default for TaskSize {
-    fn default() -> Self {
-        Self::M
-    }
 }
 
 /// Stable, user-declared capability identifiers; free-form metadata is intentionally excluded.
