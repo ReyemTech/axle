@@ -5470,38 +5470,41 @@ fn push_call(home: &Path, token: &str, command: &str) -> tokio::task::JoinHandle
     tokio::task::spawn_blocking(move || hook(&h, "post-tool-use", &stdin, Some(&t)))
 }
 
-store_matrix!(a_push_sends_the_branch_hunks, |store: Arc<dyn Store>| async move {
-    let home = TempDir::new();
-    let l = live(store, &home.0).await;
-    let task = l.hold("ship it").await;
-    hunk_repo(&l, &home.0, task, true).await;
-    let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
-        .await
-        .unwrap();
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
-    let push = l.state.store.task_push(task).await.unwrap().expect("push");
-    let rows = l.state.store.task_branch_hunks(task).await.unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    let row = &rows[0];
-    assert_eq!((row.branch.as_str(), &row.head), ("feat/a", &push.head));
-    assert_eq!(row.source, axle::store::HunkSource::Hook);
-    assert!(row.set.base.is_some());
-    let files: Vec<_> = row
-        .set
-        .files
-        .iter()
-        .map(|f| (f.path.as_str(), f.status.as_str(), f.ranges.clone()))
-        .collect();
-    // The changed line widens to `one`, read at the merge base; the new file has no base
-    // lines.
-    assert_eq!(
-        files,
-        vec![
-            ("added.rs", "added", vec![]),
-            ("src/lib.rs", "modified", vec![[5, 12]]),
-        ]
-    );
-});
+store_matrix!(
+    a_push_sends_the_branch_hunks,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("ship it").await;
+        hunk_repo(&l, &home.0, task, true).await;
+        let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
+            .await
+            .unwrap();
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+        let push = l.state.store.task_push(task).await.unwrap().expect("push");
+        let rows = l.state.store.task_branch_hunks(task).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!((row.branch.as_str(), &row.head), ("feat/a", &push.head));
+        assert_eq!(row.source, axle::store::HunkSource::Hook);
+        assert!(row.set.base.is_some());
+        let files: Vec<_> = row
+            .set
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.ranges.clone()))
+            .collect();
+        // The changed line widens to `one`, read at the merge base; the new file has no base
+        // lines.
+        assert_eq!(
+            files,
+            vec![
+                ("added.rs", "added", vec![]),
+                ("src/lib.rs", "modified", vec![[5, 12]]),
+            ]
+        );
+    }
+);
 
 store_matrix!(a_push_whose_hunks_fail_is_still_reported, |store: Arc<
     dyn Store,

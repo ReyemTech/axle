@@ -334,17 +334,28 @@ pub async fn hunks(dir: &Path, head: &str) -> Option<Value> {
 /// Origin's default branch as a ref: `origin/HEAD`'s target, else the first of
 /// `origin/main` and `origin/master` that exists.
 async fn default_ref(dir: &Path) -> Option<String> {
-    if let Some(r) = git(dir, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
-        .await
-        .filter(|r| !r.is_empty())
+    if let Some(r) = git(
+        dir,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    .filter(|r| !r.is_empty())
     {
         return Some(r);
     }
     for b in ["main", "master"] {
         let r = format!("refs/remotes/origin/{b}");
-        if git(dir, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")])
-            .await
-            .is_some()
+        if git(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{r}^{{commit}}"),
+            ],
+        )
+        .await
+        .is_some()
         {
             return Some(r);
         }

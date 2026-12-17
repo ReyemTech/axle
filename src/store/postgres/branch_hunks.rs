@@ -11,8 +11,8 @@ use super::common::begin;
 
 impl PostgresStore {
     pub(super) async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool> {
-        let hunks = serde_json::to_value(w.set)
-            .map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?;
+        let hunks =
+            serde_json::to_value(w.set).map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?;
         let mut tx = begin(&self.db).await?;
         // The rule is the `WHERE`: not older than the stored set, and another head, or the
         // same head from the hook over a PR's patches.

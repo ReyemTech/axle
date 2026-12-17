@@ -2018,10 +2018,7 @@ impl Store for PausingStore {
         self.inner.record_branch_hunks(w).await
     }
 
-    async fn task_branch_hunks(
-        &self,
-        task: TaskId,
-    ) -> StoreResult<Vec<axle::store::BranchHunks>> {
+    async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<axle::store::BranchHunks>> {
         self.before("task_branch_hunks").await;
         self.inner.task_branch_hunks(task).await
     }

@@ -458,8 +458,7 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
                     .get(s as usize - 2)
                     .map(|l| l.trim_start())
                     .unwrap_or("");
-                if above.starts_with("///") || above.starts_with("#[") || above.starts_with("//!")
-                {
+                if above.starts_with("///") || above.starts_with("#[") || above.starts_with("//!") {
                     s -= 1;
                 } else {
                     break;
@@ -618,7 +617,9 @@ pub fn cap(mut set: HunkSet) -> HunkSet {
 mod tests {
     use super::*;
 
-    fn ranges(diff: &str) -> Vec<(String, &'static str, Vec<(u32, u32)>)> {
+    type Parsed = (String, &'static str, Vec<(u32, u32)>);
+
+    fn ranges(diff: &str) -> Vec<Parsed> {
         parse_diff(diff)
             .into_iter()
             .map(|f| (f.path, f.status, f.ranges))
@@ -836,7 +837,10 @@ fn free() {
         assert_eq!(widen("a.md", &[(2, 2)], Some(text)), vec![(1, 7)]);
         assert_eq!(widen("a.md", &[(11, 12)], Some(text)), vec![(6, 12)]);
         // Two ranges whose widened spans meet merge.
-        assert_eq!(widen("a.md", &[(2, 2), (10, 10)], Some(text)), vec![(1, 12)]);
+        assert_eq!(
+            widen("a.md", &[(2, 2), (10, 10)], Some(text)),
+            vec![(1, 12)]
+        );
         assert_eq!(widen("a.md", &[(30, 30)], None), vec![(25, 35)]);
     }
 

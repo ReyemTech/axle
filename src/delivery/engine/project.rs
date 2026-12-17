@@ -969,7 +969,10 @@ impl Projector {
             };
             // Hunks are a hint: a failed write never fails the observation.
             if let Err(e) = self.delivery.store().record_branch_hunks(&write).await {
-                eprintln!("axl: engine: storing PR hunks of task {} failed: {e}", task.id);
+                eprintln!(
+                    "axl: engine: storing PR hunks of task {} failed: {e}",
+                    task.id
+                );
             }
         }
         // The CI write may have moved the row; read it again for the review write.
