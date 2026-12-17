@@ -11,6 +11,81 @@ use crate::domain::{
 use super::completes_into_delivering;
 use super::notices::NoticeKind;
 
+/// Coarse planning estimate. Size is advisory and never participates in claim eligibility.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TaskSize {
+    Xs,
+    S,
+    M,
+    L,
+    Xl,
+}
+
+impl Default for TaskSize {
+    fn default() -> Self {
+        Self::M
+    }
+}
+
+/// Stable, user-declared capability identifiers; free-form metadata is intentionally excluded.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct CapabilityId(String);
+
+pub const CAPABILITY_ID_MAX: usize = 64;
+pub const CAPABILITY_LIST_MAX: usize = 64;
+
+impl CapabilityId {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        let valid = !value.is_empty()
+            && value.len() <= CAPABILITY_ID_MAX
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if valid {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err("invalid capability identifier")
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Explicit task requirements. One capability identifier is one required capability.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct TaskRequirements(Vec<CapabilityId>);
+
+impl TaskRequirements {
+    pub fn parse(values: &[String]) -> Result<Self, &'static str> {
+        if values.len() > CAPABILITY_LIST_MAX {
+            return Err("too many capability requirements");
+        }
+        let mut parsed = Vec::with_capacity(values.len());
+        for value in values {
+            parsed.push(CapabilityId::parse(value)?);
+        }
+        parsed.sort();
+        parsed.dedup();
+        Ok(Self(parsed))
+    }
+    pub fn as_slice(&self) -> &[CapabilityId] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// What `Store::task_activity` reads for one task: the inputs of its stall check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskActivity {
