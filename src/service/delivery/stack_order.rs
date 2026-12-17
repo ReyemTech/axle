@@ -561,17 +561,23 @@ impl DeliveryService {
                 // 422 does not expose a stable machine-readable reason, so phrase the
                 // recovery command conditionally.
                 let subject = format!("Relink stack for PR #{number} (order {order_task})");
-                // `gh stack unstack` takes the stack's number, not a PR's.
-                let stack = match client.stack_for_pr(&repo, number).await {
-                    Ok(Some(st)) => st.number.to_string(),
-                    _ => "<stack-number>".to_string(),
+                // `gh stack unstack` takes the stack's number, not a PR's, and removes every
+                // member: the relink keeps its open PRs, with `lower` just below this one.
+                let (stack, link) = match client.stack_for_pr(&repo, number).await {
+                    Ok(Some(st)) => (st.number.to_string(), relink_order(&st, lower, number)),
+                    _ => ("<stack-number>".to_string(), vec![lower, number]),
                 };
+                let link = link
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let body = format!(
                     "GitHub refused to retarget PR #{number} onto PR #{lower}'s branch `{}`: \
                      {e}. If this PR is in a registered GitHub stack, unstack it (the stack \
                      number GitHub's stack page shows) and link it again in the chosen \
                      order, bottom to top:\n\n`gh stack unstack {stack} && \
-                     gh stack link {lower} {number}`\n\nAxle retries the retarget.\n\nPR: {}",
+                     gh stack link {link}`\n\nAxle retries the retarget.\n\nPR: {}",
                     plain(base),
                     pr.url
                 );
@@ -878,9 +884,32 @@ impl DeliveryService {
     }
 }
 
+/// The PRs to link again after unstacking `stack`, bottom to top: its open members, with
+/// `lower` moved just below `upper`.
+fn relink_order(
+    stack: &crate::delivery::github::stacks::RemoteStack,
+    lower: i64,
+    upper: i64,
+) -> Vec<i64> {
+    let mut out = Vec::new();
+    for p in stack.pull_requests.iter().filter(|p| p.state != "closed") {
+        if p.number == lower {
+            continue;
+        }
+        if p.number == upper {
+            out.push(lower);
+        }
+        out.push(p.number);
+    }
+    if !out.contains(&upper) {
+        out.extend([lower, upper]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sh;
+    use super::{relink_order, sh};
 
     #[test]
     fn branch_names_are_one_shell_word() {
@@ -888,5 +917,17 @@ mod tests {
         assert_eq!(sh("feat;rm -rf ~"), "'feat;rm -rf ~'");
         assert_eq!(sh("x$(id)"), "'x$(id)'");
         assert_eq!(sh("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn relink_keeps_the_stack_and_puts_lower_below_upper() {
+        let st: crate::delivery::github::stacks::RemoteStack = serde_json::from_value(
+            serde_json::json!({"id": 3, "number": 3, "open": true, "pull_requests": [
+                {"number": 4, "state": "closed"}, {"number": 5, "state": "open"},
+                {"number": 7, "state": "open"}, {"number": 9, "state": "open"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(relink_order(&st, 6, 7), vec![5, 6, 7, 9]);
     }
 }

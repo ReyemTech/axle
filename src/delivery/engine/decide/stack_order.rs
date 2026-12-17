@@ -398,14 +398,14 @@ pub fn bottom_in_place_with_ancestry(
     members: &[SetMember],
     ancestry: &[(i64, i64)],
 ) -> Option<i64> {
-    // `b` is directly or by ancestry below `m`.
+    // `b` is directly or by ancestry below `m`; a stale head proves no ancestry.
     let below = |b: &SetMember, m: &SetMember| {
+        let fresh = !b.stale && !m.stale;
         m.number != b.number
             && b.snapshot.as_ref().is_some_and(|bs| {
                 m.snapshot.as_ref().is_some_and(|s| {
                     s.change.target_branch == bs.change.source_branch
-                        || pushed(s, bs)
-                        || ancestry.contains(&(b.number, m.number))
+                        || (fresh && (pushed(s, bs) || ancestry.contains(&(b.number, m.number))))
                 })
             })
     };
@@ -1192,6 +1192,14 @@ mod tests {
             bottom_in_place_with_ancestry(&s.members, &s.ancestry),
             Some(7)
         );
+    }
+
+    #[test]
+    fn a_stale_head_proves_no_ancestry() {
+        let mut s = set(&[6, 7], Coordinator::Human, None);
+        s.ancestry = vec![(6, 7)];
+        s.members[0].stale = true;
+        assert_eq!(bottom_in_place_with_ancestry(&s.members, &s.ancestry), None);
     }
 
     #[test]

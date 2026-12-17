@@ -602,7 +602,7 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         let relink = f.notes(t7, "Relink stack for PR #7 (order ").await;
         assert_eq!(relink.len(), 1, "{relink:?}");
         assert!(
-            relink[0].contains("gh stack unstack 3 && gh stack link 6 7"),
+            relink[0].contains("gh stack unstack 3 && gh stack link 5 6 7"),
             "{relink:?}"
         );
         let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 3").await;
