@@ -151,19 +151,25 @@ pub fn parse_diff(diff: &str) -> Vec<DiffFile> {
 fn split_git_header(h: &str) -> Option<(String, String)> {
     if h.starts_with('"') {
         let end = closing_quote(h)?;
-        let a = unquote(&h[..=end]);
-        let b = unquote(h[end + 1..].trim_start());
+        let a = unquote(h.get(..=end)?);
+        let b = unquote(h.get(end + 1..)?.trim_start());
         return Some((strip_side(&a, "a/"), strip_side(&b, "b/")));
     }
+    // Only a space (one byte) in the middle splits there, so both slices are whole.
     let half = h.len() / 2;
-    if h.len() % 2 == 1 && h.is_char_boundary(half) {
-        let (a, b) = (&h[..half], &h[half + 1..]);
-        if a.strip_prefix("a/").is_some() && a.get(2..) == b.get(2..) {
-            return Some((strip_side(a, "a/"), strip_side(b, "b/")));
-        }
+    if h.len() % 2 == 1
+        && h.as_bytes().get(half) == Some(&b' ')
+        && let (Some(a), Some(b)) = (h.get(..half), h.get(half + 1..))
+        && a.starts_with("a/")
+        && a.get(2..) == b.get(2..)
+    {
+        return Some((strip_side(a, "a/"), strip_side(b, "b/")));
     }
     let at = h.rfind(" b/")?;
-    Some((strip_side(&h[..at], "a/"), strip_side(&h[at + 1..], "b/")))
+    Some((
+        strip_side(h.get(..at)?, "a/"),
+        strip_side(h.get(at + 1..)?, "b/"),
+    ))
 }
 
 fn closing_quote(s: &str) -> Option<usize> {
@@ -236,12 +242,12 @@ pub fn patch_ranges(patch: &str) -> Vec<(u32, u32)> {
         let Some(at) = old.as_mut() else { continue };
         match line.as_bytes().first() {
             Some(b' ') => {
-                *at += 1;
+                *at = at.saturating_add(1);
                 replacing = false;
             }
             Some(b'-') => {
                 ranges.push((*at, *at));
-                *at += 1;
+                *at = at.saturating_add(1);
                 replacing = true;
             }
             // A pure insertion goes between base lines `at - 1` and `at`.
@@ -262,7 +268,11 @@ fn hunk_old_start(h: &str) -> Option<u32> {
         Some((s, l)) => (s.parse::<u32>().ok()?, l.parse::<u32>().ok()?),
         None => (old.parse::<u32>().ok()?, 1),
     };
-    Some(if len == 0 { start + 1 } else { start })
+    Some(if len == 0 {
+        start.saturating_add(1)
+    } else {
+        start
+    })
 }
 
 /// Sorts `ranges` and merges any that overlap or lie within `gap` lines of each other.
@@ -298,7 +308,7 @@ pub fn widen(path: &str, ranges: &[(u32, u32)], content: Option<&str>) -> Vec<(u
         blocks
             .iter()
             .filter(|(s, e)| *s <= n && n <= *e)
-            .min_by_key(|(s, e)| e - s)
+            .min_by_key(|(s, e)| e.saturating_sub(*s))
             .copied()
     };
     let widened = ranges
@@ -333,7 +343,7 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
         let c = text[i];
         match c {
             '\n' => {
-                line += 1;
+                line = line.saturating_add(1);
                 i += 1;
             }
             '/' if text.get(i + 1) == Some(&'/') => {
@@ -355,7 +365,7 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
                         }
                     } else {
                         if text[i] == '\n' {
-                            line += 1;
+                            line = line.saturating_add(1);
                         }
                         i += 1;
                     }
@@ -368,29 +378,11 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
                         i += 1;
                     }
                     if i < n && text[i] == '\n' {
-                        line += 1;
+                        line = line.saturating_add(1);
                     }
                     i += 1;
                 }
                 i += 1;
-            }
-            'r' if raw_string_hashes(&text, i).is_some() => {
-                let hashes = raw_string_hashes(&text, i).unwrap_or(0);
-                // Past `r`, the hashes and the opening quote.
-                i += 2 + hashes;
-                loop {
-                    if i >= n {
-                        break;
-                    }
-                    if text[i] == '"' && (1..=hashes).all(|k| text.get(i + k) == Some(&'#')) {
-                        i += 1 + hashes;
-                        break;
-                    }
-                    if text[i] == '\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
             }
             '\'' => {
                 // A char literal (`'x'`, `'\n'`, `'\u{1F600}'`), else a lifetime or label.
@@ -439,6 +431,24 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
                     i += 1;
                 }
                 let word: String = text[start..i].iter().collect();
+                // A raw string (`r"…"`, `r#"…"#`, `br"…"`, `cr#"…"#`): skipped whole.
+                if matches!(word.as_str(), "r" | "br" | "cr")
+                    && let Some(hashes) = raw_string_hashes(&text, i)
+                {
+                    // Past the hashes and the opening quote.
+                    i += hashes + 1;
+                    while i < n {
+                        if text[i] == '"' && (1..=hashes).all(|k| text.get(i + k) == Some(&'#')) {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        if text[i] == '\n' {
+                            line = line.saturating_add(1);
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
                 // `fn f() -> impl Trait {`: the `fn` already waits for that brace.
                 if (word == "fn" || word == "impl") && pending.is_none() {
                     pending = Some((line, stack.len()));
@@ -469,21 +479,15 @@ pub fn rust_blocks(src: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// The number of `#` of a raw string starting at `i` (`r"`, `r#"`, `br"` is read from its
-/// `r`), or `None` when `r` there is not one (part of an identifier, or not followed by
-/// hashes and a quote).
+/// The number of `#` of a raw string whose prefix (`r`, `br`, `cr`) ends just before `i`,
+/// or `None` when no hashes and quote follow there (a raw identifier, `r#match`, or a
+/// plain identifier).
 fn raw_string_hashes(text: &[char], i: usize) -> Option<usize> {
-    if i > 0 && (text[i - 1].is_alphanumeric() || text[i - 1] == '_') && text[i - 1] != 'b' {
-        return None;
-    }
-    if i > 1 && text[i - 1] == 'b' && (text[i - 2].is_alphanumeric() || text[i - 2] == '_') {
-        return None;
-    }
-    let mut k = i + 1;
+    let mut k = i;
     while text.get(k) == Some(&'#') {
         k += 1;
     }
-    (text.get(k) == Some(&'"')).then_some(k - i - 1)
+    (text.get(k) == Some(&'"')).then_some(k - i)
 }
 
 /// Builds a set from parsed files, widening each with the content `content_of` gives for
@@ -899,6 +903,61 @@ fn free() {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_header_with_a_multibyte_middle_never_panics() {
+        // 13 bytes: the middle byte (6) is inside an `é`.
+        let diff = "diff --git a/ééé b/xy\nindex 1..2 100644\n@@ -1 +1 @@\n-a\n+b\n";
+        let files = parse_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "xy");
+        assert_eq!(files[0].ranges, vec![(1, 1)]);
+        // Unbalanced quotes and huge line numbers too.
+        parse_diff("diff --git \"a/x\nrename from \"\\7\n");
+        assert_eq!(
+            patch_ranges("@@ -4294967295,0 +1 @@\n+x\n x\n-y\n"),
+            vec![(u32::MAX - 1, u32::MAX)]
+        );
+    }
+
+    #[test]
+    fn byte_and_c_raw_strings_are_skipped() {
+        let src = "fn a() {\n    let x = br#\"}\"#;\n    let y = br\"\\\";\n    let r#match = 1;\n}\nfn b() {\n}\n";
+        assert_eq!(rust_blocks(src), vec![(1, 5), (6, 7)]);
+        let src = "fn a() {\n    let z = cr##\"\"# }\"##;\n}\n";
+        assert_eq!(rust_blocks(src), vec![(1, 3)]);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Any text, diff-like or not, parses and widens without a panic.
+        #[test]
+        fn parsing_and_widening_never_panic(
+            text in "(diff --git |@@ -|\\+|-| |\\n|a/|b/|\"|\\\\|é|日|[0-9]{1,10}|,|[{}()'#r;]|fn |impl |br|/\\*|\\*/|//|.){0,80}",
+            noise in ".{0,40}",
+            s in 0u32..u32::MAX,
+            e in 0u32..u32::MAX,
+        ) {
+            let all = format!("{text}{noise}");
+            let _ = parse_diff(&all);
+            let _ = parse_diff(&format!("diff --git {all}"));
+            let _ = patch_ranges(&all);
+            let _ = rust_blocks(&all);
+            let _ = widen("x.rs", &[(s, e), (e, s)], Some(&all));
+            let _ = widen("x.md", &[(s, e)], None);
+            let _ = cap(HunkSet {
+                base: None,
+                files: vec![FileHunks {
+                    path: all.clone(),
+                    old_path: None,
+                    status: "modified".into(),
+                    ranges: vec![[s, e], [e, s]],
+                }],
+                truncated: false,
+            });
+        }
     }
 
     #[test]
