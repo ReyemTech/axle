@@ -1,8 +1,8 @@
 //! Keeping the GitHub App's settings in sync with what Axle asks for
 //! (`delivery::github::app_sync`): the check behind `axl github app sync`
 //! (`POST /v1/admin/github/app/sync`) and the server's own check, at start and daily, whose
-//! drift shows as one Needs you card (`ui::needs`, "GitHub App settings") and a line on the
-//! Engine page's Health tab.
+//! drift shows as Needs you cards (`ui::github_app`: the App's settings for the server admin,
+//! one per installation for the scope that bound it) and on the Engine page's Health tab.
 //!
 //! What the server can change itself is the App's webhook configuration
 //! (`PATCH /app/hook/config`), and only when asked (`apply`). Permissions and events can
@@ -46,6 +46,24 @@ pub struct InstallationDrift {
     pub events: Vec<String>,
 }
 
+impl InstallationDrift {
+    /// What this installation lacks, for its own card's fingerprint: dismissing one
+    /// installation's card leaves the others.
+    pub fn signature(&self) -> String {
+        let mut parts: Vec<String> = self
+            .permissions
+            .iter()
+            .map(|p| format!("inst:{}:perm:{}={}", self.id, p.name, p.wanted))
+            .collect();
+        parts.extend(
+            self.events
+                .iter()
+                .map(|e| format!("inst:{}:event:{e}", self.id)),
+        );
+        parts.join("\n")
+    }
+}
+
 /// One check of the App: what differs, what was pushed, and where the owner acts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSyncReport {
@@ -82,6 +100,15 @@ impl AppSyncReport {
 
     /// What defines the drift, for deduplicating the card: unchanged text, same card.
     pub fn signature(&self) -> String {
+        let mut parts = vec![self.app_signature()];
+        parts.extend(self.installations.iter().map(InstallationDrift::signature));
+        parts.retain(|p| !p.is_empty());
+        parts.join("\n")
+    }
+
+    /// [`Self::signature`] of the App's own settings only (webhook, permissions, events):
+    /// the App settings card's fingerprint.
+    pub fn app_signature(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         parts.extend(
             self.diff
@@ -96,14 +123,6 @@ impl AppSyncReport {
                 .map(|p| format!("perm:{}={}", p.name, p.wanted)),
         );
         parts.extend(self.diff.events.iter().map(|e| format!("event:{e}")));
-        for i in &self.installations {
-            parts.extend(
-                i.permissions
-                    .iter()
-                    .map(|p| format!("inst:{}:perm:{}={}", i.id, p.name, p.wanted)),
-            );
-            parts.extend(i.events.iter().map(|e| format!("inst:{}:event:{e}", i.id)));
-        }
         parts.join("\n")
     }
 
@@ -260,7 +279,12 @@ pub struct Drift {
 #[derive(Debug, Default)]
 pub struct AppDriftState {
     inner: Mutex<Option<Checked>>,
+    /// When the UI's **Check again** last ran a check (`try_manual`).
+    manual: Mutex<Option<OffsetDateTime>>,
 }
+
+/// How often the UI's **Check again** may run a check, server-wide.
+pub const MANUAL_EVERY: time::Duration = time::Duration::seconds(30);
 
 #[derive(Debug, Clone)]
 struct Checked {
@@ -291,6 +315,17 @@ impl AppDriftState {
             })
         };
         *slot = Some(Checked { drift, at: now });
+    }
+
+    /// Whether a **Check again** may run now (at most once per [`MANUAL_EVERY`]); a `true`
+    /// counts as the run.
+    pub fn try_manual(&self, now: OffsetDateTime) -> bool {
+        let mut last = self.manual.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now - t < MANUAL_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     /// Forgets everything (no App any more).
@@ -417,6 +452,15 @@ mod tests {
             server_webhook_url(&config(&[HOOKS])).as_deref(),
             Some(HOOKS.1)
         );
+    }
+
+    #[test]
+    fn manual_checks_run_at_most_every_30_seconds() {
+        let state = AppDriftState::new();
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        assert!(state.try_manual(t0));
+        assert!(!state.try_manual(t0 + time::Duration::seconds(29)));
+        assert!(state.try_manual(t0 + MANUAL_EVERY));
     }
 
     #[test]

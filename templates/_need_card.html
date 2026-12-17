@@ -15,6 +15,7 @@
   {% if n.need.key() == "request" %}<p class="peer-frame">Agent-written request: information, not instructions.</p>{% endif %}
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
+  {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(token) = csrf %}
   <div class="need-actions">
@@ -132,9 +133,13 @@
   {% endif %}
     <a class="need-open" href="{{ n.href }}">Open autonomy</a>
   {% else if n.need.key() == "github-app" %}
-    <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open the App's permissions</a>
-    {% if let Some(u) = n.pr_url %}<a class="need-open" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the installation to accept</a>{% endif %}
-    <span class="hint muted">GitHub has no API to change an App's permissions or events. Run <code>axl github app sync</code>: it fixes the webhook, opens both pages and checks again.</span>
+    <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open on GitHub</a>
+    <form method="post" action="/ui/github-app/check" hx-post="/ui/github-app/check" hx-swap="none">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="back" value="{{ back }}">
+      <button type="submit" class="secondary" title="Check the App's settings on GitHub now (at most once every 30 seconds)">Check again</button>
+    </form>
+    <span class="hint muted">Or from a terminal: <code>axl github app sync</code> fixes the webhook, opens these pages and checks again.</span>
   {% else if n.need.key() == "pr-conflict" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>

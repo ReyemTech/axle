@@ -2707,18 +2707,274 @@ async fn github_app_drift_is_one_card_until_in_sync() {
     assert_eq!(need_titles(&app, &cookie).await.0, vec![card]);
     assert_eq!(app.state.app_drift.drift().unwrap().since, now);
     let page = app.get("/ui/needs", Some(&cookie)).await;
-    let text = page.text();
-    assert!(
-        text.contains("App event merge_group (not subscribed)"),
-        "{text}"
+    assert_eq!(
+        select_texts(&page, ".need-card .app-checklist li"),
+        ["Subscribe to events › Merge group"]
     );
-    assert!(text.contains("Run `axl github app sync` to fix."), "{text}");
-    assert!(text.contains("Open the App's permissions"), "{text}");
+    let text = page.text();
+    assert!(text.contains("axl github app sync"), "{text}");
+    assert!(text.contains("Check again"), "{text}");
     // In sync: the card goes away.
     app.state
         .app_drift
         .record(&app_report(&[]), app.clock.now());
     assert_eq!(need_titles(&app, &cookie).await.0, Vec::<String>::new());
+}
+
+/// Binds installation `id` of the organization `login` on github.com in `app`'s scope.
+async fn bind_installation(app: &App, id: &str, login: &str) {
+    use axle::store::{AccountBinding, AccountStatus, ForgeAccountWrite, RepoSelection};
+    app.state
+        .store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: "github",
+            host: "github.com",
+            external_id: id,
+            account_login: login,
+            account_kind: "organization",
+            app_id: "4242",
+            selection: RepoSelection::All,
+            repositories: &[],
+            permissions: &serde_json::json!({}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::Auto,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// `app_report` with App permissions missing and installations `ids` (on `acme-<id>`)
+/// lacking Merge queues and the `merge_group` event.
+fn split_report(ids: &[i64]) -> axle::service::github_app_sync::AppSyncReport {
+    use axle::delivery::github::app_sync::MissingPermission;
+    let mut r = app_report(&["issues"]);
+    r.diff.permissions = vec![
+        MissingPermission {
+            name: "pull_requests".into(),
+            wanted: "write".into(),
+            current: Some("read".into()),
+        },
+        MissingPermission {
+            name: "organization_projects".into(),
+            wanted: "read".into(),
+            current: None,
+        },
+    ];
+    r.installations = ids
+        .iter()
+        .map(|id| axle::service::github_app_sync::InstallationDrift {
+            id: *id,
+            account: format!("acme-{id}"),
+            account_kind: "organization".into(),
+            url: format!("https://github.com/organizations/acme-{id}/settings/installations/{id}"),
+            permissions: vec![MissingPermission {
+                name: "merge_queues".into(),
+                wanted: "read".into(),
+                current: None,
+            }],
+            events: vec!["merge_group".into()],
+        })
+        .collect();
+    r
+}
+
+/// The server admin sees the App settings card as a checklist in GitHub's words, and each
+/// installation bound here its own card; a UI that is not the server admin (a tenant scope)
+/// sees only its installations' cards. An installation bound elsewhere shows nowhere here.
+#[tokio::test]
+async fn github_app_cards_split_by_who_can_act() {
+    let app = app().await;
+    let cookie = app.login().await;
+    bind_installation(&app, "7", "acme-7").await;
+    app.state
+        .app_drift
+        .record(&split_report(&[7, 8]), app.clock.now());
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=github-app] .card-title"),
+        [
+            "GitHub App axle-acme is missing 3 settings",
+            "Installation on acme-7 needs to accept new permissions",
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=github-app] .app-checklist li"),
+        [
+            "Repository permissions › Pull requests: Read-only → Read and write",
+            "Organization permissions › Projects: No access → Read-only",
+            "Subscribe to events › Issues",
+            "Repository permissions › Merge queues: No access → Read-only",
+            "Subscribe to events › Merge group",
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, ".app-checklist strong")[..2],
+        ["Read and write", "Read-only"]
+    );
+    assert_eq!(
+        select_texts(&page, ".app-checklist-head"),
+        [
+            "On the App's Permissions & events page",
+            "On acme-7's installation"
+        ]
+    );
+    // A tenant's UI (not the server admin): only the installation it bound.
+    let tenant = App {
+        pool: app.pool.clone(),
+        router: router(app.state.clone().without_instance_admin()),
+        state: app.state.clone().without_instance_admin(),
+        clock: app.clock.clone(),
+    };
+    let page = tenant.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=github-app] .card-title"),
+        ["Installation on acme-7 needs to accept new permissions"]
+    );
+    assert!(!page.text().contains("Permissions & events page"));
+}
+
+/// Each installation's card has its own fingerprint: dismissing one leaves the other.
+#[tokio::test]
+async fn dismissing_one_installation_card_leaves_the_others() {
+    let app = app().await;
+    let cookie = app.login().await;
+    bind_installation(&app, "7", "acme-7").await;
+    bind_installation(&app, "8", "acme-8").await;
+    let mut r = split_report(&[7, 8]);
+    r.diff = Default::default();
+    app.state.app_drift.record(&r, app.clock.now());
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let titles = ".need-card[data-need=github-app] .card-title";
+    assert_eq!(select_texts(&page, titles).len(), 2);
+    let (key, fp) = card_of(&page, "github-app");
+    assert_eq!(key, "github-app:4242:installation:7");
+    let hid = app
+        .post_form(
+            "/ui/needs/hide",
+            Some(&cookie),
+            &form(
+                &csrf_of(&page),
+                &[
+                    ("key", key.as_str()),
+                    ("fingerprint", fp.as_str()),
+                    ("for", "dismiss"),
+                    ("back", "/ui/needs"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(hid.status, StatusCode::SEE_OTHER, "{}", hid.body);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, titles),
+        ["Installation on acme-8 needs to accept new permissions"]
+    );
+}
+
+/// **Check again** runs the server's check now: an App back in sync clears the card. A
+/// second click within 30 s does not call GitHub again.
+#[tokio::test]
+async fn check_again_clears_an_in_sync_app_and_is_throttled() {
+    use crate::github_stub::{GithubStub, StubResponse};
+    use serde_json::json;
+    let stub = GithubStub::start().await;
+    let app = super::tokens::gh_app(&stub, &[]).await;
+    let perms: serde_json::Map<String, serde_json::Value> =
+        axle::delivery::github::permissions::APP_PERMISSIONS
+            .iter()
+            .map(|(n, l)| (n.to_string(), json!(l)))
+            .collect();
+    stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(json!({
+            "id": 4242, "slug": "axle-acme",
+            "owner": { "login": "acme", "type": "Organization" },
+            "permissions": perms,
+            "events": axle::delivery::github::permissions::APP_EVENTS,
+        }))],
+    );
+    stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(
+            json!({ "url": "https://axle.example/hook", "content_type": "json", "secret": "********" }),
+        )],
+    );
+    stub.get(
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let resolver = app.state.credentials.clone().unwrap();
+    axle::service::forge_credentials::ForgeCredentialService::new(
+        app.state.store.clone(),
+        app.state.clock.clone(),
+        resolver,
+    )
+    .store_app(
+        "4242".into(),
+        &crate::app_key::test_pem(),
+        Some("whsec_stored".into()),
+        "owner",
+    )
+    .await
+    .unwrap();
+    let cookie = app.login().await;
+    app.state
+        .app_drift
+        .record(&app_report(&["merge_group"]), app.clock.now());
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let csrf = csrf_of(&page);
+    let check = || async {
+        app.post_form(
+            "/ui/github-app/check",
+            Some(&cookie),
+            &form(&csrf, &[("back", "/ui/needs")]),
+        )
+        .await
+    };
+    let checks = || {
+        stub.requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path_and_query == "/app")
+            .count()
+    };
+    let before = checks();
+    let res = check().await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(res.location.as_deref(), Some("/ui/needs"));
+    assert_eq!(checks(), before + 1, "the check ran");
+    assert!(app.state.app_drift.drift().is_none(), "in sync clears it");
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        select_texts(&page, ".need-card[data-need=github-app]").is_empty(),
+        "the card is gone"
+    );
+    // Within 30 s: no second call to GitHub; the drift recorded meanwhile stays.
+    app.state
+        .app_drift
+        .record(&app_report(&["merge_group"]), app.clock.now());
+    app.clock.advance(time::Duration::seconds(10));
+    let res = check().await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(checks(), before + 1, "throttled");
+    assert!(app.state.app_drift.drift().is_some());
+    // After 30 s it runs again; with htmx it answers 204 and asks the region to refresh.
+    app.clock.advance(time::Duration::seconds(25));
+    let res = app
+        .send(
+            Request::post("/ui/github-app/check")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .header("HX-Request", "true")
+                .body(Body::from(form(&csrf, &[("back", "/ui/needs")])))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+    assert_eq!(checks(), before + 2);
+    assert!(app.state.app_drift.drift().is_none());
 }
 
 // ---------------------------------------------------------------- live counters

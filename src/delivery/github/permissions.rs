@@ -150,6 +150,50 @@ pub fn missing_from_grants(grants: &serde_json::Value, wanted: &[(&str, &str)]) 
         .collect()
 }
 
+/// Where an App permission sits on GitHub's **Permissions & events** page, in GitHub's
+/// words: `pull_requests` → `("Repository permissions", "Pull requests")`. An unknown name
+/// has no section and [`describe`]'s words for its label.
+pub fn app_permission_place(name: &str) -> (Option<&'static str>, String) {
+    const REPO: &str = "Repository permissions";
+    const ORG: &str = "Organization permissions";
+    const ACCOUNT: &str = "Account permissions";
+    let (section, label) = match name.trim() {
+        "actions" => (REPO, "Actions"),
+        "administration" => (REPO, "Administration"),
+        "checks" => (REPO, "Checks"),
+        "contents" => (REPO, "Contents"),
+        "deployments" => (REPO, "Deployments"),
+        "environments" => (REPO, "Environments"),
+        "issues" => (REPO, "Issues"),
+        "merge_queues" => (REPO, "Merge queues"),
+        "metadata" => (REPO, "Metadata"),
+        "pages" => (REPO, "Pages"),
+        "pull_requests" => (REPO, "Pull requests"),
+        "secrets" => (REPO, "Secrets"),
+        "statuses" => (REPO, "Commit statuses"),
+        "workflows" => (REPO, "Workflows"),
+        "members" => (ORG, "Members"),
+        "organization_administration" => (ORG, "Administration"),
+        "organization_projects" => (ORG, "Projects"),
+        "email_addresses" => (ACCOUNT, "Email addresses"),
+        "profile" => (ACCOUNT, "Profile"),
+        other => return (None, describe(other)),
+    };
+    (Some(section), label.to_string())
+}
+
+/// A permission level as GitHub's settings page shows it: `read` → `Read-only`, `write` →
+/// `Read and write`, none → `No access`.
+pub fn app_level_words(level: Option<&str>) -> String {
+    match level.map(str::trim) {
+        None | Some("" | "none") => "No access".to_string(),
+        Some("read") => "Read-only".to_string(),
+        Some("write") => "Read and write".to_string(),
+        Some("admin") => "Admin".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
 /// One `name=level` pair in words.
 fn one(pair: &str) -> String {
     let (name, level) = match pair.split_once('=') {
@@ -192,6 +236,38 @@ mod tests {
     fn describe_single() {
         assert_eq!(describe("pull_requests=write"), "Pull requests: write");
         assert_eq!(describe(" statuses=read "), "Commit statuses: read");
+    }
+
+    #[test]
+    fn app_permission_places_in_githubs_words() {
+        assert_eq!(
+            app_permission_place("pull_requests"),
+            (Some("Repository permissions"), "Pull requests".to_string())
+        );
+        assert_eq!(
+            app_permission_place("organization_projects"),
+            (Some("Organization permissions"), "Projects".to_string())
+        );
+        assert_eq!(
+            app_permission_place("statuses"),
+            (
+                Some("Repository permissions"),
+                "Commit statuses".to_string()
+            )
+        );
+        // Every permission Axle asks for has its section.
+        for (name, _) in APP_PERMISSIONS.iter().chain([&WORKFLOWS]) {
+            assert!(app_permission_place(name).0.is_some(), "{name}");
+        }
+        // An unknown name falls back to describe()'s words, with no section.
+        assert_eq!(
+            app_permission_place("custom_properties"),
+            (None, "Custom properties".to_string())
+        );
+        assert_eq!(app_level_words(Some("read")), "Read-only");
+        assert_eq!(app_level_words(Some("write")), "Read and write");
+        assert_eq!(app_level_words(None), "No access");
+        assert_eq!(app_level_words(Some("none")), "No access");
     }
 
     #[test]

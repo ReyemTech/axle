@@ -1991,3 +1991,10 @@ html:not(.js) [data-js-only] { display: none; }
 .queue-reason { color: var(--muted); font-size: 12px; }
 .queue-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .queue-actions form { margin: 0; }
+
+/* The GitHub App card's checklist (ui::github_app): groups by where to act, one item a row. */
+.app-checklist { font-size: 12.5px; display: flex; flex-direction: column; gap: 8px; }
+.app-checklist-head { margin: 0; font-size: 12.5px; font-weight: 600; }
+.app-checklist ul { margin: 4px 0 0; padding-left: 18px; }
+.app-checklist li { margin: 2px 0; }
+.app-checklist-note { margin: 4px 0 0; }

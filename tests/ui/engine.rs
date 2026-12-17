@@ -1436,9 +1436,16 @@ async fn health_names_the_github_app_settings_once_checked() {
         .await
         .text();
     assert!(text.contains("App settings"), "{text}");
-    assert!(
-        text.contains("1 missing (run axl github app sync)"),
-        "{text}"
+    assert!(text.contains("1 missing"), "{text}");
+    // The same checklist as the Needs you card: where to act, in GitHub's words.
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".app-checklist li"),
+        ["Subscribe to events › Merge group"]
+    );
+    assert_eq!(
+        select_texts(&page, ".app-checklist-head"),
+        ["On the App's Permissions & events page"]
     );
     report.diff.events.clear();
     app.state.app_drift.record(&report, NOW);
