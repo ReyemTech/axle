@@ -1223,6 +1223,7 @@ impl DeliveryService {
         key: &PrKey,
         task: &Task,
         pr: &TaskPr,
+        decided_head: &str,
         threads: &[String],
         since: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
@@ -1247,7 +1248,30 @@ impl DeliveryService {
                 retry: false,
             });
         };
-        let head = match self.take_out_of_queue(client, &repo, number).await {
+        // Only the head the decision read: a newer head is decided again on its own.
+        let live = match client.get_fresh(&repo, &format!("/pulls/{number}")).await {
+            Ok(Fetched::Fresh { body, .. }) => Ok::<PullRequest, String>(body),
+            Ok(Fetched::NotModified) => Err("GitHub did not answer the read".into()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Ok(live) = &live
+            && !live.head.sha.eq_ignore_ascii_case(decided_head)
+        {
+            return Ok(Effect::Already(format!(
+                "PR #{number} moved from {} to {}; the next pass decides again",
+                short(decided_head),
+                short(&live.head.sha)
+            )));
+        }
+        let dequeued = match live {
+            Ok(live) => client
+                .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
+                .await
+                .map(|()| live.head.sha)
+                .map_err(|e| e.to_string()),
+            Err(why) => Err(why),
+        };
+        let head = match dequeued {
             Ok(head) => head,
             Err(why) => {
                 return Ok(Effect::Failed {

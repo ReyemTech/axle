@@ -2365,7 +2365,16 @@ store_matrix!(
 
 store_matrix!(
     a_queued_pr_with_an_unresolved_blocking_thread_is_taken_out_once,
-    |store: Arc<dyn Store>| async move {
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false).await }
+);
+
+store_matrix!(
+    a_dequeue_decided_on_an_older_head_sends_nothing,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true).await }
+);
+
+async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
+    {
         // #453: queued (by anyone) while a P1 thread raised on an earlier head is still
         // unresolved, with a clean Codex round on the new head.
         let head = sha('a');
@@ -2392,7 +2401,9 @@ store_matrix!(
         }))
         .unwrap();
         f.store_snap(&s).await;
-        f.live(9, &head, "clean");
+        if !moved {
+            f.live(9, &head, "clean");
+        }
         f.stub.on_body(
             "POST",
             "/graphql",
@@ -2409,6 +2420,13 @@ store_matrix!(
                 .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["variables"]["id"].clone())
                 .collect::<Vec<_>>()
         };
+        if moved {
+            // GitHub shows a newer head than the decision read: that head is decided anew.
+            f.live(9, &sha('b'), "clean");
+            f.pass().await;
+            assert!(dequeues().is_empty(), "{:?}", f.rows(9).await);
+            return;
+        }
         f.pass().await;
         assert_eq!(
             dequeues(),
@@ -2449,4 +2467,4 @@ store_matrix!(
         f.pass().await;
         assert_eq!(dequeues().len(), 1);
     }
-);
+}

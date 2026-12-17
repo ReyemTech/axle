@@ -668,11 +668,14 @@ impl ServicePerformer {
             ActionKind::NoteAutoMergeBlocked { reason } => {
                 d.engine_auto_merge_blocked(task, pr, reason, since).await?
             }
-            ActionKind::DequeueBlocked { threads, .. } => {
+            ActionKind::DequeueBlocked {
+                head: decided,
+                threads,
+            } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_auto_merge_dequeue(client, t.key, task, pr, threads, since)
+                d.engine_auto_merge_dequeue(client, t.key, task, pr, decided, threads, since)
                     .await?
             }
             ActionKind::MergePr { .. }
