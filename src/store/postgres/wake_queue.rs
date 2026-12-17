@@ -243,7 +243,8 @@ impl PostgresStore {
                 AND (NOT $7 OR NOT EXISTS (
                         SELECT 1 FROM tasks t
                          WHERE t.owner_session_id = sessions.id
-                           AND t.status IN ('planning', 'claimed', 'blocked', 'review')))",
+                           AND t.status IN ('planning', 'claimed')
+                           AND t.lease_expires_at > $3))",
         )
         .bind(r.task.map(|t| t.as_uuid()))
         .bind(r.until)

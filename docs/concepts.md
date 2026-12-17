@@ -636,6 +636,11 @@ its turn ends. To start an urgent task during quiet hours, turn on "still wake a
 your own mail" in `work.quiet_hours` and press **Start now** on its task page or post in its
 thread.
 
+For pickup and chain, a session is holding work only when it owns a `claimed` task or a
+`planning` task whose lease is still live. Blocked, review, delivering, done and cancelled
+tasks do not reserve the session for new work; a claimed or planning task stops reserving it
+when its lease lapses.
+
 **Chain** (`chain`). An agent that finished a task of the project (`done`, or `delivering`)
 in the last 10 minutes and holds nothing gets the next task in the pick order at once,
 without waiting out the idle minutes.

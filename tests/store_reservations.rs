@@ -12,7 +12,8 @@ use axle::domain::{
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::store::{
-    ClaimRequest, Claimant, LeaseUpdate, Reservation, Store, TaskInsert, TransitionRequest,
+    BlockWrite, ClaimRequest, Claimant, LeaseUpdate, Reservation, Store, TaskInsert,
+    TransitionRequest,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -201,6 +202,87 @@ async fn claim(store: &Arc<dyn Store>, who: &Resolved, task: TaskId, now: Offset
     };
     let attempt = store.claim_task(task, &req).await.unwrap();
     assert!(attempt.claimed.is_some(), "claim of {task} applied");
+}
+
+async fn transition_held(
+    store: &Arc<dyn Store>,
+    who: &Resolved,
+    task: TaskId,
+    status: TaskStatus,
+    now: OffsetDateTime,
+) {
+    let (kind, block) = if status == TaskStatus::Blocked {
+        (
+            TaskEventKind::Blocked,
+            Some(BlockWrite {
+                reason: Some("waiting".into()),
+                ..BlockWrite::default()
+            }),
+        )
+    } else {
+        (TaskEventKind::Review, None)
+    };
+    let req = TransitionRequest {
+        task,
+        from: vec![TaskStatus::Claimed],
+        to: Some(status),
+        owner: Some(who.session.id),
+        lease: LeaseUpdate::Clear,
+        clear_owner: false,
+        now,
+        token: None,
+        event: TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: now,
+            actor: Actor::Agent(who.agent.id, who.session.id),
+            kind,
+            note: Some("waiting".into()),
+            payload: None,
+        },
+        plan_from: None,
+        plan_to: None,
+        message: None,
+        latest_plan: None,
+        archive_plans: false,
+        version: None,
+        sanctioned: None,
+        block,
+        unblock: None,
+    };
+    assert!(store.transition_task(&req).await.unwrap().is_some());
+}
+
+async fn make_planning(store: &Arc<dyn Store>, who: &Resolved, task: TaskId, now: OffsetDateTime) {
+    let req = TransitionRequest {
+        task,
+        from: vec![TaskStatus::Claimed],
+        to: Some(TaskStatus::Planning),
+        owner: Some(who.session.id),
+        lease: LeaseUpdate::Keep,
+        clear_owner: false,
+        now,
+        token: None,
+        event: TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: now,
+            actor: Actor::Agent(who.agent.id, who.session.id),
+            kind: TaskEventKind::PlanSubmitted,
+            note: None,
+            payload: None,
+        },
+        plan_from: None,
+        plan_to: Some(PlanState::Drafting),
+        message: None,
+        latest_plan: None,
+        archive_plans: false,
+        version: None,
+        sanctioned: None,
+        block: None,
+        unblock: None,
+    };
+    assert!(store.transition_task(&req).await.unwrap().is_some());
 }
 
 store_matrix!(racing_reservers_reserve_a_session_once, |store: Arc<
@@ -705,6 +787,80 @@ store_matrix!(
                 .reserve_session(&reservation(s.session.id, Some(open.id), T0))
                 .await
                 .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    new_job_reservation_blocks_only_live_claims_and_plans,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let project = s.project.as_ref().unwrap().id;
+        idle(&store, s.session.id, T0 - Duration::minutes(1), T0).await;
+
+        for status in [TaskStatus::Blocked, TaskStatus::Review] {
+            let held = insert(&store, project, "held without lease", true).await;
+            claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
+            transition_held(&store, &s, held.id, status, T0).await;
+            let offered = insert(&store, project, "offer", true).await;
+            assert!(
+                store
+                    .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
+                    .await
+                    .unwrap(),
+                "{status:?} task with no lease must not block a new job"
+            );
+            assert!(
+                store
+                    .clear_session_reservation(s.session.id, Some(offered.id))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        for status in [TaskStatus::Claimed, TaskStatus::Planning] {
+            let held = insert(&store, project, "held with live lease", true).await;
+            claim(&store, &s, held.id, T0 - Duration::minutes(1)).await;
+            if status == TaskStatus::Planning {
+                make_planning(&store, &s, held.id, T0).await;
+            }
+            let offered = insert(&store, project, "offer blocked by live lease", true).await;
+            assert!(
+                !store
+                    .reserve_session(&reservation(s.session.id, Some(offered.id), T0))
+                    .await
+                    .unwrap(),
+                "live {status:?} task must block a new job"
+            );
+        }
+
+        let expired_session = session_on(&store, "expired-owner").await;
+        idle(
+            &store,
+            expired_session.session.id,
+            T0 - Duration::minutes(1),
+            T0,
+        )
+        .await;
+        let expired = insert(&store, project, "held with expired lease", true).await;
+        claim(
+            &store,
+            &expired_session,
+            expired.id,
+            T0 - Duration::minutes(16),
+        )
+        .await;
+        let offered = insert(&store, project, "offer after lease lapse", true).await;
+        assert!(
+            store
+                .reserve_session(&reservation(
+                    expired_session.session.id,
+                    Some(offered.id),
+                    T0
+                ))
+                .await
+                .unwrap(),
+            "an expired claimed lease must not block a new job"
         );
     }
 );

@@ -270,7 +270,8 @@ impl SqliteStore {
                 AND (NOT ?9 OR NOT EXISTS (
                         SELECT 1 FROM tasks t
                          WHERE t.scope_id = ?1 AND t.owner_session_id = sessions.id
-                           AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
+                           AND t.status IN ('planning', 'claimed')
+                           AND t.lease_expires_at > ?8))
                 AND (NOT ?10 OR ?11 IS NULL OR EXISTS (
                         SELECT 1 FROM tasks t
                          WHERE t.scope_id = ?1 AND t.id = ?12
