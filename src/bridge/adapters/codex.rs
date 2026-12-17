@@ -255,8 +255,9 @@ struct Conn {
 }
 
 /// The thread's own model and whether a planning wake switched it away: kept by the adapter,
-/// so a reconnect in between still switches it back.
-#[derive(Debug, Default)]
+/// so a reconnect in between still switches it back, and while switched also in a file
+/// (`switch_path`), so a restarted bridge does too.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ModelSwitch {
     /// The thread's model as `thread/resume` reported it while not switched.
     own: Option<String>,
@@ -450,8 +451,17 @@ impl CodexAdapter {
             }
         };
         {
-            // While switched, the thread reports the planning model: keep the own one.
+            // While switched, the thread reports the planning model: keep the own one, from
+            // the file a bridge before a restart left.
             let mut sw = self.model_switch.lock().expect("model lock");
+            if !sw.switched
+                && let Some(saved) = std::fs::read(self.switch_path(thread))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ModelSwitch>(&b).ok())
+                    .filter(|saved| saved.switched)
+            {
+                *sw = saved;
+            }
             if !sw.switched {
                 sw.own = resumed
                     .get("model")
@@ -523,7 +533,28 @@ impl CodexAdapter {
             .await?;
         let mut sw = self.model_switch.lock().expect("model lock");
         sw.switched = d.model.is_some() && sw.own.as_deref() != d.model.as_deref();
+        let path = self.switch_path(&conn.thread);
+        // Best effort: without the file a restarted bridge keeps the planning model.
+        if sw.switched {
+            if let Ok(b) = serde_json::to_vec(&*sw) {
+                let _ = std::fs::write(&path, b);
+            }
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(())
+    }
+
+    /// Where a switched thread's own model is kept across bridge restarts:
+    /// `<pid>.codex-model.<thread>.json` beside the session files (removed with them once
+    /// the harness process is gone).
+    fn switch_path(&self, thread: &str) -> PathBuf {
+        let thread: String = thread
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        session_file::path(&self.home, self.harness_pid)
+            .with_extension(format!("codex-model.{thread}.json"))
     }
 
     fn failed(&self, e: &RpcError, what: &str) -> PokeOutcome {
@@ -862,16 +893,36 @@ impl WakeAdapter for CodexAdapter {
         }
         // Asked again after a failed read (at the next heartbeat), not after an answer or
         // an app-server without the method.
-        let answer = conn
-            .rpc
-            .request_within("model/list", json!({"limit": 100}), LIMIT_READ_TIMEOUT)
-            .await;
-        let done = match &answer {
-            Ok(_) => true,
-            Err(e) => e.unsupported(),
-        };
-        *self.models_asked.lock().expect("models lock") = done;
-        Some(crate::bridge::models::codex_models(&answer.ok()?)).filter(|m| !m.is_empty())
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        // At most `MAX_REPORTED_MODELS` are kept, so a few pages are plenty.
+        for _ in 0..5 {
+            let answer = conn
+                .rpc
+                .request_within(
+                    "model/list",
+                    json!({"limit": 100, "cursor": cursor}),
+                    LIMIT_READ_TIMEOUT,
+                )
+                .await;
+            let answer = match answer {
+                Ok(a) => a,
+                Err(e) => {
+                    *self.models_asked.lock().expect("models lock") = e.unsupported();
+                    return None;
+                }
+            };
+            models.extend(crate::bridge::models::codex_models(&answer));
+            cursor = answer
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if cursor.is_none() || models.len() >= crate::store::MAX_REPORTED_MODELS {
+                break;
+            }
+        }
+        *self.models_asked.lock().expect("models lock") = true;
+        Some(models).filter(|m| !m.is_empty())
     }
 }
 

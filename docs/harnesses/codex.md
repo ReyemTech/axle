@@ -285,7 +285,9 @@ one it marks `isDefault` is what `work.planning_model`'s "best" resolves to for 
 When Axle wakes the session about a task in `planning`, the wake carries that model and
 `turn/start` passes it as `model`. Codex keeps a turn's model for the thread's later turns,
 so the bridge remembers the model `thread/resume` reported and passes it on the next wake
-that is not about planning. An app-server without `model/list`, or an error, reports
+that is not about planning. While the thread is switched it also keeps that model in
+`~/.axl/sessions/<pid>.codex-model.<thread>.json`, so a restarted bridge switches back too.
+`model/list` is read page by page (100 a page) up to 50 models. An app-server without `model/list`, or an error, reports
 nothing and leaves the wake channel alone; "best" then stays "your most capable model".
 
 ## Rate-limit readings

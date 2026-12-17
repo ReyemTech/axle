@@ -1219,6 +1219,7 @@ out). The list is stored on the session's agent and replaces its last one.
 curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: application/json" \
   http://127.0.0.1:7420/v1/models -d '{
     "session_id": "0199a000-0000-7000-8000-000000000001",
+    "harness": "codex",
     "models": [{"id": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "is_default": true},
                {"id": "fable", "display_name": "Fable", "resolved": "claude-fable-5-2"}]
   }'
@@ -1226,8 +1227,9 @@ curl -s -X POST -H "Authorization: Bearer $AXL_TOKEN" -H "Content-Type: applicat
 
 Answers `204`. Each entry: `id` (required, one word, at most 100 characters: Codex's model
 slug or Claude Code's alias), `display_name`, `resolved` (the model an alias maps to) and
-`is_default`; entries that break these are dropped, and at most 50 are kept. A token that
-does not own the session gets `403`.
+`is_default`; entries that break these are dropped, and at most 50 are kept. `harness` is
+optional and, when given, must be the session's own (else `400`). A token that does not own
+the session gets `403`.
 
 ## `GET /v1/events`
 

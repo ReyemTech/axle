@@ -1255,7 +1255,8 @@ impl Bridge {
         models: Vec<crate::store::ReportedModel>,
     ) {
         let session = self.inner.config.session_id;
-        let body = json!({ "session_id": session, "models": models });
+        let harness = &self.inner.config.harness;
+        let body = json!({ "session_id": session, "harness": harness, "models": models });
         if self.post(http, "models", body).await.is_err() {
             *self.inner.models_unsent.lock().expect("models lock") = Some(models);
         }

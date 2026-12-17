@@ -3737,3 +3737,28 @@ async fn session_reads_take_the_header_and_still_the_query() {
     .await;
     assert_eq!(by_header["session_id"], json!(session));
 }
+
+/// `POST /v1/models` stores the session's harness's models on its agent, and refuses a list
+/// that names another harness.
+#[tokio::test]
+async fn models_post_is_the_sessions_own_harness() {
+    let app = app().await;
+    let token = app.token().await;
+    let codex = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let list = |harness: &str| {
+        json!({"session_id": codex, "harness": harness, "models": [
+            {"id": "gpt-6.3-astra", "display_name": "Astra", "is_default": true},
+            {"id": "two words", "display_name": "dropped"},
+        ]})
+    };
+    let (status, body) = app.post(&token, "/v1/models", list("claude-code")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(app.state.store.reported_models().await.unwrap().is_empty());
+    let (status, body) = app.post(&token, "/v1/models", list("codex")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let got = app.state.store.reported_models().await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].harness, "codex");
+    let ids: Vec<_> = got[0].models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6.3-astra"], "the invalid entry is dropped");
+}

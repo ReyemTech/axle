@@ -851,6 +851,9 @@ async fn limits(
 #[derive(Debug, Deserialize)]
 pub struct ModelsReport {
     pub session_id: SessionId,
+    /// When given, must be the session's own harness.
+    #[serde(default)]
+    pub harness: Option<String>,
     pub models: Vec<crate::store::ReportedModel>,
 }
 
@@ -863,6 +866,16 @@ async fn models(
     Json(report): Json<ModelsReport>,
 ) -> Result<StatusCode, ApiError> {
     let r = session_for(&state, token, report.session_id).await?;
+    if report
+        .harness
+        .as_deref()
+        .is_some_and(|h| h != r.agent.harness)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "harness must be the session's own",
+        ));
+    }
     let models: Vec<_> = report
         .models
         .into_iter()
