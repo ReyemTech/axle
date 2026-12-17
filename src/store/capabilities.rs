@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::domain::{AgentId, SessionId, Task, TaskEvent, TaskId, TokenId};
+use crate::domain::{Actor, AgentId, SessionId, Task, TaskEvent, TaskId, TaskStatus, TokenId};
 
 use super::tasks::{CapabilityId, TaskRequirements};
 
@@ -120,6 +120,27 @@ pub enum RequirementsOutcome {
     /// The task is closed, or the editor neither created nor holds it.
     Refused,
     NotFound,
+}
+
+/// `Store::set_task_requirements`' guard, in Rust: the task is open and the editor is the
+/// human, created it, or holds it. The update's `WHERE` clause states the same rule; this
+/// copy decides an unchanged list, which writes nothing, the same way.
+pub fn requirements_editable(task: &Task, editor: Option<(AgentId, SessionId)>) -> bool {
+    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return false;
+    }
+    let Some((agent, session)) = editor else {
+        return true;
+    };
+    matches!(task.created_by, Actor::Agent(a, _) if a == agent)
+        || (task.owner_session_id == Some(session)
+            && matches!(
+                task.status,
+                TaskStatus::Planning
+                    | TaskStatus::Claimed
+                    | TaskStatus::Blocked
+                    | TaskStatus::Review
+            ))
 }
 
 /// The `requirements_changed` event payload.

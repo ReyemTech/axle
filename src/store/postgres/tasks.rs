@@ -9,6 +9,7 @@ use crate::domain::{
     Actor, AgentId, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind,
     TaskId, TaskStatus, TokenId,
 };
+use crate::store::requirements_editable;
 use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
@@ -376,7 +377,7 @@ impl PostgresStore {
             return Ok(None);
         }
         let updated = sqlx::query(concat!(
-            "UPDATE tasks SET size=$1, version=version+1, updated_at=$2 WHERE id=$3 RETURNING ",
+            "UPDATE tasks SET size=$1, version=version+1, updated_at=$2 WHERE id=$3 AND status NOT IN ('done', 'cancelled') RETURNING ",
             task_cols!()
         ))
         .bind(size)
@@ -1454,9 +1455,13 @@ impl PostgresStore {
         let previous: TaskRequirements = serde_json::from_str(&previous)
             .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?;
         if previous == req.requirements {
-            return Ok(RequirementsOutcome::Unchanged(
-                task_in(&mut tx, req.task).await?,
-            ));
+            // Authorization and status first: an unchanged list is no way around them.
+            let task = task_in(&mut tx, req.task).await?;
+            return Ok(if requirements_editable(&task, req.editor) {
+                RequirementsOutcome::Unchanged(task)
+            } else {
+                RequirementsOutcome::Refused
+            });
         }
         let (agent, session) = req.editor.map_or((None, None), |(a, s)| {
             (Some(a.as_uuid()), Some(s.as_uuid()))

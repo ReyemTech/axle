@@ -1587,7 +1587,8 @@ pub trait Store: Send + Sync {
     /// match (callers re-read to explain why).
     async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>>;
     /// Changes the current estimate and appends its revision event atomically. Returns `None`
-    /// when the task is absent, the rationale is blank, or the size is unchanged.
+    /// when the task is absent, `done` or `cancelled` (checked in the guarded update), the
+    /// rationale is blank, or the size is unchanged.
     async fn revise_task_estimate(
         &self,
         req: &ReviseTaskEstimateRequest,

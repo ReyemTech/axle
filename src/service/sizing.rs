@@ -47,9 +47,9 @@ use crate::store::{
 pub const RATIONALE_MAX: usize = 500;
 /// Longest note on one profile entry, in characters.
 pub const NOTE_MAX: usize = 500;
-/// How many claimable tasks `SizingService::recommend` reads before ranking them by fit, so
-/// a well-fitting task further down the priority order can still surface.
-pub const RECOMMEND_WINDOW: u32 = 200;
+/// The first page `SizingService::recommend` reads; when the project has more claimable
+/// tasks it reads them all (fit must rank the whole eligible set, never a truncated one).
+pub const RECOMMEND_FIRST_PAGE: u32 = 200;
 
 const _: () = assert!(CAPABILITY_ID_MAX == 64 && CAPABILITY_LIST_MAX == 64);
 
@@ -593,10 +593,13 @@ impl SizingService {
                     .await;
                 Ok(task)
             }
-            // The store writes nothing for a missing task or an unchanged size: one of the
-            // two happened since the read above.
+            // The store's guarded update writes nothing for a missing, closed or unchanged
+            // task: one of those happened since the read above.
             None => match self.store.get_task(id).await? {
                 None => Err(SizingError::TaskNotFound),
+                Some(t) if matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled) => {
+                    Err(SizingError::Closed(t.status))
+                }
                 Some(_) => Err(SizingError::SizeUnchanged(size)),
             },
         }
@@ -710,9 +713,11 @@ impl SizingService {
         rank_tasks(&profile, candidates, show_all, self.clock.now())
     }
 
-    /// What `caller` could claim in `project`, in fit order, at most `limit`: the first
-    /// `RECOMMEND_WINDOW` claimable tasks (`Store::claimable_tasks`, every claim gate including
-    /// the requirement gate), ranked by `rank_for`. Read only.
+    /// What `caller` could claim in `project`, in fit order, at most `limit`: every claimable
+    /// task (`Store::claimable_tasks`, every claim gate including the requirement gate),
+    /// ranked by `rank_for`, then cut to `limit`. Ranking sees the whole eligible set, so a
+    /// well-fitting task far down the priority order is never cut before it is ranked. Read
+    /// only.
     pub async fn recommend(
         &self,
         caller: &Resolved,
@@ -728,10 +733,18 @@ impl SizingService {
             harness: caller.agent.harness.clone(),
             host: caller.agent.host.clone(),
         };
-        let claimable = self
+        let now = self.clock.now();
+        let mut claimable = self
             .store
-            .claimable_tasks(project, &claimant, self.clock.now(), RECOMMEND_WINDOW)
+            .claimable_tasks(project, &claimant, now, RECOMMEND_FIRST_PAGE)
             .await?;
+        if claimable.total > claimable.tasks.len() as u64 {
+            let all = u32::try_from(claimable.total).unwrap_or(u32::MAX);
+            claimable = self
+                .store
+                .claimable_tasks(project, &claimant, now, all)
+                .await?;
+        }
         let mut view = self
             .rank_for(caller.agent.id, claimable.tasks, show_all)
             .await;

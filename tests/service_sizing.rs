@@ -800,3 +800,53 @@ store_matrix!(
         }
     }
 );
+
+store_matrix!(
+    an_unchanged_requirement_list_is_still_authorized,
+    |store| async move {
+        let env = Env::new(store);
+        let me = env.session(HOME, "laptop").await;
+        let peer = env.session(HOME, "desktop").await;
+        let task = env
+            .create(Caller::Agent(&me), project(&me), "t", requires(&["rust"]))
+            .await
+            .unwrap();
+        // The same list from someone who may not edit it is refused, not `Unchanged`.
+        let refused = env
+            .sizing
+            .set_requirements(Caller::Agent(&peer), task.id, &["rust".into()])
+            .await;
+        assert!(matches!(refused, Err(SizingError::NotOwner)), "{refused:?}");
+        env.tasks.cancel(Caller::Human, task.id).await.unwrap();
+        let closed = env
+            .sizing
+            .set_requirements(Caller::Human, task.id, &["rust".into()])
+            .await;
+        assert!(
+            matches!(closed, Err(SizingError::Closed(TaskStatus::Cancelled))),
+            "{closed:?}"
+        );
+    }
+);
+
+store_matrix!(recommend_ranks_the_whole_eligible_set, |store| async move {
+    let env = Env::new(store);
+    let me = env.session(HOME, "laptop").await;
+    let home = project(&me);
+    env.declare(&me, &[("rust", "capable", None)]).await;
+    // More than a first page of unknown-fit tasks, all ahead of the one fitting task in the
+    // claim order (older, same priority).
+    for i in 0..205 {
+        env.needs(home, &format!("unknown {i}"), &["docs"]).await;
+    }
+    env.clock.advance(Duration::seconds(1));
+    let fitting = env.needs(home, "fitting", &["rust"]).await;
+
+    let ordinary = env.sizing.recommend(&me, home, 10, false).await.unwrap();
+    assert_eq!(ordinary.hidden_unknown, 205);
+    assert_eq!(ordinary.tasks.len(), 1);
+    assert_eq!(ordinary.tasks[0].task.id, fitting.id);
+    let all = env.sizing.recommend(&me, home, 300, true).await.unwrap();
+    assert_eq!(all.tasks.len(), 206);
+    assert_eq!(all.tasks[0].task.id, fitting.id);
+});
