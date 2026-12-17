@@ -226,14 +226,15 @@ reads are unchanged. GitHub varies ETags on the `Authorization` header and App i
 tokens rotate hourly, so the hit rate is measured: Health shows each credential's free
 answers out of its conditional requests. The cache starts empty on every restart. A row
 holding a read-path word this release does not know reads with that word skipped, not as an
-error, so the next release can store `rest304`.
+error, so older releases remain readable.
 
 **Every read says where it came from.** Each observation records its origin (and a
-webhook's event and delivery id) and the read paths it used (`graphql`, `rest`; a free 304 answer, below, is recorded as `rest` until
-the next release, because the release before this one cannot read a new word); each
-snapshot carries that source, and each decision made from it records it too. Older rows say
-`not recorded`. A decision made on a snapshot a webhook patched (below) has the read path
-`patch`, shown as **webhook patch**.
+webhook's event and delivery id) and the read paths it used (`graphql`, `rest`, and
+`rest304` for a free 304 answer); each snapshot carries that source, and each decision made
+from it records it too. Older rows say `not recorded`. The Activity page's source filter
+includes each read path, and a 304 answer appears as the **REST 304** chip. A decision made
+on a snapshot a webhook patched (below) has the read path `patch`, shown as **webhook
+patch**.
 
 **Webhook patches.** A `pull_request` delivery that closes, merges, reopens, pushes to,
 marks ready or draft, retargets (an edited base), or enqueues or dequeues a PR states that

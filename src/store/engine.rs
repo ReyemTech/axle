@@ -342,18 +342,7 @@ stored_word!(
 
 impl ReadPath {
     /// The paths stored rows can hold, which the Activity source filter offers.
-    pub const ALL: [ReadPath; 3] = [Self::Graphql, Self::Rest, Self::Patch];
-
-    /// The path as stored. shortcut: `rest304` is stored as `rest` for one release, because
-    /// the release before this one rejects a row with a read word it does not know (a
-    /// rollback or a rolling deploy would fail its engine reads); the next release stores
-    /// `rest304` (drop this mapping and add it to `ALL`).
-    fn stored(self) -> Self {
-        match self {
-            Self::Rest304 => Self::Rest,
-            other => other,
-        }
-    }
+    pub const ALL: [ReadPath; 4] = [Self::Graphql, Self::Rest, Self::Rest304, Self::Patch];
 
     /// The path in words, for the UI.
     pub fn label(self) -> &'static str {
@@ -384,10 +373,10 @@ impl Source {
         }
     }
 
-    /// The read paths as stored (`ReadPath::stored`), each once, in first-use order.
+    /// The read paths as stored, each once, in first-use order.
     fn stored_words(&self) -> Vec<&'static str> {
         let mut words = Vec::new();
-        for w in self.reads.iter().map(|r| r.stored().as_str()) {
+        for w in self.reads.iter().map(|r| r.as_str()) {
             if !words.contains(&w) {
                 words.push(w);
             }
@@ -444,6 +433,25 @@ impl Source {
             detail: v.get("detail").and_then(|d| d.as_str()).map(str::to_string),
             reads,
         })
+    }
+}
+
+#[cfg(test)]
+mod read_path_tests {
+    use super::{ReadPath, Source, WorkOrigin};
+
+    #[test]
+    fn rest304_is_a_stored_read_path_and_available_filter() {
+        let source = Source {
+            origin: WorkOrigin::Manual,
+            detail: None,
+            reads: vec![ReadPath::Rest304],
+        };
+
+        assert!(ReadPath::ALL.contains(&ReadPath::Rest304));
+        assert_eq!(ReadPath::Rest304.label(), "REST 304");
+        assert_eq!(source.reads_text(), "rest304");
+        assert_eq!(source.to_json()["reads"], serde_json::json!(["rest304"]));
     }
 }
 
