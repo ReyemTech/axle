@@ -4,7 +4,7 @@ use axle_mcp::service::task_fit::{
     CapabilityState, FitBucket, RankedFit, aged_score, capability_fit, compare_ranked,
     include_candidate,
 };
-use axle_mcp::store::tasks::{CapabilityId, TaskRequirements, TaskSize};
+use axle_mcp::store::{CapabilityId, TaskRequirements, TaskSize};
 use time::OffsetDateTime;
 
 fn req(ids: &[&str]) -> TaskRequirements {

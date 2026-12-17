@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use time::{Duration, OffsetDateTime};
 
-use crate::store::tasks::{CapabilityId, TaskRequirements};
+use crate::store::{CapabilityId, TaskRequirements};
 
 pub const FIT_AGE_STEP: Duration = Duration::hours(24);
 pub const FIT_MAX_AGE_BONUS: u8 = 4;
