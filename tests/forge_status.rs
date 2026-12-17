@@ -159,7 +159,8 @@ fn repo<'a>(s: &'a GithubStatus, name: &str) -> &'a axle::service::forge_status:
 }
 
 const FULL_APP: &str = r#"{"metadata":"read","contents":"write","pull_requests":"write",
-    "checks":"read","statuses":"write","deployments":"read","issues":"write"}"#;
+    "checks":"read","statuses":"write","deployments":"read","issues":"write",
+    "organization_projects":"read"}"#;
 
 #[tokio::test]
 async fn status_names_read_and_write_per_repo() {
@@ -221,6 +222,8 @@ async fn status_app_missing_from_installation_grants() {
     assert_eq!(
         web.read.missing,
         Some(vec![
+            "Issues: read".to_string(),
+            "Organization projects: read".to_string(),
             "Checks: read".to_string(),
             "Commit statuses: read".to_string(),
             "Deployments: read".to_string()

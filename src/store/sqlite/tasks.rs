@@ -27,7 +27,7 @@ use super::common::{
 
 pub(super) async fn enqueue_source_lifecycle_in(
     tx: &mut SqliteConnection,
-    scope: &str,
+    in_scope: &str,
     task: &Task,
     now: OffsetDateTime,
 ) -> StoreResult<()> {
@@ -36,8 +36,8 @@ pub(super) async fn enqueue_source_lifecycle_in(
         TaskStatus::Done => ("completed", "comment_completed_close"),
         _ => return Ok(()),
     };
-    let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id=?1 AND task_id=?2")
-        .bind(scope).bind(task.id.to_string()).fetch_all(&mut *tx).await?;
+    let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id = ?1 AND task_id=?2")
+        .bind(in_scope).bind(task.id.to_string()).fetch_all(&mut *tx).await?;
     for r in refs {
         let source: String = r.try_get("source")?;
         if source != "github" {
@@ -49,7 +49,7 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let metadata: String = r.try_get("metadata_json")?;
         let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
         sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,0,?8,?8)")
-            .bind(scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
+            .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
             .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
             .bind(kind).bind(payload).bind(ts::enc(now))
             .execute(&mut *tx).await?;
@@ -591,7 +591,7 @@ impl SqliteStore {
                 .bind(task.project_id.to_string()).bind(&r.canonical_url).bind(&r.metadata_json).bind(ts::enc(r.created_at))
                 .execute(&mut *tx).await?.rows_affected();
             if inserted == 0 {
-                let existing: String = sqlx::query_scalar("SELECT task_id FROM external_refs WHERE scope_id=?1 AND source=?2 AND host=?3 AND external_id=?4")
+                let existing: String = sqlx::query_scalar("SELECT task_id FROM external_refs WHERE scope_id = ?1 AND source=?2 AND host=?3 AND external_id=?4")
                     .bind(in_scope).bind(&r.source).bind(&r.host).bind(&r.external_id).fetch_one(&mut *tx).await?;
                 let existing = uuid_of::<TaskId>(&existing)?;
                 tx.rollback().await?;

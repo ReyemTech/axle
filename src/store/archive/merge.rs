@@ -352,6 +352,11 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         "the newer row wins",
     ),
     (
+        "project_task_sources",
+        &["project_id", "source", "host"],
+        "the newer source configuration wins",
+    ),
+    (
         "pending_wakes",
         &["session_id", "task_id"],
         "the target's pending wake is kept",
@@ -883,6 +888,20 @@ impl Merger {
                 let key = self.project_text(s(row, "project_id"));
                 self.newer_wins(db, table, spec, by, row, key).await?
             }
+            "project_task_sources" => {
+                let by: &[(&str, Col)] = &[
+                    ("project_id", Col::Uuid),
+                    ("source", Col::Text),
+                    ("host", Col::Text),
+                ];
+                let key = format!(
+                    "{} {} {}",
+                    self.project_text(s(row, "project_id")),
+                    s(row, "source").unwrap_or(""),
+                    s(row, "host").unwrap_or("")
+                );
+                self.newer_wins(db, table, spec, by, row, key).await?
+            }
             "server_settings" => {
                 let by: &[(&str, Col)] = &[("id", Col::Int)];
                 self.newer_wins(db, table, spec, by, row, "server".to_string())
@@ -1180,7 +1199,7 @@ impl Merger {
         Ok(Step::Skip)
     }
 
-    /// A one-row-per-project (or per-server) table: the newer row wins as a whole.
+    /// A one-row-per-key table: the newer row wins as a whole.
     async fn newer_wins(
         &mut self,
         db: &mut dyn MergeDb,

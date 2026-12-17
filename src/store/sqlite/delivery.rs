@@ -480,7 +480,7 @@ impl SqliteStore {
         let Some(number) = req.pr.number else {
             return Ok(());
         };
-        let refs = sqlx::query("SELECT host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id=?1 AND task_id=?2 AND source='github'")
+        let refs = sqlx::query("SELECT host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id = ?1 AND task_id=?2 AND source='github'")
             .bind(self.db.scope()).bind(req.task.to_string()).fetch_all(&mut **tx).await?;
         for r in refs {
             let host: String = r.try_get("host")?;

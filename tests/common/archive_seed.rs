@@ -626,12 +626,13 @@ pub async fn seed_later(raw: &RawDb) {
     }
 }
 
-/// `seed`, `seed_rest`, `seed_later`, `seed_forge`, `seed_webhooks`, `seed_rollups` and
-/// `seed_delivery_merges`: a row in every scoped table.
+/// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
+/// `seed_rollups` and `seed_delivery_merges`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
     seed_later(raw).await;
+    seed_task_sources(raw).await;
     seed_forge(raw).await;
     seed_webhooks(raw).await;
     seed_rollups(raw).await;

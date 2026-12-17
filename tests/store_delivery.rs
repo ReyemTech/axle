@@ -328,6 +328,8 @@ async fn migration_keeps_earlier_columns_sqlite() {
     before.push("tasks_delivery".to_string());
     // A later migration (202612102205_tasks_scope_status) adds this one.
     before.push("tasks_scope_status".to_string());
+    // Task-source references add this composite key for scoped task foreign keys.
+    before.push("tasks_scope_id_id".to_string());
     before.sort();
     assert_eq!(indexes, before, "the rebuild keeps every index on tasks");
     // Every index on `tasks` after 0011 (plus the primary key's), and the new one.
@@ -341,6 +343,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
             "tasks_parent",
             "tasks_project_status",
             "tasks_request_dedupe",
+            "tasks_scope_id_id",
             "tasks_scope_status",
             "tasks_waiting_task",
         ]
