@@ -164,8 +164,9 @@ pub fn hidden_note(view: &FitView, hints: &NoteHints<'_>) -> Option<String> {
         parts.push(if view.tasks.len() >= hints.max {
             format!(
                 "{cut} more claimable task(s) are past the limit, which is at its maximum \
-                 ({}); {} lists every task, unranked: the claimable ones are `open`, or \
-                 `claimed` / `planning` with `lease_expires_at` in the past.",
+                 ({}); {} lists every task, unranked: candidates are `open`, or `claimed` / \
+                 `planning` with `lease_expires_at` in the past, and a claim still checks \
+                 eligibility, blockers and capability requirements.",
                 hints.max, hints.beyond
             )
         } else {

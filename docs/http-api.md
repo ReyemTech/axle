@@ -782,8 +782,9 @@ as `fetch_inbox`'s `available_tasks`.
 left out (`0` with `show_all`). `note` says how many tasks were left out, as lower-fit or
 past `limit`, and is `null` when none were. Past a `limit` already at 100 it points to
 [`GET /v1/tasks`](#get-v1tasks) without `status`, paged with `after`, which lists every task,
-unranked: the claimable ones are `open`, or `claimed` / `planning` with `lease_expires_at` in
-the past. A fit explanation names
+unranked: candidates are `open`, or `claimed` / `planning` with `lease_expires_at` in the
+past, and a claim still applies the usual checks (eligibility, blockers, capability
+requirements). A fit explanation names
 requirement identifiers and declared states only, never a profile note. A session of another
 token returns 403; a session without a home project, 403.
 

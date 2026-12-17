@@ -669,6 +669,7 @@ store_matrix!(
             "{note}"
         );
         assert!(note.contains("lease_expires_at"), "{note}");
+        assert!(note.contains("a claim still checks eligibility"), "{note}");
         assert!(!note.contains("status: open"), "{note}");
         assert!(!note.contains("raise"), "{note}");
         // Below the maximum, raising the limit is the advice.
