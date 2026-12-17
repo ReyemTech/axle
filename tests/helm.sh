@@ -565,7 +565,25 @@ expect "$(dep t-axle "${HPA[@]}" | yq '.spec.template.spec.containers[0].resourc
 if render "${W[@]}" --set autoscaling.enabled=true >/dev/null 2>&1; then fail "autoscaling without a CPU request rendered"; fi
 out="$(render "${W[@]}" --set autoscaling.enabled=true --skip-schema-validation 2>&1)" \
   && fail "autoscaling without a CPU request rendered without the schema"
-has "$out" "autoscaling.enabled needs resources.requests.cpu" || fail "CPU request message: $out"
+has "$out" "autoscaling.enabled needs a positive resources.requests.cpu" || fail "CPU request message: $out"
+# A zero request, in any spelling, is no request: refused by the schema and the template.
+for zero in 0 0m 0.0 000m .0; do
+  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$zero" >/dev/null 2>&1; then
+    fail "autoscaling with cpu=$zero rendered"
+  fi
+  if render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" >/dev/null 2>&1; then
+    fail "autoscaling with cpu=\"$zero\" rendered"
+  fi
+  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" --skip-schema-validation 2>&1)" \
+    && fail "autoscaling with cpu=\"$zero\" rendered without the schema"
+  has "$out" "needs a positive resources.requests.cpu" || fail "zero CPU message ($zero): $out"
+done
+for good in 1 0.5 250m 1.5 100; do
+  render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$good" >/dev/null \
+    || fail "autoscaling with cpu=$good refused"
+  render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$good" >/dev/null \
+    || fail "autoscaling with cpu=\"$good\" refused"
+done
 # refused: the worker with SQLite (schema and template), autoscaling without the worker,
 # AXL_ROLE in extraEnv with the worker
 if render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true >/dev/null 2>&1; then fail "sqlite with a worker rendered"; fi
