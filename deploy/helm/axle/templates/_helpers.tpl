@@ -171,12 +171,16 @@ autoscaler is on, else replicaCount. */}}
 {{- fail "autoscaling.enabled needs worker.enabled: the autoscaler scales the web Deployment, whose pods then run no background work" -}}
 {{- end -}}
 {{- if .Values.autoscaling.enabled -}}
-{{- /* Read only here: resources or requests may be null when the autoscaler is off. A
-missing or zero quantity (0, +0, 0.0, .0, 000m, 0e3, 0Ki, ...) is refused; any other value is
-left to the API server to validate. A numeric zero is empty after `default`. */ -}}
+{{- /* Read only here: resources or requests may be null when the autoscaler is off.
+The request must be positive. Rather than list zero spellings (0, +0, -0, 0.0, .0, 000m,
+0e3, 0n, 0u, 0Ki, ...), take the mantissa: trim, refuse a sign of minus, drop a plus, cut at
+the first letter (an exponent or a suffix), and require a digit from 1 to 9 in what is left.
+Anything else renders; the API server validates the quantity. A numeric zero is empty after
+`default`, so it is refused as missing. */ -}}
 {{- $requests := (.Values.resources | default dict).requests | default dict -}}
-{{- $cpu := toString (get $requests "cpu" | default "") -}}
-{{- if or (eq $cpu "") (regexMatch "^\\+?(0+(\\.0*)?|\\.0+)([eE][+-]?[0-9]+|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$" $cpu) -}}
+{{- $cpu := trim (toString (get $requests "cpu" | default "")) -}}
+{{- $mantissa := regexReplaceAll "[A-Za-z].*$" (trimPrefix "+" $cpu) "" -}}
+{{- if or (hasPrefix "-" $cpu) (hasPrefix "-" $mantissa) (not (regexMatch "[1-9]" $mantissa)) -}}
 {{- fail "autoscaling.enabled needs a positive resources.requests.cpu (such as 250m or 1): the autoscaler scales on CPU use as a share of the request, so without one it never scales" -}}
 {{- end -}}
 {{- end -}}

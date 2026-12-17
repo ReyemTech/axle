@@ -566,23 +566,23 @@ if render "${W[@]}" --set autoscaling.enabled=true >/dev/null 2>&1; then fail "a
 out="$(render "${W[@]}" --set autoscaling.enabled=true --skip-schema-validation 2>&1)" \
   && fail "autoscaling without a CPU request rendered without the schema"
 has "$out" "autoscaling.enabled needs a positive resources.requests.cpu" || fail "CPU request message: $out"
-# A zero request, in any spelling, is no request: the template refuses it (the schema leaves
-# quantities to Kubernetes). Every other quantity renders.
-for zero in 0 0m 0.0 000m .0 0e3 +0; do
-  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$zero" 2>&1)" \
-    && fail "autoscaling with cpu=\"$zero\" rendered"
-  has "$out" "needs a positive resources.requests.cpu" || fail "zero CPU message ($zero): $out"
+# A zero or negative request, in any spelling, is refused by the template (the schema leaves
+# quantities to Kubernetes); every positive quantity renders.
+for bad in -0 -0m 0n 0u 0Ki +0 0e3 .0 000m 0 0m 0.0 -1 " 0 " "-1m" "+-1"; do
+  out="$(render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$bad" 2>&1)" \
+    && fail "autoscaling with cpu=\"$bad\" rendered"
+  has "$out" "needs a positive resources.requests.cpu" || fail "CPU message ($bad): $out"
 done
-for zero in 0 0.0; do
-  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$zero" >/dev/null 2>&1; then
-    fail "autoscaling with cpu=$zero (a number) rendered"
+for bad in 0 0.0 -1 -0.5; do
+  if render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$bad" >/dev/null 2>&1; then
+    fail "autoscaling with cpu=$bad (a number) rendered"
   fi
 done
-for good in 1 0.5 250m 1.5 100 1e3; do
+for good in 1 0.5 250m 1.5 100 1e3 100n 1Ki; do
   render "${W[@]}" --set autoscaling.enabled=true --set "resources.requests.cpu=$good" >/dev/null \
     || fail "autoscaling with cpu=$good refused"
 done
-for good in 5e-1 +1 500m 1 0.5; do
+for good in 1 0.5 250m 5e-1 +1 1e3 100n 1Ki 500m 0.001 2.5Gi; do
   render "${W[@]}" --set autoscaling.enabled=true --set-string "resources.requests.cpu=$good" >/dev/null \
     || fail "autoscaling with cpu=\"$good\" refused"
 done
