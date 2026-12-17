@@ -43,7 +43,8 @@ Design: `docs/superpowers/specs/2026-12-17-process-roles-design.md`.
    the worker's series with a `role` label. `axl status`: `Worker` row.
 7. Tests: supervisor restart, backoff, give-up, signal forwarding, prefixes (fake children);
    end to end: `axl serve` on SQLite in a temp dir spawns both, a wake event the worker
-   publishes reaches the web child's `/v1/events` (or the UI SSE); existing tests that need
-   one process set `AXL_SUPERVISE=off`.
+   publishes reaches the web child's `/v1/events` (or the UI SSE); existing tests that spawn
+   `axl serve` keep working (the one that waits for `axl: listening on` accepts the `[web]`
+   prefix); a test that needs one process sets `AXL_SUPERVISE=off`.
 8. Docs: `configuration.md`, `architecture.md`, `cli.md` (`serve`, `status`, `service`).
 9. `just lint` and the affected test binaries.
