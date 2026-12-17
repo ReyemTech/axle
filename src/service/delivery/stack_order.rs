@@ -530,6 +530,7 @@ impl DeliveryService {
         pr: &TaskPr,
         lower: i64,
         base: &str,
+        order_task: Uuid,
         fallback: Option<(Uuid, Coordinator)>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
@@ -546,7 +547,7 @@ impl DeliveryService {
                 // GitHub refuses changing the base of a registered stack. The REST
                 // 422 does not expose a stable machine-readable reason, so phrase the
                 // recovery command conditionally.
-                let subject = format!("Relink stack for PR #{number}");
+                let subject = format!("Relink stack for PR #{number} (order {order_task})");
                 let body = format!(
                     "GitHub refused to retarget PR #{number} onto PR #{lower}'s branch `{}`: \
                      {e}. If this PR is in a registered GitHub stack, unstack it and link it \
@@ -555,7 +556,26 @@ impl DeliveryService {
                     plain(base),
                     pr.url
                 );
-                self.stack_note(task, subject, body, true).await?;
+                self.stack_note(task, subject.clone(), body.clone(), true)
+                    .await?;
+                if let Some((fallback_task, to)) = fallback
+                    && fallback_task == order_task
+                {
+                    let sent = self
+                        .order_fallback(
+                            task,
+                            number,
+                            order_task,
+                            to,
+                            &subject,
+                            &body,
+                            Some(OffsetDateTime::UNIX_EPOCH),
+                        )
+                        .await?;
+                    if sent && let Coordinator::Agent(agent) = to {
+                        self.order_wake(agent).await;
+                    }
+                }
                 return Ok(Effect::Done(format!(
                     "GitHub refused to retarget PR #{number}; posted stack relinking guidance"
                 )));

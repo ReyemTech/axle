@@ -571,6 +571,15 @@ pub fn facts(set: &SiblingSet, recommended: i64) -> String {
 /// GitHub lists only the last commits (`commits_complete` false beyond them): the rule pass
 /// then asks GitHub for the ancestry ([`SiblingSet::rebased`]).
 pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
+    if upper.change.head_sha.is_empty()
+        || lower.change.head_sha.is_empty()
+        || upper
+            .change
+            .head_sha
+            .eq_ignore_ascii_case(&lower.change.head_sha)
+    {
+        return false;
+    }
     let has = |sha: &str| {
         !sha.is_empty()
             && upper
@@ -1047,6 +1056,8 @@ fn decide_set(
                 ActionKind::RetargetStackOrder {
                     lower,
                     base: lower_branch.to_string(),
+                    order_task: ask.task,
+                    fallback,
                 },
             )
         } else {
@@ -1164,6 +1175,27 @@ mod tests {
         assert_eq!(
             bottom_in_place_with_ancestry(&s.members, &s.ancestry),
             Some(8)
+        );
+    }
+
+    #[test]
+    fn ancestry_selected_lower_overrides_the_newest_answer() {
+        let s = set(&[6, 7], Coordinator::Human, None);
+        let thread = vec![
+            ThreadPost {
+                engine: false,
+                body: "#6 at the bottom".into(),
+                at: NOW - time::Duration::minutes(2),
+            },
+            ThreadPost {
+                engine: false,
+                body: "#7 at the bottom".into(),
+                at: NOW - time::Duration::minutes(1),
+            },
+        ];
+        assert_eq!(
+            effective_lower_with_ancestry(&thread, &s.members, &[(6, 7)]),
+            Some(6)
         );
     }
 
@@ -1411,7 +1443,9 @@ mod tests {
             a.kind,
             ActionKind::RetargetStackOrder {
                 lower: 8,
-                base: "feat/8".into()
+                base: "feat/8".into(),
+                order_task: ORDER,
+                fallback: None,
             }
         );
         assert!(a.kind.forge_write());
@@ -1844,7 +1878,9 @@ mod tests {
             acted(decide_with(&member(&c, 9), &c, true)).kind,
             ActionKind::RetargetStackOrder {
                 lower: 8,
-                base: "feat/8".into()
+                base: "feat/8".into(),
+                order_task: ORDER,
+                fallback: None,
             }
         );
     }

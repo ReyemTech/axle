@@ -1231,7 +1231,9 @@ impl RulePass {
                 }
             };
             let ancestry = self.ancestry_pairs(&members).await?;
-            let rebased = self.rebased(&key, snap, &members, ask.as_ref()).await?;
+            let rebased = self
+                .rebased(&key, snap, &members, ask.as_ref(), &ancestry)
+                .await?;
             out.sets.push(SiblingSet {
                 parent,
                 parent_task: parent_task.map(|t| t.id.as_uuid()),
@@ -1433,6 +1435,7 @@ impl RulePass {
         snap: &PrSnapshot,
         members: &[SetMember],
         ask: Option<&OrderAsk>,
+        ancestry_pairs: &[(i64, i64)],
     ) -> StoreResult<bool> {
         let Some(ask) = ask.filter(|a| {
             a.status.is_some_and(|s| {
@@ -1444,7 +1447,9 @@ impl RulePass {
         }) else {
             return Ok(false);
         };
-        let Some(lower) = stack_order::effective_lower(&ask.thread, members) else {
+        let Some(lower) =
+            stack_order::effective_lower_with_ancestry(&ask.thread, members, ancestry_pairs)
+        else {
             return Ok(false);
         };
         let Some(low) = members
@@ -1521,6 +1526,10 @@ impl RulePass {
                 };
                 if upper.number == lower.number
                     || lower_snap.change.head_sha.is_empty()
+                    || upper_snap
+                        .change
+                        .head_sha
+                        .eq_ignore_ascii_case(&lower_snap.change.head_sha)
                     || stack_order::pushed(upper_snap, lower_snap)
                 {
                     continue;

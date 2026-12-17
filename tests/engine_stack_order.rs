@@ -22,7 +22,7 @@ use axle::delivery::github::credentials::{
 };
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, Task,
-    TaskId, TaskStatus,
+    TaskId, TaskStatus, WakeTrigger,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -167,6 +167,30 @@ impl Fx {
         self.delivery
             .link_pr(
                 Caller::Human,
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+        t.id
+    }
+
+    async fn unowned_task_pr_created_by_agent(&self, n: i64, creator: &Resolved) -> TaskId {
+        let t = self
+            .tasks
+            .create(
+                Caller::Agent(&creator.agent),
+                NewTask {
+                    project_id: self.project.id,
+                    title: format!("t{n}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.delivery
+            .link_pr(
+                Caller::Agent(&creator.agent),
                 t.id,
                 &format!("https://github.com/acme/web/pull/{n}"),
             )
@@ -463,11 +487,28 @@ store_matrix!(
 // rebase commands. The full flow then: decision, push, retarget on the stub, stacked,
 // ordering task done. The human answers here; the agent variant is below.
 async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool) {
-    let f = fx(store).await;
+    let mut f = fx(store).await;
     let other = session(&f.store, &f.clock, "linux").await;
     let tp = f.task_pr(5, Some(&f.owner)).await;
     let t6 = f.task_pr(6, Some(&f.owner)).await;
-    let t7 = f.task_pr(7, Some(&other)).await;
+    let t7 = if retarget_refused {
+        let cfg = axle::config::ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let wake = Arc::new(axle::service::wake::WakeService::new(
+            f.store.clone(),
+            f.clock.clone(),
+            &cfg,
+        ));
+        f.delivery =
+            Arc::new(DeliveryService::new(f.store.clone(), f.clock.clone()).with_wake(wake));
+        f.unowned_task_pr_created_by_agent(7, &other).await
+    } else {
+        f.task_pr(7, Some(&other)).await
+    };
     f.set(tp, t6, t7).await;
     f.stub.on(
         "PATCH",
@@ -508,6 +549,14 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         "the lower PR stays"
     );
     assert!(f.patches().is_empty(), "no retarget before the push shows");
+    let coordinator_wakes_before = f
+        .store
+        .project_wake_attempts(f.project.id, &[WakeTrigger::Restack], 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.session_id == Some(f.owner.session.id))
+        .count();
 
     // The push: #7's commits now hold #6's head.
     let pushed = json!({"change": {"head_sha": "head7b", "commits": [
@@ -524,15 +573,26 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         patches[0].1
     );
     if retarget_refused {
-        // GitHub refused the retarget (a registered stack): the owner gets the relink commands.
-        let relink = f.notes(t7, "Relink stack for PR #7").await;
+        // GitHub refused retargeting: the coordinator gets relink commands and a wake.
+        let relink = f.notes(t7, "Relink stack for PR #7 (order ").await;
         assert_eq!(relink.len(), 1, "{relink:?}");
-        assert!(relink[0].contains("gh stack unstack"), "{relink:?}");
-        assert!(relink[0].contains("gh stack link"), "{relink:?}");
+        assert!(relink[0].contains("gh stack unstack 7"), "{relink:?}");
+        assert!(relink[0].contains("gh stack link 6..7"), "{relink:?}");
+        let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 7").await;
+        assert_eq!(addressed.len(), 1, "{addressed:?}");
+        assert_eq!(addressed[0].to, Address::Agent(f.owner.agent.id));
+        let wakes = f
+            .store
+            .project_wake_attempts(f.project.id, &[WakeTrigger::Restack], 20)
+            .await
+            .unwrap();
         assert!(
-            f.notes(t7, "Stacked PR #7 retargeted onto PR #6")
-                .await
-                .is_empty()
+            wakes
+                .iter()
+                .filter(|w| w.session_id == Some(f.owner.session.id))
+                .count()
+                > coordinator_wakes_before,
+            "agent coordinator was not woken: {wakes:?}"
         );
         return;
     }

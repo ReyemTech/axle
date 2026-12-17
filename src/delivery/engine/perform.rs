@@ -601,12 +601,25 @@ impl ServicePerformer {
                 };
                 d.engine_stack_order_wake(task, pr, r, since).await?
             }
-            ActionKind::RetargetStackOrder { lower, base } => {
+            ActionKind::RetargetStackOrder {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_stack_order_retarget(Some(client), task, pr, *lower, base, None)
-                    .await?
+                d.engine_stack_order_retarget(
+                    Some(client),
+                    task,
+                    pr,
+                    *lower,
+                    base,
+                    *order_task,
+                    fallback.map(|to| (*order_task, to)),
+                )
+                .await?
             }
             ActionKind::NoteStackOrderRetarget {
                 lower,
@@ -615,7 +628,7 @@ impl ServicePerformer {
                 fallback,
             } => {
                 let to = fallback.map(|c| (*order_task, c));
-                d.engine_stack_order_retarget(None, task, pr, *lower, base, to)
+                d.engine_stack_order_retarget(None, task, pr, *lower, base, *order_task, to)
                     .await?
             }
             ActionKind::NoteStackOrderLocked {
