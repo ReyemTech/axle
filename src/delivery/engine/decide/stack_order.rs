@@ -1826,6 +1826,18 @@ mod tests {
     }
 
     #[test]
+    fn siblings_at_the_same_head_contain_neither_way() {
+        let mut lower = pr(6, "feat/6", "feat/b", None);
+        let mut upper = pr(7, "feat/7", "feat/b", None);
+        for p in [&mut lower, &mut upper] {
+            p.change.head_sha = "same".into();
+            p.change.commits = vec![commit("c0"), commit("same")];
+        }
+        assert!(!pushed(&upper, &lower));
+        assert!(!pushed(&lower, &upper));
+    }
+
+    #[test]
     fn a_set_formed_again_asks_under_a_new_key() {
         let first = with(set(&[6, 7], Coordinator::Human, None));
         let mut again = set(&[6, 7], Coordinator::Human, None);

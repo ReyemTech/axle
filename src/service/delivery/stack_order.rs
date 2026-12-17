@@ -57,6 +57,16 @@ pub struct OrderRebase<'a> {
     pub fallback: Option<Coordinator>,
 }
 
+/// The retarget of an upper PR onto PR `lower`'s branch `base`, the order chose.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderRetarget<'a> {
+    pub lower: i64,
+    pub base: &'a str,
+    pub order_task: Uuid,
+    /// The coordinator carrying the order out when the upper PR's task has no owner.
+    pub fallback: Option<Coordinator>,
+}
+
 /// A changed bottom refused while the earlier order is partly carried out.
 #[derive(Debug, Clone, Copy)]
 pub struct OrderLocked<'a> {
@@ -519,7 +529,7 @@ impl DeliveryService {
 
     /// Retargets `pr` onto `base`, the branch of PR `lower` it was rebased onto
     /// (`client`: the write credential; `None`: only the note with the `gh` command), then
-    /// notes it once. `fallback`: the ordering task and the coordinator carrying the order
+    /// notes it once. `r.fallback`: the coordinator carrying the order
     /// out when `task` has no owner; without a credential, it gets the command addressed to
     /// it in the ordering task's thread, once per ordering task, when the note does not
     /// reach it.
@@ -528,11 +538,14 @@ impl DeliveryService {
         client: Option<&GithubClient>,
         task: &Task,
         pr: &TaskPr,
-        lower: i64,
-        base: &str,
-        order_task: Uuid,
-        fallback: Option<Coordinator>,
+        r: OrderRetarget<'_>,
     ) -> Result<Effect, DeliveryError> {
+        let OrderRetarget {
+            lower,
+            base,
+            order_task,
+            fallback,
+        } = r;
         let number = pr.number.unwrap_or_default();
         if let Some(client) = client {
             let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
@@ -608,7 +621,7 @@ impl DeliveryService {
         // upper task's).
         let mut sent = false;
         if client.is_none()
-            && let Some((order_task, to)) = fallback
+            && let Some(to) = fallback
         {
             sent = self
                 .order_fallback(

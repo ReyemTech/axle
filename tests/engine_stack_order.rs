@@ -22,7 +22,7 @@ use axle::delivery::github::credentials::{
 };
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, Task,
-    TaskId, TaskStatus, WakeTrigger,
+    TaskId, TaskStatus, TurnState, WakeChannel, WakeTrigger,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -549,14 +549,29 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         "the lower PR stays"
     );
     assert!(f.patches().is_empty(), "no retarget before the push shows");
-    let coordinator_wakes_before = f
+    if retarget_refused {
+        // The coordinator's session is idle and wakeable, so its wake is recorded.
+        let now = f.clock.now();
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                now - time::Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        f.store
+            .touch_heartbeat(f.owner.session.id, now)
+            .await
+            .unwrap();
+    }
+    let coordinator_wake_before = f
         .store
-        .project_wake_attempts(f.project.id, &[WakeTrigger::Restack], 20)
+        .last_wake_sent(f.owner.session.id)
         .await
         .unwrap()
-        .into_iter()
-        .filter(|w| w.session_id == Some(f.owner.session.id))
-        .count();
+        .map(|w| w.id);
 
     // The push: #7's commits now hold #6's head.
     let pushed = json!({"change": {"head_sha": "head7b", "commits": [
@@ -581,19 +596,14 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 7").await;
         assert_eq!(addressed.len(), 1, "{addressed:?}");
         assert_eq!(addressed[0].to, Address::Agent(f.owner.agent.id));
-        let wakes = f
+        // An agent wake carries no task, so it is read by session.
+        let woken = f
             .store
-            .project_wake_attempts(f.project.id, &[WakeTrigger::Restack], 20)
+            .last_wake_sent(f.owner.session.id)
             .await
-            .unwrap();
-        assert!(
-            wakes
-                .iter()
-                .filter(|w| w.session_id == Some(f.owner.session.id))
-                .count()
-                > coordinator_wakes_before,
-            "agent coordinator was not woken: {wakes:?}"
-        );
+            .unwrap()
+            .filter(|w| w.trigger == WakeTrigger::Restack && Some(w.id) != coordinator_wake_before);
+        assert!(woken.is_some(), "agent coordinator was not woken");
         return;
     }
     assert_eq!(

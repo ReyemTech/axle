@@ -19,7 +19,9 @@ use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{
     Effect, Feedback, MainFixed, QueueRemovalNote, StackOp,
 };
-use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderLocked, OrderRebase};
+use crate::service::delivery::stack_order::{
+    OrderAsk, OrderClose, OrderLocked, OrderRebase, OrderRetarget,
+};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
 use crate::store::PrKey;
@@ -610,16 +612,14 @@ impl ServicePerformer {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_stack_order_retarget(
-                    Some(client),
-                    task,
-                    pr,
-                    *lower,
+                let r = OrderRetarget {
+                    lower: *lower,
                     base,
-                    *order_task,
-                    *fallback,
-                )
-                .await?
+                    order_task: *order_task,
+                    fallback: *fallback,
+                };
+                d.engine_stack_order_retarget(Some(client), task, pr, r)
+                    .await?
             }
             ActionKind::NoteStackOrderRetarget {
                 lower,
@@ -627,8 +627,13 @@ impl ServicePerformer {
                 order_task,
                 fallback,
             } => {
-                d.engine_stack_order_retarget(None, task, pr, *lower, base, *order_task, *fallback)
-                    .await?
+                let r = OrderRetarget {
+                    lower: *lower,
+                    base,
+                    order_task: *order_task,
+                    fallback: *fallback,
+                };
+                d.engine_stack_order_retarget(None, task, pr, r).await?
             }
             ActionKind::NoteStackOrderLocked {
                 order_task,
