@@ -398,17 +398,8 @@ pub fn bottom_in_place_with_ancestry(
     members: &[SetMember],
     ancestry: &[(i64, i64)],
 ) -> Option<i64> {
-    // `b` is directly or by ancestry below `m`; a stale head proves no ancestry.
-    let below = |b: &SetMember, m: &SetMember| {
-        let fresh = !b.stale && !m.stale;
-        m.number != b.number
-            && b.snapshot.as_ref().is_some_and(|bs| {
-                m.snapshot.as_ref().is_some_and(|s| {
-                    s.change.target_branch == bs.change.source_branch
-                        || (fresh && (pushed(s, bs) || ancestry.contains(&(b.number, m.number))))
-                })
-            })
-    };
+    // A stale snapshot proves no relation ([`stale_order`] defers while one may hide one).
+    let below = |b: &SetMember, m: &SetMember| !b.stale && !m.stale && related(b, m, ancestry);
     let lowers: Vec<&SetMember> = members
         .iter()
         .filter(|b| members.iter().any(|m| below(b, m)))
@@ -419,6 +410,30 @@ pub fn bottom_in_place_with_ancestry(
         .find(|b| !members.iter().any(|m| below(m, b)))
         .or(lowers.first())
         .map(|b| b.number)
+}
+
+/// Whether `b` is, by its stored snapshots, directly or by ancestry below `m`.
+fn related(b: &SetMember, m: &SetMember, ancestry: &[(i64, i64)]) -> bool {
+    m.number != b.number
+        && b.snapshot.as_ref().is_some_and(|bs| {
+            m.snapshot.as_ref().is_some_and(|s| {
+                s.change.target_branch == bs.change.source_branch
+                    || pushed(s, bs)
+                    || ancestry.contains(&(b.number, m.number))
+            })
+        })
+}
+
+/// Whether a stale snapshot shows two siblings related: the order in place is unknown
+/// until it is read again, so an answer is not acted on (it could reverse a carried-out
+/// order into a dependency loop).
+pub fn stale_order(members: &[SetMember], ancestry: &[(i64, i64)]) -> Option<i64> {
+    members.iter().find_map(|b| {
+        members
+            .iter()
+            .find(|m| (b.stale || m.stale) && related(b, m, ancestry))
+            .map(|m| if b.stale { b.number } else { m.number })
+    })
 }
 
 /// The bottom in effect: the answer in the thread, except while an earlier order with
@@ -938,6 +953,13 @@ fn decide_set(
             ask.task
         ));
     };
+    if let Some(n) = stale_order(&set.members, &set.ancestry) {
+        return skip(format!(
+            "PR #{n}'s snapshot is out of date: waiting for a fresh read before acting on the \
+             order (ordering task {})",
+            ask.task
+        ));
+    }
     // A newer answer naming another bottom while the earlier order is partly carried out:
     // refused (once, with how to undo the moves), and the earlier order goes on.
     let lower = match bottom_in_place_with_ancestry(&set.members, &set.ancestry) {
@@ -1192,6 +1214,19 @@ mod tests {
             bottom_in_place_with_ancestry(&s.members, &s.ancestry),
             Some(7)
         );
+    }
+
+    #[test]
+    fn a_stale_base_proves_no_bottom() {
+        let mut s = set(&[6, 7], Coordinator::Human, None);
+        // #7's stored snapshot still targets #6's branch, but it is out of date.
+        let upper = s.members.iter_mut().find(|m| m.number == 7).unwrap();
+        upper.snapshot.as_mut().unwrap().change.target_branch = "feat/6".into();
+        assert_eq!(bottom_in_place(&s.members), Some(6));
+        s.members.iter_mut().find(|m| m.number == 7).unwrap().stale = true;
+        assert_eq!(bottom_in_place(&s.members), None);
+        // ...and the order in place is unknown, so an answer waits for a fresh read.
+        assert_eq!(stale_order(&s.members, &[]), Some(7));
     }
 
     #[test]
@@ -2005,6 +2040,26 @@ mod tests {
         assert!(d.reason().starts_with("PR #8 is at the bottom"), "{d:?}");
         let d = decide_with(&member(&c, 9), &c, true);
         assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_changed_bottom_waits_while_the_moved_sibling_is_stale() {
+        let ask = asked(
+            Some(COORD),
+            &[(false, "#8 at the bottom"), (false, "#9 at the bottom")],
+        );
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        // #9 was retargeted onto #8, but its snapshot is out of date: the order in place
+        // is unknown, so the newer answer is neither carried out nor refused yet.
+        s.members[1].snapshot = Some(pr(9, "feat/9", "feat/8", None));
+        s.members[1].stale = true;
+        let c = with(s);
+        let d = decide_with(&member(&c, 8), &c, true);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
     }
 
     #[test]
