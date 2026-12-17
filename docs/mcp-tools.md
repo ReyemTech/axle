@@ -704,10 +704,16 @@ status is `planning` and the result adds `next_step`:
 {
   "status": "planning",
   "plan_state": "drafting",
-  "next_step": "This task needs a plan the human approves before any work. Write a spec or plan and submit it with task_propose_plan (for a parent spanning projects, list the subtasks per project), then wait for the approval message. Until then you cannot create subtasks, block, review or complete it.",
+  "next_step": "This task needs a plan the human approves before any work. Draft the spec or plan in a subagent on `fable` (work.planning_model), then submit it with task_propose_plan, passing `model` (for a parent spanning projects, list the subtasks per project), and wait for the approval message. Until then you cannot create subtasks, block, review or complete it.",
   "…": "…"
 }
 ```
+
+The model is the one [`work.planning_model`](configuration.md#settings-in-the-database)
+names for your harness in the task's project; where it names none (`best` on a harness Axle
+knows no best model for, or Codex before its app-server reported a list) the step says
+"your most capable model". For Codex it adds that turns Axle wakes the agent for on this
+task already run on the model.
 
 When `next` finds nothing: `{ "task": null, "note": "no open task you are eligible for in github.com/acme/web-app" }`.
 
@@ -956,6 +962,7 @@ the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-pl
 |---|---|---|
 | `id` | string, required | A task you hold in `planning`. |
 | `plan` | string, required | The plan as text, at most 64 KB. For a parent spanning projects, list the subtasks per project. |
+| `model` | string | The model the plan was written on, as `task_claim`'s `next_step` named it; at most 100 characters, one line. Shown with the plan as "Planned on &lt;model&gt;"; without it the human sees "Model not reported" (the plan is still accepted). |
 | `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
 
 ```json
@@ -986,7 +993,7 @@ Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) pl
 
 Errors: `a plan can only be proposed while the task is planning (it is <status>)`,
 `a plan needs some text`, `not the owner of this task`, `options: <why>` (an invalid
-`options` set).
+`options` set), `invalid model: at most 100 characters, one line`.
 
 ### `task_renew`
 

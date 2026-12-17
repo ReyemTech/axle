@@ -38,6 +38,7 @@ async fn sqlite_event_published_on_one_app_state_reaches_another_with_its_varian
             text: "cross-replica wake".into(),
             steer_ok: false,
             id: Some("wake-cross-replica-test".into()),
+            model: None,
         })
         .await
         .unwrap();
@@ -98,6 +99,7 @@ async fn postgres_event_published_on_one_app_state_reaches_another_with_its_vari
             text: "cross-replica wake".into(),
             steer_ok: false,
             id: Some("wake-cross-replica-test".into()),
+            model: None,
         })
         .await
         .unwrap();

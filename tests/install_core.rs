@@ -483,6 +483,18 @@ fn axl_path_ignores_relative_path_entries_and_is_absolute() {
     assert!(got.is_absolute(), "{got:?}");
 }
 
+/// A plan is written in a subagent on the model `next_step` names, reported to Axle.
+#[test]
+fn instructions_write_plans_on_the_planning_model() {
+    assert!(
+        INSTRUCTIONS.contains(
+            "Write a task's plan in a subagent on the model `next_step` names; pass it as \
+             `model` to task_propose_plan."
+        ),
+        "{INSTRUCTIONS}"
+    );
+}
+
 /// After a claim, the work goes to a subagent in its own worktree, worded for each harness.
 #[test]
 fn instructions_send_claimed_work_to_a_subagent_worktree() {

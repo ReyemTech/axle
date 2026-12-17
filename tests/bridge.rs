@@ -1504,6 +1504,7 @@ store_matrix!(
             text: text.into(),
             steer_ok: true,
             id: None,
+            model: None,
         };
         state
             .bus
@@ -1564,6 +1565,7 @@ store_matrix!(
             text: text.into(),
             steer_ok: false,
             id: Some(id.into()),
+            model: None,
         };
         let stopped = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1731,6 +1733,7 @@ store_matrix!(
                 steer_ok: false,
                 // A server-made id, whose UUIDv7 time (after the mail) the reconcile asks from.
                 id: Some(format!("wake-{}", uuid::Uuid::now_v7())),
+                model: None,
             })
             .await
             .unwrap();
@@ -2027,6 +2030,7 @@ store_matrix!(
                 text: "mail wake".into(),
                 steer_ok: false,
                 id: Some("wake-mail".into()),
+                model: None,
             })
             .await
             .unwrap();
@@ -3020,6 +3024,7 @@ store_matrix!(
                 text: "mail wake".into(),
                 steer_ok: false,
                 id: Some("wake-mail".into()),
+                model: None,
             },
         ] {
             state.bus.publish(event).await.unwrap();
@@ -3073,6 +3078,7 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
                 text: format!("w{i}"),
                 steer_ok: false,
                 id: Some(format!("wake-{i}")),
+                model: None,
             })
             .await
             .unwrap();
@@ -3121,6 +3127,7 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
             text: "live".into(),
             steer_ok: false,
             id: Some("wake-live".into()),
+            model: None,
         })
         .await
         .unwrap();
@@ -3218,6 +3225,7 @@ store_matrix!(
                 text: "early in the gap".into(),
                 steer_ok: false,
                 id: Some("wake-gap".into()),
+                model: None,
             })
             .await
             .unwrap();
@@ -3293,6 +3301,7 @@ store_matrix!(
                     text: "written late".into(),
                     steer_ok: false,
                     id: Some("wake-late".into()),
+                    model: None,
                 })
                 .await
                 .unwrap();
@@ -4006,6 +4015,7 @@ store_matrix!(
             text: text.into(),
             steer_ok,
             id: None,
+            model: None,
         };
         // Peer mail waits on the busy turn; then human mail arrives.
         state

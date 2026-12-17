@@ -87,6 +87,11 @@ pub enum Event {
         /// wake. Absent from older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// For a wake about a task in `planning`: the model to write the plan on
+        /// (`work.planning_model`); a Codex bridge passes it on `turn/start`. Absent
+        /// otherwise, and from older servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// An autonomy prompt uses a distinct SSE name so older bridges cannot mistake it for
     /// an ordinary wake and bypass live reservation validation.
@@ -99,6 +104,8 @@ pub enum Event {
         steer_ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// A previously requested wake must not be delivered (for example, autonomy was
     /// disabled while its wake was queued in a bridge delivery lane).
@@ -206,6 +213,7 @@ impl Event {
                     text,
                     steer_ok,
                     id,
+                    model,
                 } => Event::AutonomyWakeRequested {
                     session,
                     task,
@@ -213,6 +221,7 @@ impl Event {
                     text,
                     steer_ok,
                     id,
+                    model,
                 },
                 event => event,
             }
@@ -841,6 +850,7 @@ mod tests {
                 text: "wake".into(),
                 steer_ok: true,
                 id: Some("wake-1".into()),
+                model: None,
             },
             Event::AutonomyWakeRequested {
                 session,
@@ -849,6 +859,7 @@ mod tests {
                 text: "autonomy".into(),
                 steer_ok: false,
                 id: Some("wake-2".into()),
+                model: None,
             },
             Event::WakeCancelled {
                 session,
@@ -924,6 +935,7 @@ mod tests {
                 text: "[axl from human] hello".into(),
                 steer_ok: true,
                 id: Some("wake-1".into()),
+                model: None,
             },
             Event::WakeRequested {
                 session: SessionId::new(),
@@ -932,6 +944,7 @@ mod tests {
                 text: String::new(),
                 steer_ok: false,
                 id: None,
+                model: None,
             },
             Event::WakeResult {
                 session: SessionId::new(),
@@ -962,6 +975,7 @@ mod tests {
             text: "autonomy".into(),
             steer_ok: false,
             id: Some("wake-2".into()),
+            model: None,
         };
         assert_eq!(autonomy.name(), "AutonomyWakeRequested");
         assert_eq!(serde_json::to_value(autonomy).unwrap()["text"], "autonomy");
@@ -1014,6 +1028,7 @@ mod tests {
             text: "x".into(),
             steer_ok: false,
             id: None,
+            model: None,
         };
         assert_eq!(wake.name(), "WakeRequested");
         assert_eq!(wake.project_id(), None);
@@ -1024,6 +1039,7 @@ mod tests {
             text: "autonomy".into(),
             steer_ok: false,
             id: Some("wake-3".into()),
+            model: None,
         };
         assert_eq!(autonomy.name(), "AutonomyWakeRequested");
         assert_eq!(autonomy.project_id(), None);

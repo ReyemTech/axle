@@ -765,7 +765,9 @@ card has gone, changed or ended is dropped the next time Needs you is read.
 A card is one of:
 
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
-  **Request changes** inline and a link to the full plan. When the plan offers paths (the
+  **Request changes** inline and a link to the full plan, and under the plan "Planned on
+  &lt;model&gt;" (the model the agent reported, see `work.planning_model`) or "Model not
+  reported", a flag only. When the plan offers paths (the
   agent's `options`, or lettered options in the plan such as `A)`, `Option A:` or a
   `| **A** | … |` table row, 2 to 4 of them; see
   [`task_propose_plan`](mcp-tools.md#task_propose_plan)), each path is a primary
@@ -964,7 +966,8 @@ conversation.
   **Blocked on you** and has a reply box for the thread. A task waiting on another task is
   unblocked when that task is done; one waiting on a cancelled task says so, since it will
   never be unblocked that way.
-- **Plan awaiting your approval** (when there is one): the latest plan as written, its
+- **Plan awaiting your approval** (when there is one): the latest plan as written, "Planned
+  on &lt;model&gt;" or "Model not reported" under its heading line, its
   path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
   and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
   with a required note. Earlier plans stay in the thread.
@@ -1659,6 +1662,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too), except the steps the holder of a task whose plan you approved creates under it: they are covered by that approval. An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |
+| `work.planning_model` | `harness = model` lines; default none (best everywhere) | The model a plan-gated task's plan is written on, per harness, in a subagent: `best` or no line uses the best model the machine reports (claude-code: the highest of `mythos`, `fable`, `opus`, `sonnet`, `haiku`, else `fable`; codex: the app-server's default; otherwise the agent's most capable model). An unknown harness is refused by its line. Under the editor, the models each machine reported, one line per host and harness, the default marked "(default)" and a Claude alias with the model it maps to. See [configuration](configuration.md#settings-in-the-database). |
 | `work.stall_minutes` | 5 to 240, default 30 | Minutes without activity before a subagent or a claimed task shows in Needs you as **Stalled**. |
 | `work.share_followups` | on, off | A fix a task's PR needs (review, CI, conflict, restack) becomes a subtask any eligible agent may claim, once the PR holds all of the task's work and its owner has been away for the grace below. See [follow-ups](delivery.md#follow-ups-any-agent-can-claim). |
 | `work.followup_owner_grace` | 1 to 240, default 5 | Minutes a task's owner may be busy, quiet or offline before such a fix becomes a follow-up subtask. |
@@ -1683,7 +1687,7 @@ The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `delivery.retarget_stacked`, `delivery.register_stacks`, `delivery.write_credential`,
 `delivery.engine_rules`, the `delivery.auto_merge*` keys,
 `work.auto_start_peer_requests`,
-`work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`,
+`work.quiet_hours`, `work.require_plan_default`, `work.planning_model`, `work.wake_on_new_task`, `work.stall_minutes`,
 `work.share_followups`, `work.followup_owner_grace`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,
 `needs_you.conflict_after_hours` and

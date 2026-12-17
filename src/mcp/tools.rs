@@ -492,6 +492,9 @@ pub struct TaskProposePlanParams {
     /// <label>" button; the approval note names the chosen label. Without it, lettered
     /// options in the plan text (`A) …`, `Option A: …`, `| **A** | … |`) are used.
     pub options: Option<Vec<String>>,
+    /// The model the plan was written on (the one `task_claim`'s `next_step` named, from
+    /// `work.planning_model`), shown to the human with the plan. Optional.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1707,7 +1710,13 @@ impl AxleMcp {
                 let id: TaskId = parse_id("task", id)?;
                 match self.state.tasks.claim(me, id).await? {
                     ClaimOutcome::Claimed(task) => {
-                        let v = with_claim_step(self.summary(&mut labels, &task).await?, &task)?;
+                        let model = self.planning_model(me, &task).await?;
+                        let v = with_claim_step(
+                            self.summary(&mut labels, &task).await?,
+                            &task,
+                            model,
+                            &me.agent.harness,
+                        )?;
                         self.with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await
                     }
@@ -1743,7 +1752,13 @@ impl AxleMcp {
                 };
                 match self.state.tasks.claim_next(me, home.id).await? {
                     Some(task) => {
-                        let v = with_claim_step(self.summary(&mut labels, &task).await?, &task)?;
+                        let model = self.planning_model(me, &task).await?;
+                        let v = with_claim_step(
+                            self.summary(&mut labels, &task).await?,
+                            &task,
+                            model,
+                            &me.agent.harness,
+                        )?;
                         self.with_paths(&mut labels, me, v, &task, paths.as_deref())
                             .await
                     }
@@ -2142,12 +2157,31 @@ impl AxleMcp {
         Ok(v)
     }
 
+    /// The model `work.planning_model` names for `me`'s harness in `task`'s project, read only
+    /// for a task entering `planning`.
+    async fn planning_model(
+        &self,
+        me: &Resolved,
+        task: &crate::domain::Task,
+    ) -> Result<Option<String>, ToolError> {
+        if task.status != TaskStatus::Planning {
+            return Ok(None);
+        }
+        // The claim has committed: a failed lookup only loses the model from the step.
+        Ok(
+            settings::planning_model(&*self.state.store, task.project_id, &me.agent)
+                .await
+                .ok()
+                .flatten(),
+        )
+    }
+
     async fn task_propose_plan_impl(&self, me: &Resolved, p: TaskProposePlanParams) -> ToolResult {
         let id: TaskId = parse_id("task", &p.id)?;
         let (task, plan) = self
             .state
             .tasks
-            .propose_plan(me, id, p.plan, p.options)
+            .propose_plan_on(me, id, p.plan, p.options, p.model)
             .await?;
         let mut v = self.summary(&mut self.labels(), &task).await?;
         v["plan_message"] = json!(plan.id);
@@ -2298,20 +2332,41 @@ impl AxleMcp {
 
 /// A claimed task's summary with the branch hint (its short id) and, in `planning`, the plan
 /// step.
-fn with_claim_step(mut v: Value, task: &crate::domain::Task) -> ToolResult {
+/// `model` is the one `work.planning_model` names for the claimer's harness (`None`: its most
+/// capable one).
+fn with_claim_step(
+    mut v: Value,
+    task: &crate::domain::Task,
+    model: Option<String>,
+    harness: &str,
+) -> ToolResult {
     v["branch_hint"] = json!(short_id(task.id));
-    with_plan_step(v, task)
+    with_plan_step(v, task, model, harness)
 }
 
-/// A claimed `planning` task tells the agent what the plan gate expects of it.
-fn with_plan_step(mut v: Value, task: &crate::domain::Task) -> ToolResult {
+/// A claimed `planning` task tells the agent what the plan gate expects of it, and the model
+/// to write the plan on.
+fn with_plan_step(
+    mut v: Value,
+    task: &crate::domain::Task,
+    model: Option<String>,
+    harness: &str,
+) -> ToolResult {
     if task.status == TaskStatus::Planning {
-        v["next_step"] = json!(
-            "This task needs a plan the human approves before any work. Write a spec or plan \
-             and submit it with task_propose_plan (for a parent spanning projects, list the \
-             subtasks per project), then wait for the approval message. Until then you cannot \
-             create subtasks, block, review or complete it."
-        );
+        // Codex: the turns Axle wakes it for on a planning task already run on the model.
+        let woken = if harness == "codex" && model.is_some() {
+            " Turns Axle wakes you for on this task already run on it."
+        } else {
+            ""
+        };
+        let on = model.map_or("your most capable model".to_string(), |m| format!("`{m}`"));
+        v["next_step"] = json!(format!(
+            "This task needs a plan the human approves before any work. Draft the spec or plan \
+             in a subagent on {on} (work.planning_model), then submit it with \
+             task_propose_plan, passing `model` (for a parent spanning projects, list the \
+             subtasks per project), and wait for the approval message. Until then you cannot \
+             create subtasks, block, review or complete it.{woken}"
+        ));
     }
     Ok(v)
 }

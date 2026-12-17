@@ -46,6 +46,28 @@ pub async fn effective(
     Ok(Effective::resolve(&user, project.as_deref()))
 }
 
+/// The model `agent` should write a plan on in `project`: `work.planning_model`'s, or for
+/// "best" the best its host and harness reported (`Effective::planning_model`). `None`: the
+/// agent's most capable model.
+pub async fn planning_model(
+    store: &dyn Store,
+    project: ProjectId,
+    agent: &crate::domain::Agent,
+) -> Result<Option<String>, StoreError> {
+    let e = effective(store, Some(project)).await?;
+    if let Some(m) = e.planning_model_set(&agent.harness) {
+        return Ok(Some(m));
+    }
+    let reported = store
+        .reported_models()
+        .await?
+        .into_iter()
+        .find(|h| h.host == agent.host && h.harness == agent.harness)
+        .map(|h| h.models)
+        .unwrap_or_default();
+    Ok(e.planning_model(&agent.harness, &reported))
+}
+
 /// The owner's settings with every failure read as "use the defaults": pages that only
 /// style themselves by a setting must never fail because of it.
 pub async fn effective_or_defaults(store: &dyn Store, project: Option<ProjectId>) -> Effective {

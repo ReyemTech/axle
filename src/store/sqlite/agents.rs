@@ -3,7 +3,10 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{CapabilityProfile, SessionPrune, StoreError, StoreResult};
+use crate::store::{
+    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, StoreError, StoreResult,
+};
+use sqlx::Row;
 
 use super::SqliteStore;
 use super::common::{agent_from, live_project, session_from, ts};
@@ -137,6 +140,61 @@ impl SqliteStore {
                 == 1;
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let json = serde_json::to_string(models)
+            .map_err(|e| StoreError::Corrupt(format!("models: {e}")))?;
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE agents SET models = ?3, models_at = ?4 WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(agent.to_string())
+        .bind(json)
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn reported_models(&self) -> StoreResult<Vec<HarnessModels>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT host, harness, models, models_at FROM agents
+             WHERE scope_id = ?1 AND models IS NOT NULL
+             ORDER BY host, harness, models_at DESC",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let mut out: Vec<HarnessModels> = Vec::new();
+        for row in rows {
+            let host: String = row.try_get("host")?;
+            let harness: String = row.try_get("harness")?;
+            // The newest report of each host and harness comes first.
+            if out
+                .last()
+                .is_some_and(|l| l.host == host && l.harness == harness)
+            {
+                continue;
+            }
+            let models: &str = row.try_get("models")?;
+            out.push(HarnessModels {
+                host,
+                harness,
+                models: serde_json::from_str(models).unwrap_or_default(),
+                reported_at: ts::dec(row.try_get("models_at")?)?,
+            });
+        }
+        Ok(out)
     }
 
     pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {

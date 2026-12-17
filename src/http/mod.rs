@@ -540,24 +540,30 @@ impl AppState {
                         // The term signal stops both tickers and the engine's detached prune loop
                         // when PostgreSQL drops this replica's advisory-lock session.
                         let term = state.leader.current().unwrap_or_default();
+                        // Each loop is boxed: inline, the join holds all their futures at
+                        // once and polling it overflowed a debug build's 2 MiB test stack.
                         tokio::join!(
-                            state.wake.clone().run_ticker(term.clone()),
-                            state.wake.clone().run_pruner(term.clone()),
-                            state.handoff.clone().run_ticker(term.clone()),
-                            state.autonomy.clone().run_ticker(term.clone()),
-                            state
-                                .autonomy
-                                .clone()
-                                .run_publisher(state.bus.clone(), term.clone()),
-                            state
-                                .delivery
-                                .clone()
-                                .run_pending_merge_checks(state.merger.clone(), term.clone()),
-                            crate::service::stats::run_reconciler(
+                            Box::pin(state.wake.clone().run_ticker(term.clone())),
+                            Box::pin(state.wake.clone().run_pruner(term.clone())),
+                            Box::pin(state.handoff.clone().run_ticker(term.clone())),
+                            Box::pin(state.autonomy.clone().run_ticker(term.clone())),
+                            Box::pin(
+                                state
+                                    .autonomy
+                                    .clone()
+                                    .run_publisher(state.bus.clone(), term.clone())
+                            ),
+                            Box::pin(
+                                state
+                                    .delivery
+                                    .clone()
+                                    .run_pending_merge_checks(state.merger.clone(), term.clone())
+                            ),
+                            Box::pin(crate::service::stats::run_reconciler(
                                 state.store.clone(),
                                 state.clock.clone(),
                                 term.clone(),
-                            ),
+                            )),
                             {
                                 // The hourly installation and repository refresh (startup
                                 // runs the first one on every replica).
@@ -572,17 +578,17 @@ impl AppState {
                                 });
                                 let term = term.clone();
                                 let bus = state.bus.clone();
-                                async move {
+                                Box::pin(async move {
                                     if let Some(service) = refresh {
                                         service.run_refresh(term, bus).await;
                                     }
-                                }
+                                })
                             },
-                            async move {
+                            Box::pin(async move {
                                 if run_engine && let Some(engine) = Engine::from_state(&state) {
                                     Arc::new(engine).run(term).await;
                                 }
-                            },
+                            }),
                         );
                     }
                 })

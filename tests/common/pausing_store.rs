@@ -580,6 +580,21 @@ impl Store for PausingStore {
         self.inner.list_agents(limit).await
     }
 
+    async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("put_agent_models").await;
+        self.inner.put_agent_models(agent, models, now).await
+    }
+
+    async fn reported_models(&self) -> StoreResult<Vec<HarnessModels>> {
+        self.before("reported_models").await;
+        self.inner.reported_models().await
+    }
+
     async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
         self.before("agent_options").await;
         self.inner.agent_options(search).await

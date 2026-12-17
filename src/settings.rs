@@ -127,6 +127,8 @@ pub enum Kind {
     RiskPresets,
     /// `{"mode": "shadow" | "live", "names": {label: name}}` for Axle PR labels.
     LabelPolicy,
+    /// `{"<harness>": "<model>" | "best"}`: the model each harness plans on.
+    PlanningModels,
 }
 
 /// One registered key.
@@ -183,6 +185,7 @@ impl KeySpec {
             Kind::RiskTiers => risk_tiers(v),
             Kind::RiskPresets => risk_presets(v),
             Kind::LabelPolicy => label_policy(v),
+            Kind::PlanningModels => planning_models(v),
         }
     }
 }
@@ -280,7 +283,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 51] = [
+pub static KEYS: [KeySpec; 52] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -633,6 +636,20 @@ pub static KEYS: [KeySpec; 51] = [
         per_project: true,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "work.planning_model",
+        label: "Planning model",
+        help: "The model a plan you approve is written on, per harness: the agent drafts it in \
+               a subagent on this model, whatever model it runs itself. A harness not listed, \
+               or best, uses the best model its machine reports (claude-code: the highest of \
+               mythos, fable, opus, sonnet and haiku, else fable; codex: the app-server's \
+               default; others: the agent's most capable model). On this page, one harness = \
+               model per line.",
+        kind: Kind::PlanningModels,
+        per_project: true,
+        enforced: true,
+        default: || json!({}),
     },
     KeySpec {
         key: "work.stall_minutes",
@@ -1300,6 +1317,100 @@ pub fn risk_presets_from_fields(groups: &[PresetFields<'_>]) -> Result<Value, St
     Ok(Value::Object(out))
 }
 
+/// The longest model name `work.planning_model` takes.
+const MAX_MODEL_NAME: usize = 100;
+
+/// Claude Code's model lines, most capable first. Neither Claude Code nor Codex says which
+/// model is the most capable, and Claude Code's `default` is the everyday model (Opus), not
+/// the top one, so the order is fixed here.
+const CLAUDE_LINES: &[&str] = &["mythos", "fable", "opus", "sonnet", "haiku"];
+
+/// The model `best` plans on for `harness`, given the models its machine reported
+/// (`reported`, possibly none). Claude Code: the reported alias of the highest line in
+/// `CLAUDE_LINES`, else `fable` (the Agent tool maps an alias to the newest model of its
+/// line). Codex: the model its app-server marks default. Others, or nothing reported for
+/// Codex: `None`, the agent's most capable model.
+pub fn best_planning_model(
+    harness: &str,
+    reported: &[crate::store::ReportedModel],
+) -> Option<String> {
+    match harness {
+        "claude-code" => Some(
+            CLAUDE_LINES
+                .iter()
+                .find(|line| reported.iter().any(|m| m.id == **line))
+                .unwrap_or(&"fable")
+                .to_string(),
+        ),
+        "codex" => reported.iter().find(|m| m.is_default).map(|m| m.id.clone()),
+        _ => None,
+    }
+}
+
+fn known_harness(name: &str) -> bool {
+    crate::install::Harness::ALL
+        .iter()
+        .any(|h| h.name() == name)
+}
+
+/// `work.planning_model`: known harness names to a model name (or `best`).
+fn planning_models(v: &Value) -> Result<Value, String> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| "must be an object of harness names to models".to_string())?;
+    let mut out = Map::new();
+    for (harness, model) in o {
+        if !known_harness(harness) {
+            return Err(format!("unknown harness {harness:?}"));
+        }
+        let model = model.as_str().map(str::trim).unwrap_or_default();
+        if model.is_empty()
+            || model.chars().count() > MAX_MODEL_NAME
+            || model
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '`')
+        {
+            return Err(format!(
+                "{harness}: the model must be one word of at most {MAX_MODEL_NAME} characters"
+            ));
+        }
+        out.insert(harness.clone(), json!(model));
+    }
+    Ok(Value::Object(out))
+}
+
+/// `work.planning_model` from the Settings editor: one `harness = model` per line. An unknown
+/// harness, a line without `=`, an empty model or a harness given twice is an error naming
+/// the line, counted from 1 with blank lines included.
+pub fn planning_models_from_lines(text: &str) -> Result<Value, String> {
+    let mut out = Map::new();
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = at + 1;
+        let Some((harness, model)) = line.split_once('=').map(|(k, m)| (k.trim(), m.trim())) else {
+            return Err(format!("Planning models line {at}: write harness = model"));
+        };
+        if !known_harness(harness) {
+            return Err(format!(
+                "Planning models line {at}: unknown harness {harness:?}"
+            ));
+        }
+        if model.is_empty() {
+            return Err(format!("Planning models line {at}: {harness} has no model"));
+        }
+        if out.contains_key(harness) {
+            return Err(format!(
+                "Planning models line {at}: {harness} is given twice"
+            ));
+        }
+        out.insert(harness.to_string(), json!(model));
+    }
+    planning_models(&Value::Object(out))
+}
+
 /// `delivery.pr_labels` from the Settings editor: the mode, and one `key = Name` per line.
 /// A key not listed keeps its default name. An unknown key, a line without `=`, an empty
 /// name or a key given twice is an error naming the line, counted from 1 with blank lines
@@ -1777,6 +1888,25 @@ impl Effective {
             .filter(|n| *n > 0)
     }
 
+    /// The model `work.planning_model` sets for `harness`; `None` for `best` or none set.
+    pub fn planning_model_set(&self, harness: &str) -> Option<String> {
+        self.value("work.planning_model")[harness]
+            .as_str()
+            .filter(|m| *m != "best")
+            .map(str::to_string)
+    }
+
+    /// `work.planning_model` for `harness`: its model, or for `best` (or none set) the best
+    /// of `reported` (`best_planning_model`); `None` means the agent's most capable model.
+    pub fn planning_model(
+        &self,
+        harness: &str,
+        reported: &[crate::store::ReportedModel],
+    ) -> Option<String> {
+        self.planning_model_set(harness)
+            .or_else(|| best_planning_model(harness, reported))
+    }
+
     /// `work.max_parallel_builds`: autonomy's busy-session limit per machine.
     pub fn max_parallel_builds(&self) -> u32 {
         self.value("work.max_parallel_builds")
@@ -2183,6 +2313,56 @@ mod tests {
         let v = risk_tiers_from_lines("rust, docs custom:x", "", "", "high").unwrap();
         assert_eq!(v["presets"], json!(["rust", "docs", "custom:x"]));
         assert!(risk_tiers_from_lines("Rust!", "", "", "high").is_err());
+    }
+
+    #[test]
+    fn planning_models_lines_and_resolver() {
+        let v = planning_models_from_lines("codex = gpt-x\r\n\n claude-code=best ").unwrap();
+        assert_eq!(v, json!({"codex": "gpt-x", "claude-code": "best"}));
+        assert_eq!(planning_models_from_lines("").unwrap(), json!({}));
+        for (text, want) in [
+            (
+                "codex = a\n\nemacs = b",
+                "line 3: unknown harness \"emacs\"",
+            ),
+            ("codex a", "line 1: write harness = model"),
+            ("codex = ", "line 1: codex has no model"),
+            ("codex = a\ncodex = b", "line 2: codex is given twice"),
+            ("codex = a b", "one word"),
+        ] {
+            let err = planning_models_from_lines(text).unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+        let spec = spec("work.planning_model").unwrap();
+        assert!(spec.validate(&json!({"vim": "x"})).is_err());
+        assert!(spec.validate(&json!("x")).is_err());
+        let d = Effective::defaults();
+        assert_eq!(
+            d.planning_model("claude-code", &[]).as_deref(),
+            Some("fable")
+        );
+        assert_eq!(d.planning_model("codex", &[]), None);
+        assert_eq!(d.planning_model("nonesuch", &[]), None);
+        let m = |id: &str, is_default| crate::store::ReportedModel {
+            id: id.into(),
+            display_name: String::new(),
+            resolved: None,
+            is_default,
+        };
+        // Claude Code: the highest line reported, whatever its `default` is.
+        let claude = [m("default", true), m("opus", false), m("sonnet", false)];
+        assert_eq!(
+            d.planning_model("claude-code", &claude).as_deref(),
+            Some("opus")
+        );
+        let claude = [m("sonnet", false), m("fable", false), m("mythos", false)];
+        assert_eq!(
+            d.planning_model("claude-code", &claude).as_deref(),
+            Some("mythos")
+        );
+        // Codex: the app-server's default.
+        let codex = [m("gpt-a", false), m("gpt-b", true)];
+        assert_eq!(d.planning_model("codex", &codex).as_deref(), Some("gpt-b"));
     }
 
     #[test]

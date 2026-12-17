@@ -68,6 +68,9 @@ pub struct Delivery {
     /// Passed to the harness as its client message id where it has one (Codex
     /// `clientUserMessageId`), so its items can be matched to this wake.
     pub id: String,
+    /// The model to run the turn on, for a wake about a task in `planning` (Codex
+    /// `turn/start`'s `model`); `None` keeps the session's own.
+    pub model: Option<String>,
 }
 
 impl Delivery {
@@ -93,6 +96,7 @@ impl Delivery {
             task,
             steer_ok,
             id: id.into(),
+            model: None,
         }
     }
 }
@@ -238,6 +242,11 @@ pub trait WakeAdapter: Send + Sync {
     async fn limits(&self) -> Option<crate::usage::limits::WireLimits> {
         None
     }
+    /// The models the harness can run, for `POST /v1/models`, at most once per connection.
+    /// The bridge asks after each heartbeat. The default has none.
+    async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
+        None
+    }
 }
 
 /// The adapter for a harness with no wake channel: never wakeable.
@@ -283,6 +292,9 @@ struct WakeData {
     /// never taken for a re-send.
     #[serde(default)]
     id: Option<String>,
+    /// The model for a planning wake's turn; absent otherwise and from older servers.
+    #[serde(default)]
+    model: Option<String>,
     /// Set only by the bridge, on the mail wake a reconcile queues ([`reconcile_wake`]): the
     /// server routed no wake for it, so its outcome is not reported.
     #[serde(default, rename = "axl_reconcile")]
@@ -1241,10 +1253,11 @@ async fn handle(
         bridge.problem("an autonomy wake had no id; ignoring it");
         return (false, false);
     }
-    let delivery = match wake.id.clone() {
+    let mut delivery = match wake.id.clone() {
         Some(id) => Delivery::with_id(id, wake.text, wake.task, wake.steer_ok),
         None => Delivery::new(wake.text, wake.task, wake.steer_ok),
     };
+    delivery.model = wake.model;
     let validity = DeliveryValidity {
         bridge,
         http,

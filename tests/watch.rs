@@ -162,6 +162,7 @@ impl Server {
                 text: text.into(),
                 steer_ok: false,
                 id: Some(id.into()),
+                model: None,
             })
             .await;
     }

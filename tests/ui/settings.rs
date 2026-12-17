@@ -55,7 +55,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
         titles,
         [
             "Interface 5",
-            "Work and wake-ups 9",
+            "Work and wake-ups 10",
             "Autonomy 6",
             "Review 9",
             "Delivery 13",
@@ -1642,6 +1642,92 @@ async fn pr_labels_edit_as_a_mode_and_name_lines() {
     assert_eq!(
         stored(&app, SettingScope::User, LABELS).await,
         Some(json!({"mode": "shadow", "names": {}}))
+    );
+}
+
+/// The planning model is a list editor of `harness = model` lines whose keys are the known
+/// harnesses; a save round-trips and an unknown harness is refused by its line.
+#[tokio::test]
+async fn planning_model_edits_as_harness_lines() {
+    const KEY: &str = "work.planning_model";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = row(KEY);
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let models = format!("{r} textarea.list-editor[name='{KEY}:models']");
+    let keys = page.attrs(&models, "data-list-keys");
+    assert!(keys[0].split(' ').any(|k| k == "claude-code"), "{keys:?}");
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-value")),
+        ["Best model for every harness"]
+    );
+    let field = format!("{KEY}:models");
+    let save = |text: &'static str| {
+        form(
+            &csrf,
+            &[("scope", "user"), ("key", KEY), (field.as_str(), text)],
+        )
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("claude-code = fable\r\n\r\ncodex = best\r\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, KEY).await,
+        Some(json!({"claude-code": "fable", "codex": "best"}))
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let text = raw_text(&page, &models);
+    assert!(text[0].contains("claude-code = fable"), "{text:?}");
+    let (_, headers, _) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("codex = x\n\nemacs = y"),
+    )
+    .await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(
+        trigger.contains("Planning models line 3: unknown harness"),
+        "{trigger}"
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, KEY).await.unwrap()["codex"],
+        json!("best")
+    );
+    // What the machines reported shows under the editor, the default marked in words.
+    assert!(select_texts(&page, &format!("{r} .setting-reported li")).is_empty());
+    let now = app.state.clock.now();
+    let agent = app
+        .state
+        .store
+        .upsert_agent(None, "studio", "codex", now)
+        .await
+        .unwrap();
+    let model = |id: &str, is_default| axle::store::ReportedModel {
+        id: id.into(),
+        display_name: String::new(),
+        resolved: None,
+        is_default,
+    };
+    app.state
+        .store
+        .put_agent_models(
+            agent.id,
+            &[model("gpt-6.3-astra", true), model("gpt-6.2-sol", false)],
+            now,
+        )
+        .await
+        .unwrap();
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-reported li")),
+        ["codex on studio: gpt-6.3-astra (default), gpt-6.2-sol"]
     );
 }
 

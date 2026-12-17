@@ -3,7 +3,10 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{CapabilityProfile, SessionPrune, StoreError, StoreResult};
+use crate::store::{
+    CapabilityProfile, HarnessModels, ReportedModel, SessionPrune, StoreError, StoreResult,
+};
+use sqlx::Row;
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, live_project, session_from};
@@ -119,6 +122,46 @@ impl PostgresStore {
             == 1;
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub(super) async fn put_agent_models(
+        &self,
+        agent: AgentId,
+        models: &[ReportedModel],
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let json = serde_json::to_value(models)
+            .map_err(|e| StoreError::Corrupt(format!("models: {e}")))?;
+        let mut tx = self.db.write().await?;
+        sqlx::query("UPDATE agents SET models = $2, models_at = $3 WHERE id = $1")
+            .bind(agent.as_uuid())
+            .bind(json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn reported_models(&self) -> StoreResult<Vec<HarnessModels>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (host, harness) host, harness, models, models_at FROM agents
+             WHERE models IS NOT NULL
+             ORDER BY host, harness, models_at DESC",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let models: serde_json::Value = row.try_get("models")?;
+                Ok(HarnessModels {
+                    host: row.try_get("host")?,
+                    harness: row.try_get("harness")?,
+                    models: serde_json::from_value(models).unwrap_or_default(),
+                    reported_at: row.try_get("models_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {

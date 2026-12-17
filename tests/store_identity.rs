@@ -529,3 +529,65 @@ store_matrix!(list_live_sessions_is_the_heartbeat_filter, |store: Arc<
         2
     );
 });
+
+// The models a harness reports land on its agent; the newest report of each host and
+// harness is read back, whichever project's agent sent it.
+store_matrix!(
+    reported_models_read_back_newest_per_host_and_harness,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::ReportedModel;
+        let t0 = datetime!(2026-12-17 9:00 UTC);
+        assert!(store.reported_models().await.unwrap().is_empty());
+        let a = store
+            .upsert_project("github.com/acme/a", "a", t0)
+            .await
+            .unwrap();
+        let b = store
+            .upsert_project("github.com/acme/b", "b", t0)
+            .await
+            .unwrap();
+        let codex_a = store
+            .upsert_agent(Some(a.id), "mac", "codex", t0)
+            .await
+            .unwrap();
+        let codex_b = store
+            .upsert_agent(Some(b.id), "mac", "codex", t0)
+            .await
+            .unwrap();
+        let claude = store
+            .upsert_agent(Some(a.id), "mac", "claude-code", t0)
+            .await
+            .unwrap();
+        let model = |id: &str, is_default, resolved: Option<&str>| ReportedModel {
+            id: id.into(),
+            display_name: format!("{id} name"),
+            resolved: resolved.map(str::to_string),
+            is_default,
+        };
+        let old = vec![model("gpt-old", true, None)];
+        let new = vec![model("gpt-new", true, None), model("gpt-mini", false, None)];
+        store.put_agent_models(codex_a.id, &old, t0).await.unwrap();
+        store
+            .put_agent_models(codex_b.id, &new, t0 + time::Duration::minutes(5))
+            .await
+            .unwrap();
+        let fable = vec![model("fable", false, Some("claude-fable-5-2"))];
+        store.put_agent_models(claude.id, &fable, t0).await.unwrap();
+        let got = store.reported_models().await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|h| (h.host.as_str(), h.harness.as_str(), h.models.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("mac", "claude-code", fable), ("mac", "codex", new.clone())]
+        );
+        assert_eq!(got[1].reported_at, t0 + time::Duration::minutes(5));
+        // A new report replaces the agent's last one.
+        store
+            .put_agent_models(codex_b.id, &old, t0 + time::Duration::minutes(9))
+            .await
+            .unwrap();
+        assert_eq!(store.reported_models().await.unwrap()[1].models, old);
+    }
+);

@@ -99,6 +99,27 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
+**Plans are written on the best model.** `work.planning_model` maps a harness to the model
+its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,
+whatever model the agent itself runs: `{"claude-code": "fable", "codex": "best"}`.
+A harness not listed, or `best`, uses the best model the agent's machine reports. Each
+bridge asks its harness once which models it can run and sends the list to
+[`POST /v1/models`](http-api.md#post-v1models); the newest list per host and harness counts.
+For Claude Code, best is the reported alias of the highest line in the fixed order `mythos`,
+`fable`, `opus`, `sonnet`, `haiku` (neither harness says which model is the most capable,
+and Claude Code's `default` is the everyday model, not the top one), and `fable` when
+nothing was reported. An alias is what the Agent tool's `model` takes, and Claude Code maps
+it to the newest model of that line. For Codex, best is the model its app-server marks
+default (`model/list`); with no list, and for the other harnesses, Axle names none and the
+agent uses its most capable model. The default `{}` is best everywhere. Harness names are the ones `axl install` knows
+(`claude-code`, `codex`, `opencode`, …); a model is one word of at most 100 characters. The
+Settings page edits it as `harness = model` lines and lists, under the editor, the models
+each machine reported, with the default marked. `task_claim` names the model in its
+`next_step`. When Axle wakes a Codex session about a task in `planning`, the turn starts on
+that model (`turn/start`'s `model`), and the next other wake switches the thread back to
+its own model. The plan's card shows the model the agent reported (or "Model not
+reported"); a plan without one is still accepted.
+
 **Autonomy** (`work.autonomy` and the `work.autonomy_*` keys, listed on the
 [Settings page](web-ui.md#settings)) is off by default; see [autonomy](concepts.md#autonomy).
 The daily API budgets count from midnight in the server's local time, like quiet hours.

@@ -103,7 +103,7 @@ app-server that serves the thread:
    then `thread/resume { threadId }`.
 2. It follows `turn/started` and `turn/completed` to know whether a turn is running, and
    sends that turn state with its heartbeat.
-3. An idle thread gets `turn/start { threadId, input, clientUserMessageId }`.
+3. An idle thread gets `turn/start { threadId, input, clientUserMessageId }`, plus `model` on a planning wake (see [Models and planning](#models-and-planning)).
 4. A running turn gets `turn/steer { threadId, expectedTurnId, input, clientUserMessageId }`
    only for a wake the server allows to steer: mail from the human, or a review or CI wake
    on a task the session owns. Any other wake (peer mail, routed work) waits until the
@@ -276,6 +276,19 @@ re-run `axl install` to add it (until then only `Stop` reports).
   `config.toml unreadable; usage off`.
 
 A problem is at most one stderr line, after any mail error; the hook still exits 0.
+
+## Models and planning
+
+Once attached, the bridge asks the app-server `model/list` once per connection and sends
+the models that are not hidden to [`POST /v1/models`](../http-api.md#post-v1models). The
+one it marks `isDefault` is what `work.planning_model`'s "best" resolves to for this machine.
+When Axle wakes the session about a task in `planning`, the wake carries that model and
+`turn/start` passes it as `model`. Codex keeps a turn's model for the thread's later turns,
+so the bridge remembers the model `thread/resume` reported and passes it on the next wake
+that is not about planning. While the thread is switched it also keeps that model in
+`~/.axl/sessions/<pid>.codex-model.<thread>.json`, so a restarted bridge switches back too.
+`model/list` is read page by page (100 a page) up to 50 models. An app-server without `model/list`, or an error, reports
+nothing and leaves the wake channel alone; "best" then stays "your most capable model".
 
 ## Rate-limit readings
 

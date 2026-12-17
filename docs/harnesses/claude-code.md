@@ -495,6 +495,19 @@ Claude subscription sessions have no reading and autonomy never wakes them. The 
 only as fresh as the last assistant message, so an account whose sessions have all been idle
 for more than 15 minutes holds autonomy until one works again.
 
+### Models for planning
+
+At its first heartbeat the bridge asks Claude Code once, in the background, which models it
+can run: it starts `claude -p --input-format stream-json --output-format stream-json
+--verbose` with `AXL_SESSION=off`, sends one `initialize` control request, reads the first
+`control_response` and stops the process (within 20 s). No model is called and no tokens
+are spent. The aliases it lists (`default`, `fable`, `opus`, `sonnet`, `haiku`; older pinned
+`overflow` models are left out) go to [`POST /v1/models`](../http-api.md#post-v1models) with
+the model each maps to. `work.planning_model`'s "best" is the highest of `mythos`, `fable`,
+`opus`, `sonnet` and `haiku` among them, and `fable` when nothing was reported; the plan
+step names the alias, which the Agent tool's `model` takes. A missing or failing `claude`
+reports nothing.
+
 ## Instructions
 
 `axl install` writes this block into `~/.claude/CLAUDE.md`, and the `session-start` hook

@@ -13,6 +13,7 @@ pub mod codex_rpc;
 pub mod copilot_rpc;
 pub mod drivers;
 pub mod embedding;
+pub mod models;
 pub mod natives;
 pub mod opencode_api;
 pub mod project;
@@ -410,11 +411,20 @@ struct Inner {
     /// The server has no `POST /v1/wake/pending` (it answered 404): an older server, never
     /// asked again by this process.
     wake_pending_missing: std::sync::atomic::AtomicBool,
+    /// Claude Code's model probe (`models::probe_claude`): tries started, at most
+    /// `CLAUDE_PROBE_TRIES` per process; whether one runs now; whether one succeeded.
+    claude_probe_tries: std::sync::atomic::AtomicU8,
+    claude_probe_running: std::sync::atomic::AtomicBool,
+    claude_probe_done: std::sync::atomic::AtomicBool,
+    /// Models whose `POST /v1/models` failed, sent again after the next heartbeat.
+    models_unsent: StdMutex<Option<Vec<crate::store::ReportedModel>>>,
     events_too_old: std::sync::atomic::AtomicBool,
     /// The warnings logged so far (`Bridge::warn`), oldest first.
     warnings: StdMutex<Vec<String>>,
 }
 
+/// How many times a bridge probes Claude Code for its models before it gives up.
+const CLAUDE_PROBE_TRIES: u8 = 3;
 /// The shortest time between two sends of the statusline's limits file.
 const LIMITS_FILE_EVERY: Duration = Duration::from_secs(60);
 
@@ -522,6 +532,10 @@ impl Bridge {
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
                 wake_pending_missing: std::sync::atomic::AtomicBool::new(false),
+                claude_probe_tries: std::sync::atomic::AtomicU8::new(0),
+                claude_probe_running: std::sync::atomic::AtomicBool::new(false),
+                claude_probe_done: std::sync::atomic::AtomicBool::new(false),
+                models_unsent: StdMutex::new(None),
                 warnings: StdMutex::default(),
             }),
         }
@@ -1184,14 +1198,67 @@ impl Bridge {
     /// is not a bridge problem, and the reading is dropped (a newer one follows).
     async fn report_limits(&self, http: &reqwest::Client) {
         let adapter = self.inner.adapter.lock().expect("adapter lock").clone();
-        if let Some(adapter) = adapter
+        if let Some(adapter) = &adapter
             && let Some(reading) = adapter.limits().await
             && let Ok(body) = serde_json::to_value(&reading)
         {
             let _ = self.post(http, "limits", body).await;
         }
+        let unsent = self.inner.models_unsent.lock().expect("models lock").take();
+        if let Some(models) = unsent {
+            self.report_models(http, models).await;
+        }
+        if let Some(adapter) = &adapter
+            && let Some(models) = adapter.models().await
+        {
+            self.report_models(http, models).await;
+        }
+        self.probe_claude_models(http);
         if let Some(body) = self.statusline_limits() {
             let _ = self.post(http, "limits", body).await;
+        }
+    }
+
+    /// Claude Code lists its models only to a probe of its own: run in the background (it
+    /// can take seconds), one at a time, until one succeeds or `CLAUDE_PROBE_TRIES` failed.
+    fn probe_claude_models(&self, http: &reqwest::Client) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let inner = &self.inner;
+        if inner.config.harness != "claude-code"
+            || inner.claude_probe_done.load(SeqCst)
+            || inner.claude_probe_tries.load(SeqCst) >= CLAUDE_PROBE_TRIES
+            || inner.claude_probe_running.swap(true, SeqCst)
+        {
+            return;
+        }
+        let Some(bin) = models::find_claude(std::env::var("PATH").ok().as_deref()) else {
+            inner.claude_probe_done.store(true, SeqCst);
+            inner.claude_probe_running.store(false, SeqCst);
+            return;
+        };
+        inner.claude_probe_tries.fetch_add(1, SeqCst);
+        let (bridge, http) = (self.clone(), http.clone());
+        tokio::spawn(async move {
+            if let Some(models) = models::probe_claude(&bin, models::CLAUDE_PROBE_TIMEOUT).await {
+                bridge.inner.claude_probe_done.store(true, SeqCst);
+                bridge.report_models(&http, models).await;
+            }
+            bridge.inner.claude_probe_running.store(false, SeqCst);
+        });
+    }
+
+    /// Sends the harness's models (`POST /v1/models`); fail-open like the limits, but a
+    /// failed send is kept and sent again after the next heartbeat.
+    async fn report_models(
+        &self,
+        http: &reqwest::Client,
+        models: Vec<crate::store::ReportedModel>,
+    ) {
+        let session = self.inner.config.session_id;
+        let harness = &self.inner.config.harness;
+        let body = json!({ "session_id": session, "harness": harness, "models": models });
+        if self.post(http, "models", body).await.is_err() {
+            *self.inner.models_unsent.lock().expect("models lock") = Some(models);
         }
     }
 

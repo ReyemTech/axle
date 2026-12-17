@@ -60,6 +60,7 @@
     </div>
     {#- The risk-tiers row: which tier "Test a path" takes, from the same preview. -#}
     {% if let Some(cover) = r.cover %}<p class="setting-test-answer" id="{{ r.key }}-test-answer" aria-live="polite">{{ cover.test }}</p>{% endif %}
+    {% if !r.reported.is_empty() %}<div class="hint setting-reported"><p>Models your machines report, to copy into a line ("best" picks the one Axle ranks highest):</p><ul>{% for l in r.reported %}<li><code>{{ l }}</code></li>{% endfor %}</ul></div>{% endif %}
     {% if let Some(why) = r.error %}<p class="setting-error" data-setting-error>{{ why }}</p>{% endif %}
     {% if !r.json.is_empty() %}<details class="setting-json"><summary>View JSON</summary><div class="setting-json-live"><pre class="setting-json-value" tabindex="0">{{ r.json }}</pre></div><p class="hint">What this row saves, read-only, to copy elsewhere; it follows your edits.</p></details>{% endif %}
     {% if let Some(cover) = r.cover %}<details class="setting-json"><summary>What this covers</summary><div class="setting-cover" id="{{ r.key }}-cover">{% include "_setting_cover.html" %}</div><p class="hint">Every glob the presets and this row's lists add up to; a high glob wins over a low one. It follows your edits.</p></details>{% endif %}

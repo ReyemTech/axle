@@ -254,6 +254,18 @@ struct Conn {
     watcher: tokio::task::JoinHandle<()>,
 }
 
+/// The thread's own model and whether a planning wake switched it away: kept by the adapter,
+/// so a reconnect in between still switches it back, and while switched also in a file
+/// (`switch_path`), so a restarted bridge does too.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ModelSwitch {
+    /// The thread's model as `thread/resume` reported it while not switched.
+    own: Option<String>,
+    /// A planning wake started a turn on another model (`turn/start`'s `model` holds for
+    /// later turns too), so the next other wake switches back to `own`.
+    switched: bool,
+}
+
 impl Drop for Conn {
     fn drop(&mut self) {
         self.watcher.abort();
@@ -282,6 +294,9 @@ pub struct CodexAdapter {
     /// The account's rate limits; shared with the connection's notification watcher.
     rate_limits: Arc<StdMutex<RateLimits>>,
     limit_poll: Duration,
+    /// `model/list` was asked on the current connection (reset when one opens).
+    models_asked: StdMutex<bool>,
+    model_switch: StdMutex<ModelSwitch>,
 }
 
 impl CodexAdapter {
@@ -307,6 +322,8 @@ impl CodexAdapter {
             retry: StdMutex::new(Backoff::default()),
             rate_limits: Arc::new(StdMutex::new(RateLimits::default())),
             limit_poll: LIMIT_POLL,
+            models_asked: StdMutex::new(false),
+            model_switch: StdMutex::new(ModelSwitch::default()),
         }
     }
 
@@ -433,6 +450,25 @@ impl CodexAdapter {
                 return Err(unsupported(&e, "thread/resume"));
             }
         };
+        {
+            // While switched, the thread reports the planning model: keep the own one, from
+            // the file a bridge before a restart left.
+            let mut sw = self.model_switch.lock().expect("model lock");
+            if !sw.switched
+                && let Some(saved) = std::fs::read(self.switch_path(thread))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ModelSwitch>(&b).ok())
+                    .filter(|saved| saved.switched)
+            {
+                *sw = saved;
+            }
+            if !sw.switched {
+                sw.own = resumed
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
         let (tx, turn) = watch::channel(active_turn(&resumed));
         let ours = thread.to_string();
         let limits = self.rate_limits.clone();
@@ -472,15 +508,67 @@ impl CodexAdapter {
         if !self.still_bound(&conn.thread) {
             return self.unbound();
         }
-        let params = json!({
-            "threadId": conn.thread,
-            "input": [{ "type": "text", "text": d.text }],
-            "clientUserMessageId": d.id,
-        });
-        match conn.rpc.request("turn/start", params).await {
-            Ok(_) => PokeOutcome::Sent,
+        match self.turn_start(conn, d).await {
+            Ok(()) => PokeOutcome::Sent,
             Err(e) => self.failed(&e, "turn/start"),
         }
+    }
+
+    /// `turn/start` for `d`: on a planning wake's model, or back on the thread's own model
+    /// after one, else on whatever the thread runs.
+    async fn turn_start(&self, conn: &Conn, d: &Delivery) -> Result<(), RpcError> {
+        let (model, own, was_switched) = {
+            let sw = self.model_switch.lock().expect("model lock");
+            let model = match &d.model {
+                Some(m) => Some(m.clone()),
+                None if sw.switched => sw.own.clone(),
+                None => None,
+            };
+            (model, sw.own.clone(), sw.switched)
+        };
+        let switching = d.model.is_some() && own.as_deref() != d.model.as_deref();
+        let path = self.switch_path(&conn.thread);
+        // Written before the switching turn starts, so a bridge that exits right after it
+        // still knows the own model. Best effort: without the file a restarted bridge keeps
+        // the planning model.
+        if switching
+            && let Ok(b) = serde_json::to_vec(&ModelSwitch {
+                own: own.clone(),
+                switched: true,
+            })
+        {
+            let _ = std::fs::write(&path, b);
+        }
+        let started = conn
+            .rpc
+            .request(
+                "turn/start",
+                start_params(&conn.thread, d, model.as_deref()),
+            )
+            .await;
+        if let Err(e) = started {
+            if switching && !was_switched {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Err(e);
+        }
+        self.model_switch.lock().expect("model lock").switched = switching;
+        if !switching {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(())
+    }
+
+    /// Where a switched thread's own model is kept across bridge restarts:
+    /// `<pid>.codex-model.<thread>.json` beside the session files (removed with them once
+    /// the harness process is gone).
+    fn switch_path(&self, thread: &str) -> PathBuf {
+        let thread: String = thread
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        session_file::path(&self.home, self.harness_pid)
+            .with_extension(format!("codex-model.{thread}.json"))
     }
 
     fn failed(&self, e: &RpcError, what: &str) -> PokeOutcome {
@@ -491,6 +579,20 @@ impl CodexAdapter {
         }
         PokeOutcome::Failed(format!("Codex {what} failed: {e}"))
     }
+}
+
+/// `turn/start` for delivery `d` on `thread`, on `model` when one is given (Codex keeps it
+/// for the thread's later turns too).
+pub fn start_params(thread: &str, d: &Delivery, model: Option<&str>) -> Value {
+    let mut params = json!({
+        "threadId": thread,
+        "input": [{ "type": "text", "text": d.text }],
+        "clientUserMessageId": d.id,
+    });
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    params
 }
 
 /// `thread/resume` without the thread's history: `excludeTurns` leaves `thread.turns` empty,
@@ -621,6 +723,7 @@ impl WakeAdapter for CodexAdapter {
         match self.open(&thread, &via).await {
             Ok(c) => {
                 *conn = Some(Arc::new(c));
+                *self.models_asked.lock().expect("models lock") = false;
                 *self.reason.lock().expect("reason lock") = None;
                 self.retry.lock().expect("retry lock").succeeded();
                 true
@@ -793,6 +896,50 @@ impl WakeAdapter for CodexAdapter {
             windows,
         })
     }
+
+    /// Asks `model/list` once per connection (again after a failed read). Fail open: an
+    /// app-server without it, an error or an empty list reports nothing, and the wake
+    /// channel is left alone.
+    async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
+        let conn = self.current().await?;
+        if *self.models_asked.lock().expect("models lock") {
+            return None;
+        }
+        // Asked again after a failed read (at the next heartbeat), not after an answer or
+        // an app-server without the method.
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        // At most `MAX_REPORTED_MODELS` are kept, so a few pages are plenty.
+        for _ in 0..5 {
+            let answer = conn
+                .rpc
+                .request_within(
+                    "model/list",
+                    json!({"limit": 100, "cursor": cursor}),
+                    LIMIT_READ_TIMEOUT,
+                )
+                .await;
+            let answer = match answer {
+                Ok(a) => a,
+                // A later page failing still reports the pages read.
+                Err(_) if !models.is_empty() => break,
+                Err(e) => {
+                    *self.models_asked.lock().expect("models lock") = e.unsupported();
+                    return None;
+                }
+            };
+            models.extend(crate::bridge::models::codex_models(&answer));
+            cursor = answer
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if cursor.is_none() || models.len() >= crate::store::MAX_REPORTED_MODELS {
+                break;
+            }
+        }
+        *self.models_asked.lock().expect("models lock") = true;
+        Some(models).filter(|m| !m.is_empty())
+    }
 }
 
 impl CodexAdapter {
@@ -808,13 +955,8 @@ impl CodexAdapter {
         if !validity.is_valid().await {
             return None;
         }
-        let params = json!({
-            "threadId": conn.thread,
-            "input": [{ "type": "text", "text": d.text }],
-            "clientUserMessageId": d.id,
-        });
-        match conn.rpc.request("turn/start", params).await {
-            Ok(_) => Some(PokeOutcome::Sent),
+        match self.turn_start(conn, d).await {
+            Ok(()) => Some(PokeOutcome::Sent),
             Err(e) => Some(self.failed(&e, "turn/start")),
         }
     }

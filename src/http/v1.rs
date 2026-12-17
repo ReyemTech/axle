@@ -62,6 +62,7 @@ pub fn routes() -> Router<AppState> {
         .route("/project", get(session_project))
         .route("/usage", post(usage))
         .route("/limits", post(limits))
+        .route("/models", post(models))
         .route("/whoami", get(whoami))
         .route("/scopes", get(super::scope::list))
         .route("/settings", get(settings_get))
@@ -844,6 +845,49 @@ async fn limits(
         Err(UsageError::Envelope(m)) => Err(ApiError::new(StatusCode::BAD_REQUEST, m)),
         Err(UsageError::Store(e)) => Err(ApiError::internal(e)),
     }
+}
+
+/// `POST /v1/models`: the models the calling session's harness reports it can run.
+#[derive(Debug, Deserialize)]
+pub struct ModelsReport {
+    pub session_id: SessionId,
+    /// When given, must be the session's own harness.
+    #[serde(default)]
+    pub harness: Option<String>,
+    pub models: Vec<crate::store::ReportedModel>,
+}
+
+/// Stores the models the calling session's harness reports (Codex `model/list`, Claude
+/// Code's initialize) on its agent, for `work.planning_model`'s "best". Entries that are not
+/// fit to show are dropped; at most `MAX_REPORTED_MODELS` are kept.
+async fn models(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(report): Json<ModelsReport>,
+) -> Result<StatusCode, ApiError> {
+    let r = session_for(&state, token, report.session_id).await?;
+    if report
+        .harness
+        .as_deref()
+        .is_some_and(|h| h != r.agent.harness)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "harness must be the session's own",
+        ));
+    }
+    let models: Vec<_> = report
+        .models
+        .into_iter()
+        .filter(crate::store::ReportedModel::valid)
+        .take(crate::store::MAX_REPORTED_MODELS)
+        .collect();
+    state
+        .store
+        .put_agent_models(r.agent.id, &models, state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- heartbeat
