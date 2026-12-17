@@ -454,6 +454,15 @@ pub struct StageRow {
     pub signal: Option<super::signals::LinkChip>,
 }
 
+/// An open follow-up subtask on the task's PR (`service::delivery::followup`): "Follow-up
+/// on PR #12 (CI): claimed by codex@mini", or "open, not claimed yet".
+pub struct FollowupLine {
+    pub href: String,
+    pub text: String,
+    /// `claimed` or `open`, for the line's `data-followup`.
+    pub state: &'static str,
+}
+
 pub struct PrLink {
     pub url: String,
     pub text: String,
@@ -495,6 +504,9 @@ pub struct DeliveryPanel {
     pub merge_url: Option<String>,
     /// What stalls the task in In PR ("PR closed unmerged").
     pub stalled: Option<String>,
+    /// Its open follow-up subtasks and who holds each (set by the page from its children;
+    /// finished ones show in the history).
+    pub followups: Vec<FollowupLine>,
     /// A merge into a stack parent's branch that waits for the parent: "Merged into #12's
     /// branch; follows #12".
     pub follows: Option<String>,
@@ -677,6 +689,7 @@ async fn delivery_panel(
             crate::service::delivery::github::follows_note(p, task.delivery_stage, &known)
         }),
         short_id: short_id(task.id),
+        followups: Vec::new(),
         rows,
         can_unlink: pr.is_some() && open && !delivering && !merged,
         pr: pr
@@ -1220,6 +1233,35 @@ pub(super) async fn render_task_page_with(
         .iter()
         .filter(|c| !matches!(c.status, TaskStatus::Done | TaskStatus::Cancelled))
         .count();
+    // Its follow-ups: its children, or beside it under the parent put above it.
+    let siblings = match task.parent_id {
+        Some(p) => store.children_of(&[p]).await?,
+        None => Vec::new(),
+    };
+    let mut followups = Vec::new();
+    for c in kids.iter().chain(&siblings) {
+        let Some((kind, number)) = crate::service::delivery::followup::followup_of(c) else {
+            continue;
+        };
+        if !crate::service::delivery::followup::fixes(c, &task) {
+            continue;
+        }
+        if matches!(c.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            continue;
+        }
+        let (state, who) = match c.owner_agent_id {
+            Some(a) => (
+                "claimed",
+                format!("claimed by {}", labels.agent_label(a).await?),
+            ),
+            None => ("open", "open, not claimed yet".to_string()),
+        };
+        followups.push(FollowupLine {
+            href: format!("/ui/tasks/{}", c.id),
+            text: format!("Follow-up on PR #{number} ({}): {who}", kind.label()),
+            state,
+        });
+    }
     let mut children = Vec::with_capacity(kids.len());
     for c in kids {
         let owner = match c.owner_agent_id {
@@ -1433,7 +1475,10 @@ pub(super) async fn render_task_page_with(
     html(&TaskPage {
         engine,
         auto_merge,
-        delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
+        delivery: DeliveryPanel {
+            followups,
+            ..delivery_panel(state, &task, now, error, notice_of(&q)).await?
+        },
         refresh,
         shell,
         composer: Composer::new(
