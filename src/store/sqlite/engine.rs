@@ -991,17 +991,26 @@ impl SqliteStore {
     ) -> StoreResult<Vec<crate::store::RepeatedDequeue>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(
-            "SELECT e.task_id, e.forge, e.host, e.repo_path, e.number, e.head_sha,
-                    COUNT(DISTINCT e.idempotency_key) AS event_count,
-                    MAX(e.first_seen_at) AS latest_at
-               FROM engine_actions e
-               JOIN task_prs p ON p.task_id = e.task_id AND p.scope_id = ?1
-                    AND p.repo = e.repo_path AND p.number = e.number AND p.head_sha = e.head_sha
-              WHERE e.scope_id = ?1 AND e.rule = 'dequeue_note'
-                AND e.action_kind = 'note_dequeued' AND e.idempotency_key IS NOT NULL
-                AND e.first_seen_at >= ?2
-              GROUP BY e.task_id, e.forge, e.host, e.repo_path, e.number, e.head_sha
-             HAVING COUNT(DISTINCT e.idempotency_key) >= 2",
+            "WITH removals AS (
+                 SELECT task_id, forge, host, repo_path, number, head_sha, idempotency_key,
+                        COALESCE(strftime('%Y-%m-%dT%H:%M:%f', json_extract(detail, '$.at')) || '000Z', first_seen_at) AS removed_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY forge, host, repo_path, number, idempotency_key
+                            ORDER BY first_seen_at ASC, id ASC
+                        ) AS observation
+                   FROM engine_actions
+                  WHERE scope_id = ?1 AND rule = 'dequeue_note'
+                    AND action_kind = 'note_dequeued' AND idempotency_key IS NOT NULL
+             )
+             SELECT r.task_id, r.forge, r.host, r.repo_path, r.number, r.head_sha,
+                    COUNT(DISTINCT r.idempotency_key) AS event_count,
+                    MAX(r.removed_at) AS latest_at
+               FROM removals r
+               JOIN task_prs p ON p.task_id = r.task_id AND p.scope_id = ?1
+                    AND p.repo = r.repo_path AND p.number = r.number AND p.head_sha = r.head_sha
+              WHERE r.observation = 1 AND r.removed_at >= ?2
+              GROUP BY r.task_id, r.forge, r.host, r.repo_path, r.number, r.head_sha
+             HAVING COUNT(DISTINCT r.idempotency_key) >= 2",
         )
         .bind(in_scope)
         .bind(ts::enc(since))

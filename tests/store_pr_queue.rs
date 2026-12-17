@@ -104,13 +104,37 @@ async fn dequeue_action(
     event: &str,
     now: OffsetDateTime,
 ) {
+    let detail = serde_json::json!({"reason": "checks_failed"});
+    dequeue_action_with(
+        store,
+        task,
+        repo,
+        head,
+        event,
+        now,
+        ActionOutcome::Done,
+        &detail,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dequeue_action_with(
+    store: &Arc<dyn Store>,
+    task: &Task,
+    repo: &str,
+    head: &str,
+    event: &str,
+    now: OffsetDateTime,
+    outcome: ActionOutcome,
+    detail: &serde_json::Value,
+) {
     let key = PrKey {
         forge: "github".into(),
         host: "github.com".into(),
         repo_path: repo.into(),
         number: 7,
     };
-    let detail = serde_json::json!({"reason": "checks_failed"});
     store
         .record_engine_action(&EngineActionWrite {
             key: &key,
@@ -122,10 +146,10 @@ async fn dequeue_action(
             idempotency_key: Some(event),
             reason: "removed from queue",
             mode: ActionMode::Live,
-            outcome: ActionOutcome::Done,
+            outcome,
             error_class: None,
             credential: None,
-            detail: &detail,
+            detail,
             now,
             source: None,
         })
@@ -202,6 +226,43 @@ store_matrix!(
             T0 + Duration::minutes(1),
         )
         .await;
+
+        // Recording those old events again (a new outcome writes a new ledger row) inside the
+        // window does not bring them back: each event counts from its first observation.
+        let detail = serde_json::json!({"reason": "checks_failed"});
+        for event in ["event-a", "event-b"] {
+            dequeue_action_with(
+                &store,
+                &expired,
+                &expired_repo,
+                "aaa",
+                event,
+                T0 + Duration::hours(2),
+                ActionOutcome::Failed,
+                &detail,
+            )
+            .await;
+        }
+
+        // Removals observed late count from when they happened (`detail.at`), not when seen.
+        let late = linked(&store, "github.com/acme/dequeue-late").await;
+        let late_repo = axle::delivery::links::repo_of_key("github.com/acme/dequeue-late")
+            .unwrap()
+            .to_string();
+        let old = serde_json::json!({"reason": "checks_failed", "at": "2026-12-12T04:00:00Z"});
+        for event in ["event-a", "event-b"] {
+            dequeue_action_with(
+                &store,
+                &late,
+                &late_repo,
+                "aaa",
+                event,
+                T0 + Duration::hours(3),
+                ActionOutcome::Done,
+                &old,
+            )
+            .await;
+        }
 
         // A new observed head resets the first PR's evidence to the new head's events.
         head(&store, &first_repo, "bbb").await;
