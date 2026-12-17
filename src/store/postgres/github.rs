@@ -246,6 +246,15 @@ impl PostgresStore {
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
               WHERE t.status <> 'cancelled' AND p.number IS NOT NULL
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                       FROM task_events done
+                      WHERE done.task_id = t.id AND done.kind = 'done'))
+                    AND EXISTS (SELECT 1 FROM task_prs late
+                      WHERE late.task_id = t.id AND late.number IS NOT NULL
+                        AND late.state <> 'closed'
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                          FROM task_events done
+                         WHERE done.task_id = t.id AND done.kind = 'done'))))
                 AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL
                 AND (t.status <> 'done' OR t.updated_at >= $1
                      OR (p.state <> 'closed' AND p.linked_at > t.done_at))",
@@ -326,6 +335,15 @@ impl PostgresStore {
                             AND (ot.status NOT IN ('done', 'cancelled')
                               OR o.detail->>'closing' = 'true')))
                 AND p.number IS NOT NULL
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                       FROM task_events done
+                      WHERE done.task_id = t.id AND done.kind = 'done'))
+                    AND EXISTS (SELECT 1 FROM task_prs late
+                      WHERE late.task_id = t.id
+                        AND late.number IS NOT NULL AND late.state <> 'closed'
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                          FROM task_events done
+                         WHERE done.task_id = t.id AND done.kind = 'done'))))
                 AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL",
         )
         .bind(settled)
@@ -352,7 +370,7 @@ impl PostgresStore {
                 .await?
                 .into_iter()
                 .find(|p| p.url == url);
-            let (Some(task), Some(pr)) = (task, pr) else {
+            let (Some(mut task), Some(pr)) = (task, pr) else {
                 continue;
             };
             let Some(delivery) = delivery_of(&mut conn, task.project_id).await? else {
@@ -431,6 +449,20 @@ impl PostgresStore {
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {
                 continue;
+            }
+            let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
+                sqlx::query_scalar::<_, Option<OffsetDateTime>>(
+                    "SELECT MAX(created_at) FROM task_events
+                      WHERE task_id = $1 AND kind = 'done'",
+                )
+                .bind(task.id.as_uuid())
+                .fetch_one(&mut *conn)
+                .await?
+            } else {
+                task.done_at
+            };
+            if cutoff.is_some_and(|done| pr.number.is_some() && pr.linked_at > done) {
+                task.delivery_stage = own_stage(&mut conn, task.id).await?;
             }
             out.push(InFlight {
                 waiting_since: waiting.unwrap_or(task.updated_at),

@@ -258,6 +258,17 @@ impl SqliteStore {
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
               WHERE t.scope_id = ?1 AND t.status <> 'cancelled' AND p.number IS NOT NULL
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                       FROM task_events done
+                      WHERE done.scope_id = ?1 AND done.task_id = t.id
+                        AND done.kind = 'done'))
+                    AND EXISTS (SELECT 1 FROM task_prs late
+                      WHERE late.scope_id = ?1 AND late.task_id = t.id
+                        AND late.number IS NOT NULL AND late.state <> 'closed'
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                          FROM task_events done
+                         WHERE done.scope_id = ?1 AND done.task_id = t.id
+                           AND done.kind = 'done'))))
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL
                 AND (t.status <> 'done' OR t.updated_at >= ?2
                      OR (p.state <> 'closed' AND p.linked_at > t.done_at))",
@@ -343,6 +354,17 @@ impl SqliteStore {
                             AND (ot.status NOT IN ('done', 'cancelled')
                               OR COALESCE(json_extract(o.detail, '$.closing'), 0) = 1)))
                 AND p.number IS NOT NULL
+                AND NOT (p.linked_at <= COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                       FROM task_events done
+                      WHERE done.scope_id = ?1 AND done.task_id = t.id
+                        AND done.kind = 'done'))
+                    AND EXISTS (SELECT 1 FROM task_prs late
+                      WHERE late.scope_id = ?1 AND late.task_id = t.id
+                        AND late.number IS NOT NULL AND late.state <> 'closed'
+                        AND late.linked_at > COALESCE(t.done_at, (SELECT MAX(done.created_at)
+                          FROM task_events done
+                         WHERE done.scope_id = ?1 AND done.task_id = t.id
+                           AND done.kind = 'done'))))
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
         .bind(in_scope)
@@ -359,7 +381,8 @@ impl SqliteStore {
                 .await?
                 .into_iter()
                 .find(|p| p.url == url);
-            let (Some(task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr) else {
+            let (Some(mut task), Some(pr)) = (task_locked(&mut conn, in_scope, id).await?, pr)
+            else {
                 continue;
             };
             let Some(delivery) = delivery_of(&mut conn, in_scope, task.project_id).await? else {
@@ -442,6 +465,26 @@ impl SqliteStore {
                     && (settled.is_none() || task.status == crate::domain::TaskStatus::Done));
             if !keep {
                 continue;
+            }
+            let cutoff = if task.status == crate::domain::TaskStatus::Delivering {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT MAX(created_at) FROM task_events
+                      WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'done'",
+                )
+                .bind(in_scope)
+                .bind(task.id.to_string())
+                .fetch_one(&mut *conn)
+                .await?
+                .map(|value| ts::dec(&value))
+                .transpose()?
+            } else {
+                task.done_at
+            };
+            let late_restart =
+                cutoff.is_some_and(|done| pr.number.is_some() && pr.linked_at > done);
+            if late_restart {
+                let own = own_stage(&mut conn, in_scope, task.id).await?;
+                task.delivery_stage = own;
             }
             let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);
             out.push(InFlight {

@@ -556,12 +556,22 @@ impl RulePass {
         f: &InFlight,
         key: &PrKey,
         now: time::OffsetDateTime,
+        completed_at: Option<time::OffsetDateTime>,
     ) -> StoreResult<Vec<StackMember>> {
         let mut out = Vec::new();
         let prs = self.store.task_prs(&[f.task.id]).await?;
-        let late = prs.iter().any(|p| crate::store::late_link(&f.task, p));
+        let late_cutoff = if f.task.status == crate::domain::TaskStatus::Delivering {
+            completed_at
+        } else {
+            f.task.done_at
+        };
+        let late = prs.iter().any(|p| crate::store::late_link(&f.task, p))
+            || (f.task.status == crate::domain::TaskStatus::Delivering
+                && late_cutoff.is_some_and(|done| {
+                    prs.iter().any(|p| p.number.is_some() && p.linked_at > done)
+                }));
         for pr in prs {
-            if late && f.task.done_at.is_some_and(|done| pr.linked_at <= done) {
+            if late && late_cutoff.is_some_and(|done| pr.linked_at <= done) {
                 continue;
             }
             let Some(number) = pr.number else { continue };
@@ -2034,7 +2044,7 @@ impl RulePass {
             // delivery itself.
             .find(|e| e.kind == TaskEventKind::Done)
             .map(|e| e.at);
-        let stack = self.stack(f, &key, now).await?;
+        let stack = self.stack(f, &key, now, completed_at).await?;
         let Parents {
             prs: parents,
             unlinked: unlinked_parents,

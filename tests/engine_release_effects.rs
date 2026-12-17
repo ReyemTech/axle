@@ -398,14 +398,14 @@ store_matrix!(
             .await;
         assert!(matches!(got, Performed::Sent(_)), "{got:?}");
         assert_eq!(f.stage(2).await, Some(DeliveryStage::Merged));
-        assert_eq!(status(&f).await, TaskStatus::Done);
+        assert_eq!(status(&f).await, TaskStatus::Delivering);
 
         let r1 = release("release:1", "v1", Some(true));
         let s = snapshot(11, view(vec![r1.clone()], vec![]));
         let got = f.perform(2, released(r1.clone()), &s).await;
         assert!(matches!(got, Performed::Sent(_)), "{got:?}");
         assert_eq!(f.stage(2).await, Some(DeliveryStage::Released));
-        assert_eq!(status(&f).await, TaskStatus::Done);
+        assert_eq!(status(&f).await, TaskStatus::Delivering);
 
         let prod = deployment("deployment:9", "production", "merge11");
         let s = snapshot(11, view(vec![r1], vec![prod]));
@@ -430,9 +430,6 @@ store_matrix!(
             .iter()
             .filter(|e| e.kind == TaskEventKind::Delivered)
             .count();
-        assert_eq!(
-            delivered, 0,
-            "the task was done already: no delivered event"
-        );
+        assert_eq!(delivered, 1, "the late link completes a new delivery cycle");
     }
 );
