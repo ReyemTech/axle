@@ -1,8 +1,7 @@
 //! The engine observer against a scripted `FakeForge`: what it reads, what it writes, and
 //! how one repo failing leaves the others alone.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

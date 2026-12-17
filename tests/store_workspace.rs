@@ -2,8 +2,7 @@
 //! override and its pin, the guard, resume lease renewal that never steals, and a workspace
 //! following a folded agent to its survivor.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

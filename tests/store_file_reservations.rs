@@ -2,8 +2,7 @@
 //! append-only history), which reservations are live (lease, status, holder), the project
 //! filter, and reservations following project and agent folds.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

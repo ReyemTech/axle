@@ -3,7 +3,7 @@
 //! against a server on a random port. The "new install" is a wrapper script that reports
 //! another version for `--version` and execs the same test binary for anything else.
 
-mod common;
+use crate::common;
 
 use std::future::IntoFuture;
 use std::os::unix::fs::PermissionsExt;

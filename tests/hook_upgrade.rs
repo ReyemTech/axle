@@ -2,7 +2,7 @@
 //! the refresh after a binary upgrade, "outdated" against the server and the latest release,
 //! once per session, and fail-open within the hook's budget.
 
-mod common;
+use crate::common;
 
 use std::future::IntoFuture;
 use std::io::Write;

@@ -1,8 +1,7 @@
 //! `axl github …` end to end: the CLI against an in-process server whose GitHub is a stub,
 //! a temp HOME, and hooks that stand in for the browser, the terminal and stdin.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::io;
 use std::path::{Path, PathBuf};

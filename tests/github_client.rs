@@ -1,8 +1,7 @@
 //! The GitHub client against the scripted stub: conditional requests, rate headers, error
 //! words and where the token goes.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

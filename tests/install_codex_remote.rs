@@ -2,7 +2,7 @@
 //! with `--codex-remote-control` or a yes on a terminal, records it in the manifest, and
 //! `axl uninstall` turns it off again. A fake `codex` logs every call.
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

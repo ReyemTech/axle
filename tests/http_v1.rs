@@ -1,6 +1,6 @@
 //! `/v1` HTTP API, bearer auth, SSE events and health probes, against in-memory SQLite.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

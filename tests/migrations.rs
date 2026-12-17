@@ -8,8 +8,7 @@
 //!   already applied (proved below), so two PRs merging in the other order than their
 //!   timestamps still migrate every database.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1719,8 +1718,8 @@ const DELIVERY_MERGES: i64 = 202612132230;
 /// superuser (no row-level security) and once as a role row-level security applies to,
 /// as a deployment with a separate owner runs it.
 ///
-/// `AXL_TEST_PG_URL=… cargo test --features pg-tests --test migrations
-///  delivery_merges_backfill_timing -- --ignored --nocapture`
+/// `AXL_TEST_PG_URL=… cargo test --features pg-tests --test store
+///  migrations::delivery_merges_backfill_timing -- --ignored --nocapture`
 #[cfg(feature = "pg-tests")]
 #[tokio::test]
 #[ignore = "a timing run, not a check"]

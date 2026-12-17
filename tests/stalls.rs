@@ -2,8 +2,7 @@
 //! their project's `work.stall_minutes`, computed when read; dismissals that last until new
 //! activity; Release and Re-dispatch.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,7 +1,6 @@
 //! Deterministic PR label classification and the live GitHub reconciliation path.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use axle::clock::TestClock;
 use axle::delivery::engine::decide::{

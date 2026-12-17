@@ -2,8 +2,7 @@
 //! installation covers the repo, else a stored token, else env; a chosen credential that
 //! fails is returned by name and nothing else is tried.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

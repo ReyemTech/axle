@@ -1,8 +1,7 @@
 //! The wake router: picking, reserving and waking free sessions, the queue and expiry.
 
 // Service tests run on SQLite only; `store_matrix!` is not needed here.
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

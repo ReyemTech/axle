@@ -2,8 +2,7 @@
 //! `apply_deploy`), on both backends: matching by task, merge SHA and version, implied
 //! stages, another environment, the source switches and duplicate delivery ids.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -3,9 +3,6 @@
 //! reset by the human at a safe point, SessionStart consumption with re-keying, PreCompact,
 //! expiry and the continue prompt.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};

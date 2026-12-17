@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
-#[path = "common/fake_bin.rs"]
-mod fake_bin;
+use crate::common::fake_bin;
 
 use axle::hook::Harness as HookHarness;
 use axle::install::{Harness, INSTRUCTIONS, Manifest, antigravity as installer, apply, gemini};

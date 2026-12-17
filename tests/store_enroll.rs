@@ -1,8 +1,5 @@
 //! Enrollment store contract: one-time codes and the device flow, on every backend.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::domain::{EnrollmentId, EnrollmentKind, EnrollmentStatus, TokenId};

@@ -2,9 +2,6 @@
 //! balancer) serve one client's MCP requests alternately, with no `initialize` on the
 //! second and no session error, on both backends.
 
-#[macro_use]
-mod common;
-
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;

@@ -1,7 +1,6 @@
 //! Process metrics are derived from transitions and observations, on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

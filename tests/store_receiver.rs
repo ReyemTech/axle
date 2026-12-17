@@ -2,8 +2,7 @@
 //! guarded `claim_receiver` / `renew_receiver` writes, the widened `wake_channel` CHECK, and
 //! the `ReceiverLeases` behaviour of `StoreLeases` (ported from step 1a's in-memory tests).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

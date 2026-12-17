@@ -3,8 +3,7 @@
 //! moves, and says whether the entry changed. Rows are keyed by task, repository and number,
 //! so another repository's PR with the same number is never touched.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

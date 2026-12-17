@@ -3,8 +3,7 @@
 //! read, the per-session runtime, the re-key match, re-keying a session's work and
 //! consuming a handoff once.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

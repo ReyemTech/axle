@@ -3,7 +3,7 @@
 //! Plus the frame codec, the launcher's version gate and the Claude Code hook's silence
 //! inside Copilot.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

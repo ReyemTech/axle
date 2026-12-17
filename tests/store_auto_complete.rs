@@ -2,8 +2,7 @@
 //! the system completion of a claimed task (`complete_task`, guarded by owner session and
 //! version) and the reopen of a delivering one (`transition_task` delivering → claimed).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

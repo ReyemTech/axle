@@ -5,15 +5,14 @@
 //! print each page's wall time and its store calls by method:
 //!
 //! ```sh
-//! cargo test --release --test bench_ui -- --ignored --nocapture
-//! AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test bench_ui -- --ignored --nocapture
+//! cargo test --release --test misc bench_ui:: -- --ignored --nocapture
+//! AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_ui:: -- --ignored --nocapture
 //! ```
 //!
 //! Each page line is `BENCH <backend> <page> best <ms> first <ms> worst <ms>`, followed by the
 //! first run's store calls (`calls`, summed `ms`) per method, most expensive first.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

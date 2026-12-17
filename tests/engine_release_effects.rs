@@ -2,8 +2,7 @@
 //! poller's did: versions record their tasks, every task of one release moves, a released
 //! task joins later versions, and a deploy to another environment is only noted.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

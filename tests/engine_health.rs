@@ -1,8 +1,7 @@
 //! The Engine page's health view: the mode, queue states, the repo join and the failure
 //! window, read from a seeded store.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -2,8 +2,7 @@
 //! checked with GitHub before they are sealed, and installations bound automatically only
 //! in auto mode.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,5 +1,4 @@
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::process::Command;

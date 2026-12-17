@@ -3,8 +3,7 @@
 //! credential GitHub refuses those fields to reads PRs as before, without the queue view,
 //! and is not asked again for an hour.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

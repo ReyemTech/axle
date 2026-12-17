@@ -7,8 +7,7 @@
 //! batch; its `ROLLBACK` rides with that check.
 #![cfg(feature = "pg-tests")]
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

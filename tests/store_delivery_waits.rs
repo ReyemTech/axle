@@ -3,8 +3,7 @@
 //! ignored), plan approvals and blocks on the human followed from task events, the samples
 //! the metrics read, and the migration's backfill, on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

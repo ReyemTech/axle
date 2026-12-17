@@ -3,8 +3,7 @@
 //! tokens, leases renew, finish and lapse on their token, a push cancels the older heads,
 //! and a receipt is accepted only under the job's live lease.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

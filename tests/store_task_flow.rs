@@ -4,8 +4,7 @@
 //! after full and partial rebuilds, after the migration's backfill, and under concurrent
 //! writers and rebuilds.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

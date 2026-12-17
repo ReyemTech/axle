@@ -1,9 +1,6 @@
 //! Owner grants (`admin_grants`) in the database, so `axl move` and its kin work on every
 //! replica of one database; and the device-login `slow_down` stamp, likewise shared.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};

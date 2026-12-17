@@ -2,8 +2,7 @@
 //! file reservations, conflict episodes, review state, rounds and findings), the duties the
 //! old poller had besides its rules.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

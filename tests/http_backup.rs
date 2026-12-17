@@ -2,8 +2,7 @@
 //! writes, its temp file removed after the download and after a client that went away, one
 //! backup at a time, the stale-file sweep, and 501 on PostgreSQL.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

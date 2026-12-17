@@ -2,8 +2,7 @@
 //! replaced by a newer head, kept against an older write, the hook's preferred over a PR's
 //! at the same head; and the `/v1/push` service path that stores a push's hunks.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

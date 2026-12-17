@@ -1,8 +1,7 @@
 //! Checking a token's permissions per repository, and reading its rate limit, against a
 //! stubbed GitHub. Nothing here writes: merge checks probe PR #0, which never exists.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use axle::delivery::github::credentials::{SecretToken, TokenPurpose};
 use axle::delivery::github::verify::TokenVerifier;

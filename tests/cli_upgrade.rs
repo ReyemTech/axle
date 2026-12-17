@@ -1,7 +1,7 @@
 //! The client side of the version handshake: the check interactive commands run first, a
 //! 426 from the API, and `axl upgrade`.
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::future::IntoFuture;

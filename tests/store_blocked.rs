@@ -3,8 +3,7 @@
 //! updates while blocked, wait validation and the automatic unblock when the awaited task is
 //! done.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

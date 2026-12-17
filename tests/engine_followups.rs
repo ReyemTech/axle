@@ -2,8 +2,7 @@
 //! claimable subtask once its owner has been away for `work.followup_owner_grace`, at most
 //! one open per PR and kind, and the engine closes it when the PR is clean again.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

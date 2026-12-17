@@ -1,7 +1,6 @@
 //! Service-level guards for disabling outbound review requests.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

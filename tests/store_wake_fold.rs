@@ -1,8 +1,7 @@
 //! Wake-up state across a project merge (adopting a git remote): wake settings, wake
 //! attempts, work requests and routing resolve a folded agent or project to its survivor.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,8 +1,7 @@
 //! `axl report released|deployed` against an in-process server: the agent-token path, the
 //! signed webhook path, project detection and `--soft`.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

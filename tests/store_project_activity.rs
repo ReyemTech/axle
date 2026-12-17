@@ -1,8 +1,5 @@
 //! Per-project activity summaries used by the UI's recent-project scope switches.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};

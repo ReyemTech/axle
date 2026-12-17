@@ -1,8 +1,7 @@
 //! Webhook hints to engine work: PRs directly, heads and branches through the stored
 //! snapshots, the repo item for what cannot be resolved, and nothing for an untracked repo.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

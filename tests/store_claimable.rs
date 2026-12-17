@@ -1,7 +1,6 @@
 //! `claimable_tasks`: the set `claim_next_task` picks from, listed read-only.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -2,8 +2,7 @@
 //! `DATABASE_URL`, never over an existing file, and nothing kept when the download does not
 //! match the server's checksum.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

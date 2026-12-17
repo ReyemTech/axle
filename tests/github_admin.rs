@@ -2,8 +2,7 @@
 //! GitHub stubbed: owner auth, storing and checking a token, storing an App, revoking, and
 //! no secret in any answer.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -3,7 +3,7 @@
 //! after the grace, and line prefixes.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

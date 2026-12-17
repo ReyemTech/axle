@@ -2,8 +2,7 @@
 //! after the writers' deltas (inserts, merges, reprices), after a rebuild, after the
 //! migration's backfill, under concurrent writers and rebuilds, and per scope.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

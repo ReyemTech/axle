@@ -3,8 +3,8 @@
 //! record) is taken over with the earlier claim time, a seeded send blocks every claim, and
 //! only the attempt holding the claim may finish it.
 
-#[macro_use]
-mod common;
+#[cfg(feature = "pg-tests")]
+use crate::common;
 
 use std::sync::Arc;
 

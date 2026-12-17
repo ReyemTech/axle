@@ -5,9 +5,7 @@
 //! with the target on SQLite and on Postgres; the source is always a SQLite store seeded with
 //! raw SQL and exported, so the archive is exactly what `axl move` sends.
 
-#[allow(unused_macros)]
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

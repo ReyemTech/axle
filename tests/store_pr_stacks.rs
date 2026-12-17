@@ -1,9 +1,6 @@
 //! PR stacks in the store: a task holds several PRs, read back in stack order; linking
 //! appends, unlinking removes one, and the task's current PR is its last open one.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::clock::TestClock;

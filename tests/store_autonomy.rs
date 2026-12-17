@@ -1,8 +1,7 @@
 //! Autonomy's store reads: progress and re-arm marks, the open-task rule, and session
 //! billing.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

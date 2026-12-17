@@ -3,8 +3,7 @@
 //! SQLite, same to same), counters move past imported seqs, and an import that conflicts or
 //! is cut short commits nothing.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::future::Future;

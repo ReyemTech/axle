@@ -1,8 +1,7 @@
 //! Autonomy's resume: the Axle block after K nudges without progress
 //! (`TaskService::block_for_autonomy`) and the resume pass (`AutonomyService::tick`).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

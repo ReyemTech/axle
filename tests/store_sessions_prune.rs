@@ -1,8 +1,7 @@
 //! The session prune (`Store::prune_idle_sessions`): dead, empty sessions (one-shot runs such
 //! as `codex review`) are hidden from session lists, then deleted.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -4,8 +4,7 @@
 //! The usual set: parent PR #5 (`feat/5` → `main`) and its siblings #6 (`feat/6`) and #7
 //! (`feat/7`), both targeting `feat/5`, each linked to its own task.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

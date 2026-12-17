@@ -3,8 +3,7 @@
 //! and direct messages from the human or a peer wake the recipient (a peer's within the
 //! peer guards).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -6,11 +6,8 @@
 //! skips the writes and reads such a beat would only repeat. SQLite mode is unchanged.
 //!
 //! Both modes run on either store (the mode is the server config's backend), so the SQLite
-//! suite pins Postgres mode too. `cargo test --test heartbeat_calls -- --nocapture` prints
+//! suite pins Postgres mode too. `cargo test --test server heartbeat_calls:: -- --nocapture` prints
 //! each mode's calls per method over ten minutes of beats.
-
-#[macro_use]
-mod common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

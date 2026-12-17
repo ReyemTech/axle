@@ -2,8 +2,7 @@
 //! activity attached and bumped, `quiet` at read time, `lost` after a compaction (and
 //! revived by activity), and the rows following a folded agent and project.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

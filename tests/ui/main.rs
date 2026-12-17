@@ -70,6 +70,14 @@ mod tokens;
 mod transport;
 mod wake;
 
+// The `tests/ui_*.rs` files, one module each.
+#[path = "../ui_connect.rs"]
+mod ui_connect;
+#[path = "../ui_settings.rs"]
+mod ui_settings;
+#[path = "../ui_usage.rs"]
+mod ui_usage;
+
 #[path = "../common/pausing_store.rs"]
 mod pausing_store;
 

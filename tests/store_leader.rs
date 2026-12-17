@@ -1,8 +1,5 @@
 //! The leader heartbeat: one unscoped row for the whole database, replaced by each write.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::store::{LeaderHeartbeat, Store};

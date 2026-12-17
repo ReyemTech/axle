@@ -2,8 +2,7 @@
 //! the target project auto-starts them.
 
 // Service tests run on SQLite only; `store_matrix!` is not needed here.
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

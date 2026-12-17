@@ -1,8 +1,7 @@
 //! The batched reads Needs you and the board use instead of one read per item: each gives
 //! what the single-item read gives for every item, on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

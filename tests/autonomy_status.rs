@@ -1,7 +1,6 @@
 //! `AutonomyService::status`: the mode, the project gates and the API budget, read-only.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

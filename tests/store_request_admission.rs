@@ -1,8 +1,7 @@
 //! Work-request admission: the dedupe lookup, the caps and the insert run in one guarded
 //! transaction, so concurrent `task_request` calls cannot duplicate a card or pass a cap.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

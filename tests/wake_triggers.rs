@@ -2,8 +2,7 @@
 //! a session, the covering rule for children of sanctioned tasks, and the peer-wake guards.
 
 // Service tests run on SQLite only; `store_matrix!` is not needed here.
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

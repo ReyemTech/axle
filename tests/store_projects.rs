@@ -2,8 +2,7 @@
 //! source and visibility of projects
 //! (docs/superpowers/specs/2026-12-12-github-app-projects-design.md).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

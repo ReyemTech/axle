@@ -2,8 +2,7 @@
 //! both stores: a write in this process is read back at once, one that bypasses it is seen
 //! within the TTL, scopes stay apart, and the database is read once per TTL.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;

@@ -1,8 +1,7 @@
 //! Machine names (docs/superpowers/specs/2026-11-29-machine-names-design.md): which token
 //! reports which host, the clash check, and renaming a machine's agents with the fold.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

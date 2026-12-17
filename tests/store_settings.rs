@@ -1,8 +1,7 @@
 //! Settings in both stores: set, reset, the append-only change log, and a project fold
 //! carrying the folded project's overrides to the survivor.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

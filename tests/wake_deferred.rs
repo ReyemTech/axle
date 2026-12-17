@@ -2,8 +2,7 @@
 //! recorded in `pending_wakes` and sent, as one wake naming every task, once the session is
 //! idle again (paused wake-ups, quiet hours and the caps still apply then).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -3,8 +3,7 @@
 //! adopted at start, the binding stays signed-state unless `axl serve` sets it, and merges
 //! name the credential GitHub refused.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
