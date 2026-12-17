@@ -221,6 +221,9 @@ pub struct NewTask {
     /// The stage every `blocked_by` link waits for. `None` resolves each link's default
     /// (`TaskService::default_until`), stored resolved.
     pub blocked_until: Option<DependUntil>,
+    /// Size, rationale and explicit requirements; validated by `sizing::NewEstimate::check`.
+    /// The default is a legacy create: size `M`, no requirements.
+    pub estimate: crate::service::sizing::NewEstimate,
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -1208,6 +1211,7 @@ impl TaskService {
         check_body(&new.body)?;
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
+        new.estimate = new.estimate.check()?;
         let mut blockers: Vec<TaskId> = Vec::with_capacity(new.blocked_by.len());
         for b in &new.blocked_by {
             if !blockers.contains(b) {
@@ -1341,7 +1345,8 @@ impl TaskService {
                 task.request_chain = r.lineage.chain;
                 task.request_dedupe_key = Some(r.dedupe_key);
             }
-            let event = self.event(task.id, by.actor(), kind, None, None);
+            let event =
+                self.event(task.id, by.actor(), kind, None, new.estimate.created_payload());
             let mut first = first_message(&task, reply_to);
             first.importance = importance;
             // The covering rule was read from a snapshot; the store re-checks it under the
@@ -1581,8 +1586,8 @@ impl TaskService {
             request_dedupe_key: None,
             rank: None,
             priority: new.priority.unwrap_or_default(),
-            size: crate::store::TaskSize::default(),
-            requirements: crate::store::TaskRequirements::default(),
+            size: new.estimate.size_or_default(),
+            requirements: new.estimate.checked_requirements(),
         }
     }
 
@@ -1670,7 +1675,13 @@ impl TaskService {
             Some(format!("held with {}", running.id)),
             None,
         );
-        let child_event = self.event(child.id, actor, TaskEventKind::Created, None, None);
+        let child_event = self.event(
+            child.id,
+            actor,
+            TaskEventKind::Created,
+            None,
+            new.estimate.created_payload(),
+        );
         let moved_event = self.event(
             running.id,
             actor,

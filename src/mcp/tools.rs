@@ -1451,6 +1451,8 @@ impl AxleMcp {
             priority: p.priority.map(Into::into),
             blocked_by,
             blocked_until: p.blocked_until.map(Into::into),
+            // Size and requirements reach `task_create` with the MCP surface (sizing 4/7).
+            estimate: Default::default(),
         };
         let created = match p.from_message {
             Some(m) => {

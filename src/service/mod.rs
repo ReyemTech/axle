@@ -25,6 +25,7 @@ pub mod rank;
 pub mod receiver;
 pub mod review_local;
 pub mod settings;
+pub mod sizing;
 pub mod stalls;
 pub mod stats;
 pub mod task_fit;
