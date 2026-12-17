@@ -6,7 +6,7 @@
 .SH NAME
 axl\-serve \- Run the coordination server (needs DATABASE_URL; see AXL_UI_AUTH for UI sign\-in)
 .SH SYNOPSIS
-\fBaxl serve\fR [\fB\-\-bind\fR \fIBIND\fR] [\fB\-\-trusted\-header\fR \fINAME\fR]
+\fBaxl serve\fR [\fB\-\-bind\fR \fIBIND\fR] [\fB\-\-trusted\-header\fR \fINAME\fR] [\fB\-\-role\fR \fIROLE\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -20,6 +20,9 @@ Address to listen on; overrides AXL_BIND (default 127.0.0.1:7420)
 .TP
 \fB\-\-trusted\-header\fR \fI<NAME>\fR
 Sign UI requests in by this header (set by an auth proxy such as oauth2\-proxy) instead of the admin secret; overrides AXL_TRUSTED_HEADER. Only safe when the proxy strips the header from client requests
+.TP
+\fB\-\-role\fR \fI<ROLE>\fR
+Which parts run: web (the API, MCP, UI and event streams), worker (background work, probes and metrics only) or all (both; the default). api is an alias of web. Overrides AXL_ROLE
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
