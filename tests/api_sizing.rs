@@ -664,7 +664,12 @@ store_matrix!(
         let note = inbox["available_note"].as_str().unwrap();
         assert!(note.contains("2 more claimable task(s)"), "{note}");
         assert!(note.contains("maximum (50)"), "{note}");
-        assert!(note.contains("task_list"), "{note}");
+        assert!(
+            note.contains("`task_list` for your project without `status`"),
+            "{note}"
+        );
+        assert!(note.contains("lease_expires_at"), "{note}");
+        assert!(!note.contains("status: open"), "{note}");
         assert!(!note.contains("raise"), "{note}");
         // Below the maximum, raising the limit is the advice.
         let inbox = ok(&worker, "fetch_inbox", json!({"show_all": true})).await;

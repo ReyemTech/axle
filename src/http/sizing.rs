@@ -176,7 +176,7 @@ async fn recommended(
                 show_all: "?show_all=true",
                 more: "?limit=",
                 max: RECOMMENDED_MAX,
-                beyond: "`GET /v1/tasks?status=open`, paged with `after`/`next`,",
+                beyond: "`GET /v1/tasks` without `status`, paged with `after`/`next`,",
             },
         ),
     })))

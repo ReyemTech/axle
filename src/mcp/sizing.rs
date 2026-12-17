@@ -143,7 +143,7 @@ pub struct NoteHints<'a> {
     pub more: &'a str,
     /// The most that limit allows.
     pub max: usize,
-    /// What lists every open task once the limit is at `max` (unranked, paged).
+    /// What lists every task of the project once the limit is at `max` (unranked, paged).
     pub beyond: &'a str,
 }
 
@@ -164,7 +164,8 @@ pub fn hidden_note(view: &FitView, hints: &NoteHints<'_>) -> Option<String> {
         parts.push(if view.tasks.len() >= hints.max {
             format!(
                 "{cut} more claimable task(s) are past the limit, which is at its maximum \
-                 ({}); {} lists every open task, unranked.",
+                 ({}); {} lists every task, unranked: the claimable ones are `open`, or \
+                 `claimed` / `planning` with `lease_expires_at` in the past.",
                 hints.max, hints.beyond
             )
         } else {
@@ -293,7 +294,7 @@ impl AxleMcp {
                     show_all: "show_all: true",
                     more: "available_limit",
                     max: super::tools::AVAILABLE_MAX,
-                    beyond: "`task_list` with `status: open`, paged with `after`/`next`,",
+                    beyond: "`task_list` for your project without `status`, paged with `after`/`next`,",
                 },
             ),
         ))
