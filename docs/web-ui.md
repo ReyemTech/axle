@@ -529,7 +529,9 @@ It has two tabs:
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
-    `N missing`, see [keeping the App in sync](delivery.md#keeping-the-app-in-sync)) and
+    `N missing`, with a **What the GitHub App is missing** disclosure holding the same
+    checklist as its Needs you cards, see
+    [keeping the App in sync](delivery.md#keeping-the-app-in-sync)) and
     **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
     are this server's own figures, in memory: a restart resets them, and with several
     replicas each shows its own.
@@ -859,11 +861,18 @@ CI escalation applies using the configured delay.
   write token (`AXL_GITHUB_MERGE_TOKEN`) to post `@codex review`, or Codex left Axle's own
   request unanswered (it answers only people); its agent was told to post it. With **Open the PR** and a link to the task; it goes away once Codex reviews the head.
 - **GitHub App settings**: the server's check of its GitHub App (at start and daily) found
-  a permission, event or webhook setting Axle asks for missing, or an installation that has
-  not accepted one ("GitHub App axle-acme is missing 2 settings", with the list). **Open the
-  App's permissions** opens the App's Permissions & events page on GitHub, and a second link
-  the installation's page where its admin accepts. Run `axl github app sync` to fix; one
-  card however often the check runs, gone once the App is in sync
+  something Axle asks for missing. The cards are split by who can act: the server admin (the
+  UI of `axl serve`) gets one card for the App's own permissions, events and webhook ("GitHub
+  App axle-acme is missing 3 settings"); each installation gets its own card in the scope
+  that bound it ("Installation on acme needs to accept new permissions"), with only what it
+  has not accepted. Each lists the items as a checklist grouped by where you act, in GitHub's
+  words: **On the App's Permissions & events page** ("Repository permissions › Pull
+  requests: Read-only → **Read and write**", "Subscribe to events › **Merge group**"),
+  **Webhook**, and **On acme's installation** ("Review request, then accept"). **Open on
+  GitHub** opens the card's page; **Check again** runs the check now (at most once every
+  30 seconds per server), and the card goes away when it finds that part in sync. `axl
+  github app sync` does the same from a terminal and also pushes the webhook. Dismissing
+  one installation's card leaves the others
   ([keeping the App in sync](delivery.md#keeping-the-app-in-sync)).
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",

@@ -482,13 +482,14 @@ pub struct NeedCard {
     /// version the decision applies to.
     pub request_head: Option<String>,
     pub request_version: Option<i64>,
-    /// For review-cap cards: the PR; for the GitHub App card: the first installation's
-    /// settings page (where its admin accepts new permissions).
+    /// For review-cap cards: the PR.
     pub pr_url: Option<String>,
     /// For stalled cards: what the actions act on.
     pub stall: Option<StallCard>,
     /// For handoff-ready cards: the handoff Cancel acts on.
     pub handoff_id: Option<String>,
+    /// For GitHub App cards: what to change, grouped by where (`ui::github_app`).
+    pub app_checklist: Option<super::github_app::AppChecklist>,
     /// For cards about a task: its priority (a chip unless normal; orders cards of one kind).
     pub priority: Option<Priority>,
     /// For No progress cards: the project whose autonomy the card can turn off.
@@ -762,6 +763,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         autonomy_project: None,
         stall: None,
         handoff_id: None,
+        app_checklist: None,
         key: format!("reply:{}", m.id),
         fingerprint: fingerprint(&[&m.id.to_string()]),
         about: None,
@@ -828,6 +830,7 @@ async fn cards_from(
                 autonomy_project: None,
                 stall: None,
                 handoff_id: None,
+                app_checklist: None,
                 key: format!("request:{}", t.id),
                 fingerprint: fingerprint(&[&t.version.to_string()]),
                 about: Some(t.id),
@@ -901,6 +904,7 @@ async fn cards_from(
                 autonomy_project: None,
                 stall: None,
                 handoff_id: None,
+                app_checklist: None,
                 key: format!("plan:{}", t.id),
                 fingerprint: plan_fp,
                 about: Some(t.id),
@@ -969,6 +973,7 @@ async fn cards_from(
                 autonomy_project: None,
                 stall: None,
                 handoff_id: None,
+                app_checklist: None,
                 key: format!("review:{}", t.id),
                 fingerprint: fingerprint(&[&since(at)]),
                 about: Some(t.id),
@@ -1012,10 +1017,8 @@ async fn cards_from(
     if want(Source::Handoffs) {
         cards.extend(handoff_needs(state, labels, now).await?);
     }
-    if want(Source::GithubApp)
-        && let Some(card) = github_app_need(state, now)
-    {
-        cards.push(card);
+    if want(Source::GithubApp) {
+        cards.extend(github_app_needs(state, now).await);
     }
     if want(Source::WaitingOnAgents) {
         cards.extend(waiting_needs(state, labels, now).await?);
@@ -1079,6 +1082,7 @@ async fn cards_from(
                 autonomy_project: None,
                 stall: None,
                 handoff_id: None,
+                app_checklist: None,
                 key: format!("reply:{}", m.id),
                 fingerprint: fingerprint(&[&m.id.to_string()]),
                 about: None,
@@ -1288,6 +1292,7 @@ async fn repeated_dequeue_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             priority: Some(task.priority),
             also_unblocks: Vec::new(),
             subject: None,
@@ -1403,6 +1408,7 @@ async fn fixer_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("{}:{}", Need::PrFixer.key(), t.id),
             fingerprint: fingerprint(&[&t.id.to_string()]),
             about: Some(t.id),
@@ -1573,6 +1579,7 @@ async fn delivery_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("{}:{}", need.key(), t.id),
             fingerprint: delivery_fp,
             about: Some(t.id),
@@ -1729,6 +1736,7 @@ async fn conflict_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("pr-conflict:{}", t.id),
             fingerprint: pr_fp(&pr),
             about: Some(t.id),
@@ -1938,6 +1946,7 @@ async fn overlap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("pr-overlap:{}:{}", a.id, o.task.id),
             fingerprint: overlap_fp,
             about: Some(a.id),
@@ -1953,43 +1962,35 @@ async fn overlap_needs(
     Ok(cards)
 }
 
-/// The one "GitHub App settings" card: what the last check of the App's settings found
-/// missing (`service::github_app_sync`), with the App's **Permissions & events** page as
-/// its link and the first installation's settings page (where its admin accepts) as its
-/// second. One card however often the check runs: its fingerprint is what is missing, so a
-/// dismissal holds until that changes; it goes away when a check finds the App in sync.
-fn github_app_need(state: &AppState, now: OffsetDateTime) -> Option<NeedCard> {
-    let drift = state.app_drift.drift()?;
+/// The "GitHub App settings" cards: what the last check of the App's settings found
+/// missing (`service::github_app_sync`), split by who can act (`github_app::audience`). The
+/// server admin gets one card for the App's own settings (permissions, events, webhook),
+/// linked to its **Permissions & events** page; each installation bound in this scope gets
+/// its own card, linked to its settings page, where its admin accepts. Each card's
+/// fingerprint is what it lists, so dismissing one leaves the others; all go away when a
+/// check finds the App in sync.
+async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard> {
+    use super::github_app::{app_checklist, audience, bound_installations, installation_checklist};
+    let Some(drift) = state.app_drift.drift() else {
+        return Vec::new();
+    };
     let r = &drift.report;
-    let mut lines = r.lines();
-    if r.diff.needs_owner() {
-        lines.push(format!(
-            "Add them on the App's settings page: {}",
-            r.permissions_url
-        ));
-    }
-    for i in &r.installations {
-        lines.push(format!(
-            "Accept them on {}'s installation: {}",
-            i.account, i.url
-        ));
-    }
-    lines.push("Run `axl github app sync` to fix.".to_string());
-    let missing = r.missing_count();
-    Some(NeedCard {
+    let bound = if r.installations.is_empty() {
+        Vec::new()
+    } else {
+        bound_installations(state).await
+    };
+    let aud = audience(r, state.instance_admin, &bound);
+    let card = |title: String, href: String, key: String, sig: String, list| NeedCard {
         need: Need::GithubApp,
         class: Need::GithubApp.class(),
         aspect: "blocked",
-        title: format!(
-            "GitHub App {} is missing {missing} setting{}",
-            r.slug,
-            if missing == 1 { "" } else { "s" }
-        ),
-        href: r.permissions_url.clone(),
+        title,
+        href,
         project: None,
         agent: None,
         task_title: None,
-        preview: Some(lines.join(" · ")),
+        preview: None,
         plan_html: None,
         waited: waited(now, drift.since),
         since: drift.since.format(&Rfc3339).unwrap_or_default(),
@@ -2002,17 +2003,46 @@ fn github_app_need(state: &AppState, now: OffsetDateTime) -> Option<NeedCard> {
         reply_task: None,
         request_head: None,
         request_version: None,
-        pr_url: r.installations.first().map(|i| i.url.clone()),
+        pr_url: None,
         autonomy_project: None,
         stall: None,
         handoff_id: None,
-        key: format!("github-app:{}", r.app_id),
-        fingerprint: fingerprint(&[&r.signature()]),
+        app_checklist: Some(list),
+        key,
+        fingerprint: fingerprint(&[&sig]),
         about: None,
         also_unblocks: Vec::new(),
         subject: None,
         priority: None,
-    })
+    };
+    let mut cards = Vec::new();
+    if aud.app {
+        let missing = r.diff.webhook.len() + r.diff.permissions.len() + r.diff.events.len();
+        cards.push(card(
+            format!(
+                "GitHub App {} is missing {missing} setting{}",
+                r.slug,
+                if missing == 1 { "" } else { "s" }
+            ),
+            r.permissions_url.clone(),
+            format!("github-app:{}", r.app_id),
+            r.app_signature(),
+            app_checklist(r),
+        ));
+    }
+    for i in aud.installations {
+        cards.push(card(
+            format!(
+                "Installation on {} needs to accept new permissions",
+                i.account
+            ),
+            i.url.clone(),
+            format!("github-app:{}:installation:{}", r.app_id, i.id),
+            i.signature(),
+            installation_checklist(i),
+        ));
+    }
+    cards
 }
 
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
@@ -2118,6 +2148,7 @@ async fn review_cap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("review-cap:{}", t.id),
             fingerprint: fingerprint(&[&number.to_string(), &pr.review_rounds.to_string()]),
             about: Some(t.id),
@@ -2163,6 +2194,7 @@ async fn review_cap_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("review-round:{}", t.id),
             fingerprint: fingerprint(&[&number.to_string(), &head]),
             about: Some(t.id),
@@ -2261,6 +2293,7 @@ async fn stalled_needs(
                 can_redispatch: st.kind == StallKind::Delegation,
             }),
             handoff_id: None,
+            app_checklist: None,
             key: format!("stalled:{}:{}", st.kind.as_str(), st.id),
             fingerprint: fingerprint(&[&st.since.format(&Rfc3339).unwrap_or_default()]),
             about: st.task.as_ref().map(|t| t.id),
@@ -2338,6 +2371,7 @@ async fn handoff_needs(
             pr_url: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            app_checklist: None,
             key: format!("handoff-ready:{}", h.id),
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
@@ -2392,6 +2426,7 @@ async fn handoff_needs(
             autonomy_project: None,
             stall: None,
             handoff_id: Some(h.id.to_string()),
+            app_checklist: None,
             key: format!("handoff-loaded:{}", h.id),
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
@@ -2483,6 +2518,7 @@ async fn blocked_on_you(
             autonomy_project: stopped.as_ref().map(|_| t.project_id.to_string()),
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("{}:{}", need.key(), t.id),
             fingerprint: fingerprint(&[&block.reason, &at.format(&Rfc3339).unwrap_or_default()]),
             about: Some(t.id),
@@ -2539,6 +2575,7 @@ async fn waiting_needs(
             autonomy_project: Some(w.project.to_string()),
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("waiting-on-agents:{}", w.project),
             fingerprint: fingerprint(&[&w.count.to_string(), &w.reason]),
             about: None,
@@ -2599,6 +2636,7 @@ async fn planning_stops(
             autonomy_project: Some(n.project.to_string()),
             stall: None,
             handoff_id: None,
+            app_checklist: None,
             key: format!("no-progress:{}", n.task),
             fingerprint: fingerprint(&[
                 &n.nudge.to_string(),

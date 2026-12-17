@@ -581,8 +581,25 @@ async fn health_panel_html(
     let h = state.engine_api().health(window).await;
     let app_settings = state.app_drift.summary().map(|(_, missing)| match missing {
         0 => "in sync".to_string(),
-        n => format!("{n} missing (run axl github app sync)"),
+        n => format!("{n} missing"),
     });
+    // What this viewer can act on, as the Needs you cards list it (`ui::github_app`).
+    let app_checklist = match state.app_drift.drift() {
+        Some(d) => {
+            use super::github_app::{audience, audience_checklist, bound_installations};
+            let bound = if d.report.installations.is_empty() {
+                Vec::new()
+            } else {
+                bound_installations(state).await
+            };
+            let list = audience_checklist(
+                &d.report,
+                &audience(&d.report, state.instance_admin, &bound),
+            );
+            (!list.groups.is_empty()).then_some(list)
+        }
+        None => None,
+    };
     let labels: Vec<&str> = h
         .runtime
         .iter()
@@ -592,6 +609,7 @@ async fn health_panel_html(
     Ok(HealthPanel {
         h,
         app_settings,
+        app_checklist,
         names,
         stage_query: stage_query(q),
     }
@@ -610,6 +628,8 @@ struct HealthPanel {
     /// The GitHub App's settings against the manifest (`service::github_app_sync`): "in
     /// sync" or "N missing"; `None` before the server checked an App.
     app_settings: Option<String>,
+    /// The missing settings this viewer can act on, grouped by where (`ui::github_app`).
+    app_checklist: Option<super::github_app::AppChecklist>,
     /// The budgets' App installations' accounts, read once for the panel.
     names: super::reason::InstallationNames,
     /// [`stage_query`], kept on the window links.

@@ -16,6 +16,13 @@
   <div class="counter"><dt class="label">Log kept</dt><dd class="value">{% if h.retention_days == 0 %}forever{% else %}{{ h.retention_days }} days{% endif %}</dd></div>
   {% endif %}
 </dl>
+{% if let Some(c) = app_checklist %}
+<details class="engine-note app-settings-missing">
+  <summary>What the GitHub App is missing</summary>
+  {% include "_github_app_checklist.html" %}
+  <p class="muted">Check again from the card in Needs you, or run <code>axl github app sync</code>.</p>
+</details>
+{% endif %}
 {% if self.bare() %}
 {% if self.off() %}
 {% call ui::empty_with() %}The delivery engine is off: it runs whenever a GitHub credential is configured (<code>AXL_GITHUB_TOKEN</code>, a stored token or the GitHub App). It then reads your repos' pull requests, keeps the tasks' delivery up to date and acts for every delivery rule.{% endcall %}

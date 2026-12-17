@@ -23,6 +23,7 @@ pub mod components;
 pub mod connect;
 pub mod delivery;
 mod engine;
+pub mod github_app;
 pub mod github_credentials;
 pub mod handoff;
 pub mod home;
@@ -985,6 +986,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/needs", get(needs::needs_page))
         .route("/ui/needs/hide", post(actions::needs_hide))
         .route("/ui/needs/unhide", post(actions::needs_unhide))
+        .route("/ui/github-app/check", post(github_app::check_again))
         .route("/ui/inbox", get(activity::inbox_redirect))
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))

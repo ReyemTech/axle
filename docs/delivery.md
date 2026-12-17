@@ -658,14 +658,27 @@ sync, 3 on drift ([`axl github`](cli.md#axl-github)).
 
 **The server checks too**, at start and then daily, with the stored App: the same
 comparison, read only, except that it does not compare the webhook URL (an App may deliver
-through a proxy at another address). When something is missing it raises **one** Needs you
-card, "GitHub App settings", listing what is missing with links to the App's permissions
-page and the installation to accept on, and "Run `axl github app sync` to fix". The daily
-check does not raise it again while the same things are missing (a dismissal holds until
-they change), and the card goes away once a check, the server's or `axl github app sync`'s,
-finds the App in sync. The Engine page's Health tab shows **App settings: in sync** or
-**N missing**. The check is held in memory, so after a restart the card returns with the
-first check.
+through a proxy at another address). When something is missing it raises Needs you cards,
+split by who can act:
+
+- **The App's own settings** (permissions, events, webhook): one card, "GitHub App axle-acme
+  is missing N settings", for the server admin only (the UI of `axl serve`; an embedder that
+  turns `instance_admin` off hides it from its tenants).
+- **Each installation**: its own card, "Installation on acme needs to accept new
+  permissions", in the scope that bound that installation, listing only what it lacks.
+  Dismissing one leaves the others.
+
+Each card is a checklist in GitHub's words, grouped by where you act: **On the App's
+Permissions & events page** ("Repository permissions › Pull requests: Read-only → **Read and
+write**", "Subscribe to events › **Merge group**"), **Webhook** (pushed by `axl github app
+sync`; the server's own check only reports it), and **On acme's installation** ("Review
+request, then accept"). **Check again** runs the check now (at most once every 30 seconds
+per server; it opens nothing), and a card goes away when the check finds it in sync. The
+daily check does not raise a card again while the same things are missing (a dismissal holds
+until they change), and the cards go away once a check, the server's or `axl github app
+sync`'s, finds the App in sync. The Engine page's Health tab shows **App settings: in sync**
+or **N missing**, with the same checklist. The check is held in memory, so after a restart
+the cards return with the first check.
 
 **With tokens.** Without an App, store a read token and, for merges and review requests, a
 merge token:

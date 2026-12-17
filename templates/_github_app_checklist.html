@@ -1,0 +1,13 @@
+{# The GitHub App's missing settings as a checklist, grouped by where to act (ui::github_app). Needs `c`: an AppChecklist. #}
+<div class="app-checklist">
+{% for g in c.groups %}
+  <section class="app-checklist-group">
+    <h4 class="app-checklist-head">{% if let Some(h) = g.href %}<a href="{{ h }}" rel="noopener noreferrer" target="_blank">{{ g.heading }}</a>{% else %}{{ g.heading }}{% endif %}</h4>
+    {% if let Some(l) = g.lead %}<p class="app-checklist-note">{{ l }}</p>{% endif %}
+    <ul>
+    {% for r in g.rows %}<li>{{ r.head }}{% if !r.bold.is_empty() %}<strong>{{ r.bold }}</strong>{% endif %}</li>{% endfor %}
+    </ul>
+    {% if let Some(nt) = g.note %}<p class="app-checklist-note muted">{{ nt }}</p>{% endif %}
+  </section>
+{% endfor %}
+</div>

@@ -16,7 +16,7 @@ const ENV_MERGE: &str = "ghp_envMergeSecretLMNO";
 
 /// An app whose GitHub API is `stub`, with `AXL_SECRET_KEY`, the env tokens in `env`,
 /// and one project on `acme/web`.
-async fn gh_app(stub: &GithubStub, env: &[(&'static str, &'static str)]) -> App {
+pub(super) async fn gh_app(stub: &GithubStub, env: &[(&'static str, &'static str)]) -> App {
     let url = stub.url.clone();
     let env = env.to_vec();
     let app = app_with(move |c| {

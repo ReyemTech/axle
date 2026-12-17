@@ -1702,7 +1702,7 @@ fn stall_error(e: crate::service::stalls::StallError) -> UiError {
     }
 }
 
-fn back_to_needs(back: &str) -> Response {
+pub(super) fn back_to_needs(back: &str) -> Response {
     see_other(&needs_return(back).unwrap_or_else(|| "/ui/board#needs-you".into()))
 }
 

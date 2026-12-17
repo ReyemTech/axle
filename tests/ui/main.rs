@@ -73,6 +73,10 @@ mod wake;
 #[path = "../common/pausing_store.rs"]
 mod pausing_store;
 
+#[path = "../common/app_key.rs"]
+#[allow(dead_code)]
+mod app_key;
+
 #[path = "../common/github_stub.rs"]
 #[allow(dead_code)]
 mod github_stub;
