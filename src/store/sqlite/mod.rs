@@ -51,6 +51,7 @@ mod agents;
 mod archive;
 mod auth;
 mod autonomy;
+mod branch_hunks;
 mod delegations;
 mod delivery;
 mod delivery_merges;
@@ -1677,6 +1678,14 @@ impl Store for SqliteStore {
 
     async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>> {
         SqliteStore::task_push(self, task).await
+    }
+
+    async fn record_branch_hunks(&self, w: &super::BranchHunksWrite<'_>) -> StoreResult<bool> {
+        SqliteStore::record_branch_hunks(self, w).await
+    }
+
+    async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<super::BranchHunks>> {
+        SqliteStore::task_branch_hunks(self, task).await
     }
 
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {

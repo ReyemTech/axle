@@ -627,7 +627,8 @@ pub async fn seed_later(raw: &RawDb) {
 }
 
 /// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
-/// `seed_rollups` and `seed_delivery_merges`: a row in every scoped table.
+/// `seed_rollups`, `seed_delivery_merges` and `seed_branch_hunks`: a row in every scoped
+/// table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -637,6 +638,21 @@ pub async fn seed_all(raw: &RawDb) {
     seed_webhooks(raw).await;
     seed_rollups(raw).await;
     seed_delivery_merges(raw).await;
+    seed_branch_hunks(raw).await;
+}
+
+/// Task `K1`'s branch hunks, as the push hook sent them.
+pub async fn seed_branch_hunks(raw: &RawDb) {
+    raw.execute(&format!(
+        "INSERT INTO task_branch_hunks (task_id, branch, head, source, hunks, observed_at, \
+         updated_at) VALUES ('{K1}', 'feat/x', '{}', 'hook', \
+         '{{\"files\":[{{\"path\":\"src/a.rs\",\"status\":\"modified\",\"ranges\":[[3,9]]}}],\"truncated\":false}}', \
+         {}, {})",
+        "a".repeat(40),
+        ts(30),
+        ts(30)
+    ))
+    .await;
 }
 
 /// Two merges of `acme/web` (one reverting the other), a counted file of the first, and

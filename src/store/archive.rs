@@ -590,6 +590,10 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("operational log, rebuilt by the next observes"),
     },
     TableSpec {
+        name: "task_branch_hunks",
+        decision: Decision::Skipped("derived: the next push or PR read records each branch again"),
+    },
+    TableSpec {
         name: "engine_patch_drift",
         decision: Decision::Skipped("operational counters, rebuilt by the next webhook patches"),
     },

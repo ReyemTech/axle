@@ -12,6 +12,7 @@ mod agents;
 mod archive;
 mod auth;
 mod autonomy;
+mod branch_hunks;
 mod delegations;
 mod delivery;
 mod done_ack;

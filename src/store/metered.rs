@@ -2550,6 +2550,16 @@ impl Store for MeteredStore {
         self.timed("task_push", self.inner.task_push(task)).await
     }
 
+    async fn record_branch_hunks(&self, w: &super::BranchHunksWrite<'_>) -> StoreResult<bool> {
+        self.timed("record_branch_hunks", self.inner.record_branch_hunks(w))
+            .await
+    }
+
+    async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<super::BranchHunks>> {
+        self.timed("task_branch_hunks", self.inner.task_branch_hunks(task))
+            .await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.timed("declare_paths", self.inner.declare_paths(d))
             .await
