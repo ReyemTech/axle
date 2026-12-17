@@ -2774,6 +2774,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn resume_late_links(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        self.timed("resume_late_links", self.inner.resume_late_links(now))
+            .await
+    }
+
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
         self.timed("delivery_settled", self.inner.delivery_settled(since))
             .await

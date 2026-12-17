@@ -2188,6 +2188,11 @@ impl Store for PausingStore {
         self.inner.delivery_in_flight().await
     }
 
+    async fn resume_late_links(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
+        self.before("resume_late_links").await;
+        self.inner.resume_late_links(now).await
+    }
+
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
         self.before("delivery_settled").await;
         self.maybe_fail("delivery_settled")?;

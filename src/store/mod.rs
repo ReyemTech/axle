@@ -747,6 +747,13 @@ pub trait Store: Send + Sync {
     /// `waiting_since` is the task's newest `task_stages.reached_at` (its `updated_at`
     /// without one).
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
+    /// Moves each `done` task with an open late link (a numbered PR linked after `done_at`,
+    /// state `open`), in a project with delivery stages and whose own stage has not reached
+    /// Merged, into `delivering`, as `link_pr` now does on such a link: for links made
+    /// before it did. Writes what that link writes (stage In PR, a `pr_linked` event with
+    /// `resumed`, the parent rule). Guarded on `status = 'done'`, so a task moves once;
+    /// returns the tasks it moved.
+    async fn resume_late_links(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>>;
     /// The rows `delivery_in_flight` would list for tasks that just left it: `done`, or at
     /// their project's last stage (never `cancelled`), with `updated_at` at or after `since`.
     /// The delivery engine decides on them a while longer.

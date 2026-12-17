@@ -2316,3 +2316,109 @@ store_matrix!(
         assert_eq!(kind, DecisionKind::Action, "{reason}");
     }
 );
+
+// A task done before PR #9 was linked, linked while links did not yet start delivery: the
+// rules skip its PR because the task is done. Once `resume_late_links` moves it into
+// delivering, the review round and auto-merge decide on the PR again.
+store_matrix!(resumed_late_link_is_decided_again, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::clock::Clock as _;
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    tasks
+        .complete(&owner, t.id, Completion::default())
+        .await
+        .unwrap();
+    clock.advance(Duration::minutes(1));
+    delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+    delivery
+        .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_task(t.id).await.unwrap().unwrap().status,
+        axle::domain::TaskStatus::Done
+    );
+    let mut s = snapshot("passing");
+    s.reviews
+        .items
+        .push(codex_review("0ld00000", 2, T0 - Duration::hours(1)));
+    s.taken_at = clock.now();
+    store_snapshot(&store, &s).await;
+    let newest = |store: Arc<dyn Store>, rule: &'static str| async move {
+        store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some(rule.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .max_by_key(|r| (r.last_seen_at, r.id))
+    };
+
+    pass(&store, &clock).run().await;
+    let round = newest(store.clone(), "review_round")
+        .await
+        .expect("decided");
+    assert_eq!(round.decision, DecisionKind::Skip, "{round:?}");
+    assert!(round.reason.contains("task is done"), "{round:?}");
+
+    clock.advance(Duration::minutes(1));
+    let moved = store.resume_late_links(clock.now()).await.unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].status, axle::domain::TaskStatus::Delivering);
+    let mut s = s.clone();
+    s.change.head_sha = "aaaaaaaa2".into();
+    s.taken_at = clock.now();
+    store_snapshot(&store, &s).await;
+    pass(&store, &clock).run().await;
+    let round = newest(store.clone(), "review_round").await.unwrap();
+    assert_eq!(round.decision, DecisionKind::Action, "{round:?}");
+    for rule in ["review_round", "auto_merge"] {
+        if let Some(row) = newest(store.clone(), rule).await {
+            assert!(
+                !row.reason.contains("task is done") && !row.reason.contains("not delivering"),
+                "{rule}: {row:?}"
+            );
+        }
+    }
+});

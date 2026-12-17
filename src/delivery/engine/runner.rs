@@ -296,6 +296,24 @@ impl Engine {
             .await;
         report.finished = finished;
         report.failed = failed;
+        // A done task whose PR was linked late, before links started delivery themselves,
+        // goes back to delivering, so this pass's rules act on its PR.
+        if reconcile {
+            match self.store.resume_late_links(now).await {
+                Ok(moved) => {
+                    for t in moved {
+                        (self.log)(format!(
+                            "engine: delivery resumed for {}: a PR linked after it was done",
+                            t.id
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errored = true;
+                    (self.log)(format!("engine: resume late links: {e}"));
+                }
+            }
+        }
         report.decided = self.rules.run().await.prs;
         // A follow-up round its creator left open on a PR that ended meanwhile: no
         // projection reaches a terminal PR again. Boxed: the leader loop's stack is tight.
