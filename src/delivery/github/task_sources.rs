@@ -271,11 +271,17 @@ impl GithubTaskSource {
                 .import(
                     NewTask {
                         project_id: binding.project.id,
-                        title: issue
-                            .title
-                            .chars()
-                            .take(crate::service::messages::SUBJECT_MAX)
-                            .collect(),
+                        title: format!(
+                            "[Untrusted GitHub issue title] {}",
+                            issue
+                                .title
+                                .chars()
+                                .take(
+                                    crate::service::messages::SUBJECT_MAX
+                                        - "[Untrusted GitHub issue title] ".chars().count(),
+                                )
+                                .collect::<String>()
+                        ),
                         body: issue.body.clone().unwrap_or_default(),
                         priority: issue_priority(&issue, &binding.priority_labels),
                         ..NewTask::default()

@@ -15,7 +15,7 @@ The GitHub credential needs Issues read access to validate and import Issues, an
 
 Axle re-reads the issue before import. Webhook payloads provide identity hints only; issue titles, bodies, labels, and project status are not trusted as policy. Repeated webhooks and periodic reconciliation use the issue's stable GitHub node ID to avoid creating duplicate tasks. Removing an intake label after import does not remove the Axle task.
 
-The issue title is used as the task title. The body and source URL appear as clearly marked untrusted context. The normal Axle plan gate applies: an imported task that requires a plan remains in planning until approved.
+The issue title is retained in the task title with an `[Untrusted GitHub issue title]` prefix so it remains visibly source content wherever the title is shown. The body and source URL appear as clearly marked untrusted context. The normal Axle plan gate applies: an imported task that requires a plan remains in planning until approved.
 
 Task detail pages show a **GitHub issue** link. Axle queues acceptance and start comments and a completion comment as durable effects. Completion effects run only when the task reaches `done` after its configured delivery stages; cancelled tasks and intermediate delivery stages do not close the issue. Effects retry after API failures, and comment markers let retries reconcile ambiguous responses.
 
