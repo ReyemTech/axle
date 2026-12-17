@@ -536,7 +536,11 @@ impl AppState {
                 .leader
                 .run(shutdown, move || {
                     let state = work_state.clone();
-                    async move {
+                    // Boxed, with the engine boxed inside: the joined loops are tens of KiB,
+                    // and the leader's `select!` and session loop would otherwise move them
+                    // across the stack of whichever thread polls them (a 2 MiB test thread
+                    // overflowed).
+                    Box::pin(async move {
                         // The term signal stops both tickers and the engine's detached prune loop
                         // when PostgreSQL drops this replica's advisory-lock session.
                         let term = state.leader.current().unwrap_or_default();
@@ -586,11 +590,11 @@ impl AppState {
                             },
                             Box::pin(async move {
                                 if run_engine && let Some(engine) = Engine::from_state(&state) {
-                                    Arc::new(engine).run(term).await;
+                                    Box::pin(Arc::new(engine).run(term)).await;
                                 }
                             }),
                         );
-                    }
+                    })
                 })
                 .await;
         }
