@@ -2365,15 +2365,20 @@ store_matrix!(
 
 store_matrix!(
     a_queued_pr_with_an_unresolved_blocking_thread_is_taken_out_once,
-    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false).await }
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, false).await }
 );
 
 store_matrix!(
     a_dequeue_decided_on_an_older_head_sends_nothing,
-    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true).await }
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true, false).await }
 );
 
-async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
+store_matrix!(
+    a_resolved_blocking_thread_is_not_dequeued_from_a_stale_snapshot,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, true).await }
+);
+
+async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool, resolved_live: bool) {
     {
         // #453: queued (by anyone) while a P1 thread raised on an earlier head is still
         // unresolved, with a clean Codex round on the new head.
@@ -2407,6 +2412,22 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
         f.stub.on_body(
             "POST",
             "/graphql",
+            "query($owner: String!, $name: String!, $n: Int!, $after: String)",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"reviewThreads": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "isResolved": resolved_live,
+                        "isOutdated": true,
+                        "path": "docs/guide.md",
+                        "comments": {"nodes": [{"body": "**![P1 Badge](x) Land stateless MCP first**\n\nWhy."}]}
+                    }]
+                }}}}
+            }))],
+        );
+        f.stub.on_body(
+            "POST",
+            "/graphql",
             "dequeuePullRequest",
             vec![StubResponse::ok(json!({
                 "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
@@ -2428,6 +2449,14 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
             return;
         }
         f.pass().await;
+        if resolved_live {
+            assert!(
+                dequeues().is_empty(),
+                "resolved live thread must not dequeue"
+            );
+            assert_eq!(f.newest(9).await.outcome, ActionOutcome::Already);
+            return;
+        }
         assert_eq!(
             dequeues(),
             vec![json!("PR_kwDOacme9")],

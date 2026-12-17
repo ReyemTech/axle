@@ -238,6 +238,62 @@ pub fn hhmm(t: OffsetDateTime) -> String {
 
 type MergeQueueCache = HashMap<(String, i64), (OffsetDateTime, Option<String>)>;
 
+#[derive(serde::Deserialize)]
+struct LiveThreadsResponse {
+    data: Option<LiveThreadsData>,
+    #[serde(default)]
+    errors: Vec<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct LiveThreadsData {
+    repository: Option<LiveThreadsRepository>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveThreadsRepository {
+    pull_request: Option<LiveThreadsPr>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveThreadsPr {
+    review_threads: LiveThreadConnection,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveThreadConnection {
+    nodes: Vec<LiveThread>,
+    page_info: LiveThreadPageInfo,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveThreadPageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveThread {
+    is_resolved: bool,
+    path: Option<String>,
+    comments: LiveThreadComments,
+}
+
+#[derive(serde::Deserialize)]
+struct LiveThreadComments {
+    nodes: Vec<LiveThreadComment>,
+}
+
+#[derive(serde::Deserialize)]
+struct LiveThreadComment {
+    body: String,
+}
+
 /// Which credential posts a comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Poster {
@@ -337,6 +393,63 @@ fn label_color(name: &str) -> &'static str {
 }
 
 impl GithubClient {
+    /// The unresolved review-thread titles currently present on `number`. A partial read is
+    /// an error: callers that use this as a mutation guard must never act on an incomplete
+    /// thread list.
+    pub async fn unresolved_review_thread_titles(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Vec<String>, GhError> {
+        const MAX_PAGES: usize = 10;
+        let mut after: Option<String> = None;
+        let mut titles = Vec::new();
+        for page in 0..MAX_PAGES {
+            let response: LiveThreadsResponse = self
+                .graphql(
+                    repo,
+                    TokenPurpose::Merge,
+                    crate::delivery::engine::github::THREADS_QUERY,
+                    serde_json::json!({
+                        "owner": repo.owner,
+                        "name": repo.name,
+                        "n": number,
+                        "after": after,
+                    }),
+                )
+                .await?;
+            if !response.errors.is_empty() {
+                return Err(GhError::Graphql);
+            }
+            let pr = response
+                .data
+                .and_then(|data| data.repository)
+                .and_then(|repository| repository.pull_request)
+                .ok_or(GhError::Graphql)?;
+            for thread in pr.review_threads.nodes {
+                if thread.is_resolved {
+                    continue;
+                }
+                if let Some(body) = thread.comments.nodes.first().map(|c| c.body.as_str()) {
+                    let title = crate::delivery::github::findings::finding_title(body);
+                    titles.push(if title.is_empty() {
+                        thread.path.unwrap_or_else(|| "a review thread".into())
+                    } else {
+                        title
+                    });
+                }
+            }
+            if !pr.review_threads.page_info.has_next_page {
+                return Ok(titles);
+            }
+            after = pr.review_threads.page_info.end_cursor;
+            if after.is_none() || page + 1 == MAX_PAGES {
+                return Err(GhError::Graphql);
+            }
+        }
+        Err(GhError::Graphql)
+    }
+
     pub fn new(
         api_url: String,
         creds: Arc<dyn GithubCredentials>,
