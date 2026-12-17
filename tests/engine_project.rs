@@ -954,10 +954,11 @@ store_matrix!(
             .await;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].contains("git rebase --onto origin/feat/parent pppp2222 &&"),
+            notes[0].contains("there is no safe command"),
             "{}",
             notes[0]
         );
+        assert!(!notes[0].contains("git rebase --onto"), "{}", notes[0]);
     }
 );
 

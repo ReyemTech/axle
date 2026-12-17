@@ -511,7 +511,7 @@ impl Projector {
                 .iter()
                 .map(|(b, sha)| (b.as_str(), sha.as_str()))
                 .collect();
-            let Some(old_parent_tip) = self
+            let Some(base_tip) = self
                 .restack_base_tip(
                     &snap.repo,
                     &child.task,
@@ -533,7 +533,7 @@ impl Projector {
                     &branches,
                     number,
                     parent_ref,
-                    (old_head, &old_parent_tip),
+                    (old_head, base_tip.as_deref()),
                     new_head,
                 )
                 .await?;
@@ -578,7 +578,9 @@ impl Projector {
 
     /// The branch may have received ordinary commits after the last parent rewrite, without
     /// incorporating that rewrite. Use the newest recorded parent tip that is actually in
-    /// the child's current history as the `--onto` starting point.
+    /// the child's current history as the `--onto` starting point. `Some(None)`: none is
+    /// (the child was rebased elsewhere), so the note asks for a manual restack; `None`: the
+    /// forge could not say, try again.
     #[allow(clippy::too_many_arguments)]
     async fn restack_base_tip(
         &self,
@@ -589,12 +591,13 @@ impl Projector {
         parent_ref: &str,
         current_parent_tip: &str,
         child_head: &str,
-    ) -> Result<Option<String>, DeliveryError> {
+    ) -> Result<Option<Option<String>>, DeliveryError> {
+        let current = Some(Some(current_parent_tip.to_string()));
         let Some(forge) = &self.forge else {
-            return Ok(Some(current_parent_tip.to_string()));
+            return Ok(current);
         };
         if child_head.is_empty() {
-            return Ok(Some(current_parent_tip.to_string()));
+            return Ok(current);
         }
         let events = self
             .delivery
@@ -615,18 +618,19 @@ impl Projector {
             .collect();
         // With no earlier note there is no recorded parent-tip history to disambiguate.
         if relevant.is_empty() {
-            return Ok(Some(current_parent_tip.to_string()));
+            return Ok(current);
         }
-        // An unchanged child head is the case `notify_restack` already handles from event
-        // history: it reuses the upstream named by the earlier note.
+        // An unchanged child head since the preceding rewrite is the case `notify_restack`
+        // already handles from event history: it reuses the upstream named by that note.
         if relevant.iter().any(|event| {
             event.payload.as_ref().is_some_and(|payload| {
-                payload["first_head"]
-                    .as_str()
-                    .is_some_and(|head| head.eq_ignore_ascii_case(child_head))
+                payload["new_parent_tip"] == current_parent_tip
+                    && payload["first_head"]
+                        .as_str()
+                        .is_some_and(|head| head.eq_ignore_ascii_case(child_head))
             })
         }) {
-            return Ok(Some(current_parent_tip.to_string()));
+            return Ok(current);
         }
         let mut candidates = vec![current_parent_tip.to_string()];
         for event in relevant {
@@ -643,15 +647,15 @@ impl Projector {
         }
         for tip in candidates {
             match forge.contains(repo, &tip, child_head).await {
-                Ok(Some(true)) => return Ok(Some(tip)),
+                Ok(Some(true)) => return Ok(Some(Some(tip))),
                 Ok(Some(false)) => {}
                 Ok(None) => return Ok(None),
                 Err(_) => return Ok(None),
             }
         }
         // No recorded tip is in the child's history (it was rebased elsewhere): still tell
-        // the owner, from the parent's previous head, rather than retry forever in silence.
-        Ok(Some(current_parent_tip.to_string()))
+        // the owner rather than retry forever in silence, but with no command to run.
+        Ok(Some(None))
     }
 
     /// The forge retargeted a stacked PR itself after its parent merged: its owner is told
