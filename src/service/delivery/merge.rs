@@ -334,9 +334,9 @@ impl DeliveryService {
         if finished.is_some_and(|(n, _)| recorded(n)) {
             return Ok(finished);
         }
-        // Highest number first; the store leaves out snapshots a newer repository read
-        // did not list (no longer open).
-        let unlinked = self
+        // Highest number first, past any GitHub now reads closed or moved off `base`; the
+        // store leaves out snapshots a newer repository read did not list.
+        let candidates = self
             .store
             .open_snapshots_by_branch(
                 "github",
@@ -345,20 +345,25 @@ impl DeliveryService {
                 &base,
                 crate::store::BranchSide::Head,
             )
-            .await?
+            .await?;
+        for n in candidates
             .into_iter()
             .map(|s| s.key.number)
-            .find(|n| Some(*n) != pr.number && !linked.contains(n));
-        if let Some(n) = unlinked
-            && let Some(repo) = RepoRef::parse(&pr.repo)
-            && let Ok(Fetched::Fresh { body, .. }) = merger
-                .get_fresh::<PullRequest>(&repo, &format!("/pulls/{n}"))
-                .await
-            && (body.state != "open" || body.merged_at.is_some() || body.head.ref_ != base)
+            .filter(|n| Some(*n) != pr.number && !linked.contains(n))
         {
-            return Ok(finished);
+            let gone = match RepoRef::parse(&pr.repo) {
+                Some(repo) => matches!(
+                    merger.get_fresh::<PullRequest>(&repo, &format!("/pulls/{n}")).await,
+                    Ok(Fetched::Fresh { body, .. })
+                        if body.state != "open" || body.merged_at.is_some() || body.head.ref_ != base
+                ),
+                None => false,
+            };
+            if !gone {
+                return Ok(Some((n, PrState::Open)));
+            }
         }
-        Ok(unlinked.map(|n| (n, PrState::Open)).or(finished))
+        Ok(finished)
     }
 
     /// A pending request is checked for its original PR even if the engine has since moved the
