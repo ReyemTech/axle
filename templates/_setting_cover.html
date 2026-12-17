@@ -1,0 +1,15 @@
+{#- What a risk-tiers value covers (src/ui/settings.rs, Cover): each preset it names, then
+    the row's own lists. In the row, and out of band from the live preview. -#}
+{% if cover.layers.is_empty() %}<p class="hint">Not shown while a save would refuse these tiers (see View JSON).</p>{% endif %}
+{% for l in cover.layers %}
+<div class="setting-cover-layer">
+  <p class="setting-cover-title">{{ l.title }}</p>
+  {% if let Some(d) = l.default %}
+  <dl>
+    <dt>Other paths</dt><dd>{{ d }} risk</dd>
+    <dt>High risk</dt><dd>{% for g in l.high %}<code>{{ g }}</code>{% if !loop.last %} {% endif %}{% else %}none{% endfor %}</dd>
+    <dt>Low risk</dt><dd>{% for g in l.low %}<code>{{ g }}</code>{% if !loop.last %} {% endif %}{% else %}none{% endfor %}</dd>
+  </dl>
+  {% endif %}
+</div>
+{% endfor %}

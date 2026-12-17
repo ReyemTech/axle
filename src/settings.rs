@@ -224,6 +224,30 @@ pub const MAX_CUSTOM_PRESETS: usize = 50;
 const MAX_PRESET_NAME: usize = 40;
 /// The longest custom preset description.
 const MAX_PRESET_DESCRIPTION: usize = 300;
+/// The label keys `delivery.pr_labels` may rename: the labels Axle sets, each named as its
+/// key by default (`src/delivery/engine/labels.rs`); `agent` renames the prefix of
+/// `agent:<harness>`.
+pub const PR_LABEL_KEYS: &[&str] = &[
+    "axle",
+    "feature",
+    "bug",
+    "performance",
+    "refactor",
+    "docs",
+    "tests",
+    "chore",
+    "ci",
+    "build",
+    "security",
+    "breaking",
+    "release",
+    "revert",
+    "dependencies",
+    "risk:high",
+    "risk:low",
+    "agent",
+    "stacked",
+];
 /// The `high` globs of `delivery.auto_merge_tiers` when nothing sets it: schema, store,
 /// credentials, auth, CI, dependencies, release and deployment.
 pub const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
@@ -542,8 +566,10 @@ pub static KEYS: [KeySpec; 51] = [
         help: "Whether Axle labels linked pull requests: shadow (the default, records the \
                labels it would apply) or live (creates and reconciles Axle-owned labels; \
                requires Issues: write). Optional names let this project use its own label \
-               names. Enter JSON: {\"mode\": \"shadow\", \"names\": {\"feature\": \
-               \"type: feature\"}}.",
+               names. On this page, one key = Name per line; a key not listed keeps its default name, \
+               which is the key itself: axle, feature, bug, performance, refactor, docs, \
+               tests, chore, ci, build, security, breaking, release, revert, dependencies, \
+               risk:high, risk:low, stacked, and agent, the prefix of agent:<harness>.",
         kind: Kind::LabelPolicy,
         per_project: true,
         enforced: true,
@@ -1124,38 +1150,20 @@ fn risk_presets(v: &Value) -> Result<Value, String> {
 
 /// A label mode and optional names keyed by the built-in label id.
 fn label_policy(v: &Value) -> Result<Value, String> {
-    const LABELS: &[&str] = &[
-        "axle",
-        "feature",
-        "bug",
-        "performance",
-        "refactor",
-        "docs",
-        "tests",
-        "chore",
-        "ci",
-        "build",
-        "security",
-        "breaking",
-        "release",
-        "revert",
-        "dependencies",
-        "risk:high",
-        "risk:low",
-        "agent",
-        "stacked",
-    ];
     let o = object(v, &["mode", "names"])?;
     let mode = field(o, "mode", &["shadow", "live"])?;
     let names = o["names"]
         .as_object()
         .ok_or_else(|| "names must be an object of label ids to names".to_string())?;
-    if names.len() > LABELS.len() {
-        return Err(format!("names may set at most {} labels", LABELS.len()));
+    if names.len() > PR_LABEL_KEYS.len() {
+        return Err(format!(
+            "names may set at most {} labels",
+            PR_LABEL_KEYS.len()
+        ));
     }
     let mut out = Map::new();
     for (id, name) in names {
-        if !LABELS.contains(&id.as_str()) {
+        if !PR_LABEL_KEYS.contains(&id.as_str()) {
             return Err(format!("unknown label id {id:?}"));
         }
         let name = name
@@ -1206,25 +1214,7 @@ pub fn risk_tiers_from_lines(
         out.insert("presets".to_string(), json!(preset_names(&json!(names))?));
     }
     for (name, label, text) in [("high", "High-risk", high), ("low", "Low-risk", low)] {
-        let mut globs: Vec<String> = Vec::new();
-        for (at, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let glob = crate::store::normalize_glob(line)
-                .map_err(|why| format!("{label} line {}: invalid glob {line:?}: {why}", at + 1))?;
-            if !globs.contains(&glob) {
-                globs.push(glob);
-            }
-        }
-        if globs.len() > MAX_TIER_GLOBS {
-            return Err(format!(
-                "{label} paths may hold at most {MAX_TIER_GLOBS} globs (got {})",
-                globs.len()
-            ));
-        }
-        out.insert(name.to_string(), json!(globs));
+        out.insert(name.to_string(), json!(glob_lines(label, text)?));
     }
     let default = default.trim();
     if !RISK_TIERS.contains(&default) {
@@ -1232,6 +1222,115 @@ pub fn risk_tiers_from_lines(
     }
     out.insert("default".to_string(), json!(default));
     Ok(Value::Object(out))
+}
+
+/// One list of globs from the Settings list editor, one per line: trimmed, blank lines and
+/// duplicates (after normalising) dropped. An error names `label` and the line, counted
+/// from 1 with blank lines included.
+fn glob_lines(label: &str, text: &str) -> Result<Vec<String>, String> {
+    let mut globs: Vec<String> = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let glob = crate::store::normalize_glob(line)
+            .map_err(|why| format!("{label} line {}: invalid glob {line:?}: {why}", at + 1))?;
+        if !globs.contains(&glob) {
+            globs.push(glob);
+        }
+    }
+    if globs.len() > MAX_TIER_GLOBS {
+        return Err(format!(
+            "{label} paths may hold at most {MAX_TIER_GLOBS} globs (got {})",
+            globs.len()
+        ));
+    }
+    Ok(globs)
+}
+
+/// One preset's group of fields in the Settings editor for `delivery.auto_merge_presets`.
+pub struct PresetFields<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub default: &'a str,
+    pub high: &'a str,
+    pub low: &'a str,
+}
+
+/// `delivery.auto_merge_presets` from the Settings editor: one group of fields per preset. A
+/// group with a blank name is left out (the empty group, or a preset being removed). Names
+/// are checked as the setting checks them, and globs as risk tiers' lines are, an error
+/// naming the preset and the line (`Preset mine high-risk line 2: invalid glob …`).
+pub fn risk_presets_from_fields(groups: &[PresetFields<'_>]) -> Result<Value, String> {
+    let mut out = Map::new();
+    for g in groups {
+        let name = g.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !preset_name_ok(name) {
+            return Err(format!(
+                "{name:?} is not a preset name (lowercase letters, digits, - and _, at most \
+                 {MAX_PRESET_NAME})"
+            ));
+        }
+        if out.contains_key(name) {
+            return Err(format!("two presets are named {name}"));
+        }
+        let default = g.default.trim();
+        if !RISK_TIERS.contains(&default) {
+            return Err(format!(
+                "preset {name}: the default for unmatched paths must be low or high"
+            ));
+        }
+        out.insert(
+            name.to_string(),
+            json!({
+                "description": g.description.trim(),
+                "high": glob_lines(&format!("Preset {name} high-risk"), g.high)?,
+                "low": glob_lines(&format!("Preset {name} low-risk"), g.low)?,
+                "default": default,
+            }),
+        );
+    }
+    if out.len() > MAX_CUSTOM_PRESETS {
+        return Err(format!("at most {MAX_CUSTOM_PRESETS} presets"));
+    }
+    Ok(Value::Object(out))
+}
+
+/// `delivery.pr_labels` from the Settings editor: the mode, and one `key = Name` per line.
+/// A key not listed keeps its default name. An unknown key, a line without `=`, an empty
+/// name or a key given twice is an error naming the line, counted from 1 with blank lines
+/// included.
+pub fn label_policy_from_lines(mode: &str, names: &str) -> Result<Value, String> {
+    let mode = mode.trim();
+    if !["shadow", "live"].contains(&mode) {
+        return Err("the mode must be shadow or live".into());
+    }
+    let mut out = Map::new();
+    for (at, line) in names.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = at + 1;
+        let Some((key, name)) = line.split_once('=').map(|(k, n)| (k.trim(), n.trim())) else {
+            return Err(format!("Label names line {at}: write key = Name"));
+        };
+        if !PR_LABEL_KEYS.contains(&key) {
+            return Err(format!("Label names line {at}: unknown label key {key:?}"));
+        }
+        if name.is_empty() {
+            return Err(format!("Label names line {at}: {key} has no name"));
+        }
+        if out.contains_key(key) {
+            return Err(format!("Label names line {at}: {key} is named twice"));
+        }
+        out.insert(key.to_string(), json!(name));
+    }
+    Ok(json!({"mode": mode, "names": out}))
 }
 
 fn text(v: &Value, max: usize) -> Result<Value, String> {
@@ -2084,6 +2183,57 @@ mod tests {
         let v = risk_tiers_from_lines("rust, docs custom:x", "", "", "high").unwrap();
         assert_eq!(v["presets"], json!(["rust", "docs", "custom:x"]));
         assert!(risk_tiers_from_lines("Rust!", "", "", "high").is_err());
+    }
+
+    #[test]
+    fn label_policy_from_lines_names_the_bad_line() {
+        let v =
+            label_policy_from_lines("live", "feature = type: feature\r\n\n agent=bot ").unwrap();
+        assert_eq!(
+            v,
+            json!({"mode": "live", "names": {"feature": "type: feature", "agent": "bot"}})
+        );
+        assert_eq!(
+            label_policy_from_lines("shadow", "").unwrap(),
+            json!({"mode": "shadow", "names": {}})
+        );
+        for (names, want) in [
+            (
+                "bug = Bug\n\nfeat = Feature",
+                "line 3: unknown label key \"feat\"",
+            ),
+            ("bug Bug", "line 1: write key = Name"),
+            ("bug = ", "line 1: bug has no name"),
+            ("bug = A\nbug = B", "line 2: bug is named twice"),
+        ] {
+            let err = label_policy_from_lines("shadow", names).unwrap_err();
+            assert!(err.contains(want), "{err}");
+        }
+        assert!(label_policy_from_lines("on", "").is_err());
+    }
+
+    #[test]
+    fn risk_presets_from_fields_skips_blank_names_and_names_bad_lines() {
+        let group = |name, high| PresetFields {
+            name,
+            description: " Ours ",
+            default: "low",
+            high,
+            low: "docs/",
+        };
+        let v = risk_presets_from_fields(&[group("mine", "db/**"), group(" ", "../x")]).unwrap();
+        assert_eq!(
+            v,
+            json!({"mine": {"description": "Ours", "high": ["db/**"], "low": ["docs/**"],
+                            "default": "low"}})
+        );
+        let err = risk_presets_from_fields(&[group("mine", "a/**\n\nsrc/[")]).unwrap_err();
+        assert!(
+            err.starts_with("Preset mine high-risk line 3: invalid glob"),
+            "{err}"
+        );
+        assert!(risk_presets_from_fields(&[group("Mine!", "")]).is_err());
+        assert!(risk_presets_from_fields(&[group("a", ""), group("a", "")]).is_err());
     }
 
     #[test]

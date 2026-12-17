@@ -1581,8 +1581,32 @@ shows the section again as you typed it, with the reason on the row, and saves n
 that section. **View JSON** under the lists shows, read-only, the value the row would save, and follows
 your edits as you make them (the same checks as a save, saving nothing); while a field holds
 something a save would refuse, it shows why instead. Copy it elsewhere if you like (its
-shape is in [Configuration](configuration.md)). It works the same on your defaults and on a
-project's overrides.
+shape is in [Configuration](configuration.md)). **Test a path** takes one path
+(`src/store/tasks.rs`) and says, as you type, which tier it would take and why: "High risk:
+matched src/store/** (your high list)", "Low risk: matched **/*.{md,rst} (preset docs, low
+list)" or "High risk: no glob matched; the default is high". It asks the engine's own
+matcher, so it cannot disagree with auto-merge, and it is never saved. **What this covers**
+lists each chosen preset with its default and its high and low globs, then the row's own
+lists, and follows your edits too. In the presets picker each built-in preset's description
+ends with how many globs it adds ("… · 14 high, 6 low"). It works the same on your defaults
+and on a project's overrides.
+
+**Your presets.** Auto-merge presets (`delivery.auto_merge_presets`) are edited the same way:
+one group per preset (**Name**, **Description**, **Default for unmatched paths**, then its
+high- and low-risk paths, one glob per line), and an empty group at the end. Type a name in
+the empty group to add a preset; clear a preset's name to remove it. A name is lowercase
+letters, digits, `-` and `_`; a refused save names the preset and the line ("Preset mine
+high-risk line 2: invalid glob …").
+
+**Pull request labels.** `delivery.pr_labels` is a **Mode** (Shadow: record the labels it
+would apply; Live: create and reconcile labels, which needs Issues: write) and **Label
+names**, one `key = Name` per line (`feature = type: feature`). A key you do not list keeps
+its default name, which is the key itself; the keys are `axle`, `feature`, `bug`,
+`performance`, `refactor`, `docs`, `tests`, `chore`, `ci`, `build`, `security`, `breaking`,
+`release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked` and `agent` (which
+renames the prefix of `agent:<harness>`). As you type, a line under the field names an
+unknown key, a line without `=`, an empty name or a key given twice; the save checks again
+and names the line ("Label names line 3: unknown label key "feat"").
 
 A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
 the Delivery section of [that project's page](#a-projects-page), where they are set.
@@ -1618,7 +1642,8 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.github_budget_percent` | 1 to 100; default 60 | GitHub budget share: the percent of each GitHub credential's rate budget the delivery engine may spend per rate-limit window. Projects whose repositories share a credential share its budget, and the lowest value among them applies. A change applies from the engine's next request. See [GitHub budget share](configuration.md#github-budget-share). |
 | `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Auto-merge: merge a PR by itself once every gate passes (on), or record what it would merge (shadow). See [Auto-merge](delivery.md#auto-merge). |
 | `delivery.auto_merge_tiers` | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Presets merge in their globs (the strictest default wins). Edited as lists, see [Lists of globs](#lists-of-globs). |
-| `delivery.auto_merge_presets` | JSON `{"<name>": {"description", "high", "low", "default"}}` | Auto-merge: your own presets, named `custom:<name>` in risk tiers. Edited as JSON in a full-width field. Your defaults only. |
+| `delivery.auto_merge_presets` | JSON `{"<name>": {"description", "high", "low", "default"}}` | Auto-merge: your own presets, named `custom:<name>` in risk tiers. Edited as one group of fields per preset, see [Your presets](#lists-of-globs). Your defaults only. |
+| `delivery.pr_labels` | JSON `{"mode": "shadow" or "live", "names": {key: name}}` | Pull request labels: record the labels Axle would apply (shadow) or create and reconcile them (live, needs Issues: write), with optional names of your own. Edited as a mode and `key = Name` lines, see [Pull request labels](#lists-of-globs). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |

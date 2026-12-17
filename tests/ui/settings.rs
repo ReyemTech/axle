@@ -898,7 +898,8 @@ async fn risk_tiers_render_as_a_list_editor() {
                 "Default for unmatched paths",
                 "Presets",
                 "High-risk paths, one glob per line",
-                "Low-risk paths, one glob per line"
+                "Low-risk paths, one glob per line",
+                "Test a path"
             ]
         );
         // No JSON to type any more; the JSON is there to copy.
@@ -908,7 +909,7 @@ async fn risk_tiers_render_as_a_list_editor() {
         );
         assert_eq!(
             select_texts(&page, &format!("{r} details.setting-json summary")),
-            ["View JSON"]
+            ["View JSON", "What this covers"]
         );
         let json: serde_json::Value =
             serde_json::from_str(&select_texts(&page, &format!("{r} .setting-json-value"))[0])
@@ -1198,6 +1199,8 @@ async fn risk_tier_presets_are_a_multi_select_picker() {
     );
     let rust_hint = page.attrs(&format!("{picker} option[value='rust']"), "data-hint");
     assert!(rust_hint[0].starts_with("A Rust crate"), "{rust_hint:?}");
+    // A built-in option says how many globs it adds.
+    assert!(rust_hint[0].ends_with(" · 14 high, 6 low"), "{rust_hint:?}");
     assert_eq!(
         page.attrs(&format!("{picker} option[selected]"), "value"),
         ["rust", "custom:gone"]
@@ -1539,6 +1542,423 @@ async fn without_script_the_list_editor_saves_with_its_section() {
         engine_tiers(&app, None, &["src/settings.rs", "README.md"]).await,
         ["high", "high"]
     );
+}
+
+// ---------------------------------------------------------------- labels and presets
+
+const LABELS: &str = "delivery.pr_labels";
+const PRESETS: &str = "delivery.auto_merge_presets";
+
+/// The text of the first element `css` selects in an htmx answer, or blank.
+fn frag_text(html: &str, css: &str) -> String {
+    let frag = Html::parse_fragment(html);
+    let sel = Selector::parse(css).unwrap();
+    frag.select(&sel)
+        .next()
+        .map(|e| e.text().collect::<String>())
+        .unwrap_or_default()
+}
+
+/// Pull request labels are a mode and a list editor of `key = Name` lines, not JSON; a save
+/// round-trips, an unknown key is refused by its line, and an empty editor saves no names.
+#[tokio::test]
+async fn pr_labels_edit_as_a_mode_and_name_lines() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = row(LABELS);
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(
+        page.attrs(&format!("{r} [name='{LABELS}:value']"), "name")
+            .is_empty()
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{r} select[name='{LABELS}:mode'] option")),
+        [
+            "Shadow: record the labels it would apply",
+            "Live: create and reconcile labels (needs Issues: write)"
+        ]
+    );
+    let names = format!("{r} textarea.list-editor[name='{LABELS}:names']");
+    let keys = page.attrs(&names, "data-list-keys");
+    assert!(keys[0].split(' ').any(|k| k == "risk:high"), "{keys:?}");
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-value")),
+        ["Shadow · default label names"]
+    );
+    let mode = format!("{LABELS}:mode");
+    let lines = format!("{LABELS}:names");
+    let save = |m: &'static str, text: &'static str| {
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("key", LABELS),
+                (mode.as_str(), m),
+                (lines.as_str(), text),
+            ],
+        )
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("live", " feature = type: feature \r\n\r\nagent = bot\r\n"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, LABELS).await,
+        Some(json!({"mode": "live", "names": {"feature": "type: feature", "agent": "bot"}}))
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let text = raw_text(&page, &names);
+    assert!(text[0].contains("feature = type: feature"), "{text:?}");
+    assert!(text[0].contains("agent = bot"), "{text:?}");
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-value")),
+        ["Live · 2 labels renamed"]
+    );
+    // An unknown key is named by its line (blank lines counted); nothing changes.
+    let (_, headers, _) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("live", "bug = Bug\n\nfeat = Feature"),
+    )
+    .await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(
+        trigger.contains("Label names line 3: unknown label key"),
+        "{trigger}"
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, LABELS).await.unwrap()["names"]["agent"],
+        json!("bot")
+    );
+    // An empty editor saves no names: every label keeps its default name.
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", save("shadow", "")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, LABELS).await,
+        Some(json!({"mode": "shadow", "names": {}}))
+    );
+}
+
+/// Your presets are one group of fields per preset plus an empty group: naming the empty
+/// group adds a preset, editing a group edits it, clearing a name removes it, and a bad name
+/// is refused.
+#[tokio::test]
+async fn presets_edit_as_groups_of_fields() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = row(PRESETS);
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(
+        page.attrs(&format!("{r} [name='{PRESETS}:value']"), "name")
+            .is_empty()
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{r} fieldset.setting-group legend")),
+        ["New preset: name it to add it"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{r} fieldset [name]"), "name"),
+        ["name", "description", "default", "high", "low"].map(|f| format!("{PRESETS}:p0:{f}"))
+    );
+    let f = |i: usize, name: &str| format!("{PRESETS}:p{i}:{name}");
+    let names: Vec<String> = (0..2)
+        .flat_map(|i| ["name", "description", "default", "high", "low"].map(|n| f(i, n)))
+        .collect();
+    let save = |values: [&str; 10]| {
+        let mut fields = vec![("scope", "user"), ("key", PRESETS)];
+        fields.extend(names.iter().map(String::as_str).zip(values));
+        form(&csrf, &fields)
+    };
+    // Add: fill in the empty group.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["mine", "Ours", "low", "db/", "site/**", "", "", "", "", ""]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, PRESETS).await,
+        Some(
+            json!({"mine": {"description": "Ours", "high": ["db/**"], "low": ["site/**"],
+                             "default": "low"}})
+        )
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{r} fieldset.setting-group legend")),
+        [
+            "Preset mine: clear its name to remove it",
+            "New preset: name it to add it"
+        ]
+    );
+    assert_eq!(
+        page.attrs(&format!("{r} input[name='{}']", f(0, "name")), "value"),
+        ["mine"]
+    );
+    assert_eq!(
+        page.attrs(&format!("{r} input[name='{}']", f(1, "name")), "value"),
+        [""]
+    );
+    // Edit one, add another.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save([
+            "mine", "Changed", "high", "db/**", "", "two", "", "low", "", "docs/**",
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, PRESETS).await,
+        Some(json!({
+            "mine": {"description": "Changed", "high": ["db/**"], "low": [], "default": "high"},
+            "two": {"description": "", "high": [], "low": ["docs/**"], "default": "low"}
+        }))
+    );
+    // A bad name is refused; nothing changes.
+    let (_, headers, _) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["Mine!", "", "high", "", "", "two", "", "low", "", ""]),
+    )
+    .await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("not a preset name"), "{trigger}");
+    assert!(stored(&app, SettingScope::User, PRESETS).await.unwrap()["mine"].is_object());
+    // Remove: clear its name.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save([
+            "", "Changed", "high", "db/**", "", "two", "", "low", "", "docs/**",
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, PRESETS).await,
+        Some(json!({"two": {"description": "", "high": [], "low": ["docs/**"], "default": "low"}}))
+    );
+}
+
+/// An in-place save re-renders your presets in the order they were posted, not the stored
+/// (sorted) order: naming the new group `alpha` after `zulu` keeps `alpha` in group p1, so
+/// the field focused there (its Description) still belongs to it.
+#[tokio::test]
+async fn a_new_preset_keeps_its_group_after_an_in_place_save() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let f = |i: usize, name: &str| format!("{PRESETS}:p{i}:{name}");
+    let names: Vec<String> = (0..2)
+        .flat_map(|i| ["name", "description", "default", "high", "low"].map(|n| f(i, n)))
+        .collect();
+    let save = |values: [&str; 10]| {
+        let mut fields = vec![("scope", "user"), ("key", PRESETS)];
+        fields.extend(names.iter().map(String::as_str).zip(values));
+        form(&csrf, &fields)
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["zulu", "Z", "high", "", "", "", "", "high", "", ""]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    // The page holds zulu in p0 and the empty group in p1; name the empty group alpha.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["zulu", "Z", "high", "", "", "alpha", "", "high", "", ""]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let frag = Html::parse_fragment(&html);
+    let value = |name: String| {
+        let sel = Selector::parse(&format!("input[name='{name}']")).unwrap();
+        frag.select(&sel)
+            .next()
+            .and_then(|e| e.value().attr("value"))
+            .map(str::to_string)
+    };
+    assert_eq!(value(f(0, "name")).as_deref(), Some("zulu"), "{html}");
+    assert_eq!(value(f(0, "description")).as_deref(), Some("Z"));
+    assert_eq!(value(f(1, "name")).as_deref(), Some("alpha"));
+    assert_eq!(value(f(1, "description")).as_deref(), Some(""));
+    assert_eq!(value(f(2, "name")).as_deref(), Some(""));
+    // A fresh page lists them by name.
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs(
+            &format!("{} input[name='{}']", row(PRESETS), f(0, "name")),
+            "value"
+        ),
+        ["alpha"]
+    );
+}
+
+/// The risk-tiers preview: "What this covers" lists each chosen preset's globs, then the
+/// row's own; "Test a path" says which tier a path takes and which glob decided it. Both
+/// come back out of band, and saving never stores the tested path.
+#[tokio::test]
+async fn risk_tiers_preview_covers_presets_and_tests_a_path() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let presets = format!("{TIERS}:presets");
+    let default = format!("{TIERS}:default");
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let test = format!("{TIERS}:test");
+    let fields = |path: &'static str| {
+        [
+            ("scope", "user"),
+            ("key", TIERS),
+            (presets.as_str(), "docs"),
+            (default.as_str(), "low"),
+            (high.as_str(), "src/store/"),
+            (low.as_str(), ""),
+            (test.as_str(), path),
+        ]
+    };
+    let preview = |path| form(&csrf, &fields(path));
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/preview", preview("")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let cover = format!("div[hx-swap-oob=\"innerHTML:[id='{TIERS}-cover']\"]");
+    let frag = Html::parse_fragment(&html);
+    let titles: Vec<String> = frag
+        .select(&Selector::parse(&format!("{cover} .setting-cover-title")).unwrap())
+        .map(|e| e.text().collect())
+        .collect();
+    assert_eq!(titles, ["Preset docs", "This row's own lists"]);
+    let globs: Vec<String> = frag
+        .select(&Selector::parse(&format!("{cover} code")).unwrap())
+        .map(|e| e.text().collect())
+        .collect();
+    assert!(globs.contains(&"**/mkdocs.yml".to_string()), "{globs:?}");
+    assert!(globs.contains(&"**/*.{md,rst}".to_string()), "{globs:?}");
+    assert!(globs.contains(&"src/store/**".to_string()), "{globs:?}");
+    let answer = |html: &str| {
+        frag_text(
+            html,
+            &format!("p[hx-swap-oob=\"innerHTML:[id='{TIERS}-test-answer']\"]"),
+        )
+    };
+    for (path, want) in [
+        (
+            "src/store/tasks.rs",
+            "High risk: matched src/store/** (your high list)",
+        ),
+        (
+            "guide/a.md",
+            "Low risk: matched **/*.{md,rst} (preset docs, low list)",
+        ),
+        (
+            "src/main.rs",
+            "High risk: no glob matched; the default is high",
+        ),
+    ] {
+        let (_, _, html) = hx_post(&app, &cookie, "/ui/settings/preview", preview(path)).await;
+        assert_eq!(answer(&html), want, "{path}");
+    }
+    // Saving ignores the tested path, and the row keeps it with its answer.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        form(&csrf, &fields("src/store/tasks.rs")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::User, TIERS).await,
+        Some(
+            json!({"presets": ["docs"], "high": ["src/store/**"], "low": [],
+                    "default": "low"})
+        )
+    );
+    let frag = Html::parse_fragment(&html);
+    let input = Selector::parse(&format!("input[name='{test}']")).unwrap();
+    assert_eq!(
+        frag.select(&input)
+            .next()
+            .expect(&html)
+            .value()
+            .attr("value"),
+        Some("src/store/tasks.rs")
+    );
+    assert_eq!(
+        frag_text(&html, "p.setting-test-answer"),
+        "High risk: matched src/store/** (your high list)"
+    );
+
+    // Refused tiers clear the answer and the cover rather than describe the old tiers.
+    let bad = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", TIERS),
+            (default.as_str(), "low"),
+            (high.as_str(), "src/["),
+            (test.as_str(), "src/x"),
+        ],
+    );
+    let (_, _, html) = hx_post(&app, &cookie, "/ui/settings/preview", bad).await;
+    assert_eq!(
+        answer(&html),
+        "Not tested: a save would refuse these tiers (see View JSON)."
+    );
+    assert!(
+        frag_text(&html, &format!("{cover} p.hint")).starts_with("Not shown"),
+        "{html}"
+    );
+}
+
+/// Leaving "Test a path" fires the row's save; on a project that inherits its tiers, that
+/// save writes nothing, so testing never turns the inherited tiers into an override.
+#[tokio::test]
+async fn testing_a_path_never_creates_an_override() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let default = format!("{TIERS}:default");
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let test = format!("{TIERS}:test");
+    let defaults = axle::settings::DEFAULT_HIGH_RISK_GLOBS.join("\n");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (default.as_str(), "high"),
+            (high.as_str(), defaults.as_str()),
+            (low.as_str(), ""),
+            (test.as_str(), "src/store/x.rs"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("No change"), "{html}");
+    assert_eq!(stored(&app, SettingScope::Project(id), TIERS).await, None);
 }
 
 /// The stale-save guard in `static/settings.js` holds back only the answer to the row's own

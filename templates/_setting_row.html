@@ -26,6 +26,7 @@
         and checks as a save, writing nothing. -#}
     <div class="setting-form"{% if !r.json.is_empty() %} data-setting-preview hx-post="/ui/settings/preview" hx-trigger="input changed delay:300ms, change" hx-target="next .setting-json-live" hx-swap="innerHTML"{% endif %}>
       {% for f in r.fields %}
+      {% if !f.group.is_empty() %}<fieldset class="setting-group"><legend>{{ f.group }}</legend>{% endif %}
       {% if f.control == "check" %}
       <label class="check"><input type="checkbox" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}{% if r.disabled_reason.is_some() %} disabled{% endif %}> {{ f.label }}</label>
       {% else if f.control == "picker-multi" %}
@@ -44,7 +45,7 @@
             newline after the tag is the one HTML drops, so a typed leading blank line stays
             and line numbers match what the save names. static/settings.js checks each line
             as you type into the line under it; the save checks every rule again. -#}
-        <textarea id="{{ r.key }}-{{ f.name }}" class="list-editor" name="{{ r.key }}:{{ f.name }}" rows="{{ f.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="{{ f.placeholder }}" data-list-editor="{{ f.label }}" aria-describedby="{{ r.key }}-{{ f.name }}-check"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
+        <textarea id="{{ r.key }}-{{ f.name }}" class="list-editor" name="{{ r.key }}:{{ f.name }}" rows="{{ f.rows }}" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="{{ f.placeholder }}" data-list-editor="{{ f.label }}"{% if !f.options.is_empty() %} data-list-keys="{% for o in f.options %}{{ o.value }}{% if !loop.last %} {% endif %}{% endfor %}"{% endif %} aria-describedby="{{ r.key }}-{{ f.name }}-check"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
 {{ f.value }}</textarea>
         <span class="list-editor-check" id="{{ r.key }}-{{ f.name }}-check" data-list-editor-check aria-live="polite" hidden></span>
         {% else if f.control == "textarea" %}
@@ -54,10 +55,14 @@
         {% endif %}
       </span>
       {% endif %}
+      {% if f.group_end %}</fieldset>{% endif %}
       {% endfor %}
     </div>
+    {#- The risk-tiers row: which tier "Test a path" takes, from the same preview. -#}
+    {% if let Some(cover) = r.cover %}<p class="setting-test-answer" id="{{ r.key }}-test-answer" aria-live="polite">{{ cover.test }}</p>{% endif %}
     {% if let Some(why) = r.error %}<p class="setting-error" data-setting-error>{{ why }}</p>{% endif %}
     {% if !r.json.is_empty() %}<details class="setting-json"><summary>View JSON</summary><div class="setting-json-live"><pre class="setting-json-value" tabindex="0">{{ r.json }}</pre></div><p class="hint">What this row saves, read-only, to copy elsewhere; it follows your edits.</p></details>{% endif %}
+    {% if let Some(cover) = r.cover %}<details class="setting-json"><summary>What this covers</summary><div class="setting-cover" id="{{ r.key }}-cover">{% include "_setting_cover.html" %}</div><p class="hint">Every glob the presets and this row's lists add up to; a high glob wins over a low one. It follows your edits.</p></details>{% endif %}
     {% if r.overridden %}<button type="submit" class="link" formaction="/ui/settings/reset" formnovalidate name="key" value="{{ r.key }}" hx-post="/ui/settings/reset" hx-swap="none"{% if r.disabled_reason.is_some() %} disabled{% endif %}>{{ r.reset_label }}</button>{% endif %}
     {% else %}
     <a class="setting-defaults-link" href="/ui/settings?scope=user#setting-{{ r.key }}">Change in your defaults</a>

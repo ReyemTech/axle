@@ -170,7 +170,7 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges (or enqueues, where the base branch has a merge queue) with the merge credential, never as an admin. |
 | `delivery.auto_merge_tiers` | per project | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" \| "low"}` (`presets` optional) | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
 | `delivery.auto_merge_presets` | your defaults only | JSON `{"<name>": {"description": text, "high": [globs], "low": [globs], "default": "high" \| "low"}}` | `{}` | Your own presets, which risk tiers name as `custom:<name>`. At most 50. |
-| `delivery.pr_labels` | per project | JSON `{"mode": "shadow" \| "live", "names": {label: name}}` | `{"mode":"shadow","names":{}}` | Plan or reconcile Axle-owned labels on linked pull requests. Live mode requires GitHub App Issues: write. |
+| `delivery.pr_labels` | per project | JSON `{"mode": "shadow" \| "live", "names": {key: name}}` | `{"mode":"shadow","names":{}}` | Plan or reconcile Axle-owned labels on linked pull requests. Live mode requires GitHub App Issues: write. A key is one of `axle`, `feature`, `bug`, `performance`, `refactor`, `docs`, `tests`, `chore`, `ci`, `build`, `security`, `breaking`, `release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked`, `agent` (the prefix of `agent:<harness>`); a key not named keeps its default name, the key itself. The web UI edits it as a mode and `key = Name` lines. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
 
@@ -222,7 +222,10 @@ changes every project that names it; the changelog says so.
 Your own presets live in `delivery.auto_merge_presets` (your defaults only) and are named
 `custom:<name>` in risk tiers. A name is lowercase letters, digits, `-` and `_` (up to 40
 characters); a description is one line of up to 300 characters; the lists follow the same
-glob rules as risk tiers.
+glob rules as risk tiers. The web UI edits them as one group of fields per preset (an empty
+group adds one, clearing a name removes it), and the risk-tiers row can test a path against
+the merged tiers and list what each chosen preset covers; see
+[Lists of globs](web-ui.md#lists-of-globs).
 
 ### GitHub budget share
 

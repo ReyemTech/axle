@@ -1525,6 +1525,18 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .setting-error { margin: 0; color: var(--danger); font-size: 12.5px; font-weight: 600; }
 .setting-json summary { font-size: 12.5px; cursor: pointer; }
 .setting-json-value { margin: 4px 0; padding: 6px 9px; max-height: 24em; overflow: auto; font: 12px/1.45 var(--mono); background: var(--surface); border: 1px solid var(--rule); border-radius: 3px; }
+/* Your presets: one fieldset per preset, its legend naming it. */
+.setting-group { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 6px 10px 10px; border: 1px solid var(--rule); border-radius: 3px; }
+.setting-group legend { padding: 0 4px; font-size: 12.5px; font-weight: 600; }
+/* Risk tiers: the "Test a path" answer and "What this covers". */
+.setting-test-answer { margin: 0; font-size: 12.5px; font-weight: 600; }
+.setting-test-answer:empty { display: none; }
+.setting-cover { display: grid; gap: 8px; margin: 4px 0; }
+.setting-cover-title { margin: 0; font-size: 12.5px; font-weight: 600; }
+.setting-cover dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 2px 0 0; font-size: 12.5px; }
+.setting-cover dt { color: var(--muted); }
+.setting-cover dd { margin: 0; overflow-wrap: anywhere; }
+.setting-cover code { font: 12px/1.45 var(--mono); }
 .setting-defaults-link { font-size: 13px; }
 .setting-more-link { font-size: 12.5px; }
 

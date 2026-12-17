@@ -83,14 +83,16 @@ pub struct Choice {
 }
 
 /// One form control of a setting.
+#[derive(Default)]
 pub struct Field {
-    /// The form field name.
-    pub name: &'static str,
+    /// The form field name (`p0:name` for a field of a repeated group).
+    pub name: String,
     pub label: &'static str,
     /// `select`, `number`, `text`, `textarea`, `check`, `lines` (the Settings list
     /// editor: one entry per line, monospace, never wrapped, checked as you type), or
     /// `picker-multi` (the searchable picker with chips over `options`; the form posts the
-    /// field once per chosen value).
+    /// field once per chosen value). A `lines` field with `options` holds `key = Name`
+    /// lines whose keys are those options' values (checked as you type); without, globs.
     pub control: &'static str,
     pub options: Vec<Choice>,
     pub value: String,
@@ -100,6 +102,10 @@ pub struct Field {
     pub placeholder: &'static str,
     /// A `lines` field's height in lines (it grows with what it holds).
     pub rows: usize,
+    /// On the first field of a group of fields (one of your presets): the group's legend;
+    /// the group is a fieldset up to the field marked `group_end`.
+    pub group: String,
+    pub group_end: bool,
 }
 
 impl Field {
@@ -183,6 +189,123 @@ pub struct SettingRow {
     pub json: String,
     /// Why the no-script save refused this row; the fields hold what was typed.
     pub error: Option<String>,
+    /// The risk-tiers row's "Test a path" answer and "What this covers"; `None` elsewhere.
+    pub cover: Option<Cover>,
+}
+
+/// What a `delivery.auto_merge_tiers` value covers: each preset it names, then its own
+/// lists; and the answer for the "Test a path" field.
+pub struct Cover {
+    /// Which tier the tested path takes and why; blank when no path is typed.
+    pub test: String,
+    pub layers: Vec<CoverLayer>,
+}
+
+/// One layer of a tiers value: a preset, or the row's own lists.
+pub struct CoverLayer {
+    pub title: String,
+    /// How the test answer names a match in it: `preset rust`, or blank for the own lists.
+    pub source: String,
+    /// `None`: the preset does not exist.
+    pub default: Option<&'static str>,
+    pub high: Vec<String>,
+    pub low: Vec<String>,
+}
+
+/// The cover of `tiers` (as the registry stores it) with `custom` presets, testing `path`.
+/// The answer comes from the engine's own resolve and classify, so it cannot drift.
+fn cover(tiers: &Value, custom: &Value, path: &str) -> Cover {
+    use crate::delivery::engine::model::ChangedFile;
+    use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
+    use crate::delivery::engine::tier_presets::{find, resolve};
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut layers: Vec<CoverLayer> = preset_names(tiers)
+        .into_iter()
+        .map(|key| match find(key, custom) {
+            Some(p) => CoverLayer {
+                title: format!("Preset {key}"),
+                source: format!("preset {key}"),
+                default: Some(p.default.as_str()),
+                high: p.high,
+                low: p.low,
+            },
+            None => CoverLayer {
+                title: format!("Preset {key}: no such preset, so every path is high risk"),
+                source: format!("preset {key}"),
+                default: None,
+                high: vec![],
+                low: vec![],
+            },
+        })
+        .collect();
+    layers.push(CoverLayer {
+        title: "This row's own lists".into(),
+        source: String::new(),
+        default: Some(if str_at(tiers, "default") == Some("low") {
+            "low"
+        } else {
+            "high"
+        }),
+        high: strings(&tiers["high"]),
+        low: strings(&tiers["low"]),
+    });
+    let path = path.trim();
+    let test = if path.is_empty() {
+        String::new()
+    } else {
+        match resolve(tiers, custom) {
+            Err(why) => format!("High risk: {why}."),
+            Ok(r) => {
+                let t = RiskTiers::new(&r.high, &r.low, r.default);
+                let file = ChangedFile {
+                    path: path.to_string(),
+                    additions: 0,
+                    deletions: 0,
+                    change: "modified".into(),
+                    previous_path: None,
+                };
+                let verdict = classify(&t, &[file], true);
+                let m = &verdict.matched[0];
+                let tier = match m.tier {
+                    Tier::High => "High risk",
+                    Tier::Low => "Low risk",
+                };
+                match &m.glob {
+                    Some(g) => {
+                        let list = m.tier.as_str();
+                        // The first layer that lists it (the merge keeps the first copy).
+                        let from = layers
+                            .iter()
+                            .find(|l| match m.tier {
+                                Tier::High => l.high.contains(g),
+                                Tier::Low => l.low.contains(g),
+                            })
+                            .map_or(String::new(), |l| {
+                                if l.source.is_empty() {
+                                    format!(" (your {list} list)")
+                                } else {
+                                    format!(" ({}, {list} list)", l.source)
+                                }
+                            });
+                        format!("{tier}: matched {g}{from}")
+                    }
+                    None => format!(
+                        "{tier}: no glob matched; the default is {}",
+                        r.default.as_str()
+                    ),
+                }
+            }
+        }
+    };
+    Cover { test, layers }
 }
 
 /// One setting row as a component: on the page, and alone (out of band) after an in-place
@@ -342,27 +465,65 @@ impl RowContext {
         })
     }
 
-    fn view(&self, key: &str, token: &str, oob: bool) -> Option<SettingRowView> {
+    /// The row of `key`. `posted` is the form a save or a refused no-script save sent: the
+    /// risk-tiers row keeps its "Test a path", and your presets keep their posted order.
+    fn view(
+        &self,
+        key: &str,
+        token: &str,
+        oob: bool,
+        posted: Option<&HashMap<String, String>>,
+    ) -> Option<SettingRowView> {
         let e = self.effective.entries.iter().find(|e| e.spec.key == key)?;
+        let custom = custom_presets(&self.effective);
+        let mut r = row(
+            e,
+            self.scope,
+            &self.all,
+            &self.overridden_in,
+            self.effective.review_request_as() == "none",
+            custom,
+        );
+        let test = posted
+            .and_then(|f| form_field(f, key, TEST_PATH))
+            .unwrap_or_default();
+        if matches!(e.spec.kind, Kind::RiskPresets) && r.editable {
+            let order: Vec<&str> = (0..)
+                .map_while(|i| posted.and_then(|f| form_field(f, key, &format!("p{i}:name"))))
+                .collect();
+            r.fields = preset_fields(&e.value, &order);
+        }
+        if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
+            r.cover = Some(cover(&e.value, custom, test));
+            if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {
+                f.value = test.to_string();
+            }
+        }
         Some(SettingRowView {
-            r: row(
-                e,
-                self.scope,
-                &self.all,
-                &self.overridden_in,
-                self.effective.review_request_as() == "none",
-                self.effective
-                    .entries
-                    .iter()
-                    .find(|e| e.spec.key == "delivery.auto_merge_presets")
-                    .map_or(&Value::Null, |e| &e.value),
-            ),
+            r,
             token: token.to_string(),
             oob,
             refresh: false,
             scope: self.scope.db_key(),
         })
     }
+}
+
+/// The project of a project scope.
+fn project_of(scope: SettingScope) -> Option<ProjectId> {
+    match scope {
+        SettingScope::User => None,
+        SettingScope::Project(p) => Some(p),
+    }
+}
+
+/// `delivery.auto_merge_presets` in effect.
+fn custom_presets(effective: &Effective) -> &Value {
+    effective
+        .entries
+        .iter()
+        .find(|e| e.spec.key == "delivery.auto_merge_presets")
+        .map_or(&Value::Null, |e| &e.value)
 }
 
 pub async fn settings_page(
@@ -402,8 +563,14 @@ async fn page_with(
     let mut total = 0;
     for e in &ctx.effective.entries {
         total += 1;
+        // A refused no-script save keeps the path being tested and the presets' order, too.
         let mut view = ctx
-            .view(e.spec.key, &session.csrf, false)
+            .view(
+                e.spec.key,
+                &session.csrf,
+                false,
+                echo.as_ref().map(|e| &e.form),
+            )
             .ok_or_else(|| UiError::Internal("setting vanished".into()))?;
         if let Some(echo) = &echo
             && section_of(e.spec.key) == echo.section
@@ -495,6 +662,10 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("delivery.auto_merge", "shadow") => "Shadow: record what it would merge",
         ("delivery.auto_merge", "on") => "On: merge when every gate passes",
         ("delivery.auto_merge_tiers.default", "low") => "Low risk",
+        ("delivery.pr_labels.mode", "shadow") => "Shadow: record the labels it would apply",
+        ("delivery.pr_labels.mode", "live") => {
+            "Live: create and reconcile labels (needs Issues: write)"
+        }
         ("delivery.auto_merge_tiers.default", "high") => "High risk",
         _ => {
             let mut c = value.chars();
@@ -521,18 +692,48 @@ fn choices(key: &str, options: &[&str], selected: Option<&str>) -> Vec<Choice> {
         .collect()
 }
 
-fn select(name: &'static str, label: &'static str, options: Vec<Choice>) -> Field {
+fn select(name: &str, label: &'static str, options: Vec<Choice>) -> Field {
     Field {
-        name,
+        name: name.into(),
         label,
         control: "select",
         options,
-        value: String::new(),
-        min: 0,
-        max: 0,
-        checked: false,
-        placeholder: "",
-        rows: 0,
+        ..Field::default()
+    }
+}
+
+/// A one-line `text` field.
+fn text_field(name: &str, label: &'static str, value: &str, placeholder: &'static str) -> Field {
+    Field {
+        name: name.into(),
+        label,
+        control: "text",
+        value: value.to_string(),
+        placeholder,
+        ..Field::default()
+    }
+}
+
+/// A `lines` field (the Settings list editor) holding the strings of `list`, one per line.
+fn lines_field(name: &str, label: &'static str, placeholder: &'static str, list: &Value) -> Field {
+    let value = list
+        .as_array()
+        .map(|globs| {
+            globs
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Field {
+        name: name.into(),
+        label,
+        control: "lines",
+        rows: lines_rows(&value),
+        value,
+        placeholder,
+        ..Field::default()
     }
 }
 
@@ -684,10 +885,12 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 .get("names")
                 .and_then(Value::as_object)
                 .map_or(0, |o| o.len());
-            format!(
-                "{mode} · {names} custom label name{}",
-                if names == 1 { "" } else { "s" }
-            )
+            let mode = if mode == "live" { "Live" } else { "Shadow" };
+            match names {
+                0 => format!("{mode} · default label names"),
+                1 => format!("{mode} · 1 label renamed"),
+                n => format!("{mode} · {n} labels renamed"),
+            }
         }
     }
 }
@@ -720,7 +923,15 @@ fn preset_choices(selected: &[&str], custom: &Value) -> Vec<Choice> {
     };
     let mut out: Vec<Choice> = builtin()
         .iter()
-        .map(|p| choice(p.key.clone(), p.key.clone(), "Built-in", &p.description))
+        .map(|p| {
+            let hint = format!(
+                "{} · {} high, {} low",
+                p.description,
+                p.high.len(),
+                p.low.len()
+            );
+            choice(p.key.clone(), p.key.clone(), "Built-in", &hint)
+        })
         .collect();
     if let Some(mine) = custom.as_object() {
         out.extend(mine.iter().map(|(name, p)| {
@@ -787,7 +998,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             ],
         )],
         Kind::Int { min, max } => vec![Field {
-            name: "value",
+            name: "value".into(),
             label: "Value",
             control: "number",
             options: vec![],
@@ -797,6 +1008,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             checked: false,
             placeholder: "",
             rows: 0,
+            ..Field::default()
         }],
         Kind::Choice(options) => vec![select(
             "value",
@@ -865,7 +1077,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         ],
         Kind::QuietHours => vec![
             Field {
-                name: "ranges",
+                name: "ranges".into(),
                 label: "Ranges (local time)",
                 control: "text",
                 options: vec![],
@@ -875,9 +1087,10 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 checked: false,
                 placeholder: "22:00-07:00, 12:00-13:00",
                 rows: 0,
+                ..Field::default()
             },
             Field {
-                name: "human_mail_only",
+                name: "human_mail_only".into(),
                 label: "Still wake agents for your own mail",
                 control: "check",
                 options: vec![],
@@ -887,11 +1100,12 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 checked: v.get("human_mail_only").and_then(Value::as_bool) == Some(true),
                 placeholder: "",
                 rows: 0,
+                ..Field::default()
             },
         ],
         // Free text may hold line breaks, which a one-line input would drop on save.
         Kind::Text { .. } | Kind::Login => vec![Field {
-            name: "value",
+            name: "value".into(),
             label: "Value",
             control: if matches!(e.spec.kind, Kind::Text { .. }) {
                 "textarea"
@@ -908,9 +1122,10 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 _ => "@codex review",
             },
             rows: 0,
+            ..Field::default()
         }],
         Kind::EngineRules => vec![Field {
-            name: "rules",
+            name: "rules".into(),
             label: "Embedder rules (rule=shadow or engine)",
             control: "text",
             options: vec![],
@@ -920,85 +1135,162 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             checked: false,
             placeholder: "ci_note=engine, findings_note=engine",
             rows: 0,
+            ..Field::default()
         }],
-        Kind::RiskTiers => {
-            let list = |name: &'static str, label: &'static str, placeholder: &'static str| {
-                let value = v
-                    .get(name)
-                    .and_then(Value::as_array)
-                    .map(|globs| {
-                        globs
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                Field {
-                    name,
-                    label,
-                    control: "lines",
-                    options: vec![],
-                    rows: lines_rows(&value),
-                    value,
-                    min: 0,
-                    max: 0,
-                    checked: false,
-                    placeholder,
-                }
-            };
+        Kind::RiskTiers => vec![
+            select(
+                "default",
+                "Default for unmatched paths",
+                choices(
+                    "delivery.auto_merge_tiers.default",
+                    RISK_TIERS_LOW_FIRST,
+                    str_at(v, "default"),
+                ),
+            ),
+            Field {
+                name: "presets".into(),
+                label: "Presets",
+                control: "picker-multi",
+                options: preset_choices(&preset_names(v), custom),
+                placeholder: "Add presets",
+                ..Field::default()
+            },
+            lines_field(
+                "high",
+                "High-risk paths, one glob per line",
+                "src/store/**",
+                &v["high"],
+            ),
+            lines_field(
+                "low",
+                "Low-risk paths, one glob per line",
+                "docs/**",
+                &v["low"],
+            ),
+            // Never saved: the live preview answers which tier this path takes.
+            text_field(TEST_PATH, "Test a path", "", "src/store/tasks.rs"),
+        ],
+        // One group per preset, then an empty one: naming it adds a preset, clearing a
+        // preset's name removes it.
+        Kind::RiskPresets => preset_fields(v, &[]),
+        Kind::LabelPolicy => {
+            let names = v
+                .get("names")
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, n)| format!("{k} = {}", n.as_str().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
             vec![
                 select(
-                    "default",
-                    "Default for unmatched paths",
+                    "mode",
+                    "Mode",
                     choices(
-                        "delivery.auto_merge_tiers.default",
-                        &["low", "high"],
-                        str_at(v, "default"),
+                        "delivery.pr_labels.mode",
+                        &["shadow", "live"],
+                        str_at(v, "mode"),
                     ),
                 ),
                 Field {
-                    name: "presets",
-                    label: "Presets",
-                    control: "picker-multi",
-                    options: preset_choices(&preset_names(v), custom),
-                    value: String::new(),
-                    min: 0,
-                    max: 0,
-                    checked: false,
-                    placeholder: "Add presets",
-                    rows: 0,
+                    name: "names".into(),
+                    label: "Label names, one key = Name per line",
+                    control: "lines",
+                    // The keys the live check accepts (static/settings.js).
+                    options: crate::settings::PR_LABEL_KEYS
+                        .iter()
+                        .map(|k| Choice {
+                            value: (*k).to_string(),
+                            label: (*k).to_string(),
+                            selected: false,
+                            group: "",
+                            hint: String::new(),
+                        })
+                        .collect(),
+                    rows: lines_rows(&names),
+                    value: names,
+                    placeholder: "feature = type: feature",
+                    ..Field::default()
                 },
-                list("high", "High-risk paths, one glob per line", "src/store/**"),
-                list("low", "Low-risk paths, one glob per line", "docs/**"),
             ]
         }
-        Kind::RiskPresets => vec![Field {
-            name: "value",
-            label: "Your presets as JSON",
-            control: "textarea",
-            options: vec![],
-            value: serde_json::to_string_pretty(v).unwrap_or_default(),
-            min: 0,
-            max: 0,
-            checked: false,
-            placeholder: r#"{"mine": {"description": "", "high": [], "low": ["docs/**"], "default": "high"}}"#,
-            rows: 0,
-        }],
-        Kind::LabelPolicy => vec![Field {
-            name: "value",
-            label: "Label policy as JSON",
-            control: "textarea",
-            options: vec![],
-            value: serde_json::to_string_pretty(v).unwrap_or_default(),
-            min: 0,
-            max: 0,
-            checked: false,
-            placeholder: r#"{"mode":"shadow","names":{"feature":"type: feature"}}"#,
-            rows: 0,
-        }],
     }
 }
+
+/// The groups of your presets: one per preset, then an empty one (naming it adds a preset,
+/// clearing a preset's name removes it). `order` names presets to put first, in that order:
+/// an in-place save re-renders them in the order they were posted, so a group keeps its
+/// index (and its field ids) while the stored map sorts by name.
+fn preset_fields(v: &Value, order: &[&str]) -> Vec<Field> {
+    let empty = json!({});
+    let all = v.as_object();
+    let posted = order.iter().filter_map(|n| Some((*n, all?.get(*n)?)));
+    let rest = all
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| !order.contains(&n.as_str()))
+        .map(|(n, p)| (n.as_str(), p));
+    let mut seen: Vec<&str> = vec![];
+    posted
+        .chain(rest)
+        .filter(|(n, _)| {
+            let new = !seen.contains(n);
+            seen.push(n);
+            new
+        })
+        .chain([("", &empty)])
+        .enumerate()
+        .flat_map(|(i, (name, p))| {
+            let at = |field: &str| format!("p{i}:{field}");
+            let mut group = vec![
+                text_field(&at("name"), "Name", name, "mine"),
+                text_field(
+                    &at("description"),
+                    "Description",
+                    str_at(p, "description").unwrap_or_default(),
+                    "",
+                ),
+                select(
+                    &at("default"),
+                    "Default for unmatched paths",
+                    choices(
+                        "delivery.auto_merge_tiers.default",
+                        RISK_TIERS_LOW_FIRST,
+                        Some(str_at(p, "default").unwrap_or("high")),
+                    ),
+                ),
+                lines_field(
+                    &at("high"),
+                    "High-risk paths, one glob per line",
+                    "src/store/**",
+                    &p["high"],
+                ),
+                lines_field(
+                    &at("low"),
+                    "Low-risk paths, one glob per line",
+                    "docs/**",
+                    &p["low"],
+                ),
+            ];
+            group[0].group = if name.is_empty() {
+                "New preset: name it to add it".into()
+            } else {
+                format!("Preset {name}: clear its name to remove it")
+            };
+            if let Some(last) = group.last_mut() {
+                last.group_end = true;
+            }
+            group
+        })
+        .collect()
+}
+
+/// The risk-tiers row's "Test a path" field: never saved, only previewed.
+const TEST_PATH: &str = "test";
+/// The tiers as the default selects offer them.
+const RISK_TIERS_LOW_FIRST: &[&str] = &["low", "high"];
 
 /// A `lines` field's height: what it holds plus a line to type in, at least 3, at most 24
 /// (past that it scrolls).
@@ -1016,11 +1308,11 @@ fn echo_fields(fields: &mut [Field], key: &str, kind: Kind, form: &HashMap<Strin
         match f.control {
             "check" => {
                 if row_posted {
-                    f.checked = posted(f.name).is_some();
+                    f.checked = posted(&f.name).is_some();
                 }
             }
             "select" => {
-                if let Some(raw) = posted(f.name) {
+                if let Some(raw) = posted(&f.name) {
                     for o in &mut f.options {
                         o.selected = &o.value == raw;
                     }
@@ -1030,7 +1322,7 @@ fn echo_fields(fields: &mut [Field], key: &str, kind: Kind, form: &HashMap<Strin
             // commas (`form_map`). Nothing posted is nothing chosen, once the row was sent.
             "picker-multi" => {
                 if row_posted {
-                    let raw = posted(f.name).map_or("", String::as_str);
+                    let raw = posted(&f.name).map_or("", String::as_str);
                     let names: Vec<&str> =
                         raw.split([',', ' ']).filter(|n| !n.is_empty()).collect();
                     for o in &mut f.options {
@@ -1040,7 +1332,7 @@ fn echo_fields(fields: &mut [Field], key: &str, kind: Kind, form: &HashMap<Strin
                 }
             }
             _ => {
-                if let Some(raw) = posted(f.name) {
+                if let Some(raw) = posted(&f.name) {
                     f.value = raw.replace("\r\n", "\n");
                     if f.control == "lines" {
                         f.rows = lines_rows(&f.value);
@@ -1152,6 +1444,7 @@ fn row(
             String::new()
         },
         error: None,
+        cover: None,
     }
 }
 
@@ -1208,16 +1501,23 @@ fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> O
         .map(|s| s.trim())
 }
 
+/// Like [`form_field`], untrimmed, so a list editor's line numbers count its leading blank
+/// lines too; blank when absent.
+fn untrimmed<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> &'a str {
+    form.get(&format!("{key}:{name}"))
+        .or_else(|| form.get(name))
+        .map_or("", String::as_str)
+}
+
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool
-        | Kind::Int { .. }
-        | Kind::Choice(_)
-        | Kind::Text { .. }
-        | Kind::Login
-        | Kind::RiskPresets
-        | Kind::LabelPolicy => "value",
+        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
+            "value"
+        }
+        // The empty group is always there, so `p0:name` is always posted.
+        Kind::RiskPresets => "p0:name",
+        Kind::LabelPolicy => "mode",
         Kind::RiskTiers => "default",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
@@ -1291,12 +1591,7 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         // that posts the whole value as JSON in `value` still can.
         Kind::RiskTiers => match form_field(form, key, "default") {
             Some(default) => {
-                // Untrimmed, so a line number counts the field's leading blank lines too.
-                let lines = |name: &str| {
-                    form.get(&format!("{key}:{name}"))
-                        .or_else(|| form.get(name))
-                        .map_or("", String::as_str)
-                };
+                let lines = |name: &str| untrimmed(form, key, name);
                 crate::settings::risk_tiers_from_lines(
                     get("presets"),
                     lines("high"),
@@ -1309,14 +1604,48 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                 UiError::Invalid(format!("Not saved: the tiers are not valid JSON ({e})."))
             })?,
         },
+        // One group of fields per preset (`p<i>:name`, …), up to the first index not
+        // posted; a client that posts the whole value as JSON in `value` still can.
+        Kind::RiskPresets if form_field(form, key, "p0:name").is_some() => {
+            let fields: Vec<[&str; 5]> = (0..)
+                .map_while(|i| {
+                    form_field(form, key, &format!("p{i}:name"))?;
+                    Some(
+                        ["name", "description", "default", "high", "low"]
+                            .map(|f| untrimmed(form, key, &format!("p{i}:{f}"))),
+                    )
+                })
+                .collect();
+            let groups: Vec<crate::settings::PresetFields> = fields
+                .iter()
+                .map(
+                    |&[name, description, default, high, low]| crate::settings::PresetFields {
+                        name,
+                        description,
+                        default,
+                        high,
+                        low,
+                    },
+                )
+                .collect();
+            crate::settings::risk_presets_from_fields(&groups)
+                .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+        }
         Kind::RiskPresets => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!("Not saved: the presets are not valid JSON ({e})."))
         })?,
-        Kind::LabelPolicy => serde_json::from_str(get("value")).map_err(|e| {
-            UiError::Invalid(format!(
-                "Not saved: the label policy is not valid JSON ({e})."
-            ))
-        })?,
+        // The mode and one `key = Name` per line; or the whole value as JSON in `value`.
+        Kind::LabelPolicy => match form_field(form, key, "mode") {
+            Some(mode) => {
+                crate::settings::label_policy_from_lines(mode, untrimmed(form, key, "names"))
+                    .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+            }
+            None => serde_json::from_str(get("value")).map_err(|e| {
+                UiError::Invalid(format!(
+                    "Not saved: the label policy is not valid JSON ({e})."
+                ))
+            })?,
+        },
     })
 }
 
@@ -1378,9 +1707,9 @@ async fn answer(
     session: &SessionCtx,
     headers: &HeaderMap,
     scope: SettingScope,
-    key: &str,
     verb: &str,
     done: UiResult<(&'static KeySpec, Option<Value>, bool)>,
+    posted: Option<&HashMap<String, String>>,
 ) -> UiResult<Response> {
     if !super::transport::is_item_request(headers) {
         let (spec, _, _) = done?;
@@ -1394,7 +1723,7 @@ async fn answer(
     };
     let ctx = RowContext::load(state, scope).await?;
     let view = ctx
-        .view(key, &session.csrf, true)
+        .view(spec.key, &session.csrf, true, posted)
         .ok_or(UiError::BadRequest("Unknown setting."))?;
     let text = if changed {
         format!("{verb} {}: {}.", spec.label, view.r.value)
@@ -1414,7 +1743,7 @@ async fn answer(
     // (out of band, same scope), so a new `custom:<name>` can be picked without a reload.
     if changed
         && spec.key == "delivery.auto_merge_presets"
-        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true)
+        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true, None)
     {
         tiers.refresh = true;
         body.push_str(&tiers.render()?);
@@ -1443,10 +1772,33 @@ pub async fn set_setting(
         let spec = crate::settings::check_key(scope, key)
             .map_err(|e| write_error(SettingsError::Invalid(e)))?;
         let value = form_value(spec.key, spec.kind, &form)?;
+        // Leaving "Test a path" fires the row's save too: tiers that equal what applies now
+        // are not written, so testing never turns an inherited value into an override.
+        if matches!(spec.kind, Kind::RiskTiers)
+            && let Ok((_, normal)) = crate::settings::check(scope, spec.key, &value)
+            && settings::effective(&*state.store, project_of(scope))
+                .await?
+                .entries
+                .iter()
+                .any(|e| e.spec.key == spec.key && e.value == normal)
+        {
+            return Ok((spec, None, false));
+        }
         write(&state, scope, spec.key, Write::Set(value)).await
     }
     .await;
-    answer(&state, &session, &headers, scope, key, "Saved", done).await
+    // The row comes back with the path being tested (never saved) and the presets in the
+    // order they were posted.
+    answer(
+        &state,
+        &session,
+        &headers,
+        scope,
+        "Saved",
+        done,
+        Some(&form),
+    )
+    .await
 }
 
 /// The live "View JSON" of a row (`_setting_json.html`): the value the form would save, or
@@ -1456,6 +1808,10 @@ pub async fn set_setting(
 struct SettingJson {
     json: String,
     error: Option<String>,
+    /// The row's key, for the out-of-band cover.
+    key: String,
+    /// The risk-tiers row's test answer and cover, swapped in out of band.
+    cover: Option<Cover>,
 }
 
 /// `POST /ui/settings/preview`: `scope`, `key` and the key's fields, as `set` takes them.
@@ -1475,19 +1831,42 @@ pub async fn preview_setting(
             crate::settings::check(scope, key, &value)
                 .map_err(|e| write_error(SettingsError::Invalid(e)))
         });
+    // Refused tiers clear the test answer and the cover, which would describe older tiers.
+    let tiers = crate::settings::spec(key).is_some_and(|s| matches!(s.kind, Kind::RiskTiers));
+    let refused = |why: String| SettingJson {
+        json: String::new(),
+        error: Some(why),
+        key: key.to_string(),
+        cover: tiers.then(|| Cover {
+            test: if form_field(&form, key, TEST_PATH)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                String::new()
+            } else {
+                "Not tested: a save would refuse these tiers (see View JSON).".into()
+            },
+            layers: vec![],
+        }),
+    };
     let view = match checked {
-        Ok((_, value)) => SettingJson {
-            json: serde_json::to_string_pretty(&value).unwrap_or_default(),
-            error: None,
-        },
-        Err(UiError::Invalid(why)) => SettingJson {
-            json: String::new(),
-            error: Some(why),
-        },
-        Err(UiError::BadRequest(why)) => SettingJson {
-            json: String::new(),
-            error: Some(why.to_string()),
-        },
+        Ok((spec, value)) => {
+            let cover = if matches!(spec.kind, Kind::RiskTiers) {
+                let effective = settings::effective(&*state.store, project_of(scope)).await?;
+                let test = form_field(&form, key, TEST_PATH).unwrap_or_default();
+                Some(cover(&value, custom_presets(&effective), test))
+            } else {
+                None
+            };
+            SettingJson {
+                json: serde_json::to_string_pretty(&value).unwrap_or_default(),
+                error: None,
+                key: key.to_string(),
+                cover,
+            }
+        }
+        Err(UiError::Invalid(why)) => refused(why),
+        Err(UiError::BadRequest(why)) => refused(why.to_string()),
         Err(e) => return Err(e),
     };
     html(&view)
@@ -1503,7 +1882,7 @@ pub async fn reset_setting(
     let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let key = form.get("key").map(String::as_str).unwrap_or_default();
     let done = write(&state, scope, key, Write::Reset).await;
-    answer(&state, &session, &headers, scope, key, "Reset", done).await
+    answer(&state, &session, &headers, scope, "Reset", done, None).await
 }
 
 /// `POST /ui/settings/undo`: `scope`, `key` and `previous`, the scope's own value before
@@ -1535,9 +1914,9 @@ pub async fn undo_setting(
         &session,
         &headers,
         scope,
-        key,
         "Undone, back to",
         done,
+        None,
     )
     .await
 }
