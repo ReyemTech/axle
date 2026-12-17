@@ -161,3 +161,35 @@ async fn a_second_start_is_refused() {
     );
     running.shutdown().await;
 }
+
+/// `JobSpec::on_workers`: started where background work runs (`worker`, `all`), never on a
+/// `web` process; an every-replica job starts everywhere.
+#[tokio::test]
+async fn worker_placed_jobs_start_only_where_background_work_runs() {
+    for (role, expect_worker_job) in [
+        ("web", false),
+        ("api", false),
+        ("worker", true),
+        ("all", true),
+    ] {
+        let (everywhere, _) = Counting::new(Then::WaitCancel);
+        let (background, _) = Counting::new(Then::WaitCancel);
+        let mut server = ServerBuilder::new(config_with(&[("AXL_ROLE", role)]), store().await)
+            .with_job(JobSpec::looping("everywhere", everywhere))
+            .with_job(JobSpec::looping("sources", background).on_workers())
+            .build()
+            .unwrap();
+        let running = server.start().await.unwrap();
+        let names: Vec<String> = running.tasks().iter().map(ToString::to_string).collect();
+        assert!(
+            names.contains(&"job:everywhere".to_string()),
+            "{role}: {names:?}"
+        );
+        assert_eq!(
+            names.contains(&"job:sources".to_string()),
+            expect_worker_job,
+            "{role}: {names:?}"
+        );
+        running.shutdown().await;
+    }
+}

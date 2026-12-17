@@ -118,3 +118,54 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/* The worker Deployment's selector labels: another name, so the main Service, PDB and
+metrics Service never select worker pods. */}}
+{{- define "axle.workerSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "axle.name" . | trunc 56 | trimSuffix "-" }}-worker
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: worker
+{{- end }}
+
+{{- define "axle.workerLabels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "axle.workerSelectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/* The worker Deployment's name: the fullname cut to 56 characters plus -worker. */}}
+{{- define "axle.workerName" -}}
+{{- printf "%s-worker" (include "axle.fullname" . | trunc 56 | trimSuffix "-") }}
+{{- end }}
+
+{{/* The worker metrics Service: the fullname cut to 48 characters plus -worker-metrics. */}}
+{{- define "axle.workerMetricsServiceName" -}}
+{{- printf "%s-worker-metrics" (include "axle.fullname" . | trunc 48 | trimSuffix "-") }}
+{{- end }}
+
+{{/* The web Deployment's smallest replica count: autoscaling.minReplicas while the
+autoscaler is on, else replicaCount. */}}
+{{- define "axle.webMinReplicas" -}}
+{{- if .Values.autoscaling.enabled }}{{ int .Values.autoscaling.minReplicas }}{{ else }}{{ int .Values.replicaCount }}{{ end -}}
+{{- end }}
+
+{{/* Fails the render on worker and autoscaling settings that cannot work. */}}
+{{- define "axle.validateWorker" -}}
+{{- if and .Values.worker.enabled (ne .Values.database.mode "postgres") -}}
+{{- fail "worker.enabled needs database.mode=postgres: SQLite is one file on one volume, which a separate worker pod cannot share" -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (not .Values.worker.enabled) -}}
+{{- fail "autoscaling.enabled needs worker.enabled: the autoscaler scales the web Deployment, whose pods then run no background work" -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) -}}
+{{- fail "autoscaling.minReplicas must not exceed autoscaling.maxReplicas" -}}
+{{- end -}}
+{{- if .Values.worker.enabled -}}
+{{- range .Values.extraEnv -}}
+{{- if eq .name "AXL_ROLE" -}}
+{{- fail "extraEnv must not set AXL_ROLE with worker.enabled: the chart sets web and worker on the two Deployments" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

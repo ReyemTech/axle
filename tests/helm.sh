@@ -499,4 +499,73 @@ has "$out" "replicaCount > 1 needs database.mode=postgres" || fail "sqlite repli
 if helm template t "$CHART" --set database.mode=mysql >/dev/null 2>&1; then fail "database.mode=mysql was accepted"; fi
 if helm template t "$CHART" --set database.mode=postgres >/dev/null 2>&1; then fail "postgres without existingSecret was accepted"; fi
 
+# worker.enabled (Postgres only): a web Deployment (AXL_ROLE=web, behind the Service, with the
+# migrate init container) and a worker Deployment (AXL_ROLE=worker, no Service, its own
+# replicas, resources, probes and PDB); off, the chart renders exactly what it did before.
+P="$CHART/ci/postgres-values.yaml"
+expect "$(render -f "$P" --set worker.enabled=false)" "$(render -f "$P")" "worker.enabled=false renders the same"
+S=(-f "$CHART/ci/sqlite-values.yaml" --set ui.auth.secret.value=fixed-secret-0123456789)
+expect "$(render "${S[@]}" --set autoscaling.enabled=false --set worker.enabled=false)" "$(render "${S[@]}")" \
+  "sqlite renders the same with the worker and autoscaling off"
+expect "$(count Deployment -f "$P")" 1 "one Deployment without the worker"
+expect "$(doc Deployment -f "$P" | yq '.spec.template.spec.containers[0].env[] | select(.name == "AXL_ROLE")')" "" \
+  "no AXL_ROLE without the worker"
+W=(-f "$P" --set worker.enabled=true --set replicaCount=2 --set worker.replicaCount=2 \
+  --set worker.resources.limits.memory=128Mi --set resources.limits.memory=512Mi \
+  --set worker.probes.readiness.periodSeconds=9 --set metrics.enabled=true)
+dep() { render "${W[@]}" "${@:2}" | yq "select(.kind == \"Deployment\" and .metadata.name == \"$1\")"; }
+expect "$(count Deployment "${W[@]}")" 2 "two Deployments with the worker"
+web="$(dep t-axle)"; wrk="$(dep t-axle-worker)"
+envof() { echo "$1" | yq ".spec.template.spec.containers[0].env[] | select(.name == \"$2\") | .value"; }
+expect "$(envof "$web" AXL_ROLE)" web "web role"
+expect "$(envof "$wrk" AXL_ROLE)" worker "worker role"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].args | join(" ")')" "serve --role worker --bind 0.0.0.0:7420" "worker args"
+expect "$(echo "$web" | yq '.spec.replicas')" 2 "web replicas"
+expect "$(echo "$wrk" | yq '.spec.replicas')" 2 "worker replicas"
+expect "$(echo "$web" | yq '.spec.template.spec.initContainers | length')" 1 "web runs the migrate init container"
+expect "$(echo "$wrk" | yq '.spec.template.spec.initContainers')" null "worker has no init container"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].resources.limits.memory')" 128Mi "worker resources"
+expect "$(echo "$web" | yq '.spec.template.spec.containers[0].resources.limits.memory')" 512Mi "web resources"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].readinessProbe.periodSeconds')" 9 "worker readiness override"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].livenessProbe.periodSeconds')" 10 "worker liveness default"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].readinessProbe.httpGet.path')" /readyz "worker readiness path"
+expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].ports[].name' | tr '\n' ' ')" "probes metrics " "worker ports"
+# No Service selects the worker except its metrics Service.
+wsel="$(echo "$wrk" | yq '.spec.template.metadata.labels | to_json(0)')"
+for svc in $(render "${W[@]}" | yq 'select(.kind == "Service") | .metadata.name'); do
+  sel="$(render "${W[@]}" | yq "select(.kind == \"Service\" and .metadata.name == \"$svc\") | .spec.selector | to_json(0)")"
+  if [ "$sel" = "$wsel" ]; then
+    expect "$svc" t-axle-worker-metrics "only the worker metrics Service selects worker pods"
+  else
+    expect "$(echo "$web" | yq ".spec.template.metadata.labels | contains($sel)")" true "$svc selects web pods"
+  fi
+done
+expect "$(echo "$wrk" | yq ".spec.template.metadata.labels | contains($(echo "$web" | yq '.spec.selector.matchLabels | to_json(0)'))")" \
+  false "the web selector does not match worker pods"
+pdbs="$(render "${W[@]}" | yq 'select(.kind == "PodDisruptionBudget") | .metadata.name' | tr '\n' ' ')"
+expect "$pdbs" "t-axle t-axle-worker " "a PDB per Deployment with 2 replicas each"
+expect "$(render "${W[@]}" --set worker.replicaCount=1 | yq 'select(.kind == "PodDisruptionBudget") | .metadata.name' | tr '\n' ' ')" \
+  "t-axle " "no worker PDB with one worker"
+expect "$(count ServiceMonitor "${W[@]}" --set metrics.serviceMonitor.enabled=true)" 2 "a ServiceMonitor per Deployment"
+# autoscaling: an HPA on the web Deployment only, which then renders no replicas
+expect "$(count HorizontalPodAutoscaler "${W[@]}")" 0 "no HPA by default"
+hpa="$(doc HorizontalPodAutoscaler "${W[@]}" --set autoscaling.enabled=true --set autoscaling.minReplicas=3)"
+expect "$(echo "$hpa" | yq '.spec.scaleTargetRef.name')" t-axle "HPA targets the web Deployment"
+expect "$(echo "$hpa" | yq '.spec.minReplicas')" 3 "HPA minReplicas"
+expect "$(dep t-axle --set autoscaling.enabled=true | yq '.spec | has("replicas")')" false "web replicas left to the HPA"
+expect "$(dep t-axle-worker --set autoscaling.enabled=true | yq '.spec.replicas')" 2 "worker replicas kept"
+# refused: the worker with SQLite (schema and template), autoscaling without the worker,
+# AXL_ROLE in extraEnv with the worker
+if render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true >/dev/null 2>&1; then fail "sqlite with a worker rendered"; fi
+out="$(render -f "$CHART/ci/sqlite-values.yaml" --set worker.enabled=true --skip-schema-validation 2>&1)" \
+  && fail "sqlite with a worker rendered without the schema"
+has "$out" "worker.enabled needs database.mode=postgres" || fail "sqlite worker message: $out"
+if render -f "$P" --set autoscaling.enabled=true >/dev/null 2>&1; then fail "autoscaling without the worker rendered"; fi
+out="$(render -f "$P" --set autoscaling.enabled=true --skip-schema-validation 2>&1)" \
+  && fail "autoscaling without the worker rendered without the schema"
+has "$out" "autoscaling.enabled needs worker.enabled" || fail "autoscaling message: $out"
+out="$(render -f "$P" --set worker.enabled=true --set 'extraEnv[0].name=AXL_ROLE' --set 'extraEnv[0].value=all' 2>&1)" \
+  && fail "AXL_ROLE in extraEnv rendered with the worker"
+has "$out" "extraEnv must not set AXL_ROLE" || fail "extraEnv role message: $out"
+
 echo "helm: ok"

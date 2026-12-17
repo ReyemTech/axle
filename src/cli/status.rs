@@ -71,6 +71,7 @@ fn place(label: &str) -> (usize, String) {
         "config" => (0, "Config"),
         "server" => (0, "Server"),
         "reachable" => (0, "Reachable"),
+        "role" => (0, "Role"),
         "token" => (0, "Token"),
         "version" => (0, "Version"),
         "service" => (0, "Service"),
@@ -350,10 +351,13 @@ async fn server_lines(
     let api = Api::new(url).scoped(scope).quiet();
     let login = format!("axl login {url}");
     let local = is_local(url);
-    let reachable = api.readyz().await;
+    let reachable = api.readiness().await;
     let mut service = service;
     match &reachable {
-        Ok(()) => lines.push(line("reachable", "yes (/readyz)", None).kind(Kind::Ok)),
+        Ok(ready) => {
+            lines.push(line("reachable", "yes (/readyz)", None).kind(Kind::Ok));
+            lines.extend(role_line(ready));
+        }
         Err(e) => {
             // A stopped local service is the root cause: list it first, with the fix.
             if local && service_stopped {
@@ -465,6 +469,19 @@ async fn server_lines(
         }
     }
     lines.extend(service);
+}
+
+/// The `role` row: which parts the server process runs, as its `/readyz` says (an older
+/// server does not say, and gets no row).
+fn role_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
+    let role = ready.role.as_deref()?;
+    let value = match (role, ready.leader) {
+        ("web", _) => "web (API, MCP and UI; background work runs elsewhere)".to_string(),
+        (role, Some(true)) => format!("{role} (holds the leader lease: background work runs here)"),
+        (role, Some(false)) => format!("{role} (standby: another process holds the leader lease)"),
+        (role, None) => role.to_string(),
+    };
+    Some(line("role", value, None).kind(Kind::Ok))
 }
 
 /// One `session` line per live bridge on this machine (a session file whose harness process
@@ -983,6 +1000,22 @@ mod opencode_status_tests {
 #[cfg(test)]
 mod render_tests {
     use super::*;
+
+    #[test]
+    fn role_row_reads_the_readiness_and_is_absent_for_an_older_server() {
+        use crate::client::api::Readiness;
+        let ready = |role: Option<&str>, leader| Readiness {
+            role: role.map(String::from),
+            leader,
+            version: None,
+        };
+        assert!(role_line(&ready(None, None)).is_none());
+        let shown = |r: Readiness| report(vec![role_line(&r).unwrap()]).render();
+        assert!(shown(ready(Some("web"), None)).contains("Role"));
+        assert!(shown(ready(Some("web"), None)).contains("web (API, MCP and UI"));
+        assert!(shown(ready(Some("all"), Some(true))).contains("all (holds the leader lease"));
+        assert!(shown(ready(Some("worker"), Some(false))).contains("worker (standby"));
+    }
 
     fn report(lines: Vec<StatusLine>) -> StatusReport {
         let ok = lines.iter().all(|l| l.fix.is_none());

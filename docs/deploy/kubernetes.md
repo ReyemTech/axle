@@ -51,6 +51,9 @@ Charts published before this signing was added (0.1.13 and earlier) carry no sig
 | Value | Default | Meaning |
 |---|---|---|
 | `replicaCount` | `1` | More than 1 needs `database.mode: postgres` ([several replicas](#several-replicas)); the chart refuses it with SQLite. |
+| `worker.enabled` | `false` | Postgres only: run the background work in its own Deployment, `<fullname>-worker` (`AXL_ROLE=worker`), and the API, MCP and UI in `<fullname>` (`AXL_ROLE=web`). See [a separate worker](#a-separate-worker). |
+| `worker.replicaCount` / `.resources` / `.probes` | `1` / `{}` / `{}` | The worker Deployment's replicas (a PDB above 1), resources (empty: `resources`) and probe timings (an empty entry takes `probes`). |
+| `autoscaling.enabled` / `.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | `false` / `2` / `5` / `70` | A CPU HorizontalPodAutoscaler for the web Deployment only; needs `worker.enabled`. |
 | `image.repository` / `image.tag` | `ghcr.io/reyemtech/axle` / chart appVersion | The image. |
 | `database.mode` | `sqlite` | `sqlite` (PVC at `/data`, `Recreate` rollouts) or `postgres`. |
 | `database.existingSecret` / `database.urlKey` | `""` / `DATABASE_URL` | Postgres only: the Secret and key holding the connection URL. |
@@ -276,6 +279,42 @@ one stops. Requirements:
 Per-token API rate limits stay per replica, so with N replicas a token may make up to N
 times `AXL_RATE_LIMIT_PER_SEC` ([architecture](../architecture.md#running-more-than-one-replica)).
 SQLite stays one replica with `Recreate` rollouts; the chart refuses `replicaCount` above 1.
+
+## A separate worker
+
+With Postgres, `worker.enabled: true` splits the server by [process
+role](../architecture.md#process-roles):
+
+```yaml
+replicaCount: 2          # web pods
+database:
+  mode: postgres
+  existingSecret: axle-db
+worker:
+  enabled: true
+  replicaCount: 2        # one leads, one stands by
+autoscaling:             # optional, web pods only
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+```
+
+- `<fullname>` runs `AXL_ROLE=web`: the API, MCP, the UI and the event streams, behind the
+  Service and the ingress. `replicaCount` (or the autoscaler) and its PDB apply to it, and
+  only it runs the `migrate` init container.
+- `<fullname>-worker` runs `axl serve --role worker`: the tickers, the autonomy publisher
+  and the delivery engine, behind the leader lease, so one worker pod works at a time and
+  another takes over within about 30 s. It has no Service; its probes hit port 7420 in the
+  pod, and with `metrics.enabled` its `/metrics` has its own ClusterIP Service,
+  `<fullname>-worker-metrics` (and a second ServiceMonitor). `worker.replicaCount`,
+  `worker.resources` and `worker.probes` are its own; above one replica it gets a PDB.
+- With `worker.enabled: false` (the default) the chart renders what it always did: one
+  Deployment whose pods run every role.
+
+The chart refuses `worker.enabled` with SQLite (schema and template), `autoscaling` without
+the worker, and an `extraEnv` entry named `AXL_ROLE` beside the worker. The chart's
+`axl_*` alerts select the web metrics Service's job; point `metrics.prometheusRule.selector`
+at both jobs to cover the worker.
 
 ## Ingress
 

@@ -509,15 +509,15 @@ impl AppState {
         use crate::delivery::engine::runner::Engine;
 
         let state = self.clone();
-        let run_engine = state.config.role != ServerRole::Api && state.github.is_some();
+        let run_engine = state.config.role != ServerRole::Web && state.github.is_some();
         for name in &state.config.retired_env {
             eprintln!(
                 "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
                  a GitHub credential is configured (see docs/delivery.md)"
             );
         }
-        if state.config.role == ServerRole::Api {
-            eprintln!("axl: delivery engine: off (AXL_ROLE=api)");
+        if state.config.role == ServerRole::Web {
+            eprintln!("axl: delivery engine: off (role web)");
         } else if run_engine {
             let fallback = state.config.engine_reconcile.min(state.config.github.poll);
             eprintln!(
@@ -912,15 +912,51 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Readiness: the store answers a trivial query.
-async fn readyz(State(state): State<AppState>) -> Response {
-    match state.store.ping().await {
-        Ok(()) => "ok".into_response(),
+/// Readiness: the store answers a trivial query. The body is `ok` (or 503 `store
+/// unavailable`), unless the request accepts `application/json`: then it is
+/// [`readiness_json`], which also says the process's role (`axl status` asks for it).
+async fn readyz(State(state): State<AppState>, headers: header::HeaderMap) -> Response {
+    let wants_json = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.contains("application/json"));
+    let ready = match state.store.ping().await {
+        Ok(()) => true,
         Err(e) => {
             eprintln!("axl: readiness check failed: {e}");
-            (StatusCode::SERVICE_UNAVAILABLE, "store unavailable").into_response()
+            false
         }
+    };
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    if wants_json {
+        return (status, Json(readiness_json(&state, ready))).into_response();
     }
+    if ready {
+        "ok".into_response()
+    } else {
+        (status, "store unavailable").into_response()
+    }
+}
+
+/// The JSON `/readyz` body: `status` (`ok` or `unavailable`), this process's `role` (`web`,
+/// `worker` or `all`), the server `version`, and, where background work runs, `leader`:
+/// whether this process holds the leader lease now (always true on SQLite).
+pub fn readiness_json(state: &AppState, ready: bool) -> serde_json::Value {
+    let role = state.config.role;
+    let mut body = json!({
+        "status": if ready { "ok" } else { "unavailable" },
+        "role": role.name(),
+        "version": crate::version::VERSION,
+    });
+    if role.runs_background() {
+        body["leader"] = json!(state.leader.is_leader());
+    }
+    body
 }
 
 /// A JSON error response: `{"error": "<message>"}`.

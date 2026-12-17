@@ -36,6 +36,11 @@ enum Command {
         /// proxy strips the header from client requests.
         #[arg(long, value_name = "NAME")]
         trusted_header: Option<String>,
+        /// Which parts run: web (the API, MCP, UI and event streams), worker (background
+        /// work, probes and metrics only) or all (both; the default). api is an alias of
+        /// web. Overrides AXL_ROLE.
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
     },
     /// Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token,
     /// AXL_SERVER_URL, AXL_PROJECT)
@@ -789,7 +794,8 @@ async fn main() -> ExitCode {
         Command::Serve {
             bind,
             trusted_header,
-        } => serve(bind, trusted_header).await,
+            role,
+        } => serve(bind, trusted_header, role).await,
         Command::Login {
             url,
             url_flag,
@@ -1041,11 +1047,17 @@ async fn rewake_hook() -> i32 {
     }
 }
 
-async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliResult {
+async fn serve(
+    bind: Option<SocketAddr>,
+    trusted_header: Option<String>,
+    role: Option<String>,
+) -> CliResult {
     let config = ServerConfig::from_env_with(Overrides {
         bind,
         trusted_header,
+        role,
     })?;
+    eprintln!("axl: role: {}", config.role);
     eprintln!("axl: UI sign-in: {}", config.ui_auth.name());
     if config.ui_exposed_without_auth() {
         eprintln!(
