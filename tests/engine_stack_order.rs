@@ -22,7 +22,7 @@ use axle::delivery::github::credentials::{
 };
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, Task,
-    TaskId, TaskStatus,
+    TaskId, TaskStatus, TurnState, WakeChannel, WakeTrigger,
 };
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -167,6 +167,30 @@ impl Fx {
         self.delivery
             .link_pr(
                 Caller::Human,
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+        t.id
+    }
+
+    async fn unowned_task_pr_created_by_agent(&self, n: i64, creator: &Resolved) -> TaskId {
+        let t = self
+            .tasks
+            .create(
+                Caller::Agent(creator),
+                NewTask {
+                    project_id: self.project.id,
+                    title: format!("t{n}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.delivery
+            .link_pr(
+                Caller::Agent(creator),
                 t.id,
                 &format!("https://github.com/acme/web/pull/{n}"),
             )
@@ -462,17 +486,48 @@ store_matrix!(
 // 3 and 4. The coordinator does not hold the upper PR's task: that task's owner gets the
 // rebase commands. The full flow then: decision, push, retarget on the stub, stacked,
 // ordering task done. The human answers here; the agent variant is below.
-async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
-    let f = fx(store).await;
+async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool) {
+    let mut f = fx(store).await;
     let other = session(&f.store, &f.clock, "linux").await;
     let tp = f.task_pr(5, Some(&f.owner)).await;
     let t6 = f.task_pr(6, Some(&f.owner)).await;
-    let t7 = f.task_pr(7, Some(&other)).await;
+    let t7 = if retarget_refused {
+        let cfg = axle::config::ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let wake = Arc::new(axle::service::wake::WakeService::new(
+            f.store.clone(),
+            f.clock.clone(),
+            &cfg,
+        ));
+        f.delivery =
+            Arc::new(DeliveryService::new(f.store.clone(), f.clock.clone()).with_wake(wake));
+        f.unowned_task_pr_created_by_agent(7, &other).await
+    } else {
+        f.task_pr(7, Some(&other)).await
+    };
     f.set(tp, t6, t7).await;
+    if retarget_refused {
+        // #7 sits in stack 3: `gh stack unstack` takes that number, not the PR's.
+        f.stub.get(
+            "/repos/acme/web/stacks?pull_request=7",
+            vec![StubResponse::ok(json!([{
+                "id": 3, "number": 3, "open": true,
+                "pull_requests": [{"number": 5, "state": "open"}, {"number": 7, "state": "open"}]
+            }]))],
+        );
+    }
     f.stub.on(
         "PATCH",
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({}))],
+        vec![if retarget_refused {
+            StubResponse::json(422, json!({"message": "Pull request is part of a stack"}))
+        } else {
+            StubResponse::ok(json!({}))
+        }],
     );
     f.run(true).await;
     let order = f.order(tp).await;
@@ -504,6 +559,29 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
         "the lower PR stays"
     );
     assert!(f.patches().is_empty(), "no retarget before the push shows");
+    if retarget_refused {
+        // The coordinator's session is idle and wakeable, so its wake is recorded.
+        let now = f.clock.now();
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                now - time::Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        f.store
+            .touch_heartbeat(f.owner.session.id, now)
+            .await
+            .unwrap();
+    }
+    let coordinator_wake_before = f
+        .store
+        .last_wake_sent(f.owner.session.id)
+        .await
+        .unwrap()
+        .map(|w| w.id);
 
     // The push: #7's commits now hold #6's head.
     let pushed = json!({"change": {"head_sha": "head7b", "commits": [
@@ -519,6 +597,38 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
         "{}",
         patches[0].1
     );
+    if retarget_refused {
+        // GitHub refused retargeting: the coordinator gets relink commands and a wake.
+        let relink = f.notes(t7, "Relink stack for PR #7 (order ").await;
+        assert_eq!(relink.len(), 1, "{relink:?}");
+        assert!(
+            relink[0].contains("gh stack unstack 3 && gh stack link 5 6 7"),
+            "{relink:?}"
+        );
+        let addressed = f.inbox_with(f.coordinator(), "gh stack unstack 3").await;
+        assert_eq!(addressed.len(), 1, "{addressed:?}");
+        assert_eq!(addressed[0].to, Address::Agent(f.owner.agent.id));
+        // An agent wake carries no task, so it is read by session.
+        let woken = f
+            .store
+            .last_wake_sent(f.owner.session.id)
+            .await
+            .unwrap()
+            .filter(|w| w.trigger == WakeTrigger::Restack && Some(w.id) != coordinator_wake_before);
+        assert!(woken.is_some(), "agent coordinator was not woken");
+        // Once the stack is relinked, the refused retarget is tried again and goes through;
+        // the guidance is not posted twice.
+        f.stub.on(
+            "PATCH",
+            "/repos/acme/web/pulls/7",
+            vec![StubResponse::ok(json!({}))],
+        );
+        f.clock.advance(Duration::hours(1));
+        f.run(true).await;
+        assert_eq!(f.patches().len(), 2, "the retarget was not retried");
+        assert_eq!(f.notes(t7, "Relink stack for PR #7 (order ").await.len(), 1);
+        return;
+    }
     assert_eq!(
         f.notes(t7, "Stacked PR #7 retargeted onto PR #6")
             .await
@@ -587,15 +697,22 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
 store_matrix!(
     full_flow_answered_by_the_human,
     |store: Arc<dyn Store>| async move {
-        full_flow(store, false).await;
+        full_flow(store, false, false).await;
     }
 );
 
 store_matrix!(full_flow_answered_by_an_agent_post, |store: Arc<
     dyn Store,
 >| async move {
-    full_flow(store, true).await;
+    full_flow(store, true, false).await;
 });
+
+store_matrix!(
+    registered_stack_retarget_refusal_posts_relink_guidance,
+    |store: Arc<dyn Store>| async move {
+        full_flow(store, false, true).await;
+    }
+);
 
 // 3c. #6 is a draft and #7 is ready (the #394 / #396 case): a draft cannot merge first, so
 // Axle puts #7 at the bottom without asking. The ordering task holds the decision as its
@@ -1036,6 +1153,45 @@ store_matrix!(all_siblings_closed_cancels_from_the_parent, |store: Arc<
     f.run(true).await;
     assert_eq!(f.done("close_stack_order").await.len(), 1);
 });
+
+// A closed sibling's snapshot older than the pass allows cancels nothing: the PR may have
+// reopened. A read is queued; once it is fresh, the round is cancelled.
+store_matrix!(
+    a_stale_closed_sibling_waits_for_a_fresh_read,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        let at = |n: i64, target: &str, state: &str, clock: &TestClock| {
+            snap(
+                n,
+                target,
+                json!({"change": {"state": state}, "taken_at": clock.now().format(&time::format_description::well_known::Rfc3339).unwrap()}),
+            )
+        };
+        f.observed(&at(6, "feat/5", "closed", &f.clock)).await;
+        f.clock.advance(Duration::hours(2));
+        f.observed(&at(5, "main", "open", &f.clock)).await;
+        f.observed(&at(7, "feat/5", "open", &f.clock)).await;
+        let six = snap(6, "feat/5", json!({})).key();
+        assert!(f.store.engine_work(&six).await.unwrap().is_none());
+        let aged = || f.pass(true).with_max_snapshot_age(Duration::minutes(30));
+        aged().run().await;
+        assert_ne!(f.status(order.id).await, TaskStatus::Cancelled);
+        assert!(
+            f.store.engine_work(&six).await.unwrap().is_some(),
+            "no read queued for the stale closed sibling"
+        );
+        // The read: #6 is still closed, now freshly.
+        f.observed(&at(6, "feat/5", "closed", &f.clock)).await;
+        aged().run().await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Cancelled);
+    }
+);
 
 // A third sibling joins while the round for #6 and #7 is still open: no second ordering task
 // for the bigger set, so two rounds never pick competing bottoms.

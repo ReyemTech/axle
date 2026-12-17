@@ -239,6 +239,9 @@ pub struct SiblingSet {
     pub parent_task: Option<Uuid>,
     /// The set's PRs, lowest number first.
     pub members: Vec<SetMember>,
+    /// `(bottom, upper)` pairs proven by GitHub ancestry; used when GitHub cut commit lists
+    /// and has not yet updated the upper PR's base ref.
+    pub ancestry: Vec<(i64, i64)>,
     /// Who would be asked now.
     pub coordinator: Coordinator,
     /// The ordering task, once asked.
@@ -384,23 +387,53 @@ fn answer_post(thread: &[ThreadPost], prs: &[i64]) -> Option<(i64, OffsetDateTim
         .find_map(|p| bottom_of(&p.body, prs).map(|n| (n, p.at)))
 }
 
-/// The sibling another sibling already targets: the bottom of an order being carried out
-/// (a retarget happened). `None` while every sibling still targets the parent's branch.
+/// The sibling another sibling already depends on: the bottom of an order being carried out
+/// (a retarget happened, or its rebase reached GitHub before the base update). `None` while
+/// every sibling still targets the parent's branch and no ancestry proves a move.
 pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
-    members
+    bottom_in_place_with_ancestry(members, &[])
+}
+
+pub fn bottom_in_place_with_ancestry(
+    members: &[SetMember],
+    ancestry: &[(i64, i64)],
+) -> Option<i64> {
+    // A stale snapshot proves no relation ([`stale_order`] defers while one may hide one).
+    let below = |b: &SetMember, m: &SetMember| !b.stale && !m.stale && related(b, m, ancestry);
+    let lowers: Vec<&SetMember> = members
         .iter()
-        .find(|b| {
-            let Some(bs) = &b.snapshot else {
-                return false;
-            };
-            members.iter().any(|m| {
-                m.number != b.number
-                    && m.snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.change.target_branch == bs.change.source_branch)
+        .filter(|b| members.iter().any(|m| below(b, m)))
+        .collect();
+    // In a chain of three or more, the root: a lower that is not itself above another.
+    lowers
+        .iter()
+        .find(|b| !members.iter().any(|m| below(m, b)))
+        .or(lowers.first())
+        .map(|b| b.number)
+}
+
+/// Whether `b` is, by its stored snapshots, directly or by ancestry below `m`.
+fn related(b: &SetMember, m: &SetMember, ancestry: &[(i64, i64)]) -> bool {
+    m.number != b.number
+        && b.snapshot.as_ref().is_some_and(|bs| {
+            m.snapshot.as_ref().is_some_and(|s| {
+                s.change.target_branch == bs.change.source_branch
+                    || pushed(s, bs)
+                    || ancestry.contains(&(b.number, m.number))
             })
         })
-        .map(|b| b.number)
+}
+
+/// Whether a stale snapshot shows two siblings related: the order in place is unknown
+/// until it is read again, so an answer is not acted on (it could reverse a carried-out
+/// order into a dependency loop).
+pub fn stale_order(members: &[SetMember], ancestry: &[(i64, i64)]) -> Option<i64> {
+    members.iter().find_map(|b| {
+        members
+            .iter()
+            .find(|m| (b.stale || m.stale) && related(b, m, ancestry))
+            .map(|m| if b.stale { b.number } else { m.number })
+    })
 }
 
 /// The bottom in effect: the answer in the thread, except while an earlier order with
@@ -408,9 +441,17 @@ pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
 /// [`LOCKED_NOTE`]), since reversing it in place would make the branches depend on each
 /// other in a loop.
 pub fn effective_lower(thread: &[ThreadPost], members: &[SetMember]) -> Option<i64> {
+    effective_lower_with_ancestry(thread, members, &[])
+}
+
+pub fn effective_lower_with_ancestry(
+    thread: &[ThreadPost],
+    members: &[SetMember],
+    ancestry: &[(i64, i64)],
+) -> Option<i64> {
     let prs: Vec<i64> = members.iter().map(|m| m.number).collect();
     let chosen = answer(thread, &prs)?;
-    Some(bottom_in_place(members).unwrap_or(chosen))
+    Some(bottom_in_place_with_ancestry(members, ancestry).unwrap_or(chosen))
 }
 
 /// Green CI and no open review findings.
@@ -550,6 +591,15 @@ pub fn facts(set: &SiblingSet, recommended: i64) -> String {
 /// GitHub lists only the last commits (`commits_complete` false beyond them): the rule pass
 /// then asks GitHub for the ancestry ([`SiblingSet::rebased`]).
 pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
+    if upper.change.head_sha.is_empty()
+        || lower.change.head_sha.is_empty()
+        || upper
+            .change
+            .head_sha
+            .eq_ignore_ascii_case(&lower.change.head_sha)
+    {
+        return false;
+    }
     let has = |sha: &str| {
         !sha.is_empty()
             && upper
@@ -837,11 +887,22 @@ fn decide_set(
             ),
         );
     }
+    // A stale snapshot cancels nothing: the live PR may be open again, or back in the set.
+    let stale = |n: i64| {
+        skip(format!(
+            "PR #{n}'s snapshot is out of date: waiting for a fresh read before cancelling the \
+             ordering task {}",
+            ask.task
+        ))
+    };
     for m in &set.members {
         let Some(ms) = &m.snapshot else {
             return skip(format!("PR #{} is not read yet", m.number));
         };
         if ms.change.state != CrState::Open {
+            if m.stale {
+                return stale(m.number);
+            }
             return close(
                 false,
                 format!(
@@ -863,6 +924,9 @@ fn decide_set(
                         .is_some_and(|os| os.change.source_branch == target)
             });
         if !inside {
+            if m.stale {
+                return stale(m.number);
+            }
             return close(
                 false,
                 format!(
@@ -903,9 +967,16 @@ fn decide_set(
             ask.task
         ));
     };
+    if let Some(n) = stale_order(&set.members, &set.ancestry) {
+        return skip(format!(
+            "PR #{n}'s snapshot is out of date: waiting for a fresh read before acting on the \
+             order (ordering task {})",
+            ask.task
+        ));
+    }
     // A newer answer naming another bottom while the earlier order is partly carried out:
     // refused (once, with how to undo the moves), and the earlier order goes on.
-    let lower = match bottom_in_place(&set.members) {
+    let lower = match bottom_in_place_with_ancestry(&set.members, &set.ancestry) {
         Some(b) if b != chosen => {
             let noted = ask
                 .thread
@@ -1026,6 +1097,8 @@ fn decide_set(
                 ActionKind::RetargetStackOrder {
                     lower,
                     base: lower_branch.to_string(),
+                    order_task: ask.task,
+                    fallback,
                 },
             )
         } else {
@@ -1123,11 +1196,80 @@ mod tests {
                     }
                 })
                 .collect(),
+            ancestry: Vec::new(),
             coordinator,
             ask,
             previous: None,
             rebased: false,
         }
+    }
+
+    #[test]
+    fn stale_base_still_detects_the_rebased_bottom_from_commit_ancestry() {
+        let mut s = set(&[8, 9], Coordinator::Human, None);
+        let upper = s.members.iter_mut().find(|m| m.number == 9).unwrap();
+        let snap = upper.snapshot.as_mut().unwrap();
+        // GitHub has the rebased commit ancestry, but has not updated baseRefName yet.
+        snap.change.target_branch = "feat/b".into();
+        snap.change.commits_complete = false;
+        s.ancestry.push((8, 9));
+        assert_eq!(
+            bottom_in_place_with_ancestry(&s.members, &s.ancestry),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn the_root_of_an_ancestry_chain_is_the_bottom() {
+        // 7 is below 6, which is below 8: the lowest number is not the bottom.
+        let mut s = set(&[6, 7, 8], Coordinator::Human, None);
+        s.ancestry = vec![(6, 8), (7, 6), (7, 8)];
+        assert_eq!(
+            bottom_in_place_with_ancestry(&s.members, &s.ancestry),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_stale_base_proves_no_bottom() {
+        let mut s = set(&[6, 7], Coordinator::Human, None);
+        // #7's stored snapshot still targets #6's branch, but it is out of date.
+        let upper = s.members.iter_mut().find(|m| m.number == 7).unwrap();
+        upper.snapshot.as_mut().unwrap().change.target_branch = "feat/6".into();
+        assert_eq!(bottom_in_place(&s.members), Some(6));
+        s.members.iter_mut().find(|m| m.number == 7).unwrap().stale = true;
+        assert_eq!(bottom_in_place(&s.members), None);
+        // ...and the order in place is unknown, so an answer waits for a fresh read.
+        assert_eq!(stale_order(&s.members, &[]), Some(7));
+    }
+
+    #[test]
+    fn a_stale_head_proves_no_ancestry() {
+        let mut s = set(&[6, 7], Coordinator::Human, None);
+        s.ancestry = vec![(6, 7)];
+        s.members[0].stale = true;
+        assert_eq!(bottom_in_place_with_ancestry(&s.members, &s.ancestry), None);
+    }
+
+    #[test]
+    fn ancestry_selected_lower_overrides_the_newest_answer() {
+        let s = set(&[6, 7], Coordinator::Human, None);
+        let thread = vec![
+            ThreadPost {
+                engine: false,
+                body: "#6 at the bottom".into(),
+                at: NOW - time::Duration::minutes(2),
+            },
+            ThreadPost {
+                engine: false,
+                body: "#7 at the bottom".into(),
+                at: NOW - time::Duration::minutes(1),
+            },
+        ];
+        assert_eq!(
+            effective_lower_with_ancestry(&thread, &s.members, &[(6, 7)]),
+            Some(6)
+        );
     }
 
     fn asked(coordinator: Option<Uuid>, posts: &[(bool, &str)]) -> OrderAsk {
@@ -1374,7 +1516,9 @@ mod tests {
             a.kind,
             ActionKind::RetargetStackOrder {
                 lower: 8,
-                base: "feat/8".into()
+                base: "feat/8".into(),
+                order_task: ORDER,
+                fallback: None,
             }
         );
         assert!(a.kind.forge_write());
@@ -1755,6 +1899,18 @@ mod tests {
     }
 
     #[test]
+    fn siblings_at_the_same_head_contain_neither_way() {
+        let mut lower = pr(6, "feat/6", "feat/b", None);
+        let mut upper = pr(7, "feat/7", "feat/b", None);
+        for p in [&mut lower, &mut upper] {
+            p.change.head_sha = "same".into();
+            p.change.commits = vec![commit("c0"), commit("same")];
+        }
+        assert!(!pushed(&upper, &lower));
+        assert!(!pushed(&lower, &upper));
+    }
+
+    #[test]
     fn a_set_formed_again_asks_under_a_new_key() {
         let first = with(set(&[6, 7], Coordinator::Human, None));
         let mut again = set(&[6, 7], Coordinator::Human, None);
@@ -1807,7 +1963,9 @@ mod tests {
             acted(decide_with(&member(&c, 9), &c, true)).kind,
             ActionKind::RetargetStackOrder {
                 lower: 8,
-                base: "feat/8".into()
+                base: "feat/8".into(),
+                order_task: ORDER,
+                fallback: None,
             }
         );
     }
@@ -1896,6 +2054,62 @@ mod tests {
         assert!(d.reason().starts_with("PR #8 is at the bottom"), "{d:?}");
         let d = decide_with(&member(&c, 9), &c, true);
         assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_stale_sibling_snapshot_cancels_nothing() {
+        let ask = asked(Some(COORD), &[]);
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        let closed = |s: &SiblingSet| {
+            let c = with(s.clone());
+            decide_with(&member(&c, 8), &c, true)
+        };
+        // Closed, or moved outside the set: a fresh snapshot cancels the ordering task, a
+        // stale one waits for a fresh read.
+        s.members[1].snapshot.as_mut().unwrap().change.state = CrState::Closed;
+        assert!(matches!(
+            acted(closed(&s)).kind,
+            ActionKind::CloseStackOrder { done: false, .. }
+        ));
+        s.members[1].stale = true;
+        let d = closed(&s);
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
+        s.members[1].snapshot.as_mut().unwrap().change.state = CrState::Open;
+        s.members[1].snapshot.as_mut().unwrap().change.target_branch = "elsewhere".into();
+        let d = closed(&s);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
+        s.members[1].stale = false;
+        assert!(matches!(
+            acted(closed(&s)).kind,
+            ActionKind::CloseStackOrder { done: false, .. }
+        ));
+    }
+
+    #[test]
+    fn a_changed_bottom_waits_while_the_moved_sibling_is_stale() {
+        let ask = asked(
+            Some(COORD),
+            &[(false, "#8 at the bottom"), (false, "#9 at the bottom")],
+        );
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        // #9 was retargeted onto #8, but its snapshot is out of date: the order in place
+        // is unknown, so the newer answer is neither carried out nor refused yet.
+        s.members[1].snapshot = Some(pr(9, "feat/9", "feat/8", None));
+        s.members[1].stale = true;
+        let c = with(s);
+        let d = decide_with(&member(&c, 8), &c, true);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(
+            d.reason().contains("PR #9's snapshot is out of date"),
+            "{d:?}"
+        );
     }
 
     #[test]

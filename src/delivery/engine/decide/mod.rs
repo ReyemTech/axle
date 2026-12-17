@@ -235,7 +235,12 @@ pub enum ActionKind {
     },
     /// Retarget the PR onto `base`, the branch of PR `lower` it was rebased onto (the order
     /// a coordinator chose; its parent did not merge).
-    RetargetStackOrder { lower: i64, base: String },
+    RetargetStackOrder {
+        lower: i64,
+        base: String,
+        order_task: Uuid,
+        fallback: Option<stack_order::Coordinator>,
+    },
     /// No retarget is sent (no write credential): the owner is told the `gh pr edit` command.
     /// `order_task` and `fallback` as for `WakeStackOrder`: with no owner, the coordinator
     /// gets the command addressed to it in the ordering task's thread.
@@ -616,7 +621,17 @@ impl ActionKind {
                 "order_task": order_task,
                 "fallback": fallback.map(stack_order::Coordinator::detail),
             }),
-            Self::RetargetStackOrder { lower, base } => json!({ "lower": lower, "base": base }),
+            Self::RetargetStackOrder {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => json!({
+                "lower": lower,
+                "base": base,
+                "order_task": order_task,
+                "fallback": fallback.map(stack_order::Coordinator::detail),
+            }),
             Self::NoteStackOrderRetarget {
                 lower,
                 base,

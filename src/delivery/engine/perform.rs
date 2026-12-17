@@ -19,7 +19,9 @@ use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{
     Effect, Feedback, MainFixed, QueueRemovalNote, StackOp,
 };
-use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderLocked, OrderRebase};
+use crate::service::delivery::stack_order::{
+    OrderAsk, OrderClose, OrderLocked, OrderRebase, OrderRetarget,
+};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
 use crate::store::PrKey;
@@ -601,11 +603,22 @@ impl ServicePerformer {
                 };
                 d.engine_stack_order_wake(task, pr, r, since).await?
             }
-            ActionKind::RetargetStackOrder { lower, base } => {
+            ActionKind::RetargetStackOrder {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_stack_order_retarget(Some(client), task, pr, *lower, base, None)
+                let r = OrderRetarget {
+                    lower: *lower,
+                    base,
+                    order_task: *order_task,
+                    fallback: *fallback,
+                };
+                d.engine_stack_order_retarget(Some(client), task, pr, r)
                     .await?
             }
             ActionKind::NoteStackOrderRetarget {
@@ -614,9 +627,13 @@ impl ServicePerformer {
                 order_task,
                 fallback,
             } => {
-                let to = fallback.map(|c| (*order_task, c));
-                d.engine_stack_order_retarget(None, task, pr, *lower, base, to)
-                    .await?
+                let r = OrderRetarget {
+                    lower: *lower,
+                    base,
+                    order_task: *order_task,
+                    fallback: *fallback,
+                };
+                d.engine_stack_order_retarget(None, task, pr, r).await?
             }
             ActionKind::NoteStackOrderLocked {
                 order_task,
