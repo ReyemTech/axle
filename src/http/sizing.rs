@@ -170,6 +170,6 @@ async fn recommended(
         "total": view.listed + view.hidden_unknown,
         "hidden_lower_fit": view.hidden_unknown,
         "show_all": view.show_all,
-        "note": hidden_note(&view, "?show_all=true"),
+        "note": hidden_note(&view, "?show_all=true", "?limit="),
     })))
 }

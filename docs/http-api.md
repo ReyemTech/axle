@@ -779,7 +779,8 @@ as `fetch_inbox`'s `available_tasks`.
 ```
 
 `total` counts every claimable task, listed or not; `hidden_lower_fit` those the default view
-left out (`0` with `show_all`), and `note` is `null` when none were. A fit explanation names
+left out (`0` with `show_all`). `note` says how many tasks were left out, as lower-fit or
+past `limit`, and is `null` when none were. A fit explanation names
 requirement identifiers and declared states only, never a profile note. A session of another
 token returns 403; a session without a home project, 403.
 

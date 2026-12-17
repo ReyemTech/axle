@@ -135,17 +135,29 @@ pub fn profile_json(profile: &CapabilityProfile) -> Value {
     json!(entries)
 }
 
-/// The note a fit view carries when its ordinary (not show-all) form left tasks out;
-/// `show_all` is how the caller asks for them (`show_all: true`, `?show_all=true`).
-pub fn hidden_note(view: &FitView, show_all: &str) -> Option<String> {
-    (view.hidden_unknown > 0).then(|| {
-        format!(
+/// The note a fit view carries when it left claimable tasks out: lower-fit ones the ordinary
+/// (not show-all) view hides, and ones past the limit. `show_all` and `more` say how the caller
+/// asks for them (`show_all: true` / `available_limit`, `?show_all=true` / `?limit=`).
+pub fn hidden_note(view: &FitView, show_all: &str, more: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if view.hidden_unknown > 0 {
+        parts.push(format!(
             "{} more claimable task(s) have requirements your capability profile does not \
-             declare (unknown fit) and are not shown yet; pass `{show_all}` to list them. \
-             Fit is advisory: you may claim any of them.",
+             declare (unknown fit) and are not shown yet; pass `{show_all}` to list them.",
             view.hidden_unknown
-        )
-    })
+        ));
+    }
+    let cut = view.listed.saturating_sub(view.tasks.len());
+    if cut > 0 {
+        parts.push(format!(
+            "{cut} more claimable task(s) are past the limit; raise `{more}` to list them."
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push("Fit is advisory: you may claim any of them.".to_owned());
+    Some(parts.join(" "))
 }
 
 impl AxleMcp {
@@ -181,14 +193,22 @@ impl AxleMcp {
         }))
     }
 
-    /// Applies `task_update`'s estimate revision and requirements change (the service checks
-    /// who may), returning the task as the last write left it.
-    pub(super) async fn apply_sizing(
+    /// `task_update`'s estimate revision and/or requirements change, refused before any write
+    /// when the call also asks for another change (`other_changes`): each is its own call,
+    /// so a refused part never leaves another written. The service checks who may.
+    pub(super) async fn sizing_update(
         &self,
         me: &Resolved,
         id: TaskId,
         update: SizingUpdate,
-    ) -> Result<Option<Task>, ToolError> {
+        other_changes: bool,
+    ) -> ToolResult {
+        if other_changes {
+            return Err(ToolError::invalid(
+                "`size`, `estimate_rationale` and `requirements` go in a task_update of their \
+                 own: send the other changes in a separate call",
+            ));
+        }
         let sizing = self.sizing();
         let mut task = None;
         if let Some((size, rationale)) = &update.revise {
@@ -205,7 +225,12 @@ impl AxleMcp {
                     .await?,
             );
         }
-        Ok(task)
+        let task = task.expect("a sizing update changes something");
+        let mut labels = Labels::new(&*self.state.store);
+        let mut v = labels.task_summary(&task).await?;
+        let view = self.state.delivery.view(&task).await?;
+        super::tools::delivery_fields(&mut v, &task, view);
+        Ok(v)
     }
 
     /// `fetch_inbox`'s `available_tasks`, in fit order for the caller (`SizingService::
@@ -237,7 +262,11 @@ impl AxleMcp {
             }));
         }
         let total = view.listed + view.hidden_unknown;
-        Ok((tasks, total, hidden_note(&view, "show_all: true")))
+        Ok((
+            tasks,
+            total,
+            hidden_note(&view, "show_all: true", "available_limit"),
+        ))
     }
 
     /// The fit of `task` for the caller, for a claim's response.

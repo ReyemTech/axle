@@ -33,8 +33,11 @@ use crate::store::{DoneFilter, Overlap, TaskFilter, normalize_paths};
 /// Page size for inbox and search results when none is asked for, and the most allowed.
 const PAGE: u32 = 20;
 const PAGE_MAX: u32 = 100;
-/// How many claimable tasks `fetch_inbox` lists (it also gives the total).
+/// How many claimable tasks `fetch_inbox` lists by default (it also gives the total), with
+/// `show_all`, and at most.
 const AVAILABLE_TASKS: usize = 5;
+const AVAILABLE_ALL: usize = 20;
+const AVAILABLE_MAX: usize = 50;
 /// Sessions shown per agent in `agent_list` (most recent first).
 const SESSIONS_PER_AGENT: usize = 10;
 
@@ -175,6 +178,8 @@ pub struct FetchInboxParams {
     /// List every task you could claim in `available_tasks`, including lower-fit ones the
     /// default view leaves out (default false).
     pub show_all: Option<bool>,
+    /// How many `available_tasks` to list: default 5 (20 with `show_all`), at most 50.
+    pub available_limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -669,8 +674,9 @@ impl AxleMcp {
              tasks in your home project you could claim, best fit for your capability profile \
              first (then priority, then oldest), each with its `fit` (`task_claim`; nothing is \
              claimed for you), with `available_total`. Tasks whose requirements your profile \
-             does not declare are left out for their first days (`available_note` says how \
-             many); `show_all: true` lists them too. Left out when `task` is set."
+             does not declare are left out for their first days; `show_all: true` lists them \
+             too, and `available_limit` lists more (default 5, 20 with `show_all`, at most \
+             50). `available_note` says how many were left out. Left out when `task` is set."
         ),
         annotations(
             read_only_hint = false,
@@ -1367,7 +1373,8 @@ impl AxleMcp {
             let (tasks, total, hidden) = match &me.project {
                 Some(home) => {
                     let show_all = p.show_all.unwrap_or(false);
-                    self.available_tasks(&mut labels, me, home.id, AVAILABLE_TASKS, show_all)
+                    let limit = available_limit(p.available_limit, show_all);
+                    self.available_tasks(&mut labels, me, home.id, limit, show_all)
                         .await?
                 }
                 None => (vec![], 0, None),
@@ -1882,25 +1889,32 @@ impl AxleMcp {
             p.estimate_rationale.as_deref(),
             p.requirements,
         )?;
-        if p.status.is_none()
-            && p.title.is_none()
-            && p.body.is_none()
-            && add_projects.is_empty()
-            && related.is_empty()
-            && unrelate.is_empty()
-            && parent.is_none()
-            && p.pr.is_none()
-            && p.unlink_pr.is_none()
-            && workspace.is_none()
-            && paths.is_none()
-            && p.priority.is_none()
-            && sizing.is_empty()
-        {
+        let other_changes = p.status.is_some()
+            || p.reason.is_some()
+            || p.waiting_on.is_some()
+            || p.unblock.is_some()
+            || p.title.is_some()
+            || p.body.is_some()
+            || !add_projects.is_empty()
+            || !related.is_empty()
+            || !unrelate.is_empty()
+            || parent.is_some()
+            || p.pr.is_some()
+            || p.unlink_pr.is_some()
+            || workspace.is_some()
+            || paths.is_some()
+            || p.priority.is_some();
+        if !other_changes && sizing.is_empty() {
             return Err(ToolError::invalid(
                 "nothing to update: pass `status`, `title`, `body`, `add_projects`, `related`, \
                  `unrelate`, `parent`, `pr`, `unlink_pr`, `workspace`, `paths`, `priority`, \
                  `size` (with `estimate_rationale`) and/or `requirements`",
             ));
+        }
+        // The estimate and requirements are their own update: combined with another change,
+        // a refusal of either could leave the other written.
+        if !sizing.is_empty() {
+            return self.sizing_update(me, id, sizing, other_changes).await;
         }
         // Only the holder declares paths: refused before any other write.
         if paths.is_some() {
@@ -2029,16 +2043,13 @@ impl AxleMcp {
             ),
             None => None,
         };
-        // The estimate and requirements are written first: the service refuses them (who may,
-        // a closed task, an unchanged size) before writing anything.
-        let sized = self.apply_sizing(me, id, sizing).await?;
         // A status change and the PR link are one store transaction, so a refused transition
         // (an unclaimed task to review, a block without a reason) links nothing, and a
         // refused link changes no status. Both are the first writes: everything after them
         // was checked above.
         let mut task = match (p.status, &link) {
             (None, Some(link)) => Some(self.state.delivery.link_prepared(link).await?),
-            (None, None) => sized,
+            (None, None) => None,
             (Some(status), link) => {
                 let change = match (status, link) {
                     (UpdateStatusParam::Blocked, link) => {
@@ -2496,6 +2507,18 @@ fn more<T>(items: &mut Vec<T>, limit: usize) -> Option<&T> {
     items.last()
 }
 
+/// `fetch_inbox`'s `available_limit`, defaulted and clamped.
+fn available_limit(asked: Option<u32>, show_all: bool) -> usize {
+    let default = if show_all {
+        AVAILABLE_ALL
+    } else {
+        AVAILABLE_TASKS
+    };
+    asked
+        .map_or(default, |n| n as usize)
+        .clamp(1, AVAILABLE_MAX)
+}
+
 fn page(limit: Option<u32>) -> u32 {
     limit.unwrap_or(PAGE).clamp(1, PAGE_MAX)
 }
@@ -2542,7 +2565,11 @@ fn stack_words(pr: &crate::domain::TaskPr) -> String {
 
 /// `short_id` and `delivery` of `t`, from its delivery `view` (`None`: delivery is off).
 /// The PR's title is third-party text and is left out.
-fn delivery_fields(v: &mut Value, t: &Task, view: Option<crate::service::delivery::DeliveryView>) {
+pub(super) fn delivery_fields(
+    v: &mut Value,
+    t: &Task,
+    view: Option<crate::service::delivery::DeliveryView>,
+) {
     v["short_id"] = json!(short_id(t.id));
     v["delivery"] = match view {
         None => Value::Null,

@@ -539,3 +539,107 @@ store_matrix!(
         worker.cancel().await.unwrap();
     }
 );
+
+store_matrix!(sizing_goes_in_a_task_update_of_its_own, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("mac").await;
+    let task = create(&a, json!({"size": "S"})).await;
+    let id = task["id"].clone();
+    // Review on an unclaimed task would be refused after the size was written: the
+    // combination is refused before any write instead.
+    let text = err(
+        &a,
+        "task_update",
+        json!({"id": id, "size": "L", "estimate_rationale": "bigger", "status": "review"}),
+    )
+    .await;
+    assert!(text.contains("of their own"), "{text}");
+    let text = err(
+        &a,
+        "task_update",
+        json!({"id": id, "requirements": ["rust"], "title": "New title"}),
+    )
+    .await;
+    assert!(text.contains("of their own"), "{text}");
+    let got = ok(&a, "task_get", json!({"id": id})).await;
+    assert_eq!(got["task"]["size"], "S");
+    assert_eq!(got["task"]["requirements"], json!([]));
+    assert_eq!(got["estimate_history"].as_array().unwrap().len(), 1);
+    // Sent alone, the same revision goes through.
+    let revised = ok(
+        &a,
+        "task_update",
+        json!({"id": id, "size": "L", "estimate_rationale": "bigger"}),
+    )
+    .await;
+    assert_eq!(revised["size"], "L");
+    assert_eq!(revised["short_id"].as_str().unwrap().len(), 12);
+    a.cancel().await.unwrap();
+});
+
+store_matrix!(show_all_reaches_past_the_default_limit, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let creator = server.agent("mac").await;
+    let worker = server.agent("linux").await;
+    ok(
+        &worker,
+        "capability_profile",
+        json!({"capabilities": [{"capability": "rust", "state": "capable"}]}),
+    )
+    .await;
+    for i in 0..5 {
+        create(
+            &creator,
+            json!({"title": format!("Rust {i}"), "requirements": ["rust"]}),
+        )
+        .await;
+    }
+    let unknown = create(&creator, json!({"title": "Go", "requirements": ["go"]})).await;
+    let listed = |v: &Value| -> Vec<String> {
+        v["available_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let unknown_id = unknown["id"].as_str().unwrap().to_string();
+
+    let inbox = ok(&worker, "fetch_inbox", json!({})).await;
+    assert_eq!(listed(&inbox).len(), 5);
+    assert_eq!(inbox["available_total"], 6);
+    assert!(
+        inbox["available_note"]
+            .as_str()
+            .unwrap()
+            .contains("1 more claimable task(s) have requirements"),
+        "{inbox}"
+    );
+
+    let all = ok(&worker, "fetch_inbox", json!({"show_all": true})).await;
+    assert_eq!(listed(&all).len(), 6, "{all}");
+    assert!(listed(&all).contains(&unknown_id));
+    assert!(all.get("available_note").is_none(), "{all}");
+
+    // A limit that still cuts the list says how many it left out.
+    let cut = ok(
+        &worker,
+        "fetch_inbox",
+        json!({"show_all": true, "available_limit": 5}),
+    )
+    .await;
+    assert_eq!(listed(&cut).len(), 5);
+    assert!(!listed(&cut).contains(&unknown_id));
+    let note = cut["available_note"].as_str().unwrap();
+    assert!(
+        note.contains("1 more claimable task(s) are past the limit"),
+        "{note}"
+    );
+    assert!(note.contains("available_limit"), "{note}");
+    creator.cancel().await.unwrap();
+    worker.cancel().await.unwrap();
+});

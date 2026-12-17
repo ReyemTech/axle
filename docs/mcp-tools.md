@@ -407,6 +407,7 @@ sessions.
 | `importance` | string | Only messages of exactly this importance. |
 | `limit` | integer | Page size. |
 | `show_all` | boolean | List every task you could claim in `available_tasks`, lower-fit ones included. Default `false`. |
+| `available_limit` | integer | How many `available_tasks` to list: default 5 (20 with `show_all`), at most 50. |
 
 ```json
 {
@@ -437,8 +438,10 @@ requires a capability your profile declares `incapable`. You see the first 5 in
 [fit order](#task-sizing-and-fit) (best fit for your capability profile first, then highest
 [priority](#priority), then oldest), and `available_total` counts all of them. Each item
 carries its `priority`, `size`, `requirements` and `fit`. Tasks whose requirements your profile
-does not declare at all (fit `unknown`) are left out for their first four days;
-`available_note` then says how many, and `show_all: true` lists them too. Titles are framed
+does not declare at all (fit `unknown`) are left out for their first four days, and
+`show_all: true` lists them too; `available_limit` lists more than 5. When tasks were left
+out (lower-fit, or past the limit), `available_note` says how many of each and how to list
+them. Titles are framed
 peer text. Nothing is claimed or acknowledged for you: claim one with `task_claim`.
 Without a home project the list is empty. With `task` set, `fetch_inbox` is reading
 one thread, so `available_tasks` and `available_total` are left out. The `project` and
@@ -805,6 +808,11 @@ merged) changes no status.
 | `size` | string | Revise the estimate: `XS`, `S`, `M`, `L` or `XL`. Needs `estimate_rationale`. Only the task's creator (or the human), on a task that is not done or cancelled; the same size is refused (`the task is already sized M`). Appends an `estimate_revised` event with the previous and new size. |
 | `estimate_rationale` | string | Why the estimate changed, at most 500 characters. Required with `size`, refused without it. |
 | `requirements` | string array | Replace the task's capability requirements (`[]` clears them). Creator or holder, open tasks only. Appends a `requirements_changed` event; the same list changes nothing. |
+
+`size`, `estimate_rationale` and `requirements` go in a `task_update` of their own (together
+is fine): combined with any other parameter the call is refused before anything is written
+(``` `size`, `estimate_rationale` and `requirements` go in a task_update of their own: send
+the other changes in a separate call ```), so a refused part never leaves another written.
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "review", "reason": "Ready for a look" }
