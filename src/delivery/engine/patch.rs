@@ -207,6 +207,7 @@ pub fn apply(
         c.patch_hash = None;
         c.patch_failed_at = None;
         c.files_listed = false;
+        c.hunks = None;
         staled = staled.union(AFTER_HEAD);
     }
     if written.contains(SnapField::Base) {
@@ -217,6 +218,7 @@ pub fn apply(
         c.patch_hash = None;
         c.patch_failed_at = None;
         c.files_listed = false;
+        c.hunks = None;
         staled = staled.union(AFTER_BASE);
     }
     if written.contains(SnapField::Queue)
@@ -510,6 +512,7 @@ fn copy(from: &PrSnapshot, to: &mut PrSnapshot, f: SnapField) {
             b.patch_hash = a.patch_hash.clone();
             b.patch_failed_at = a.patch_failed_at;
             b.files_listed = a.files_listed;
+            b.hunks = a.hunks.clone();
         }
         SnapField::Base => {
             b.target_branch = a.target_branch.clone();
@@ -518,6 +521,7 @@ fn copy(from: &PrSnapshot, to: &mut PrSnapshot, f: SnapField) {
             b.patch_hash = a.patch_hash.clone();
             b.patch_failed_at = a.patch_failed_at;
             b.files_listed = a.files_listed;
+            b.hunks = a.hunks.clone();
         }
         SnapField::Queue => {
             if let (Some(t), Some(s)) = (&mut to.merge_queue, &from.merge_queue) {

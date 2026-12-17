@@ -67,6 +67,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             files: vec![],
             files_complete: true,
             files_listed: false,
+            hunks: None,
             patch_hash: Some("h".into()),
             patch_failed_at: None,
             merge_commit_sha: None,

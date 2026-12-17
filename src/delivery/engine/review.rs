@@ -407,6 +407,7 @@ pub(crate) mod tests {
                 files: vec![],
                 files_complete: true,
                 files_listed: false,
+                hunks: None,
                 patch_hash: Some("hash-1".into()),
                 patch_failed_at: None,
                 merge_commit_sha: None,

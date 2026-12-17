@@ -127,7 +127,14 @@ fn listed_files(s: &crate::store::StoredSnapshot) -> Option<ListedFiles> {
         .get("files_complete")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    Some(ListedFiles { files, complete })
+    let hunks = change
+        .get("hunks")
+        .and_then(|h| serde_json::from_value(h.clone()).ok());
+    Some(ListedFiles {
+        files,
+        complete,
+        hunks,
+    })
 }
 
 /// Keeps the landing view (`LandingView`) a stored snapshot of the same PR holds on each of
