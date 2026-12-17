@@ -963,3 +963,162 @@ store_matrix!(
         assert_eq!(subjects, [HELD_SUBJECT], "{notes:?}");
     }
 );
+
+/// Puts mark `head` of `rule` on PR #9 with `detail`.
+async fn put_mark(f: &Fx, head: &str, rule: &str, detail: serde_json::Value) {
+    f.store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &snap(HEAD).key(),
+            head_sha: head,
+            rule,
+            detail: &detail,
+            now: f.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    ended_followup_prs_lists_open_rounds_on_ended_prs,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        let key = snap(HEAD).key();
+        // Not rounds, or closed ones: never listed.
+        put_mark(
+            &f,
+            "round:1",
+            "pr_followup:ci",
+            serde_json::json!({"closed": true}),
+        )
+        .await;
+        put_mark(
+            &f,
+            "round:2:create:1",
+            "pr_followup:ci",
+            serde_json::json!({}),
+        )
+        .await;
+        put_mark(&f, "round:1", "ci_note", serde_json::json!({})).await;
+        put_mark(&f, HEAD, "pr_followupXci", serde_json::json!({})).await;
+        let mut merged = snap(HEAD);
+        merged.change.state = CrState::Merged;
+        f.project(&merged).await;
+        assert!(f.store.ended_followup_prs().await.unwrap().is_empty());
+        // An open round on the merged PR is; one row per PR however many rounds.
+        put_mark(&f, "round:2", "pr_followup:ci", serde_json::json!({})).await;
+        put_mark(
+            &f,
+            "round:1",
+            "pr_followup:review",
+            serde_json::json!({"closed": false}),
+        )
+        .await;
+        assert_eq!(
+            f.store.ended_followup_prs().await.unwrap(),
+            vec![(f.task, key.clone())]
+        );
+        // Closed, it is not.
+        for (head, rule) in [
+            ("round:2", "pr_followup:ci"),
+            ("round:1", "pr_followup:review"),
+        ] {
+            f.store
+                .merge_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: head,
+                    rule,
+                    detail: &serde_json::json!({"closed": true}),
+                    now: f.clock.now(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(f.store.ended_followup_prs().await.unwrap().is_empty());
+    }
+);
+
+/// A creator that died after creating round 1's restack subtask and before recording it,
+/// then PR #9 ends (`state`) while its creation claim is still fresh: the terminal projection
+/// leaves the round open. No snapshot is stored (as when it was pruned). The leader's sweep
+/// adopts the subtask once the claim is stale and closes it; a second sweep finds nothing.
+async fn sweep_settles_an_ended_pr(store: Arc<dyn Store>, state: CrState) -> TaskStatus {
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    let task = f.store.get_task(f.task).await.unwrap().unwrap();
+    let pr = f.store.task_pr(f.task).await.unwrap().unwrap();
+    // A pending restack round (the owner is within the grace).
+    f.delivery
+        .share_restack(
+            &f.tasks,
+            &task,
+            &pr,
+            &snap(HEAD).key(),
+            "Parent PR #8 moved.",
+            PARENT_TIP,
+        )
+        .await
+        .unwrap();
+    put_mark(
+        &f,
+        "round:1:create:1",
+        "pr_followup:restack",
+        serde_json::json!({}),
+    )
+    .await;
+    let orphan = f
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: task.project_id,
+                parent_id: Some(task.id),
+                title: "Restack PR #9".into(),
+                body:
+                    "b\n\nAxle follow-up round: github.com/acme/web#9 pr_followup:restack round:1"
+                        .into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut ended = snap(HEAD);
+    ended.change.state = state;
+    f.project(&ended).await;
+    let status = || async { f.store.get_task(orphan.id).await.unwrap().unwrap().status };
+    assert_eq!(status().await, TaskStatus::Open, "the claim is fresh");
+    assert_eq!(f.delivery.sweep_ended_followups(&f.tasks).await.unwrap(), 1);
+    assert_eq!(
+        status().await,
+        TaskStatus::Open,
+        "still fresh: the sweep waits"
+    );
+
+    f.advance(Duration::minutes(6)).await;
+    assert_eq!(f.delivery.sweep_ended_followups(&f.tasks).await.unwrap(), 1);
+    assert!(f.store.ended_followup_prs().await.unwrap().is_empty());
+    assert_eq!(f.delivery.sweep_ended_followups(&f.tasks).await.unwrap(), 0);
+    status().await
+}
+
+store_matrix!(
+    sweep_closes_a_lost_followup_on_a_merged_pr,
+    |store| async move {
+        assert_eq!(
+            sweep_settles_an_ended_pr(store, CrState::Merged).await,
+            TaskStatus::Done
+        );
+    }
+);
+
+store_matrix!(
+    sweep_cancels_a_lost_followup_on_a_closed_pr,
+    |store| async move {
+        assert_eq!(
+            sweep_settles_an_ended_pr(store, CrState::Closed).await,
+            TaskStatus::Cancelled
+        );
+    }
+);

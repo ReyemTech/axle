@@ -1173,6 +1173,32 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn ended_followup_prs(
+        &self,
+    ) -> StoreResult<Vec<(crate::domain::TaskId, PrKey)>> {
+        // `task_prs.repo` is the lowercased `owner/name` (`project::row_repo`).
+        let rows = sqlx::query(
+            r"SELECT DISTINCT p.task_id, m.forge, m.host, m.repo_path, m.number
+                FROM engine_marks m
+                JOIN task_prs p
+                  ON p.scope_id = m.scope_id AND p.repo = lower(m.repo_path)
+                 AND p.number = m.number
+               WHERE m.rule LIKE 'pr\_followup:%' ESCAPE '\'
+                 AND m.head_sha LIKE 'round:%' AND m.head_sha NOT LIKE '%:create%'
+                 AND m.detail -> 'closed' IS DISTINCT FROM 'true'::jsonb
+                 AND p.state IN ('merged', 'closed')
+               ORDER BY m.repo_path, m.number",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let task: Uuid = r.try_get("task_id")?;
+                Ok((task.into(), key_from(r)?))
+            })
+            .collect()
+    }
+
     pub(super) async fn upsert_shadow_diff(
         &self,
         d: &ShadowDiffWrite<'_>,

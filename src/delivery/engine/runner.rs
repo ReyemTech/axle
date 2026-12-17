@@ -52,6 +52,8 @@ pub struct Engine {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     delivery: Arc<DeliveryService>,
+    /// Settles follow-up rounds left open on merged or closed PRs at each reconcile.
+    tasks: Arc<crate::service::tasks::TaskService>,
     forge: Arc<GithubForge>,
     observer: Observer,
     rules: RulePass,
@@ -150,6 +152,7 @@ impl Engine {
             store: state.store.clone(),
             clock: state.clock.clone(),
             delivery: state.delivery.clone(),
+            tasks: state.tasks.clone(),
             forge,
             observer,
             host,
@@ -270,6 +273,14 @@ impl Engine {
         report.finished = finished;
         report.failed = failed;
         report.decided = self.rules.run().await.prs;
+        // A follow-up round its creator left open on a PR that ended meanwhile: no
+        // projection reaches a terminal PR again. Boxed: the leader loop's stack is tight.
+        if reconcile
+            && let Err(e) = Box::pin(self.delivery.sweep_ended_followups(&self.tasks)).await
+        {
+            errored = true;
+            (self.log)(format!("engine: sweep ended follow-ups: {e}"));
+        }
         // Stored, not only kept here, so every replica's UI shows it; written on a change.
         if let Some(at) = self.forge.transport().token_expires()
             && self.handle.token_expires() != Some(at)

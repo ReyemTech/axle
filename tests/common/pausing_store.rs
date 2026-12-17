@@ -2748,6 +2748,11 @@ impl Store for PausingStore {
         self.inner.engine_marks_of_rule(rule, keys).await
     }
 
+    async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, PrKey)>> {
+        self.before("ended_followup_prs").await;
+        self.inner.ended_followup_prs().await
+    }
+
     async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
         self.before("claim_engine_send").await;
         self.inner.claim_engine_send(c).await

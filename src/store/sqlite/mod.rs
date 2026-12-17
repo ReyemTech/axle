@@ -2392,6 +2392,10 @@ impl Store for SqliteStore {
         SqliteStore::engine_marks_of_rule(self, rule, keys).await
     }
 
+    async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, super::PrKey)>> {
+        SqliteStore::ended_followup_prs(self).await
+    }
+
     async fn claim_engine_send(
         &self,
         c: &super::EngineSendClaim<'_>,
