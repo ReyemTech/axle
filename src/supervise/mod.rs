@@ -463,39 +463,59 @@ pub fn supervised_worker_addr() -> Option<std::net::SocketAddr> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A thread spawner: runs the closure on a new thread, or says why it could not.
+type Spawner = dyn FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
 /// In a supervised child (`AXL_SUPERVISED=1`): reads stdin on a plain thread, which
 /// neither the runtime's shutdown nor process exit waits for, keeping each `worker-addr`
 /// line the supervisor sends ([`supervised_worker_addr`]). The future resolves at EOF (the
-/// supervisor closed it to stop this child, or is gone). Never resolves otherwise.
-pub fn supervisor_gone() -> impl Future<Output = ()> + Send + 'static {
+/// supervisor closed it to stop this child, or is gone), and also if the reader ends
+/// without saying so. An error when the thread cannot start: the child must exit (and be
+/// restarted) rather than serve unsupervised. Never resolves when not supervised.
+pub fn supervisor_gone() -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
     let supervised = std::env::var_os(SUPERVISED_ENV).is_some_and(|v| v == "1");
+    watch_supervisor(
+        supervised,
+        Box::new(|work| {
+            std::thread::Builder::new()
+                .name("axl-supervisor-stdin".into())
+                .spawn(work)
+                .map(drop)
+        }),
+    )
+}
+
+/// [`supervisor_gone`] with the thread spawner given (tests inject a failing one).
+fn watch_supervisor(
+    supervised: bool,
+    spawn: Box<Spawner>,
+) -> std::io::Result<impl Future<Output = ()> + Send + 'static> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     if supervised {
-        let spawned = std::thread::Builder::new()
-            .name("axl-supervisor-stdin".into())
-            .spawn(move || {
-                use std::io::BufRead;
-                for line in std::io::stdin().lock().lines() {
-                    let Ok(line) = line else { break };
-                    if let Some(addr) = line.strip_prefix(WORKER_ADDR_LINE)
-                        && let Ok(addr) = addr.trim().parse()
-                    {
-                        *WORKER_ADDR
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
-                    }
+        spawn(Box::new(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if let Some(addr) = line.strip_prefix(WORKER_ADDR_LINE)
+                    && let Ok(addr) = addr.trim().parse()
+                {
+                    *WORKER_ADDR
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
                 }
-                let _ = tx.send(());
-            });
-        if let Err(e) = spawned {
-            eprintln!("axl: cannot watch the supervisor's pipe: {e}");
-        }
+            }
+            let _ = tx.send(());
+        }))
+        .map_err(|e| std::io::Error::other(format!("cannot watch the supervisor's pipe: {e}")))?;
     }
-    async move {
-        if !supervised || rx.await.is_err() {
+    Ok(async move {
+        if supervised {
+            // A dropped sender (the reader is gone without a word) counts as gone too.
+            let _ = rx.await;
+        } else {
             std::future::pending::<()>().await;
         }
-    }
+    })
 }
 
 /// Whether `axl serve` with `config` runs as the supervisor: role `all`, `AXL_SUPERVISE`
@@ -631,6 +651,44 @@ mod tests {
             None
         );
         assert_eq!(reported_addr("axl: listening on http://nonsense"), None);
+    }
+
+    #[test]
+    fn a_watcher_that_cannot_start_is_an_error() {
+        let failed = watch_supervisor(
+            true,
+            Box::new(|_| Err(std::io::Error::other("thread limit reached"))),
+        );
+        let err = failed
+            .err()
+            .expect("an error, not a silent unsupervised child");
+        assert!(err.to_string().contains("thread limit reached"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_ends_without_a_word_means_the_supervisor_is_gone() {
+        // The spawner drops the reader unrun: its sender goes with it.
+        let gone = watch_supervisor(
+            true,
+            Box::new(|work| {
+                drop(work);
+                Ok(())
+            }),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("resolves on a dropped sender");
+    }
+
+    #[tokio::test]
+    async fn an_unsupervised_process_never_hears_it() {
+        let gone = watch_supervisor(false, Box::new(|_| panic!("no thread"))).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), gone)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

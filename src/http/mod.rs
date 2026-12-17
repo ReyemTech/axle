@@ -257,10 +257,14 @@ async fn metrics(State(state): State<AppState>) -> Response {
     // A supervised web child merges its worker's series (unless the worker has its own
     // listener), each sample labelled with its role.
     let body = match supervised_worker(&state) {
+        // No address yet: the web series still carry `role="web"`.
         Some(worker) if state.config.worker_metrics_bind.is_none() => {
-            let theirs = ask_worker(worker, "/metrics", None)
-                .await
-                .unwrap_or_default();
+            let theirs = match worker {
+                Some(worker) => ask_worker(worker, "/metrics", None)
+                    .await
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
             crate::supervise::metrics::merge(&own, &theirs)
         }
         _ => own,
@@ -268,20 +272,19 @@ async fn metrics(State(state): State<AppState>) -> Response {
     ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
 }
 
-/// The supervised worker child's address, as the supervisor last told this web child
-/// (loopback for an unspecified address).
-fn supervised_worker(state: &AppState) -> Option<std::net::SocketAddr> {
-    if state.config.role != ServerRole::Web {
+/// In a supervised web child, `Some`: the worker child's address as the supervisor last
+/// told it (loopback for an unspecified address), or `None` while the worker has not
+/// reported one (starting, or failing to bind). `None` for every other process.
+fn supervised_worker(state: &AppState) -> Option<Option<std::net::SocketAddr>> {
+    if state.config.role != ServerRole::Web || !state.config.supervised {
         return None;
     }
-    if !state.config.supervised {
-        return None;
-    }
-    let mut addr = crate::supervise::supervised_worker_addr()?;
-    if addr.ip().is_unspecified() {
-        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
-    }
-    Some(addr)
+    Some(crate::supervise::supervised_worker_addr().map(|mut addr| {
+        if addr.ip().is_unspecified() {
+            addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        addr
+    }))
 }
 
 /// `GET http://<worker><path>`'s body within a second (two for metrics); `None` when the
@@ -1000,8 +1003,12 @@ async fn readyz(State(state): State<AppState>, headers: header::HeaderMap) -> Re
     if wants_json {
         let mut body = readiness_json(&state, ready);
         if let Some(worker) = supervised_worker(&state) {
-            body["worker"] = ask_worker(worker, "/readyz", Some("application/json"))
-                .await
+            // A worker that has not reported an address yet is unreachable too.
+            let answer = match worker {
+                Some(worker) => ask_worker(worker, "/readyz", Some("application/json")).await,
+                None => None,
+            };
+            body["worker"] = answer
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_else(|| json!({ "status": "unreachable" }));
         }

@@ -730,3 +730,45 @@ async fn readiness_names_the_role_and_the_lease_when_asked_for_json() {
         );
     }
 }
+
+/// A supervised web process whose worker has not reported an address yet (starting, or
+/// failing to bind) says the worker is unreachable, and its metrics keep `role="web"`;
+/// an unsupervised web process says nothing of a worker and labels nothing.
+#[tokio::test]
+async fn a_supervised_web_without_a_worker_address_reports_it_unreachable() {
+    let (store, _file) = common::sqlite_store().await;
+    let with = |supervised: bool| {
+        let config = ServerConfig::from_lookup(|key| match key {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ROLE" => Some("web".into()),
+            "AXL_SUPERVISED" => supervised.then(|| "1".into()),
+            _ => None,
+        })
+        .unwrap();
+        AppState::new(store.clone(), Arc::new(SystemClock), config)
+    };
+    let readiness = |state: AppState| async move {
+        let res = axle::http::router(state)
+            .oneshot(
+                Request::get("/readyz")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    let supervised = readiness(with(true)).await;
+    assert_eq!(
+        supervised["worker"]["status"], "unreachable",
+        "{supervised}"
+    );
+    let alone = readiness(with(false)).await;
+    assert!(alone.get("worker").is_none(), "{alone}");
+
+    let metrics = scrape(&with(true)).await;
+    assert!(metrics.contains("role=\"web\""), "{metrics}");
+    assert!(!scrape(&with(false)).await.contains("role=\""));
+}

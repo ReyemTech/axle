@@ -1080,7 +1080,7 @@ async fn serve(
     eprintln!("axl: role: {}", config.role);
     // A supervised child: its stdin is the supervisor's pipe (EOF: stop; the web child also
     // hears the worker's address on it). Read from the start, on a plain thread.
-    let supervisor_gone = axle::supervise::supervisor_gone();
+    let supervisor_gone = axle::supervise::supervisor_gone()?;
     eprintln!("axl: UI sign-in: {}", config.ui_auth.name());
     if config.ui_exposed_without_auth() {
         eprintln!(
