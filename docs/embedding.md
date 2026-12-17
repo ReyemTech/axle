@@ -90,9 +90,12 @@ let builder = builder.with_job(JobSpec::every("acme-digest", Duration::from_secs
   `ctx.cancel` fires.
 - `Per::Server` (default) runs one instance; `.per_scope()` runs one per served scope with
   `ctx.scope` set.
-- `Placement::EveryReplica` is the only placement for now: every process that starts the
-  server runs the job. `Placement::OncePerCluster` is refused by `build()` until jobs can
-  run on the leader lease.
+- `Placement::EveryReplica` (default): every process that starts the server runs the job.
+  `Placement::Workers` (`.on_workers()`): only processes that run background work, roles
+  `worker` and `all` ([process roles](architecture.md#process-roles)), never a `web`
+  process. It is not leader-elected: each worker replica runs it, so work that must happen
+  once per cluster is guarded in the store. `Placement::OncePerCluster` is refused by
+  `build()` until jobs can run on the leader lease.
 - **Supervision.** A job that returns `Err`, panics, or (a `Loop` job) returns before
   shutdown is logged with its name, counted in `axl_job_restarts_total{job}`, and restarted
   after 1 s, doubling to 60 s (reset after 10 minutes healthy).
