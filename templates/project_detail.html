@@ -22,6 +22,7 @@
   <p class="page-index-title">On this page</p>
   <ul>
     <li><a href="#summary">Summary</a></li>
+    <li><a href="#sources">Sources</a></li>
     <li><a href="#delivery">Delivery</a></li>
     <li><a href="#webhook">Webhook</a></li>
     <li><a href="#autonomy">Autonomy</a></li>
@@ -41,6 +42,23 @@
   <p>Tasks are on <a href="/ui/board?project={{ p.id }}">its board</a>; what finished is in <a href="/ui/activity?view=finished&amp;project={{ p.id }}">Activity</a>.</p>
 </section>
 {% if let Some(token) = shell.csrf %}
+<section class="project-section" aria-labelledby="sources">
+  {% call layout::section_head("sources", "Task sources") %}{% endcall %}
+  <p class="muted">Import open GitHub Issues after they match the selected intake rule. Issue text is untrusted task context; Axle keeps its plan and authorization rules.</p>
+  <p class="muted">Saving checks read access. Lifecycle comments and issue closing need Issues write permission; that permission is exercised by the retryable effects after a task changes.</p>
+  <p class="source-health" data-source="task-effects">{{ sources.pending }} lifecycle effect{% if sources.pending != 1 %}s{% endif %} pending.{% if let Some(error) = sources.last_error %} Last sanitized failure: <code>{{ error }}</code>{% if let Some(retry) = sources.retry_at %}; next retry <time datetime="{{ retry }}">{{ retry }}</time>{% endif %}.{% endif %}</p>
+  <form class="stack" method="post" action="/ui/projects/{{ p.id }}/sources">
+    {% call ui::csrf(token) %}{% endcall %}
+    <label>Repository <input name="repo" value="{{ sources.repo }}" placeholder="owner/repository" required></label>
+    <label>Intake mode <select name="mode"><option value="label" {% if sources.trigger == "label" %}selected{% endif %}>Issue label</option><option value="project_status" {% if sources.trigger == "project_status" %}selected{% endif %}>Projects v2 status</option></select></label>
+    <label>Intake label <input name="label" value="{{ sources.label }}"></label>
+    <label>Projects v2 project node ID <input name="project_node_id" value="{{ sources.project_node_id }}"></label>
+    <label>Status field <input name="status_field" value="{{ sources.status_field }}"></label>
+    <label>Todo value <input name="todo_value" value="{{ sources.todo_value }}"></label>
+    <label><input type="checkbox" name="enabled" value="on" {% if sources.enabled %}checked{% endif %}> Enable this source</label>
+    <button type="submit">Save task source</button>
+  </form>
+</section>
 <section class="project-section" aria-labelledby="delivery">
   {% call layout::section_head("delivery", "Delivery", "what a task with a PR moves through after the agent completes it") %}{% endcall %}
   <form class="stack delivery-stages" method="post" action="/ui/projects/{{ p.id }}/delivery">

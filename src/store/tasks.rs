@@ -174,6 +174,8 @@ pub enum TaskInsert {
     /// lock (the parent may have been moved under a new parent since the caller checked it);
     /// nothing was written.
     ProjectMismatch,
+    /// Another importer already committed this external identity; no candidate task was written.
+    ExistingSource(TaskId),
 }
 
 #[derive(Debug, Clone)]

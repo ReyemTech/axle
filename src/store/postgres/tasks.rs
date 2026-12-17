@@ -26,7 +26,38 @@ use super::common::{
     task_lock, task_locked, transition_in, unsatisfied_in, write_task_rows,
 };
 
-/// `t` as RFC 3339, how the done cutoffs travel (cast back with `::timestamptz`).
+pub(super) async fn enqueue_source_lifecycle_in(
+    tx: &mut PgConnection,
+    task: &Task,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let (key, kind) = match task.status {
+        TaskStatus::Claimed => ("started", "comment_started"),
+        TaskStatus::Done => ("completed", "comment_completed_close"),
+        _ => return Ok(()),
+    };
+    let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE task_id=$1")
+        .bind(task.id.as_uuid()).fetch_all(&mut *tx).await?;
+    for r in refs {
+        let source: String = r.try_get("source")?;
+        if source != "github" {
+            continue;
+        }
+        let host: String = r.try_get("host")?;
+        let external_id: String = r.try_get("external_id")?;
+        let url: String = r.try_get("canonical_url")?;
+        let metadata: serde_json::Value = r.try_get("metadata_json")?;
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": metadata});
+        sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,$5,$6,0,$7,$8) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+            .bind(Uuid::new_v4()).bind(&host).bind(&external_id)
+            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
+            .bind(kind).bind(payload).bind(now).bind(now)
+            .execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+/// Timestamp JSON cutoffs passed to the shared task query builder.
 fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp formats")
@@ -256,6 +287,9 @@ async fn claim_locked(
     let mut blocked_by = Vec::new();
     if let Some(task) = &claimed {
         record_event(conn, task, &claim_event(&previous, req), Some(c.token)).await?;
+        if task.status == TaskStatus::Claimed {
+            enqueue_source_lifecycle_in(conn, task, req.now).await?;
+        }
     } else {
         blocked_by = unsatisfied_in(conn, task).await?;
     }
@@ -278,6 +312,56 @@ impl PostgresStore {
         event: &TaskEvent,
         first_message: &Message,
         blocked_by: &[(TaskId, DependUntil)],
+    ) -> StoreResult<TaskInsert> {
+        self.insert_task_inner(
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+            blocked_by,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &crate::store::ExternalRefDraft,
+    ) -> StoreResult<TaskInsert> {
+        self.insert_task_inner(
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+            blocked_by,
+            Some(source_ref),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_task_inner(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: Option<&crate::store::ExternalRefDraft>,
     ) -> StoreResult<TaskInsert> {
         let mut tx = begin(&self.db).await?;
         // Project, creator and chain ids resolve through merges here, under `MERGE_LOCK`.
@@ -371,6 +455,27 @@ impl PostgresStore {
         };
         write_task_rows(&mut tx, &task, extra_projects, token, event, first_message).await?;
         insert_blocked_by(&mut tx, task.id, blocked_by, event.at).await?;
+        if let Some(r) = source_ref {
+            let inserted = sqlx::query("INSERT INTO external_refs (scope_id,source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) ON CONFLICT (scope_id,source,host,external_id) DO NOTHING")
+                .bind(self.db.scope_id().as_uuid()).bind(&r.source).bind(&r.host).bind(&r.external_id)
+                .bind(task.id.as_uuid()).bind(task.project_id.as_uuid()).bind(&r.canonical_url)
+                .bind(serde_json::from_str::<serde_json::Value>(&r.metadata_json).map_err(|e| StoreError::Corrupt(format!("metadata_json: {e}")))?)
+                .bind(r.created_at).execute(&mut *tx).await?.rows_affected();
+            if inserted == 0 {
+                let existing: Uuid = sqlx::query_scalar("SELECT task_id FROM external_refs WHERE scope_id=$1 AND source=$2 AND host=$3 AND external_id=$4")
+                    .bind(self.db.scope_id().as_uuid()).bind(&r.source).bind(&r.host).bind(&r.external_id)
+                    .fetch_one(&mut *tx).await?;
+                tx.rollback().await?;
+                return Ok(TaskInsert::ExistingSource(existing.into()));
+            }
+            if r.source == "github" {
+                let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()});
+                sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'comment_accepted',$5,0,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+                    .bind(Uuid::new_v4()).bind(&r.host).bind(&r.external_id)
+                    .bind(format!("task:{}:accepted", task.id)).bind(payload).bind(r.created_at)
+                    .execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(TaskInsert::Inserted { sanctioned })
     }
@@ -1125,6 +1230,9 @@ impl PostgresStore {
     ) -> StoreResult<Option<Transitioned>> {
         let mut tx = begin(&self.db).await?;
         let done = transition_in(&mut tx, req, None).await?;
+        if let Some(done) = &done {
+            enqueue_source_lifecycle_in(&mut tx, &done.task, req.now).await?;
+        }
         tx.commit().await?;
         Ok(done)
     }
@@ -1211,7 +1319,10 @@ impl PostgresStore {
             }
             let step = subtree_step(&req.root, id, task.status);
             match transition_in(&mut tx, &step, None).await? {
-                Some(t) => transitions.push(t),
+                Some(t) => {
+                    enqueue_source_lifecycle_in(&mut tx, &t.task, req.root.now).await?;
+                    transitions.push(t);
+                }
                 None => {
                     tx.rollback().await?;
                     return Ok(None);

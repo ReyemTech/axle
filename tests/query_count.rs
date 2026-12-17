@@ -706,6 +706,7 @@ async fn store_calls_per_route() {
     // one more call on each page whose top bar computes the shared counts.
     // Needs you's "Repeated queue removals" reads the last 24 hours' repeated dequeues (one
     // grouped read; the task lists only when it finds any): one more call on the same pages.
+    // The board resolves external source links for all its lanes in one batched read.
     budget("top bar", &pulse, 25);
     budget("top bar, computed", &pulse_cold, 25);
     budget("top bar, shared", &pulse_shared, 1);
@@ -714,7 +715,7 @@ async fn store_calls_per_route() {
     budget("counters, shared", &counters_shared, 1);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
-    budget("board, boosted", &board_boosted, 38);
+    budget("board, boosted", &board_boosted, 39);
     budget("snooze in place", &snooze, 5);
     budget("ack in place", &ack, 7);
 
@@ -734,7 +735,7 @@ async fn store_calls_per_route() {
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 61);
+    budget("board", &board_page, 62);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
@@ -742,7 +743,8 @@ async fn store_calls_per_route() {
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
-    budget("project page", &project_page, 41);
+    // A project page reads source configuration and queued lifecycle-effect health.
+    budget("project page", &project_page, 43);
     budget("project page, boosted", &project_boosted, 17);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
@@ -755,7 +757,8 @@ async fn store_calls_per_route() {
     budget("setting saved in place", &setting_saved, 5);
     budget("needs", &needs, 24);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 50);
+    // A task page reads its external source reference for the issue link.
+    budget("task page", &task, 51);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and

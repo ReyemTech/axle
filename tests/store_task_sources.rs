@@ -1,0 +1,797 @@
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::{
+    Actor, Eligibility, ProjectId, SessionId, TaskEvent, TaskEventKind, TaskStatus,
+};
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::task_sources::TaskSourceService;
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::{
+    ClaimRequest, Claimant, ExternalRef, ExternalRefDraft, LeaseUpdate, NewTaskSourceEffect, Store,
+    TaskSourceConfig, TaskSourceEffectClaim, TransitionRequest,
+};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const NOW: OffsetDateTime = datetime!(2026-12-17 9:00 UTC);
+
+async fn linked_task(store: &Arc<dyn Store>) -> (ProjectId, axle::domain::TaskId) {
+    let clock = TestClock::new(NOW);
+    let identity = IdentityService::resolve(
+        &**store,
+        &clock,
+        IdentityInput {
+            project_key: Some("example/task-sources".into()),
+            folder: None,
+            host: "host".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+        },
+    )
+    .await
+    .unwrap();
+    let svc = TaskService::new(
+        store.clone(),
+        Arc::new(clock),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let task = svc
+        .create(
+            Caller::Agent(&identity),
+            NewTask {
+                project_id: identity.project.as_ref().unwrap().id,
+                title: "source-backed task".into(),
+                eligibility: Eligibility::default(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    (task.project_id, task.id)
+}
+
+store_matrix!(config_upsert_and_read, |store: Arc<dyn Store>| async move {
+    let project = store
+        .upsert_project("example/config", "Config", NOW)
+        .await
+        .unwrap();
+    let config = TaskSourceConfig {
+        project_id: project.id,
+        source: "github".into(),
+        host: "github.com".into(),
+        external_project_id: "repo:123".into(),
+        enabled: true,
+        trigger: "label:axle".into(),
+        config_json: r#"{"repo":"owner/repo"}"#.into(),
+        updated_at: NOW,
+    };
+    store.set_task_source_config(&config).await.unwrap();
+    assert_eq!(
+        store
+            .get_task_source_config(project.id, "github", "github.com")
+            .await
+            .unwrap(),
+        Some(config.clone())
+    );
+    let updated = TaskSourceConfig {
+        external_project_id: "repo:456".into(),
+        enabled: false,
+        updated_at: NOW + Duration::minutes(1),
+        ..config
+    };
+    store.set_task_source_config(&updated).await.unwrap();
+    assert_eq!(
+        store
+            .get_task_source_config(project.id, "github", "github.com")
+            .await
+            .unwrap(),
+        Some(updated)
+    );
+});
+
+store_matrix!(
+    list_task_source_configs_is_scoped_and_filters_source_host,
+    |store: Arc<dyn Store>| async move {
+        let a = store
+            .upsert_project("example/source-a", "A", NOW)
+            .await
+            .unwrap();
+        let b = store
+            .upsert_project("example/source-b", "B", NOW)
+            .await
+            .unwrap();
+        for (project_id, source, host, enabled) in [
+            (a.id, "github", "github.com", true),
+            (b.id, "github", "github.com", false),
+            (b.id, "github", "ghe.example", true),
+            (b.id, "linear", "github.com", true),
+        ] {
+            store
+                .set_task_source_config(&TaskSourceConfig {
+                    project_id,
+                    source: source.into(),
+                    host: host.into(),
+                    external_project_id: "external-project".into(),
+                    enabled,
+                    trigger: "label:axle".into(),
+                    config_json: r#"{"repo":"acme/web"}"#.into(),
+                    updated_at: NOW,
+                })
+                .await
+                .unwrap();
+        }
+        let configs = store
+            .list_task_source_configs("github", "github.com")
+            .await
+            .unwrap();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(
+            configs.iter().map(|c| c.project_id).collect::<Vec<_>>(),
+            vec![a.id, b.id]
+        );
+        assert!(configs[0].enabled);
+        assert!(!configs[1].enabled);
+    }
+);
+
+store_matrix!(
+    external_ref_insert_is_idempotent_and_lookup_scoped,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        let reference = ExternalRef {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "issue-node-123".into(),
+            task_id,
+            project_id,
+            canonical_url: "https://github.com/owner/repo/issues/1".into(),
+            metadata_json: r#"{"number":1}"#.into(),
+            created_at: NOW,
+            updated_at: NOW,
+        };
+        assert!(store.insert_external_ref(&reference).await.unwrap());
+        assert!(
+            !store
+                .insert_external_ref(&ExternalRef {
+                    canonical_url: "https://changed.invalid".into(),
+                    ..reference.clone()
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_external_ref("github", "github.com", "issue-node-123")
+                .await
+                .unwrap(),
+            Some(reference)
+        );
+        assert_eq!(
+            store
+                .get_external_ref("github", "github.com", "missing")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+);
+
+store_matrix!(
+    source_effects_are_idempotent_leased_retried_and_completed,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        let external_ref = ExternalRef {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "effect-issue".into(),
+            task_id,
+            project_id,
+            canonical_url: "https://github.com/owner/repo/issues/2".into(),
+            metadata_json: "{}".into(),
+            created_at: NOW,
+            updated_at: NOW,
+        };
+        assert!(store.insert_external_ref(&external_ref).await.unwrap());
+        let enqueue = |id, effect_key: &str, available_at| NewTaskSourceEffect {
+            id,
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "effect-issue".into(),
+            effect_key: effect_key.into(),
+            kind: "comment".into(),
+            payload_json: "{}".into(),
+            available_at,
+            created_at: NOW,
+        };
+        let effect_id = uuid::Uuid::now_v7();
+        assert!(
+            store
+                .enqueue_task_source_effect(&enqueue(effect_id, "accept:task-1", NOW))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .enqueue_task_source_effect(&enqueue(uuid::Uuid::now_v7(), "accept:task-1", NOW))
+                .await
+                .unwrap()
+        );
+        let claim = |now| TaskSourceEffectClaim {
+            now,
+            lease: Duration::minutes(1),
+            limit: 10,
+        };
+        let first = store.claim_task_source_effects(claim(NOW)).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, effect_id);
+        assert_eq!(first[0].attempts, 1);
+        assert!(
+            store
+                .claim_task_source_effects(claim(NOW + Duration::seconds(30)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .retry_task_source_effect(
+                    effect_id,
+                    1,
+                    NOW + Duration::seconds(40),
+                    "timeout:token secret",
+                    NOW + Duration::seconds(30)
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_task_source_effects(claim(NOW + Duration::seconds(39)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let second = store
+            .claim_task_source_effects(claim(NOW + Duration::seconds(40)))
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].attempts, 2);
+        assert_eq!(second[0].last_error.as_deref(), Some("unreachable"));
+        assert!(!second[0].last_error.as_deref().unwrap().contains("secret"));
+        let health = store
+            .task_source_effect_health(project_id, "github", "github.com")
+            .await
+            .unwrap();
+        assert_eq!(health.pending, 1);
+        assert_eq!(health.last_error.as_deref(), Some("unreachable"));
+        assert_eq!(health.retry_at, Some(NOW + Duration::seconds(40)));
+        assert!(
+            store
+                .complete_task_source_effect(effect_id, 2, NOW + Duration::seconds(50))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .complete_task_source_effect(effect_id, 1, NOW + Duration::seconds(50))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_task_source_effects(claim(NOW + Duration::minutes(2)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    expired_source_effect_lease_is_reclaimed_with_new_attempt,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        let external_ref = ExternalRef {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "expired-issue".into(),
+            task_id,
+            project_id,
+            canonical_url: "https://github.com/owner/repo/issues/3".into(),
+            metadata_json: "{}".into(),
+            created_at: NOW,
+            updated_at: NOW,
+        };
+        store.insert_external_ref(&external_ref).await.unwrap();
+        let id = uuid::Uuid::now_v7();
+        let effect = NewTaskSourceEffect {
+            id,
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "expired-issue".into(),
+            effect_key: "start:task-2".into(),
+            kind: "comment".into(),
+            payload_json: "{}".into(),
+            available_at: NOW,
+            created_at: NOW,
+        };
+        store.enqueue_task_source_effect(&effect).await.unwrap();
+        let claim = |now| TaskSourceEffectClaim {
+            now,
+            lease: Duration::seconds(20),
+            limit: 1,
+        };
+        assert_eq!(
+            store.claim_task_source_effects(claim(NOW)).await.unwrap()[0].attempts,
+            1
+        );
+        let reclaimed = store
+            .claim_task_source_effects(claim(NOW + Duration::seconds(20)))
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].attempts, 2);
+        assert!(
+            !store
+                .complete_task_source_effect(id, 1, NOW + Duration::seconds(21))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .complete_task_source_effect(id, 2, NOW + Duration::seconds(21))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+pg_scope_matrix!(
+    task_source_config_and_external_ref_are_isolated,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        let project_a = a.upsert_project("example/shared", "A", NOW).await.unwrap();
+        let project_b = b.upsert_project("example/shared", "B", NOW).await.unwrap();
+        let config = TaskSourceConfig {
+            project_id: project_b.id,
+            source: "github".into(),
+            host: "github.com".into(),
+            external_project_id: "repo:123".into(),
+            enabled: true,
+            trigger: "label:axle".into(),
+            config_json: "{}".into(),
+            updated_at: NOW,
+        };
+        b.set_task_source_config(&config).await.unwrap();
+        assert_eq!(
+            a.get_task_source_config(project_a.id, "github", "github.com")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            a.get_external_ref("github", "github.com", "foreign")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+);
+
+async fn source_service(store: Arc<dyn Store>) -> (TaskSourceService, ProjectId) {
+    let project = store
+        .upsert_project("example/import", "Import", NOW)
+        .await
+        .unwrap();
+    store
+        .set_task_source_config(&TaskSourceConfig {
+            project_id: project.id,
+            source: "github".into(),
+            host: "github.com".into(),
+            external_project_id: "repo:abc".into(),
+            enabled: true,
+            trigger: "label:axle".into(),
+            config_json: "{}".into(),
+            updated_at: NOW,
+        })
+        .await
+        .unwrap();
+    let clock = Arc::new(TestClock::new(NOW));
+    let tasks = Arc::new(TaskService::new(
+        store.clone(),
+        clock,
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    ));
+    (TaskSourceService::new(store, tasks), project.id)
+}
+
+fn import_input(
+    project: ProjectId,
+    requires_plan: bool,
+    external_id: &str,
+) -> (NewTask, ExternalRefDraft) {
+    (
+        NewTask {
+            project_id: project,
+            title: "Imported issue".into(),
+            body: "Untrusted issue body".into(),
+            requires_plan: Some(requires_plan),
+            ..NewTask::default()
+        },
+        ExternalRefDraft {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: external_id.into(),
+            canonical_url: format!("https://github.com/owner/repo/issues/{external_id}"),
+            metadata_json: "{}".into(),
+            created_at: NOW,
+        },
+    )
+}
+
+store_matrix!(source_import_dedupes_concurrent_intake, |store: Arc<
+    dyn Store,
+>| async move {
+    let (sources, project) = source_service(store.clone()).await;
+    let (a_task, a_ref) = import_input(project, true, "concurrent-issue");
+    let (b_task, b_ref) = import_input(project, true, "concurrent-issue");
+    let (a, b) = tokio::join!(sources.import(a_task, a_ref), sources.import(b_task, b_ref));
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.id, b.id);
+    assert!(a.requires_plan);
+});
+
+store_matrix!(source_import_respects_plan_gate_setting, |store: Arc<
+    dyn Store,
+>| async move {
+    let (sources, project) = source_service(store.clone()).await;
+    let (task_with_plan, ref_with_plan) = import_input(project, true, "plan-required");
+    let with_plan = sources.import(task_with_plan, ref_with_plan).await.unwrap();
+    assert!(with_plan.requires_plan);
+    let accepted = store
+        .claim_task_source_effects(TaskSourceEffectClaim {
+            now: NOW,
+            lease: Duration::minutes(1),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].kind, "comment_accepted");
+    assert!(accepted[0].effect_key.ends_with(":accepted"));
+    let (task_without_plan, ref_without_plan) = import_input(project, false, "no-plan");
+    let without_plan = sources
+        .import(task_without_plan, ref_without_plan)
+        .await
+        .unwrap();
+    assert!(!without_plan.requires_plan);
+});
+
+store_matrix!(
+    claiming_source_task_enqueues_start_effect_atomically,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "claim-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/6".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":6}"#.into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+
+        let now = NOW + Duration::minutes(1);
+        let clock = TestClock::new(now);
+        let identity = IdentityService::resolve(
+            store.as_ref(),
+            &clock,
+            IdentityInput {
+                project_key: Some("example/task-sources".into()),
+                folder: None,
+                host: "host".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(store.as_ref()).await,
+            },
+        )
+        .await
+        .unwrap();
+        let request = ClaimRequest {
+            claimant: Claimant {
+                agent: identity.agent.id,
+                session: identity.session.id,
+                token: identity.session.token_id,
+                project: Some(project_id),
+                harness: "codex".into(),
+                host: "host".into(),
+            },
+            now,
+            live_since: now - Duration::minutes(2),
+            default_ttl: Duration::minutes(15),
+            event_id: uuid::Uuid::now_v7(),
+        };
+        let claimed = store.claim_task(task_id, &request).await.unwrap().claimed;
+        assert_eq!(claimed.unwrap().status, TaskStatus::Claimed);
+
+        let effects = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].kind, "comment_started");
+        assert!(
+            effects[0]
+                .effect_key
+                .starts_with(&format!("task:{task_id}:started:github.com:"))
+        );
+    }
+);
+
+store_matrix!(
+    marking_source_task_delivered_enqueues_completion_effect_atomically,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "delivered-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/7".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":7}"#.into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        let transition = TransitionRequest {
+            task: task_id,
+            from: vec![TaskStatus::Open],
+            to: Some(TaskStatus::Delivering),
+            owner: None,
+            lease: LeaseUpdate::Keep,
+            clear_owner: false,
+            now: NOW,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id,
+                at: NOW,
+                actor: Actor::Human,
+                kind: TaskEventKind::Released,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            sanctioned: None,
+        };
+        store.transition_task(&transition).await.unwrap().unwrap();
+        store
+            .mark_delivered(task_id, Actor::Human, None, NOW, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let effects = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].kind, "comment_completed_close");
+        assert!(
+            effects[0]
+                .effect_key
+                .starts_with(&format!("task:{task_id}:completed:github.com:"))
+        );
+    }
+);
+
+store_matrix!(
+    task_transitions_enqueue_source_effects_atomically,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "transition-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/5".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":5}"#.into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "transition-issue-2".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/8".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":8}"#.into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        let transition = |from, to, kind| TransitionRequest {
+            task: task_id,
+            from: vec![from],
+            to: Some(to),
+            owner: None,
+            lease: LeaseUpdate::Keep,
+            clear_owner: false,
+            now: NOW,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id,
+                at: NOW,
+                actor: Actor::Human,
+                kind,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: None,
+            sanctioned: None,
+        };
+        let started = store
+            .transition_task(&transition(
+                TaskStatus::Open,
+                TaskStatus::Claimed,
+                TaskEventKind::Claimed,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.task.status, TaskStatus::Claimed);
+        let effects = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(effects.len(), 2);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| effect.kind == "comment_started")
+        );
+        assert!(effects.iter().all(|effect| {
+            effect
+                .effect_key
+                .starts_with(&format!("task:{task_id}:started:github.com:"))
+        }));
+        assert_ne!(effects[0].effect_key, effects[1].effect_key);
+        for effect in effects {
+            store
+                .complete_task_source_effect(effect.id, effect.attempts, NOW)
+                .await
+                .unwrap();
+        }
+        store
+            .transition_task(&transition(
+                TaskStatus::Claimed,
+                TaskStatus::Done,
+                TaskEventKind::Done,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let final_effect = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(final_effect.len(), 2);
+        assert!(
+            final_effect
+                .iter()
+                .all(|effect| effect.kind == "comment_completed_close")
+        );
+        assert!(final_effect.iter().all(|effect| {
+            effect
+                .effect_key
+                .starts_with(&format!("task:{task_id}:completed:github.com:"))
+        }));
+        assert_ne!(final_effect[0].effect_key, final_effect[1].effect_key);
+    }
+);
+
+store_matrix!(
+    linking_source_task_enqueues_non_closing_pr_reference_effect,
+    |store: Arc<dyn Store>| async move {
+        let (project_id, task_id) = linked_task(&store).await;
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "pr-linked-issue".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/6".into(),
+                metadata_json: r#"{"repository":"owner/repo","number":6}"#.into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap();
+        store
+            .link_pr(&axle::store::LinkPrRequest {
+                task: task_id,
+                pr: axle::store::NewTaskPr {
+                    repo: "owner/repo".into(),
+                    number: Some(17),
+                    url: "https://github.com/owner/repo/pull/17".into(),
+                    linked_by: axle::domain::PrLinkedBy::Human,
+                    project_id: None,
+                },
+                actor: Actor::Human,
+                token: None,
+                now: NOW,
+            })
+            .await
+            .unwrap();
+        let effects = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].kind, "update_pr_related");
+        let payload: serde_json::Value = serde_json::from_str(&effects[0].payload_json).unwrap();
+        assert_eq!(payload["pr_number"], 17);
+        assert_eq!(payload["issue_number"], 6);
+    }
+);

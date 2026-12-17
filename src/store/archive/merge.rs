@@ -185,6 +185,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("projects", "merged_into", &["projects"], C),
         ("project_aliases", "project_id", &["projects"], C),
         ("project_forge_repos", "project_id", &["projects"], C),
+        ("project_task_sources", "project_id", &["projects"], C),
         ("tokens", "replaced_by", &["tokens"], C),
         ("host_aliases", "token_id", &["tokens"], C),
         ("host_releases", "token_id", &["tokens"], C),
@@ -222,6 +223,13 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
             &["tasks", "projects", "agents"],
             J,
         ),
+        ("external_refs", "task_id", &["tasks"], C),
+        ("external_refs", "project_id", &["projects"], C),
+        // Source identity is a composite natural key (source, host, external_id), not a
+        // database UUID. Preserve its three columns when moving the dependent effect row.
+        ("task_source_effects", "source", &["external_refs"], C),
+        ("task_source_effects", "host", &["external_refs"], C),
+        ("task_source_effects", "external_id", &["external_refs"], C),
         ("task_workspaces", "task_id", &["tasks"], C),
         ("task_workspaces", "pin_session", &["sessions"], C),
         ("file_reservations", "task_id", &["tasks"], C),
@@ -342,6 +350,11 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         "project_wake_settings",
         &["project_id"],
         "the newer row wins",
+    ),
+    (
+        "project_task_sources",
+        &["project_id", "source", "host"],
+        "the newer source configuration wins",
     ),
     (
         "pending_wakes",
@@ -875,6 +888,20 @@ impl Merger {
                 let key = self.project_text(s(row, "project_id"));
                 self.newer_wins(db, table, spec, by, row, key).await?
             }
+            "project_task_sources" => {
+                let by: &[(&str, Col)] = &[
+                    ("project_id", Col::Uuid),
+                    ("source", Col::Text),
+                    ("host", Col::Text),
+                ];
+                let key = format!(
+                    "{} {} {}",
+                    self.project_text(s(row, "project_id")),
+                    s(row, "source").unwrap_or(""),
+                    s(row, "host").unwrap_or("")
+                );
+                self.newer_wins(db, table, spec, by, row, key).await?
+            }
             "server_settings" => {
                 let by: &[(&str, Col)] = &[("id", Col::Int)];
                 self.newer_wins(db, table, spec, by, row, "server".to_string())
@@ -1172,7 +1199,7 @@ impl Merger {
         Ok(Step::Skip)
     }
 
-    /// A one-row-per-project (or per-server) table: the newer row wins as a whole.
+    /// A one-row-per-key table: the newer row wins as a whole.
     async fn newer_wins(
         &mut self,
         db: &mut dyn MergeDb,

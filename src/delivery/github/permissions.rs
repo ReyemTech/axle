@@ -38,6 +38,8 @@ pub fn missing_message(source_short: &str, permission: Option<&str>, repo: &str)
 /// [`READ_TOKEN_PERMISSIONS`] instead.
 pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
+    ("issues", "read"),
+    ("organization_projects", "read"),
     ("pull_requests", "read"),
     ("checks", "read"),
     ("statuses", "read"),
@@ -60,6 +62,8 @@ pub const MERGE_PERMISSIONS: &[(&str, &str)] = &[
 /// Axle reads checks through GraphQL's `statusCheckRollup`), and Metadata: read is always
 /// granted, so neither is a template parameter.
 pub const READ_TOKEN_PERMISSIONS: &[(&str, &str)] = &[
+    ("issues", "read"),
+    ("organization_projects", "read"),
     ("pull_requests", "read"),
     ("contents", "read"),
     ("statuses", "read"),
@@ -91,6 +95,7 @@ pub fn token_form_permissions(merge: bool, workflows: bool) -> Vec<(&'static str
 /// The GitHub App's permissions (spec §7): it reads and writes, so its set covers both.
 pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
+    ("organization_projects", "read"),
     ("contents", "write"),
     ("pull_requests", "write"),
     ("checks", "read"),
@@ -106,6 +111,8 @@ pub const WORKFLOWS: (&str, &str) = ("workflows", "write");
 
 /// The webhook events the App subscribes to.
 pub const APP_EVENTS: &[&str] = &[
+    "issues",
+    "projects_v2_item",
     "pull_request",
     "pull_request_review",
     "pull_request_review_comment",
@@ -158,6 +165,7 @@ fn one(pair: &str) -> String {
         "deployments" => "Deployments".to_string(),
         "workflows" => "Workflows".to_string(),
         "issues" => "Issues".to_string(),
+        "organization_projects" => "Organization projects".to_string(),
         "actions" => "Actions".to_string(),
         "administration" => "Administration".to_string(),
         "merge_queues" => "Merge queues".to_string(),

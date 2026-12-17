@@ -657,7 +657,8 @@ fn manifest_has_permissions_and_events() {
         m["default_permissions"],
         json!({ "metadata": "read", "contents": "write", "pull_requests": "write",
                 "checks": "read", "statuses": "write", "deployments": "read",
-                "merge_queues": "read", "issues": "write" })
+                "merge_queues": "read", "issues": "write",
+                "organization_projects": "read" })
     );
     assert_eq!(
         m["hook_attributes"]["url"],

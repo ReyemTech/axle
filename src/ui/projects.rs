@@ -496,9 +496,10 @@ struct ProjectDetailPage {
     delete: Option<ConfirmDialog>,
     /// "GitHub token expires 2026-12-31" and whether that is within 7 days.
     token_expiry: Option<(String, bool)>,
+    sources: super::task_sources::SourceView,
 }
 
-async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
+pub(super) async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
     let id: ProjectId = id
         .parse()
         .map_err(|_| UiError::NotFound("No such project."))?;
@@ -661,6 +662,7 @@ pub async fn render_detail(
         rotate,
         delete,
         token_expiry,
+        sources: super::task_sources::view(state, p.id).await?,
     })
 }
 

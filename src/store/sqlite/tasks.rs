@@ -25,6 +25,38 @@ use super::common::{
     transition_in, ts, unsatisfied_in, uuid_of, write_task_rows,
 };
 
+pub(super) async fn enqueue_source_lifecycle_in(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    task: &Task,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    let (key, kind) = match task.status {
+        TaskStatus::Claimed => ("started", "comment_started"),
+        TaskStatus::Done => ("completed", "comment_completed_close"),
+        _ => return Ok(()),
+    };
+    let refs = sqlx::query("SELECT source,host,external_id,canonical_url,metadata_json FROM external_refs WHERE scope_id = ?1 AND task_id=?2")
+        .bind(in_scope).bind(task.id.to_string()).fetch_all(&mut *tx).await?;
+    for r in refs {
+        let source: String = r.try_get("source")?;
+        if source != "github" {
+            continue;
+        }
+        let host: String = r.try_get("host")?;
+        let external_id: String = r.try_get("external_id")?;
+        let url: String = r.try_get("canonical_url")?;
+        let metadata: String = r.try_get("metadata_json")?;
+        let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
+        sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,0,?8,?8)")
+            .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
+            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
+            .bind(kind).bind(payload).bind(ts::enc(now))
+            .execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
 /// Task ids as the JSON array `json_each` reads.
 pub(super) fn listed(ids: &[TaskId]) -> String {
     serde_json::to_string(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
@@ -367,6 +399,9 @@ async fn claim_locked(
             Some(c.token),
         )
         .await?;
+        if task.status == TaskStatus::Claimed {
+            enqueue_source_lifecycle_in(conn, in_scope, task, req.now).await?;
+        }
     } else {
         blocked_by = unsatisfied_in(conn, in_scope, task).await?;
     }
@@ -403,6 +438,56 @@ impl SqliteStore {
         event: &TaskEvent,
         first_message: &Message,
         blocked_by: &[(TaskId, DependUntil)],
+    ) -> StoreResult<TaskInsert> {
+        self.insert_task_inner(
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+            blocked_by,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &crate::store::ExternalRefDraft,
+    ) -> StoreResult<TaskInsert> {
+        self.insert_task_inner(
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+            blocked_by,
+            Some(source_ref),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_task_inner(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: Option<&crate::store::ExternalRefDraft>,
     ) -> StoreResult<TaskInsert> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
@@ -500,6 +585,26 @@ impl SqliteStore {
         )
         .await?;
         insert_blocked_by(&mut tx, in_scope, task.id, blocked_by, event.at).await?;
+        if let Some(r) = source_ref {
+            let inserted = sqlx::query("INSERT OR IGNORE INTO external_refs (scope_id,source,host,external_id,task_id,project_id,canonical_url,metadata_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)")
+                .bind(in_scope).bind(&r.source).bind(&r.host).bind(&r.external_id).bind(task.id.to_string())
+                .bind(task.project_id.to_string()).bind(&r.canonical_url).bind(&r.metadata_json).bind(ts::enc(r.created_at))
+                .execute(&mut *tx).await?.rows_affected();
+            if inserted == 0 {
+                let existing: String = sqlx::query_scalar("SELECT task_id FROM external_refs WHERE scope_id = ?1 AND source=?2 AND host=?3 AND external_id=?4")
+                    .bind(in_scope).bind(&r.source).bind(&r.host).bind(&r.external_id).fetch_one(&mut *tx).await?;
+                let existing = uuid_of::<TaskId>(&existing)?;
+                tx.rollback().await?;
+                return Ok(TaskInsert::ExistingSource(existing));
+            }
+            if r.source == "github" {
+                let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()}).to_string();
+                sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'comment_accepted',?6,0,?7,?7)")
+                    .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&r.host).bind(&r.external_id)
+                    .bind(format!("task:{}:accepted", task.id)).bind(payload).bind(ts::enc(event.at))
+                    .execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await?;
         Ok(TaskInsert::Inserted { sanctioned })
     }
@@ -1227,6 +1332,9 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = transition_in(&mut tx, in_scope, req, None).await?;
+        if let Some(done) = &done {
+            enqueue_source_lifecycle_in(&mut tx, in_scope, &done.task, req.now).await?;
+        }
         tx.commit().await?;
         Ok(done)
     }
@@ -1323,7 +1431,10 @@ impl SqliteStore {
             }
             let step = subtree_step(&req.root, id, task.status);
             match transition_in(&mut tx, in_scope, &step, None).await? {
-                Some(t) => transitions.push(t),
+                Some(t) => {
+                    enqueue_source_lifecycle_in(&mut tx, in_scope, &t.task, req.root.now).await?;
+                    transitions.push(t);
+                }
                 None => {
                     tx.rollback().await?;
                     return Ok(None);

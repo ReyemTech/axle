@@ -343,6 +343,111 @@ impl Store for PausingStore {
         self.inner.get_project_by_key(key).await
     }
 
+    async fn set_task_source_config(&self, config: &TaskSourceConfig) -> StoreResult<()> {
+        self.before("set_task_source_config").await;
+        self.inner.set_task_source_config(config).await
+    }
+
+    async fn get_task_source_config(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<TaskSourceConfig>> {
+        self.before("get_task_source_config").await;
+        self.inner
+            .get_task_source_config(project, source, host)
+            .await
+    }
+
+    async fn list_task_source_configs(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Vec<TaskSourceConfig>> {
+        self.before("list_task_source_configs").await;
+        self.inner.list_task_source_configs(source, host).await
+    }
+
+    async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool> {
+        self.before("insert_external_ref").await;
+        self.inner.insert_external_ref(external_ref).await
+    }
+
+    async fn get_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+        external_id: &str,
+    ) -> StoreResult<Option<ExternalRef>> {
+        self.before("get_external_ref").await;
+        self.inner.get_external_ref(source, host, external_id).await
+    }
+
+    async fn list_external_refs_for_task(
+        &self,
+        task: axle::domain::TaskId,
+    ) -> StoreResult<Vec<ExternalRef>> {
+        self.before("list_external_refs_for_task").await;
+        self.inner.list_external_refs_for_task(task).await
+    }
+
+    async fn list_external_refs_for_tasks(
+        &self,
+        tasks: &[axle::domain::TaskId],
+    ) -> StoreResult<Vec<ExternalRef>> {
+        self.before("list_external_refs_for_tasks").await;
+        self.inner.list_external_refs_for_tasks(tasks).await
+    }
+
+    async fn enqueue_task_source_effect(&self, effect: &NewTaskSourceEffect) -> StoreResult<bool> {
+        self.before("enqueue_task_source_effect").await;
+        self.inner.enqueue_task_source_effect(effect).await
+    }
+    async fn claim_task_source_effects(
+        &self,
+        claim: TaskSourceEffectClaim,
+    ) -> StoreResult<Vec<TaskSourceEffect>> {
+        self.before("claim_task_source_effects").await;
+        self.inner.claim_task_source_effects(claim).await
+    }
+    async fn complete_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("complete_task_source_effect").await;
+        self.inner
+            .complete_task_source_effect(id, attempt, now)
+            .await
+    }
+    async fn retry_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        available_at: OffsetDateTime,
+        last_error: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("retry_task_source_effect").await;
+        self.inner
+            .retry_task_source_effect(id, attempt, available_at, last_error, now)
+            .await
+    }
+
+    async fn task_source_effect_health(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<TaskSourceEffectHealth> {
+        self.before("task_source_effect_health").await;
+        self.inner
+            .task_source_effect_health(project, source, host)
+            .await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.before("get_project").await;
         self.inner.get_project(id).await
@@ -581,6 +686,32 @@ impl Store for PausingStore {
                 event,
                 first_message,
                 blocked_by,
+            )
+            .await
+    }
+
+    async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &ExternalRefDraft,
+    ) -> StoreResult<TaskInsert> {
+        self.before("insert_task_with_source").await;
+        self.inner
+            .insert_task_with_source(
+                task,
+                extra_projects,
+                cover,
+                token,
+                event,
+                first_message,
+                blocked_by,
+                source_ref,
             )
             .await
     }

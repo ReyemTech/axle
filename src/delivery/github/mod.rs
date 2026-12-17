@@ -13,6 +13,7 @@ pub mod findings;
 pub mod permissions;
 pub mod resolver;
 pub mod stacks;
+pub mod task_sources;
 pub mod verify;
 
 use std::time::Duration;

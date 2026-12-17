@@ -163,6 +163,67 @@ struct IssueComment {
 }
 
 #[derive(Deserialize)]
+struct IssueEvent {
+    issue: IssueRef,
+}
+
+#[derive(Deserialize)]
+struct ProjectEvent {
+    organization: Organization,
+    projects_v2: ProjectRef,
+    projects_v2_item: ProjectItemRef,
+}
+
+#[derive(Deserialize)]
+struct Organization {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectRef {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectItemRef {
+    node_id: String,
+    content_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ActionEvent {
+    action: String,
+}
+
+/// Extract only issue identity from GitHub's API URL. The URL is payload data, so it is
+/// never fetched or treated as canonical; service code re-reads the configured project/item.
+fn project_issue(url: &str) -> Option<(String, String, i64)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let parts: Vec<_> = url
+        .path_segments()?
+        .filter(|part| !part.is_empty())
+        .collect();
+    let repos = parts.iter().position(|part| *part == "repos")?;
+    let owner = *parts.get(repos + 1)?;
+    let name = *parts.get(repos + 2)?;
+    if parts.get(repos + 3)? != &"issues" || repos + 5 != parts.len() {
+        return None;
+    }
+    let number = parts[repos + 4].parse::<i64>().ok().filter(|n| *n > 0)?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((
+        owner.to_ascii_lowercase(),
+        name.to_ascii_lowercase(),
+        number,
+    ))
+}
+
+#[derive(Deserialize)]
 struct Checked {
     head_sha: String,
     #[serde(default)]
@@ -392,6 +453,31 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
     if matches!(event, "installation" | "installation_repositories") {
         return done(WebhookKind::Installations);
     }
+    if event == "projects_v2_item" {
+        if body::<ActionEvent>(bytes)?.action != "edited" {
+            return done(WebhookKind::Ignored);
+        }
+        let e: ProjectEvent = body(bytes)?;
+        let Some(content_url) = e.projects_v2_item.content_url.as_deref() else {
+            return done(WebhookKind::Ignored);
+        };
+        let Some((owner, name, issue_number)) = project_issue(content_url) else {
+            return done(WebhookKind::Ignored);
+        };
+        return done(WebhookKind::Hints {
+            repo: ForgeRepo {
+                forge: ForgeKind::Github,
+                host: host.to_string(),
+                path: format!("{owner}/{name}"),
+            },
+            hints: vec![WebhookHint::ProjectItem {
+                organization: e.organization.login.to_ascii_lowercase(),
+                project_node_id: e.projects_v2.node_id,
+                item_node_id: e.projects_v2_item.node_id,
+                issue_number,
+            }],
+        });
+    }
     let hints: Vec<WebhookHint> = match event {
         "pull_request" => {
             let e: PrEvent = body(bytes)?;
@@ -419,6 +505,20 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
                 return done(WebhookKind::Ignored);
             }
             vec![WebhookHint::Pr(e.issue.number)]
+        }
+        "issues" => {
+            let action = body::<ActionEvent>(bytes)?.action;
+            if !matches!(
+                action.as_str(),
+                "labeled" | "unlabeled" | "opened" | "edited" | "closed" | "reopened"
+            ) {
+                return done(WebhookKind::Ignored);
+            }
+            let e: IssueEvent = body(bytes)?;
+            if e.issue.pull_request.is_some() {
+                return done(WebhookKind::Ignored);
+            }
+            vec![WebhookHint::Issue(e.issue.number)]
         }
         "check_suite" | "check_run" => {
             let c = if event == "check_suite" {
@@ -656,6 +756,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain.kind, WebhookKind::Ignored);
+    }
+
+    #[test]
+    fn issue_lifecycle_events_emit_only_identity_hints() {
+        for action in [
+            "labeled",
+            "unlabeled",
+            "opened",
+            "edited",
+            "closed",
+            "reopened",
+        ] {
+            let d = p(
+                "issues",
+                json!({ "action": action, "issue": { "number": 19,
+                    "title": "untrusted title", "body": "untrusted body",
+                    "labels": [{ "name": "task-source" }] }, "repository": repo() }),
+            )
+            .unwrap();
+            assert_eq!(
+                d.kind,
+                WebhookKind::Hints {
+                    repo: ForgeRepo {
+                        forge: ForgeKind::Github,
+                        host: HOST.into(),
+                        path: "acme/web".into(),
+                    },
+                    hints: vec![WebhookHint::Issue(19)],
+                },
+                "{action}"
+            );
+            assert!(d.facts.is_empty());
+        }
+        assert_eq!(
+            p(
+                "issues",
+                json!({ "action": "deleted", "issue": { "number": 19 }, "repository": repo() })
+            )
+            .unwrap()
+            .kind,
+            WebhookKind::Ignored
+        );
+        assert_eq!(
+            p(
+                "issues",
+                json!({ "action": "labeled", "issue": { "number": 19,
+                    "pull_request": { "url": "https://github.com/acme/web/pull/19" } },
+                    "repository": repo() })
+            )
+            .unwrap()
+            .kind,
+            WebhookKind::Ignored
+        );
+    }
+
+    #[test]
+    fn projects_v2_item_edit_preserves_org_repo_and_item_identity() {
+        let d = p(
+            "projects_v2_item",
+            json!({ "action": "edited", "organization": { "login": "Acme" },
+                "projects_v2": { "node_id": "PVT_kwDOProject" },
+                "projects_v2_item": { "node_id": "PVTI_item", "content_url":
+                    "https://api.github.com/repos/Acme/Web/issues/19", "status": "Todo",
+                    "title": "untrusted title", "body": "untrusted body" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            d.kind,
+            WebhookKind::Hints {
+                repo: ForgeRepo {
+                    forge: ForgeKind::Github,
+                    host: HOST.into(),
+                    path: "acme/web".into(),
+                },
+                hints: vec![WebhookHint::ProjectItem {
+                    organization: "acme".into(),
+                    project_node_id: "PVT_kwDOProject".into(),
+                    item_node_id: "PVTI_item".into(),
+                    issue_number: 19,
+                }],
+            }
+        );
+        assert!(d.facts.is_empty());
+        assert_eq!(
+            p(
+                "projects_v2_item",
+                json!({ "action": "created", "organization": { "login": "Acme" },
+                    "projects_v2": { "node_id": "PVT" },
+                    "projects_v2_item": { "node_id": "PVTI", "content_url":
+                        "https://api.github.com/repos/Acme/Web/issues/19" } }),
+            )
+            .unwrap()
+            .kind,
+            WebhookKind::Ignored
+        );
+        assert_eq!(
+            p(
+                "projects_v2_item",
+                json!({ "action": "edited", "organization": { "login": "Acme" },
+                    "projects_v2": { "node_id": "PVT" },
+                    "projects_v2_item": { "node_id": "PVTI", "content_url":
+                        "https://api.github.com/repos/Acme/Web/pulls/19" } }),
+            )
+            .unwrap()
+            .kind,
+            WebhookKind::Ignored
+        );
     }
 
     #[test]

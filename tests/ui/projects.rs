@@ -131,6 +131,7 @@ async fn the_page_has_every_section_and_links_out() {
         page.attrs("nav.page-index a", "href"),
         [
             "#summary",
+            "#sources",
             "#delivery",
             "#webhook",
             "#autonomy",

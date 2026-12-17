@@ -93,6 +93,10 @@ impl SqliteStore {
             return Ok(None);
         }
         let done = transition_in(&mut tx, in_scope, req, None).await?;
+        if let Some(done) = &done {
+            super::tasks::enqueue_source_lifecycle_in(&mut tx, in_scope, &done.task, req.now)
+                .await?;
+        }
         tx.commit().await?;
         Ok(done)
     }

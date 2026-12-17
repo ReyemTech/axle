@@ -330,6 +330,7 @@ async fn blocked_view(
 pub struct TaskView {
     pub id: String,
     pub title: String,
+    pub source_link: Option<String>,
     pub status: &'static str,
     pub aspect: &'static str,
     pub label: &'static str,
@@ -1123,6 +1124,19 @@ pub(super) async fn render_task_page_with(
     let view = TaskView {
         id: task.id.to_string(),
         title: task.title.clone(),
+        source_link: store
+            .list_external_refs_for_task(task.id)
+            .await?
+            .into_iter()
+            .find(|r| r.source == "github")
+            .and_then(|r| {
+                let url = reqwest::Url::parse(&r.canonical_url).ok()?;
+                (url.scheme() == "https"
+                    && url
+                        .host_str()
+                        .is_some_and(|host| host.eq_ignore_ascii_case(&r.host)))
+                .then(|| url.to_string())
+            }),
         status: task.status.as_str(),
         aspect,
         label,

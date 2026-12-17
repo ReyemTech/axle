@@ -495,6 +495,7 @@ impl<'a> Labels<'a> {
 pub struct CardView {
     pub id: String,
     pub title: String,
+    pub source_link: Option<String>,
     pub status: &'static str,
     /// The signal aspect and the word beside it (a planning task's plan state shows here).
     pub aspect: &'static str,
@@ -1126,6 +1127,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         } else {
             task.title.clone()
         },
+        source_link: None,
         status: task.status.as_str(),
         aspect,
         label,
@@ -1161,6 +1163,45 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
         blocked_by: Vec::new(),
     })
+}
+
+async fn source_links(store: &dyn Store, tasks: &[Task]) -> StoreResult<HashMap<TaskId, String>> {
+    let ids: Vec<_> = tasks.iter().map(|task| task.id).collect();
+    source_links_for_ids(store, &ids).await
+}
+
+async fn source_links_for_ids(
+    store: &dyn Store,
+    ids: &[TaskId],
+) -> StoreResult<HashMap<TaskId, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut links = HashMap::new();
+    for reference in store.list_external_refs_for_tasks(ids).await? {
+        if reference.source != "github" {
+            continue;
+        }
+        if let Ok(url) = reqwest::Url::parse(&reference.canonical_url)
+            && url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&reference.host))
+        {
+            links
+                .entry(reference.task_id)
+                .or_insert_with(|| url.to_string());
+        }
+    }
+    Ok(links)
+}
+
+fn apply_source_links(cards: &mut [CardView], links: &HashMap<TaskId, String>) {
+    for card in cards {
+        if let Ok(id) = card.id.parse::<TaskId>() {
+            card.source_link = links.get(&id).cloned();
+        }
+    }
 }
 
 /// The unsatisfied blockers of many open tasks, read once per render (the cards' "Blocked
@@ -1318,6 +1359,10 @@ pub async fn card_fragment(
         .await?;
     let ctx = CardCtx::of(&state);
     let mut card = card(&mut labels, ctx, &task).await?;
+    card.source_link = source_links(&*state.store, std::slice::from_ref(&task))
+        .await?
+        .get(&task.id)
+        .cloned();
     card.blocked_by = blocked_by_one(&*state.store, &task).await?;
     let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
     card.overlaps = marks.of(task.id);
@@ -2128,6 +2173,25 @@ async fn columns(
             gated_expanded,
             done,
         });
+    }
+    // Resolve links once for the complete board. The status and delivery columns are rendered
+    // in separate loops, but source refs are a single batched read for all visible cards.
+    let ids: Vec<_> = out
+        .iter()
+        .flat_map(|column| {
+            column
+                .cards
+                .iter()
+                .chain(&column.requested)
+                .chain(&column.gated)
+        })
+        .filter_map(|card| card.id.parse::<TaskId>().ok())
+        .collect();
+    let links = source_links_for_ids(&*state.store, &ids).await?;
+    for column in &mut out {
+        apply_source_links(&mut column.cards, &links);
+        apply_source_links(&mut column.requested, &links);
+        apply_source_links(&mut column.gated, &links);
     }
     Ok(out)
 }
