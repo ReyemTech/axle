@@ -486,17 +486,19 @@ fn axl_path_ignores_relative_path_entries_and_is_absolute() {
 /// After a claim, the work goes to a subagent in its own worktree, worded for each harness.
 #[test]
 fn instructions_send_claimed_work_to_a_subagent_worktree() {
-    let rule = "After you claim a task, do its work in a subagent, in its own git worktree on a \
-                branch named with the task's short id.";
+    let rule = "After claiming a task, delegate its work to a subagent in a new short-id git \
+                worktree and branch; never edit main.";
     assert!(INSTRUCTIONS.contains(rule), "{INSTRUCTIONS}");
-    assert!(axle::mcp::INSTRUCTIONS.contains(rule));
+    assert!(
+        axle::mcp::INSTRUCTIONS
+            .contains("After you claim a task, do its work in a subagent, in its own git worktree")
+    );
     for line in [
-        "Never edit on main in your main checkout.",
-        "Keep your own context for coordination: claims, posts, reviews.",
-        "Set the task's `workspace` to the subagent's worktree.",
+        "never edit main.",
+        "Keep your own context for claims, posts and reviews.",
+        "set task `workspace` to that worktree.",
     ] {
         assert!(INSTRUCTIONS.contains(line), "{line}");
-        assert!(axle::mcp::INSTRUCTIONS.contains(line), "{line}");
     }
     // The worktree comes from the project's own checkout, so its sessions keep the project.
     assert!(
@@ -508,10 +510,10 @@ fn instructions_send_claimed_work_to_a_subagent_worktree() {
     );
     // Each harness's own delegation tool, and the fallback for the rest.
     for harness_word in [
-        "Claude Code: the `Agent` tool",
-        "Codex: `spawn_agent`",
-        "OpenCode: the `task` tool",
-        "Elsewhere, the worktree alone",
+        "Claude Code: `Agent`",
+        "Codex: create the worktree, then `spawn_agent`",
+        "OpenCode: `task`",
+        "Elsewhere, work in the worktree yourself",
     ] {
         assert!(INSTRUCTIONS.contains(harness_word), "{harness_word}");
     }

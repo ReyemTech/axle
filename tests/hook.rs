@@ -3891,6 +3891,11 @@ store_matrix!(
         l.saved_handoff(&"## Notes\nmore \"detail\" here\n".repeat(1100))
             .await;
         let o = run(json!({"source": "clear", "session_id": "claude-new-1"})).await;
+        assert!(
+            o.stdout.len() <= HOOK_BUDGET - 400,
+            "the /clear response should leave room for future rules; {} bytes",
+            o.stdout.len()
+        );
         let ctx = within_budget(&o, "SessionStart");
         assert!(ctx.contains("Session handoff from Axle"), "{ctx}");
         assert!(

@@ -179,13 +179,32 @@ session's to push. The task's thread gets one note when the follow-up is claimed
 PR #41's branch `feat/axl-8a045c4c-store` is being fixed by github.com/acme/infra/build-02/codex (follow-up axl-0c9f2b11). Don't push to it until that's done.
 ```
 
-The same line ends every wake and engine note about the task while the follow-up is held.
-When the follow-up is done, cancelled or released, its holder's lease runs out (noticed at the
-PR's next observation), or the owner's own session takes it, a second note says the owner can
-push again, or names who still holds the branch when another follow-up of the PR does. The [git guard](cli.md#git-pre-commit-guard)
-warns any other session that commits (an empty commit too) or pushes on that branch, also
-when the owner's own session holds the follow-up; the holder gets no warning, and an owner
-holding its own follow-up gets no notes about it.
+The same line ends every wake and engine note about the task while the follow-up is held. When
+the follow-up is done, cancelled or released, its holder's lease runs out (noticed at the PR's
+next observation), or the owner's own session takes it, a second note says the owner can push
+again (fetch and continue from origin, since the helper may have rebased), or names who still
+holds the branch when another follow-up of the PR does. The
+[git guard](cli.md#git-pre-commit-guard) warns any other session that commits (an empty commit too)
+or pushes on that branch, also when the owner's own session holds the follow-up; the holder
+gets no warning, and an owner holding its own follow-up gets no notes about it.
+
+#### Claiming a follow-up
+
+The installed [agent instructions](harnesses/claude-code.md#instructions) tell an agent that
+claims a follow-up on another agent's PR to follow the subtask's body and never take over the
+parent task. The body carries the rest:
+
+- work in a worktree of the PR's branch (`git worktree add --detach … origin/<branch>`);
+- push to that same branch (`git push origin HEAD:<branch>`), fast-forward, or
+  `--force-with-lease` only after a rebase; open no new PR;
+- reply on and resolve each review thread it fixes, then `task_complete` the follow-up with
+  evidence.
+
+The owner learns the rest from the notes above: don't push while the branch is held, and once
+the branch is free again, fetch and continue from the branch on origin (the helper may have
+rebased it), moving any commits made meanwhile with
+`git rebase --onto origin/<branch> <old head>`. A follow-up that rewrites a PR's branch leaves
+its stacked children alone: their restack notes still go to each child's own task.
 
 ## What happens at `task_complete`
 

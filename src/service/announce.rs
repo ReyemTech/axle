@@ -212,7 +212,11 @@ impl Notifier {
                 };
                 let body = match other {
                     Some(o) => format!("Follow-up {id} is {state}. {}", o.owner_line()),
-                    None => format!("Follow-up {id} is {state}: you can push again."),
+                    None => format!(
+                        "Follow-up {id} is {state}: you can push again. Fetch first and continue from \
+                         the branch on origin (the helper may have rebased it); move commits you \
+                         made meanwhile with `git rebase --onto origin/<branch> <your old head>`."
+                    ),
                 };
                 (FREE_SUBJECT, body)
             }

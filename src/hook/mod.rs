@@ -1596,6 +1596,10 @@ async fn session_start(
     };
     extra.upgrade = notices;
     let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
+    // Keep headroom for future rules on a new Claude conversation with a handoff.
+    if input.source.as_deref() == Some("clear") {
+        room = room.saturating_sub(CLEAR_RULES_HEADROOM);
+    }
     // Room for the line `run` adds when a Codex thread cannot be tied to one bridge.
     let system_message = codex_system_message(extra.startup.as_deref());
     if harness == Harness::Codex {
@@ -1700,6 +1704,8 @@ pub const RULES_POINTER: &str = "Axle rules: unchanged since this session starte
 /// Of the budget, at least this much is kept after a session handoff for the held tasks and
 /// the mail.
 const HANDOFF_RESERVE: usize = 1_500;
+/// Leave space in a cleared session's output for future additions to the rules.
+const CLEAR_RULES_HEADROOM: usize = 400;
 
 /// What SessionStart found to say besides the rules, before it is fitted to the budget.
 #[derive(Default)]
