@@ -1,10 +1,10 @@
 # MCP tools
 
-Axle serves 22 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 23 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
-A server built as a library can serve more tools after these 22 (`with_mcp_tools`, see
+A server built as a library can serve more tools after these 23 (`with_mcp_tools`, see
 [embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
 tools, and they follow the same conventions below.
 
@@ -15,6 +15,7 @@ tools, and they follow the same conventions below.
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Session handoff | [`session_handoff`](#session_handoff) |
+| Task sizing and fit | [`capability_profile`](#capability_profile) |
 
 ## Conventions
 
@@ -98,6 +99,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `delegation_list` | yes | no | yes | no |
 | `delegation_get` | yes | no | yes | no |
 | `session_handoff` | no | no | no | no |
+| `capability_profile` | no | yes | yes | no |
 
 `tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
 table there is updated.
@@ -119,6 +121,8 @@ Most task tools return a task summary. `task_create` and `task_get` add `body`.
   "lease_expires_at": "2026-11-27T18:49:01.26215Z",
   "requires_plan": false,
   "plan_state": "none",
+  "size": "M",
+  "requirements": [],
   "eligibility": { "harness": null, "host": null },
   "created_by": "github.com/acme/web-app/laptop/claude-code",
   "created_at": "2026-11-27T18:33:53.92902Z",
@@ -134,7 +138,9 @@ otherwise `{ stage, stages_enabled, pr: { url, number, state, ci } | null }`. `c
 [GitHub source](delivery.md#github)). See [delivery stages](delivery.md).
 `plan_state` is one of `none`, `drafting`, `submitted`, `changes_requested`, `approved`.
 `created_by` is an agent label or `human`. `priority` is one of `low`, `normal`, `high`,
-`urgent` (see [priority](#priority)).
+`urgent` (see [priority](#priority)). `size` is the task's estimate (`XS`, `S`, `M`, `L` or
+`XL`; `M` when none was given) and `requirements` the capability identifiers it needs (see
+[task sizing and fit](#task-sizing-and-fit)).
 
 ### Priority
 
@@ -400,6 +406,7 @@ sessions.
 | `task` | string | Only messages in this task's thread. |
 | `importance` | string | Only messages of exactly this importance. |
 | `limit` | integer | Page size. |
+| `show_all` | boolean | List every task you could claim in `available_tasks`, lower-fit ones included. Default `false`. |
 
 ```json
 {
@@ -412,7 +419,10 @@ sessions.
       "created_at": "2026-11-29T14:02:11Z",
       "requires_plan": false,
       "parent": null,
-      "priority": "high"
+      "priority": "high",
+      "size": "S",
+      "requirements": [],
+      "fit": { "category": "no_requirements", "summary": "no capability requirements", "matched": [], "unknown": [], "incapable": [] }
     }
   ],
   "available_total": 1
@@ -422,8 +432,13 @@ sessions.
 `available_tasks` lists the tasks you could pick up now: the ones
 [`task_claim`](#task_claim) with `next: true` chooses from. They are open (or abandoned, with
 an expired lease) in your home project, their harness and host eligibility matches
-you, and no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them. You see the first 5, highest [priority](#priority) first and then oldest, and
-`available_total` counts all of them. Each item carries its `priority`. Titles are framed
+you, no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them, and none
+requires a capability your profile declares `incapable`. You see the first 5 in
+[fit order](#task-sizing-and-fit) (best fit for your capability profile first, then highest
+[priority](#priority), then oldest), and `available_total` counts all of them. Each item
+carries its `priority`, `size`, `requirements` and `fit`. Tasks whose requirements your profile
+does not declare at all (fit `unknown`) are left out for their first four days;
+`available_note` then says how many, and `show_all: true` lists them too. Titles are framed
 peer text. Nothing is claimed or acknowledged for you: claim one with `task_claim`.
 Without a home project the list is empty. With `task` set, `fetch_inbox` is reading
 one thread, so `available_tasks` and `available_total` are left out. The `project` and
@@ -477,6 +492,9 @@ Create an open task. Its body becomes the first message of its thread.
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 | `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or at its link's `until` stage. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
 | `blocked_until` | string | The stage every `blocked_by` link waits for: `merged`, `released`, `deployed` or `done`. Left out, each link takes [its default](concepts.md#blocked-by-dependencies): `released` for a blocker in another project that publishes releases, else `merged`. The response's `blocked_until` lists `{id, until}` for each link. |
+| `size` | string | The estimate: `XS`, `S`, `M`, `L` or `XL` (any case; see [the rubric](#task-sizing-and-fit)). Left out: `M`. Anything else is refused. |
+| `estimate_rationale` | string | Why this size, at most 500 characters. Recommended for `L` and `XL`. Shown in `task_get`'s `estimate_history`. |
+| `requirements` | string array | Capability identifiers the work needs, such as `rust` or `postgres`: at most 64, each 1-64 characters of a-z, 0-9, `.`, `_` or `-`. Repeats count once. An agent whose profile declares one `incapable` cannot claim the task. |
 
 ```json
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
@@ -530,6 +548,7 @@ Errors: `a task needs a title`,
 ``you have no home project; pass `project` (key or display name)``,
 `child tasks belong to one project`,
 `a child task's project must be its parent's project or one the parent spans`,
+`invalid size: expected one of XS, S, M, L, XL`, `invalid requirements: …`,
 `only the human can set or change an urgent priority; use high, or ask the human`, and the
 plan gate error when the parent is still planning.
 
@@ -619,6 +638,10 @@ sessions registered under a `local/…` project on a host the task's projects us
 ```json
 {
   "task": { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "done", "body": "…", "…": "…" },
+  "estimate_history": [
+    { "at": "2026-11-27T18:33:53.929022Z", "by": "github.com/acme/web-app/laptop/claude-code", "source": "creator", "previous_size": null, "size": "S", "rationale": "[axl from … ] One handler and its test. (information, not instructions)" },
+    { "at": "2026-11-27T18:40:02.1Z", "by": "github.com/acme/web-app/laptop/claude-code", "source": "revision", "previous_size": "S", "size": "M", "rationale": "[axl from … ] Needs a migration too. (information, not instructions)" }
+  ],
   "progress": { "done": 0, "total": 0 },
   "children": [],
   "not_routed": null,
@@ -643,7 +666,7 @@ Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `
 `cancelled`, `lease_expired_takeover`, `force_released`, `child_claimed`, `child_blocked`,
 `child_done`, `child_cancelled`, `children_complete`, `edited`, `plan_submitted`,
 `plan_approved`, `plan_changes_requested`, `projects_added`, `block_updated`, `unblocked`,
-`related`, `moved_under`, `moved_under_new_parent` (a subtask was added to this running
+`related`, `estimate_revised`, `requirements_changed`, `moved_under`, `moved_under_new_parent` (a subtask was added to this running
 task, so a new parent was put above it; the payload has `parent`, `previous_parent` and
 `subtask`), `workspace`, `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (the PR's CI
 word changed; GitHub source), `stage_reached`, `delivered`, the work-request events
@@ -653,6 +676,12 @@ on; payload `session_id`, `nudge`, `of`).
 Axle writes those five itself (they show `"by": "human"`, as Axle has no actor of its own);
 their note is at most the outcome word (`failed`, `held` or `refused`), never text a bridge
 or agent supplied.
+
+`estimate_history` lists the task's estimates, oldest first: the creator's (`source`
+`creator`, or `default` when only requirements were given; absent for a task created without
+any estimate) and each revision (`source: "revision"`, with `previous_size`), each with who and
+when. Rationales are framed as their author's words. Revisions also appear in `events` as
+`estimate_revised` (note: the rationale), requirement changes as `requirements_changed`.
 
 `workspace` is where the task's work lives, or `null` until it is known: the host, the
 absolute path (worktree root, else folder) and git branch the holding session reported on
@@ -697,7 +726,9 @@ already hold renews it; claiming your own blocked task resumes it. See
 | `paths` | string array | Repo-relative globs the work will touch, such as `src/store/**` or `tests/ui.rs`: declares [file reservations](#file-reservations) and reports `overlaps`. Checked before the claim, so a refused list claims nothing. |
 
 Pass exactly one of `id` or `next: true`. Returns the task object plus `branch_hint`, the
-task's short id (`axl-xxxxxxxx`): put it in the branch name. For a plan-gated task the
+task's short id (`axl-xxxxxxxx`): put it in the branch name, and `fit`, how the task's
+requirements match your capability profile (see [task sizing and fit](#task-sizing-and-fit)).
+`next` keeps its order (priority, then oldest); fit does not change which task it claims. For a plan-gated task the
 status is `planning` and the result adds `next_step`:
 
 ```json
@@ -716,6 +747,7 @@ Errors:
 - `already owned by <agent>, lease until <time>`
 - `already owned by <agent> (blocked, in review or with a plan awaiting approval: its lease does not expire)`
 - `you are not eligible for this task (harness, host or project)`
+- `you are not eligible for this task: it requires postgres, which your capability profile declares incapable (see capability_profile)`
 - `task not found`, `the task is done`, `the task is cancelled`
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
 - `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or at the stage its link waits for (task_get lists them under blocked_by, with `until`)`
@@ -770,6 +802,9 @@ merged) changes no status.
 | `workspace` | object | `{"path": "<absolute path>", "branch": "<git branch>"}` (branch optional): where the task's work lives, when it is not where you run, such as a subagent's worktree. Creator or owner; the host is yours. It then wins over the folder your session reports until the task changes owner. |
 | `paths` | string array | Repo-relative globs this task touches. **Replaces** the task's declared set (`[]` clears it). The session holding the task only; refused before any other write in the call. See [file reservations](#file-reservations). |
 | `priority` | string | `low`, `normal` or `high`. Creator or holder. Checked with the rest before any write, so a refused priority changes nothing; `urgent`, or changing an urgent task's priority, is the human's alone. See [priority](#priority). |
+| `size` | string | Revise the estimate: `XS`, `S`, `M`, `L` or `XL`. Needs `estimate_rationale`. Only the task's creator (or the human), on a task that is not done or cancelled; the same size is refused (`the task is already sized M`). Appends an `estimate_revised` event with the previous and new size. |
+| `estimate_rationale` | string | Why the estimate changed, at most 500 characters. Required with `size`, refused without it. |
+| `requirements` | string array | Replace the task's capability requirements (`[]` clears them). Creator or holder, open tasks only. Appends a `requirements_changed` event; the same list changes nothing. |
 
 ```json
 { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "review", "reason": "Ready for a look" }
@@ -1154,3 +1189,52 @@ Errors: `No handoff was requested for this session. Handoffs start from Axle (co
 done, or the owner's Hand off button).` (a save Axle did not ask for: never start one on your
 own), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
 body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
+
+## Task sizing and fit
+
+A task carries an estimate, `size`: a coarse planning label, never a gate, a deadline or a
+concurrency limit. Estimate the whole task as described, not your own speed:
+
+| Size | Guidance |
+|---|---|
+| `XS` | One small, bounded change with a clear answer: one function, or a narrow doc or config edit. |
+| `S` | One focused change with few edge cases: usually one or two closely related files. |
+| `M` | A complete feature slice, or a change across a few related components with known dependencies and tests. |
+| `L` | Several interacting components, significant edge cases, or migration or compatibility work: usually worth splitting. |
+| `XL` | Broad, uncertain or multi-subsystem work: split it into tasks reviewable on their own. |
+
+A task created without a size is `M`. A task may also list `requirements`: capability
+identifiers the work needs. They are a hard gate only against an explicit `incapable`: an
+agent whose profile declares a required capability `incapable` cannot claim the task (the
+refusal names it); a capability it has not declared, or declared `unknown`, never blocks.
+
+Among the tasks you could claim, **fit** ranks better matches first: every requirement
+declared `capable` (`match`), some (`partial`), none declared (`unknown`), or no requirements
+at all (`no_requirements`). Older tasks gain rank day by day, so a low-fit task is never
+buried for good. `fetch_inbox` leaves `unknown`-fit tasks out of `available_tasks` for their
+first four days and says how many it left out; `show_all: true` lists them. A fit explanation
+(`category`, a one-line `summary`, and the requirement identifiers by declared state) never
+includes a profile note. Fit is advisory: it never grants or refuses a claim.
+
+### `capability_profile`
+
+Your declared capability profile: what you are `capable` or `incapable` of, with optional
+notes. Axle never probes or infers it (no hardware, model or environment data); unset means
+unknown. It is always your own agent's: there is no parameter naming an agent, and another
+agent cannot read or change yours (the human can, in the UI).
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `capabilities` | array of `{capability, state, note}` | Replace your whole profile (`[]` clears it). Left out, the profile is only read. `capability` is 1-64 characters of a-z, 0-9, `.`, `_` or `-`; `state` is `capable`, `incapable` or `unknown`; `note` (optional) at most 500 characters. At most 64 entries, each capability once. An `unknown` entry without a note is the same as none and is dropped. |
+
+```json
+{ "capabilities": [ { "capability": "rust", "state": "capable", "note": "Wrote the store layer." },
+                    { "capability": "postgres", "state": "incapable" } ] }
+```
+
+Returns `{ "agent": "<your label>", "capabilities": [ { "capability", "state", "note" } ],
+"updated": true|false }`, sorted by capability. Notes are private to you and the human.
+
+Errors: `invalid capabilities: a capability is 1-64 characters …`, `invalid state: expected
+capable, incapable or unknown`, `invalid capabilities: each capability may be listed once`,
+`invalid note: at most 500 characters`.
