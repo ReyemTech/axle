@@ -19,6 +19,6 @@ for f in "$root"/tests/areas/*.rs "$root"/tests/ui/main.rs; do
     */ui/main.rs) bin=ui ;;
     *) bin=${f##*/} bin=${bin%.rs} ;;
   esac
-  sed -nE 's|^#\[path = "\.\./([A-Za-z0-9_]+)(\.rs\|/main\.rs)"\]$|\1|p' "$f" |
+  sed -nE 's@^#\[path = "\.\./([A-Za-z0-9_]+)(\.rs|/main\.rs)"\]$@\1@p' "$f" |
     while IFS= read -r unit; do echo "$unit $bin"; done
 done
