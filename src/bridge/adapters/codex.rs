@@ -517,29 +517,43 @@ impl CodexAdapter {
     /// `turn/start` for `d`: on a planning wake's model, or back on the thread's own model
     /// after one, else on whatever the thread runs.
     async fn turn_start(&self, conn: &Conn, d: &Delivery) -> Result<(), RpcError> {
-        let model = {
+        let (model, own, was_switched) = {
             let sw = self.model_switch.lock().expect("model lock");
-            match &d.model {
+            let model = match &d.model {
                 Some(m) => Some(m.clone()),
                 None if sw.switched => sw.own.clone(),
                 None => None,
-            }
+            };
+            (model, sw.own.clone(), sw.switched)
         };
-        conn.rpc
+        let switching = d.model.is_some() && own.as_deref() != d.model.as_deref();
+        let path = self.switch_path(&conn.thread);
+        // Written before the switching turn starts, so a bridge that exits right after it
+        // still knows the own model. Best effort: without the file a restarted bridge keeps
+        // the planning model.
+        if switching
+            && let Ok(b) = serde_json::to_vec(&ModelSwitch {
+                own: own.clone(),
+                switched: true,
+            })
+        {
+            let _ = std::fs::write(&path, b);
+        }
+        let started = conn
+            .rpc
             .request(
                 "turn/start",
                 start_params(&conn.thread, d, model.as_deref()),
             )
-            .await?;
-        let mut sw = self.model_switch.lock().expect("model lock");
-        sw.switched = d.model.is_some() && sw.own.as_deref() != d.model.as_deref();
-        let path = self.switch_path(&conn.thread);
-        // Best effort: without the file a restarted bridge keeps the planning model.
-        if sw.switched {
-            if let Ok(b) = serde_json::to_vec(&*sw) {
-                let _ = std::fs::write(&path, b);
+            .await;
+        if let Err(e) = started {
+            if switching && !was_switched {
+                let _ = std::fs::remove_file(&path);
             }
-        } else {
+            return Err(e);
+        }
+        self.model_switch.lock().expect("model lock").switched = switching;
+        if !switching {
             let _ = std::fs::remove_file(&path);
         }
         Ok(())
@@ -907,6 +921,8 @@ impl WakeAdapter for CodexAdapter {
                 .await;
             let answer = match answer {
                 Ok(a) => a,
+                // A later page failing still reports the pages read.
+                Err(_) if !models.is_empty() => break,
                 Err(e) => {
                     *self.models_asked.lock().expect("models lock") = e.unsupported();
                     return None;
