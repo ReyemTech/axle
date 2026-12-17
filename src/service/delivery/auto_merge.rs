@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::merge::{MergeCaller, MergeError};
 use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::BlockingReviewThread;
 use crate::delivery::engine::decide::auto_merge::{PENDING_READS, REQUEST_METHOD, REQUEST_UUID};
 use crate::delivery::engine::perform::gh_class;
 use crate::delivery::github::api::PullRequest;
@@ -1225,7 +1226,7 @@ impl DeliveryService {
         task: &Task,
         pr: &TaskPr,
         decided_head: &str,
-        threads: &[String],
+        threads: &[BlockingReviewThread],
         since: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or(key.number);
@@ -1266,8 +1267,8 @@ impl DeliveryService {
         }
         // A thread can be resolved after the engine's snapshot. Confirm that at least one
         // of the decision-time blocking threads is still unresolved before mutating GitHub.
-        let live_titles = match client.unresolved_review_thread_titles(&repo, number).await {
-            Ok(titles) => titles,
+        let live_threads = match client.unresolved_review_threads(&repo, number).await {
+            Ok(threads) => threads,
             Err(e) => {
                 return Ok(Effect::Failed {
                     class: "review_threads_unread".into(),
@@ -1279,13 +1280,14 @@ impl DeliveryService {
                 });
             }
         };
+        let live_ids: std::collections::HashSet<_> =
+            live_threads.iter().map(|(id, _)| id.as_str()).collect();
         let still_blocked: Vec<_> = threads
             .iter()
-            .filter(|title| live_titles.contains(title))
-            .cloned()
+            .filter(|thread| live_ids.contains(thread.comment_id.as_str()))
             .collect();
         if still_blocked.is_empty() {
-            return Ok(Effect::Already(format!(
+            return Ok(Effect::Moved(format!(
                 "PR #{number} has no unresolved blocking review threads now; the next pass decides again"
             )));
         }
@@ -1318,7 +1320,12 @@ impl DeliveryService {
         };
         let list: String = still_blocked
             .iter()
-            .map(|t| format!("- {}\n", defuse(&t.chars().take(160).collect::<String>())))
+            .map(|t| {
+                format!(
+                    "- {}\n",
+                    defuse(&t.title.chars().take(160).collect::<String>())
+                )
+            })
             .collect();
         let body = format!(
             "PR #{number} ({}) was in the merge queue with {} unresolved review thread(s) at or \

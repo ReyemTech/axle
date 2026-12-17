@@ -291,6 +291,7 @@ struct LiveThreadComments {
 
 #[derive(serde::Deserialize)]
 struct LiveThreadComment {
+    id: String,
     body: String,
 }
 
@@ -393,17 +394,17 @@ fn label_color(name: &str) -> &'static str {
 }
 
 impl GithubClient {
-    /// The unresolved review-thread titles currently present on `number`. A partial read is
-    /// an error: callers that use this as a mutation guard must never act on an incomplete
-    /// thread list.
-    pub async fn unresolved_review_thread_titles(
+    /// The unresolved review threads currently present on `number`, as their first-comment
+    /// IDs and finding titles. A partial read is an error: callers that use this as a mutation
+    /// guard must never act on an incomplete thread list.
+    pub async fn unresolved_review_threads(
         &self,
         repo: &RepoRef,
         number: i64,
-    ) -> Result<Vec<String>, GhError> {
+    ) -> Result<Vec<(String, String)>, GhError> {
         const MAX_PAGES: usize = 10;
         let mut after: Option<String> = None;
-        let mut titles = Vec::new();
+        let mut threads = Vec::new();
         for page in 0..MAX_PAGES {
             let response: LiveThreadsResponse = self
                 .graphql(
@@ -432,15 +433,18 @@ impl GithubClient {
                 }
                 if let Some(body) = thread.comments.nodes.first().map(|c| c.body.as_str()) {
                     let title = crate::delivery::github::findings::finding_title(body);
-                    titles.push(if title.is_empty() {
-                        thread.path.unwrap_or_else(|| "a review thread".into())
-                    } else {
-                        title
-                    });
+                    threads.push((
+                        thread.comments.nodes[0].id.clone(),
+                        if title.is_empty() {
+                            thread.path.unwrap_or_else(|| "a review thread".into())
+                        } else {
+                            title
+                        },
+                    ));
                 }
             }
             if !pr.review_threads.page_info.has_next_page {
-                return Ok(titles);
+                return Ok(threads);
             }
             after = pr.review_threads.page_info.end_cursor;
             if after.is_none() || page + 1 == MAX_PAGES {

@@ -40,7 +40,8 @@
 use super::auto_complete::unclean;
 use super::main_red::held_on;
 use super::{
-    Action, ActionKind, Decision, RuleContext, RuleId, TaskLink, fingerprint, pr_label, short,
+    Action, ActionKind, BlockingReviewThread, Decision, RuleContext, RuleId, TaskLink, fingerprint,
+    pr_label, short,
 };
 use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot, Thread};
 use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
@@ -376,19 +377,23 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
         .iter()
         .filter_map(|t| t.first.as_ref().map(|c| c.id.as_str()))
         .collect();
-    let titles = threads
+    let blocking = threads
         .iter()
-        .map(|t| {
+        .filter_map(|t| {
+            let first = t.first.as_ref()?;
             let title = t
                 .first
                 .as_ref()
                 .map(|c| crate::delivery::github::findings::finding_title(&c.body))
                 .unwrap_or_default();
-            if title.is_empty() {
-                t.path.clone().unwrap_or_else(|| "a review thread".into())
-            } else {
-                title
-            }
+            Some(BlockingReviewThread {
+                comment_id: first.id.clone(),
+                title: if title.is_empty() {
+                    t.path.clone().unwrap_or_else(|| "a review thread".into())
+                } else {
+                    title
+                },
+            })
         })
         .collect();
     Some(Decision::Act(Action {
@@ -401,7 +406,7 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
         reason: format!("{why}: take it out"),
         kind: ActionKind::DequeueBlocked {
             head,
-            threads: titles,
+            threads: blocking,
         },
     }))
 }
@@ -2294,8 +2299,9 @@ mod tests {
             ActionKind::DequeueBlocked { head: h, threads } => {
                 assert_eq!(*h, head(7));
                 assert_eq!(threads.len(), 2);
+                assert_eq!(threads[0].comment_id, "T1");
                 assert!(
-                    threads[0].contains("Land stateless MCP first"),
+                    threads[0].title.contains("Land stateless MCP first"),
                     "{threads:?}"
                 );
             }
