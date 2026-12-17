@@ -188,7 +188,7 @@ kind: Service
 metadata:
   name: {{ include "axle.workerMetricsServiceName" . }}
   labels:
-    {{- include "axle.workerLabels" . | nindent 4 }}
+    {{- include "axle.workerCommonLabels" . | nindent 4 }}
     app.kubernetes.io/component: worker-metrics
 spec:
   type: ClusterIP
@@ -216,7 +216,7 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "axle.workerSelectorLabels" . | nindent 6 }}
+      {{- include "axle.workerBaseLabels" . | nindent 6 }}
       app.kubernetes.io/component: worker-metrics
   namespaceSelector:
     {{- if $sm.namespaceSelector }}

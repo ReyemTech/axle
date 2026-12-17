@@ -23,8 +23,9 @@ worker:
   probes: {}
 
 # A HorizontalPodAutoscaler for the web Deployment only (CPU). Needs worker.enabled, so the
-# pods it adds and removes never run background work. While on, the Deployment's replicas
-# are left to it (replicaCount is not rendered).
+# pods it adds and removes never run background work, and resources.requests.cpu, which the
+# target utilisation is a share of (the chart refuses it without one). While on, the
+# Deployment's replicas are left to it (replicaCount is not rendered).
 autoscaling:
   enabled: false
   minReplicas: 2

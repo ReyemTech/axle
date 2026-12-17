@@ -36,7 +36,7 @@ An `extraEnv` entry named `AXL_PUBLIC_URL`, `AXL_TRUSTED_PROXY_HEADER` or `AXL_G
 |---|---|---|
 | `worker.enabled` | `false` | Postgres only: the background work runs in `<fullname>-worker` (`AXL_ROLE=worker`, no Service but its metrics one), the API, MCP and UI in `<fullname>` (`AXL_ROLE=web`). Off: one Deployment, as before. |
 | `worker.replicaCount` / `.resources` / `.probes` | `1` / `{}` / `{}` | The worker's replicas (a PDB above 1), resources (empty: `resources`) and probe timings (an empty entry takes `probes`). |
-| `autoscaling.enabled` / `.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | `false` / `2` / `5` / `70` | A CPU HorizontalPodAutoscaler for the web Deployment only. Needs `worker.enabled`. |
+| `autoscaling.enabled` / `.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | `false` / `2` / `5` / `70` | A CPU HorizontalPodAutoscaler for the web Deployment only. Needs `worker.enabled` and `resources.requests.cpu`. |
 
 See [a separate worker](../../../docs/deploy/kubernetes.md#a-separate-worker).
 

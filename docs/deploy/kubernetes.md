@@ -53,7 +53,7 @@ Charts published before this signing was added (0.1.13 and earlier) carry no sig
 | `replicaCount` | `1` | More than 1 needs `database.mode: postgres` ([several replicas](#several-replicas)); the chart refuses it with SQLite. |
 | `worker.enabled` | `false` | Postgres only: run the background work in its own Deployment, `<fullname>-worker` (`AXL_ROLE=worker`), and the API, MCP and UI in `<fullname>` (`AXL_ROLE=web`). See [a separate worker](#a-separate-worker). |
 | `worker.replicaCount` / `.resources` / `.probes` | `1` / `{}` / `{}` | The worker Deployment's replicas (a PDB above 1), resources (empty: `resources`) and probe timings (an empty entry takes `probes`). |
-| `autoscaling.enabled` / `.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | `false` / `2` / `5` / `70` | A CPU HorizontalPodAutoscaler for the web Deployment only; needs `worker.enabled`. |
+| `autoscaling.enabled` / `.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | `false` / `2` / `5` / `70` | A CPU HorizontalPodAutoscaler for the web Deployment only; needs `worker.enabled` and `resources.requests.cpu` (the target is a share of it). |
 | `image.repository` / `image.tag` | `ghcr.io/reyemtech/axle` / chart appVersion | The image. |
 | `database.mode` | `sqlite` | `sqlite` (PVC at `/data`, `Recreate` rollouts) or `postgres`. |
 | `database.existingSecret` / `database.urlKey` | `""` / `DATABASE_URL` | Postgres only: the Secret and key holding the connection URL. |
@@ -297,6 +297,9 @@ autoscaling:             # optional, web pods only
   enabled: true
   minReplicas: 2
   maxReplicas: 6
+resources:
+  requests:
+    cpu: 250m            # the autoscaler's target is a share of this; required with it
 ```
 
 - `<fullname>` runs `AXL_ROLE=web`: the API, MCP, the UI and the event streams, behind the
@@ -312,7 +315,7 @@ autoscaling:             # optional, web pods only
   Deployment whose pods run every role.
 
 The chart refuses `worker.enabled` with SQLite (schema and template), `autoscaling` without
-the worker, and an `extraEnv` entry named `AXL_ROLE` beside the worker. The chart's
+the worker or without `resources.requests.cpu`, and an `extraEnv` entry named `AXL_ROLE` beside the worker. The chart's
 `axl_*` alerts select the web metrics Service's job; point `metrics.prometheusRule.selector`
 at both jobs to cover the worker.
 

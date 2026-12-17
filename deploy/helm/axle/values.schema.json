@@ -31,10 +31,7 @@
     "probe": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "periodSeconds",
-        "failureThreshold"
-      ],
+      "description": "A probe override: each field left out takes the top-level probes value",
       "properties": {
         "periodSeconds": {
           "type": "integer",
@@ -98,9 +95,22 @@
       },
       "then": {
         "required": [
-          "worker"
+          "worker",
+          "resources"
         ],
         "properties": {
+          "resources": {
+            "required": [
+              "requests"
+            ],
+            "properties": {
+              "requests": {
+                "required": [
+                  "cpu"
+                ]
+              }
+            }
+          },
           "worker": {
             "required": [
               "enabled"

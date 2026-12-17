@@ -122,16 +122,28 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{/* The worker Deployment's selector labels: another name, so the main Service, PDB and
 metrics Service never select worker pods. */}}
 {{- define "axle.workerSelectorLabels" -}}
-app.kubernetes.io/name: {{ include "axle.name" . | trunc 56 | trimSuffix "-" }}-worker
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "axle.workerBaseLabels" . }}
 app.kubernetes.io/component: worker
 {{- end }}
 
-{{- define "axle.workerLabels" -}}
+{{/* The worker's name and instance labels, without a component: each object adds its own
+component exactly once. */}}
+{{- define "axle.workerBaseLabels" -}}
+app.kubernetes.io/name: {{ include "axle.name" . | trunc 56 | trimSuffix "-" }}-worker
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* The worker objects' labels without a component (see axle.workerBaseLabels). */}}
+{{- define "axle.workerCommonLabels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{ include "axle.workerSelectorLabels" . }}
+{{ include "axle.workerBaseLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "axle.workerLabels" -}}
+{{ include "axle.workerCommonLabels" . }}
+app.kubernetes.io/component: worker
 {{- end }}
 
 {{/* The worker Deployment's name: the fullname cut to 56 characters plus -worker. */}}
@@ -157,6 +169,9 @@ autoscaler is on, else replicaCount. */}}
 {{- end -}}
 {{- if and .Values.autoscaling.enabled (not .Values.worker.enabled) -}}
 {{- fail "autoscaling.enabled needs worker.enabled: the autoscaler scales the web Deployment, whose pods then run no background work" -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (not (dig "requests" "cpu" "" (.Values.resources | default dict))) -}}
+{{- fail "autoscaling.enabled needs resources.requests.cpu: the autoscaler scales on CPU use as a share of the request, so without one it never scales" -}}
 {{- end -}}
 {{- if and .Values.autoscaling.enabled (gt (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas)) -}}
 {{- fail "autoscaling.minReplicas must not exceed autoscaling.maxReplicas" -}}

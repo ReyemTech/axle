@@ -407,7 +407,7 @@ first thing to run when an agent cannot reach Axle. On a terminal it is coloured
 [Colors and NO_COLOR](#colors-and-no_color).
 
 The `role` line is the server process's role as its `/readyz` reports it (`web`, `worker`
-or `all`) and, where background work runs, whether that process holds the leader lease. A
+or `all`) and, where background work runs, whether that process holds the leader lease now (`not leading` says only that; another process may be taking over). A
 server older than this `axl` does not report it, and the line is left out.
 
 The `service` line is about the local `axl service` (a server on `127.0.0.1`). When the

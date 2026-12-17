@@ -478,7 +478,11 @@ fn role_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
     let value = match (role, ready.leader) {
         ("web", _) => "web (API, MCP and UI; background work runs elsewhere)".to_string(),
         (role, Some(true)) => format!("{role} (holds the leader lease: background work runs here)"),
-        (role, Some(false)) => format!("{role} (standby: another process holds the leader lease)"),
+        // Not leading says nothing of who is: a takeover may be under way, or the election
+        // failing.
+        (role, Some(false)) => {
+            format!("{role} (this process is not leading: background work does not run here now)")
+        }
         (role, None) => role.to_string(),
     };
     Some(line("role", value, None).kind(Kind::Ok))
@@ -1014,7 +1018,12 @@ mod render_tests {
         assert!(shown(ready(Some("web"), None)).contains("Role"));
         assert!(shown(ready(Some("web"), None)).contains("web (API, MCP and UI"));
         assert!(shown(ready(Some("all"), Some(true))).contains("all (holds the leader lease"));
-        assert!(shown(ready(Some("worker"), Some(false))).contains("worker (standby"));
+        let follower = shown(ready(Some("worker"), Some(false)));
+        assert!(
+            follower.contains("worker (this process is not leading"),
+            "{follower}"
+        );
+        assert!(!follower.contains("another process"), "{follower}");
     }
 
     fn report(lines: Vec<StatusLine>) -> StatusReport {

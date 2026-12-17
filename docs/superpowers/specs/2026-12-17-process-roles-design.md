@@ -47,7 +47,7 @@ comparisons where new code needs them.
   background work runs, `"leader": bool` (`LeaderLease::is_leader()`, a watch read: cheap).
 - `axl status` asks for the JSON (`Api::readiness`) and adds a `Role` row under Connection:
   `web (API, MCP and UI; background work runs elsewhere)`, `worker|all (holds the leader
-  lease: …)` or `(standby: …)`. An older server sends plain `ok`, which parses to a
+  lease: …)` or `(this process is not leading: …)`, which claims nothing about who leads. An older server sends plain `ok`, which parses to a
   `Readiness` with nothing known, and the row is left out.
 - Branch 2: a supervised `web` child adds `"worker": {...}` (the worker child's own JSON
   readiness, or `{"status":"unreachable"}`) to its JSON `/readyz`, by asking the worker's
