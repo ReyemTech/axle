@@ -1052,12 +1052,35 @@ async fn serve(
     trusted_header: Option<String>,
     role: Option<String>,
 ) -> CliResult {
+    let header_flag = trusted_header.clone();
     let config = ServerConfig::from_env_with(Overrides {
         bind,
         trusted_header,
         role,
     })?;
+    if axle::supervise::supervises(&config) {
+        eprintln!(
+            "axl: role: all, as a web and a worker process (AXL_SUPERVISE=off runs one process)"
+        );
+        // A bad price file stops here, before any child starts (and fails over and over).
+        axle::usage::prices::PriceTable::load(config.prices_file.as_deref())?;
+        return match axle::supervise::serve_all(&config, header_flag.as_deref(), stop_signal())
+            .await?
+        {
+            axle::supervise::Outcome::Stopped => {
+                eprintln!("axl: stopped");
+                Ok(())
+            }
+            axle::supervise::Outcome::GaveUp { child, failures } => Err(format!(
+                "the {child} process failed {failures} times within 5 minutes; stopping"
+            )
+            .into()),
+        };
+    }
     eprintln!("axl: role: {}", config.role);
+    // A supervised child: its stdin is the supervisor's pipe (EOF: stop; the web child also
+    // hears the worker's address on it). Read from the start, on a plain thread.
+    let supervisor_gone = axle::supervise::supervisor_gone()?;
     eprintln!("axl: UI sign-in: {}", config.ui_auth.name());
     if config.ui_exposed_without_auth() {
         eprintln!(
@@ -1105,7 +1128,13 @@ async fn serve(
         },
     )
     .await?;
-    let swept = axle::http::backup::sweep_stale(&config.backend);
+    // Only a process that serves backups sweeps their leftovers: a worker restarting beside a
+    // web process must not delete a backup in flight.
+    let swept = if config.role.serves_web() {
+        axle::http::backup::sweep_stale(&config.backend)
+    } else {
+        0
+    };
     if swept > 0 {
         eprintln!("axl: removed {swept} unfinished backup file(s) next to the database");
     }
@@ -1150,7 +1179,16 @@ async fn serve(
             server
         }
     };
-    server.serve(listener, stop_signal()).await?;
+    server
+        .serve(listener, async {
+            tokio::select! {
+                () = stop_signal() => {}
+                () = supervisor_gone => {
+                    eprintln!("axl: the supervisor is gone; shutting down");
+                }
+            }
+        })
+        .await?;
     eprintln!("axl: stopped");
     Ok(())
 }

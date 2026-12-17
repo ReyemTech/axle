@@ -72,6 +72,7 @@ fn place(label: &str) -> (usize, String) {
         "server" => (0, "Server"),
         "reachable" => (0, "Reachable"),
         "role" => (0, "Role"),
+        "worker" => (0, "Worker"),
         "token" => (0, "Token"),
         "version" => (0, "Version"),
         "service" => (0, "Service"),
@@ -357,6 +358,7 @@ async fn server_lines(
         Ok(ready) => {
             lines.push(line("reachable", "yes (/readyz)", None).kind(Kind::Ok));
             lines.extend(role_line(ready));
+            lines.extend(worker_line(ready));
         }
         Err(e) => {
             // A stopped local service is the root cause: list it first, with the fix.
@@ -486,6 +488,28 @@ fn role_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
         (role, None) => role.to_string(),
     };
     Some(line("role", value, None).kind(Kind::Ok))
+}
+
+/// The `worker` row of a server that runs as a web and a worker process (`axl serve`, role
+/// all): whether the worker answers, and whether it holds the leader lease.
+fn worker_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
+    let worker = ready.worker.as_deref()?;
+    let row = match (worker.status.as_deref(), worker.leader) {
+        (Some("ok"), Some(true)) => {
+            line("worker", "ready (holds the leader lease)", None).kind(Kind::Ok)
+        }
+        (Some("ok"), _) => line("worker", "ready (not leading)", None).kind(Kind::Ok),
+        (Some("unavailable"), _) => {
+            line("worker", "not ready (its database check fails)", None).kind(Kind::Warn)
+        }
+        _ => line(
+            "worker",
+            "not answering (the supervisor restarts it; see the server log)",
+            None,
+        )
+        .kind(Kind::Warn),
+    };
+    Some(row)
 }
 
 /// One `session` line per live bridge on this machine (a session file whose harness process
@@ -1011,7 +1035,7 @@ mod render_tests {
         let ready = |role: Option<&str>, leader| Readiness {
             role: role.map(String::from),
             leader,
-            version: None,
+            ..Readiness::default()
         };
         assert!(role_line(&ready(None, None)).is_none());
         let shown = |r: Readiness| report(vec![role_line(&r).unwrap()]).render();
@@ -1024,6 +1048,29 @@ mod render_tests {
             "{follower}"
         );
         assert!(!follower.contains("another process"), "{follower}");
+    }
+
+    #[test]
+    fn worker_row_shows_a_supervised_worker_and_is_absent_otherwise() {
+        use crate::client::api::Readiness;
+        let web = |worker: Option<Readiness>| Readiness {
+            role: Some("web".into()),
+            worker: worker.map(Box::new),
+            ..Readiness::default()
+        };
+        assert!(worker_line(&web(None)).is_none());
+        let shown = |r: Readiness| report(vec![worker_line(&r).unwrap()]).render();
+        let leading = Readiness {
+            status: Some("ok".into()),
+            leader: Some(true),
+            ..Readiness::default()
+        };
+        assert!(shown(web(Some(leading))).contains("ready (holds the leader lease)"));
+        let gone = Readiness {
+            status: Some("unreachable".into()),
+            ..Readiness::default()
+        };
+        assert!(shown(web(Some(gone))).contains("not answering"));
     }
 
     fn report(lines: Vec<StatusLine>) -> StatusReport {

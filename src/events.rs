@@ -27,6 +27,11 @@ use crate::store::{Store, StoreResult};
 /// Events buffered per subscriber before it starts lagging.
 const CAPACITY: usize = 1024;
 const RELAY_POLL: Duration = Duration::from_millis(1500);
+/// The relay's poll on a store with no LISTEN at all (SQLite): the only way another process
+/// on the same file (the supervised `web` and `worker` children of `axl serve --role all`)
+/// hears of an event, so SSE streams and wakes follow within a quarter second. One indexed
+/// read per tick.
+const NO_LISTEN_POLL: Duration = Duration::from_millis(250);
 /// The relay's poll while a PostgreSQL LISTEN is connected: NOTIFY wakes it for every outbox
 /// row, so the poll is only a safety net. SQLite, and Postgres while LISTEN is down, keep
 /// [`RELAY_POLL`].
@@ -592,13 +597,17 @@ async fn relay_outbox(
             }
         }
 
-        let mut listener = match store.outbox_listener().await {
-            Ok(listener) => listener,
+        // `Ok(None)`: the store has no LISTEN at all (SQLite), so polling is the only way.
+        let (mut listener, never_listens) = match store.outbox_listener().await {
+            Ok(listener) => {
+                let never = listener.is_none();
+                (listener, never)
+            }
             Err(error) => {
                 failed();
                 eprintln!("axl: event listener connect failed: {error}");
                 announce_lag |= connected_once;
-                None
+                (None, false)
             }
         };
 
@@ -641,6 +650,7 @@ async fn relay_outbox(
                     &generation,
                     &mut cursor,
                     &mut seen,
+                    relay_lookback(never_listens),
                 )
                 .await
             };
@@ -663,7 +673,7 @@ async fn relay_outbox(
                 // Keep polling SQLite and provide a paced retry when Postgres LISTEN is
                 // temporarily unavailable. The interval's first tick is immediate, so
                 // delay here before the outer loop tries to reconnect.
-                tokio::time::sleep(RELAY_POLL).await;
+                tokio::time::sleep(idle_poll(never_listens)).await;
                 break;
             }
         }
@@ -680,8 +690,29 @@ fn relay_poll_every(listening: bool) -> Duration {
     }
 }
 
+/// The pause between polls without a listener: [`NO_LISTEN_POLL`] on a store that never
+/// listens (SQLite), [`RELAY_POLL`] while a PostgreSQL LISTEN is down (a database outage
+/// should not turn every replica into a fast poller).
+fn idle_poll(never_listens: bool) -> Duration {
+    if never_listens {
+        NO_LISTEN_POLL
+    } else {
+        RELAY_POLL
+    }
+}
+
+/// How far behind the cursor each poll reads again. PostgreSQL can commit a lower `seq`
+/// after a higher one (concurrent writers), so it rereads [`RELAY_LOOKBACK`] rows; SQLite
+/// has one writer at a time and the outbox row is its own statement, so rows commit in
+/// `seq` order and nothing behind the cursor can appear: it rereads none, which keeps its
+/// fast poll cheap.
+fn relay_lookback(never_listens: bool) -> i64 {
+    if never_listens { 0 } else { RELAY_LOOKBACK }
+}
+
 /// Relays the outbox rows after the cursor; `true` when the read filled a whole batch, so more
 /// may be waiting.
+#[allow(clippy::too_many_arguments)]
 async fn poll_outbox(
     store: &dyn Store,
     tx: &broadcast::WeakSender<Event>,
@@ -690,9 +721,10 @@ async fn poll_outbox(
     generation: &std::sync::atomic::AtomicU64,
     cursor: &mut Option<i64>,
     seen: &mut HashSet<i64>,
+    lookback: i64,
 ) -> StoreResult<bool> {
     let high = cursor.unwrap_or(0);
-    let after = high.saturating_sub(RELAY_LOOKBACK);
+    let after = high.saturating_sub(lookback);
     let rows = store.relay_outbox_since(after, RELAY_BATCH).await?;
     let full = rows.len() >= RELAY_BATCH as usize;
     for row in rows {
@@ -731,9 +763,14 @@ mod tests {
 
     #[test]
     fn relay_polls_fast_without_listen_and_slowly_with_it() {
-        // SQLite never has a listener: its relay keeps the 1.5 s poll.
         assert_eq!(relay_poll_every(false), Duration::from_millis(1500));
         assert_eq!(relay_poll_every(true), Duration::from_secs(30));
+        // SQLite never has a listener: its relay polls every 250 ms and rereads nothing;
+        // Postgres with LISTEN down keeps 1.5 s and its lookback.
+        assert_eq!(idle_poll(true), Duration::from_millis(250));
+        assert_eq!(idle_poll(false), Duration::from_millis(1500));
+        assert_eq!(relay_lookback(true), 0);
+        assert_eq!(relay_lookback(false), RELAY_LOOKBACK);
     }
 
     #[test]

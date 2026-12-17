@@ -62,6 +62,20 @@ impl ScopedPool {
         self.pool.options().get_max_connections()
     }
 
+    /// The directory of the cluster lock files of a file database, `<database>.locks`
+    /// (`None` in memory).
+    pub(super) fn lock_dir(&self) -> Option<PathBuf> {
+        let opts = self.pool.connect_options();
+        let file = opts.get_filename();
+        let name = file.to_str()?;
+        if name.is_empty() || name.contains(":memory:") || name.starts_with("file:") {
+            return None;
+        }
+        let mut dir = file.as_os_str().to_owned();
+        dir.push(".locks");
+        Some(PathBuf::from(dir))
+    }
+
     /// The write-ahead log file of a file database (`None` in memory).
     pub(super) fn wal_path(&self) -> Option<PathBuf> {
         let opts = self.pool.connect_options();

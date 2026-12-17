@@ -407,8 +407,12 @@ first thing to run when an agent cannot reach Axle. On a terminal it is coloured
 [Colors and NO_COLOR](#colors-and-no_color).
 
 The `role` line is the server process's role as its `/readyz` reports it (`web`, `worker`
-or `all`) and, where background work runs, whether that process holds the leader lease now (`not leading` says only that; another process may be taking over). A
-server older than this `axl` does not report it, and the line is left out.
+or `all`) and, where background work runs, whether that process holds the leader lease now
+(`not leading` says only that; another process may be taking over). A server older than this
+`axl` does not report it, and the line is left out. A server that runs as a web and a worker
+process (`axl serve`, role `all`) adds a `worker` line: `ready (holds the leader lease)`,
+`ready (not leading)`, or a warning when the worker does not answer (the supervisor restarts
+it; its reason is in the server log).
 
 The `service` line is about the local `axl service` (a server on `127.0.0.1`). When the
 configured server is remote, the service is not used: status says `not used (the server is
@@ -1077,6 +1081,11 @@ remembered for later installs).
 | `status` | Show whether it is running. |
 | `logs` | Print the end of `~/.axl/logs/axl.log`. |
 
+The unit runs `axl serve`, which supervises two processes, the web server and the worker
+([process roles](architecture.md#process-roles)); the service manager sees one. Their lines
+in the log start with `[web]` and `[worker]`. The worker listens on a free loopback port (its
+`starting on` line in the log names it).
+
 ## `axl engine`
 
 The delivery engine's decision log, shadow comparisons and rule owners, from
@@ -1286,7 +1295,13 @@ axl stats rebuild [--domain usage|task_flow|ci_episodes] [--since DATE]
 `AXL_BIND`, `AXL_TRUSTED_HEADER` and `AXL_ROLE` (see [configuration](configuration.md)).
 `--role` picks which parts run: `web` (the API, MCP, the UI and the event streams; `api` is
 an alias), `worker` (the background work, with only the probes and metrics on `--bind`) or
-`all` (both, the default); see [Process roles](architecture.md#process-roles). `axl token`
+`all` (both, the default). With `all`, `axl serve` is a small supervisor: it runs the
+migrations once, then starts `axl serve --role web` on `--bind` and `axl serve --role worker`
+on `AXL_WORKER_BIND` (a free loopback port by default), prefixes their log lines with
+`[web]` and `[worker]`, restarts a child that fails (after 1 s, doubling to 30 s) and exits 1
+when one fails 5 times within 5 minutes. SIGTERM or Ctrl-C stops both (a child still running
+after 12 s is killed). `AXL_SUPERVISE=off` runs everything in one process instead; see
+[Process roles](architecture.md#process-roles). `axl token`
 also needs `DATABASE_URL`. It is the manual and admin path: `create` prints a token once
 (redirect it into `~/.axl/token` with mode 0600), `list` shows id, label, creation, last use
 and revocation (tab-separated when piped, a table on a terminal), and `revoke` cuts one off by id. For normal onboarding use `axl install` or

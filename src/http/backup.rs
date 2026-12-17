@@ -105,9 +105,19 @@ pub fn temp_path(backend: &Backend) -> PathBuf {
     ))
 }
 
-/// Removes the backup temp files a crashed server left next to a SQLite database file; the
-/// number removed. Nothing for PostgreSQL or an in-memory database.
+/// Leftovers younger than this are kept: a backup may still be writing them (another
+/// process on the same file, such as the web process beside a restarting worker).
+pub const SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Removes the backup temp files a crashed server left next to a SQLite database file, if
+/// last modified at least [`SWEEP_MIN_AGE`] ago; the number removed. Nothing for PostgreSQL
+/// or an in-memory database.
 pub fn sweep_stale(backend: &Backend) -> usize {
+    sweep_older_than(backend, SWEEP_MIN_AGE)
+}
+
+/// [`sweep_stale`] with another minimum age.
+pub fn sweep_older_than(backend: &Backend, min_age: std::time::Duration) -> usize {
     if backend.sqlite_file().is_none() {
         return 0;
     }
@@ -122,6 +132,13 @@ pub fn sweep_stale(backend: &Backend) -> usize {
             let n = e.file_name();
             let n = n.to_string_lossy();
             n.starts_with(&prefix) && n.ends_with(TEMP_SUFFIX)
+        })
+        .filter(|e| {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= min_age)
         })
         .filter(|e| {
             let p = e.path();

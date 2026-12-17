@@ -245,7 +245,7 @@ pub fn metrics_router(state: AppState) -> Router {
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
-    let body = state
+    let own = state
         .metrics
         .scrape_replica(
             &*state.store,
@@ -254,7 +254,56 @@ async fn metrics(State(state): State<AppState>) -> Response {
             &state.leader,
         )
         .await;
+    // A supervised web child merges its worker's series (unless the worker has its own
+    // listener), each sample labelled with its role.
+    let body = match supervised_worker(&state) {
+        // No address yet: the web series still carry `role="web"`.
+        Some(worker) if state.config.worker_metrics_bind.is_none() => {
+            let theirs = match worker {
+                Some(worker) => ask_worker(worker, "/metrics", None)
+                    .await
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            crate::supervise::metrics::merge(&own, &theirs)
+        }
+        _ => own,
+    };
     ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
+}
+
+/// In a supervised web child, `Some`: the worker child's address as the supervisor last
+/// told it (the same family's loopback for an unspecified address), or `None` while the worker has not
+/// reported one (starting, or failing to bind). `None` for every other process.
+fn supervised_worker(state: &AppState) -> Option<Option<std::net::SocketAddr>> {
+    if state.config.role != ServerRole::Web || !state.config.supervised {
+        return None;
+    }
+    Some(crate::supervise::supervised_worker_addr().map(crate::supervise::reachable))
+}
+
+/// `GET http://<worker><path>`'s body within a second (two for metrics); `None` when the
+/// worker does not answer in time (or, for metrics, answers other than 2xx).
+async fn ask_worker(
+    worker: std::net::SocketAddr,
+    path: &str,
+    accept: Option<&str>,
+) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(if accept.is_some() { 1 } else { 2 }))
+        .build()
+        .ok()?;
+    let mut req = client.get(format!("http://{worker}{path}"));
+    if let Some(accept) = accept {
+        req = req.header(header::ACCEPT, accept);
+    }
+    let res = req.send().await.ok()?;
+    // A 503 readiness still says why in its JSON; a failed scrape says nothing.
+    if !res.status().is_success() && accept.is_none() {
+        return None;
+    }
+    res.text().await.ok()
 }
 
 impl AppState {
@@ -769,6 +818,13 @@ pub(crate) fn router_with(state: AppState, extensions: Router) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz));
     if state.config.role == ServerRole::Worker {
+        // A supervised worker without its own metrics listener serves `/metrics` here, on
+        // its loopback probe port, for the web child to merge into its own.
+        let probes = if state.config.supervised && state.config.worker_metrics_bind.is_none() {
+            probes.route("/metrics", get(metrics))
+        } else {
+            probes
+        };
         return probes
             .layer(middleware::from_fn(version_headers))
             .with_state(state);
@@ -944,7 +1000,18 @@ async fn readyz(State(state): State<AppState>, headers: header::HeaderMap) -> Re
         StatusCode::SERVICE_UNAVAILABLE
     };
     if wants_json {
-        return (status, Json(readiness_json(&state, ready))).into_response();
+        let mut body = readiness_json(&state, ready);
+        if let Some(worker) = supervised_worker(&state) {
+            // A worker that has not reported an address yet is unreachable too.
+            let answer = match worker {
+                Some(worker) => ask_worker(worker, "/readyz", Some("application/json")).await,
+                None => None,
+            };
+            body["worker"] = answer
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| json!({ "status": "unreachable" }));
+        }
+        return (status, Json(body)).into_response();
     }
     if ready {
         "ok".into_response()

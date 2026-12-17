@@ -1509,7 +1509,12 @@ fn e2e_serve_login_install_dry_run() {
         let mut sent = false;
         for line in std::io::BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
-            if !sent && line.starts_with("axl: listening on") {
+            // `axl serve` (role all) supervises a web process, whose lines carry `[web]`.
+            if !sent
+                && line
+                    .trim_start_matches("[web] ")
+                    .starts_with("axl: listening on")
+            {
                 let _ = tx.send(Ok(()));
                 sent = true;
             }

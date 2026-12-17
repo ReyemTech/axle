@@ -3,9 +3,10 @@
 //!
 //! On Postgres each is a transaction-level advisory lock held by a transaction on the
 //! store's small lock pool (see `postgres::locks`); dropping the guard rolls that
-//! transaction back, which releases the locks, so a cancelled request never leaks one. On
-//! SQLite (a single process) the guard is empty: the callers' in-process locks already
-//! serialise everything.
+//! transaction back, which releases the locks, so a cancelled request never leaks one. On a
+//! SQLite file, which two processes can serve (`axl serve --role all`), each is an OS lock
+//! on a file next to the database (see `sqlite::locks`); in-memory SQLite (one process) gets
+//! an empty guard, as the callers' in-process locks already serialise everything.
 
 /// What a [`ClusterGuard`] serialises. Each kind is an advisory-lock class of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub enum ClusterLock {
 pub struct ClusterGuard(Option<Box<dyn std::any::Any + Send>>);
 
 impl ClusterGuard {
-    /// A guard holding nothing: the backend runs in one process (SQLite).
+    /// A guard holding nothing: the database is one process's alone (in-memory SQLite).
     pub fn local() -> Self {
         Self(None)
     }
