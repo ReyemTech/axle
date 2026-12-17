@@ -67,7 +67,10 @@ previous completion time and acknowledgment are cleared. Merge, release and depl
 the task through the enabled stages; reaching the last enabled stage completes it again and
 records a new `delivered` event. New unresolved review findings before delivery completes
 send the task back to `claimed` and wake its owner. Without delivery stages (or for an
-unnumbered link), the task stays `done`. A late-linked PR closed without merging is no longer
+unnumbered link), the task stays `done`. A done task linked late before links did this, or
+before its project had stages, is recovered by the delivery engine: when a GitHub read in the
+same engine tick shows its late-linked PR still open, the task moves to `delivering` the same
+way, once, with a `pr_linked` event marked `resumed`. A late-linked PR closed without merging is no longer
 followed. The late links alone decide: a PR linked before the task was done (still open when
 it was marked done, say) is not followed and does not hold them back. A task holds a stack of
 PRs: each PR reported is added to it, never replacing

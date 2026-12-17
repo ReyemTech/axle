@@ -4372,3 +4372,230 @@ store_matrix!(done_task_early_link_not_followed, |store: Arc<
             .all(|f| f.task.id != task.id)
     );
 });
+
+/// A task done at `T0` with PR `#n` linked at `T1` while its project had no stages: what a
+/// late link wrote before links started delivery. The project then gets `stages`.
+async fn old_late_link(fx: &Fx, title: &str, n: i64) -> Task {
+    let task = fx.claimed(title, None).await;
+    let (done, _) = fx.complete(task.id, T0).await;
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(matches!(
+        fx.link(task.id, n).await,
+        LinkOutcome::Linked { task: ref t, .. } if t.status == TaskStatus::Done
+    ));
+    task
+}
+
+/// GitHub's snapshot of PR `#n`: `state` (`open`, `merged`, `closed`), taken at `at`.
+async fn observed(store: &dyn Store, n: i64, state: &str, at: time::OffsetDateTime) {
+    store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &axle::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "reyemtech/axle".into(),
+                number: n,
+            },
+            head_sha: "aaa",
+            base_sha: "base",
+            state,
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &serde_json::json!({}),
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: at,
+        })
+        .await
+        .unwrap();
+}
+
+fn resumed_events(events: &[axle::domain::TaskEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            e.kind == TaskEventKind::PrLinked
+                && e.payload.as_ref().and_then(|p| p.get("resumed")).is_some()
+        })
+        .count()
+}
+
+// A done task whose open PR was linked after it was done, before links started delivery,
+// moves into delivering once, as a late link does now; a second pass changes nothing.
+store_matrix!(resume_late_links_moves_old_late_link_once, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    let task = old_late_link(&fx, "done before its PR", 7).await;
+    fx.stages(&[InPr, Merged]).await;
+    assert_eq!(
+        store.ack_done_tasks(&[task.id], T1).await.unwrap(),
+        vec![task.id]
+    );
+    assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
+    // Only a snapshot taken since `since` that shows the PR open counts.
+    observed(&*store, 7, "open", T1).await;
+    assert!(
+        store
+            .resume_late_links("github.com", T2, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fx.get(task.id).await.status,
+        TaskStatus::Done,
+        "a stale snapshot"
+    );
+    observed(&*store, 7, "open", T2).await;
+
+    let moved = store.resume_late_links("github.com", T2, T2).await.unwrap();
+    assert_eq!(
+        moved.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![task.id]
+    );
+    let now = fx.get(task.id).await;
+    assert_eq!(now.status, TaskStatus::Delivering);
+    assert_eq!(now.done_at, None);
+    assert_eq!(now.acked_at, None);
+    assert_eq!(now.delivery_stage, Some(InPr));
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.task.id == task.id && f.pr.number == Some(7)),
+        "its PR is followed as a delivering task's"
+    );
+    let events = store.task_events(task.id).await.unwrap();
+    assert_eq!(resumed_events(&events), 1);
+    let done = events
+        .iter()
+        .filter(|e| matches!(e.kind, TaskEventKind::Done | TaskEventKind::Delivered))
+        .count();
+    assert_eq!(done, 1, "no completion or delivery event is added");
+
+    assert!(
+        store
+            .resume_late_links("github.com", T3, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let events = store.task_events(task.id).await.unwrap();
+    assert_eq!(resumed_events(&events), 1, "a second pass is a no-op");
+
+    // Delivery then completes it as it does a late link.
+    let merged = fx.advance(task.id, Merged, T3).await.expect("merged");
+    assert!(merged.delivered);
+    assert_eq!(merged.task.status, TaskStatus::Done);
+});
+
+// A late link whose PR merged or closed stays as it is.
+store_matrix_raw!(
+    resume_late_links_skips_ended_prs,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store.clone()).await;
+        let merged = old_late_link(&fx, "merged late link", 7).await;
+        let closed = old_late_link(&fx, "closed late link", 8).await;
+        fx.stages(&[InPr, Merged, Released]).await;
+        raw.execute("UPDATE task_prs SET state = 'merged' WHERE number = 7")
+            .await;
+        raw.execute("UPDATE task_prs SET state = 'closed' WHERE number = 8")
+            .await;
+        observed(&*store, 7, "merged", T2).await;
+        observed(&*store, 8, "closed", T2).await;
+        assert!(
+            store
+                .resume_late_links("github.com", T2, T2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A row still open whose fresh snapshot says merged is not resumed either.
+        raw.execute("UPDATE task_prs SET state = 'open' WHERE number = 7")
+            .await;
+        assert!(
+            store
+                .resume_late_links("github.com", T2, T2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for id in [merged.id, closed.id] {
+            assert_eq!(fx.get(id).await.status, TaskStatus::Done);
+            assert_eq!(resumed_events(&store.task_events(id).await.unwrap()), 0);
+        }
+    }
+);
+
+// Normal delivery, a PR linked before completion, and a done task without a PR are not
+// late links: nothing moves.
+store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    // Linked at T1 while claimed, done at T2, its PR still open.
+    let early = fx.claimed("linked before done", None).await;
+    assert!(matches!(
+        fx.link(early.id, 11).await,
+        LinkOutcome::Linked { .. }
+    ));
+    fx.complete(early.id, T2).await;
+    // Done by hand without any PR.
+    let bare = fx.claimed("no PR", None).await;
+    fx.complete(bare.id, T0).await;
+    fx.stages(&[InPr, Merged]).await;
+    // Delivered through its PR.
+    let delivered = fx.claimed("delivered", None).await;
+    assert!(matches!(
+        fx.link(delivered.id, 12).await,
+        LinkOutcome::Linked { .. }
+    ));
+    let (d, _) = fx.complete(delivered.id, T2).await;
+    assert_eq!(d.status, TaskStatus::Delivering);
+    assert!(
+        fx.advance(delivered.id, Merged, T3)
+            .await
+            .unwrap()
+            .delivered
+    );
+
+    for n in [11, 12] {
+        observed(&*store, n, "open", T3).await;
+    }
+    assert!(
+        store
+            .resume_late_links("github.com", T3, T3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for id in [early.id, bare.id, delivered.id] {
+        assert_eq!(fx.get(id).await.status, TaskStatus::Done);
+    }
+});
+
+// With In PR as the only stage, a late link has already reached the last stage: nothing
+// is left to deliver, so the task stays done.
+store_matrix!(resume_late_links_needs_a_stage_after_in_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let fx = Fx::new(store.clone()).await;
+    let task = old_late_link(&fx, "in PR only", 7).await;
+    fx.stages(&[DeliveryStage::InPr]).await;
+    observed(&*store, 7, "open", T2).await;
+    assert!(
+        store
+            .resume_late_links("github.com", T2, T2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fx.get(task.id).await.status, TaskStatus::Done);
+});

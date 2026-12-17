@@ -791,6 +791,15 @@ impl Store for PostgresStore {
         PostgresStore::delivery_in_flight(self).await
     }
 
+    async fn resume_late_links(
+        &self,
+        host: &str,
+        now: OffsetDateTime,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<Task>> {
+        PostgresStore::resume_late_links(self, host, now, since).await
+    }
+
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
         PostgresStore::delivery_settled(self, since).await
     }

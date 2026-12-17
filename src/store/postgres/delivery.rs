@@ -9,16 +9,16 @@ use std::sync::LazyLock;
 
 use crate::delivery::stages::{CompletionTarget, STAGE_RANK_SQL, completion_target};
 use crate::domain::{
-    Actor, DeliverySignal, DeliveryStage, MessageId, ProjectDelivery, ProjectId, Task, TaskId,
-    TaskPr, TaskStageRow, TaskStatus, TokenId,
+    Actor, DeliverySignal, DeliveryStage, MessageId, ProjectDelivery, ProjectId, Task, TaskEvent,
+    TaskId, TaskPr, TaskStageRow, TaskStatus, TokenId,
 };
 use crate::store::{
     CompleteRequest, Completed, DeliveringRow, Finished, LinkOutcome, LinkPrRequest,
     LinkedTransition, NewTaskPr, SignalInsert, StageMove, StageMoved, StagesApplied, StoreError,
     StoreResult, TransitionRequest, Transitioned, UnblockRule, completion_event, finished_by,
-    late_link, link_applies, link_refusal, linked_at_position, marked_done_event, move_delivers,
-    pr_linked_event, pr_unlinked_event, push_moved, stacks, stage_delivered_event,
-    stage_reached_event, stages_delivered_event,
+    late_link, late_link_resumed_event, link_applies, link_refusal, linked_at_position,
+    marked_done_event, move_delivers, pr_linked_event, pr_unlinked_event, push_moved, stacks,
+    stage_delivered_event, stage_reached_event, stages_delivered_event,
 };
 
 use super::PostgresStore;
@@ -185,25 +185,8 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
     .bind(task.id.as_uuid())
     .fetch_one(&mut *conn)
     .await?;
-    let mut updated = task_from(&updated)?;
-    insert_stage(conn, task.id, DeliveryStage::InPr, req.now).await?;
     let event = pr_linked_event(task.id, &req.pr.url, req.actor, req.now);
-    record_event(conn, &updated, &event, req.token).await?;
-    if updated.status == TaskStatus::Delivering {
-        // A delivering parent now also follows its own PR (forward only); its row is locked.
-        let moved = follow_children(
-            conn,
-            task.id,
-            task.project_id,
-            updated.delivery_stage,
-            &event,
-        )
-        .await?;
-        if let Some((p, ev)) = moved {
-            record_event(conn, &p, &ev, req.token).await?;
-            updated = p;
-        }
-    }
+    let updated = record_link(conn, task_from(&updated)?, &event, req.token).await?;
     let (position, of) = linked_at_position(&after, &req.pr.url);
     Ok(LinkOutcome::Linked {
         task: updated,
@@ -211,6 +194,74 @@ async fn link_locked(conn: &mut PgConnection, req: &LinkPrRequest) -> StoreResul
         of,
     })
 }
+
+/// What a link writes after its task row (locked): the In PR stage, `event`, and for a
+/// `delivering` task the parent rule over its children. The task as it is after it.
+async fn record_link(
+    conn: &mut PgConnection,
+    mut updated: Task,
+    event: &TaskEvent,
+    token: Option<TokenId>,
+) -> StoreResult<Task> {
+    insert_stage(conn, updated.id, DeliveryStage::InPr, event.at).await?;
+    record_event(conn, &updated, event, token).await?;
+    if updated.status == TaskStatus::Delivering {
+        // A delivering parent now also follows its own PR (forward only); its row is locked.
+        let moved = follow_children(
+            conn,
+            updated.id,
+            updated.project_id,
+            updated.delivery_stage,
+            event,
+        )
+        .await?;
+        if let Some((p, ev)) = moved {
+            record_event(conn, &p, &ev, token).await?;
+            updated = p;
+        }
+    }
+    Ok(updated)
+}
+
+/// The `done` tasks `resume_late_links` moves, with the URL of each one's newest open late
+/// link: one a snapshot taken since `since` still shows open, in a project with a stage
+/// after In PR (with In PR alone, the link already reached the last stage). Binds: since,
+/// host.
+const LATE_DONE_SQL: &str = "SELECT t.id, p.url FROM tasks t
+       JOIN task_prs p ON p.task_id = t.id
+       JOIN project_delivery d ON d.project_id = t.project_id
+      WHERE t.status = 'done' AND d.stages NOT IN ('[]'::jsonb, '[\"in_pr\"]'::jsonb)
+        AND p.number IS NOT NULL AND p.state = 'open' AND p.linked_at > t.done_at
+        AND EXISTS (SELECT 1 FROM pr_snapshots snap
+             WHERE snap.forge = 'github' AND snap.host = $2 AND snap.repo_path = p.repo
+               AND snap.number = p.number AND snap.state = 'open' AND snap.taken_at >= $1)
+      ORDER BY t.id, p.linked_at DESC";
+
+/// `resume_late_links`' move of one task, guarded by the same rule as `LATE_DONE_SQL`, so a
+/// task moves once (a concurrent mover re-reads `status` and misses). Binds: now, id, since,
+/// host.
+static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE tasks SET status = 'delivering', done_at = NULL, acked_at = NULL,
+                delivery_stage = COALESCE(delivery_stage, 'in_pr'),
+                version = version + 1, updated_at = $1
+          WHERE id = $2 AND status = 'done'
+            AND EXISTS (SELECT 1 FROM project_delivery d
+                 WHERE d.project_id = tasks.project_id
+                   AND d.stages NOT IN ('[]'::jsonb, '[\"in_pr\"]'::jsonb))
+            AND EXISTS (SELECT 1 FROM task_prs p
+                 WHERE p.task_id = tasks.id AND p.number IS NOT NULL
+                   AND p.state = 'open' AND p.linked_at > tasks.done_at
+                   AND EXISTS (SELECT 1 FROM pr_snapshots snap
+                        WHERE snap.forge = 'github' AND snap.host = $4 AND snap.repo_path = p.repo
+                          AND snap.number = p.number AND snap.state = 'open'
+                          AND snap.taken_at >= $3))
+            AND NOT EXISTS (SELECT 1 FROM task_stages s
+                 WHERE s.task_id = tasks.id AND s.stage IN ('merged', 'released', 'deployed'))
+          RETURNING {}",
+        task_cols!()
+    )
+});
 
 /// `advance_stage`'s forward-only move of a task the parent rule does not drive: writes the
 /// stage and, when `deliver` (a delivering leaf at the last stage), finishes the task. A done
@@ -589,6 +640,46 @@ impl PostgresStore {
         let applied = apply_project_delivery(&mut tx, &delivery, None, unblock).await?;
         tx.commit().await?;
         Ok(applied)
+    }
+
+    pub(super) async fn resume_late_links(
+        &self,
+        host: &str,
+        now: OffsetDateTime,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<Task>> {
+        let mut tx = begin(&self.db).await?;
+        // The lock order (see `TASK_LOCK`), as for a link: the parent rule may move parents.
+        task_lock(&mut tx).await?;
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(LATE_DONE_SQL)
+            .bind(since)
+            .bind(host)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut moved = Vec::new();
+        let mut last = None;
+        for (id, url) in &rows {
+            // Rows come newest link first per task: the first names the PR.
+            if last == Some(*id) {
+                continue;
+            }
+            last = Some(*id);
+            let Some(row) = sqlx::query(RESUME_LATE_SQL.as_str())
+                .bind(now)
+                .bind(id)
+                .bind(since)
+                .bind(host)
+                .fetch_optional(&mut *tx)
+                .await?
+            else {
+                continue;
+            };
+            let task = task_from(&row)?;
+            let event = late_link_resumed_event(task.id, url, now);
+            moved.push(record_link(&mut tx, task, &event, None).await?);
+        }
+        tx.commit().await?;
+        Ok(moved)
     }
 
     pub(super) async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {

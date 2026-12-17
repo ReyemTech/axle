@@ -769,6 +769,15 @@ impl Store for SqliteStore {
         SqliteStore::delivery_in_flight(self).await
     }
 
+    async fn resume_late_links(
+        &self,
+        host: &str,
+        now: OffsetDateTime,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<Task>> {
+        SqliteStore::resume_late_links(self, host, now, since).await
+    }
+
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
         SqliteStore::delivery_settled(self, since).await
     }
