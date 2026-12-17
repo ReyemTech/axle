@@ -27,6 +27,7 @@ pub mod review_local;
 pub mod settings;
 pub mod stalls;
 pub mod stats;
+pub mod task_fit;
 pub mod tasks;
 pub mod throttle;
 pub mod usage;
