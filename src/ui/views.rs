@@ -495,6 +495,7 @@ impl<'a> Labels<'a> {
 pub struct CardView {
     pub id: String,
     pub title: String,
+    pub source_link: Option<String>,
     pub status: &'static str,
     /// The signal aspect and the word beside it (a planning task's plan state shows here).
     pub aspect: &'static str,
@@ -1126,6 +1127,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         } else {
             task.title.clone()
         },
+        source_link: None,
         status: task.status.as_str(),
         aspect,
         label,
@@ -1161,6 +1163,35 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
         blocked_by: Vec::new(),
     })
+}
+
+async fn source_links(store: &dyn Store, tasks: &[Task]) -> StoreResult<HashMap<TaskId, String>> {
+    let ids: Vec<_> = tasks.iter().map(|task| task.id).collect();
+    let mut links = HashMap::new();
+    for reference in store.list_external_refs_for_tasks(&ids).await? {
+        if reference.source != "github" {
+            continue;
+        }
+        if let Ok(url) = reqwest::Url::parse(&reference.canonical_url)
+            && url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&reference.host))
+        {
+            links
+                .entry(reference.task_id)
+                .or_insert_with(|| url.to_string());
+        }
+    }
+    Ok(links)
+}
+
+fn apply_source_links(cards: &mut [CardView], links: &HashMap<TaskId, String>) {
+    for card in cards {
+        if let Ok(id) = card.id.parse::<TaskId>() {
+            card.source_link = links.get(&id).cloned();
+        }
+    }
 }
 
 /// The unsatisfied blockers of many open tasks, read once per render (the cards' "Blocked
@@ -1318,6 +1349,10 @@ pub async fn card_fragment(
         .await?;
     let ctx = CardCtx::of(&state);
     let mut card = card(&mut labels, ctx, &task).await?;
+    card.source_link = source_links(&*state.store, std::slice::from_ref(&task))
+        .await?
+        .get(&task.id)
+        .cloned();
     card.blocked_by = blocked_by_one(&*state.store, &task).await?;
     let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
     card.overlaps = marks.of(task.id);
@@ -2041,6 +2076,7 @@ async fn columns(
         }
         // One read of the blockers of every open card in the column.
         let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
+        let links_for_cards = source_links(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
         labels.prefetch_children(&tasks).await?;
         for t in &tasks {
@@ -2053,6 +2089,7 @@ async fn columns(
             c.show_project = project.is_none();
             cards.push(c);
         }
+        apply_source_links(&mut cards, &links_for_cards);
         stages.decorate(&mut cards).await?;
         let total = cards.len();
         let key = status.as_str();
@@ -2099,6 +2136,7 @@ async fn columns(
             for t in &asks {
                 requested.push(card(labels, ctx, t).await?);
             }
+            apply_source_links(&mut requested, &source_links(&*state.store, &asks).await?);
         }
         out.push(ColumnView {
             status: key,
@@ -2475,8 +2513,18 @@ impl StageBoard {
                 .filter_map(|(t, _)| stacks.get(&t.id).map(Vec::as_slice)),
         )
         .await?;
+        let source_links = source_links(
+            &*self.store,
+            &self
+                .tagged
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>(),
+        )
+        .await?;
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
+            c.source_link = source_links.get(&t.id).cloned();
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
             let tag = tag
@@ -2553,6 +2601,7 @@ impl StageBoard {
     ) -> StoreResult<Vec<ColumnView>> {
         let mut out = Vec::with_capacity(self.stages.len());
         let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
+        let source_links = source_links(&*self.store, &tasks).await?;
         labels.prefetch_children(&tasks).await?;
         for stage in &self.stages {
             let mut cards = Vec::new();
@@ -2561,6 +2610,7 @@ impl StageBoard {
             here.sort_by_key(|(_, _, t, _)| Reverse(t.priority.rank()));
             for (_, own, t, waiting) in here {
                 let mut c = card(labels, ctx, t).await?;
+                c.source_link = source_links.get(&t.id).cloned();
                 c.stage = Some(own.label());
                 c.waiting_for = waiting.then(|| own.label());
                 c.compact = compact;

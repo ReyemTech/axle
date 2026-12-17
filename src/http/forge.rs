@@ -34,9 +34,13 @@ use crate::delivery::engine::project::Projector;
 use crate::delivery::engine::review::Codex;
 use crate::delivery::engine::webhook::{WebhookDelivery, WebhookHint, WebhookKind};
 use crate::delivery::github::resolver::{Binding, FORGE};
+use crate::delivery::github::task_sources::GithubTaskSource;
 use crate::delivery::links::RepoRef;
 use crate::domain::{ProjectId, ScopeId};
 use crate::service::forge_credentials::{ForgeCredentialService, InstallerProof, error_class};
+use crate::service::task_sources::{
+    SourceHint, TaskSourceAdapter, TaskSourceError, TaskSourceService,
+};
 use crate::store::{AccountStatus, WebhookOutcome, WebhookRecord};
 
 /// The largest webhook body accepted (GitHub's push payloads stay well under it).
@@ -310,7 +314,7 @@ async fn apply_in_scope(
     source: &str,
     delivery_id: Option<&str>,
     host: &str,
-) -> Result<Applied, crate::store::StoreError> {
+) -> Result<Applied, ForgeApplyError> {
     let now = t.clock.now();
     let mut claimed = false;
     let outcome = 'decide: {
@@ -373,7 +377,47 @@ async fn apply_in_scope(
                     .cloned()
                     .collect();
                 let r = enqueue_hints(&*t.store, repo, &hints, Some(&detail), now).await?;
-                if !r.tracked && patched.patched == 0 {
+                let source_count = if let Some(client) = &t.merger {
+                    let source = GithubTaskSource::new(
+                        t.store.clone(),
+                        client.clone(),
+                        Arc::new(TaskSourceService::new(t.store.clone(), t.tasks.clone())),
+                        t.clock.clone(),
+                        host,
+                    );
+                    let mut imported = 0;
+                    for hint in hints {
+                        let source_hint = match hint {
+                            WebhookHint::Issue(number) => Some(SourceHint {
+                                host: host.to_string(),
+                                repository: repo.path.clone(),
+                                item_id: number.to_string(),
+                                binding_id: None,
+                            }),
+                            WebhookHint::ProjectItem {
+                                project_node_id,
+                                issue_number,
+                                ..
+                            } => Some(SourceHint {
+                                host: host.to_string(),
+                                repository: repo.path.clone(),
+                                item_id: issue_number.to_string(),
+                                binding_id: Some(project_node_id.clone()),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(source_hint) = source_hint {
+                            imported += source
+                                .observe(source_hint)
+                                .await
+                                .map_err(ForgeApplyError::Source)?;
+                        }
+                    }
+                    imported
+                } else {
+                    0
+                };
+                if !r.tracked && patched.patched == 0 && source_count == 0 {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }
                 t.bus
@@ -381,7 +425,7 @@ async fn apply_in_scope(
                         repo: repo.path.clone(),
                     })
                     .await;
-                (WebhookOutcome::Accepted, r.enqueued)
+                (WebhookOutcome::Accepted, r.enqueued + source_count)
             }
         }
     };
@@ -409,6 +453,14 @@ async fn apply_in_scope(
         outcome: outcome.0,
         enqueued: outcome.1,
     })
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ForgeApplyError {
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+    #[error(transparent)]
+    Source(#[from] TaskSourceError),
 }
 
 /// Refreshes this scope's installations, at most `INSTALL_SYNC_TIMEOUT`; a failure is

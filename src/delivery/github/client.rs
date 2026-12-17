@@ -34,6 +34,8 @@ const REST_API_VERSION: &str = "2022-11-28";
 /// Maximum pages read when reconciling labels. Exceeding the cap fails closed so a partial
 /// label listing can never cause Axle to leave stale labels behind unnoticed.
 const MAX_LABEL_PAGES: u32 = 30;
+/// Maximum pages read when reconciling issues and Projects v2 items.
+const MAX_TASK_SOURCE_PAGES: u32 = 30;
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
 /// rendering and htmx refreshes do not spend one GraphQL request each.
 const MERGE_QUEUE_CACHE_TTL: time::Duration = time::Duration::seconds(30);
@@ -54,6 +56,105 @@ pub enum Fetched<T> {
     /// A `304`: nothing changed since the stored ETag.
     NotModified,
 }
+
+/// A current GitHub Issue read for task source reconciliation.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct GithubIssue {
+    pub number: i64,
+    pub node_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub labels: Vec<GithubIssueLabel>,
+    pub state: String,
+    pub html_url: String,
+    #[serde(default)]
+    pub pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct GithubIssueLabel {
+    pub name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GithubRepositoryAccess {
+    #[serde(default)]
+    permissions: GithubRepositoryPermissions,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct GithubRepositoryPermissions {
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    maintain: bool,
+    #[serde(default)]
+    push: bool,
+    #[serde(default)]
+    triage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubProjectIssue {
+    pub node_id: String,
+    pub number: i64,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Response {
+    data: Option<ProjectsV2Data>,
+    #[serde(default)]
+    errors: Vec<serde_json::Value>,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Data {
+    node: Option<ProjectsV2Node>,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Node {
+    items: ProjectsV2Items,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Items {
+    nodes: Vec<ProjectsV2Item>,
+    page_info: ProjectsV2PageInfo,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Item {
+    content: Option<ProjectsV2Content>,
+    field_value_by_name: Option<ProjectsV2Status>,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Content {
+    id: String,
+    number: i64,
+    repository: ProjectsV2Repository,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2Repository {
+    name_with_owner: String,
+}
+#[derive(Debug, serde::Deserialize)]
+struct ProjectsV2Status {
+    name: String,
+}
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectsV2PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+const PROJECT_V2_ITEMS_QUERY: &str = "query($project: ID!, $field: String!, $after: String) { node(id: $project) { ... on ProjectV2 { items(first: 100, after: $after) { nodes { content { ... on Issue { id number repository { nameWithOwner } } } fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } } } pageInfo { hasNextPage endCursor } } } } }";
 
 /// GitHub's budget as last reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -520,6 +621,294 @@ impl GithubClient {
     ) -> Result<Fetched<T>, GhError> {
         self.fetch(repo, path_and_query, false, TokenPurpose::Read)
             .await
+    }
+
+    /// Reads one current Issue by number. Pull requests are returned by GitHub's issues API
+    /// too and are identified by `pull_request`; callers must exclude them from intake.
+    pub async fn read_issue(&self, repo: &RepoRef, number: i64) -> Result<GithubIssue, GhError> {
+        if number <= 0 {
+            return Err(GhError::NotFound);
+        }
+        match self
+            .get_fresh::<GithubIssue>(repo, &format!("/issues/{number}"))
+            .await?
+        {
+            Fetched::Fresh { body, .. } if body.number == number => Ok(body),
+            Fetched::Fresh { .. } | Fetched::NotModified => Err(GhError::Decode),
+        }
+    }
+
+    /// Current issue conversation, used to reconcile an ambiguous comment timeout by marker.
+    pub async fn issue_comments(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Vec<serde_json::Value>, GhError> {
+        let mut comments = Vec::new();
+        let mut page = 1;
+        loop {
+            if page > MAX_TASK_SOURCE_PAGES {
+                return Err(GhError::Decode);
+            }
+            match self
+                .get_fresh::<Vec<serde_json::Value>>(
+                    repo,
+                    &format!("/issues/{number}/comments?per_page=100&page={page}"),
+                )
+                .await?
+            {
+                Fetched::Fresh {
+                    body, next_page, ..
+                } => {
+                    comments.extend(body);
+                    match next_page {
+                        Some(next) if next == page + 1 => page = next,
+                        Some(_) => return Err(GhError::Decode),
+                        None => return Ok(comments),
+                    }
+                }
+                Fetched::NotModified => return Err(GhError::Decode),
+            }
+        }
+    }
+
+    /// Closes a GitHub Issue. The task source worker calls this only for its final effect.
+    pub async fn close_issue(&self, repo: &RepoRef, number: i64) -> Result<(), GhError> {
+        if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        let Resolved { token, source } = self
+            .creds
+            .resolve(repo, TokenPurpose::Merge)
+            .await
+            .map_err(cred_err)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!("/repos/{}/{}/issues/{number}", repo.owner, repo.name);
+        let response = self
+            .http
+            .patch(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({"state":"closed"}))
+            .send()
+            .await
+            .map_err(|_| GhError::Unreachable)?;
+        drop(token);
+        self.read_rate(response.headers());
+        self.reject(&source, response.status()).await;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(classify(
+                response.status(),
+                response.headers(),
+                self.clock.now(),
+            ))
+        }
+    }
+
+    /// Adds a non-closing source issue reference to a linked PR body, preserving existing text.
+    /// GitHub's closing keywords would violate final-stage-only lifecycle semantics. The stable
+    /// marker lets a retried effect reconcile a timeout without appending twice.
+    pub async fn ensure_pr_related_issue(
+        &self,
+        pr_repo: &RepoRef,
+        source_repo: &RepoRef,
+        pr: i64,
+        issue: i64,
+        marker: &str,
+    ) -> Result<(), GhError> {
+        let current = match self
+            .get_fresh::<serde_json::Value>(pr_repo, &format!("/issues/{pr}"))
+            .await?
+        {
+            Fetched::Fresh { body, .. } => body
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            Fetched::NotModified => return Err(GhError::Decode),
+        };
+        if current.contains(marker) {
+            return Ok(());
+        }
+        let issue_ref = if pr_repo == source_repo {
+            format!("#{issue}")
+        } else {
+            format!("{source_repo}#{issue}")
+        };
+        let body = format!(
+            "{}{}Related to {}\n{}",
+            current,
+            if current.is_empty() { "" } else { "\n\n" },
+            issue_ref,
+            marker
+        );
+        let Resolved { token, source } = self
+            .creds
+            .resolve(pr_repo, TokenPurpose::Merge)
+            .await
+            .map_err(cred_err)?
+            .ok_or(GhError::NoToken)?;
+        let path = format!("/repos/{}/{}/issues/{pr}", pr_repo.owner, pr_repo.name);
+        let response = self
+            .http
+            .patch(format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({"body":body}))
+            .send()
+            .await
+            .map_err(|_| GhError::Unreachable)?;
+        drop(token);
+        self.read_rate(response.headers());
+        self.reject(&source, response.status()).await;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(classify(
+                response.status(),
+                response.headers(),
+                self.clock.now(),
+            ))
+        }
+    }
+
+    /// Lists current Issues for a bounded reconciliation run. Reconciliation fails closed
+    /// when pagination is malformed, skips a page, or exceeds the cap.
+    pub async fn list_issues(&self, repo: &RepoRef) -> Result<Vec<GithubIssue>, GhError> {
+        let mut page = 1;
+        let mut issues = Vec::new();
+        for index in 0..MAX_TASK_SOURCE_PAGES {
+            let path = format!("/issues?state=all&per_page=100&page={page}");
+            let Fetched::Fresh {
+                body, next_page, ..
+            } = self.get_fresh::<Vec<GithubIssue>>(repo, &path).await?
+            else {
+                return Err(GhError::Decode);
+            };
+            if body
+                .iter()
+                .any(|issue| issue.number <= 0 || issue.node_id.is_empty())
+            {
+                return Err(GhError::Decode);
+            }
+            issues.extend(
+                body.into_iter()
+                    .filter(|issue| issue.pull_request.is_none()),
+            );
+            match next_page {
+                None => return Ok(issues),
+                Some(next) if next == page + 1 && index + 1 < MAX_TASK_SOURCE_PAGES => page = next,
+                Some(_) => return Err(GhError::Decode),
+            }
+        }
+        Err(GhError::Decode)
+    }
+
+    /// Lightweight configuration probe that checks Issues access without scanning a repository.
+    pub async fn probe_issue_access(&self, repo: &RepoRef) -> Result<(), GhError> {
+        match self
+            .get_fresh::<Vec<GithubIssue>>(repo, "/issues?state=open&per_page=1&page=1")
+            .await?
+        {
+            Fetched::Fresh { body, .. }
+                if body.iter().all(|issue| issue.pull_request.is_none()) =>
+            {
+                Ok(())
+            }
+            Fetched::Fresh { .. } | Fetched::NotModified => Err(GhError::Decode),
+        }
+    }
+
+    /// Checks Issues write access using the write credential without mutating the repository.
+    /// GitHub's repository access level `triage` or higher can manage Issues.
+    pub async fn probe_issue_write_access(&self, repo: &RepoRef) -> Result<(), GhError> {
+        match self
+            .get_fresh_for_merge::<GithubRepositoryAccess>(repo, "")
+            .await?
+        {
+            Fetched::Fresh { body, .. }
+                if body.permissions.triage
+                    || body.permissions.push
+                    || body.permissions.maintain
+                    || body.permissions.admin =>
+            {
+                Ok(())
+            }
+            Fetched::Fresh { .. } | Fetched::NotModified => Err(GhError::NotFound),
+        }
+    }
+
+    /// Lists Issues whose current Projects v2 single-select field matches `todo_value`.
+    /// A missing node, GraphQL error, absent end cursor, or page-cap overflow is an error;
+    /// partial results are never presented as a complete reconciliation.
+    pub async fn list_project_issues(
+        &self,
+        repo: &RepoRef,
+        project_node_id: &str,
+        status_field: &str,
+        todo_value: &str,
+    ) -> Result<Vec<GithubProjectIssue>, GhError> {
+        if project_node_id.is_empty() || status_field.is_empty() || todo_value.is_empty() {
+            return Err(GhError::NotFound);
+        }
+        let expected_repo = format!("{}/{}", repo.owner, repo.name);
+        let mut after: Option<String> = None;
+        let mut issues = Vec::new();
+        for index in 0..MAX_TASK_SOURCE_PAGES {
+            let response: ProjectsV2Response = self.graphql(
+                repo,
+                TokenPurpose::Read,
+                PROJECT_V2_ITEMS_QUERY,
+                serde_json::json!({"project": project_node_id, "field": status_field, "after": after}),
+            ).await?;
+            if !response.errors.is_empty() {
+                return Err(GhError::Graphql);
+            }
+            let items = response
+                .data
+                .and_then(|d| d.node)
+                .ok_or(GhError::Graphql)?
+                .items;
+            for item in items.nodes {
+                let Some(content) = item.content else {
+                    continue;
+                };
+                if content
+                    .repository
+                    .name_with_owner
+                    .eq_ignore_ascii_case(&expected_repo)
+                    && item
+                        .field_value_by_name
+                        .as_ref()
+                        .is_some_and(|v| v.name == todo_value)
+                {
+                    issues.push(GithubProjectIssue {
+                        node_id: content.id,
+                        number: content.number,
+                        status: item.field_value_by_name.map(|v| v.name),
+                    });
+                }
+            }
+            if !items.page_info.has_next_page {
+                return Ok(issues);
+            }
+            let next = items
+                .page_info
+                .end_cursor
+                .filter(|c| !c.is_empty())
+                .ok_or(GhError::Graphql)?;
+            if index + 1 == MAX_TASK_SOURCE_PAGES || after.as_ref() == Some(&next) {
+                return Err(GhError::Graphql);
+            }
+            after = Some(next);
+        }
+        Err(GhError::Graphql)
     }
 
     /// `get_fresh` with the merge token: repository settings a read-only token may not be

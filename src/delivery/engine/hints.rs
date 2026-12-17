@@ -78,6 +78,12 @@ pub async fn enqueue_hints(
             WebhookHint::Pr(_) | WebhookHint::Releases => {
                 numbers.insert(REPO_WORK);
             }
+            // Task-source hints are consumed by the source reconcile path. Until that path
+            // runs, keep the existing engine behavior scoped to a repository refresh and
+            // never confuse an issue number with a pull request number.
+            WebhookHint::Issue(_) | WebhookHint::ProjectItem { .. } => {
+                numbers.insert(REPO_WORK);
+            }
             WebhookHint::Head(sha) => {
                 let matched: Vec<i64> = stored
                     .iter()

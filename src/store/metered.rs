@@ -501,6 +501,137 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn set_task_source_config(&self, config: &TaskSourceConfig) -> StoreResult<()> {
+        self.timed(
+            "set_task_source_config",
+            self.inner.set_task_source_config(config),
+        )
+        .await
+    }
+
+    async fn get_task_source_config(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<TaskSourceConfig>> {
+        self.timed(
+            "get_task_source_config",
+            self.inner.get_task_source_config(project, source, host),
+        )
+        .await
+    }
+
+    async fn list_task_source_configs(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Vec<TaskSourceConfig>> {
+        self.timed(
+            "list_task_source_configs",
+            self.inner.list_task_source_configs(source, host),
+        )
+        .await
+    }
+
+    async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool> {
+        self.timed(
+            "insert_external_ref",
+            self.inner.insert_external_ref(external_ref),
+        )
+        .await
+    }
+
+    async fn get_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+        external_id: &str,
+    ) -> StoreResult<Option<ExternalRef>> {
+        self.timed(
+            "get_external_ref",
+            self.inner.get_external_ref(source, host, external_id),
+        )
+        .await
+    }
+
+    async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>> {
+        self.timed(
+            "list_external_refs_for_task",
+            self.inner.list_external_refs_for_task(task),
+        )
+        .await
+    }
+
+    async fn list_external_refs_for_tasks(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<ExternalRef>> {
+        self.timed(
+            "list_external_refs_for_tasks",
+            self.inner.list_external_refs_for_tasks(tasks),
+        )
+        .await
+    }
+
+    async fn enqueue_task_source_effect(&self, effect: &NewTaskSourceEffect) -> StoreResult<bool> {
+        self.timed(
+            "enqueue_task_source_effect",
+            self.inner.enqueue_task_source_effect(effect),
+        )
+        .await
+    }
+    async fn claim_task_source_effects(
+        &self,
+        claim: TaskSourceEffectClaim,
+    ) -> StoreResult<Vec<TaskSourceEffect>> {
+        self.timed(
+            "claim_task_source_effects",
+            self.inner.claim_task_source_effects(claim),
+        )
+        .await
+    }
+    async fn complete_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "complete_task_source_effect",
+            self.inner.complete_task_source_effect(id, attempt, now),
+        )
+        .await
+    }
+    async fn retry_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        available_at: OffsetDateTime,
+        last_error: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "retry_task_source_effect",
+            self.inner
+                .retry_task_source_effect(id, attempt, available_at, last_error, now),
+        )
+        .await
+    }
+
+    async fn task_source_effect_health(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<TaskSourceEffectHealth> {
+        self.timed(
+            "task_source_effect_health",
+            self.inner.task_source_effect_health(project, source, host),
+        )
+        .await
+    }
+
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
         self.identity_read(
             "get_project",
@@ -877,6 +1008,33 @@ impl Store for MeteredStore {
                 event,
                 first_message,
                 blocked_by,
+            ),
+        )
+        .await
+    }
+
+    async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &ExternalRefDraft,
+    ) -> StoreResult<TaskInsert> {
+        self.timed(
+            "insert_task_with_source",
+            self.inner.insert_task_with_source(
+                task,
+                extra_projects,
+                cover,
+                token,
+                event,
+                first_message,
+                blocked_by,
+                source_ref,
             ),
         )
         .await

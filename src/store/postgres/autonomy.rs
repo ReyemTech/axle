@@ -122,6 +122,9 @@ impl PostgresStore {
             return Ok(None);
         }
         let done = transition_in(&mut tx, req, None).await?;
+        if let Some(done) = &done {
+            super::tasks::enqueue_source_lifecycle_in(&mut tx, done, req.now).await?;
+        }
         tx.commit().await?;
         Ok(done)
     }

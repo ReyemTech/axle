@@ -7,6 +7,7 @@
   {% if let Some(t) = card.ship %}{% call ui::chip("ship-" ~ t.key(), t.text(), t.tip(), "ship-tag") %}{% endcall %}{% endif %}
   {% if !card.blocked_by.is_empty() %}{% call ui::chip("blocked-by", card.blocked_by_text(), card.blocked_by_tip()) %}{% endcall %}{% endif %}
   <h3 class="card-title" title="{{ card.title }}"><a class="card-link" href="/ui/tasks/{{ card.id }}">{{ card.title }}</a></h3>
+  {% if let Some(source) = card.source_link %}<a class="task-source-link" href="{{ source }}" rel="noopener noreferrer" target="_blank">GitHub issue<span class="visually-hidden"> for {{ card.title }}, opens in a new tab</span></a>{% endif %}
   {% if card.show_project %}{% call ui::pill(card.project) %}{% endcall %}{% endif %}
   <span class="owner" title="{% if card.owner.is_some() %}{% if card.status == "done" %}Done by{% else %}Held by{% endif %}{% else %}Unowned{% endif %}">{% if let Some(owner) = card.owner %}{{ owner }}{% else %}open{% endif %}</span>
   {% if let Some(l) = card.lease %}<span class="row-lease" data-lease-left="{{ l.left }}" data-lease-ttl="{{ l.ttl }}" data-lease-state="{{ card.lease_state() }}" title="Lease: the claim lapses unless the agent's heartbeat renews it">lease <span class="lease-left">{{ l.text }}</span></span>{% endif %}
@@ -30,6 +31,7 @@
 <article class="card" id="task-{{ card.id }}" data-status="{{ card.status }}" data-line="{{ card.project.line }}" data-nav tabindex="-1"
          sse-swap="task-{{ card.id }}" hx-swap="outerHTML">
   <h3 class="card-title"><a class="card-link" href="/ui/tasks/{{ card.id }}">{{ card.title }}</a></h3>
+  {% if let Some(source) = card.source_link %}<a class="task-source-link" href="{{ source }}" rel="noopener noreferrer" target="_blank">GitHub issue<span class="visually-hidden"> for {{ card.title }}, opens in a new tab</span></a>{% endif %}
   {% if let Some(r) = card.blocked_line %}<p class="card-blocked"><span class="card-blocked-label">{% if card.blocked_on_you %}Blocked on you:{% else %}Blocked:{% endif %}</span> <span class="card-blocked-reason" title="Agent-written">{{ r }}</span></p>{% endif %}
   {% if let Some((pid, ptitle)) = card.parent %}<p class="card-parent">Subtask of <a href="/ui/tasks/{{ pid }}">{{ ptitle }}</a></p>{% endif %}
   <div class="card-meta">

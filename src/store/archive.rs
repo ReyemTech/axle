@@ -128,6 +128,12 @@ pub const TABLES: &[TableSpec] = &[
         "visible" => Bool, "archived_upstream" => Bool, "first_seen_at" => Ts,
         "last_seen_at" => Ts, "gone_at" => Ts,
     ]),
+    export!("project_task_sources", key: ["project_id", "source", "host"],
+        order: "project_id, source, host", deferred: [], identity: None, columns: [
+        "project_id" => Uuid, "source" => Text, "host" => Text,
+        "external_project_id" => Text, "enabled" => Bool, "trigger" => Text,
+        "config_json" => Json, "updated_at" => Ts,
+    ]),
     export!("tokens", key: ["id"], order: "created_at, id", deferred: ["replaced_by"],
         identity: None, columns: [
         "id" => Uuid, "label" => Text, "hash" => Text, "created_at" => Ts,
@@ -198,6 +204,21 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "task_id" => Uuid, "kind" => Text, "actor_agent_id" => Uuid,
         "actor_session_id" => Uuid, "token_id" => Uuid, "note" => Text, "payload" => Json,
         "created_at" => Ts,
+    ]),
+    export!("external_refs", key: ["source", "host", "external_id"],
+        order: "source, host, external_id", deferred: [], identity: None, columns: [
+        "source" => Text, "host" => Text, "external_id" => Text, "task_id" => Uuid,
+        "project_id" => Uuid, "canonical_url" => Text, "metadata_json" => Json,
+        "created_at" => Ts, "updated_at" => Ts,
+    ]),
+    // Pending lifecycle effects travel with their source links; active leases are short-lived
+    // and will expire if a worker was interrupted by the archive move.
+    export!("task_source_effects", key: ["id"], order: "created_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "source" => Text, "host" => Text, "external_id" => Text,
+        "effect_key" => Text, "kind" => Text, "payload_json" => Json, "attempts" => Int,
+        "available_at" => Ts, "claimed_at" => Ts, "lease_until" => Ts, "completed_at" => Ts,
+        "last_error" => Text, "created_at" => Ts,
     ]),
     export!("task_workspaces", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [

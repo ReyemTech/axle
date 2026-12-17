@@ -28,6 +28,7 @@ pub mod settings;
 pub mod stalls;
 pub mod stats;
 pub mod task_fit;
+pub mod task_sources;
 pub mod tasks;
 pub mod throttle;
 pub mod usage;

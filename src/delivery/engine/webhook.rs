@@ -13,6 +13,16 @@ use super::model::{Access, Check, CrState, ForgeRepo, Person, Verdict};
 pub enum WebhookHint {
     /// Change request `n`.
     Pr(i64),
+    /// GitHub issue `n`; the source service must re-read it before acting.
+    Issue(i64),
+    /// A GitHub Projects v2 item edit. These are stable identities only; the source
+    /// service re-reads the item and its current content before acting.
+    ProjectItem {
+        organization: String,
+        project_node_id: String,
+        item_node_id: String,
+        issue_number: i64,
+    },
     /// Every change request whose head is this commit.
     Head(String),
     /// Every open change request from or into this branch.

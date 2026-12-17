@@ -28,13 +28,13 @@ use crate::service::wake::guards::{
 use crate::service::wake::{HELD, RouteOutcome, WakeService, held_origin};
 use crate::store::{
     AddProjectsRequest, BlockWrite, ClaimRequest, Claimant, CompleteRequest, Cover, EditRequest,
-    InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest, LinkedTransition, MoveRequest,
-    Moved, NewTaskPr, Overlap, ParentInserted, PathError, PathsDeclaration, PathsDeclared,
-    PriorityOutcome, PriorityRequest, PushWrite, RelateRequest, Related, RequestAdmission,
-    RequestInsert, ReservationSource, Store, StoreError, SubtreeDoneRequest, TaskFilter,
-    TaskInsert, TransitionRequest, Transitioned, UnblockRule, WorkspaceWrite, claim_event,
-    normalize_paths, overlaps_except, overlaps_with, paths_of, pr_file_globs, source_paths,
-    stackable_branch,
+    ExternalRefDraft, InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest,
+    LinkedTransition, MoveRequest, Moved, NewTaskPr, Overlap, ParentInserted, PathError,
+    PathsDeclaration, PathsDeclared, PriorityOutcome, PriorityRequest, PushWrite, RelateRequest,
+    Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
+    SubtreeDoneRequest, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
+    WorkspaceWrite, claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of,
+    pr_file_globs, source_paths, stackable_branch,
 };
 
 /// A task's live reservations (see `TaskService::reservations`).
@@ -941,7 +941,20 @@ impl TaskService {
     /// A subtask of a running task (`claimed` or `blocked`) that already has work of its own
     /// and no subtasks goes beside it instead, under a new parent (see `create_placed`).
     pub async fn create(&self, by: Caller<'_>, new: NewTask) -> Result<Task, TaskError> {
-        Ok(self.insert(by, new, None, None).await?.task())
+        Ok(self.insert(by, new, None, None, None).await?.task())
+    }
+
+    /// Imports a source task through the normal validation, authorization boundary and plan gate.
+    /// The source identity is committed atomically with the task and its initial history.
+    pub async fn create_from_source(
+        &self,
+        new: NewTask,
+        source_ref: ExternalRefDraft,
+    ) -> Result<Task, TaskError> {
+        Ok(self
+            .insert(Caller::Human, new, None, None, Some(source_ref))
+            .await?
+            .task())
     }
 
     /// `create`, also saying where the task went. A subtask asked for under a running task X
@@ -956,7 +969,7 @@ impl TaskService {
     /// `planning` X refuses it (the plan gate). The store re-decides the placement under its
     /// lock.
     pub async fn create_placed(&self, by: Caller<'_>, new: NewTask) -> Result<Created, TaskError> {
-        Ok(self.insert(by, new, None, None).await?.created())
+        Ok(self.insert(by, new, None, None, None).await?.created())
     }
 
     /// Promotes a message to a task. An empty title defaults to the message's subject (else
@@ -994,7 +1007,10 @@ impl TaskService {
         if new.body.trim().is_empty() {
             new.body = message.body;
         }
-        Ok(self.insert(by, new, Some(source), None).await?.created())
+        Ok(self
+            .insert(by, new, Some(source), None, None)
+            .await?
+            .created())
     }
 
     /// Asks for work in another project as `caller` (spec "Work requests"). In order: checks
@@ -1085,6 +1101,7 @@ impl TaskService {
                 },
                 None,
                 Some(row),
+                None,
             )
             .await?;
         let task = match inserted {
@@ -1179,6 +1196,7 @@ impl TaskService {
         mut new: NewTask,
         reply_to: Option<MessageId>,
         request: Option<RequestRow>,
+        source_ref: Option<ExternalRefDraft>,
     ) -> Result<Inserted, TaskError> {
         if matches!(by, Caller::Agent(_)) && new.priority == Some(Priority::Urgent) {
             return Err(TaskError::UrgentHumanOnly);
@@ -1337,87 +1355,108 @@ impl TaskService {
                 _ => None,
             };
             let written = match admission {
-                None => match self
-                    .store
-                    .insert_task(
-                        &task,
-                        &new.extra_projects,
-                        cover,
-                        by.token(),
-                        &event,
-                        &first,
-                        &blocked,
-                    )
-                    .await
-                    .map_err(link_cap)?
-                {
-                    TaskInsert::Inserted { sanctioned } => {
-                        if let Some(c) = cover
-                            && !sanctioned
-                        {
-                            task.sanctioned = false;
-                            task.requires_plan = c.uncovered_requires_plan;
-                            trigger = None;
-                        }
-                        true
-                    }
-                    TaskInsert::ParentPlanning => false,
-                    TaskInsert::ProjectMismatch => {
-                        // The parent changed after the snapshot check (it was moved under a
-                        // new parent and its projects went up with it): decide again.
-                        if attempts > MAX_GUARD_RETRIES {
-                            return Err(TaskError::ChildProjectMismatch);
-                        }
-                        continue;
-                    }
-                    TaskInsert::ParentRunning => {
-                        // The parent is running and already has work of its own: put a new
-                        // parent above it (or, if one is there now, decide again).
-                        let running = self
-                            .store
-                            .get_task(task.parent_id.expect("only a child is re-placed"))
-                            .await?
-                            .ok_or(TaskError::NotFound)?;
-                        if attempts > MAX_GUARD_RETRIES {
-                            return Err(TaskError::ParentChanged);
-                        }
-                        if !RUNNING.contains(&running.status) {
-                            continue;
-                        }
-                        // Another caller put a parent above it after this one read it: the
-                        // next round places the subtask under that parent, beside it (the
-                        // parent spans the running task's projects now, it does not).
-                        if running.parent_id.is_some()
-                            && self.has_inserted_parent(running.id).await?
-                        {
-                            continue;
-                        }
-                        // A subtask of a parent must be in its single project; a top-level
-                        // new parent spans the subtask's project instead.
-                        if running.parent_id.is_some() && running.project_id != new.project_id {
-                            return Err(TaskError::ChildProjectMismatch);
-                        }
-                        if let Some(created) = self
-                            .insert_above(
-                                by,
-                                &new,
+                None => {
+                    let result = if let Some(source_ref) = source_ref.as_ref() {
+                        self.store
+                            .insert_task_with_source(
+                                &task,
+                                &new.extra_projects,
+                                cover,
+                                by.token(),
+                                &event,
+                                &first,
                                 &blocked,
-                                &running,
-                                Above {
-                                    lease_ttl,
-                                    reply_to,
-                                    cover,
-                                    trigger,
-                                },
+                                source_ref,
                             )
-                            .await?
-                        {
-                            return Ok(Inserted::New(created));
-                        }
-                        // The guard missed (the task changed meanwhile): decide again.
-                        continue;
+                            .await
+                    } else {
+                        self.store
+                            .insert_task(
+                                &task,
+                                &new.extra_projects,
+                                cover,
+                                by.token(),
+                                &event,
+                                &first,
+                                &blocked,
+                            )
+                            .await
                     }
-                },
+                    .map_err(link_cap)?;
+                    match result {
+                        TaskInsert::Inserted { sanctioned } => {
+                            if let Some(c) = cover
+                                && !sanctioned
+                            {
+                                task.sanctioned = false;
+                                task.requires_plan = c.uncovered_requires_plan;
+                                trigger = None;
+                            }
+                            true
+                        }
+                        TaskInsert::ParentPlanning => false,
+                        TaskInsert::ProjectMismatch => {
+                            // The parent changed after the snapshot check (it was moved under a
+                            // new parent and its projects went up with it): decide again.
+                            if attempts > MAX_GUARD_RETRIES {
+                                return Err(TaskError::ChildProjectMismatch);
+                            }
+                            continue;
+                        }
+                        TaskInsert::ParentRunning => {
+                            // The parent is running and already has work of its own: put a new
+                            // parent above it (or, if one is there now, decide again).
+                            let running = self
+                                .store
+                                .get_task(task.parent_id.expect("only a child is re-placed"))
+                                .await?
+                                .ok_or(TaskError::NotFound)?;
+                            if attempts > MAX_GUARD_RETRIES {
+                                return Err(TaskError::ParentChanged);
+                            }
+                            if !RUNNING.contains(&running.status) {
+                                continue;
+                            }
+                            // Another caller put a parent above it after this one read it: the
+                            // next round places the subtask under that parent, beside it (the
+                            // parent spans the running task's projects now, it does not).
+                            if running.parent_id.is_some()
+                                && self.has_inserted_parent(running.id).await?
+                            {
+                                continue;
+                            }
+                            // A subtask of a parent must be in its single project; a top-level
+                            // new parent spans the subtask's project instead.
+                            if running.parent_id.is_some() && running.project_id != new.project_id {
+                                return Err(TaskError::ChildProjectMismatch);
+                            }
+                            if let Some(created) = self
+                                .insert_above(
+                                    by,
+                                    &new,
+                                    &blocked,
+                                    &running,
+                                    Above {
+                                        lease_ttl,
+                                        reply_to,
+                                        cover,
+                                        trigger,
+                                    },
+                                )
+                                .await?
+                            {
+                                return Ok(Inserted::New(created));
+                            }
+                            // The guard missed (the task changed meanwhile): decide again.
+                            continue;
+                        }
+                        TaskInsert::ExistingSource(id) => {
+                            let existing =
+                                self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+                            return Ok(Inserted::Existing(existing));
+                        }
+                    }
+                }
                 Some((admit, project_key)) => match self
                     .store
                     .insert_request(&task, by.token(), &event, &first, &admit)

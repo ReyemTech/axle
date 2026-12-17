@@ -2,6 +2,7 @@
 //! filters.
 
 use super::*;
+use axle::clock::Clock;
 
 #[tokio::test]
 async fn board_fragment_cache_uses_event_generation_and_session_csrf() {
@@ -57,6 +58,36 @@ async fn board_fragment_cache_keys_density_and_expanded_columns() {
     assert!(compact.body.contains("data-density=\"compact\""));
     assert!(detailed.body.contains("data-expanded"));
     assert!(!collapsed.body.contains("data-expanded"));
+}
+
+#[tokio::test]
+async fn source_link_is_visible_on_board_cards_and_task_detail() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "source-backed board task", None).await;
+    app.state
+        .store
+        .insert_external_ref(&axle::store::ExternalRef {
+            source: "github".into(),
+            host: "github.com".into(),
+            external_id: "I_source".into(),
+            task_id: task.id,
+            project_id: task.project_id,
+            canonical_url: "https://github.com/acme/web/issues/42".into(),
+            metadata_json: r#"{"repository":"acme/web","number":42}"#.into(),
+            created_at: app.clock.now(),
+            updated_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let board = app.get("/ui/board/columns", Some(&cookie)).await;
+    assert!(board.body.contains("class=\"task-source-link\""));
+    assert!(board.body.contains("https://github.com/acme/web/issues/42"));
+    let detail = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(detail.body.contains("Open source issue"));
 }
 
 #[tokio::test]

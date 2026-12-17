@@ -412,6 +412,38 @@ pub async fn seed(raw: &RawDb) {
     }
 }
 
+/// Rows in the task-source tables, including a retryable effect that must survive archive
+/// moves along with its external identity.
+pub async fn seed_task_sources(raw: &RawDb) {
+    raw.execute(&format!(
+        "INSERT INTO project_task_sources (project_id, source, host, external_project_id, \
+         enabled, trigger, config_json, updated_at) VALUES ('{P1}', 'github', 'github.com', \
+         '', TRUE, 'label:axle', '{{\"repo\":\"acme/web\"}}', {})",
+        ts(22)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO external_refs (source, host, external_id, task_id, project_id, \
+         canonical_url, metadata_json, created_at, updated_at) VALUES ('github', \
+         'github.com', 'I_42', '{K1}', '{P1}', \
+         'https://github.com/acme/web/issues/42', '{{\"repository\":\"acme/web\",\"number\":42}}', {}, {})",
+        ts(22),
+        ts(23)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO task_source_effects (id, source, host, external_id, effect_key, kind, \
+         payload_json, attempts, available_at, created_at) VALUES \
+         ('01900000-0000-7000-8000-000000001301', 'github', 'github.com', 'I_42', \
+         'task:{K1}:completed:github.com:I_42', 'comment_completed_close', \
+         '{{\"task_id\":\"{K1}\",\"metadata\":{{\"repository\":\"acme/web\",\"number\":42}}}}', \
+         2, {}, {})",
+        ts(24),
+        ts(24)
+    ))
+    .await;
+}
+
 /// Rows in the forge tables, created after the scope migrations (so `seed`, which the
 /// backfill test runs on an older schema, cannot write them): an App installation bound to
 /// the scope with one repository link, a current stored token and a revoked one (sealed values travel as they are;

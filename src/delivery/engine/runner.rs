@@ -21,6 +21,7 @@ use super::status::EngineRuntime;
 use crate::clock::Clock;
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
+use crate::service::task_sources::{TaskSourceAdapter, TaskSourceService};
 use crate::store::{ENGINE_PRUNE_BATCH, EnginePruned, Store, StoreResult};
 
 /// Requests in flight at once on the engine's credential.
@@ -67,6 +68,7 @@ pub struct Engine {
     log: LogSink,
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
+    task_source: crate::delivery::github::task_sources::GithubTaskSource,
 }
 
 impl Engine {
@@ -100,6 +102,16 @@ impl Engine {
             state.store.clone(),
             state.clock.clone(),
         ));
+        let task_source = crate::delivery::github::task_sources::GithubTaskSource::new(
+            state.store.clone(),
+            writer.clone(),
+            Arc::new(TaskSourceService::new(
+                state.store.clone(),
+                state.tasks.clone(),
+            )),
+            state.clock.clone(),
+            host.clone(),
+        );
         let mut action_handlers = (*state.action_handlers).clone();
         action_handlers
             .register(Arc::new(super::labels::PullRequestLabelHandler::new(
@@ -164,6 +176,7 @@ impl Engine {
             log,
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
+            task_source,
         })
     }
 
@@ -250,6 +263,10 @@ impl Engine {
                     (self.log)(format!("engine: enqueue reconcile: {e}"));
                 }
             }
+            if let Err(e) = self.task_source.reconcile().await {
+                errored = true;
+                (self.log)(format!("engine: reconcile task sources: {e}"));
+            }
         }
         for repo in self.handle.take_nudges() {
             let repo = ForgeRepo {
@@ -266,6 +283,13 @@ impl Engine {
             }
         }
         self.refresh_budget_percents().await;
+        match self.task_source.drain_effects(20).await {
+            Ok(_) => {}
+            Err(e) => {
+                errored = true;
+                (self.log)(format!("engine: process task source effects: {e}"));
+            }
+        }
         let (finished, failed) = self
             .observer
             .drain(ENGINE_CONCURRENCY, self.reconcile_gap())

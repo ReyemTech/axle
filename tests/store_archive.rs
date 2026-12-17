@@ -164,6 +164,7 @@ fn by_table(rows: &[(String, ArchiveRow)]) -> BTreeMap<String, Vec<String>> {
 
 async fn seed_store(store: &dyn Store, raw: &RawDb) {
     seed(raw).await;
+    seed_task_sources(raw).await;
     raw.execute(&format!(
         r#"INSERT INTO process_observations
            (id, task_id, repo, pr_number, head_sha, observed_at, kind, ci_state, item_count, check_names)
@@ -1027,7 +1028,8 @@ async fn check_backfill(raw: &RawDb) {
          'engine_observations', 'engine_sends', 'dependency_notices', 'usage_rollup', \
          'rollup_state', 'project_forge_repos', 'task_flow', 'task_flow_rollup', 'ci_episodes', \
          'autonomy_snapshots', 'delivery_merges', 'delivery_merge_files', 'delivery_waits', \
-         'ui_sessions', 'rate_buckets', 'admin_grants', 'engine_patch_drift'";
+         'ui_sessions', 'rate_buckets', 'admin_grants', 'engine_patch_drift', \
+         'project_task_sources', 'external_refs', 'task_source_effects'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

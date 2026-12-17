@@ -467,6 +467,35 @@ async fn apply_project_delivery(
 }
 
 impl PostgresStore {
+    async fn enqueue_pr_closes_effects(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        req: &LinkPrRequest,
+    ) -> StoreResult<()> {
+        let Some(number) = req.pr.number else {
+            return Ok(());
+        };
+        let refs = sqlx::query("SELECT host,external_id,canonical_url,metadata_json FROM external_refs WHERE task_id=$1 AND source='github'")
+            .bind(req.task.as_uuid()).fetch_all(&mut **tx).await?;
+        for r in refs {
+            let host: String = r.try_get("host")?;
+            let external_id: String = r.try_get("external_id")?;
+            let url: String = r.try_get("canonical_url")?;
+            let metadata: serde_json::Value = r.try_get("metadata_json")?;
+            let repo = metadata["repository"].as_str().unwrap_or_default();
+            let issue = metadata["number"].as_i64().unwrap_or_default();
+            if repo.is_empty() || issue <= 0 {
+                continue;
+            }
+            let payload = serde_json::json!({"repository":repo,"issue_number":issue,"issue_url":url,"pr_repository":req.pr.repo,"pr_number":number});
+            sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'update_pr_related',$5,0,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+                .bind(Uuid::new_v4()).bind(host).bind(external_id)
+                .bind(format!("task:{}:pr:{}:{}:related:{}",req.task,req.pr.repo,number,issue)).bind(payload).bind(req.now)
+                .execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn get_project_delivery(
         &self,
         project: ProjectId,
@@ -559,6 +588,7 @@ impl PostgresStore {
         task_lock(&mut tx).await?;
         let outcome = link_locked(&mut tx, req).await?;
         if matches!(outcome, LinkOutcome::Linked { .. }) {
+            self.enqueue_pr_closes_effects(&mut tx, req).await?;
             tx.commit().await?;
         } else {
             tx.rollback().await?;
@@ -580,11 +610,13 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(LinkedTransition::LinkRefused(outcome));
         }
+        self.enqueue_pr_closes_effects(&mut tx, link).await?;
         let Some(transitioned) = transition_in(&mut tx, req, None).await? else {
             // The link is rolled back with the transition that did not apply.
             tx.rollback().await?;
             return Ok(LinkedTransition::Missed);
         };
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, req.now).await?;
         tx.commit().await?;
         Ok(LinkedTransition::Applied {
             link: outcome,
@@ -794,6 +826,7 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, t.now).await?;
         if let Some(link) = linked {
             insert_stage(&mut tx, task.id, DeliveryStage::InPr, t.now).await?;
             let event = pr_linked_event(task.id, &link.url, t.event.actor, t.now);
@@ -856,13 +889,15 @@ impl PostgresStore {
         let mut finished = vec![done.clone()];
         finished.extend(moved.iter().cloned());
         let unblocked = unblock_done(&mut tx, &finished, now, actor, token, unblock).await?;
-        tx.commit().await?;
-        Ok(Some(Transitioned {
+        let transitioned = Transitioned {
             task: done,
             children_complete,
             unblocked,
             ancestors: moved,
-        }))
+        };
+        super::tasks::enqueue_source_lifecycle_in(&mut tx, &transitioned, now).await?;
+        tx.commit().await?;
+        Ok(Some(transitioned))
     }
 
     pub(super) async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {

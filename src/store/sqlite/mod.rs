@@ -87,6 +87,7 @@ mod scopes;
 mod settings;
 mod signals;
 mod task_flow;
+mod task_sources;
 /// The every-project flakes read over the CI episodes, for the stats benches only.
 #[doc(hidden)]
 pub use ci_episodes::FLAKES_ALL as CI_EPISODE_FLAKES;
@@ -359,6 +360,86 @@ impl Store for SqliteStore {
         SqliteStore::list_projects(self).await
     }
 
+    async fn set_task_source_config(&self, c: &super::TaskSourceConfig) -> StoreResult<()> {
+        SqliteStore::set_task_source_config(self, c).await
+    }
+    async fn get_task_source_config(
+        &self,
+        p: ProjectId,
+        s: &str,
+        h: &str,
+    ) -> StoreResult<Option<super::TaskSourceConfig>> {
+        SqliteStore::get_task_source_config(self, p, s, h).await
+    }
+    async fn list_task_source_configs(
+        &self,
+        s: &str,
+        h: &str,
+    ) -> StoreResult<Vec<super::TaskSourceConfig>> {
+        SqliteStore::list_task_source_configs(self, s, h).await
+    }
+    async fn insert_external_ref(&self, r: &super::ExternalRef) -> StoreResult<bool> {
+        SqliteStore::insert_external_ref(self, r).await
+    }
+    async fn get_external_ref(
+        &self,
+        s: &str,
+        h: &str,
+        id: &str,
+    ) -> StoreResult<Option<super::ExternalRef>> {
+        SqliteStore::get_external_ref(self, s, h, id).await
+    }
+    async fn list_external_refs_for_task(
+        &self,
+        task: crate::domain::TaskId,
+    ) -> StoreResult<Vec<super::ExternalRef>> {
+        SqliteStore::list_external_refs_for_task(self, task).await
+    }
+    async fn list_external_refs_for_tasks(
+        &self,
+        tasks: &[crate::domain::TaskId],
+    ) -> StoreResult<Vec<super::ExternalRef>> {
+        SqliteStore::list_external_refs_for_tasks(self, tasks).await
+    }
+    async fn enqueue_task_source_effect(
+        &self,
+        e: &super::NewTaskSourceEffect,
+    ) -> StoreResult<bool> {
+        SqliteStore::enqueue_task_source_effect(self, e).await
+    }
+    async fn claim_task_source_effects(
+        &self,
+        c: super::TaskSourceEffectClaim,
+    ) -> StoreResult<Vec<super::TaskSourceEffect>> {
+        SqliteStore::claim_task_source_effects(self, c).await
+    }
+    async fn complete_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::complete_task_source_effect(self, id, attempt, now).await
+    }
+    async fn retry_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        available_at: OffsetDateTime,
+        last_error: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::retry_task_source_effect(self, id, attempt, available_at, last_error, now)
+            .await
+    }
+    async fn task_source_effect_health(
+        &self,
+        project: crate::domain::ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<super::TaskSourceEffectHealth> {
+        SqliteStore::task_source_effect_health(self, project, source, host).await
+    }
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         SqliteStore::project_activity(self).await
     }
@@ -1000,6 +1081,31 @@ impl Store for SqliteStore {
             event,
             first_message,
             blocked_by,
+        )
+        .await
+    }
+
+    async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &super::ExternalRefDraft,
+    ) -> StoreResult<TaskInsert> {
+        SqliteStore::insert_task_with_source(
+            self,
+            task,
+            extra_projects,
+            cover,
+            token,
+            event,
+            first_message,
+            blocked_by,
+            source_ref,
         )
         .await
     }

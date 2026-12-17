@@ -38,6 +38,7 @@ pub mod reason;
 pub mod settings;
 pub mod signals;
 pub mod task_page;
+pub mod task_sources;
 pub mod transport;
 pub mod usage;
 pub mod views;
@@ -1006,6 +1007,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::set_project_delivery),
         )
         .route("/ui/projects/{id}/hook", post(signals::create_hook))
+        .route("/ui/projects/{id}/sources", post(task_sources::save))
         .route("/ui/projects/{id}/hook/rotate", post(signals::rotate_hook))
         .route("/ui/projects/{id}/hook/delete", post(signals::delete_hook))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))

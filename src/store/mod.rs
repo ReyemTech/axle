@@ -48,6 +48,7 @@ mod review_jobs;
 mod scopes;
 mod sessions;
 mod signals;
+mod task_sources;
 mod tasks;
 mod ui_sessions;
 mod untracked;
@@ -89,6 +90,7 @@ pub use scopes::{
 };
 pub use sessions::*;
 pub use signals::*;
+pub use task_sources::*;
 pub use tasks::*;
 pub use ui_sessions::*;
 pub use untracked::*;
@@ -334,6 +336,61 @@ pub trait Store: Send + Sync {
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>>;
     /// All projects ordered by key.
     async fn list_projects(&self) -> StoreResult<Vec<Project>>;
+    // ---- task sources ----
+
+    async fn set_task_source_config(&self, config: &TaskSourceConfig) -> StoreResult<()>;
+    async fn get_task_source_config(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Option<TaskSourceConfig>>;
+    /// Lists this scope's source bindings for a source and host, including disabled bindings.
+    async fn list_task_source_configs(
+        &self,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<Vec<TaskSourceConfig>>;
+    /// Inserts the scoped external identity once. Returns true only for the winning insert.
+    async fn insert_external_ref(&self, external_ref: &ExternalRef) -> StoreResult<bool>;
+    async fn get_external_ref(
+        &self,
+        source: &str,
+        host: &str,
+        external_id: &str,
+    ) -> StoreResult<Option<ExternalRef>>;
+    async fn list_external_refs_for_task(&self, task: TaskId) -> StoreResult<Vec<ExternalRef>>;
+    async fn list_external_refs_for_tasks(&self, tasks: &[TaskId])
+    -> StoreResult<Vec<ExternalRef>>;
+    /// Inserts a durable effect once by its scoped idempotency key.
+    async fn enqueue_task_source_effect(&self, effect: &NewTaskSourceEffect) -> StoreResult<bool>;
+    /// Leases due effects, reclaiming expired leases and incrementing attempts.
+    async fn claim_task_source_effects(
+        &self,
+        claim: TaskSourceEffectClaim,
+    ) -> StoreResult<Vec<TaskSourceEffect>>;
+    /// Completes an effect only for its current attempt and unexpired lease.
+    async fn complete_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Schedules a retry only for its current attempt and unexpired lease.
+    async fn retry_task_source_effect(
+        &self,
+        id: uuid::Uuid,
+        attempt: i64,
+        available_at: OffsetDateTime,
+        last_error: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    async fn task_source_effect_health(
+        &self,
+        project: ProjectId,
+        source: &str,
+        host: &str,
+    ) -> StoreResult<TaskSourceEffectHealth>;
     /// The newest task, message or linked pull-request snapshot timestamp for each project.
     async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>>;
     /// Changes only the display name; `NotFound` if the project does not exist.
@@ -1015,6 +1072,18 @@ pub trait Store: Send + Sync {
         event: &TaskEvent,
         first_message: &Message,
         blocked_by: &[(TaskId, DependUntil)],
+    ) -> StoreResult<TaskInsert>;
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_task_with_source(
+        &self,
+        task: &Task,
+        extra_projects: &[ProjectId],
+        cover: Option<Cover>,
+        token: Option<TokenId>,
+        event: &TaskEvent,
+        first_message: &Message,
+        blocked_by: &[(TaskId, DependUntil)],
+        source_ref: &ExternalRefDraft,
     ) -> StoreResult<TaskInsert>;
     /// Puts a new parent above a running task and adds a subtask beside it, in one transaction
     /// (on Postgres: `MERGE_LOCK` shared, `TASK_LOCK`, then the task's row). Applies only if,
