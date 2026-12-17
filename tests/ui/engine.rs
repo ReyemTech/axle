@@ -957,12 +957,17 @@ async fn health_shows_queue_repos_failures_and_budget() {
         "200 (20% of 1000)",
         "162",
         "in 41m",
-        "3m ago (4 repos)",
         "2h ago",
         "on this server",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
+    // Relative times are `<time>`s with an RFC 3339 `datetime` the browser can count from.
+    assert!(
+        page.body.contains(r#"<time datetime="2026-11-27T08:57:00Z" title="2026-11-27T08:57:00Z">3m ago</time> (4 repos)"#),
+        "{}",
+        page.body
+    );
     assert!(
         text.contains("<b>pull_requests=read</b>"),
         "escaped, shown as text"

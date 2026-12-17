@@ -106,7 +106,7 @@
     {% endif %}
     {% if let Some(h) = p.signals.webhook.status %}
     {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
-    <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set {{ h.since }}.</p>
+    <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set <time datetime="{{ h.since.iso }}" title="{{ h.since.text }}">{{ h.since.ago }}</time>.</p>
     <div class="button-row">{% if let Some(d) = rotate %}{{ d }}{% endif %}{% if let Some(d) = delete %}{{ d }}{% endif %}</div>
     {% else %}
     <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook">
@@ -122,7 +122,7 @@
   {% else %}
   <ul class="signal-log">
     {% for s in p.signals.signals %}
-    <li data-outcome="{{ s.outcome }}"><span class="signal-kind">{{ s.kind }}</span> <code>{{ s.version }}</code>{% if let Some(e) = s.environment %} to <code>{{ e }}</code>{% endif %} · {{ s.source }} · {% call ui::chip(s.chip, s.outcome) %}{% endcall %} · {{ s.matched }} tasks · {{ s.age }}</li>
+    <li data-outcome="{{ s.outcome }}"><span class="signal-kind">{{ s.kind }}</span> <code>{{ s.version }}</code>{% if let Some(e) = s.environment %} to <code>{{ e }}</code>{% endif %} · {{ s.source }} · {% call ui::chip(s.chip, s.outcome) %}{% endcall %} · {{ s.matched }} tasks · <time datetime="{{ s.age.iso }}" title="{{ s.age.text }}">{{ s.age.ago }}</time></li>
     {% endfor %}
   </ul>
   {% endif %}

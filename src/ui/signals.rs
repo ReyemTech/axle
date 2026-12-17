@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use time::OffsetDateTime;
 
 use super::SessionCtx;
+use super::task_page::Stamp;
 use super::views::{UiError, UiResult, ago};
 use crate::domain::{
     DeliverySignal, DeliveryStage, DeploySource, Project, ProjectDelivery, ProjectId,
@@ -107,7 +108,7 @@ pub struct HookStatusView {
     /// `None` without a public address: the panel says to set `AXL_PUBLIC_URL`.
     pub url: Option<String>,
     pub fingerprint: String,
-    pub since: String,
+    pub since: Stamp,
 }
 
 /// One row of the project's signal log.
@@ -120,7 +121,7 @@ pub struct SignalRow {
     /// `signal-<outcome>`, the chip's kind.
     pub chip: String,
     pub matched: u32,
-    pub age: String,
+    pub age: Stamp,
 }
 
 /// What the Projects page adds to a project's Delivery panel.
@@ -152,7 +153,7 @@ impl SignalPanel {
             .map(|h: HookStatus| HookStatusView {
                 url: h.url,
                 fingerprint: h.fingerprint,
-                since: ago(now, h.rotated_at.unwrap_or(h.created_at)),
+                since: Stamp::new(now, h.rotated_at.unwrap_or(h.created_at)),
             });
         let signals = state
             .store
@@ -189,7 +190,7 @@ fn signal_row(s: &DeliverySignal, now: OffsetDateTime) -> SignalRow {
         outcome: s.outcome.as_str(),
         chip: format!("signal-{}", s.outcome.as_str()),
         matched: s.matched,
-        age: ago(now, s.received_at),
+        age: Stamp::new(now, s.received_at),
     }
 }
 

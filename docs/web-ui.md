@@ -184,6 +184,11 @@ A tab that reconnects gets the latest counts at once. While a tab is open, pages
 strip reuse that same computation until something changes, so moving between pages does not
 recount Needs you. A change Axle is not told about as an event (rare) shows within 30 seconds.
 
+Relative times ("5m ago") keep counting while the page is open: every 30 seconds they are
+rewritten in your browser's language ("5 minutes ago", "vor 5 Minuten"), and hovering one shows
+the date and time in your own time zone. Without JavaScript they show the server's short form
+as of the page load, with the UTC time on hover.
+
 ## Board
 
 <picture>
