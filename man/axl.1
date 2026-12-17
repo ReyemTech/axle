@@ -106,7 +106,7 @@ Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Grok Build, Kiro CLI, Devin
 Wait for this session's next wake and print it: the receiver an agent (or an asyncRewake hook) runs in harnesses Axle cannot wake from outside
 .TP
 \fBaxl\-guard\fR(1)
-The git pre\-commit guard `axl install \-\-git\-guard` installs: warns when staged files are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+The git pre\-commit and pre\-push guards `axl install \-\-git\-guard` installs: warn when staged files are reserved by other live work in the project, or when another agent's follow\-up is fixing this branch's PR. Always exits 0 (never blocks a commit or push)
 .TP
 \fBaxl statusline\fR
 What Claude Code's statusline runs after `axl install \-\-statusline`: prints your own statusline unchanged and passes the rate\-limit windows and the context in use to Axle. `axl statusline \-\- <command>` runs <command> as your line instead of the one the install manifest recorded

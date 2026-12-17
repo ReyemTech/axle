@@ -170,6 +170,23 @@ remembered from its note: when the owner is still within the grace then, its sub
 created by a later observation once the grace has passed, unless the PR was restacked
 meanwhile.
 
+#### One pusher at a time
+
+While another session holds a follow-up (claimed, lease live), its PR's branch is that
+session's to push. The task's thread gets one note when the follow-up is claimed:
+
+```text
+PR #41's branch `feat/axl-8a045c4c-store` is being fixed by github.com/acme/infra/build-02/codex (follow-up axl-0c9f2b11). Don't push to it until that's done.
+```
+
+The same line ends every wake and engine note about the task while the follow-up is held.
+When the follow-up is done, cancelled or released, its holder's lease runs out (noticed at the
+PR's next observation), or the owner's own session takes it, a second note says the owner can
+push again, or names who still holds the branch when another follow-up of the PR does. The [git guard](cli.md#git-pre-commit-guard)
+warns any other session that commits (an empty commit too) or pushes on that branch, also
+when the owner's own session holds the follow-up; the holder gets no warning, and an owner
+holding its own follow-up gets no notes about it.
+
 ## What happens at `task_complete`
 
 | Project stages | Task has a linked PR | Result |

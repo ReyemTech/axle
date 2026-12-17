@@ -1,7 +1,7 @@
-//! The git pre-commit guard `axl install --git-guard` writes into one repository
-//! (docs/superpowers/specs/2026-11-29-file-reservations-design.md, step 3).
+//! The git pre-commit and pre-push guards `axl install --git-guard` writes into one
+//! repository (docs/superpowers/specs/2026-11-29-file-reservations-design.md, step 3).
 //!
-//! The hook is an `# >>> axle >>>` block in `<hooks dir>/pre-commit`, where the hooks
+//! Each hook is an `# >>> axle >>>` block in `<hooks dir>/<hook>`, where the hooks
 //! directory is what `git rev-parse --git-path hooks` names (so `core.hooksPath` and linked
 //! worktrees are respected). A new hook is a two-line `#!/bin/sh` script plus the block. An
 //! existing shell hook is chained: the block goes right after its `#!` line and the rest of
@@ -54,19 +54,52 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The lines between the markers: run the guard if `axl` is still there, and never fail.
-pub fn block_body(axl: &Path) -> String {
+/// The hooks the guard installs.
+pub const HOOKS: [&str; 2] = ["pre-commit", "pre-push"];
+
+/// The lines between the markers of hook `name` (`pre-commit` or `pre-push`): run the guard
+/// if `axl` is still there, and never fail.
+pub fn block_body(axl: &Path, name: &str) -> String {
     let axl = shell_quote(&axl.display().to_string());
-    format!(
+    let what = if name == "pre-push" {
+        "# Axle git guard: warns when another agent's follow-up is fixing this branch's PR.\n\
+         # It never blocks the push."
+    } else {
         "# Axle git guard: warns when staged files are reserved by other live work in this\n\
-         # project. It never blocks the commit. `axl uninstall --git-guard` removes it.\n\
-         if command -v {axl} >/dev/null 2>&1; then {axl} guard pre-commit </dev/null || :; fi"
+         # project. It never blocks the commit."
+    };
+    if name == "pre-push" {
+        // git's ref lines go to the guard, then back on stdin for the rest of a chained hook.
+        return format!(
+            "{what} `axl uninstall --git-guard` removes it.\n\
+             if command -v {axl} >/dev/null 2>&1; then\n\
+             axl_refs=$(cat)\n\
+             printf '%s\\n' \"$axl_refs\" | {axl} guard pre-push \"$@\" || :\n\
+             exec <<AXL_REFS\n\
+             $axl_refs\n\
+             AXL_REFS\n\
+             fi"
+        );
+    }
+    format!(
+        "{what} `axl uninstall --git-guard` removes it.\n\
+         if command -v {axl} >/dev/null 2>&1; then {axl} guard {name} </dev/null || :; fi"
     )
 }
 
-/// The marker block as it sits in the hook.
-fn block(axl: &Path) -> String {
-    format!("{BLOCK_START}\n{}\n{BLOCK_END}\n", block_body(axl))
+/// The hook's name (`pre-commit` when it has none).
+fn name_of(hook: &Path) -> &str {
+    hook.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pre-commit")
+}
+
+/// The marker block as it sits in `hook`.
+fn block(axl: &Path, hook: &Path) -> String {
+    format!(
+        "{BLOCK_START}\n{}\n{BLOCK_END}\n",
+        block_body(axl, name_of(hook))
+    )
 }
 
 /// Whether the first line names a shell the block can run in: `#!/bin/sh`,
@@ -103,8 +136,8 @@ pub fn plan_install(hook: &Path, axl: &Path) -> Result<(FileEdit, bool), EditErr
         Err(e) => {
             return Err(EditError::NeedsManual {
                 file: hook.to_path_buf(),
-                reason: format!("cannot read the existing pre-commit hook ({e})"),
-                snippet: block(axl),
+                reason: format!("cannot read the existing {} hook ({e})", name_of(hook)),
+                snippet: block(axl, hook),
             });
         }
     };
@@ -113,7 +146,7 @@ pub fn plan_install(hook: &Path, axl: &Path) -> Result<(FileEdit, bool), EditErr
             FileEdit {
                 path: hook.to_path_buf(),
                 before: None,
-                after: Some(format!("{NEW_HOOK}{}", block(axl))),
+                after: Some(format!("{NEW_HOOK}{}", block(axl, hook))),
             },
             true,
         ));
@@ -121,33 +154,36 @@ pub fn plan_install(hook: &Path, axl: &Path) -> Result<(FileEdit, bool), EditErr
     let manual = |reason: &str| EditError::NeedsManual {
         file: hook.to_path_buf(),
         reason: reason.to_string(),
-        snippet: block(axl),
+        snippet: block(axl, hook),
     };
     let has_block = text.lines().any(|l| l == BLOCK_START);
     let after = if has_block {
-        upsert_block(&text, &block_body(axl)).map_err(|e| manual(&e.describe(hook)))?
+        upsert_block(&text, &block_body(axl, name_of(hook)))
+            .map_err(|e| manual(&e.describe(hook)))?
     } else {
         let executable = std::fs::metadata(hook)
             .map(|m| m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);
         if !executable {
-            return Err(manual(
-                "a pre-commit hook exists but is not executable, so git skips it; make it \
+            return Err(manual(&format!(
+                "a {} hook exists but is not executable, so git skips it; make it \
                  executable or remove it, then re-run",
-            ));
+                name_of(hook)
+            )));
         }
         if !is_shell_script(&text) {
-            return Err(manual(
-                "the existing pre-commit hook is not a shell script, so axl cannot chain to \
+            return Err(manual(&format!(
+                "the existing {} hook is not a shell script, so axl cannot chain to \
                  it; add the guard to it yourself",
-            ));
+                name_of(hook)
+            )));
         }
         let split = text.find('\n').map_or(text.len(), |i| i + 1);
         let mut out = text[..split].to_string();
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&block(axl));
+        out.push_str(&block(axl, hook));
         out.push_str(&text[split..]);
         out
     };

@@ -788,7 +788,16 @@ curl -s -H "Authorization: Bearer $AXL_TOKEN" -H 'Content-Type: application/json
       "open_pr": null
     }
   ],
-  "held": ["axl-0c9f2b11"]
+  "held": ["axl-0c9f2b11"],
+  "fixing": [
+    {
+      "branch": "feat/axl-77d1e2f0-api",
+      "repo": "acme/web-app",
+      "pr": 52,
+      "followup": "axl-9b3e5a70",
+      "agent": "github.com/acme/web-app/build-02/codex"
+    }
+  ]
 }
 ```
 
@@ -803,6 +812,10 @@ its open PR's number whichever files it changes; the guard builds its stacking a
 them. `held` lists the short ids of the live tasks (planning or claimed, lease not expired)
 the request's session holds in this project, oldest first; it is empty without a session of
 this token. The guard warns with them when the commit goes to `main` or `master`.
+`fixing` lists the branches whose PR a [follow-up](delivery.md#one-pusher-at-a-time) is
+fixing, held (claimed, lease live) by a session other than the request's: its PR number, the
+follow-up's short id and its holder, and the PR's `repo` (`owner/name`). The guard warns when
+it commits or pushes on one of them (the pre-push guard sends no `paths`).
 `title` and `paths` are peer-written and not framed; clients frame the title with
 `created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
 host outside the identity charset is 400.

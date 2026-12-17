@@ -115,7 +115,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 | `--yes` | Ask nothing. With no configured server and no `--server`, use local mode, and take the suggested machine name. |
 | `--codex-remote-control` | Turn on remote control for Codex's app-server daemon (`codex app-server daemon enable-remote-control`) without asking, so Axle can [wake idle Codex sessions](harnesses/codex.md#waking-an-idle-session). Without it, an interactive terminal is asked; `--yes` alone never turns it on. `axl uninstall` turns it off again. |
 | `--codex-launcher` | Add a `cx` function to the active shell profile (`.zshrc`, `.bashrc`, `config.fish`, or `.profile`) that runs `axl codex`. Existing files get a timestamped backup; the change is recorded in the install manifest and removed by `axl uninstall`. |
-| `--git-guard` | Only install the [git pre-commit guard](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
+| `--git-guard` | Only install the [git pre-commit and pre-push guards](#git-pre-commit-guard) in the current repository; no server or harness step runs. Works with `--dry-run`. |
 | `--statusline` | Only set up the [Claude Code statusline reader](#claude-code-statusline-reader) (opt-in); no server or harness step runs. Works with `--dry-run`. |
 | `--refresh` | Only re-apply this `axl`'s config to the harnesses `axl install` already set up (see [refreshing an install](#refreshing-an-install)). Works with `--dry-run`. |
 
@@ -217,6 +217,18 @@ terminal) is checked against every live task. The project is the repository's, r
 the bridge does (`AXL_PROJECT`, `.axl`, git `origin`, else the local project), whichever
 folder the harness started in.
 
+It also adds a pre-push hook. A commit on a branch, or a push that updates a branch (whatever
+the refspec), whose PR another session's [follow-up](delivery.md#one-pusher-at-a-time) is
+fixing gets one line; the follow-up's holder gets none, and so does a push to a remote that is
+plainly another repository. The hook hands git's ref lines on to the rest of a chained hook:
+
+```text
+axl guard: PR #41's branch is being fixed by github.com/acme/infra/build-02/codex under follow-up axl-0c9f2b11; pushing now can race their push (warning only; push continues)
+```
+
+A guard installed before the pre-push hook existed gets it when you run
+`axl install --git-guard` again.
+
 A commit to `main` or `master` under a session that holds a task in the project (planning
 or claimed, lease live) also gets one line per held task, since claimed work belongs in its
 own worktree and branch. Another branch, a detached HEAD, or holding nothing adds nothing:
@@ -229,12 +241,14 @@ The hook lives where `git rev-parse --git-path hooks` says, so `core.hooksPath` 
 worktrees (which share one hooks directory) are respected. A new hook is a small `#!/bin/sh`
 script. An existing shell hook is chained: the guard's `# >>> axle >>>` block goes right after
 its `#!` line, and the rest of the script runs as before. The hook is backed up first as
-`pre-commit.axl-backup-<UTC timestamp>`. A hook in another language, or one that is not
-executable, is left alone, and install prints the line to add yourself. Each hook is recorded
+`<hook>.axl-backup-<UTC timestamp>`. A hook in another language, or one that is not
+executable, is left alone (and neither hook is installed), and install prints the line to add
+yourself. Each hook is recorded
 in `~/.axl/install-manifest.json`. `axl uninstall --git-guard`, or a full `axl uninstall`,
 takes the block out again, and deletes the hook if the guard created it.
 
-The hook runs `axl guard pre-commit`, which you can also run by hand. It always exits 0.
+The hooks run `axl guard pre-commit` and `axl guard pre-push`, which you can also run by
+hand. They always exit 0.
 
 ### Claude Code statusline reader
 
@@ -338,7 +352,7 @@ to those files are left alone. Without `--harness` it also removes every
 | `--service` | Also stop and remove the local background service. The database is kept. |
 | `--purge` | With `--service`: also delete the local database. |
 | `--revoke` | Revoke this machine's token on the server and forget it. |
-| `--git-guard` | Only remove the git pre-commit guards, in every repository they were installed in. |
+| `--git-guard` | Only remove the git pre-commit and pre-push guards, in every repository they were installed in. |
 | `--statusline` | Only put back the Claude Code statusline `axl install --statusline` wrapped. |
 
 ## `axl status`

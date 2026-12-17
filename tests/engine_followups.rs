@@ -701,3 +701,265 @@ store_matrix!(
         assert_eq!(f.followups().await[0].status, TaskStatus::Open);
     }
 );
+
+/// The parent's pusher notes (held, free), oldest first.
+async fn pusher_notes(f: &Fx) -> Vec<(String, String)> {
+    use axle::service::delivery::followup::{FREE_SUBJECT, HELD_SUBJECT};
+    f.store
+        .task_thread(f.task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| {
+            let s = m.subject?;
+            (s == HELD_SUBJECT || s == FREE_SUBJECT).then_some((s, m.body))
+        })
+        .collect()
+}
+
+store_matrix!(one_pusher_the_owner_is_told, |store| async move {
+    use axle::service::delivery::followup::{FREE_SUBJECT, HELD_SUBJECT, owner_lines};
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    let sub = f.followups().await.remove(0);
+    let fixer = IdentityService::resolve(
+        &*f.store,
+        &*f.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&*f.store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let parent = || async { f.store.get_task(f.task).await.unwrap().unwrap() };
+    let held = format!(
+        "PR #9's branch `feat/x` is being fixed by github.com/acme/web/mac/codex (follow-up {}). \
+         Don't push to it until that's done.",
+        axle::domain::short_id(sub.id)
+    );
+
+    // Claimed by another agent: one thread note, and the line in every note about the task.
+    let got = f.tasks.claim(&fixer, sub.id).await.unwrap();
+    assert!(
+        matches!(got, axle::service::tasks::ClaimOutcome::Claimed(_)),
+        "{got:?}"
+    );
+    assert_eq!(
+        owner_lines(&*f.store, &parent().await, f.clock.now()).await,
+        format!("\n{held}")
+    );
+    assert_eq!(
+        pusher_notes(&f).await,
+        [(HELD_SUBJECT.to_string(), held.clone())]
+    );
+    assert_eq!(
+        owner_lines(&*f.store, &parent().await, f.clock.now()).await,
+        format!("\n{held}")
+    );
+    f.tasks.renew(&fixer, sub.id).await.unwrap();
+    assert_eq!(pusher_notes(&f).await.len(), 1, "told once");
+    let pr = f.store.task_prs(&[f.task]).await.unwrap().remove(0);
+    f.delivery
+        .engine_ci_note(&parent().await, &pr, &["test".into()], None)
+        .await
+        .unwrap();
+    let thread = f.store.task_thread(f.task).await.unwrap();
+    let ci = thread
+        .iter()
+        .rfind(|m| m.subject.as_deref() != Some(HELD_SUBJECT))
+        .unwrap();
+    assert!(ci.body.ends_with(&held), "{}", ci.body);
+
+    // Released: the owner may push again, and later notes no longer name the fixer.
+    f.tasks.release(&fixer, sub.id, None).await.unwrap();
+    let notes = pusher_notes(&f).await;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].0, FREE_SUBJECT);
+    assert!(notes[1].1.contains("you can push again"), "{}", notes[1].1);
+    assert_eq!(
+        owner_lines(&*f.store, &parent().await, f.clock.now()).await,
+        ""
+    );
+
+    // The owner's own session taking it is no second pusher: nothing is posted.
+    f.tasks.claim(&f.owner, sub.id).await.unwrap();
+    f.tasks.release(&f.owner, sub.id, None).await.unwrap();
+    assert_eq!(pusher_notes(&f).await.len(), 2);
+
+    // Claimed again and completed: told on the claim and again when it is done.
+    f.tasks.claim(&fixer, sub.id).await.unwrap();
+    f.tasks
+        .complete(
+            &fixer,
+            sub.id,
+            axle::service::tasks::Completion {
+                summary: "fixed".into(),
+                changed_files: vec![],
+                tests: vec![],
+                links: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let notes = pusher_notes(&f).await;
+    let subjects: Vec<&str> = notes.iter().map(|n| n.0.as_str()).collect();
+    assert_eq!(
+        subjects,
+        [HELD_SUBJECT, FREE_SUBJECT, HELD_SUBJECT, FREE_SUBJECT]
+    );
+    assert!(
+        notes[3].1.contains("is done: you can push again"),
+        "{}",
+        notes[3].1
+    );
+});
+
+store_matrix!(a_second_holder_keeps_the_branch_held, |store| async move {
+    use axle::service::delivery::followup::FREE_SUBJECT;
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    let mut s = failing(HEAD);
+    s.threads.items = vec![thread(1)];
+    f.project(&s).await;
+    let subs = f.followups().await;
+    assert_eq!(subs.len(), 2);
+    let mut fixers = Vec::new();
+    for harness in ["codex", "opencode"] {
+        fixers.push(
+            IdentityService::resolve(
+                &*f.store,
+                &*f.clock,
+                IdentityInput {
+                    project_key: Some("github.com/acme/web".into()),
+                    host: "mac".into(),
+                    harness: harness.into(),
+                    session: SessionId::new(),
+                    token: common::token(&*f.store).await,
+                    folder: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    f.tasks.claim(&fixers[0], subs[0].id).await.unwrap();
+    f.tasks.claim(&fixers[1], subs[1].id).await.unwrap();
+    f.tasks.release(&fixers[0], subs[0].id, None).await.unwrap();
+    let notes = pusher_notes(&f).await;
+    let free = &notes.last().unwrap();
+    assert_eq!(free.0, FREE_SUBJECT);
+    assert!(!free.1.contains("you can push again"), "{}", free.1);
+    assert!(
+        free.1
+            .contains("is being fixed by github.com/acme/web/mac/opencode"),
+        "{}",
+        free.1
+    );
+    // The last holder done: now the owner may push again.
+    f.tasks.release(&fixers[1], subs[1].id, None).await.unwrap();
+    let notes = pusher_notes(&f).await;
+    let free = notes.last().unwrap();
+    assert_eq!(free.0, FREE_SUBJECT);
+    let id = axle::domain::short_id(subs[1].id);
+    assert!(
+        free.1.starts_with(&format!("Follow-up {id} ")),
+        "{}",
+        free.1
+    );
+    assert!(free.1.contains("you can push again"), "{}", free.1);
+});
+
+store_matrix!(an_expired_holder_frees_the_branch, |store| async move {
+    use axle::service::delivery::followup::{FREE_SUBJECT, HELD_SUBJECT};
+    let f = fx(store).await;
+    f.project(&snap(HEAD)).await;
+    f.push(HEAD, false).await;
+    f.turn(TurnState::Busy).await;
+    f.advance(Duration::minutes(10)).await;
+    f.project(&failing(HEAD)).await;
+    let sub = f.followups().await.remove(0);
+    let fixer = IdentityService::resolve(
+        &*f.store,
+        &*f.clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&*f.store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    f.tasks.claim(&fixer, sub.id).await.unwrap();
+    assert_eq!(pusher_notes(&f).await.last().unwrap().0, HELD_SUBJECT);
+    // The holder vanishes; its lease runs out with no transition. The next observation of
+    // the PR tells the owner.
+    f.advance(Duration::hours(2)).await;
+    f.project(&failing(HEAD)).await;
+    let notes = pusher_notes(&f).await;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes[1].0, FREE_SUBJECT);
+    assert!(notes[1].1.contains("you can push again"), "{}", notes[1].1);
+});
+
+store_matrix!(
+    a_holder_renewing_during_the_check_keeps_the_branch,
+    |store| async move {
+        use axle::service::delivery::followup::HELD_SUBJECT;
+        let paused = common::pausing_store::PausingStore::new(store);
+        let f = fx(paused.clone()).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let sub = f.followups().await.remove(0);
+        let fixer = IdentityService::resolve(
+            &*f.store,
+            &*f.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "mac".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(&*f.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        f.tasks.claim(&fixer, sub.id).await.unwrap();
+        f.advance(Duration::hours(2)).await;
+        // The observation reads the lapsed follow-up; the holder renews before its note goes
+        // out (the thread read is the note's last read).
+        let mut hold = paused.pause_at("task_thread");
+        let renew = async {
+            hold.reached().await;
+            f.store
+                .touch_heartbeat(fixer.session.id, f.clock.now())
+                .await
+                .unwrap();
+            f.tasks.renew(&fixer, sub.id).await.unwrap();
+            hold.resume();
+        };
+        let lapsed = failing(HEAD);
+        tokio::join!(f.project(&lapsed), renew);
+        let notes = pusher_notes(&f).await;
+        let subjects: Vec<&str> = notes.iter().map(|n| n.0.as_str()).collect();
+        assert_eq!(subjects, [HELD_SUBJECT], "{notes:?}");
+    }
+);

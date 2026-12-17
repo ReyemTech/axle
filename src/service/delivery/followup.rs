@@ -23,10 +23,14 @@ use crate::delivery::engine::model::{
     CheckRollup, CrState, FieldSet, MergeState, PrSnapshot, SnapField,
 };
 use crate::delivery::engine::restack::shell_word;
-use crate::domain::{PrState, Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id};
+use crate::domain::{
+    Actor, PrState, Session, Task, TaskId, TaskPr, TaskStatus, TurnState, short_id,
+};
 use crate::mcp::defuse;
 use crate::service::tasks::{Caller, DoneScope, NewTask, TaskService};
-use crate::store::{EngineMark, EngineMarkWrite, PrKey, cap_chars, handoff_ready};
+use crate::store::{
+    EngineMark, EngineMarkWrite, PrKey, Store, StoreResult, cap_chars, handoff_ready,
+};
 
 /// The engine mark rule prefix of a follow-up (`pr_followup:<kind>`).
 pub const MARK_PREFIX: &str = "pr_followup:";
@@ -47,6 +51,13 @@ const ROUND: &str = "round:";
 const CREATE: &str = ":create";
 /// How old a creation claim with no subtask recorded is before another caller tries again.
 const CREATE_STALE: Duration = Duration::minutes(5);
+
+/// How a round's tag line starts ([`round_tag`]).
+const ROUND_TAG: &str = "Axle follow-up round: ";
+/// The parent-thread note naming who holds a PR's branch (one pusher per PR).
+pub const HELD_SUBJECT: &str = "PR branch held by a follow-up";
+/// The parent-thread note saying the owner may push again.
+pub const FREE_SUBJECT: &str = "PR branch free again";
 
 /// What a follow-up fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,7 +339,7 @@ fn body(
 /// but never recorded on it (`DeliveryService::unrecorded_subtask`).
 fn round_tag(key: &PrKey, mark: &EngineMark) -> String {
     format!(
-        "Axle follow-up round: {}/{}#{} {} {}",
+        "{ROUND_TAG}{}/{}#{} {} {}",
         key.host, key.repo_path, key.number, mark.rule, mark.head_sha
     )
 }
@@ -393,6 +404,17 @@ impl DeliveryService {
     ) -> Result<(), DeliveryError> {
         let key = snap.key();
         let marks = self.store.engine_marks(&key).await?;
+        // One pusher per PR: a holder whose lease ran out (no transition announces that) is
+        // no longer the pusher; the owner's notes catch up here.
+        for r in open_rounds(&marks) {
+            if let Some(id) = r.task
+                && let Some(t) = self.store.get_task(id).await?
+                && t.status == TaskStatus::Claimed
+                && t.lease_expires_at.is_some_and(|e| e <= self.clock.now())
+            {
+                Box::pin(self.notifier().pusher_note(&t)).await;
+            }
+        }
         let mut open = Vec::new();
         let mut pending = Vec::new();
         // Fields a webhook patch left stale are read in full later: a round they decide is
@@ -813,6 +835,157 @@ impl DeliveryService {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// The PR a follow-up subtask fixes, from its round tag ([`round_tag`]): `(owner/name,
+/// number)`. `None` for any other task: only Axle (the human actor) writes the tag, on a
+/// subtask.
+pub fn followup_pr(t: &Task) -> Option<(String, i64)> {
+    if !matches!(t.created_by, Actor::Human) || t.parent_id.is_none() {
+        return None;
+    }
+    let tag = t.body.rsplit('\n').next()?.strip_prefix(ROUND_TAG)?;
+    let (place, _) = tag.split_once(' ')?;
+    let (path, number) = place.rsplit_once('#')?;
+    let (_host, repo) = path.split_once('/')?;
+    Some((repo.to_string(), number.parse().ok()?))
+}
+
+/// The task holding the PR follow-up `t` fixes, and that PR: `t`'s parent, or a task beside
+/// `t` when a parent was put above the PR's task (`tasks::Placement::NewParent`). `None` for
+/// any other task, or when no such task holds the PR.
+pub async fn pr_task(store: &dyn Store, t: &Task) -> StoreResult<Option<(Task, TaskPr)>> {
+    let (Some((repo, number)), Some(parent)) = (followup_pr(t), t.parent_id) else {
+        return Ok(None);
+    };
+    let mut ids = vec![parent];
+    ids.extend(
+        store
+            .children_of(&[parent])
+            .await?
+            .into_iter()
+            .filter(|c| c.id != t.id)
+            .map(|c| c.id),
+    );
+    let pr = store
+        .task_prs(&ids)
+        .await?
+        .into_iter()
+        .find(|p| p.number == Some(number) && p.repo.eq_ignore_ascii_case(&repo));
+    let Some(pr) = pr else {
+        return Ok(None);
+    };
+    Ok(store.get_task(pr.task_id).await?.map(|task| (task, pr)))
+}
+
+/// A held follow-up subtask: until it is done or released, the branch of the PR it fixes is its
+/// holder's to push (one pusher per PR).
+#[derive(Debug, Clone)]
+pub struct Pusher {
+    pub followup: Task,
+    /// The task holding the PR ([`pr_task`]).
+    pub task: Task,
+    pub number: i64,
+    /// The PR's `owner/name`.
+    pub repo: String,
+    pub branch: String,
+    /// The holder's label (`<project>/<host>/<harness>`).
+    pub agent: String,
+}
+
+impl Pusher {
+    /// Whether the PR task's own session holds the follow-up: no one else to tell it about.
+    pub fn owner_held(&self) -> bool {
+        self.task.owner_session_id == self.followup.owner_session_id
+    }
+
+    /// What the PR task's owner is told, in the claim note and in each wake or note about it.
+    pub fn owner_line(&self) -> String {
+        format!(
+            "PR #{}'s branch `{}` is being fixed by {} (follow-up {}). Don't push to it until \
+             that's done.",
+            self.number,
+            self.branch,
+            self.agent,
+            short_id(self.followup.id)
+        )
+    }
+}
+
+/// The follow-ups among `tasks` that are [`Pusher`]s at `now`: claimed with a live lease, with
+/// the PR's branch known.
+pub async fn pushers(
+    store: &dyn Store,
+    tasks: Vec<Task>,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<Pusher>> {
+    let mut out = Vec::new();
+    let mut labels = crate::mcp::Labels::new(store);
+    for t in tasks {
+        let (Some(_), Some(agent)) = (t.owner_session_id, t.owner_agent_id) else {
+            continue;
+        };
+        if t.status != TaskStatus::Claimed || !t.lease_expires_at.is_some_and(|e| e > now) {
+            continue;
+        }
+        let Some((task, pr)) = pr_task(store, &t).await? else {
+            continue;
+        };
+        let (Some(number), Some(branch)) = (pr.number, pr.head_ref) else {
+            continue;
+        };
+        let agent = labels
+            .agent(agent)
+            .await
+            .unwrap_or_else(|_| agent.to_string());
+        out.push(Pusher {
+            followup: t,
+            task,
+            number,
+            repo: pr.repo,
+            branch: branch.replace(['`', '\n', '\r'], ""),
+            agent,
+        });
+    }
+    Ok(out)
+}
+
+/// The [`Pusher`]s on `task`'s PRs held by a session other than `task`'s owner: among its
+/// subtasks, and beside it under a parent put above it.
+pub async fn pushers_of(
+    store: &dyn Store,
+    task: &Task,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<Pusher>> {
+    let ids: Vec<TaskId> = [Some(task.id), task.parent_id]
+        .into_iter()
+        .flatten()
+        .collect();
+    let near = store.children_of(&ids).await?;
+    let near = near
+        .into_iter()
+        .filter(|t| followup_pr(t).is_some())
+        .collect();
+    Ok(pushers(store, near, now)
+        .await?
+        .into_iter()
+        .filter(|p| p.task.id == task.id && !p.owner_held())
+        .collect())
+}
+
+/// The owner lines of `parent`'s [`Pusher`]s ([`pushers_of`]), each after a newline: what a
+/// wake or note about `parent` ends with. Empty when there is none or the read fails (a hint
+/// only).
+pub async fn owner_lines(store: &dyn Store, parent: &Task, now: OffsetDateTime) -> String {
+    // Boxed: inline, its reads grow every wake and note future by enough to overflow the
+    // leader loop's stack in a debug build (#494).
+    match Box::pin(pushers_of(store, parent, now)).await {
+        Ok(p) => p.iter().map(|p| format!("\n{}", p.owner_line())).collect(),
+        Err(e) => {
+            eprintln!("axl: cannot read the follow-ups of task {}: {e}", parent.id);
+            String::new()
+        }
     }
 }
 

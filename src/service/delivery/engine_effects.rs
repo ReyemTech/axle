@@ -175,6 +175,13 @@ impl DeliveryService {
                 "\"{subject}\" was posted by an earlier attempt"
             )));
         }
+        // One pusher per PR: the owner reads who holds its branch with every note about it.
+        let held = super::followup::owner_lines(&*self.store, task, self.clock.now()).await;
+        let body = if held.is_empty() {
+            body
+        } else {
+            format!("{body}\n{held}")
+        };
         let note = self.system_note(task, subject.clone(), body, high);
         let note = self.store.insert_message(&note, None).await?;
         self.notifier().message_created(&note).await;

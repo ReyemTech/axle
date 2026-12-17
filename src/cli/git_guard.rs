@@ -1,6 +1,6 @@
-//! `axl install --git-guard` and its undo: the git pre-commit guard for the repository the
-//! command runs in (see `install::git_guard`). Writes go through `install::apply`, so an
-//! existing hook is backed up (`pre-commit.axl-backup-<stamp>`) before it changes, and every
+//! `axl install --git-guard` and its undo: the git pre-commit and pre-push guards for the
+//! repository the command runs in (see `install::git_guard`). Writes go through
+//! `install::apply`, so an existing hook is backed up (`pre-commit.axl-backup-<stamp>`) before it changes, and every
 //! hook is recorded in the install manifest for `axl uninstall`.
 
 use std::io::Write;
@@ -30,43 +30,59 @@ pub fn install_git_guard(
     // Never save over a manifest that could not be read: it is the only record.
     let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
     let hooks = git_guard::hooks_dir(cwd).map_err(usage)?;
-    let hook = hooks.join("pre-commit");
-    let (edit, created) = git_guard::plan_install(&hook, axl).map_err(|e| match e {
-        EditError::NeedsManual { .. } => usage(e.to_string()),
-        EditError::Io(e) => ClientError::Io(e),
-    })?;
-    let changed = edit.before != edit.after;
-    let chained = edit.before.is_some() && !created;
-    let plan = Plan {
-        edits: vec![edit],
-        links: Vec::new(),
-        notes: Vec::new(),
-    };
+    // Both hooks are planned before anything is written: one that cannot take its block
+    // leaves the other untouched too.
+    let mut planned = Vec::new();
+    for name in git_guard::HOOKS {
+        let hook = hooks.join(name);
+        let (edit, created) = git_guard::plan_install(&hook, axl).map_err(|e| match e {
+            EditError::NeedsManual { .. } => usage(e.to_string()),
+            EditError::Io(e) => ClientError::Io(e),
+        })?;
+        planned.push((hook, edit, created));
+    }
     if dry_run {
+        let plan = Plan {
+            edits: planned.iter().map(|(_, e, _)| e.clone()).collect(),
+            links: Vec::new(),
+            notes: Vec::new(),
+        };
         let _ = write!(out, "{}", render_diff(&plan));
         let _ = writeln!(out, "dry run: nothing written");
         return Ok(());
     }
-    apply(&plan, now)?;
-    if created {
-        // A new file is written 0644; git only runs an executable hook.
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    for (hook, edit, created) in planned {
+        let changed = edit.before != edit.after;
+        let chained = edit.before.is_some() && !created;
+        apply(
+            &Plan {
+                edits: vec![edit],
+                links: Vec::new(),
+                notes: Vec::new(),
+            },
+            now,
+        )?;
+        if created {
+            // A new file is written 0644; git only runs an executable hook.
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        }
+        // A guard already recorded keeps its first record (whether the guard created the file).
+        manifest.record_git_guard(GitGuardEntry {
+            hook: hook.clone(),
+            created,
+        });
+        manifest.save(&dir)?;
+        let what = match (changed, chained) {
+            (false, _) => "already installed",
+            (true, true) => "installed, chained before the existing hook",
+            (true, false) => "installed",
+        };
+        let _ = writeln!(out, "Git guard: {what} ({})", hook.display());
     }
-    // A guard already recorded keeps its first record (whether the guard created the file).
-    manifest.record_git_guard(GitGuardEntry {
-        hook: hook.clone(),
-        created,
-    });
-    manifest.save(&dir)?;
-    let what = match (changed, chained) {
-        (false, _) => "already installed",
-        (true, true) => "installed, chained before the existing hook",
-        (true, false) => "installed",
-    };
-    let _ = writeln!(out, "Git guard: {what} ({})", hook.display());
     let _ = writeln!(
         out,
-        "It warns when staged files are reserved by other live work and never blocks a commit."
+        "It warns when staged files are reserved by other live work, or when another agent's \
+         follow-up is fixing the branch's PR, and never blocks a commit or push."
     );
     Ok(())
 }
