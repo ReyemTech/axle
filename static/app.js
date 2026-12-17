@@ -757,6 +757,28 @@
     });
   });
 
+  // Without CSS anchor positioning a tip is placed from here, fixed to the viewport under
+  // its element (above it near the bottom), so a scrolling board column never clips it.
+  if (!(window.CSS && CSS.supports("position-anchor: --tip") && CSS.supports("anchor-scope: --tip"))) {
+    ["mouseover", "focusin"].forEach(function (name) {
+      document.addEventListener(name, function (e) {
+        var t = e.target instanceof Element ? e.target.closest(".has-tip") : null;
+        var tip = t && t.querySelector(":scope > .tip");
+        if (!tip) return;
+        var r = t.getBoundingClientRect();
+        tip.style.position = "fixed";
+        tip.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 328)) + "px";
+        tip.style.top = (r.bottom + 4) + "px";
+        requestAnimationFrame(function () {
+          var h = tip.getBoundingClientRect().height;
+          if (r.bottom + 4 + h > window.innerHeight && r.top - 4 - h >= 0) {
+            tip.style.top = (r.top - 4 - h) + "px";
+          }
+        });
+      });
+    });
+  }
+
   // The board's Key closes on a click outside it or on Escape.
   function closeKeys(except) {
     document.querySelectorAll("details.key[open]").forEach(function (d) {
