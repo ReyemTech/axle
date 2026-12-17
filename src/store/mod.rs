@@ -2337,6 +2337,11 @@ pub trait Store: Send + Sync {
         rule: &str,
         keys: &[PrKey],
     ) -> StoreResult<Vec<EngineMark>>;
+    /// The PRs that still hold an open follow-up round (a `pr_followup:<kind>` mark at head
+    /// `round:<n>`, not a `:create` claim, without `closed: true`) although their task's PR
+    /// row is merged or closed, with that task: what the leader's follow-up sweep settles
+    /// (`DeliveryService::sweep_ended_followups`). One row per PR.
+    async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, PrKey)>>;
     /// Claims `c.send_key` in one guarded write (see `SendClaim`): a new key, a failed one
     /// whose retry is due (under `max_attempts`), or a `sending` one whose lease ran out is
     /// taken (`attempts` + 1, a fresh lease); anything else reports why not.

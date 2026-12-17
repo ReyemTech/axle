@@ -544,6 +544,45 @@ impl DeliveryService {
         Ok(())
     }
 
+    /// The leader's sweep of follow-up rounds left open on a merged or closed PR
+    /// (`Store::ended_followup_prs`): a terminal PR is never projected again, so a round
+    /// whose creator died between creating its subtask and recording it would stay open.
+    /// Each such PR is settled as its terminal projection would ([`Self::settle_followups`]),
+    /// from its PR row's state (its stored snapshot may be pruned already): an unrecorded
+    /// subtask is adopted by its round tag, then done (merged) or cancelled (closed). A round
+    /// whose creation claim is still fresh waits for a later sweep. How many PRs it went over.
+    pub async fn sweep_ended_followups(&self, tasks: &TaskService) -> Result<usize, DeliveryError> {
+        let mut swept = 0;
+        for (task_id, key) in self.store.ended_followup_prs().await? {
+            let Some(task) = self.store.get_task(task_id).await? else {
+                continue;
+            };
+            let repo = crate::delivery::engine::project::row_repo(&key.repo_path);
+            let state = self
+                .store
+                .task_prs(&[task_id])
+                .await?
+                .into_iter()
+                .find(|p| p.number == Some(key.number) && p.repo == repo)
+                .map(|p| p.state);
+            let state = match state {
+                Some(PrState::Merged) => "merged",
+                Some(PrState::Closed) => "closed",
+                _ => continue,
+            };
+            let snap = match ended_snapshot(&key, state, self.clock.now()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("axl: follow-up sweep of {repo}#{}: {e}", key.number);
+                    continue;
+                }
+            };
+            Box::pin(self.settle_followups(tasks, &task, None, &snap, None)).await?;
+            swept += 1;
+        }
+        Ok(swept)
+    }
+
     /// The restack note on `task`'s PR `pr` (`key`), with `guidance`: a "Restack PR #N"
     /// round, unless one is open. Its subtask is created now when the owner may hand it off,
     /// else by a later observation once the owner has been away for the grace
@@ -836,6 +875,33 @@ impl DeliveryService {
             .await?;
         Ok(())
     }
+}
+
+/// A stand-in snapshot of the ended PR `key` (`state`: `merged` or `closed`): all that
+/// settling a terminal PR's rounds reads is its key, number and state.
+fn ended_snapshot(
+    key: &PrKey,
+    state: &str,
+    now: OffsetDateTime,
+) -> Result<PrSnapshot, serde_json::Error> {
+    serde_json::from_value(json!({
+        "repo": {"forge": key.forge, "host": key.host, "path": key.repo_path},
+        "change": {
+            "number": key.number, "state": state, "draft": false, "title": "",
+            "author": {"login": "", "bot": false},
+            "source_branch": "", "target_branch": "", "default_branch": "",
+            "head_sha": "", "base_sha": "", "mergeable": null,
+            "merge_state": "unknown", "commits": [], "commits_complete": false, "files": [],
+            "files_complete": false, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "none", "items": [], "complete": false},
+        "reviews": {"items": []},
+        "threads": {"items": [], "complete": false},
+        "conversation": {"comments": [], "complete": false},
+        "taken_at": now.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+        "observed_with": "follow-up sweep"
+    }))
 }
 
 /// The PR a follow-up subtask fixes, from its round tag ([`round_tag`]): `(owner/name,

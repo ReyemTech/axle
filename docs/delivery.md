@@ -164,7 +164,8 @@ opens a new round). The engine completes it once the PR is clean again for its k
 feedback, CI passing, no conflict, or for a restack a new head that contains the rewritten
 parent's tip (by its commits, or GitHub's comparison for a child that still targets its
 parent's branch) and does not conflict. It marks every open one done when the PR merges, and
-cancels them when it closes unmerged. A subtask someone closes by hand stays closed, and no
+cancels them when it closes unmerged; a round still open on a merged or closed PR (its
+subtask was being created as the PR ended) is settled the same way at the next reconcile. A subtask someone closes by hand stays closed, and no
 new one opens until the PR is clean for that kind and the problem comes back. A restack is
 remembered from its note: when the owner is still within the grace then, its subtask is
 created by a later observation once the grace has passed, unless the PR was restacked
