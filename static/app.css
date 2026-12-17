@@ -203,6 +203,34 @@ kbd {
   clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
 }
 
+/* Tips (ui::tipped): words that explain the element beside them, read as its description
+   (aria-describedby) and shown under it on hover, focus or a tap. Esc hides it (app.js). It
+   is a child of .has-tip, so moving the pointer onto the tip keeps it open. */
+.has-tip { position: relative; }
+.has-tip > .tip {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+}
+.has-tip:not([data-tip-off]):is(:hover, :focus-within) > .tip {
+  top: calc(100% + 4px); left: 0; z-index: 9;
+  width: max-content; max-width: min(320px, calc(100vw - 32px)); height: auto;
+  overflow: visible; clip: auto; clip-path: none;
+  padding: 4px 8px;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--rule-strong); border-radius: 3px;
+  font: 400 12.5px/1.4 var(--font); text-align: left; text-transform: none; letter-spacing: normal;
+  white-space: normal; overflow-wrap: anywhere;
+}
+/* Where anchor positioning works the tip is fixed to its element, so a scrolling board
+   column or a card never clips it, and it flips to stay on screen. */
+@supports (position-anchor: --tip) and (anchor-scope: --tip) {
+  .has-tip { anchor-name: --tip; anchor-scope: --tip; }
+  .has-tip:not([data-tip-off]):is(:hover, :focus-within) > .tip {
+    position: fixed; position-anchor: --tip; top: anchor(bottom); left: anchor(left); margin-top: 4px;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
 /* ---------------------------------------------------------------- signal aspects
    One glyph per state, readable without colour: ring = open, half = claimed,
    square = blocked, ring with centre = review, filled = done or live. */

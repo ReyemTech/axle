@@ -788,6 +788,25 @@ impl CardView {
         }
     }
 
+    /// The queued or requested badge's tip: what the badge waits for.
+    pub fn badge_tip(&self) -> &'static str {
+        match self.badge {
+            Some("queued") => "Approved; waiting for a free session to take it",
+            Some(_) => "A request from another agent; waiting for you to approve it",
+            None => "",
+        }
+    }
+
+    /// A compact card's state tip: the blocked tip, unless the "blocked on you" chip beside it
+    /// carries it already; blank otherwise.
+    pub fn state_tip(&self) -> String {
+        if self.status == "blocked" && !self.blocked_on_you {
+            self.blocked_tip()
+        } else {
+            String::new()
+        }
+    }
+
     /// The "Blocked by" chip's words: the oldest blocker's short id, and "+N" for the rest.
     pub fn blocked_by_text(&self) -> String {
         match self.blocked_by.split_first() {

@@ -164,6 +164,27 @@ impl Page {
             .collect()
     }
 
+    /// The tip (`ui::tipped`) of each element matching `css`: the text of the element its
+    /// `aria-describedby` names. Panics when a matching element has no tip on the page.
+    fn tips(&self, css: &str) -> Vec<String> {
+        let html = self.html();
+        let sel = Selector::parse(css).unwrap();
+        html.select(&sel)
+            .map(|e| {
+                let id = e
+                    .value()
+                    .attr("aria-describedby")
+                    .unwrap_or_else(|| panic!("{css} has no aria-describedby"));
+                let tip = Selector::parse(&format!("[id='{id}']")).unwrap();
+                let tip = html
+                    .select(&tip)
+                    .next()
+                    .unwrap_or_else(|| panic!("no tip #{id} for {css}"));
+                tip.text().collect::<String>()
+            })
+            .collect()
+    }
+
     /// Every text node, joined by spaces.
     fn text(&self) -> String {
         self.html()
@@ -339,8 +360,25 @@ fn select_texts(page: &Page, css: &str) -> Vec<String> {
     let sel = Selector::parse(css).unwrap();
     page.html()
         .select(&sel)
-        .map(|e| e.text().collect::<String>().trim().to_string())
+        .map(|e| shown_text(e, "").trim().to_string())
         .collect()
+}
+
+/// `e`'s text nodes joined by `sep`, as the page shows them: without its tips
+/// (`ui::tipped`), which show only on hover or focus; `Page::tips` reads those.
+fn shown_text(e: scraper::ElementRef, sep: &str) -> String {
+    e.descendants()
+        .filter_map(|n| n.value().as_text().map(|t| (n, t)))
+        .filter(|(n, _)| {
+            !n.ancestors().any(|a| {
+                a.value()
+                    .as_element()
+                    .is_some_and(|el| el.has_class("tip", scraper::CaseSensitivity::CaseSensitive))
+            })
+        })
+        .map(|(_, t)| &**t)
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 /// An app whose UI has no sign-in (`AXL_UI_AUTH=none`), resolved from the environment.

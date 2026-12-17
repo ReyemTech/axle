@@ -274,7 +274,7 @@ async fn context_chip_words() {
     let page = with_rows(&app, "/ui/", &cookie).await;
     let high = format!("{} .chip[data-chip=\"context-high\"]", row_sel(&a));
     assert_eq!(select_texts(&page, &high), ["Context 72% · high"]);
-    let title = attr_of(&page, &high, "title");
+    let title = page.tips(&high);
     assert!(title[0].contains("Claude Code transcript"), "{title:?}");
     app.clock.advance(time::Duration::seconds(30));
     context_at(&app, &a, 41.0).await;

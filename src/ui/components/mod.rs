@@ -32,3 +32,11 @@ pub use project_picker::{EMBED_MAX, PickerOption, ProjectPicker};
 pub use project_scope::ProjectScope;
 pub use shell::{GO_KEYS, GoKey, NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar, go_keys};
 pub use table::{Cell, Column, DataTable};
+
+/// A fresh element id for a tip (`ui::tipped`): unique across every render of this process,
+/// so a fragment swapped in live never repeats an id already on the page.
+pub fn tip_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("tip-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}

@@ -97,16 +97,7 @@ async fn board_cards_show_an_overlaps_chip_with_its_word() {
     assert_eq!(chip(&page, one.id), ["overlaps 1"]);
     assert!(chip(&page, three.id).is_empty());
     // The chip explains itself in words.
-    let html = page.html();
-    let sel = Selector::parse(&format!("#task-{} .chip[data-chip=\"overlaps\"]", one.id)).unwrap();
-    let title = html
-        .select(&sel)
-        .next()
-        .unwrap()
-        .value()
-        .attr("title")
-        .unwrap()
-        .to_string();
+    let title = page.tips(&format!("#task-{} .chip[data-chip=\"overlaps\"]", one.id))[0].clone();
     assert!(
         title.contains("1 other live task in this project"),
         "{title}"

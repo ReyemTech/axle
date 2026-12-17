@@ -132,10 +132,19 @@ while you type in a field and while another dialog is open.
 | `/` | Filter this page |
 | `j` `k` | Move down and up a list; `Enter` expands the selected card |
 | `⌘ Enter` / `Ctrl Enter` | Send the form you are writing in |
-| `Esc` | Close a dialog or menu |
+| `Esc` | Close a dialog or menu, or hide an open tip |
 
 Press `g`, then the page's key within a second and a half. The go-to keys load the page like
 a click on the bar's link, without a reload.
+
+### Tips
+
+A chip or mark whose meaning needs more than its words (a blocked-by chip's blockers, a
+nudge's reason, overlaps, priority, a shipping tag's detail, the top bar's counts, a card's
+queued or requested mark and its live or stale owner) carries a **tip**: a short explanation
+shown under it while you hover it, when you reach it with `Tab`, or when you tap it on a
+touch screen. Screen readers read the tip as the element's description. `Esc` hides an open
+tip until the pointer and focus leave it. A chip without a tip is not a tab stop.
 
 ### Confirm dialogs
 
@@ -192,7 +201,8 @@ approved but waiting for a free session carries a "queued" mark. Open work that
 [blocked-by dependencies](concepts.md#blocked-by-dependencies) gate sits in a **Blocked by
 other tasks** lane at the bottom of the open column, apart from the work agents can claim
 now; each card there carries a "Blocked by axl-1a2b3c4d" chip naming its oldest unsatisfied
-blocker by short id, with "+N" for the others and every blocker's title on hover. When the
+blocker by short id, with "+N" for the others and every blocker's title in its
+[tip](#tips). When the
 last blocker is done, cancelled or at the stage its link waits for (merged, released or
 deployed), the live feed drops the chip and the card moves
 back to the claimable cards. A parent task shows its
@@ -214,7 +224,7 @@ Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `Queued #2` (the open
-PR's place in its merge queue, as the delivery engine last read it; its tooltip gives the
+PR's place in its merge queue, as the delivery engine last read it; its [tip](#tips) gives the
 entry's state), `merged 2h ago`
 (linking to the merge commit), `PR closed unmerged`, `merged into <branch>` or
 `stack closed at #12`, `follows #12` (merged into a stack parent's branch, waiting for that
@@ -229,7 +239,7 @@ versions its subtasks were released in, such as `v0.1.9 (subtask)` linking to th
 newest first, one chip per version (a version the parent's own release chip already shows
 is left out), at most two and then `and N more`. A held task
 whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
-(N other tasks; hover for what it means; see
+(N other tasks; its [tip](#tips) says what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
 
 A current main-red CI hold shows **held: main is red**. The engine applies the hold only when
@@ -322,8 +332,8 @@ them, not only the 12 shown.
 for this browser; until you pick one, the layout of the `ui.default_view` setting applies). Compact shows each task as one row: the status glyph with its word, the
 title cut to one line (hover for the full title), the project (only on **All projects**), the
 holder (`harness@host`, or "open" when nobody holds it), the lease time left, and then only
-the chips that ask for attention: the priority chip, **urgent**, **plan awaiting you**, **blocked on you** (hover
-for the start of the reason; a blocked task's status word carries the same tooltip),
+the chips that ask for attention: the priority chip, **urgent**, **plan awaiting you**, **blocked on you** (its
+[tip](#tips) has the start of the reason; when the task is blocked on someone else, its status word carries it),
 **N blocked** and **N review** for subtasks, **overlaps N** when its reserved paths overlap
 other live work, the lease turning into a chip when under a fifth
 is left or it has expired, and "3/5" for a parent's subtasks done. A Done row keeps a small
@@ -350,7 +360,7 @@ Click **Key** for the legend.
 | requested | Another agent asked for this work. It waits in the Requested lane at the top of the open column for your approval and cannot be claimed yet. |
 | queued | Approved or started, and waiting for a free session to take it. |
 | blocked by other tasks | Open, but its blockers are not done, cancelled or at the stage each link waits for yet. It waits in the open column's lane of that name, and nobody can claim it. |
-| Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; hover for their titles. It clears when each is done, cancelled or at its link's stage. |
+| Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; its [tip](#tips) has their titles. It clears when each is done, cancelled or at its link's stage. |
 | planning | Held by an agent writing a plan; no work starts until you approve it. |
 | plan awaiting you | The plan is waiting for your Approve or Request changes; its lease does not run. |
 | claimed | One agent holds it under a lease. |

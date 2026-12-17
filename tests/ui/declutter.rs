@@ -289,14 +289,16 @@ async fn compact_cards_drop_the_detail_and_keep_the_signals() {
         attrs(&page, &format!("{card} .ratio"), "title"),
         ["1 of 3 subtasks done"]
     );
-    // No body preview, no blocked line: the reason is only in the tooltip.
+    // No body preview, no blocked line: the reason is only in the state's tip, which takes
+    // focus so keyboard and touch reach it.
     assert!(select_texts(&page, &format!("{card} .card-blocked")).is_empty());
     let stuck = format!("#task-{}", lone.id);
     assert!(select_texts(&page, &format!("{stuck} .card-blocked")).is_empty());
     assert_eq!(
-        attrs(&page, &format!("{stuck} .state"), "title"),
+        page.tips(&format!("{stuck} .state")),
         ["Blocked: waiting on the vendor"]
     );
+    assert_eq!(attrs(&page, &format!("{stuck} .state"), "tabindex"), ["0"]);
     assert!(!page.body.contains("more detail"));
     // An unowned open task says so.
     let open = app.task(&infra, "Nobody yet", None).await;
@@ -421,10 +423,19 @@ async fn compact_rows_show_only_attention_chips() {
         "the short status word"
     );
     assert_eq!(chips(on_you.id), ["blocked on you"]);
-    let tip = attrs(&page, &format!("#task-{} .chip", on_you.id), "title");
+    let tip = page.tips(&format!("#task-{} .chip", on_you.id));
     assert_eq!(
         tip,
         ["Blocked on you: Pick a region for the new bucket before…"]
+    );
+    // The chip carries the reason; the state beside it does not repeat it.
+    assert!(
+        attrs(
+            &page,
+            &format!("#task-{} .state", on_you.id),
+            "aria-describedby"
+        )
+        .is_empty()
     );
     assert!(!page.body.contains("go on with the rest"));
     assert_eq!(chips(parent.id), ["1 blocked", "1 review"]);

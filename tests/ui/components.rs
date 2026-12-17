@@ -208,6 +208,54 @@ async fn pill_state_chip_and_flash_macros_render_their_words() {
     }
 }
 
+/// A chip with a tip is focusable and described by a tip on the page that holds the words;
+/// a chip without one is neither, and no chip keeps a `title` (hover only).
+#[tokio::test]
+async fn chips_with_tips_are_focusable_and_described() {
+    let app = app_with(|c| c.ui_gallery = true).await;
+    let page = gallery(&app).await;
+    let doc = page.html();
+    let tipped = "[data-gallery-tips] .chip";
+    assert_eq!(
+        page.attrs(tipped, "tabindex"),
+        ["0", "0"],
+        "span chips with a tip take focus"
+    );
+    assert_eq!(
+        page.tips(tipped),
+        [
+            "Waits for axl-0000005e to be merged",
+            "Merged into its stack parent's branch"
+        ]
+    );
+    // The chip's own words stay its name: the tip sits beside it, hidden from the name.
+    assert_eq!(
+        texts(&doc, tipped),
+        ["Blocked by axl-0000005e", "follows its stack"]
+    );
+    assert_eq!(
+        page.attrs("[data-gallery-tips] .tip", "aria-hidden"),
+        ["true", "true"]
+    );
+    // A link chip is focusable already: described, no tabindex.
+    let link = "[data-gallery=chip] a.chip[data-chip=ci-ok]";
+    assert_eq!(page.tips(link), ["Open the PR's checks"]);
+    assert!(page.attrs(link, "tabindex").is_empty());
+    // No tip, no tab stop.
+    assert!(
+        page.attrs("[data-gallery=chip] .chip[data-chip=ci-danger]", "tabindex")
+            .is_empty()
+    );
+    assert!(
+        page.attrs(".chip", "title").is_empty(),
+        "chips keep no title"
+    );
+    // Every tip id is unique on the page.
+    let ids = page.attrs(".tip", "id");
+    let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
 #[test]
 fn project_picker_offers_all_as_empty_and_round_trips_the_choice() {
     let picker = ProjectPicker::new("p", "project", "Project")

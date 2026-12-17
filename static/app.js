@@ -170,12 +170,18 @@
   labelSendHints();
   document.addEventListener("htmx:load", labelSendHints);
 
-  // Search narrows the selectable items (cards, agents) by their text.
+  // Search narrows the selectable items (cards, agents) by their text, tips left out.
+  function shownText(el) {
+    if (!el.querySelector(".tip")) return el.textContent;
+    var copy = el.cloneNode(true);
+    copy.querySelectorAll(".tip").forEach(function (t) { t.remove(); });
+    return copy.textContent;
+  }
   function applySearch() {
     var search = document.getElementById("search");
     var q = search ? search.value.trim().toLowerCase() : "";
     document.querySelectorAll("[data-nav]").forEach(function (el) {
-      el.hidden = q !== "" && el.textContent.toLowerCase().indexOf(q) < 0;
+      el.hidden = q !== "" && shownText(el).toLowerCase().indexOf(q) < 0;
     });
     // Per-card Ack forms sit beside their card (outside the article so live swaps keep their
     // CSRF token); they hide and show together with it.
@@ -731,6 +737,24 @@
       region.dataset.stale = "1";
       e.preventDefault();
     }
+  });
+
+  // Tips (ui::tipped) show on hover and focus in CSS; Esc hides the open one until the
+  // pointer and focus have left it (WCAG 1.4.13, dismissible).
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll(".has-tip:hover, .has-tip:focus-within").forEach(function (t) {
+      t.setAttribute("data-tip-off", "");
+    });
+  });
+  ["mouseout", "focusout"].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      var t = e.target instanceof Element ? e.target.closest(".has-tip[data-tip-off]") : null;
+      if (!t) return;
+      setTimeout(function () {
+        if (!t.matches(":hover, :focus-within")) t.removeAttribute("data-tip-off");
+      }, 0);
+    });
   });
 
   // The board's Key closes on a click outside it or on Escape.
