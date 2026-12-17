@@ -281,6 +281,64 @@ store_matrix!(plan_options_are_explicit_or_parsed, |store: Arc<
     assert_eq!(thread.last().unwrap().id, plan.id);
 });
 
+store_matrix!(a_plan_records_the_model_it_was_written_on, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let gated = env.gated(project_of(&lead)).await;
+    env.claimed(&lead, &gated).await;
+    let latest = || async {
+        env.store
+            .latest_task_events(&[gated.id], TaskEventKind::PlanSubmitted)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    // Without a model: accepted, nothing recorded, flagged as not reported.
+    let (_, first) = env
+        .svc
+        .propose_plan(&lead, gated.id, "plan one".into(), None)
+        .await
+        .unwrap();
+    let e = latest().await;
+    assert_eq!(e.payload, None);
+    assert_eq!(
+        axle::ui::needs::plan_model_words(Some(&e), &first),
+        "Model not reported"
+    );
+    // With one (trimmed): read back from the event, for that plan only.
+    let (_, second) = env
+        .svc
+        .propose_plan_on(
+            &lead,
+            gated.id,
+            "plan two".into(),
+            None,
+            Some(" claude-opus-5-5 ".into()),
+        )
+        .await
+        .unwrap();
+    let e = latest().await;
+    assert_eq!(e.payload.as_ref().unwrap()["model"], "claude-opus-5-5");
+    assert_eq!(
+        axle::ui::needs::plan_model_words(Some(&e), &second),
+        "Planned on claude-opus-5-5"
+    );
+    assert_eq!(
+        axle::ui::needs::plan_model_words(Some(&e), &first),
+        "Model not reported"
+    );
+    // A model that is not one short line is refused.
+    assert!(matches!(
+        env.svc
+            .propose_plan_on(&lead, gated.id, "p".into(), None, Some("a\nb".into()))
+            .await,
+        Err(TaskError::InvalidField { field: "model", .. })
+    ));
+});
+
 store_matrix!(proposing_a_plan_submits_it_to_the_human, |store: Arc<
     dyn Store,
 >| async move {

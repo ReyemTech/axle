@@ -1923,10 +1923,36 @@ impl TaskService {
         plan: String,
         options: Option<Vec<String>>,
     ) -> Result<(Task, Message), TaskError> {
+        self.propose_plan_on(caller, id, plan, options, None).await
+    }
+
+    /// `propose_plan`, recording the `model` the plan was written on (`work.planning_model`)
+    /// in the `plan_submitted` event's payload as `{"plan": <message id>, "model": …}`. A blank
+    /// model is not recorded; a plan without one is accepted (the UI flags it).
+    pub async fn propose_plan_on(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        plan: String,
+        options: Option<Vec<String>>,
+        model: Option<String>,
+    ) -> Result<(Task, Message), TaskError> {
         if plan.trim().is_empty() {
             return Err(TaskError::EmptyPlan);
         }
         check_body(&plan)?;
+        let model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if model
+            .as_deref()
+            .is_some_and(|m| m.chars().count() > 100 || m.chars().any(char::is_control))
+        {
+            return Err(TaskError::InvalidField {
+                field: "model",
+                reason: "at most 100 characters, one line",
+            });
+        }
         let options = match options.filter(|o| !o.is_empty()) {
             Some(explicit) => crate::service::messages::check_options(&explicit)?,
             None => crate::service::messages::plan_options(&plan),
@@ -1958,6 +1984,7 @@ impl TaskService {
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
+                    payload: model.map(|m| serde_json::json!({"plan": message.id, "model": m})),
                     ..Guarded::new(TaskEventKind::PlanSubmitted)
                 },
             )

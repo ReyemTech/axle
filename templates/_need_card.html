@@ -16,6 +16,7 @@
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
+  {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% if let Some(token) = csrf %}
   <div class="need-actions">
   {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}

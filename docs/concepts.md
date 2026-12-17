@@ -844,7 +844,7 @@ sequenceDiagram
     participant H as Human (web UI)
     A->>X: task_claim
     X-->>A: status planning, next_step: write a plan
-    A->>X: task_propose_plan(plan)
+    A->>X: task_propose_plan(plan, model)
     X->>H: plan appears in Needs you
     alt approve
         H->>X: Approve plan
@@ -857,6 +857,12 @@ sequenceDiagram
 ```
 
 - Claiming the task moves it to `planning` (plan state `drafting`) instead of `claimed`.
+  Its `next_step` names the model to write the plan on, in a subagent:
+  [`work.planning_model`](configuration.md#settings-in-the-database) for the claimer's
+  harness, `claude-opus-5-5` for Claude Code by default, so a plan is written on a top-tier
+  model even when the agent runs a smaller one. The agent passes it as `model` to
+  `task_propose_plan`, and the plan's card and task page show "Planned on &lt;model&gt;",
+  or "Model not reported" (only a flag: the plan is decided as any other).
 - `task_propose_plan` stores the plan as a `plan` message in the thread, addressed to the
   human at high importance. Calling it again replaces the plan under review.
 - While the plan waits for the human, the lease does not run.

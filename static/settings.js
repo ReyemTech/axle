@@ -61,15 +61,15 @@
   }
 
   // Why one `key = Name` line would be refused, or '' when it looks fine; `keys` are the
-  // known keys and `seen` the keys of earlier lines. Mirrors `label_policy_from_lines` in
-  // src/settings.rs.
+  // known keys and `seen` the keys of earlier lines. Mirrors `label_policy_from_lines` and
+  // `planning_models_from_lines` in src/settings.rs.
   function whyName(line, keys, seen) {
     var at = line.indexOf('=');
-    if (at < 0) return 'write key = Name';
+    if (at < 0) return 'write key = value';
     var key = line.slice(0, at).trim();
-    if (keys.indexOf(key) < 0) return 'unknown label key "' + key + '"';
-    if (!line.slice(at + 1).trim()) return key + ' has no name';
-    if (seen[key]) return key + ' is named twice';
+    if (keys.indexOf(key) < 0) return 'unknown key "' + key + '"';
+    if (!line.slice(at + 1).trim()) return key + ' has no value';
+    if (seen[key]) return key + ' is given twice';
     seen[key] = true;
     return '';
   }

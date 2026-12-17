@@ -892,6 +892,14 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 n => format!("{mode} · {n} labels renamed"),
             }
         }
+        Kind::PlanningModels => match v.as_object().filter(|o| !o.is_empty()) {
+            None => "Best model for every harness".into(),
+            Some(o) => o
+                .iter()
+                .map(|(h, m)| format!("{h}: {}", m.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        },
     }
 }
 
@@ -1216,6 +1224,37 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 },
             ]
         }
+        Kind::PlanningModels => {
+            let models = v
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(h, m)| format!("{h} = {}", m.as_str().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            vec![Field {
+                name: "models".into(),
+                label: "Models, one harness = model per line",
+                control: "lines",
+                // The harnesses the live check accepts (static/settings.js).
+                options: crate::install::Harness::ALL
+                    .iter()
+                    .map(|h| Choice {
+                        value: h.name().to_string(),
+                        label: h.name().to_string(),
+                        selected: false,
+                        group: "",
+                        hint: String::new(),
+                    })
+                    .collect(),
+                rows: lines_rows(&models),
+                value: models,
+                placeholder: "claude-code = claude-opus-5-5",
+                ..Field::default()
+            }]
+        }
     }
 }
 
@@ -1433,11 +1472,11 @@ fn row(
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
         wide: matches!(
             e.spec.kind,
-            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy
+            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy | Kind::PlanningModels
         ),
         json: if matches!(
             e.spec.kind,
-            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy
+            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy | Kind::PlanningModels
         ) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
@@ -1518,6 +1557,7 @@ fn first_field(kind: Kind) -> &'static str {
         // The empty group is always there, so `p0:name` is always posted.
         Kind::RiskPresets => "p0:name",
         Kind::LabelPolicy => "mode",
+        Kind::PlanningModels => "models",
         Kind::RiskTiers => "default",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
@@ -1646,6 +1686,10 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                 ))
             })?,
         },
+        Kind::PlanningModels => {
+            crate::settings::planning_models_from_lines(untrimmed(form, key, "models"))
+                .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+        }
     })
 }
 

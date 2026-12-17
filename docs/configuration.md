@@ -99,6 +99,17 @@ start and excludes its end, and one whose end is earlier than its start runs pas
 (`22:00`-`07:00`). A wake that was deferred because its session was busy (see
 [wake-ups](concepts.md#wake-ups)) is held by quiet hours too and stays pending until they end.
 
+**Plans are written on the best model.** `work.planning_model` maps a harness to the model
+its agents write a [plan-gated](concepts.md#the-plan-gate) task's plan on, in a subagent,
+whatever model the agent itself runs: `{"claude-code": "claude-opus-5-5", "codex": "best"}`.
+A harness not listed, or `best`, uses the best model Axle knows for it: `claude-opus-5-5`
+for Claude Code; for the others Axle names none and the agent uses its most capable model.
+The default `{}` is best everywhere. Harness names are the ones `axl install` knows
+(`claude-code`, `codex`, `opencode`, …); a model is one word of at most 100 characters. The
+Settings page edits it as `harness = model` lines. `task_claim` names the model in its
+`next_step`, and the plan's card shows the model the agent reported (or "Model not
+reported"); a plan without one is still accepted.
+
 **Autonomy** (`work.autonomy` and the `work.autonomy_*` keys, listed on the
 [Settings page](web-ui.md#settings)) is off by default; see [autonomy](concepts.md#autonomy).
 The daily API budgets count from midnight in the server's local time, like quiet hours.

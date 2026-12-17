@@ -50,7 +50,8 @@ use super::activity::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
 use crate::domain::ProjectId;
 use crate::domain::{
-    Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
+    Actor, Message, MessageKind, PlanState, Priority, Task, TaskEvent, TaskEventKind, TaskId,
+    TaskStatus, WaitingOn,
 };
 use crate::http::AppState;
 use crate::service::settings;
@@ -463,6 +464,8 @@ pub struct NeedCard {
     pub preview: Option<String>,
     /// For plan cards: the plan rendered from markdown (safe HTML), shown clipped.
     pub plan_html: Option<String>,
+    /// For plan cards: the model it was written on, in words (`plan_model_words`).
+    pub plan_model: Option<String>,
     /// How long it has waited, e.g. `12m`.
     pub waited: String,
     pub since: String,
@@ -599,6 +602,17 @@ fn clip(text: &str) -> String {
         Some((cut, _)) => format!("{}…", &flat[..cut]),
         None => flat,
     }
+}
+
+/// "Planned on <model>" when `event` (the task's newest `plan_submitted`) recorded the model
+/// `plan` was written on, else "Model not reported". Only a flag: a plan without one is
+/// still decided as any other.
+pub fn plan_model_words(event: Option<&TaskEvent>, plan: &Message) -> String {
+    event
+        .and_then(|e| e.payload.as_ref())
+        .filter(|p| p["plan"].as_str() == Some(plan.id.to_string().as_str()))
+        .and_then(|p| p["model"].as_str())
+        .map_or("Model not reported".into(), |m| format!("Planned on {m}"))
 }
 
 /// The latest `plan` message in a task's thread.
@@ -747,6 +761,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         task_title: None,
         preview: None,
         plan_html: None,
+        plan_model: None,
         waited: String::new(),
         since: m.created_at.format(&Rfc3339).unwrap_or_default(),
         task_id: None,
@@ -813,6 +828,7 @@ async fn cards_from(
                 task_title: None,
                 preview: Some(peer_line(&t.body, PREVIEW)),
                 plan_html: None,
+                plan_model: None,
                 waited,
                 since: since(t.created_at),
                 task_id: Some(t.id.to_string()),
@@ -857,6 +873,18 @@ async fn cards_from(
                 .filter_map(|m| Some((m.task_id?, m)))
                 .collect()
         };
+        // The model each latest plan was written on, from its `plan_submitted` event.
+        let submitted: std::collections::HashMap<TaskId, TaskEvent> = if planning_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            state
+                .store
+                .latest_task_events(&planning_ids, TaskEventKind::PlanSubmitted)
+                .await?
+                .into_iter()
+                .map(|e| (e.task_id, e))
+                .collect()
+        };
         let mut plans = Vec::with_capacity(planning.len());
         for t in planning {
             let Some(plan) = latest.remove(&t.id) else {
@@ -886,6 +914,9 @@ async fn cards_from(
                 plan_html: plan
                     .as_ref()
                     .map(|p| super::markdown::render(&p.body, None)),
+                plan_model: plan
+                    .as_ref()
+                    .map(|p| plan_model_words(submitted.get(&t.id), p)),
                 waited: waited(now, at),
                 since: since(at),
                 task_id: Some(t.id.to_string()),
@@ -954,6 +985,7 @@ async fn cards_from(
                 task_title: None,
                 preview: None,
                 plan_html: None,
+                plan_model: None,
                 waited: waited(now, at),
                 since: since(at),
                 task_id: None,
@@ -1060,6 +1092,7 @@ async fn cards_from(
                 task_title,
                 preview: Some(clip(&m.body)),
                 plan_html: None,
+                plan_model: None,
                 waited: waited(now, m.created_at),
                 since: since(m.created_at),
                 task_id: None,
@@ -1273,6 +1306,7 @@ async fn repeated_dequeue_needs(
                 removal.key.number, removal.count
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, removal.latest_at),
             since: latest,
             task_id: None,
@@ -1388,6 +1422,7 @@ async fn fixer_needs(
             },
             preview: Some(reason),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, t.created_at),
             since: t.created_at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -1558,6 +1593,7 @@ async fn delivery_needs(
             task_title: pr.number.map(|n| format!("PR #{n}")),
             preview,
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -1714,6 +1750,7 @@ async fn conflict_needs(
                 waited(now, at)
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -1923,6 +1960,7 @@ async fn overlap_needs(
                 files.join(", ")
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, since),
             since: since.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -1991,6 +2029,7 @@ fn github_app_need(state: &AppState, now: OffsetDateTime) -> Option<NeedCard> {
         task_title: None,
         preview: Some(lines.join(" · ")),
         plan_html: None,
+        plan_model: None,
         waited: waited(now, drift.since),
         since: drift.since.format(&Rfc3339).unwrap_or_default(),
         task_id: None,
@@ -2103,6 +2142,7 @@ async fn review_cap_needs(
                 pr.review_rounds
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2148,6 +2188,7 @@ async fn review_cap_needs(
                 pr.review_rounds + 1
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2242,6 +2283,7 @@ async fn stalled_needs(
             task_title,
             preview: Some(preview),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, st.since),
             since: st.since.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2324,6 +2366,7 @@ async fn handoff_needs(
                 "Axle loads the handoff in the new session and asks it to continue.".to_string(),
             ),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, since_at),
             since: since_at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2377,6 +2420,7 @@ async fn handoff_needs(
                 "The new session has the handoff but no prompt reached it to continue.".to_string(),
             ),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, since_at),
             since: since_at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2468,6 +2512,7 @@ async fn blocked_on_you(
             task_title: None,
             preview: Some(preview),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2524,6 +2569,7 @@ async fn waiting_needs(
                 w.reason
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, w.since),
             since: w.since.format(&Rfc3339).unwrap_or_default(),
             task_id: None,
@@ -2584,6 +2630,7 @@ async fn planning_stops(
                 if n.nudge == 1 { "" } else { "s" }
             )),
             plan_html: None,
+            plan_model: None,
             waited: waited(now, at),
             since: at.format(&Rfc3339).unwrap_or_default(),
             task_id: None,

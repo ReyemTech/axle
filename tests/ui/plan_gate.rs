@@ -1038,3 +1038,50 @@ mod priority {
         );
     }
 }
+
+/// A plan's card and task page say which model it was written on, or that none was reported
+/// (only a flag: the plan can still be approved).
+#[tokio::test]
+async fn plan_shows_the_model_it_was_written_on() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = submitted_plan(&app, &infra, "Split the bucket").await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#needs-you .plan-model"),
+        ["Model not reported"]
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan .plan-model"),
+        ["Model not reported"]
+    );
+    assert!(
+        !select_texts(&page, "#plan button").is_empty(),
+        "still decidable"
+    );
+
+    app.state
+        .tasks
+        .propose_plan_on(
+            &infra,
+            task.id,
+            "the same plan, on the top model".into(),
+            None,
+            Some("claude-opus-5-5".into()),
+        )
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#needs-you .plan-model"),
+        ["Planned on claude-opus-5-5"]
+    );
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#plan .plan-model"),
+        ["Planned on claude-opus-5-5"]
+    );
+}

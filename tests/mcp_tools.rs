@@ -901,6 +901,53 @@ store_matrix!(
     }
 );
 
+// A plan-gated claim names the model `work.planning_model` resolves for the claimer's
+// harness: Claude Code's best by default, the configured one, or the agent's most capable.
+store_matrix!(plan_claim_names_the_planning_model, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let step = |agent, harness: &'static str| {
+        let server = &server;
+        async move {
+            let a = server.agent(agent, harness).await;
+            let task = ok(
+                &a,
+                "task_create",
+                json!({"title": "Gated", "body": "", "requires_plan": true}),
+            )
+            .await;
+            let claimed = ok(&a, "task_claim", json!({"id": task["id"]})).await;
+            a.cancel().await.unwrap();
+            claimed["next_step"].as_str().unwrap().to_string()
+        }
+    };
+    let s = step("mac", "claude-code").await;
+    assert!(s.contains("a subagent on `claude-opus-5-5`"), "{s}");
+    assert!(s.contains("passing `model`"), "{s}");
+    let s = step("box", "made-up-harness").await;
+    assert!(s.contains("a subagent on your most capable model"), "{s}");
+    let project = server
+        .store
+        .get_project_by_key(PROJECT)
+        .await
+        .unwrap()
+        .unwrap();
+    axle::service::settings::set(
+        &*server.store,
+        server.clock.now(),
+        axle::settings::SettingScope::Project(project.id),
+        "work.planning_model",
+        &json!({"codex": "gpt-top", "claude-code": "best"}),
+    )
+    .await
+    .unwrap();
+    let s = step("linux", "codex").await;
+    assert!(s.contains("a subagent on `gpt-top`"), "{s}");
+    let s = step("mac2", "claude-code").await;
+    assert!(s.contains("`claude-opus-5-5`"), "{s}");
+});
+
 store_matrix!(plan_gate_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let lead = server.agent("mac", "claude-code").await;
