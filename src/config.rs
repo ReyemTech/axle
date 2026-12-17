@@ -21,6 +21,10 @@ pub enum ConfigError {
     BadBind(String),
     #[error("--role and AXL_ROLE must be web, worker or all (api is an alias of web), got {0:?}")]
     BadRole(String),
+    #[error("invalid {0} address: {1}")]
+    BadAddress(&'static str, String),
+    #[error("AXL_SUPERVISE must be on or off, got {0:?}")]
+    BadSupervise(String),
     #[error("invalid AXL_METRICS_BIND address: {0}")]
     BadMetricsBind(String),
     #[error("AXL_METRICS_BIND must differ from the server's own address {0}")]
@@ -431,6 +435,20 @@ pub struct ServerConfig {
     /// Where the unauthenticated Prometheus listener serves `GET /metrics`
     /// (`AXL_METRICS_BIND`); unset or blank: no metrics listener.
     pub metrics_bind: Option<SocketAddr>,
+    /// Under `--role all`, whether `axl serve` supervises a `web` and a `worker` child
+    /// process (`AXL_SUPERVISE`, default on; `off` runs every role in one process).
+    pub supervise: bool,
+    /// Where the supervised worker child listens for its probes (`AXL_WORKER_BIND`); unset:
+    /// loopback, the port after `bind`'s.
+    pub worker_bind: Option<SocketAddr>,
+    /// The supervised worker child's own metrics listener (`AXL_WORKER_METRICS_BIND`);
+    /// unset: the web child's `/metrics` merges the worker's series instead.
+    pub worker_metrics_bind: Option<SocketAddr>,
+    /// This process is a supervised child (`AXL_SUPERVISED=1`, set by the supervisor).
+    pub supervised: bool,
+    /// In a supervised web child: the worker child's address (`AXL_SUPERVISED_WORKER`, set
+    /// by the supervisor), asked for its readiness and metrics.
+    pub supervised_worker: Option<SocketAddr>,
     /// Serve the UI component gallery at `/ui/components` (`AXL_UI_GALLERY`, default off): a
     /// development page that renders every component in every state, for visual review.
     pub ui_gallery: bool,
@@ -529,6 +547,19 @@ fn non_negative(
 }
 
 /// An optional boolean variable (`true`/`false`/`1`/`0`, any case), `default` when unset.
+/// An optional socket address variable: unset or blank is `None`.
+fn optional_addr(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    match get(name).filter(|raw| !raw.trim().is_empty()) {
+        None => Ok(None),
+        Some(raw) => parse_addr(&raw)
+            .map(Some)
+            .ok_or(ConfigError::BadAddress(name, raw)),
+    }
+}
+
 fn boolean(
     get: &impl Fn(&str) -> Option<String>,
     name: &'static str,
@@ -696,6 +727,18 @@ impl ServerConfig {
                 _ => None,
             },
             metrics_bind,
+            supervise: match get("AXL_SUPERVISE") {
+                None => true,
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(ConfigError::BadSupervise(raw)),
+                },
+            },
+            worker_bind: optional_addr(&get, "AXL_WORKER_BIND")?,
+            worker_metrics_bind: optional_addr(&get, "AXL_WORKER_METRICS_BIND")?,
+            supervised: get(crate::supervise::SUPERVISED_ENV).is_some_and(|v| v.trim() == "1"),
+            supervised_worker: optional_addr(&get, "AXL_SUPERVISED_WORKER")?,
             ui_gallery: boolean(&get, "AXL_UI_GALLERY", false)?,
         })
     }

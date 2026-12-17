@@ -386,6 +386,13 @@ pub struct Readiness {
     pub leader: Option<bool>,
     #[serde(default)]
     pub version: Option<String>,
+    /// `ok`, `unavailable` or (a worker a supervised web process cannot reach)
+    /// `unreachable`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// A supervised web process's worker child (`axl serve --role all`), as it answers.
+    #[serde(default)]
+    pub worker: Option<Box<Readiness>>,
 }
 
 async fn body_json(res: reqwest::Response) -> Value {

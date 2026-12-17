@@ -27,6 +27,7 @@ pub mod session_mode;
 pub mod settings;
 pub mod statusline;
 pub mod store;
+pub mod supervise;
 pub mod ui;
 pub mod usage;
 pub mod version;
