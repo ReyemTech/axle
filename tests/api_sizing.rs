@@ -643,3 +643,52 @@ store_matrix!(show_all_reaches_past_the_default_limit, |store: Arc<
     creator.cancel().await.unwrap();
     worker.cancel().await.unwrap();
 });
+
+store_matrix!(
+    at_the_maximum_limit_the_note_points_elsewhere,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let creator = server.agent("mac").await;
+        let worker = server.agent("linux").await;
+        for i in 0..52 {
+            create(&creator, json!({"title": format!("Task {i}")})).await;
+        }
+        let inbox = ok(
+            &worker,
+            "fetch_inbox",
+            json!({"show_all": true, "available_limit": 50}),
+        )
+        .await;
+        assert_eq!(inbox["available_tasks"].as_array().unwrap().len(), 50);
+        assert_eq!(inbox["available_total"], 52);
+        let note = inbox["available_note"].as_str().unwrap();
+        assert!(note.contains("2 more claimable task(s)"), "{note}");
+        assert!(note.contains("maximum (50)"), "{note}");
+        assert!(note.contains("task_list"), "{note}");
+        assert!(!note.contains("raise"), "{note}");
+        // Below the maximum, raising the limit is the advice.
+        let inbox = ok(&worker, "fetch_inbox", json!({"show_all": true})).await;
+        let note = inbox["available_note"].as_str().unwrap();
+        assert!(
+            note.contains("raise `available_limit` (at most 50)"),
+            "{note}"
+        );
+
+        let session = server.register(&server.token, "linux").await;
+        let (status, body) = server
+            .http(
+                &server.token,
+                "GET",
+                &format!("/v1/tasks/recommended?session={session}&limit=40"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["note"].as_str().unwrap().contains("raise `?limit=`"),
+            "{body}"
+        );
+        creator.cancel().await.unwrap();
+        worker.cancel().await.unwrap();
+    }
+);

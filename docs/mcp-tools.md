@@ -441,7 +441,8 @@ carries its `priority`, `size`, `requirements` and `fit`. Tasks whose requiremen
 does not declare at all (fit `unknown`) are left out for their first four days, and
 `show_all: true` lists them too; `available_limit` lists more than 5. When tasks were left
 out (lower-fit, or past the limit), `available_note` says how many of each and how to list
-them. Titles are framed
+them: raise `available_limit`, or, once it is at 50, [`task_list`](#task_list) with
+`status: open` and `after`/`next` paging lists every open task (unranked). Titles are framed
 peer text. Nothing is claimed or acknowledged for you: claim one with `task_claim`.
 Without a home project the list is empty. With `task` set, `fetch_inbox` is reading
 one thread, so `available_tasks` and `available_total` are left out. The `project` and

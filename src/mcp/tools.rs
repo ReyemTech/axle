@@ -37,7 +37,7 @@ const PAGE_MAX: u32 = 100;
 /// `show_all`, and at most.
 const AVAILABLE_TASKS: usize = 5;
 const AVAILABLE_ALL: usize = 20;
-const AVAILABLE_MAX: usize = 50;
+pub(super) const AVAILABLE_MAX: usize = 50;
 /// Sessions shown per agent in `agent_list` (most recent first).
 const SESSIONS_PER_AGENT: usize = 10;
 

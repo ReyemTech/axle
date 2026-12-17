@@ -780,7 +780,9 @@ as `fetch_inbox`'s `available_tasks`.
 
 `total` counts every claimable task, listed or not; `hidden_lower_fit` those the default view
 left out (`0` with `show_all`). `note` says how many tasks were left out, as lower-fit or
-past `limit`, and is `null` when none were. A fit explanation names
+past `limit`, and is `null` when none were. Past a `limit` already at 100 it points to
+[`GET /v1/tasks`](#get-v1tasks) with `status=open` and `after` paging, which lists every open
+task, unranked. A fit explanation names
 requirement identifiers and declared states only, never a profile note. A session of another
 token returns 403; a session without a home project, 403.
 

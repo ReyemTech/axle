@@ -135,23 +135,45 @@ pub fn profile_json(profile: &CapabilityProfile) -> Value {
     json!(entries)
 }
 
+/// How a surface lets its caller see what a fit view left out.
+pub struct NoteHints<'a> {
+    /// Lists lower-fit tasks (`show_all: true`, `?show_all=true`).
+    pub show_all: &'a str,
+    /// Raises the limit (`available_limit`, `?limit=`).
+    pub more: &'a str,
+    /// The most that limit allows.
+    pub max: usize,
+    /// What lists every open task once the limit is at `max` (unranked, paged).
+    pub beyond: &'a str,
+}
+
 /// The note a fit view carries when it left claimable tasks out: lower-fit ones the ordinary
-/// (not show-all) view hides, and ones past the limit. `show_all` and `more` say how the caller
-/// asks for them (`show_all: true` / `available_limit`, `?show_all=true` / `?limit=`).
-pub fn hidden_note(view: &FitView, show_all: &str, more: &str) -> Option<String> {
+/// (not show-all) view hides, and ones past the limit. Raising the limit is suggested only
+/// below its maximum; at the maximum the note points to `hints.beyond` instead.
+pub fn hidden_note(view: &FitView, hints: &NoteHints<'_>) -> Option<String> {
     let mut parts = Vec::new();
     if view.hidden_unknown > 0 {
         parts.push(format!(
             "{} more claimable task(s) have requirements your capability profile does not \
-             declare (unknown fit) and are not shown yet; pass `{show_all}` to list them.",
-            view.hidden_unknown
+             declare (unknown fit) and are not shown yet; pass `{}` to list them.",
+            view.hidden_unknown, hints.show_all
         ));
     }
     let cut = view.listed.saturating_sub(view.tasks.len());
     if cut > 0 {
-        parts.push(format!(
-            "{cut} more claimable task(s) are past the limit; raise `{more}` to list them."
-        ));
+        parts.push(if view.tasks.len() >= hints.max {
+            format!(
+                "{cut} more claimable task(s) are past the limit, which is at its maximum \
+                 ({}); {} lists every open task, unranked.",
+                hints.max, hints.beyond
+            )
+        } else {
+            format!(
+                "{cut} more claimable task(s) are past the limit; raise `{}` (at most {}) to \
+                 list them.",
+                hints.more, hints.max
+            )
+        });
     }
     if parts.is_empty() {
         return None;
@@ -265,7 +287,15 @@ impl AxleMcp {
         Ok((
             tasks,
             total,
-            hidden_note(&view, "show_all: true", "available_limit"),
+            hidden_note(
+                &view,
+                &NoteHints {
+                    show_all: "show_all: true",
+                    more: "available_limit",
+                    max: super::tools::AVAILABLE_MAX,
+                    beyond: "`task_list` with `status: open`, paged with `after`/`next`,",
+                },
+            ),
         ))
     }
 

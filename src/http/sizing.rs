@@ -15,7 +15,7 @@ use super::v1::{named_session, session_for};
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::{SessionId, short_id};
 use crate::mcp::Labels;
-use crate::mcp::sizing::{fit_json, hidden_note, profile_json};
+use crate::mcp::sizing::{NoteHints, fit_json, hidden_note, profile_json};
 use crate::service::sizing::{ProfileEntryInput, SizingError, SizingService};
 use crate::service::tasks::Caller;
 
@@ -170,6 +170,14 @@ async fn recommended(
         "total": view.listed + view.hidden_unknown,
         "hidden_lower_fit": view.hidden_unknown,
         "show_all": view.show_all,
-        "note": hidden_note(&view, "?show_all=true", "?limit="),
+        "note": hidden_note(
+            &view,
+            &NoteHints {
+                show_all: "?show_all=true",
+                more: "?limit=",
+                max: RECOMMENDED_MAX,
+                beyond: "`GET /v1/tasks?status=open`, paged with `after`/`next`,",
+            },
+        ),
     })))
 }
