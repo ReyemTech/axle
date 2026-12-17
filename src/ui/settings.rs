@@ -493,6 +493,14 @@ impl RowContext {
     }
 }
 
+/// The project of a project scope.
+fn project_of(scope: SettingScope) -> Option<ProjectId> {
+    match scope {
+        SettingScope::User => None,
+        SettingScope::Project(p) => Some(p),
+    }
+}
+
 /// `delivery.auto_merge_presets` in effect.
 fn custom_presets(effective: &Effective) -> &Value {
     effective
@@ -1729,6 +1737,18 @@ pub async fn set_setting(
         let spec = crate::settings::check_key(scope, key)
             .map_err(|e| write_error(SettingsError::Invalid(e)))?;
         let value = form_value(spec.key, spec.kind, &form)?;
+        // Leaving "Test a path" fires the row's save too: tiers that equal what applies now
+        // are not written, so testing never turns an inherited value into an override.
+        if matches!(spec.kind, Kind::RiskTiers)
+            && let Ok((_, normal)) = crate::settings::check(scope, spec.key, &value)
+            && settings::effective(&*state.store, project_of(scope))
+                .await?
+                .entries
+                .iter()
+                .any(|e| e.spec.key == spec.key && e.value == normal)
+        {
+            return Ok((spec, None, false));
+        }
         write(&state, scope, spec.key, Write::Set(value)).await
     }
     .await;
@@ -1767,20 +1787,28 @@ pub async fn preview_setting(
             crate::settings::check(scope, key, &value)
                 .map_err(|e| write_error(SettingsError::Invalid(e)))
         });
+    // Refused tiers clear the test answer and the cover, which would describe older tiers.
+    let tiers = crate::settings::spec(key).is_some_and(|s| matches!(s.kind, Kind::RiskTiers));
     let refused = |why: String| SettingJson {
         json: String::new(),
         error: Some(why),
         key: key.to_string(),
-        cover: None,
+        cover: tiers.then(|| Cover {
+            test: if form_field(&form, key, TEST_PATH)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                String::new()
+            } else {
+                "Not tested: a save would refuse these tiers (see View JSON).".into()
+            },
+            layers: vec![],
+        }),
     };
     let view = match checked {
         Ok((spec, value)) => {
             let cover = if matches!(spec.kind, Kind::RiskTiers) {
-                let project = match scope {
-                    SettingScope::User => None,
-                    SettingScope::Project(p) => Some(p),
-                };
-                let effective = settings::effective(&*state.store, project).await?;
+                let effective = settings::effective(&*state.store, project_of(scope)).await?;
                 let test = form_field(&form, key, TEST_PATH).unwrap_or_default();
                 Some(cover(&value, custom_presets(&effective), test))
             } else {

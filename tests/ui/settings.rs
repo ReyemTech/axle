@@ -1848,6 +1848,59 @@ async fn risk_tiers_preview_covers_presets_and_tests_a_path() {
         frag_text(&html, "p.setting-test-answer"),
         "High risk: matched src/store/** (your high list)"
     );
+
+    // Refused tiers clear the answer and the cover rather than describe the old tiers.
+    let bad = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("key", TIERS),
+            (default.as_str(), "low"),
+            (high.as_str(), "src/["),
+            (test.as_str(), "src/x"),
+        ],
+    );
+    let (_, _, html) = hx_post(&app, &cookie, "/ui/settings/preview", bad).await;
+    assert_eq!(
+        answer(&html),
+        "Not tested: a save would refuse these tiers (see View JSON)."
+    );
+    assert!(
+        frag_text(&html, &format!("{cover} p.hint")).starts_with("Not shown"),
+        "{html}"
+    );
+}
+
+/// Leaving "Test a path" fires the row's save; on a project that inherits its tiers, that
+/// save writes nothing, so testing never turns the inherited tiers into an override.
+#[tokio::test]
+async fn testing_a_path_never_creates_an_override() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let default = format!("{TIERS}:default");
+    let high = format!("{TIERS}:high");
+    let low = format!("{TIERS}:low");
+    let test = format!("{TIERS}:test");
+    let defaults = axle::settings::DEFAULT_HIGH_RISK_GLOBS.join("\n");
+    let body = form(
+        &csrf,
+        &[
+            ("scope", project.as_str()),
+            ("key", TIERS),
+            (default.as_str(), "high"),
+            (high.as_str(), defaults.as_str()),
+            (low.as_str(), ""),
+            (test.as_str(), "src/store/x.rs"),
+        ],
+    );
+    let (status, _, html) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("No change"), "{html}");
+    assert_eq!(stored(&app, SettingScope::Project(id), TIERS).await, None);
 }
 
 /// The stale-save guard in `static/settings.js` holds back only the answer to the row's own
