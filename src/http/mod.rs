@@ -12,6 +12,7 @@ pub mod install_script;
 mod process_metrics;
 pub mod rate_limit;
 pub mod scope;
+mod sizing;
 pub mod starting;
 pub mod timing;
 pub mod v1;

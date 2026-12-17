@@ -11,6 +11,7 @@
 
 mod delegations;
 mod handoff;
+pub mod sizing;
 pub mod tools;
 
 use std::collections::HashMap;
@@ -789,6 +790,8 @@ impl<'a> Labels<'a> {
             "lease_expires_at": t.lease_expires_at.map(timestamp),
             "requires_plan": t.requires_plan,
             "plan_state": t.plan_state,
+            "size": t.size,
+            "requirements": t.requirements,
             "eligibility": {
                 "harness": t.eligibility.harness,
                 "host": t.eligibility.host,

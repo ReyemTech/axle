@@ -434,6 +434,9 @@ pub struct FitView {
     /// the hard gate, so show-all does not bring them back (the claim would refuse them).
     pub incapable: usize,
     pub show_all: bool,
+    /// How many tasks the view listed before `SizingService::recommend` cut it to its
+    /// `limit` (`tasks.len()` when nothing was cut).
+    pub listed: usize,
 }
 
 fn priority_order(p: Priority) -> u8 {
@@ -501,6 +504,7 @@ pub fn rank_tasks(
         });
     }
     view.tasks.sort_by(compare);
+    view.listed = view.tasks.len();
     view
 }
 
@@ -748,6 +752,7 @@ impl SizingService {
         let mut view = self
             .rank_for(caller.agent.id, claimable.tasks, show_all)
             .await;
+        view.listed = view.tasks.len();
         view.tasks.truncate(limit);
         Ok(view)
     }
