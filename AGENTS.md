@@ -44,6 +44,14 @@ edit, check with `cargo check --all-targets` (add `--features pg-tests` when you
 pg-gated code) and run only the affected test file (`cargo nextest run -E 'binary(<file>)'`). Run
 `just lint` once, at the end of the task, before committing or pushing.
 
+Before pushing code, run the full SQLite suite (`cargo test`, or the configured full
+`cargo nextest run` command above) and `just lint` once. Run PostgreSQL store-matrix tests
+when changing store behavior and a local PostgreSQL test URL is available. Run
+`bash tests/helm.sh` for chart changes and `bash tests/smoke.sh` for container/runtime changes
+when their prerequisites are available. CI remains the final authority for its full matrix;
+do not repeat full-suite or clippy runs after every edit. See
+`docs/superpowers/specs/2026-12-10-local-build-speed-design.md` for local build measurements.
+
 **Waiting for other builds.** When several agents share a machine and you wait for a free
 build slot, count builds with `pgrep -x cargo` (the exact process name), never
 `pgrep -f "<pattern>"`: a `-f` pattern also matches your own waiting shell, so the loop never
