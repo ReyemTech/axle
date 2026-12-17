@@ -198,6 +198,7 @@ async fn estimate_revision_and_profile_editor_save_without_showing_private_notes
         .trim_start_matches("/ui/tasks/")
         .parse::<TaskId>()
         .unwrap();
+    let mut events = app.state.bus.subscribe();
     let page = app
         .post_form(
             &format!("/ui/tasks/{id}/estimate"),
@@ -216,6 +217,16 @@ async fn estimate_revision_and_profile_editor_save_without_showing_private_notes
     let task = app.state.store.get_task(id).await.unwrap().unwrap();
     assert_eq!(task.size, axle::store::TaskSize::Xl);
     assert_eq!(task.requirements.as_slice()[0].as_str(), "rust");
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, axle::events::Event::TaskChanged { id: changed, .. } if changed == id),
+            "{event:?}"
+        );
+    }
 
     let svc =
         axle::service::sizing::SizingService::new(app.state.store.clone(), app.state.clock.clone());
@@ -259,6 +270,11 @@ async fn estimate_revision_and_profile_editor_save_without_showing_private_notes
     assert_eq!(
         profile.state(&axle::store::CapabilityId::parse("rust").unwrap()),
         axle::store::CapabilityState::Incapable
+    );
+    let rust = axle::store::CapabilityId::parse("rust").unwrap();
+    assert_eq!(
+        profile.0.get(&rust).and_then(|entry| entry.note.as_deref()),
+        Some("PRIVATE NOTE")
     );
 }
 

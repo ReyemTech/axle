@@ -94,6 +94,11 @@ pub async fn save(
         .agent
         .parse()
         .map_err(|_| UiError::Invalid("Bad agent.".into()))?;
+    let svc = SizingService::new(state.store.clone(), state.clock.clone());
+    let current = svc
+        .profile(Caller::Human, id)
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
     let mut entries = Vec::new();
     for line in form
         .profile
@@ -107,13 +112,16 @@ pub async fn save(
                     .into(),
             )
         })?;
+        let note = crate::store::CapabilityId::parse(capability.trim())
+            .ok()
+            .and_then(|capability| current.0.get(&capability))
+            .and_then(|entry| entry.note.clone());
         entries.push(ProfileEntryInput {
             capability: capability.into(),
             state: state.into(),
-            note: None,
+            note,
         });
     }
-    let svc = SizingService::new(state.store.clone(), state.clock.clone());
     svc.set_profile(Caller::Human, id, &entries)
         .await
         .map_err(|e| UiError::Invalid(e.to_string()))?;

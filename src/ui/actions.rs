@@ -546,8 +546,14 @@ pub async fn revise_estimate(
         .collect();
     crate::service::sizing::parse_requirements(&requirements)
         .map_err(|e| UiError::Invalid(e.to_string()))?;
-    let sizing =
-        crate::service::sizing::SizingService::new(state.store.clone(), state.clock.clone());
+    let sizing = crate::service::sizing::SizingService::new(
+        state.store.clone(),
+        state.clock.clone(),
+    )
+    .with_events(
+        state.bus.clone(),
+        crate::delivery::engine::github::github_host(&state.config.github.api_url),
+    );
     let current = state
         .store
         .get_task(id)
