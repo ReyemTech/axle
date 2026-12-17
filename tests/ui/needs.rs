@@ -2925,6 +2925,13 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
         .app_drift
         .record(&app_report(&["merge_group"]), app.clock.now());
     let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &page,
+            "#needs-you[data-keep-drafts] form[action='/ui/github-app/check'] button"
+        ),
+        ["Check again"]
+    );
     let csrf = csrf_of(&page);
     let check = || async {
         app.post_form(
@@ -2974,6 +2981,17 @@ async fn check_again_clears_an_in_sync_app_and_is_throttled() {
         .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
     assert_eq!(checks(), before + 2);
+    // The button sits in the Needs you region that refreshes on axl:refresh; a focused
+    // button there is no draft, so that refresh runs (only text fields hold it).
+    let js = include_str!("../../static/app.js");
+    let fields = js
+        .split("var DRAFT_FIELDS = ")
+        .nth(1)
+        .and_then(|r| r.split(';').next())
+        .expect("app.js names the draft fields");
+    assert!(fields.contains("textarea") && fields.contains(":not([type=submit])"));
+    assert!(!fields.contains("button,") && !fields.contains("summary"));
+    assert!(js.contains("active.matches(DRAFT_FIELDS)"));
     assert!(app.state.app_drift.drift().is_none());
 }
 

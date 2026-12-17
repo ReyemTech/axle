@@ -572,12 +572,15 @@
     var sel = region.getAttribute("data-drafts-also");
     return sel ? Array.prototype.slice.call(document.querySelectorAll(sel)) : [];
   }
-  // The Needs you strip's own open state and its summary's focus are not drafts: the strip
-  // keeps refreshing while it is open. An open row's Reply is one.
+  // Only focus in a field being filled in holds a refresh: a focused button, link or
+  // summary does not (Check again, clicked or pressed, must let its refresh run).
+  var DRAFT_FIELDS = "textarea, select, [contenteditable]:not([contenteditable=false]), " +
+    "input:not([type=button]):not([type=submit]):not([type=reset]):not([type=image]):not([type=hidden])";
+  // The Needs you strip's own open state is not a draft: the strip keeps refreshing while it
+  // is open. An open row's Reply is one.
   function regionHasDraft(region) {
     var active = document.activeElement;
-    if (region.contains(active) && active !== region &&
-        !active.matches("details[data-needs-strip] > summary")) {
+    if (region.contains(active) && active !== region && active.matches(DRAFT_FIELDS)) {
       return true;
     }
     // A list hidden because its live count reached 0 is not a disclosure being read.
