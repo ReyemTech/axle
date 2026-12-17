@@ -1230,11 +1230,13 @@ impl RulePass {
                     }
                 }
             };
+            let ancestry = self.ancestry_pairs(&members).await?;
             let rebased = self.rebased(&key, snap, &members, ask.as_ref()).await?;
             out.sets.push(SiblingSet {
                 parent,
                 parent_task: parent_task.map(|t| t.id.as_uuid()),
                 members,
+                ancestry,
                 coordinator,
                 ask,
                 previous,
@@ -1487,6 +1489,80 @@ impl RulePass {
             })
             .await?;
         Ok(contains)
+    }
+
+    /// GitHub may truncate a PR's commit list. Cache the ancestry of every sibling pair on
+    /// the upper PR's head so loop detection and ordering use the commit graph even while
+    /// baseRefName is stale.
+    async fn ancestry_pairs(&self, members: &[SetMember]) -> StoreResult<Vec<(i64, i64)>> {
+        let mut pairs = Vec::new();
+        let (Some(ancestry), Some(repo)) = (
+            self.ancestry.as_ref(),
+            members
+                .iter()
+                .find_map(|m| m.snapshot.as_ref())
+                .and_then(|s| RepoRef::parse(&s.repo.path)),
+        ) else {
+            return Ok(pairs);
+        };
+        for upper in members {
+            let Some(upper_snap) = upper
+                .snapshot
+                .as_ref()
+                .filter(|s| !s.change.commits_complete && !s.change.head_sha.is_empty())
+            else {
+                continue;
+            };
+            let key = upper_snap.key();
+            let marks = self.store.engine_marks(&key).await?;
+            for lower in members {
+                let Some(lower_snap) = lower.snapshot.as_ref() else {
+                    continue;
+                };
+                if upper.number == lower.number
+                    || lower_snap.change.head_sha.is_empty()
+                    || stack_order::pushed(upper_snap, lower_snap)
+                {
+                    continue;
+                }
+                let rule = format!(
+                    "{}{}",
+                    stack_order::CONTAINS_PREFIX,
+                    lower_snap.change.head_sha
+                );
+                let contains = if let Some(mark) = marks
+                    .iter()
+                    .find(|m| m.rule == rule && m.head_sha == upper_snap.change.head_sha)
+                {
+                    mark.detail["contains"].as_bool()
+                } else {
+                    let Some(result) = ancestry
+                        .contains(
+                            &repo,
+                            &lower_snap.change.head_sha,
+                            &upper_snap.change.head_sha,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    self.store
+                        .put_engine_mark(&crate::store::EngineMarkWrite {
+                            key: &key,
+                            head_sha: &upper_snap.change.head_sha,
+                            rule: &rule,
+                            detail: &json!({ "contains": result }),
+                            now: self.clock.now(),
+                        })
+                        .await?;
+                    Some(result)
+                };
+                if contains == Some(true) {
+                    pairs.push((lower.number, upper.number));
+                }
+            }
+        }
+        Ok(pairs)
     }
 
     /// The system notes in `task`'s thread, as the comparator and the backfill read them.

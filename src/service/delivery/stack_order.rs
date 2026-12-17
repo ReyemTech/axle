@@ -540,7 +540,25 @@ impl DeliveryService {
             if pr.base_ref.as_deref() != Some(base)
                 && let Err(e) = client.retarget(&repo, number, base).await
             {
-                return Ok(Effect::Forge(e));
+                if e != crate::delivery::github::client::GhError::Unexpected(422) {
+                    return Ok(Effect::Forge(e));
+                }
+                // GitHub refuses changing the base of a registered stack. The REST
+                // 422 does not expose a stable machine-readable reason, so phrase the
+                // recovery command conditionally.
+                let subject = format!("Relink stack for PR #{number}");
+                let body = format!(
+                    "GitHub refused to retarget PR #{number} onto PR #{lower}'s branch `{}`: \
+                     {e}. If this PR is in a registered GitHub stack, unstack it and link it \
+                     again in the chosen order, bottom to top:\n\n`gh stack unstack {number} && \
+                     gh stack link {lower}..{number}`\n\nPR: {}",
+                    plain(base),
+                    pr.url
+                );
+                self.stack_note(task, subject, body, true).await?;
+                return Ok(Effect::Done(format!(
+                    "GitHub refused to retarget PR #{number}; posted stack relinking guidance"
+                )));
             }
         }
         let b = plain(base);

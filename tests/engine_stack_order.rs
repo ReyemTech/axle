@@ -462,7 +462,7 @@ store_matrix!(
 // 3 and 4. The coordinator does not hold the upper PR's task: that task's owner gets the
 // rebase commands. The full flow then: decision, push, retarget on the stub, stacked,
 // ordering task done. The human answers here; the agent variant is below.
-async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
+async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool) {
     let f = fx(store).await;
     let other = session(&f.store, &f.clock, "linux").await;
     let tp = f.task_pr(5, Some(&f.owner)).await;
@@ -472,7 +472,11 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
     f.stub.on(
         "PATCH",
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({}))],
+        vec![if retarget_refused {
+            StubResponse::json(422, json!({"message": "Pull request is part of a stack"}))
+        } else {
+            StubResponse::ok(json!({}))
+        }],
     );
     f.run(true).await;
     let order = f.order(tp).await;
@@ -587,15 +591,22 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
 store_matrix!(
     full_flow_answered_by_the_human,
     |store: Arc<dyn Store>| async move {
-        full_flow(store, false).await;
+        full_flow(store, false, false).await;
     }
 );
 
 store_matrix!(full_flow_answered_by_an_agent_post, |store: Arc<
     dyn Store,
 >| async move {
-    full_flow(store, true).await;
+    full_flow(store, true, false).await;
 });
+
+store_matrix!(
+    registered_stack_retarget_refusal_posts_relink_guidance,
+    |store: Arc<dyn Store>| async move {
+        full_flow(store, false, true).await;
+    }
+);
 
 // 3c. #6 is a draft and #7 is ready (the #394 / #396 case): a draft cannot merge first, so
 // Axle puts #7 at the bottom without asking. The ordering task holds the decision as its
@@ -1668,10 +1679,17 @@ store_matrix!(
         for _ in 0..3 {
             f.run(false).await;
         }
-        let retarget = f.needs_you_with("gh pr edit 7 --base feat/6").await;
-        assert_eq!(retarget.len(), 1, "{retarget:?}");
-        assert_eq!(retarget[0].to, Address::Human);
-        assert_eq!(retarget[0].task_id, Some(order.id));
+        if retarget_refused {
+            let relink = f.notes(t7, "Relink stack for PR #7").await;
+            assert_eq!(relink.len(), 1, "{relink:?}");
+            assert!(relink[0].contains("gh stack unstack 7"), "{relink:?}");
+            assert!(relink[0].contains("gh stack link 6..7"), "{relink:?}");
+        } else {
+            let retarget = f.needs_you_with("gh pr edit 7 --base feat/6").await;
+            assert_eq!(retarget.len(), 1, "{retarget:?}");
+            assert_eq!(retarget[0].to, Address::Human);
+            assert_eq!(retarget[0].task_id, Some(order.id));
+        }
         assert_eq!(
             f.needs_you_with("git rebase --onto origin/feat/6")
                 .await

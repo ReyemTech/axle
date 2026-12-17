@@ -239,6 +239,9 @@ pub struct SiblingSet {
     pub parent_task: Option<Uuid>,
     /// The set's PRs, lowest number first.
     pub members: Vec<SetMember>,
+    /// `(bottom, upper)` pairs proven by GitHub ancestry; used when GitHub cut commit lists
+    /// and has not yet updated the upper PR's base ref.
+    pub ancestry: Vec<(i64, i64)>,
     /// Who would be asked now.
     pub coordinator: Coordinator,
     /// The ordering task, once asked.
@@ -384,9 +387,17 @@ fn answer_post(thread: &[ThreadPost], prs: &[i64]) -> Option<(i64, OffsetDateTim
         .find_map(|p| bottom_of(&p.body, prs).map(|n| (n, p.at)))
 }
 
-/// The sibling another sibling already targets: the bottom of an order being carried out
-/// (a retarget happened). `None` while every sibling still targets the parent's branch.
+/// The sibling another sibling already depends on: the bottom of an order being carried out
+/// (a retarget happened, or its rebase reached GitHub before the base update). `None` while
+/// every sibling still targets the parent's branch and no ancestry proves a move.
 pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
+    bottom_in_place_with_ancestry(members, &[])
+}
+
+pub fn bottom_in_place_with_ancestry(
+    members: &[SetMember],
+    ancestry: &[(i64, i64)],
+) -> Option<i64> {
     members
         .iter()
         .find(|b| {
@@ -395,9 +406,11 @@ pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
             };
             members.iter().any(|m| {
                 m.number != b.number
-                    && m.snapshot
-                        .as_ref()
-                        .is_some_and(|s| s.change.target_branch == bs.change.source_branch)
+                    && m.snapshot.as_ref().is_some_and(|s| {
+                        s.change.target_branch == bs.change.source_branch
+                            || pushed(s, bs)
+                            || ancestry.contains(&(b.number, m.number))
+                    })
             })
         })
         .map(|b| b.number)
@@ -408,9 +421,17 @@ pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
 /// [`LOCKED_NOTE`]), since reversing it in place would make the branches depend on each
 /// other in a loop.
 pub fn effective_lower(thread: &[ThreadPost], members: &[SetMember]) -> Option<i64> {
+    effective_lower_with_ancestry(thread, members, &[])
+}
+
+pub fn effective_lower_with_ancestry(
+    thread: &[ThreadPost],
+    members: &[SetMember],
+    ancestry: &[(i64, i64)],
+) -> Option<i64> {
     let prs: Vec<i64> = members.iter().map(|m| m.number).collect();
     let chosen = answer(thread, &prs)?;
-    Some(bottom_in_place(members).unwrap_or(chosen))
+    Some(bottom_in_place_with_ancestry(members, ancestry).unwrap_or(chosen))
 }
 
 /// Green CI and no open review findings.
@@ -905,7 +926,7 @@ fn decide_set(
     };
     // A newer answer naming another bottom while the earlier order is partly carried out:
     // refused (once, with how to undo the moves), and the earlier order goes on.
-    let lower = match bottom_in_place(&set.members) {
+    let lower = match bottom_in_place_with_ancestry(&set.members, &set.ancestry) {
         Some(b) if b != chosen => {
             let noted = ask
                 .thread
@@ -1123,11 +1144,27 @@ mod tests {
                     }
                 })
                 .collect(),
+            ancestry: Vec::new(),
             coordinator,
             ask,
             previous: None,
             rebased: false,
         }
+    }
+
+    #[test]
+    fn stale_base_still_detects_the_rebased_bottom_from_commit_ancestry() {
+        let mut s = set(&[8, 9], Coordinator::Human, None);
+        let upper = s.members.iter_mut().find(|m| m.number == 9).unwrap();
+        let snap = upper.snapshot.as_mut().unwrap();
+        // GitHub has the rebased commit ancestry, but has not updated baseRefName yet.
+        snap.change.target_branch = "feat/b".into();
+        snap.change.commits_complete = false;
+        s.ancestry.push((8, 9));
+        assert_eq!(
+            bottom_in_place_with_ancestry(&s.members, &s.ancestry),
+            Some(8)
+        );
     }
 
     fn asked(coordinator: Option<Uuid>, posts: &[(bool, &str)]) -> OrderAsk {
