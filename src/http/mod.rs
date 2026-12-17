@@ -258,7 +258,9 @@ async fn metrics(State(state): State<AppState>) -> Response {
     // listener), each sample labelled with its role.
     let body = match supervised_worker(&state) {
         Some(worker) if state.config.worker_metrics_bind.is_none() => {
-            let theirs = ask_worker(worker, "/metrics", None).await.unwrap_or_default();
+            let theirs = ask_worker(worker, "/metrics", None)
+                .await
+                .unwrap_or_default();
             crate::supervise::metrics::merge(&own, &theirs)
         }
         _ => own,

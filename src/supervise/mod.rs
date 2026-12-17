@@ -99,7 +99,10 @@ pub enum Outcome {
     /// Stopped by the signal, or because a child exited cleanly.
     Stopped,
     /// `child` failed `failures` times within the window.
-    GaveUp { child: &'static str, failures: usize },
+    GaveUp {
+        child: &'static str,
+        failures: usize,
+    },
 }
 
 impl Outcome {
@@ -334,7 +337,10 @@ async fn terminate(child: &mut Child, grace: Duration, name: &str, sink: &Sink) 
     if tokio::time::timeout(grace, child.wait()).await.is_err() {
         say(
             sink,
-            &format!("{name} did not stop within {}s; killing it", grace.as_secs()),
+            &format!(
+                "{name} did not stop within {}s; killing it",
+                grace.as_secs()
+            ),
         );
         let _ = child.kill().await;
     }

@@ -58,13 +58,16 @@ fn lines_in(path: &Path) -> usize {
 }
 
 /// Runs until signalled, writing `term` on SIGTERM and exiting 0.
-const TRAPS_TERM: &str =
-    "trap 'echo term > \"$(dirname \"$0\")/term-$(basename \"$0\")\"; exit 0' TERM\nwhile :; do sleep 0.05; done";
+const TRAPS_TERM: &str = "trap 'echo term > \"$(dirname \"$0\")/term-$(basename \"$0\")\"; exit 0' TERM\nwhile :; do sleep 0.05; done";
 
 #[tokio::test]
 async fn a_failing_child_is_restarted_with_backoff_then_given_up_on() {
     let dir = temp_dir("flaky");
-    let flaky = child(&dir, "flaky", "echo run >> \"$(dirname \"$0\")/runs\"\nexit 3");
+    let flaky = child(
+        &dir,
+        "flaky",
+        "echo run >> \"$(dirname \"$0\")/runs\"\nexit 3",
+    );
     let steady = child(&dir, "steady", TRAPS_TERM);
     let (sink, lines) = capture();
     let started = Instant::now();
@@ -87,18 +90,34 @@ async fn a_failing_child_is_restarted_with_backoff_then_given_up_on() {
     assert!(started.elapsed() >= Duration::from_millis(140));
     // The other child was stopped with SIGTERM.
     assert!(dir.join("term-steady").exists());
-    let log: Vec<String> = lines.lock().unwrap().iter().map(|(_, l)| l.clone()).collect();
-    for wait in ["restarting in 20 ms", "restarting in 40 ms", "restarting in 80 ms"] {
+    let log: Vec<String> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, l)| l.clone())
+        .collect();
+    for wait in [
+        "restarting in 20 ms",
+        "restarting in 40 ms",
+        "restarting in 80 ms",
+    ] {
         assert!(log.iter().any(|l| l.contains(wait)), "{wait}: {log:?}");
     }
-    assert!(log.iter().any(|l| l.contains("flaky exited with status 3")), "{log:?}");
+    assert!(
+        log.iter().any(|l| l.contains("flaky exited with status 3")),
+        "{log:?}"
+    );
     assert!(log.iter().any(|l| l.contains("giving up")), "{log:?}");
 }
 
 #[tokio::test]
 async fn failures_outside_the_window_do_not_count() {
     let dir = temp_dir("window");
-    let flaky = child(&dir, "flaky", "echo run >> \"$(dirname \"$0\")/runs\"\nexit 1");
+    let flaky = child(
+        &dir,
+        "flaky",
+        "echo run >> \"$(dirname \"$0\")/runs\"\nexit 1",
+    );
     let policy = Policy {
         window: Duration::from_millis(1),
         ..quick()
@@ -165,7 +184,12 @@ async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
     .expect("killed in time");
     assert_eq!(outcome, Outcome::Stopped);
     assert!(started.elapsed() >= Duration::from_millis(400));
-    let log: Vec<String> = lines.lock().unwrap().iter().map(|(_, l)| l.clone()).collect();
+    let log: Vec<String> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, l)| l.clone())
+        .collect();
     assert!(log.iter().any(|l| l.contains("did not stop")), "{log:?}");
 }
 
@@ -188,15 +212,28 @@ async fn a_clean_exit_stops_the_other_child_and_the_supervisor() {
 #[tokio::test]
 async fn every_child_line_carries_its_name_and_stream() {
     let dir = temp_dir("prefix");
-    let web = child(&dir, "web", "echo hello\necho oops >&2\nprintf 'no newline'\nexit 0");
+    let web = child(
+        &dir,
+        "web",
+        "echo hello\necho oops >&2\nprintf 'no newline'\nexit 0",
+    );
     let (sink, lines) = capture();
     run(vec![web], quick(), std::future::pending(), sink).await;
     // The readers may finish just after the child: give them a moment.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let lines = lines.lock().unwrap().clone();
-    assert!(lines.contains(&(Stream::Out, "[web] hello\n".into())), "{lines:?}");
-    assert!(lines.contains(&(Stream::Err, "[web] oops\n".into())), "{lines:?}");
-    assert!(lines.contains(&(Stream::Out, "[web] no newline\n".into())), "{lines:?}");
+    assert!(
+        lines.contains(&(Stream::Out, "[web] hello\n".into())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&(Stream::Err, "[web] oops\n".into())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&(Stream::Out, "[web] no newline\n".into())),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]

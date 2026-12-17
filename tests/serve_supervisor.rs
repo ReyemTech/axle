@@ -92,7 +92,10 @@ async fn serve_runs_a_web_and_a_worker_process_that_share_events() {
     {
         let log = log.clone();
         std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
                 log.lock().unwrap().push(line);
             }
         });
@@ -161,7 +164,10 @@ async fn serve_runs_a_web_and_a_worker_process_that_share_events() {
     {
         let log = log.lock().unwrap();
         assert!(log.iter().any(|l| l.starts_with("[web] axl:")), "{log:?}");
-        assert!(log.iter().any(|l| l.starts_with("[worker] axl:")), "{log:?}");
+        assert!(
+            log.iter().any(|l| l.starts_with("[worker] axl:")),
+            "{log:?}"
+        );
         assert!(
             log.iter().any(|l| l.starts_with("axl: supervisor:")),
             "{log:?}"
@@ -184,6 +190,12 @@ async fn serve_runs_a_web_and_a_worker_process_that_share_events() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(status.success(), "{status:?}");
-    assert!(get(&format!("{web}/healthz"), None).await.is_none(), "web still up");
-    assert!(get(&format!("{worker}/healthz"), None).await.is_none(), "worker still up");
+    assert!(
+        get(&format!("{web}/healthz"), None).await.is_none(),
+        "web still up"
+    );
+    assert!(
+        get(&format!("{worker}/healthz"), None).await.is_none(),
+        "worker still up"
+    );
 }

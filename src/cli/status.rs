@@ -495,7 +495,9 @@ fn role_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
 fn worker_line(ready: &crate::client::api::Readiness) -> Option<StatusLine> {
     let worker = ready.worker.as_deref()?;
     let row = match (worker.status.as_deref(), worker.leader) {
-        (Some("ok"), Some(true)) => line("worker", "ready (holds the leader lease)", None).kind(Kind::Ok),
+        (Some("ok"), Some(true)) => {
+            line("worker", "ready (holds the leader lease)", None).kind(Kind::Ok)
+        }
         (Some("ok"), _) => line("worker", "ready (standby)", None).kind(Kind::Ok),
         (Some("unavailable"), _) => {
             line("worker", "not ready (its database check fails)", None).kind(Kind::Warn)

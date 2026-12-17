@@ -49,9 +49,8 @@ async fn cluster_locks_exclude_across_stores_on_one_file_and_release_on_drop() {
 
     // Keys in the other order wait for the same locks, and get them once dropped.
     let b2 = b.clone();
-    let waiter = tokio::spawn(async move {
-        b2.cluster_lock(ClusterLock::WakeRouting, &[q, p]).await
-    });
+    let waiter =
+        tokio::spawn(async move { b2.cluster_lock(ClusterLock::WakeRouting, &[q, p]).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiter.is_finished(), "the other store waits");
     drop(held);
