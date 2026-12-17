@@ -1323,7 +1323,7 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(known_rows.len(), 1);
-        assert_ne!(known_rows[0].session, Some(incapable.session.id));
+        assert_ne!(known_rows[0].session_id, Some(incapable.session.id));
         assert_eq!(unknown_rows.len(), 1, "unknown profile remains eligible");
     }
 );
