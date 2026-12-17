@@ -1929,10 +1929,8 @@ async fn the_nav_and_the_top_bar_lead_to_the_needs_page() {
         ["page"]
     );
     let pulse = app.get("/ui/pulse", Some(&cookie)).await;
-    assert_eq!(
-        href_of(&pulse, "a.pulse-item[title^='Plans to approve']"),
-        "/ui/needs"
-    );
+    let need = pulse.tips("a.pulse-item[href='/ui/needs']");
+    assert!(need[0].starts_with("Plans to approve"), "{need:?}");
     // The tab's count follows the top bar's live refresh: the pulse fragment swaps it in out
     // of band (the page renders it in place, not out of band).
     assert!(attrs(&board, "#tab-need-count", "hx-swap-oob").is_empty());

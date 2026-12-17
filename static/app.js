@@ -170,12 +170,18 @@
   labelSendHints();
   document.addEventListener("htmx:load", labelSendHints);
 
-  // Search narrows the selectable items (cards, agents) by their text.
+  // Search narrows the selectable items (cards, agents) by their text, tips left out.
+  function shownText(el) {
+    if (!el.querySelector(".tip")) return el.textContent;
+    var copy = el.cloneNode(true);
+    copy.querySelectorAll(".tip").forEach(function (t) { t.remove(); });
+    return copy.textContent;
+  }
   function applySearch() {
     var search = document.getElementById("search");
     var q = search ? search.value.trim().toLowerCase() : "";
     document.querySelectorAll("[data-nav]").forEach(function (el) {
-      el.hidden = q !== "" && el.textContent.toLowerCase().indexOf(q) < 0;
+      el.hidden = q !== "" && shownText(el).toLowerCase().indexOf(q) < 0;
     });
     // Per-card Ack forms sit beside their card (outside the article so live swaps keep their
     // CSRF token); they hide and show together with it.
@@ -732,6 +738,60 @@
       e.preventDefault();
     }
   });
+
+  // Tips (ui::tipped) show on hover and focus in CSS; Esc hides the open one until the
+  // pointer and focus have left it (WCAG 1.4.13, dismissible).
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll(".has-tip:hover, .has-tip:focus-within").forEach(function (t) {
+      t.setAttribute("data-tip-off", "");
+    });
+  });
+  ["mouseout", "focusout"].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      var t = e.target instanceof Element ? e.target.closest(".has-tip[data-tip-off]") : null;
+      if (!t) return;
+      setTimeout(function () {
+        if (!t.matches(":hover, :focus-within")) t.removeAttribute("data-tip-off");
+      }, 0);
+    });
+  });
+
+  // Without CSS anchor positioning a tip is placed from here, fixed to the viewport under
+  // its element (above it near the bottom), so a scrolling board column never clips it. An
+  // open tip follows its element when the page or a column scrolls, or the window resizes.
+  if (!(window.CSS && CSS.supports("position-anchor: --tip") && CSS.supports("anchor-scope: --tip"))) {
+    var placeTip = function (t) {
+      var tip = t.querySelector(":scope > .tip");
+      if (!tip) return;
+      var r = t.getBoundingClientRect();
+      tip.style.position = "fixed";
+      tip.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 328)) + "px";
+      tip.style.top = (r.bottom + 4) + "px";
+      requestAnimationFrame(function () {
+        var h = tip.getBoundingClientRect().height;
+        if (r.bottom + 4 + h > window.innerHeight && r.top - 4 - h >= 0) {
+          tip.style.top = (r.top - 4 - h) + "px";
+        }
+      });
+    };
+    ["mouseover", "focusin"].forEach(function (name) {
+      document.addEventListener(name, function (e) {
+        var t = e.target instanceof Element ? e.target.closest(".has-tip") : null;
+        if (t) placeTip(t);
+      });
+    });
+    var tipFrame = 0;
+    var followTips = function () {
+      if (tipFrame) return;
+      tipFrame = requestAnimationFrame(function () {
+        tipFrame = 0;
+        document.querySelectorAll(".has-tip:hover, .has-tip:focus-within").forEach(placeTip);
+      });
+    };
+    document.addEventListener("scroll", followTips, { capture: true, passive: true });
+    window.addEventListener("resize", followTips, { passive: true });
+  }
 
   // The board's Key closes on a click outside it or on Escape.
   function closeKeys(except) {

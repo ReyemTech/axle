@@ -31,8 +31,9 @@
 </section>
 
 <section class="gallery-group" id="gallery-chip" data-gallery="chip">
-  {% call layout::section_head("g-chip", "Chips", "ui::chip, ui::chip_link, ui::chip_quiet") %}{% endcall %}
+  {% call layout::section_head("g-chip", "Chips", "ui::chip, ui::chip_link, ui::chip_quiet, ui::tipped") %}{% endcall %}
   <p class="card-chips">{% for (kind, word) in chips %}{% call ui::chip(kind, word) %}{% endcall %} {% endfor %}{% call ui::chip_link("ci-ok", "CI passing", "https://github.com/", "Open the PR's checks") %}{% endcall %} {% call ui::chip_quiet("follows", "merged into feat/base") %}{% endcall %} {% call ui::short_id("axl-0000005d") %}{% endcall %}</p>
+  <p class="card-chips" data-gallery-tips>{% call ui::chip("blocked-by", "Blocked by axl-0000005e", "Waits for axl-0000005e to be merged") %}{% endcall %} {% call ui::chip_quiet("follows", "follows its stack", "Merged into its stack parent's branch") %}{% endcall %}</p>
 </section>
 
 <section class="gallery-group" id="gallery-picker" data-gallery="picker">

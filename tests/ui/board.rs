@@ -1140,7 +1140,7 @@ mod shipping {
             select_texts(&page, &format!("{SHIPPING} [data-chip=ship-removed]")),
             ["Removed from queue · below it, #80 failed"]
         );
-        let tip = page.attrs(&format!("{SHIPPING} [data-chip=ship-removed]"), "title");
+        let tip = page.tips(&format!("{SHIPPING} [data-chip=ship-removed]"));
         assert_eq!(tip.len(), 1);
         assert!(tip[0].contains("GitHub reason: merge group checks failed"));
         assert!(tip[0].contains("Failed jobs: lint, build-tests"));
@@ -1289,7 +1289,7 @@ mod shipping {
         assert_eq!(tags().await, ["Ready to merge · high risk"]);
         assert_eq!(card_tags().await, ["Ready to merge · high risk"]);
         let page = app.get("/ui/board", Some(&cookie)).await;
-        let tip = page.attrs(&format!("{SHIPPING} [data-chip=ship-ready]"), "title");
+        let tip = page.tips(&format!("{SHIPPING} [data-chip=ship-ready]"));
         assert_eq!(tip.len(), 1);
         assert!(
             tip[0].contains("High risk: auto-merge leaves this merge to you"),
@@ -2136,6 +2136,29 @@ mod priority {
         format!("{cookie}; {}", cookie_pair(&set.set_cookie.unwrap()))
     }
 
+    /// The chip's explanation is a tip, not a `title`: focusable in both densities and
+    /// described by an element holding the words, each id unique on the board.
+    #[tokio::test]
+    async fn priority_chip_tip_is_focusable_and_described() {
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        with_priority(&app, &web, "u", Priority::Urgent).await;
+        with_priority(&app, &web, "h", Priority::High).await;
+        let compact = compact_cookie(&app, &cookie).await;
+        for c in [&cookie, &compact] {
+            let page = app.get("/ui/board", Some(c)).await;
+            let chip = ".card [data-chip^=priority-]";
+            assert_eq!(page.attrs(chip, "tabindex"), ["0", "0"], "{c}");
+            assert!(page.attrs(chip, "title").is_empty(), "{c}");
+            for tip in page.tips(chip) {
+                assert_eq!(tip, "Task priority: agents pick higher priority work first");
+            }
+            let ids = page.attrs(chip, "aria-describedby");
+            assert_ne!(ids[0], ids[1], "{c}");
+        }
+    }
+
     #[tokio::test]
     async fn priority_chip_words() {
         let app = app().await;
@@ -2704,14 +2727,6 @@ async fn a_stuck_stacked_pr_gets_its_own_chip_on_the_card() {
 use axle::domain::short_id;
 
 /// The `title` of every element matching `css`.
-fn titles_of(page: &Page, css: &str) -> Vec<String> {
-    let sel = Selector::parse(css).unwrap();
-    page.html()
-        .select(&sel)
-        .filter_map(|e| e.value().attr("title").map(str::to_string))
-        .collect()
-}
-
 #[tokio::test]
 async fn open_work_its_blockers_gate_sits_in_a_blocked_lane_until_they_finish() {
     let app = app().await;
@@ -2761,14 +2776,14 @@ async fn open_work_its_blockers_gate_sits_in_a_blocked_lane_until_they_finish() 
         select_texts(&board, &format!("{open} > header .count")),
         ["4"]
     );
-    // The badge names the oldest blocker by short id, "+1" for the other; the hover has both
-    // titles.
+    // The badge names the oldest blocker by short id, "+1" for the other; its tip (hover,
+    // focus or tap) has both titles.
     let chip = format!("#task-{} .chip[data-chip=blocked-by]", client.id);
     assert_eq!(
         select_texts(&board, &chip),
         [format!("Blocked by {} +1", short_id(schema.id))]
     );
-    let tip = &titles_of(&board, &chip)[0];
+    let tip = &board.tips(&chip)[0];
     assert!(
         tip.contains("Migrate the schema") && tip.contains("Ship the api"),
         "{tip}"

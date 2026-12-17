@@ -15,7 +15,7 @@
     <div class="task-meta">
       <span class="status" data-aspect="{{ task.aspect }}">{% call ui::state(task.aspect, task.label) %}{% endcall %}</span>
       {% call ui::pill(task.project) %}{% endcall %}
-      <span class="priority" data-priority="{{ task.priority }}" title="Task priority: agents pick higher priority work first">priority: {{ task.priority }}</span>
+      {% call(tid) ui::tipped("Task priority: agents pick higher priority work first") %}<span class="priority" data-priority="{{ task.priority }}" tabindex="0" aria-describedby="{{ tid }}">priority: {{ task.priority }}</span>{% endcall %}
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}

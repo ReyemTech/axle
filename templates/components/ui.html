@@ -26,31 +26,43 @@
 <span class="aspect" data-aspect="{{ aspect }}" aria-hidden="true"></span>{{ caller() }}
 {%- endmacro %}
 
-{#- A text chip: `kind` styles it (`data-chip`), the word carries the meaning. -#}
+{#- A tip: words that explain an element, shown beside it on hover, keyboard focus or a tap,
+    and read as its description (`aria-describedby`); never only a `title`, which keyboard
+    and touch never show. The call's body is the element and takes the tip's id:
+    `{% call(tid) ui::tipped(text) %}<span tabindex="0" aria-describedby="{{ tid }}">…</span>{% endcall %}`
+    (a link or button is focusable already: no `tabindex`). An empty tip renders the body
+    alone with an empty id. Esc hides an open tip (static/app.js). See DESIGN.md "Tips". -#}
+{% macro tipped(tipped_words) -%}
+{#- Names here are unlike the callers' (`text`, `tid`): a call's body sees this macro's names. -#}
+{% if tipped_words.is_empty() %}{{ caller("") }}{% else %}{% let tipped_id = crate::ui::components::tip_id() %}<span class="has-tip">{{ caller(tipped_id.as_str()) }}<span class="tip" id="{{ tipped_id }}" aria-hidden="true">{{ tipped_words }}</span></span>{% endif %}
+{%- endmacro %}
+
+{#- A text chip: `kind` styles it (`data-chip`), the word carries the meaning; a `title` is
+    its tip, which makes the chip focusable. -#}
 {% macro chip(kind, text, title = "", extra = "") -%}
-<span class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
+{% call(tid) tipped(title) %}<span class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}"{% if !tid.is_empty() %} tabindex="0" aria-describedby="{{ tid }}"{% endif %}>{{ text }}</span>{% endcall %}
 {%- endmacro %}
 
 {#- A chip that links out (a PR, its checks, a release): opens in a new tab, no referrer. -#}
 {% macro chip_link(kind, text, href, title = "", extra = "") -%}
-<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}" rel="noopener noreferrer" target="_blank"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
+{% call(tid) tipped(title) %}<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}" rel="noopener noreferrer" target="_blank"{% if !tid.is_empty() %} aria-describedby="{{ tid }}"{% endif %}>{{ text }}</a>{% endcall %}
 {%- endmacro %}
 
 {#- A chip that links inside the UI (same tab, boosted like any link). -#}
 {% macro chip_nav(kind, text, href, title = "", extra = "") -%}
-<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
+{% call(tid) tipped(title) %}<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}"{% if !tid.is_empty() %} aria-describedby="{{ tid }}"{% endif %}>{{ text }}</a>{% endcall %}
 {%- endmacro %}
 
 {#- A quiet chip (Rule Strong outline, muted text) for facts that are not alerts. -#}
 {% macro chip_quiet(kind, text, title = "") -%}
-<span class="chip quiet" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
+{% call(tid) tipped(title) %}<span class="chip quiet" data-chip="{{ kind }}"{% if !tid.is_empty() %} tabindex="0" aria-describedby="{{ tid }}"{% endif %}>{{ text }}</span>{% endcall %}
 {%- endmacro %}
 
 {#- Where an engine row's data came from and why it ran (`store::Source`): the origin and each
     read path as quiet text chips, the origin's detail (a webhook's event and delivery id)
     beside them; rows from before sources were recorded say so. -#}
 {% macro source(s) -%}
-{% if let Some(s) = s %}<span class="engine-source"><span class="chip quiet" data-chip="source" title="Why it ran">{{ s.origin }}</span>{% if let Some(d) = s.detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}{% for r in s.reads %} <span class="chip quiet" data-chip="read-path" title="Read through">{{ r.label() }}</span>{% endfor %}</span>{% else %}<span class="muted">not recorded</span>{% endif %}
+{% if let Some(s) = s %}<span class="engine-source">{% call chip_quiet("source", s.origin, "Why it ran") %}{% endcall %}{% if let Some(d) = s.detail %} <span class="muted engine-source-detail">{{ d }}</span>{% endif %}{% for r in s.reads %} {% call chip_quiet("read-path", r.label(), "Read through") %}{% endcall %}{% endfor %}</span>{% else %}<span class="muted">not recorded</span>{% endif %}
 {%- endmacro %}
 
 {#- A task's short id (`axl-` and eight hex digits), mono and muted. -#}

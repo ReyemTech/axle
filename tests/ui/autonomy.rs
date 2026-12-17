@@ -14,8 +14,12 @@ use serde_json::json;
 
 const WEB: &str = "github.com/acme/web";
 
+/// The words the page shows (tips, shown on hover or focus, left out).
 fn words(page: &Page) -> String {
-    page.text().split_whitespace().collect::<Vec<_>>().join(" ")
+    shown_text(page.html().root_element(), " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 async fn set_mode(app: &App, a: &Resolved, mode: &str) {
