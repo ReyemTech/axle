@@ -18,12 +18,13 @@ use axle::events::{Event, EventBus};
 use axle::service::autonomy::{AutonomyService, TickReport};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{MessageService, NewMessage};
+use axle::service::sizing::NewEstimate;
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
 use axle::service::wake::WakeService;
 use axle::settings::SettingScope;
 use axle::store::{
-    AccountKey, AttemptQuery, LimitReport, LimitSource, LimitWindow, NewUsage, Priced, Pricer,
-    Store, UsageBatch, UsageCounts,
+    AccountKey, AttemptQuery, CapabilityProfile, LimitReport, LimitSource, LimitWindow, NewUsage,
+    Priced, Pricer, Store, UsageBatch, UsageCounts,
 };
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -1253,6 +1254,79 @@ store_matrix!(subagent_hold_survives_a_busy_host, |store: Arc<
     assert_eq!(stop.blocked, 0, "the running subagent still holds the stop");
     assert_eq!(env.get(task.id).await.status, TaskStatus::Claimed);
 });
+
+store_matrix!(
+    pickup_fit_filters_incapable_and_keeps_unknown,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.set(SettingScope::User, "work.wake_on_new_task", json!(false))
+            .await;
+        let capable = env.session_on(PA, "host-capable").await;
+        let incapable = env.session_on(PA, "host-incapable").await;
+        let unknown = env.session_on(PA, "host-unknown").await;
+        for s in [&capable, &incapable, &unknown] {
+            env.subscription(s).await;
+            env.idle_for(s, 20).await;
+            env.alive(s).await;
+        }
+        let capable_profile = CapabilityProfile::from_stored(r#"{"rust":{"state":"capable"}}"#);
+        let incapable_profile = CapabilityProfile::from_stored(r#"{"rust":{"state":"incapable"}}"#);
+        env.store
+            .set_agent_capabilities(capable.agent.id, &capable_profile)
+            .await
+            .unwrap();
+        env.store
+            .set_agent_capabilities(incapable.agent.id, &incapable_profile)
+            .await
+            .unwrap();
+        let project = capable.agent.project_id.unwrap();
+        let make = |title: &str, requirement: &str| NewTask {
+            project_id: project,
+            title: title.into(),
+            estimate: NewEstimate {
+                requirements: vec![requirement.into()],
+                ..NewEstimate::default()
+            },
+            ..NewTask::default()
+        };
+        let unknown_task = env
+            .tasks
+            .create(Caller::Human, make("unknown fit", "go"))
+            .await
+            .unwrap();
+        let known_task = env
+            .tasks
+            .create(Caller::Human, make("known fit", "rust"))
+            .await
+            .unwrap();
+        env.mode(&capable, "pickup").await;
+        let report = env.autonomy.tick().await.unwrap();
+        assert_eq!(report.routed, 2);
+        let attempts = |task| AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: None,
+            task: Some(task),
+            from_agent: None,
+            triggers: Some(vec![WakeTrigger::AutonomyPickup]),
+            since: T0 - Duration::days(1),
+            per_prompt: false,
+        };
+        let known_rows = env
+            .store
+            .wake_attempts(&attempts(known_task.id), 20)
+            .await
+            .unwrap();
+        let unknown_rows = env
+            .store
+            .wake_attempts(&attempts(unknown_task.id), 20)
+            .await
+            .unwrap();
+        assert_eq!(known_rows.len(), 1);
+        assert_ne!(known_rows[0].session, Some(incapable.session.id));
+        assert_eq!(unknown_rows.len(), 1, "unknown profile remains eligible");
+    }
+);
 
 store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
     dyn Store,

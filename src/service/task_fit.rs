@@ -118,3 +118,48 @@ pub fn include_candidate(hard_eligible: bool, fit: Fit, show_all: bool) -> bool 
         && fit.match_state != RequirementMatch::Incapable
         && (show_all || fit.bucket != FitBucket::Unknown)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requirements() -> TaskRequirements {
+        TaskRequirements::parse(&["rust".to_owned()]).unwrap()
+    }
+
+    #[test]
+    fn explicit_incapable_is_excluded_but_unknown_stays_eligible() {
+        let req = requirements();
+        let rust = CapabilityId::parse("rust").unwrap();
+        let incapable = BTreeMap::from([(rust.clone(), CapabilityState::Incapable)]);
+        let unknown = BTreeMap::new();
+        let incapable_fit = capability_fit(&req, &incapable);
+        let unknown_fit = capability_fit(&req, &unknown);
+        assert!(!include_candidate(true, incapable_fit, true));
+        assert!(include_candidate(true, unknown_fit, true));
+    }
+
+    #[test]
+    fn known_capable_fit_ranks_above_unknown() {
+        let req = requirements();
+        let rust = CapabilityId::parse("rust").unwrap();
+        let capable = BTreeMap::from([(rust, CapabilityState::Capable)]);
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let known = RankedFit {
+            fit: capability_fit(&req, &capable),
+            priority: 0,
+            created_at: now,
+            stable_id: 1,
+        };
+        let unknown = RankedFit {
+            fit: capability_fit(&req, &BTreeMap::new()),
+            priority: 0,
+            created_at: now,
+            stable_id: 2,
+        };
+        assert_eq!(
+            compare_ranked(&known, &unknown, now),
+            std::cmp::Ordering::Less
+        );
+    }
+}
