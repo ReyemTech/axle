@@ -50,5 +50,14 @@
       "sortable.LICENSE": "e94dfc31e800d169257569db270457c9f028440c9ccae41e7eb78b2db18f1298"
     },
     "source": "https://registry.npmjs.org/sortablejs/-/sortablejs-1.15.7.tgz"
+  },
+  "@highlightjs/cdn-assets": {
+    "version": "11.13.0",
+    "vendoredVersion": "11.13.0",
+    "files": {
+      "highlight.min.js": "06304a5de1d3fa5b5d4029e6036b083d061e9f023f27e1ee9cc03a504fa92aba",
+      "highlight.LICENSE": "6c081431591d9df696c82dc598fe1423765b8a299b200ed00b281afd0f64c490"
+    },
+    "source": "https://registry.npmjs.org/@highlightjs/cdn-assets/-/cdn-assets-11.13.0.tgz"
   }
 }
