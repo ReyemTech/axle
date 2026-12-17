@@ -590,21 +590,23 @@ impl ShipTag {
     /// included, and the Reopen rule sends it back to claimed on new unresolved threads (see
     /// `service::delivery::readiness`). A claimed task with an open PR is never Ready.
     pub fn with_readiness(self, stack: &[TaskPr], github: bool, status: TaskStatus) -> Self {
-        self.with_queue_removals(stack, &HashMap::new(), github, status)
+        self.with_snapshot_blockers(stack, &HashMap::new(), github, status)
     }
 
-    /// A merge tag judged by GitHub's rows and queue removals still at their current head.
-    pub fn with_queue_removals(
+    /// A merge tag judged by GitHub's rows and the blockers only the PRs' snapshots show
+    /// (`readiness::snapshot_blockers`: queue removals still at their current head,
+    /// unresolved review threads).
+    pub fn with_snapshot_blockers(
         self,
         stack: &[TaskPr],
-        removals: &HashMap<String, crate::service::delivery::readiness::RemovedFromQueue>,
+        removals: &HashMap<String, crate::service::delivery::readiness::Blocker>,
         github: bool,
         status: TaskStatus,
     ) -> Self {
         if !matches!(self, Self::NeedsMerge(_)) || !github || status != TaskStatus::Delivering {
             return self;
         }
-        match crate::service::delivery::readiness::merge_readiness_with_removals(stack, removals) {
+        match crate::service::delivery::readiness::merge_readiness_with_blockers(stack, removals) {
             Readiness::Ready => Self::ReadyToMerge(None),
             Readiness::NotReady(r) if matches!(r.blocker, Blocker::RemovedFromQueue(_)) => {
                 Self::RemovedFromQueue(r)
@@ -2166,14 +2168,14 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
     {
         let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
         (
-            super::delivery::queue_removals(&*state.store, &host, &stack).await?,
+            super::delivery::snapshot_blockers(&*state.store, &host, &stack).await?,
             super::auto_merge::merge_risks(&*state.store, &host, [&stack[..]]).await?,
         )
     } else {
         (HashMap::new(), HashMap::new())
     };
     card.ship = ship_tag_one(task, delivery.as_ref(), &stack).map(|tag| {
-        tag.with_queue_removals(
+        tag.with_snapshot_blockers(
             &stack,
             &removals,
             delivery.as_ref().is_some_and(|d| d.github_enabled),
@@ -2391,7 +2393,8 @@ impl StageBoard {
         let removals = if removal_rows.is_empty() {
             HashMap::new()
         } else {
-            super::delivery::queue_removals(&*self.store, &self.engine_host, &removal_rows).await?
+            super::delivery::snapshot_blockers(&*self.store, &self.engine_host, &removal_rows)
+                .await?
         };
         // The risk tier of each delivering GitHub task's current PR, in one read.
         let risks = super::auto_merge::merge_risks(
@@ -2409,7 +2412,7 @@ impl StageBoard {
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
             let tag = tag
                 .clone()
-                .with_queue_removals(
+                .with_snapshot_blockers(
                     stack,
                     &removals,
                     self.github.contains(&t.project_id),

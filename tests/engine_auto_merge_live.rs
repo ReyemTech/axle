@@ -2362,3 +2362,109 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    a_queued_pr_with_an_unresolved_blocking_thread_is_taken_out_once,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false).await }
+);
+
+store_matrix!(
+    a_dequeue_decided_on_an_older_head_sends_nothing,
+    |store: Arc<dyn Store>| async move { queued_with_open_thread(store, true).await }
+);
+
+async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool) {
+    {
+        // #453: queued (by anyone) while a P1 thread raised on an earlier head is still
+        // unresolved, with a clean Codex round on the new head.
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        s.threads = serde_json::from_value(json!({
+            "complete": true,
+            "items": [{
+                "resolved": false, "outdated": true, "path": "docs/guide.md", "line": 1,
+                "first": {
+                    "id": "T1",
+                    "author": {"login": "chatgpt-codex-connector[bot]", "bot": true},
+                    "body": "**![P1 Badge](x) Land stateless MCP first**\n\nWhy.",
+                    "created_at": "2026-12-13T01:00:00Z", "url": null
+                }
+            }]
+        }))
+        .unwrap();
+        f.store_snap(&s).await;
+        if !moved {
+            f.live(9, &head, "clean");
+        }
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "dequeuePullRequest",
+            vec![StubResponse::ok(json!({
+                "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+            }))],
+        );
+        let dequeues = || {
+            f.stub
+                .requests()
+                .iter()
+                .filter(|r| r.body.contains("dequeuePullRequest"))
+                .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["variables"]["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        if moved {
+            // GitHub shows a newer head than the decision read: that head is decided anew.
+            f.live(9, &sha('b'), "clean");
+            f.pass().await;
+            assert!(dequeues().is_empty(), "{:?}", f.rows(9).await);
+            return;
+        }
+        f.pass().await;
+        assert_eq!(
+            dequeues(),
+            vec![json!("PR_kwDOacme9")],
+            "{:?}",
+            f.rows(9).await
+        );
+        let done = f.newest(9).await;
+        assert_eq!(done.action_kind.as_deref(), Some("dequeue_blocked"));
+        assert_eq!(done.outcome, ActionOutcome::Done, "{done:?}");
+        assert!(
+            f.enqueues().is_empty() && f.puts().is_empty(),
+            "nothing merged"
+        );
+        let notes = f
+            .notes(f.tasks[0], "Auto-merge took PR #9 out of the merge queue")
+            .await;
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("Land stateless MCP first"),
+            "{}",
+            notes[0]
+        );
+        // Recorded as Axle's own dequeue, so the dequeue note is not sent for it.
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        let marks = f.state.store.engine_marks(&key).await.unwrap();
+        let mark = marks
+            .iter()
+            .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE)
+            .expect("the dequeue is recorded");
+        assert_eq!(mark.detail["dequeued_head"], json!(head));
+        // The same head and threads: not again.
+        f.pass().await;
+        assert_eq!(dequeues().len(), 1);
+    }
+}

@@ -1,8 +1,8 @@
 //! Ready-to-merge waits (see `store::delivery_waits`). After the projector writes an open
 //! PR's rows, the task's stack is judged with the board badge's own rule
-//! (`service::delivery::readiness::merge_readiness_with_removals`, with the current-head
+//! (`service::delivery::readiness::merge_readiness_with_blockers`, with the current-head
 //! merge-queue removals the board loads, only for a `delivering` task, as
-//! `ui::views::ShipTag::with_queue_removals` does), at the time it is judged; a merged or closed
+//! `ui::views::ShipTag::with_snapshot_blockers` does), at the time it is judged; a merged or closed
 //! PR ends the stretch from `DeliveryService::apply_change`, whichever path (the engine, a
 //! merge from the task page) moves its row.
 
@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use crate::clock::Clock;
 use crate::domain::{PrState, TaskId, TaskStatus};
 use crate::service::delivery::readiness::{
-    Readiness, merge_readiness, merge_readiness_with_removals, queue_removals,
+    Readiness, merge_readiness, merge_readiness_with_blockers, snapshot_blockers,
 };
 use crate::store::{PrSnapshot, ReadySeen, ReadyWaitWrite, Store, StoreResult};
 
@@ -54,9 +54,9 @@ pub async fn reading(
         if !matches!(readiness, Readiness::NotReady(_))
             && let Some(host) = github_host
         {
-            let removals = queue_removals(store, host, &stack).await?;
+            let removals = snapshot_blockers(store, host, &stack).await?;
             if !removals.is_empty() {
-                readiness = merge_readiness_with_removals(&stack, &removals);
+                readiness = merge_readiness_with_blockers(&stack, &removals);
             }
         }
         match readiness {

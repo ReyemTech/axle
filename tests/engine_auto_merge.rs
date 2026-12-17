@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::delivery::engine::log::LogSink;
-use axle::delivery::engine::model::{Access, ChangedFile, Person, PrSnapshot, Review, Verdict};
+use axle::delivery::engine::model::{
+    Access, ChangedFile, Comment, Person, PrSnapshot, Review, Thread, Verdict,
+};
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{DeliveryStage, ProjectId, SessionId, TaskId};
@@ -380,5 +382,67 @@ store_matrix_raw!(
             r.contains("stops below PR #10: PR #10's snapshot is 60m old, older than the 30m"),
             "{r}"
         );
+    }
+);
+
+/// An unresolved Codex P1 finding raised on an earlier head (outdated now).
+fn old_p1(id: &str, title: &str) -> Thread {
+    Thread {
+        resolved: false,
+        outdated: true,
+        path: Some("docs/guide.md".into()),
+        line: Some(1),
+        side: Some("RIGHT".into()),
+        first: Some(Comment {
+            id: id.into(),
+            author: Some(Person {
+                login: "chatgpt-codex-connector[bot]".into(),
+                bot: true,
+            }),
+            body: format!("**![P1 Badge](x) {title}**\n\nWhy."),
+            created_at: T0 - Duration::hours(8),
+            url: None,
+        }),
+        number: None,
+        repliers: Vec::new(),
+        last: None,
+    }
+}
+
+store_matrix_raw!(
+    open_threads_from_an_older_head_block_despite_a_clean_round_on_the_new_one,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        // #453: two P1 threads left open on an earlier head, a push, then a clean Codex
+        // round on the new head. Nothing would merge, and the badge says why.
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, ids) = stacked(&store, &raw, &clock, &[9]).await;
+        shadow_on(&store, T0, project).await;
+        let mut s = snapshot(9, "feat-a", "main", "aaaaaaaa1");
+        let mut old = s.reviews.items[0].clone();
+        old.head_sha = Some("0ld000000".into());
+        old.comments = Some(2);
+        old.submitted_at = Some(T0 - Duration::hours(8));
+        s.reviews.items.insert(0, old);
+        s.threads.items = vec![
+            old_p1("T1", "Land stateless MCP first"),
+            old_p1("T2", "Persist owner grants first"),
+        ];
+        store_snapshot(&store, &s).await;
+        pass(&store, &clock).run().await;
+        let r = newest(&store, 9).await.reason;
+        assert!(r.contains("PR #9 has 2 unresolved review thread(s)"), "{r}");
+        assert!(!r.contains("would merge"), "{r}");
+
+        let stack = store.task_prs(&ids).await.unwrap();
+        let blockers =
+            axle::service::delivery::readiness::snapshot_blockers(&*store, "github.com", &stack)
+                .await
+                .unwrap();
+        match axle::service::delivery::readiness::merge_readiness_with_blockers(&stack, &blockers) {
+            axle::service::delivery::readiness::Readiness::NotReady(why) => {
+                assert_eq!(why.text(), "2 unresolved review threads")
+            }
+            other => panic!("expected the threads to block, got {other:?}"),
+        }
     }
 );

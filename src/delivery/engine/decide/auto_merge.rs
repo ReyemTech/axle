@@ -28,15 +28,23 @@
 //! the prefix is the bottom and each stacked child above it, in order, while each clears its
 //! own gates. A child above the bottom is covered by the bottom's decision when every PR
 //! below it clears; otherwise it waits on the first that does not.
+//!
+//! **Out of the queue.** With `on` (and nothing paused), a PR that sits in the merge queue,
+//! whoever queued it, while review threads at or above `review.blocking_severity` are
+//! unresolved on it (outdated ones and ones raised on an earlier head included; re-raised
+//! ones not, as gate 4 reads them) is taken back out ([`ActionKind::DequeueBlocked`]), once
+//! per head and set of threads. A clean round on a newer head does not settle an older
+//! thread. The dequeue is recorded as Axle's own (as a pause's), so once the threads are
+//! resolved the gates may queue it again at the same head.
 
 use super::auto_complete::unclean;
 use super::main_red::held_on;
 use super::{
     Action, ActionKind, Decision, RuleContext, RuleId, TaskLink, fingerprint, pr_label, short,
 };
-use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot};
+use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot, Thread};
 use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
-use crate::domain::TaskStatus;
+use crate::domain::{Severity, TaskStatus};
 use crate::store::EngineMark;
 
 impl RuleId {
@@ -252,6 +260,9 @@ pub struct AutoMergeContext {
     /// For a PR above the bottom: why the bottom's upward walk (`rules::stack_walk`) does
     /// not reach it, so the bottom's decision does not cover it; `None` when it does.
     pub not_walked: Option<String>,
+    /// `review.blocking_severity`: unresolved threads at it or more severe take a queued PR
+    /// back out of the merge queue.
+    pub blocking_severity: Severity,
 }
 
 impl AutoMergeContext {
@@ -266,6 +277,7 @@ impl AutoMergeContext {
             below: Vec::new(),
             above: Vec::new(),
             not_walked: None,
+            blocking_severity: Severity::P2,
         }
     }
 }
@@ -310,6 +322,88 @@ pub struct GateInput<'a> {
     pub row_head: Option<&'a str>,
     /// Why the snapshot is too old to decide on, if it is.
     pub stale: Option<&'a str>,
+}
+
+/// The unresolved review threads of `s` whose finding is at `cutoff` or more severe (its
+/// first comment's severity badge), outdated ones and ones raised on an earlier head
+/// included, re-raised ones (`PrSnapshot::re_raised`, with the PR's live engine `marks`)
+/// left out: what keeps a PR out of the merge queue.
+pub fn blocking_threads<'a>(
+    s: &'a PrSnapshot,
+    marks: &[EngineMark],
+    cutoff: Severity,
+) -> Vec<&'a Thread> {
+    s.threads
+        .items
+        .iter()
+        .filter(|t| !t.resolved)
+        .filter(|t| {
+            t.first
+                .as_ref()
+                .and_then(|c| crate::delivery::github::findings::severity_badge(&c.body))
+                .is_some_and(|sev| sev.blocks(cutoff))
+        })
+        .filter(|t| !s.re_raised(t, marks))
+        .collect()
+}
+
+/// Auto-merge's dequeue (see the module comment): `None` when it does not apply.
+fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<Decision> {
+    let am = ctx.auto_merge;
+    if am.mode != Mode::On || am.paused || pause_marked(marks) {
+        return None;
+    }
+    s.queued()?;
+    let live = super::review_round::live_marks(s, marks);
+    let threads = blocking_threads(s, &live, am.blocking_severity);
+    if threads.is_empty() {
+        return None;
+    }
+    let n = s.change.number;
+    let head = s.change.head_sha.clone();
+    let why = format!(
+        "PR #{n} is in the merge queue with {} unresolved review thread(s) at or above {}",
+        threads.len(),
+        am.blocking_severity.as_str()
+    );
+    if !ctx.can_write {
+        return Some(Decision::skip(
+            RuleId::AUTO_MERGE,
+            format!("{why}, but no write credential covers this repository to take it out"),
+        ));
+    }
+    let ids: Vec<&str> = threads
+        .iter()
+        .filter_map(|t| t.first.as_ref().map(|c| c.id.as_str()))
+        .collect();
+    let titles = threads
+        .iter()
+        .map(|t| {
+            let title = t
+                .first
+                .as_ref()
+                .map(|c| crate::delivery::github::findings::finding_title(&c.body))
+                .unwrap_or_default();
+            if title.is_empty() {
+                t.path.clone().unwrap_or_else(|| "a review thread".into())
+            } else {
+                title
+            }
+        })
+        .collect();
+    Some(Decision::Act(Action {
+        rule: RuleId::AUTO_MERGE,
+        idempotency_key: format!(
+            "auto_merge:dequeue:{}@{head}:{}",
+            pr_label(s),
+            fingerprint(ids)
+        ),
+        reason: format!("{why}: take it out"),
+        kind: ActionKind::DequeueBlocked {
+            head,
+            threads: titles,
+        },
+    }))
 }
 
 /// The per-PR gates, in order (see the module comment).
@@ -554,6 +648,9 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     }
     if let Some(owed) = audit_owed(s, marks) {
         return owed;
+    }
+    if let Some(out) = dequeue_blocked(s, marks, ctx) {
+        return out;
     }
     let am = ctx.auto_merge;
     let skip = |reason: String| Decision::skip(RuleId::AUTO_MERGE, reason);
@@ -1029,6 +1126,7 @@ mod tests {
             below: vec![],
             above: vec![],
             not_walked: None,
+            blocking_severity: Severity::P2,
         }
     }
 
@@ -2112,5 +2210,135 @@ mod tests {
             ),
             "removed from the merge queue",
         );
+    }
+
+    /// An unresolved Codex finding of `severity` raised on an earlier head (outdated now).
+    fn old_thread(id: &str, severity: &str) -> Thread {
+        Thread {
+            resolved: false,
+            outdated: true,
+            path: Some("deploy/values.yaml".into()),
+            line: Some(3),
+            side: Some("RIGHT".into()),
+            first: Some(crate::delivery::engine::review::tests::comment(
+                id,
+                codex(),
+                &format!("**![{severity} Badge](x) Land stateless MCP first**\n\nWhy."),
+                AT - time::Duration::hours(8),
+            )),
+            number: None,
+            repliers: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// #453: two unresolved P1 threads raised on an earlier head, then a push and a clean
+    /// Codex round on the new head.
+    fn reviewed_over_open_threads() -> PrSnapshot {
+        let mut s = pr(7, "feat/a", "main");
+        s.reviews.items.insert(
+            0,
+            review(codex(), "0ld000000", Some(2), AT - time::Duration::hours(8)),
+        );
+        s.threads.items = vec![old_thread("T1", "P1"), old_thread("T2", "P1")];
+        s
+    }
+
+    fn queued(mut s: PrSnapshot) -> PrSnapshot {
+        s.merge_queue = Some(MergeQueueView {
+            entry: Some(QueueEntry {
+                state: QueueState::Queued,
+                position: 1,
+                enqueued_at: Some(AT),
+            }),
+            removed: None,
+        });
+        s
+    }
+
+    #[test]
+    fn a_clean_round_on_a_new_head_does_not_settle_older_threads() {
+        let s = reviewed_over_open_threads();
+        let task = Some(link(TaskStatus::Delivering));
+        fails(
+            gate_of(&s, &[], task, &am(Mode::On, &s)),
+            "2 unresolved review thread(s)",
+        );
+        match decide_with(&s, &[], &am(Mode::On, &s)) {
+            Decision::Act(a) => assert!(
+                matches!(a.kind, ActionKind::NoteAutoMergeBlocked { ref reason }
+                    if reason.contains("unresolved review thread")),
+                "{a:?}"
+            ),
+            other => panic!("expected the blocked note, got {other:?}"),
+        }
+        // Resolved: the clean round on the head is enough again.
+        let mut settled = s.clone();
+        for t in &mut settled.threads.items {
+            t.resolved = true;
+        }
+        assert_eq!(
+            gate_of(&settled, &[], task, &am(Mode::On, &settled)),
+            Gate::Ready { note: None }
+        );
+    }
+
+    #[test]
+    fn a_queued_pr_with_a_blocking_thread_is_taken_out() {
+        let s = queued(reviewed_over_open_threads());
+        let Decision::Act(a) = decide_with(&s, &[], &am(Mode::On, &s)) else {
+            panic!("expected the dequeue");
+        };
+        assert_eq!(a.rule, RuleId::AUTO_MERGE);
+        match &a.kind {
+            ActionKind::DequeueBlocked { head: h, threads } => {
+                assert_eq!(*h, head(7));
+                assert_eq!(threads.len(), 2);
+                assert!(
+                    threads[0].contains("Land stateless MCP first"),
+                    "{threads:?}"
+                );
+            }
+            other => panic!("expected the dequeue, got {other:?}"),
+        }
+        assert!(a.idempotency_key.starts_with("auto_merge:dequeue:"));
+        // Whatever the task's status (#453's task was blocked).
+        let c = RuleContext {
+            auto_merge: &am(Mode::On, &s),
+            ..ctx(TaskStatus::Blocked)
+        };
+        assert!(matches!(
+            rule(&s, &[], &c),
+            Decision::Act(Action {
+                kind: ActionKind::DequeueBlocked { .. },
+                ..
+            })
+        ));
+        // Not in shadow, not while paused, and never below the blocking severity.
+        assert!(!matches!(
+            decide_with(&s, &[], &am(Mode::Shadow, &s)),
+            Decision::Act(_)
+        ));
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::On, &s)
+        };
+        assert!(!matches!(decide_with(&s, &[], &paused), Decision::Act(_)));
+        let mut minor = s.clone();
+        minor.threads.items = vec![old_thread("T3", "P3")];
+        assert!(matches!(
+            decide_with(&minor, &[], &am(Mode::On, &minor)),
+            Decision::Satisfied { .. }
+        ));
+        // No write credential: says why, sends nothing.
+        let c = RuleContext {
+            auto_merge: &am(Mode::On, &s),
+            can_write: false,
+            ..ctx(TaskStatus::Delivering)
+        };
+        match rule(&s, &[], &c) {
+            Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
+            other => panic!("{other:?}"),
+        }
     }
 }

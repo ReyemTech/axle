@@ -290,6 +290,11 @@ pub enum ActionKind {
     /// Auto-merge is on but this PR does not clear its gates: a quiet note in the task's
     /// thread (no wake), once per distinct `reason`.
     NoteAutoMergeBlocked { reason: String },
+    /// Auto-merge (on): take the PR out of its merge queue, whoever queued it, while review
+    /// threads at or above `review.blocking_severity` are unresolved on it (`threads`, their
+    /// finding titles), whatever head they were raised on. `head` is the head the decision
+    /// read.
+    DequeueBlocked { head: String, threads: Vec<String> },
     /// Auto-merge's audit (comments, note, event) for a merge or enqueue it requested whose
     /// result arrived only through a later observation (the PR is merged or queued at the
     /// requested head). The fields are the request's, from its mark.
@@ -361,6 +366,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "merge_stack",
     "note_auto_merge_blocked",
     "record_auto_merge",
+    "dequeue_blocked",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -406,6 +412,7 @@ impl ActionKind {
             Self::MergeStack { .. } => "merge_stack",
             Self::NoteAutoMergeBlocked { .. } => "note_auto_merge_blocked",
             Self::RecordAutoMerge { .. } => "record_auto_merge",
+            Self::DequeueBlocked { .. } => "dequeue_blocked",
         }
     }
 
@@ -423,6 +430,7 @@ impl ActionKind {
                 | Self::MergePr { .. }
                 | Self::MergeStack { .. }
                 | Self::RecordAutoMerge { .. }
+                | Self::DequeueBlocked { .. }
         )
     }
 
@@ -435,7 +443,10 @@ impl ActionKind {
     pub fn retries_while_decided(&self) -> bool {
         matches!(
             self,
-            Self::MergePr { .. } | Self::MergeStack { .. } | Self::RecordAutoMerge { .. }
+            Self::MergePr { .. }
+                | Self::MergeStack { .. }
+                | Self::RecordAutoMerge { .. }
+                | Self::DequeueBlocked { .. }
         )
     }
 
@@ -472,6 +483,7 @@ impl ActionKind {
                 | Self::MergePr { .. }
                 | Self::MergeStack { .. }
                 | Self::NoteAutoMergeBlocked { .. }
+                | Self::DequeueBlocked { .. }
         )
     }
 
@@ -658,6 +670,7 @@ impl ActionKind {
                 "evidence": evidence,
             }),
             Self::NoteAutoMergeBlocked { reason } => json!({ "reason": reason }),
+            Self::DequeueBlocked { head, threads } => json!({ "head": head, "threads": threads }),
             Self::RecordAutoMerge {
                 up_to,
                 heads,

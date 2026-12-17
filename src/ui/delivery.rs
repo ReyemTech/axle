@@ -22,7 +22,7 @@ use crate::service::delivery::github::{Stall, stack_stall};
 use crate::service::delivery::landing::{Landing, landing};
 use crate::store::{Store, StoreResult};
 
-pub use crate::service::delivery::readiness::queue_removals;
+pub use crate::service::delivery::readiness::snapshot_blockers;
 
 /// Keep the UI aligned with `engine::decide::main_red::MAX_HOLD` (six hours). The engine
 /// change is being delivered separately, so this branch cannot import that constant yet.

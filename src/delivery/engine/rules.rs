@@ -1689,6 +1689,7 @@ impl RulePass {
             below,
             above,
             not_walked,
+            blocking_severity: settings.blocking_severity(),
         })
     }
 
