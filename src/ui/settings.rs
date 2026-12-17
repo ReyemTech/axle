@@ -465,8 +465,15 @@ impl RowContext {
         })
     }
 
-    /// The row of `key`; `test` is what its "Test a path" field holds (risk tiers only).
-    fn view(&self, key: &str, token: &str, oob: bool, test: &str) -> Option<SettingRowView> {
+    /// The row of `key`. `posted` is the form a save or a refused no-script save sent: the
+    /// risk-tiers row keeps its "Test a path", and your presets keep their posted order.
+    fn view(
+        &self,
+        key: &str,
+        token: &str,
+        oob: bool,
+        posted: Option<&HashMap<String, String>>,
+    ) -> Option<SettingRowView> {
         let e = self.effective.entries.iter().find(|e| e.spec.key == key)?;
         let custom = custom_presets(&self.effective);
         let mut r = row(
@@ -477,6 +484,15 @@ impl RowContext {
             self.effective.review_request_as() == "none",
             custom,
         );
+        let test = posted
+            .and_then(|f| form_field(f, key, TEST_PATH))
+            .unwrap_or_default();
+        if matches!(e.spec.kind, Kind::RiskPresets) && r.editable {
+            let order: Vec<&str> = (0..)
+                .map_while(|i| posted.and_then(|f| form_field(f, key, &format!("p{i}:name"))))
+                .collect();
+            r.fields = preset_fields(&e.value, &order);
+        }
         if matches!(e.spec.kind, Kind::RiskTiers) && r.editable {
             r.cover = Some(cover(&e.value, custom, test));
             if let Some(f) = r.fields.iter_mut().find(|f| f.name == TEST_PATH) {
@@ -547,13 +563,14 @@ async fn page_with(
     let mut total = 0;
     for e in &ctx.effective.entries {
         total += 1;
-        // A refused no-script save keeps the path being tested, too.
-        let test = echo
-            .as_ref()
-            .and_then(|echo| echo.form.get(&format!("{}:{TEST_PATH}", e.spec.key)))
-            .map_or("", String::as_str);
+        // A refused no-script save keeps the path being tested and the presets' order, too.
         let mut view = ctx
-            .view(e.spec.key, &session.csrf, false, test)
+            .view(
+                e.spec.key,
+                &session.csrf,
+                false,
+                echo.as_ref().map(|e| &e.form),
+            )
             .ok_or_else(|| UiError::Internal("setting vanished".into()))?;
         if let Some(echo) = &echo
             && section_of(e.spec.key) == echo.section
@@ -1155,57 +1172,7 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         ],
         // One group per preset, then an empty one: naming it adds a preset, clearing a
         // preset's name removes it.
-        Kind::RiskPresets => {
-            let empty = json!({});
-            let presets = v.as_object().into_iter().flatten();
-            presets
-                .map(|(name, p)| (name.as_str(), p))
-                .chain([("", &empty)])
-                .enumerate()
-                .flat_map(|(i, (name, p))| {
-                    let at = |field: &str| format!("p{i}:{field}");
-                    let mut group = vec![
-                        text_field(&at("name"), "Name", name, "mine"),
-                        text_field(
-                            &at("description"),
-                            "Description",
-                            str_at(p, "description").unwrap_or_default(),
-                            "",
-                        ),
-                        select(
-                            &at("default"),
-                            "Default for unmatched paths",
-                            choices(
-                                "delivery.auto_merge_tiers.default",
-                                RISK_TIERS_LOW_FIRST,
-                                Some(str_at(p, "default").unwrap_or("high")),
-                            ),
-                        ),
-                        lines_field(
-                            &at("high"),
-                            "High-risk paths, one glob per line",
-                            "src/store/**",
-                            &p["high"],
-                        ),
-                        lines_field(
-                            &at("low"),
-                            "Low-risk paths, one glob per line",
-                            "docs/**",
-                            &p["low"],
-                        ),
-                    ];
-                    group[0].group = if name.is_empty() {
-                        "New preset: name it to add it".into()
-                    } else {
-                        format!("Preset {name}: clear its name to remove it")
-                    };
-                    if let Some(last) = group.last_mut() {
-                        last.group_end = true;
-                    }
-                    group
-                })
-                .collect()
-        }
+        Kind::RiskPresets => preset_fields(v, &[]),
         Kind::LabelPolicy => {
             let names = v
                 .get("names")
@@ -1250,6 +1217,74 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             ]
         }
     }
+}
+
+/// The groups of your presets: one per preset, then an empty one (naming it adds a preset,
+/// clearing a preset's name removes it). `order` names presets to put first, in that order:
+/// an in-place save re-renders them in the order they were posted, so a group keeps its
+/// index (and its field ids) while the stored map sorts by name.
+fn preset_fields(v: &Value, order: &[&str]) -> Vec<Field> {
+    let empty = json!({});
+    let all = v.as_object();
+    let posted = order.iter().filter_map(|n| Some((*n, all?.get(*n)?)));
+    let rest = all
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| !order.contains(&n.as_str()))
+        .map(|(n, p)| (n.as_str(), p));
+    let mut seen: Vec<&str> = vec![];
+    posted
+        .chain(rest)
+        .filter(|(n, _)| {
+            let new = !seen.contains(n);
+            seen.push(n);
+            new
+        })
+        .chain([("", &empty)])
+        .enumerate()
+        .flat_map(|(i, (name, p))| {
+            let at = |field: &str| format!("p{i}:{field}");
+            let mut group = vec![
+                text_field(&at("name"), "Name", name, "mine"),
+                text_field(
+                    &at("description"),
+                    "Description",
+                    str_at(p, "description").unwrap_or_default(),
+                    "",
+                ),
+                select(
+                    &at("default"),
+                    "Default for unmatched paths",
+                    choices(
+                        "delivery.auto_merge_tiers.default",
+                        RISK_TIERS_LOW_FIRST,
+                        Some(str_at(p, "default").unwrap_or("high")),
+                    ),
+                ),
+                lines_field(
+                    &at("high"),
+                    "High-risk paths, one glob per line",
+                    "src/store/**",
+                    &p["high"],
+                ),
+                lines_field(
+                    &at("low"),
+                    "Low-risk paths, one glob per line",
+                    "docs/**",
+                    &p["low"],
+                ),
+            ];
+            group[0].group = if name.is_empty() {
+                "New preset: name it to add it".into()
+            } else {
+                format!("Preset {name}: clear its name to remove it")
+            };
+            if let Some(last) = group.last_mut() {
+                last.group_end = true;
+            }
+            group
+        })
+        .collect()
 }
 
 /// The risk-tiers row's "Test a path" field: never saved, only previewed.
@@ -1674,7 +1709,7 @@ async fn answer(
     scope: SettingScope,
     verb: &str,
     done: UiResult<(&'static KeySpec, Option<Value>, bool)>,
-    test: &str,
+    posted: Option<&HashMap<String, String>>,
 ) -> UiResult<Response> {
     if !super::transport::is_item_request(headers) {
         let (spec, _, _) = done?;
@@ -1688,7 +1723,7 @@ async fn answer(
     };
     let ctx = RowContext::load(state, scope).await?;
     let view = ctx
-        .view(spec.key, &session.csrf, true, test)
+        .view(spec.key, &session.csrf, true, posted)
         .ok_or(UiError::BadRequest("Unknown setting."))?;
     let text = if changed {
         format!("{verb} {}: {}.", spec.label, view.r.value)
@@ -1708,7 +1743,7 @@ async fn answer(
     // (out of band, same scope), so a new `custom:<name>` can be picked without a reload.
     if changed
         && spec.key == "delivery.auto_merge_presets"
-        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true, "")
+        && let Some(mut tiers) = ctx.view("delivery.auto_merge_tiers", &session.csrf, true, None)
     {
         tiers.refresh = true;
         body.push_str(&tiers.render()?);
@@ -1752,9 +1787,18 @@ pub async fn set_setting(
         write(&state, scope, spec.key, Write::Set(value)).await
     }
     .await;
-    // The row comes back with the path being tested, which is never saved.
-    let test = form_field(&form, key, TEST_PATH).unwrap_or_default();
-    answer(&state, &session, &headers, scope, "Saved", done, test).await
+    // The row comes back with the path being tested (never saved) and the presets in the
+    // order they were posted.
+    answer(
+        &state,
+        &session,
+        &headers,
+        scope,
+        "Saved",
+        done,
+        Some(&form),
+    )
+    .await
 }
 
 /// The live "View JSON" of a row (`_setting_json.html`): the value the form would save, or
@@ -1838,7 +1882,7 @@ pub async fn reset_setting(
     let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let key = form.get("key").map(String::as_str).unwrap_or_default();
     let done = write(&state, scope, key, Write::Reset).await;
-    answer(&state, &session, &headers, scope, "Reset", done, "").await
+    answer(&state, &session, &headers, scope, "Reset", done, None).await
 }
 
 /// `POST /ui/settings/undo`: `scope`, `key` and `previous`, the scope's own value before
@@ -1872,7 +1916,7 @@ pub async fn undo_setting(
         scope,
         "Undone, back to",
         done,
-        "",
+        None,
     )
     .await
 }

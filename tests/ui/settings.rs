@@ -1754,6 +1754,64 @@ async fn presets_edit_as_groups_of_fields() {
     );
 }
 
+/// An in-place save re-renders your presets in the order they were posted, not the stored
+/// (sorted) order: naming the new group `alpha` after `zulu` keeps `alpha` in group p1, so
+/// the field focused there (its Description) still belongs to it.
+#[tokio::test]
+async fn a_new_preset_keeps_its_group_after_an_in_place_save() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let f = |i: usize, name: &str| format!("{PRESETS}:p{i}:{name}");
+    let names: Vec<String> = (0..2)
+        .flat_map(|i| ["name", "description", "default", "high", "low"].map(|n| f(i, n)))
+        .collect();
+    let save = |values: [&str; 10]| {
+        let mut fields = vec![("scope", "user"), ("key", PRESETS)];
+        fields.extend(names.iter().map(String::as_str).zip(values));
+        form(&csrf, &fields)
+    };
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["zulu", "Z", "high", "", "", "", "", "high", "", ""]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    // The page holds zulu in p0 and the empty group in p1; name the empty group alpha.
+    let (status, _, html) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(["zulu", "Z", "high", "", "", "alpha", "", "high", "", ""]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    let frag = Html::parse_fragment(&html);
+    let value = |name: String| {
+        let sel = Selector::parse(&format!("input[name='{name}']")).unwrap();
+        frag.select(&sel)
+            .next()
+            .and_then(|e| e.value().attr("value"))
+            .map(str::to_string)
+    };
+    assert_eq!(value(f(0, "name")).as_deref(), Some("zulu"), "{html}");
+    assert_eq!(value(f(0, "description")).as_deref(), Some("Z"));
+    assert_eq!(value(f(1, "name")).as_deref(), Some("alpha"));
+    assert_eq!(value(f(1, "description")).as_deref(), Some(""));
+    assert_eq!(value(f(2, "name")).as_deref(), Some(""));
+    // A fresh page lists them by name.
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs(
+            &format!("{} input[name='{}']", row(PRESETS), f(0, "name")),
+            "value"
+        ),
+        ["alpha"]
+    );
+}
+
 /// The risk-tiers preview: "What this covers" lists each chosen preset's globs, then the
 /// row's own; "Test a path" says which tier a path takes and which glob decided it. Both
 /// come back out of band, and saving never stores the tested path.
