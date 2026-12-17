@@ -523,6 +523,19 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool, retarget_refused: bool
         "{}",
         patches[0].1
     );
+    if retarget_refused {
+        // GitHub refused the retarget (a registered stack): the owner gets the relink commands.
+        let relink = f.notes(t7, "Relink stack for PR #7").await;
+        assert_eq!(relink.len(), 1, "{relink:?}");
+        assert!(relink[0].contains("gh stack unstack"), "{relink:?}");
+        assert!(relink[0].contains("gh stack link"), "{relink:?}");
+        assert!(
+            f.notes(t7, "Stacked PR #7 retargeted onto PR #6")
+                .await
+                .is_empty()
+        );
+        return;
+    }
     assert_eq!(
         f.notes(t7, "Stacked PR #7 retargeted onto PR #6")
             .await
@@ -1679,17 +1692,10 @@ store_matrix!(
         for _ in 0..3 {
             f.run(false).await;
         }
-        if retarget_refused {
-            let relink = f.notes(t7, "Relink stack for PR #7").await;
-            assert_eq!(relink.len(), 1, "{relink:?}");
-            assert!(relink[0].contains("gh stack unstack 7"), "{relink:?}");
-            assert!(relink[0].contains("gh stack link 6..7"), "{relink:?}");
-        } else {
-            let retarget = f.needs_you_with("gh pr edit 7 --base feat/6").await;
-            assert_eq!(retarget.len(), 1, "{retarget:?}");
-            assert_eq!(retarget[0].to, Address::Human);
-            assert_eq!(retarget[0].task_id, Some(order.id));
-        }
+        let retarget = f.needs_you_with("gh pr edit 7 --base feat/6").await;
+        assert_eq!(retarget.len(), 1, "{retarget:?}");
+        assert_eq!(retarget[0].to, Address::Human);
+        assert_eq!(retarget[0].task_id, Some(order.id));
         assert_eq!(
             f.needs_you_with("git rebase --onto origin/feat/6")
                 .await
