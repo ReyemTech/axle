@@ -19,7 +19,7 @@ use axle::service::delivery::merge::{MergeError, MergeOutcome};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, NewTask};
 use axle::settings::SettingScope;
-use axle::store::{CiWrite, NewFinding, PrSnapshot, ReviewWrite, Store};
+use axle::store::{CiWrite, NewFinding, PrKey, PrSnapshot, ReviewWrite, SnapshotWrite, Store};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -1962,4 +1962,107 @@ async fn a_pr_retargeted_onto_an_open_parent_merges_nothing() {
     assert!(f.puts().is_empty() && f.posts().is_empty());
     let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
     assert_eq!(pr.base_ref.as_deref(), Some("feat/parent"));
+}
+
+impl Fx {
+    /// The engine's stored snapshot of open PR #`number` (head `head`), linked to no task.
+    async fn unlinked_open(&self, number: i64, head: &str) {
+        let key = PrKey {
+            forge: "github".into(),
+            // The engine's host for the API URL the server reads (the stub's).
+            host: axle::delivery::engine::github::github_host(&self.stub.url),
+            repo_path: "acme/web".into(),
+            number,
+        };
+        let snapshot = json!({ "change": {
+            "source_branch": head, "cross_repository": false, "target_branch": "main"
+        } });
+        self.store
+            .upsert_pr_snapshot(&SnapshotWrite {
+                key: &key,
+                head_sha: "dd1",
+                base_sha: "base0",
+                state: "open",
+                draft: false,
+                ci: "passing",
+                merge_state: "clean",
+                patch_hash: None,
+                snapshot: &snapshot,
+                credential: "env:AXL_GITHUB_TOKEN",
+                taken_at: self.state.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// A PR stacked on an open PR no task links (the engine's stored snapshot of it): Merge
+/// PR says so and sends nothing.
+#[tokio::test]
+async fn a_pr_stacked_on_an_unlinked_open_pr_merges_nothing() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.unlinked_open(11, "feat/parent").await;
+    f.stub
+        .get(PARENT, vec![StubResponse::ok(parent_live("open"))]);
+    let mut stacked = live("aa1", "clean");
+    stacked["base"]["ref"] = json!("feat/parent");
+    f.stub.get(PULL, vec![StubResponse::ok(stacked)]);
+    match f.submit(&t).await {
+        Err(MergeError::NotReady(why)) => assert_eq!(
+            why,
+            ["Stacked on #11, which hasn't merged yet. Merge that one first."]
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(f.puts().is_empty() && f.posts().is_empty());
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.base_ref.as_deref(), Some("feat/parent"));
+}
+
+/// A base that is no open PR's head (another branch has an unlinked open PR) is no stack:
+/// the PR merges into it.
+#[tokio::test]
+async fn a_base_no_pr_heads_still_merges() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.unlinked_open(11, "feat/elsewhere").await;
+    f.github("aa1", "clean", merged());
+    let mut based = live("aa1", "clean");
+    based["base"]["ref"] = json!("release/1.x");
+    f.stub.get(PULL, vec![StubResponse::ok(based)]);
+    f.merge(&t).await.unwrap();
+    assert_eq!(f.puts().len(), 1);
+}
+
+/// An unlinked parent whose stored snapshot is stale (GitHub reads it closed now, and no
+/// repository read has dropped the snapshot) does not hold the merge back.
+#[tokio::test]
+async fn a_stale_unlinked_parent_snapshot_does_not_block() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    f.unlinked_open(11, "feat/parent").await;
+    f.stub
+        .get(PARENT, vec![StubResponse::ok(parent_live("closed"))]);
+    f.github("aa1", "clean", merged());
+    let mut stacked = live("aa1", "clean");
+    stacked["base"]["ref"] = json!("feat/parent");
+    f.stub.get(PULL, vec![StubResponse::ok(stacked)]);
+    f.merge(&t).await.unwrap();
+    assert_eq!(f.puts().len(), 1);
+}
+
+const PARENT: &str = "/repos/acme/web/pulls/11";
+
+/// GitHub's view of PR #11 (head `feat/parent`) in `state`.
+fn parent_live(state: &str) -> Value {
+    json!({
+        "number": 11, "state": state, "title": "Parent",
+        "merged_at": null, "merge_commit_sha": null,
+        "head": { "ref": "feat/parent", "sha": "dd1" },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+    })
 }
