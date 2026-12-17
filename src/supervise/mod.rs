@@ -463,6 +463,22 @@ pub fn supervised_worker_addr() -> Option<std::net::SocketAddr> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Where to reach a listener bound to `addr`: an unspecified address (`0.0.0.0`, `[::]`)
+/// becomes the loopback address of the same family (`127.0.0.1`, `[::1]`), so an IPv6-only
+/// socket is asked over IPv6; the port is kept.
+pub fn reachable(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr {
+        std::net::SocketAddr::V4(_) if addr.ip().is_unspecified() => {
+            addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        std::net::SocketAddr::V6(_) if addr.ip().is_unspecified() => {
+            addr.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
+        }
+        _ => {}
+    }
+    addr
+}
+
 /// A thread spawner: runs the closure on a new thread, or says why it could not.
 type Spawner = dyn FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
 
@@ -689,6 +705,16 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_unspecified_address_is_reached_on_the_loopback_of_its_family() {
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert_eq!(reachable(at("0.0.0.0:7421")), at("127.0.0.1:7421"));
+        assert_eq!(reachable(at("[::]:7421")), at("[::1]:7421"));
+        assert_eq!(reachable(at("10.0.0.5:9")), at("10.0.0.5:9"));
+        assert_eq!(reachable(at("[fd00::5]:9")), at("[fd00::5]:9"));
+        assert_eq!(reachable(at("127.0.0.1:1")), at("127.0.0.1:1"));
     }
 
     #[test]

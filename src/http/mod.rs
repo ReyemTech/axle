@@ -273,18 +273,13 @@ async fn metrics(State(state): State<AppState>) -> Response {
 }
 
 /// In a supervised web child, `Some`: the worker child's address as the supervisor last
-/// told it (loopback for an unspecified address), or `None` while the worker has not
+/// told it (the same family's loopback for an unspecified address), or `None` while the worker has not
 /// reported one (starting, or failing to bind). `None` for every other process.
 fn supervised_worker(state: &AppState) -> Option<Option<std::net::SocketAddr>> {
     if state.config.role != ServerRole::Web || !state.config.supervised {
         return None;
     }
-    Some(crate::supervise::supervised_worker_addr().map(|mut addr| {
-        if addr.ip().is_unspecified() {
-            addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
-        }
-        addr
-    }))
+    Some(crate::supervise::supervised_worker_addr().map(crate::supervise::reachable))
 }
 
 /// `GET http://<worker><path>`'s body within a second (two for metrics); `None` when the
