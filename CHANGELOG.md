@@ -7,6 +7,67 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.10](https://github.com/ReyemTech/axle/compare/v0.2.9...v0.2.10) - 2026-12-17
+
+### Added
+
+- define task sizing and fit contract
+- *(ui)* accessible chip tooltips: focusable, aria-describedby, shown on hover and focus
+- surface repeated merge queue removals in Needs you
+- query repeated merge queue removals
+- *(ui)* show who is fixing a PR: follow-up lines on the task page, a board chip, and a Needs-you entry for unclaimed follow-ups
+- agent instructions for claiming a follow-up on another agent's PR
+- *(engine)* record REST 304 read path
+- *(delivery)* one pusher per PR: the owner is told and pushes are guarded while a follow-up is claimed
+
+### Fixed
+
+- *(delivery)* an old closed sibling snapshot counts as stale
+- *(delivery)* a stale sibling snapshot cancels no ordering task
+- *(delivery)* a stale snapshot proves no bottom, and defers the order
+- *(delivery)* keep the whole stack in relink guidance; ignore stale ancestry
+- *(delivery)* give valid relink commands and retry a refused retarget
+- *(delivery)* compile stack order retarget and test the coordinator wake
+- *(delivery)* clear stack order CI failures
+- derive task size default for clippy
+- *(delivery)* address stack order review findings
+- use public task fit type exports
+- *(ui)* fallback tips follow their element on scroll and resize
+- *(ui)* place tips from script where CSS anchor positioning is missing, so board columns never clip them
+- *(ui)* tip ids unique across replicas; tips stay open while the pointer crosses to them
+- detect stack order from commit ancestry
+- count repeated dequeues once each, by when they happened
+- scope the repeated-dequeue join, render its card actions, budget its read
+- *(store)* scope the ended follow-up rounds join on the bound scope
+- *(delivery)* sweep follow-up rounds left open on merged or closed PRs
+- *(delivery)* check every unlinked parent candidate, not only the newest
+- *(delivery)* recheck blocked threads by id
+- *(delivery)* read an unlinked stack parent again before it blocks Merge PR
+- *(delivery)* Merge PR also waits for an unlinked open parent PR
+- *(delivery)* recheck review threads before dequeue
+- *(engine)* count null review nodes when deciding a GraphQL page is complete
+- reserve SessionStart room for future rules
+- leave SessionStart room for handoffs
+- *(delivery)* record auto-merge's dequeue before sending it
+- *(delivery)* dequeue only at the head the decision read
+- *(delivery)* unresolved blocking threads keep a PR out of the merge queue
+- *(delivery)* ask for a manual restack when the child holds no known parent tip
+- *(delivery)* keep the carried note when the owner is already on the new parent head, and fall back to a note when no recorded parent tip matches
+- *(delivery)* name the parent's previous head in a restack note, rebase from the tip the child contains
+- finish projection for already restacked children
+- correct restack ancestry feedback
+- choose restack base from child ancestry
+- route stack command to human coordinator
+- *(delivery)* box the follow-up owner-line reads so the leader loop fits the stack
+- *(delivery)* the branch-free note re-checks the follow-up's lease
+
+### Other
+
+- Merge pull request #514 from ReyemTech/fix/axl-6bfdab8d-stack-order
+- Merge pull request #513 from ReyemTech/feat/axl-a6ff7cdc-accessible-tooltips
+- Merge pull request #499 from ReyemTech/feat/axl-fed63fff-repeated-dequeues
+- Merge pull request #498 from ReyemTech/feat/axl-3b0dd229-followup-ui
+
 ## [0.2.9](https://github.com/ReyemTech/axle/compare/v0.2.8...v0.2.9) - 2026-12-16
 
 ### Added
