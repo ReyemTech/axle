@@ -533,7 +533,7 @@ impl Projector {
                     &branches,
                     number,
                     parent_ref,
-                    &old_parent_tip,
+                    (old_head, &old_parent_tip),
                     new_head,
                 )
                 .await?;

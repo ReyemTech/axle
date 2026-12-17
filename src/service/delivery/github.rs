@@ -191,7 +191,9 @@ impl DeliveryService {
     /// (last), after any ownerless branches stacked between it and the parent. The command
     /// touches only those branches, so a conflict in a branch above them cannot stop the push
     /// that tells the next owner. The engine advances the restack cursor only after the
-    /// stable-ID wake is published.
+    /// stable-ID wake is published. `base_tip`: the parent tip the child's history still
+    /// contains, the rebase upstream unless an earlier note names one; the note itself
+    /// reports the rewrite from `old_parent_tip`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_restack(
         &self,
@@ -200,7 +202,7 @@ impl DeliveryService {
         branches: &[(&str, &str)],
         parent_number: i64,
         parent_ref: &str,
-        old_parent_tip: &str,
+        (old_parent_tip, base_tip): (&str, &str),
         new_parent_tip: &str,
     ) -> Result<(), DeliveryError> {
         use crate::delivery::engine::restack::shell_word;
@@ -229,7 +231,7 @@ impl DeliveryService {
                     && payload["first_head"] == *first_head
             })
             .and_then(|payload| payload["old_parent_tip"].as_str())
-            .unwrap_or(old_parent_tip)
+            .unwrap_or(base_tip)
             .to_string();
         // Each branch is rebased onto the (already rebased and pushed) one below it, from
         // that base's old head; the first onto the new parent from the parent's old tip. Each
