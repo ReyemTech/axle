@@ -218,10 +218,12 @@ store_matrix!(a_push_report_stores_its_hunks_on_the_pushed_tasks, |store: Arc<
     // Uncapped input is capped: a bad range is dropped.
     let mut sent = set("src/a.rs", &[[3, 9], [0, 2]]);
     sent.files[0].ranges.push([20, 10]);
-    let observed = env.clock.now() - Duration::seconds(10);
+    // Observed 10 s before it was sent; the hook's clock runs a minute behind the server's.
+    let observed = env.clock.now() - Duration::seconds(70);
+    let sent_at = env.clock.now() - Duration::seconds(60);
     let took = env
         .svc
-        .record_push_hunks(&tasks, "feat/a", &SHA1.to_uppercase(), sent, Some(observed), Some(observed))
+        .record_push_hunks(&tasks, "feat/a", &SHA1.to_uppercase(), sent, Some(observed), Some(sent_at))
         .await
         .unwrap();
     assert_eq!(took, 1);
@@ -229,6 +231,6 @@ store_matrix!(a_push_report_stores_its_hunks_on_the_pushed_tasks, |store: Arc<
     assert_eq!(rows[0].head, SHA1, "stored lowercase like the push");
     assert_eq!(rows[0].set.files[0].ranges, vec![[3, 9]]);
     assert_eq!(rows[0].source, HunkSource::Hook);
-    // Sent the moment it was observed: no skew, so the server time is the hook's.
-    assert_eq!(rows[0].observed_at, observed);
+    // Moved into the server's clock: 10 s before now.
+    assert_eq!(rows[0].observed_at, env.clock.now() - Duration::seconds(10));
 });
