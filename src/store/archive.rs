@@ -187,7 +187,8 @@ pub const TABLES: &[TableSpec] = &[
         "request_dedupe_key" => Text, "delivery_stage" => Text, "auto_parent" => Bool,
         "priority" => Text, "waiting_until" => Text, "pushed_branch" => Text,
         "pushed_head" => Text, "pushed_unpushed" => Bool, "pushed_session" => Uuid,
-        "pushed_at" => Ts, "pushed_moved_at" => Ts,
+        "pushed_at" => Ts, "pushed_moved_at" => Ts, "size" => Text,
+        "requirements_json" => Json,
         "rank" => Text,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
@@ -927,6 +928,13 @@ pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
             "priority".into(),
             serde_json::Value::String("normal".into()),
         );
+    }
+    // Archives written before task sizing omitted these columns; match the migration defaults.
+    if table == "tasks" && is_null(row, "size") {
+        row.insert("size".into(), serde_json::Value::String("M".into()));
+    }
+    if table == "tasks" && is_null(row, "requirements_json") {
+        row.insert("requirements_json".into(), serde_json::json!([]));
     }
 }
 

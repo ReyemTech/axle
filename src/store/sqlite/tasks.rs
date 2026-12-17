@@ -438,7 +438,7 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let previous: Option<String> =
-            sqlx::query_scalar("SELECT size FROM tasks WHERE scope_id=?1 AND id=?2")
+            sqlx::query_scalar("SELECT size FROM tasks WHERE scope_id = ?1 AND id = ?2")
                 .bind(in_scope)
                 .bind(req.task.to_string())
                 .fetch_optional(&mut *tx)
@@ -456,7 +456,7 @@ impl SqliteStore {
         if previous == size {
             return Ok(None);
         }
-        let updated = sqlx::query(concat!("UPDATE tasks SET size=?3, version=version+1, updated_at=?4 WHERE scope_id=?1 AND id=?2 RETURNING ", task_cols!()))
+        let updated = sqlx::query(concat!("UPDATE tasks SET size = ?3, version = version + 1, updated_at = ?4 WHERE scope_id = ?1 AND id = ?2 RETURNING ", task_cols!()))
             .bind(in_scope).bind(req.task.to_string()).bind(size).bind(ts::enc(req.event.at))
             .fetch_optional(&mut *tx).await?.as_ref().map(task_from).transpose()?;
         if updated.is_some() {
