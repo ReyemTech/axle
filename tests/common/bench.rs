@@ -739,6 +739,25 @@ impl Seeder {
         .await;
     }
 
+    /// Leaves every one of the human's receipt rows (`ui`'s, one message in five) unacked,
+    /// with the inbox sequence a live server gives them (the message's `seq`). Seed `ui` first.
+    pub async fn human_unread(&self) {
+        self.run(
+            "human unread",
+            "UPDATE message_recipients SET acked_at = NULL,
+                    inbox_seq = (SELECT m.seq FROM messages m
+                                  WHERE m.id = message_recipients.message_id)
+              WHERE recipient_agent_id IS NULL AND recipient_session_id IS NULL"
+                .to_string(),
+        )
+        .await;
+        self.run(
+            "human unread seq",
+            "UPDATE scopes SET inbox_seq = (SELECT MAX(seq) FROM messages)".to_string(),
+        )
+        .await;
+    }
+
     /// Fresh planner statistics on Postgres (autovacuum would have them on a live server);
     /// SQLite is left as the server leaves it (no `ANALYZE`).
     pub async fn analyze(&self) {

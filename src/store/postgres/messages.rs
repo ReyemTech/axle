@@ -112,6 +112,54 @@ macro_rules! human_open_rows {
     };
 }
 
+/// `inbox`'s rows for the human (binds as `inbox`'s; `$1`, `$2` NULL): `inbox_rows` for the
+/// human is its open rows of mail an agent sent. The rows with a sequence are walked in
+/// `message_recipients_human_open_seq` order up to the limit, then (only under a filter, as
+/// for an agent) the rows still without one by message, so a long unread list is never sorted.
+macro_rules! human_picked_sql {
+    () => {
+        concat!(
+            "SELECT * FROM (",
+            human_picked_part!("r.inbox_seq IS NOT NULL", "r.inbox_seq"),
+            " UNION ALL ",
+            human_picked_part!(
+                "r.inbox_seq IS NULL AND ($3::uuid IS NOT NULL OR $4::uuid IS NOT NULL
+                   OR $5::text IS NOT NULL OR $8::bigint IS NOT NULL)",
+                "m.seq"
+            ),
+            ") u WHERE $1::uuid IS NULL AND $2::uuid IS NULL
+              ORDER BY u.inbox_seq NULLS LAST, u.message_seq LIMIT $6"
+        )
+    };
+}
+
+/// One half of `human_picked_sql`: the human's open rows where `$seq`, by `$order`.
+macro_rules! human_picked_part {
+    ($seq:literal, $order:literal) => {
+        concat!(
+            "(SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq",
+            human_open_rows!(),
+            " AND m.from_agent_id IS NOT NULL AND ",
+            $seq,
+            " AND ($3::uuid IS NULL OR m.project_id = $3)
+              AND ($4::uuid IS NULL OR m.task_id = $4)
+              AND ($5::text IS NULL OR m.importance = $5)
+              AND ($8::bigint IS NULL
+                   OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                      >= $8)
+              AND ($9::uuid IS NULL OR r.inbox_seq IS NULL OR r.inbox_seq > COALESCE((
+                   SELECT r.inbox_seq FROM message_recipients r
+                     JOIN messages m ON m.scope_id = r.scope_id AND m.id = r.message_id
+                    WHERE r.scope_id = axl_current_scope() AND r.recipient_agent_id IS NULL
+                      AND r.recipient_session_id IS NULL AND m.from_agent_id IS NOT NULL
+                      AND m.id = $9::uuid AND r.inbox_seq IS NOT NULL LIMIT 1), 0))
+             ORDER BY ",
+            $order,
+            " LIMIT $6)"
+        )
+    };
+}
+
 /// `unread_count` for the human (`$1` importance or NULL): its open rows of mail an agent sent.
 fn human_unread_sql() -> &'static str {
     concat!(
@@ -187,6 +235,7 @@ async fn assign_inbox_sequences(
     tx: &mut PgConnection,
     agent: Option<Uuid>,
     session: Option<Uuid>,
+    human: bool,
 ) -> StoreResult<()> {
     const BATCH: i64 = 1000;
     // Keep this lock through the caller's SELECT and commit. A message row committed after
@@ -196,28 +245,43 @@ async fn assign_inbox_sequences(
     )
     .fetch_one(&mut *tx)
     .await?;
-    let assigned = sqlx::query(concat!(
-        "WITH candidates AS MATERIALIZED (
+    macro_rules! assign_sql {
+        ($rows:expr) => {
+            concat!(
+                "WITH candidates AS MATERIALIZED (
              SELECT r.ctid AS rid,
-                    ROW_NUMBER() OVER (ORDER BY m.seq, r.ctid) AS ordinal
-               FROM message_recipients r JOIN messages m ON m.id = r.message_id
-              WHERE r.scope_id = axl_current_scope() AND r.inbox_seq IS NULL
-                AND r.acked_at IS NULL AND ",
-        inbox_rows!(),
-        " ORDER BY m.seq LIMIT $3
+                    ROW_NUMBER() OVER (ORDER BY m.seq, r.ctid) AS ordinal",
+                $rows,
+                " AND r.inbox_seq IS NULL ORDER BY m.seq LIMIT $3
          )
          UPDATE message_recipients AS r
             SET inbox_seq = $4 + (SELECT c.ordinal FROM candidates c
                                   WHERE c.rid = r.ctid)
           WHERE r.ctid IN (SELECT rid FROM candidates)"
-    ))
-    .bind(agent)
-    .bind(session)
-    .bind(BATCH)
-    .bind(start)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected() as i64;
+            )
+        };
+    }
+    // The human's rows (`$1`, `$2` NULL) through `message_recipients_human_open_seq`.
+    let sql = if human {
+        assign_sql!(concat!(
+            human_open_rows!(),
+            " AND m.from_agent_id IS NOT NULL AND $1::uuid IS NULL AND $2::uuid IS NULL"
+        ))
+    } else {
+        assign_sql!(concat!(
+            " FROM message_recipients r JOIN messages m ON m.id = r.message_id
+              WHERE r.scope_id = axl_current_scope() AND r.acked_at IS NULL AND ",
+            inbox_rows!()
+        ))
+    };
+    let assigned = sqlx::query(sql)
+        .bind(agent)
+        .bind(session)
+        .bind(BATCH)
+        .bind(start)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
     if assigned > 0 {
         sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq + $1 WHERE id = axl_current_scope()")
             .bind(assigned)
@@ -286,19 +350,43 @@ impl PostgresStore {
         let (agent, session) = recipient_binds(to);
         let mut tx = begin(&self.db).await?;
         materialize(&mut tx, to).await?;
-        assign_inbox_sequences(&mut tx, agent, session).await?;
+        let human = to == Recipient::Human;
+        assign_inbox_sequences(&mut tx, agent, session, human).await?;
         // Stamp first delivery and read the rows back in one statement: the CTE picks the
         // rows, the UPDATE stamps the unstamped ones, and the join returns every picked row.
-        let rows = sqlx::query(concat!(
-            "WITH picked AS (
-                 SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq FROM message_recipients r
+        macro_rules! inbox_sql {
+            ($picked:expr) => {
+                concat!(
+                    "WITH picked AS (",
+                    $picked,
+                    "),
+             stamped AS (
+                 UPDATE message_recipients r SET delivered_at = $7
+                   FROM picked p WHERE r.ctid = p.rid AND r.delivered_at IS NULL
+                 RETURNING r.message_id
+             )
+             SELECT ",
+                    message_cols!(),
+                    ", COALESCE(r.delivered_at, $7) AS r_delivered_at, r.read_at AS r_read_at
+               FROM picked p
+               JOIN message_recipients r ON r.ctid = p.rid
+               JOIN messages m ON m.id = r.message_id
+              ORDER BY p.inbox_seq NULLS LAST, p.message_seq"
+                )
+            };
+        }
+        let sql = if human {
+            inbox_sql!(human_picked_sql!())
+        } else {
+            inbox_sql!(concat!(
+                "SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq FROM message_recipients r
                    JOIN messages m ON m.id = r.message_id
                   WHERE r.acked_at IS NULL
                     AND (r.inbox_seq IS NOT NULL OR (r.inbox_seq IS NULL
                          AND ($3::uuid IS NOT NULL OR $4::uuid IS NOT NULL
                               OR $5::text IS NOT NULL OR $8::bigint IS NOT NULL))) AND ",
-            inbox_rows!(),
-            "     AND ($3::uuid IS NULL OR m.project_id = $3)
+                inbox_rows!(),
+                "     AND ($3::uuid IS NULL OR m.project_id = $3)
                   AND ($4::uuid IS NULL OR m.task_id = $4)
                   AND ($5::text IS NULL OR m.importance = $5)
                   AND ($8::bigint IS NULL
@@ -309,35 +397,24 @@ impl PostgresStore {
                         JOIN message_recipients r ON r.message_id = m.id
                        WHERE m.scope_id = axl_current_scope() AND m.id = $9::uuid
                          AND r.inbox_seq IS NOT NULL AND ",
-            inbox_rows!(),
-            " LIMIT 1
+                inbox_rows!(),
+                " LIMIT 1
                   ), 0))
-                  ORDER BY r.inbox_seq NULLS LAST, m.seq LIMIT $6
-             ),
-             stamped AS (
-                 UPDATE message_recipients r SET delivered_at = $7
-                   FROM picked p WHERE r.ctid = p.rid AND r.delivered_at IS NULL
-                 RETURNING r.message_id
-             )
-             SELECT ",
-            message_cols!(),
-            ", COALESCE(r.delivered_at, $7) AS r_delivered_at, r.read_at AS r_read_at
-               FROM picked p
-               JOIN message_recipients r ON r.ctid = p.rid
-               JOIN messages m ON m.id = r.message_id
-              ORDER BY p.inbox_seq NULLS LAST, p.message_seq"
-        ))
-        .bind(agent)
-        .bind(session)
-        .bind(filter.project.map(|p| p.as_uuid()))
-        .bind(filter.task.map(|t| t.as_uuid()))
-        .bind(filter.importance.map(|i| i.as_str()))
-        .bind(filter.limit.map(i64::from))
-        .bind(now)
-        .bind(filter.min_importance.map(|i| i.rank()))
-        .bind(filter.after.map(|id| id.as_uuid()))
-        .fetch_all(&mut *tx)
-        .await?;
+                  ORDER BY r.inbox_seq NULLS LAST, m.seq LIMIT $6"
+            ))
+        };
+        let rows = sqlx::query(sql)
+            .bind(agent)
+            .bind(session)
+            .bind(filter.project.map(|p| p.as_uuid()))
+            .bind(filter.task.map(|t| t.as_uuid()))
+            .bind(filter.importance.map(|i| i.as_str()))
+            .bind(filter.limit.map(i64::from))
+            .bind(now)
+            .bind(filter.min_importance.map(|i| i.rank()))
+            .bind(filter.after.map(|id| id.as_uuid()))
+            .fetch_all(&mut *tx)
+            .await?;
         tx.commit().await?;
         rows.iter()
             .map(|row| {
