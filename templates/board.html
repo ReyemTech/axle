@@ -86,6 +86,15 @@
         <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
       </select>
       <p class="hint">Agents and autonomy pick higher priority work first.</p>
+      <label for="new-size">Planning size</label>
+      <select id="new-size" name="size"><option value="">M (default)</option><option>XS</option><option>S</option><option>M</option><option>L</option><option>XL</option></select>
+      <p class="hint">Advisory planning estimate; it does not change who can claim this task.</p>
+      <details class="hint"><summary>Size rubric</summary><p>XS: one small, bounded change. S: one focused change with few edge cases. M: a complete feature slice across a few related parts. L: interacting components or significant edge cases. XL: broad or uncertain work; split it when practical. Estimate scope, uncertainty, and coordination, not agent speed.</p></details>
+      <label for="new-rationale">Size rationale</label>
+      <textarea id="new-rationale" name="estimate_rationale" rows="2" maxlength="500"></textarea>
+      <label for="new-requirements">Required capabilities</label>
+      <input id="new-requirements" name="requirements" autocomplete="off" aria-describedby="new-requirements-hint">
+      <p class="hint" id="new-requirements-hint">Comma separated identifiers (for example: rust, postgres). Unknown declarations remain eligible.</p>
       <label class="check"><input type="checkbox" name="plan_first" value="on" checked> Plan first — I approve before work starts</label>
       <label class="check"><input type="checkbox" name="start_now" value="on" checked> Start now — wake an idle agent to begin</label>
       <button type="submit">Create task</button>
@@ -117,6 +126,15 @@
           <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
         </select>
         <p class="hint">Agents and autonomy pick higher priority work first.</p>
+        <label for="new-size-dialog">Planning size</label>
+        <select id="new-size-dialog" name="size"><option value="">M (default)</option><option>XS</option><option>S</option><option>M</option><option>L</option><option>XL</option></select>
+        <p class="hint">Advisory planning estimate; it does not change who can claim this task.</p>
+        <details class="hint"><summary>Size rubric</summary><p>XS: one small, bounded change. S: one focused change with few edge cases. M: a complete feature slice across a few related parts. L: interacting components or significant edge cases. XL: broad or uncertain work; split it when practical. Estimate scope, uncertainty, and coordination, not agent speed.</p></details>
+        <label for="new-rationale-dialog">Size rationale</label>
+        <textarea id="new-rationale-dialog" name="estimate_rationale" rows="2" maxlength="500"></textarea>
+        <label for="new-requirements-dialog">Required capabilities</label>
+        <input id="new-requirements-dialog" name="requirements" autocomplete="off" aria-describedby="new-requirements-hint-dialog">
+        <p class="hint" id="new-requirements-hint-dialog">Comma separated identifiers (for example: rust, postgres). Unknown declarations remain eligible.</p>
         <label class="check"><input type="checkbox" name="plan_first" value="on" checked> Plan first — I approve before work starts</label>
         <label class="check"><input type="checkbox" name="start_now" value="on" checked> Start now — wake an idle agent to begin</label>
         <button type="submit">Create task</button>

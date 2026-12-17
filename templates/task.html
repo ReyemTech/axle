@@ -16,6 +16,8 @@
     <div class="task-meta">
       <span class="status" data-aspect="{{ task.aspect }}">{% call ui::state(task.aspect, task.label) %}{% endcall %}</span>
       {% call ui::pill(task.project) %}{% endcall %}
+      <span class="task-size">size: {{ task.size }}</span>
+      {% if !task.requirements.is_empty() %}<span class="task-requirements">requires: {{ task.requirements|join(", ") }}</span>{% endif %}
       {% call(tid) ui::tipped("Task priority: agents pick higher priority work first") %}<span class="priority" data-priority="{{ task.priority }}" tabindex="0" aria-describedby="{{ tid }}">priority: {{ task.priority }}</span>{% endcall %}
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
@@ -203,6 +205,23 @@
       </form>
       {% endif %}
       <div class="task-action-forms">
+        {% if task.can_set_priority %}
+        <form class="stack task-action-form" method="post" action="/ui/tasks/{{ task.id }}/estimate">
+          {% call ui::csrf(token) %}{% endcall %}
+          <h3>Planning estimate</h3>
+          <p class="hint">Size is advisory. Explain every revision; capability requirements affect which agents can claim.</p>
+          <details class="hint"><summary>Size rubric</summary><p>XS: one small, bounded change. S: one focused change with few edge cases. M: a complete feature slice across a few related parts. L: interacting components or significant edge cases. XL: broad or uncertain work; split it when practical. Estimate scope, uncertainty, and coordination, not agent speed.</p></details>
+          <label for="task-size">Size</label>
+          <select id="task-size" name="size">{% for s in ["XS", "S", "M", "L", "XL"] %}<option{% if *s == task.size %} selected{% endif %}>{{ s }}</option>{% endfor %}</select>
+          <label for="task-estimate-rationale">Rationale <span class="muted">(required when changing size)</span></label>
+          <textarea id="task-estimate-rationale" name="rationale" rows="2" maxlength="500"></textarea>
+          <label for="task-requirements">Required capabilities</label>
+          <input id="task-requirements" name="requirements" value="{{ task.requirements|join(", ") }}">
+          <p class="hint">Comma separated identifiers. This replaces the task’s declared requirements.</p>
+          <button type="submit" class="secondary">Save estimate</button>
+        </form>
+        {% endif %}
+        {% if let Some(rationale) = task.estimate_rationale %}<section class="task-action-form" aria-label="Estimate rationale"><h3>Estimate rationale</h3><p>{{ rationale }}</p></section>{% endif %}
         {% if task.can_set_priority %}
         {% call confirm::action_form("Priority", "/ui/tasks/" ~ task.id ~ "/priority", "Set priority", token) %}
           <label for="task-priority-value">Priority</label>

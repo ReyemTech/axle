@@ -154,6 +154,9 @@ struct CreateTaskForm {
     body: String,
     parent: String,
     priority: String,
+    size: String,
+    estimate_rationale: String,
+    requirements: Vec<String>,
 }
 
 impl CreateTaskForm {
@@ -171,6 +174,14 @@ impl CreateTaskForm {
                 "body" => form.body = v,
                 "parent" => form.parent = v,
                 "priority" => form.priority = v,
+                "size" => form.size = v,
+                "estimate_rationale" => form.estimate_rationale = v,
+                "requirements" => form.requirements.extend(
+                    v.split([',', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
                 _ => {}
             }
         }
@@ -194,6 +205,18 @@ pub async fn create_task(
     }
     let parent = opt_id::<TaskId>(&form.parent, "parent task")?;
     let priority = parse_priority(&form.priority)?;
+    let estimate = crate::service::sizing::NewEstimate {
+        size: if form.size.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::service::sizing::parse_size(&form.size)
+                    .map_err(|e| UiError::Invalid(e.to_string()))?,
+            )
+        },
+        rationale: Some(form.estimate_rationale),
+        requirements: form.requirements,
+    };
     let mut extra_projects = Vec::new();
     for raw in &form.also {
         let Some(id) = opt_id::<ProjectId>(raw, "project")? else {
@@ -219,6 +242,7 @@ pub async fn create_task(
                 requires_plan: Some(form.plan_first),
                 start_now: form.start_now,
                 priority,
+                estimate,
                 ..NewTask::default()
             },
         )
@@ -494,6 +518,51 @@ pub async fn set_priority(
         .set_priority(Caller::Human, id, priority)
         .await
         .map_err(task_error)?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
+#[derive(Deserialize)]
+pub struct EstimateForm {
+    size: String,
+    rationale: String,
+    #[serde(default)]
+    requirements: String,
+}
+
+pub async fn revise_estimate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<EstimateForm>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let size = crate::service::sizing::parse_size(&form.size)
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    let requirements: Vec<String> = form
+        .requirements
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    crate::service::sizing::parse_requirements(&requirements)
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    let sizing =
+        crate::service::sizing::SizingService::new(state.store.clone(), state.clock.clone());
+    let current = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    if current.size != size {
+        sizing
+            .revise_estimate(Caller::Human, id, size, &form.rationale)
+            .await
+            .map_err(|e| UiError::Invalid(e.to_string()))?;
+    }
+    sizing
+        .set_requirements(Caller::Human, id, &requirements)
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
     Ok(see_other(&format!("/ui/tasks/{id}")))
 }
 

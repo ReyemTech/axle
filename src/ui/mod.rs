@@ -19,6 +19,7 @@ pub mod admin;
 pub mod admin_health;
 pub mod assets;
 pub mod auto_merge;
+pub mod capabilities;
 pub mod components;
 pub mod connect;
 pub mod delivery;
@@ -31,6 +32,7 @@ pub mod markdown;
 pub mod move_grant;
 pub mod nav;
 pub mod needs;
+pub mod offers;
 pub mod options;
 mod process_metrics;
 pub mod projects;
@@ -973,6 +975,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/request/reply", post(actions::reply_request))
         .route("/ui/tasks/{id}/projects", post(actions::add_project))
         .route("/ui/tasks/{id}/priority", post(actions::set_priority))
+        .route("/ui/tasks/{id}/estimate", post(actions::revise_estimate))
         .route("/ui/tasks/{id}/rank", post(queue::set_rank))
         .route("/ui/tasks/{id}/related", post(actions::add_related))
         .route("/ui/tasks/{id}/parent", post(actions::move_under))
@@ -1020,6 +1023,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/options/{kind}", get(options::options))
         .route("/ui/admin/health", get(admin_health::health_page))
         .route("/ui/settings", get(settings::settings_page))
+        .route(
+            "/ui/capabilities",
+            get(capabilities::page).post(capabilities::save),
+        )
+        .route("/ui/offers", get(offers::page))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))
         .route("/ui/settings/undo", post(settings::undo_setting))
