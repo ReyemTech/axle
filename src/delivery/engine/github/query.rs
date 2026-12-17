@@ -313,9 +313,10 @@ impl<T> Conn<T> {
         self.nodes.iter().flatten()
     }
 
-    /// GitHub holds more than the nodes returned.
+    /// GitHub returned every item it counts. A null node (a deleted review, a ghost) still
+    /// fills its slot in the page and in `totalCount`, so it counts here.
     pub fn is_complete(&self) -> bool {
-        self.total_count <= self.items().count() as i64
+        self.total_count <= self.nodes.len() as i64
     }
 }
 

@@ -837,6 +837,52 @@ mod tests {
         assert!(!snap(&p).reviews.complete);
     }
 
+    /// A null node (a deleted review, thread, comment) fills its slot in the page and in
+    /// `totalCount`: a page holding every slot is complete, one short of it is not.
+    #[test]
+    fn null_nodes_count_toward_completeness() {
+        let rv = json!({"author": {"__typename": "User", "login": "r"}, "state": "APPROVED",
+            "submittedAt": "2026-12-09T11:05:00Z", "commit": {"oid": "aaa"}});
+        let cm = json!({"id": "c1", "author": {"__typename": "User", "login": "r"}, "body": "x",
+            "createdAt": "2026-12-09T11:05:00Z"});
+        let th = json!({"isResolved": false, "isOutdated": false});
+        let commit = json!({"commit": {"oid": "aaa", "messageHeadline": "m"}});
+        let file = json!({"path": "a.rs", "additions": 1, "deletions": 0});
+        for (total, complete) in [(3, true), (4, false)] {
+            let conn = |node: &serde_json::Value| json!({"totalCount": total, "nodes": [null, node, null]});
+            let s = snap(&pr(json!({
+                "reviews": conn(&rv), "comments": conn(&cm), "reviewThreads": conn(&th),
+                "commits": conn(&commit), "files": conn(&file),
+            })));
+            assert_eq!(s.reviews.items.len(), 1);
+            assert_eq!(s.reviews.complete, complete, "reviews {total}");
+            assert_eq!(s.conversation.comments.len(), 1);
+            assert_eq!(s.conversation.complete, complete, "comments {total}");
+            assert_eq!(s.threads.items.len(), 1);
+            assert_eq!(s.threads.complete, complete, "threads {total}");
+            assert_eq!(s.change.commits_complete, complete, "commits {total}");
+            assert_eq!(s.change.files_complete, complete, "files {total}");
+        }
+    }
+
+    /// `reviews(last: N)` returns the newest N reviews oldest first, so the later node is the
+    /// newer review and `standing()` keeps it even without submission times.
+    #[test]
+    fn last_n_reviews_read_oldest_first() {
+        let rv = |st: &str| {
+            json!({"author": {"__typename": "User", "login": "r"}, "state": st,
+            "commit": {"oid": "aaa"}})
+        };
+        let p = pr(json!({"reviews": {"totalCount": 150, "nodes": [
+            rv("CHANGES_REQUESTED"), rv("APPROVED")]}}));
+        let s = snap(&p);
+        assert!(!s.reviews.complete);
+        let standing = s.reviews.standing();
+        assert_eq!(standing.len(), 1);
+        assert_eq!(standing[0].verdict, Verdict::Approved);
+        assert!(super::super::query::ONE_PR_QUERY.contains("reviews(last: 100)"));
+    }
+
     #[test]
     fn required_comes_from_the_protection_rule() {
         let checks = json!({"latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
