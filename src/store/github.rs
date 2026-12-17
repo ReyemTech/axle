@@ -30,11 +30,11 @@ pub struct InFlight {
     pub merged_sha: Option<String>,
 }
 
-/// Whether `pr` is a late link of the `done` task `task` that delivery still follows: a PR
-/// (with a number) linked after `done_at`, and not closed unmerged. Such a task
-/// counts as in delivery while its stage is before its project's last enabled stage: its
-/// stage moves forward (Merged, Released, Deployed) and the task stays `done`. The SQL of
-/// `Store::delivery_in_flight` and `Store::advance_stage` states the same rule.
+/// Whether `pr` is a legacy late link of the `done` task `task` that delivery still follows:
+/// a numbered PR linked after `done_at`, and not closed unmerged. New late links with
+/// delivery stages enter `delivering` in the link transaction; this path preserves tracking
+/// for rows written by older versions. The SQL of `Store::delivery_in_flight` and
+/// `Store::advance_stage` states the same legacy rule.
 pub fn late_link(task: &Task, pr: &TaskPr) -> bool {
     task.status == TaskStatus::Done
         && pr.number.is_some()

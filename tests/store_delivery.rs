@@ -4147,8 +4147,8 @@ store_matrix!(done_task_links_late, |store: Arc<dyn Store>| async move {
     );
 });
 
-// A late link keeps the done task in delivery: its PR's stages move it forward to the last
-// enabled stage, the task stays done, and the PR stays followed (in flight) until then.
+// A late link with delivery stages reopens tracking: its PR's stages move it forward to the
+// last enabled stage, and the PR stays followed (in flight) until then.
 store_matrix!(done_task_late_link_advances_stages, |store: Arc<
     dyn Store,
 >| async move {
@@ -4173,7 +4173,7 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
 
     assert!(matches!(
         fx.link(task.id, 7).await,
-        LinkOutcome::Linked { .. }
+        LinkOutcome::Linked { task: ref linked, .. } if linked.status == TaskStatus::Delivering
     ));
     let in_flight = |rows: Vec<axle::store::InFlight>| {
         rows.iter()
@@ -4184,7 +4184,7 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
     assert_eq!(
         in_flight(store.delivery_in_flight().await.unwrap()),
         vec![Some(7)],
-        "the late link is followed while the task is done"
+        "the late link starts delivery tracking"
     );
     let followed = vec![(fx.project.id, "reyemtech/axle".to_string())];
     assert_eq!(
@@ -4196,7 +4196,7 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
         "its repository is read past the settled window"
     );
 
-    // A release or deploy naming the late link's merge commit finds the done task.
+    // A release or deploy naming the late link's merge commit finds the task.
     store
         .update_pr_snapshot(
             &axle::store::PrSnapshot {
@@ -4228,11 +4228,14 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
     let merged = fx
         .advance(task.id, DeliveryStage::Merged, T2)
         .await
-        .expect("a late link moves the done task's stage");
+        .expect("a late link moves the delivering task's stage");
     assert!(!merged.delivered);
-    assert_eq!(merged.task.status, TaskStatus::Done);
+    assert_eq!(merged.task.status, TaskStatus::Delivering);
     assert_eq!(merged.task.delivery_stage, Some(DeliveryStage::Merged));
-    assert_eq!(merged.task.done_at, done.done_at, "done_at is kept");
+    assert_eq!(
+        merged.task.done_at, None,
+        "delivery clears the prior done time"
+    );
     assert_eq!(
         in_flight(store.delivery_in_flight().await.unwrap()),
         vec![Some(7)],
@@ -4243,9 +4246,10 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
         .advance(task.id, DeliveryStage::Released, T3)
         .await
         .expect("released");
-    assert!(!released.delivered);
+    assert!(released.delivered);
     assert_eq!(released.task.status, TaskStatus::Done);
     assert_eq!(released.task.delivery_stage, Some(DeliveryStage::Released));
+    assert_eq!(released.task.done_at, Some(T3));
     assert!(
         in_flight(store.delivery_in_flight().await.unwrap()).is_empty(),
         "at the last stage it is no longer in flight"
@@ -4264,7 +4268,7 @@ store_matrix!(done_task_late_link_advances_stages, |store: Arc<
         "then no longer"
     );
     let events = store.task_events(task.id).await.unwrap();
-    assert!(delivered_notes(&events).is_empty(), "no delivered event");
+    assert_eq!(delivered_notes(&events).len(), 1, "delivery completes once");
     let reached = events
         .iter()
         .filter(|e| e.kind == TaskEventKind::StageReached)

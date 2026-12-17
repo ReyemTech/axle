@@ -7,16 +7,21 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
+use axle::config::ServerConfig;
 use axle::delivery::engine::decide::{Action, ActionKind, ReopenFindings, RuleId};
 use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, ServicePerformer};
 use axle::delivery::engine::registry::ActionHandlers;
-use axle::domain::{DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus};
+use axle::domain::{
+    DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
+    WakeKind, WakeOutcome, WakeTrigger,
+};
 use axle::service::delivery::DeliveryService;
 use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed, QueueRemovalNote};
-use axle::service::identity::{IdentityInput, IdentityService};
-use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{PrKey, Store};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::service::wake::WakeService;
+use axle::store::{AttemptQuery, PrKey, Store};
 use time::Duration;
 use time::OffsetDateTime;
 use time::macros::datetime;
@@ -24,26 +29,41 @@ use time::macros::datetime;
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 const URL: &str = "https://github.com/acme/web/pull/9";
 
+fn wake_config() -> ServerConfig {
+    ServerConfig::from_lookup(|key| match key {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
 struct Fx {
     store: Arc<dyn Store>,
     clock: Arc<TestClock>,
     delivery: Arc<DeliveryService>,
+    tasks: TaskService,
+    owner: Resolved,
     task: TaskId,
     /// The task's open subtask, made before it was claimed (`fx_parent`).
     child: Option<TaskId>,
 }
 
 async fn fx(store: Arc<dyn Store>) -> Fx {
-    fx_with(store, false).await
+    fx_with(store, false, true, false).await
+}
+
+async fn fx_without_pr(store: Arc<dyn Store>) -> Fx {
+    fx_with(store, false, false, true).await
 }
 
 /// `fx` with an open subtask under the task, made before the task was claimed and its PR
 /// linked (a subtask asked for under a running task with a PR goes beside it instead).
 async fn fx_parent(store: Arc<dyn Store>) -> Fx {
-    fx_with(store, true).await
+    fx_with(store, true, true, false).await
 }
 
-async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
+async fn fx_with(store: Arc<dyn Store>, with_child: bool, with_pr: bool, with_wake: bool) -> Fx {
     let clock = Arc::new(TestClock::new(T0));
     let tasks = TaskService::new(
         store.clone(),
@@ -52,7 +72,6 @@ async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
         Duration::hours(2),
         Duration::seconds(90),
     );
-    let delivery = Arc::new(DeliveryService::new(store.clone(), clock.clone()));
     let owner = IdentityService::resolve(
         &*store,
         &*clock,
@@ -68,6 +87,15 @@ async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
     .await
     .unwrap();
     let p = owner.project.clone().unwrap();
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let delivery = if with_wake {
+        delivery.with_wake(Arc::new(
+            WakeService::new(store.clone(), clock.clone(), &wake_config()).with_idle_check(false),
+        ))
+    } else {
+        delivery
+    };
+    let delivery = Arc::new(delivery);
     delivery
         .set_stages(
             &p,
@@ -108,31 +136,35 @@ async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
         None
     };
     tasks.claim(&owner, t.id).await.unwrap();
-    delivery.link_pr(Caller::Human, t.id, URL).await.unwrap();
-    store
-        .update_pr_snapshot(
-            &axle::store::PrSnapshot {
-                repo: "acme/web".into(),
-                number: 9,
-                state: axle::domain::PrState::Open,
-                title: "t".into(),
-                head_ref: "feat".into(),
-                head_sha: "aaaaaaaa1".into(),
-                base_ref: "main".into(),
-                default_branch: Some("main".into()),
-                merged_at: None,
-                merge_commit_sha: None,
-                mergeable: Some("clean".into()),
-                opened_at: None,
-            },
-            T0,
-        )
-        .await
-        .unwrap();
+    if with_pr {
+        delivery.link_pr(Caller::Human, t.id, URL).await.unwrap();
+        store
+            .update_pr_snapshot(
+                &axle::store::PrSnapshot {
+                    repo: "acme/web".into(),
+                    number: 9,
+                    state: axle::domain::PrState::Open,
+                    title: "t".into(),
+                    head_ref: "feat".into(),
+                    head_sha: "aaaaaaaa1".into(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: Some("clean".into()),
+                    opened_at: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+    }
     Fx {
         store,
         clock,
         delivery,
+        tasks,
+        owner,
         task: t.id,
         child,
     }
@@ -799,6 +831,13 @@ async fn store_snapshot(f: &Fx, snap: &PrSnapshot) {
 
 /// A live rule pass (every built-in rule acts), performing through the delivery service.
 fn live_pass(f: &Fx) -> axle::delivery::engine::rules::RulePass {
+    live_pass_with_log(f, Arc::new(|_| {}))
+}
+
+fn live_pass_with_log(
+    f: &Fx,
+    log: axle::delivery::engine::log::LogSink,
+) -> axle::delivery::engine::rules::RulePass {
     use axle::delivery::engine::review::Codex;
     use axle::delivery::engine::rules::RulePass;
     let performer = Arc::new(ServicePerformer::new(
@@ -806,7 +845,6 @@ fn live_pass(f: &Fx) -> axle::delivery::engine::rules::RulePass {
         None,
         Arc::new(ActionHandlers::new()),
     ));
-    let log: axle::delivery::engine::log::LogSink = Arc::new(|_| {});
     RulePass::new(
         f.store.clone(),
         f.clock.clone(),
@@ -2011,5 +2049,102 @@ store_matrix!(
         store_read(&f, &newer).await;
         pass.run().await;
         assert_eq!(f.task().await.status, TaskStatus::Claimed, "new thread");
+    }
+);
+
+store_matrix!(
+    engine_reopens_a_done_task_after_late_pr_link,
+    |store: Arc<dyn Store>| async move {
+        let f = fx_without_pr(store).await;
+        let t = f.task().await;
+        let done = f
+            .tasks
+            .complete(&f.owner, t.id, Completion::default())
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        let done_events = f.store.task_events(f.task).await.unwrap();
+        assert!(
+            done_events
+                .iter()
+                .any(|event| event.kind == axle::domain::TaskEventKind::Done),
+            "completion event missing: {done_events:?}"
+        );
+        f.delivery
+            .link_pr(Caller::Human, f.task, URL)
+            .await
+            .unwrap();
+        assert_eq!(f.task().await.status, TaskStatus::Delivering);
+        f.clock.advance(Duration::minutes(1));
+        // The GitHub poller updates the task's linked PR row as well as the full snapshot;
+        // the engine refuses head-bound effects while that row is behind.
+        row_at(&f, "bbbbbbbb1").await;
+        let open_with_finding = with_thread(clean_at("bbbbbbbb1"), "late1", 18, f.clock.now());
+        store_read(&f, &open_with_finding).await;
+        let inflight = f.store.delivery_in_flight().await.unwrap();
+        assert!(
+            inflight
+                .iter()
+                .any(|row| row.task.id == f.task && row.pr.number == Some(9)),
+            "late linked PR missing from delivery context: {inflight:?}"
+        );
+        let saved = f
+            .store
+            .pr_snapshot(&PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 9,
+            })
+            .await
+            .unwrap();
+        assert!(saved.is_some(), "PR #9 snapshot missing");
+        f.store
+            .report_turn(
+                f.owner.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::CodexAppServer),
+                f.clock.now() - Duration::seconds(6),
+            )
+            .await
+            .unwrap();
+        f.store
+            .touch_heartbeat(f.owner.session.id, f.clock.now())
+            .await
+            .unwrap();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = lines.clone();
+        let log: axle::delivery::engine::log::LogSink = Arc::new(move |line| {
+            captured.lock().unwrap().push(line);
+        });
+        let report = live_pass_with_log(&f, log).run().await;
+        assert_eq!(
+            f.task().await.status,
+            TaskStatus::Claimed,
+            "report: {report:?}; log: {:#?}",
+            lines.lock().unwrap()
+        );
+        let notes = note_bodies(&f, "Back to claimed: new review findings on PR #9").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("late1"),
+            "the note names the finding: {}",
+            notes[0]
+        );
+        let wakes = f
+            .store
+            .count_wake_attempts(&AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome: WakeOutcome::Sent,
+                session: Some(f.owner.session.id),
+                task: Some(f.task),
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::ReviewActivity]),
+                since: T0,
+                per_prompt: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wakes, 1, "the task owner receives the review wake");
     }
 );

@@ -40,8 +40,7 @@ use super::review::ReviewService;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
-use crate::domain::{MessageKind, TaskPr};
-use crate::store::completes_into_delivering;
+use crate::domain::{MessageKind, TaskEventKind, TaskPr};
 use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
     InFlight, PrKey, ReadPath, SendState, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store,
@@ -2029,7 +2028,11 @@ impl RulePass {
         let completed_at = events
             .iter()
             .rev()
-            .find(|e| completes_into_delivering(e))
+            // A task may be completed before its PR is linked. Linking a numbered PR
+            // later starts delivery tracking, so its unresolved-review check needs the
+            // original completion time too, even though the Done event did not start
+            // delivery itself.
+            .find(|e| e.kind == TaskEventKind::Done)
             .map(|e| e.at);
         let stack = self.stack(f, &key, now).await?;
         let Parents {
