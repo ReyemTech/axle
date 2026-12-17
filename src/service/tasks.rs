@@ -3637,6 +3637,46 @@ impl TaskService {
             .await?)
     }
 
+    /// Stores the changed hunks a push report carried (`POST /v1/push` `hunks`) on `tasks`,
+    /// the ones `record_push` recorded that push on, for `branch` at `head`. The set is
+    /// capped (`delivery::hunks::cap`) whatever the hook sent, and timed like the push in
+    /// server time. Returns how many tasks took it (a newer set stands).
+    pub async fn record_push_hunks(
+        &self,
+        tasks: &[TaskId],
+        branch: &str,
+        head: &str,
+        set: crate::delivery::hunks::HunkSet,
+        observed_at: Option<time::OffsetDateTime>,
+        sent_at: Option<time::OffsetDateTime>,
+    ) -> Result<usize, TaskError> {
+        let now = self.clock.now();
+        let set = crate::delivery::hunks::cap(set);
+        let head = head.trim().to_ascii_lowercase();
+        let observed = observed_at
+            .map_or(now, |o| {
+                o + sent_at.map_or(time::Duration::ZERO, |s| now - s)
+            })
+            .min(now);
+        let mut took = 0;
+        for &task in tasks {
+            let written = self
+                .store
+                .record_branch_hunks(&crate::store::BranchHunksWrite {
+                    task,
+                    branch: branch.trim(),
+                    head: &head,
+                    source: crate::store::HunkSource::Hook,
+                    set: &set,
+                    observed,
+                    now,
+                })
+                .await?;
+            took += usize::from(written);
+        }
+        Ok(took)
+    }
+
     /// Sets a task's workspace explicitly (`task_update workspace`), for its creator or the
     /// session holding it. It then wins over automatic capture from a different path until
     /// the task's owner changes. Setting the value it already has is a no-op.

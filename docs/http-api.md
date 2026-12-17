@@ -855,7 +855,16 @@ is not a full hex commit id, is `400`.
   "unpushed": false,
   "watched": false,
   "observed_at": "2026-12-15T14:01:00Z",
-  "sent_at": "2026-12-15T14:01:02Z"
+  "sent_at": "2026-12-15T14:01:02Z",
+  "hunks": {
+    "base": "9c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d",
+    "files": [
+      {"path": "src/keys.rs", "status": "modified", "ranges": [[40, 72]]},
+      {"path": "src/new.rs", "status": "added", "ranges": []},
+      {"path": "src/b.rs", "old_path": "src/a.rs", "status": "renamed", "ranges": [[1, 9]]}
+    ],
+    "truncated": false
+  }
 }
 ```
 
@@ -871,6 +880,14 @@ clock, so their order needs no conversion. For comparing with a workspace move (
 time), the server shifts `observed_at` by `now - sent_at` into its own clock (no shift
 without `sent_at`) and caps it at now: a report observed before the task's workspace last
 moved changes nothing either.
+
+`hunks` (optional) is the pushed branch's [changed hunks](delivery.md#changed-hunks): the
+merge base with origin's default branch (`base`), and per changed file its path (`old_path`
+for a rename), `status` (`modified`, `added`, `deleted` or `renamed`) and the widened
+`ranges` it changes, `[start, end]` 1-based inclusive lines of the file at the merge base.
+`truncated` says files were left out. The server stores it on the tasks the push was
+recorded on, unless `watched`; it caps the set again (300 files, 64 ranges per file, 64 KiB)
+and drops a set that does not parse, without failing the push.
 
 ## `POST /v1/resume`
 
