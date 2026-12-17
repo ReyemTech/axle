@@ -59,6 +59,10 @@ pub fn current_queue_removal(
 pub enum Blocker {
     /// The latest queue event removed this PR at its current head, and it has not rejoined.
     RemovedFromQueue(RemovedFromQueue),
+    /// Review threads are unresolved on it (how many), as the engine's clean check counts
+    /// them (`auto_complete::unclean`: any head, outdated included, re-raised not), read from
+    /// its snapshot: auto-merge does not queue it, and takes it out of the queue.
+    UnresolvedThreads(usize),
     /// In its base branch's merge queue, at this position (1 is next).
     InMergeQueue(i64),
     /// A draft cannot merge.
@@ -97,6 +101,8 @@ impl Blocker {
                     "removed from queue".into()
                 }
             }
+            Self::UnresolvedThreads(1) => "1 unresolved review thread".into(),
+            Self::UnresolvedThreads(n) => format!("{n} unresolved review threads"),
             Self::InMergeQueue(n) => format!("in merge queue #{n}"),
             Self::Draft => "draft".into(),
             Self::Conflicts => "conflicts".into(),
@@ -232,15 +238,17 @@ fn blocker(pr: &TaskPr, removed: Option<&RemovedFromQueue>) -> Result<Option<Blo
 /// Whether the PR stack `stack` (a task's `task_prs` rows, in stack order) is ready for the
 /// owner's merge (see `Readiness`).
 pub fn merge_readiness(stack: &[TaskPr]) -> Readiness {
-    merge_readiness_with_removals(stack, &std::collections::HashMap::new())
+    merge_readiness_with_blockers(stack, &std::collections::HashMap::new())
 }
 
-/// As `merge_readiness`, with queue removals that still match each PR's current head. A
-/// removal is supplied by the UI only when the stored observer snapshot says it is the
-/// latest queue event and the PR is not queued again.
-pub fn merge_readiness_with_removals(
+/// As `merge_readiness`, with the blockers only a PR's stored snapshot shows
+/// (`snapshot_blockers`, by PR URL): a queue removal that still matches its current head
+/// (supplied only when the snapshot says it is the latest queue event and the PR is not
+/// queued again; it stands for the PR), or unresolved review threads (added to what its row
+/// shows).
+pub fn merge_readiness_with_blockers(
     stack: &[TaskPr],
-    removals: &std::collections::HashMap<String, RemovedFromQueue>,
+    blockers: &std::collections::HashMap<String, Blocker>,
 ) -> Readiness {
     let open = |p: &&TaskPr| p.state == PrState::Open && p.merged_at.is_none();
     let current = crate::store::current_pr(stack).map(|p| p.url.as_str());
@@ -249,16 +257,17 @@ pub fn merge_readiness_with_removals(
     let mut any = false;
     for pr in stack.iter().filter(open) {
         any = true;
-        let removal = removals.get(&pr.url);
-        if let Some(removed) = removal {
+        if let Some(found) = blockers.get(&pr.url) {
             let reason = MergeReason {
-                blocker: Blocker::RemovedFromQueue(removed.clone()),
+                blocker: found.clone(),
                 other_pr: pr.number.filter(|_| Some(pr.url.as_str()) != current),
             };
             if worst.as_ref().is_none_or(|w| reason.blocker < w.blocker) {
                 worst = Some(reason);
             }
-            continue;
+            if matches!(found, Blocker::RemovedFromQueue(_)) {
+                continue;
+            }
         }
         if pr.checked_at.is_none() {
             unknown = true;
@@ -284,14 +293,16 @@ pub fn merge_readiness_with_removals(
     }
 }
 
-/// Current-head merge-queue removals for the PRs on `stack`, for `merge_readiness_with_removals`
-/// (the board and the ready-to-merge wait read them alike). The snapshot is structured forge
-/// state; `note_dequeued`'s ledger detail supplies the lower-PR attribution added by the rule.
-pub async fn queue_removals(
+/// The blockers only the stored snapshots show, for the open PRs on `stack`, for
+/// `merge_readiness_with_blockers` (the board and the ready-to-merge wait read them alike):
+/// unresolved review threads, and a current-head merge-queue removal (which stands for the
+/// PR). The snapshot is structured forge state; `note_dequeued`'s ledger detail supplies the
+/// lower-PR attribution added by the rule.
+pub async fn snapshot_blockers(
     store: &dyn crate::store::Store,
     host: &str,
     stack: &[TaskPr],
-) -> crate::store::StoreResult<std::collections::HashMap<String, RemovedFromQueue>> {
+) -> crate::store::StoreResult<std::collections::HashMap<String, Blocker>> {
     use crate::delivery::engine::model::PrSnapshot;
     use crate::store::{ActionOutcome, EngineActionFilter, PrKey};
 
@@ -315,6 +326,17 @@ pub async fn queue_removals(
         let Ok(snapshot) = serde_json::from_value::<PrSnapshot>(stored.snapshot) else {
             continue;
         };
+        // The engine's marks prove which requests it posted, which tells a re-raised thread
+        // (`PrSnapshot::re_raised`); read only when a thread could be re-raised at all.
+        let marks = if snapshot.may_re_raise() {
+            store.engine_marks(&key).await?
+        } else {
+            Vec::new()
+        };
+        let (open_threads, _) = snapshot.open_thread_counts(&marks);
+        if open_threads > 0 {
+            removals.insert(pr.url.clone(), Blocker::UnresolvedThreads(open_threads));
+        }
         let Some(removed) = snapshot.dequeued() else {
             continue;
         };
@@ -352,7 +374,7 @@ pub async fn queue_removals(
             Some(removed),
             failed_lower_pr,
         ) {
-            removals.insert(pr.url.clone(), removed);
+            removals.insert(pr.url.clone(), Blocker::RemovedFromQueue(removed));
         }
     }
     Ok(removals)
@@ -594,9 +616,12 @@ pub(crate) mod tests {
             failed_test: Some("tests::broken".into()),
             failed_lower_pr: Some(8),
         };
-        let removals = std::collections::HashMap::from([(ready_pr(7).url.clone(), removed)]);
+        let removals = std::collections::HashMap::from([(
+            ready_pr(7).url.clone(),
+            Blocker::RemovedFromQueue(removed),
+        )]);
         assert!(matches!(
-            merge_readiness_with_removals(&[ready_pr(7)], &removals),
+            merge_readiness_with_blockers(&[ready_pr(7)], &removals),
             Readiness::NotReady(MergeReason {
                 blocker: Blocker::RemovedFromQueue(_),
                 other_pr: None,
@@ -609,8 +634,42 @@ pub(crate) mod tests {
             position: 1,
         });
         assert_eq!(
-            reason(merge_readiness_with_removals(&[queued], &removals)),
+            reason(merge_readiness_with_blockers(&[queued], &removals)),
             "removed from queue · below it, #8 failed"
+        );
+    }
+
+    #[test]
+    fn unresolved_threads_from_the_snapshot_keep_a_clean_row_from_ready() {
+        let threads = |n| {
+            std::collections::HashMap::from([(
+                ready_pr(7).url.clone(),
+                Blocker::UnresolvedThreads(n),
+            )])
+        };
+        assert_eq!(
+            reason(merge_readiness_with_blockers(&[ready_pr(7)], &threads(2))),
+            "2 unresolved review threads"
+        );
+        assert_eq!(
+            reason(merge_readiness_with_blockers(&[ready_pr(7)], &threads(1))),
+            "1 unresolved review thread"
+        );
+        // Added to the row's own reasons: the more important one is named.
+        let mut queued = ready_pr(7);
+        queued.merge_queue = Some(crate::domain::PrQueue {
+            state: "queued".into(),
+            position: 1,
+        });
+        assert_eq!(
+            reason(merge_readiness_with_blockers(&[queued], &threads(2))),
+            "2 unresolved review threads"
+        );
+        let mut draft = ready_pr(7);
+        draft.mergeable = Some("draft".into());
+        assert_eq!(
+            reason(merge_readiness_with_blockers(&[draft], &threads(2))),
+            "2 unresolved review threads"
         );
     }
 

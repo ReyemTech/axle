@@ -338,6 +338,7 @@ impl ServicePerformer {
                 | ActionKind::StopCiMainRed { .. }
                 | ActionKind::NoteMainFixed { .. }
                 | ActionKind::NoteAutoMergeBlocked { .. }
+                | ActionKind::DequeueBlocked { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -666,6 +667,13 @@ impl ServicePerformer {
             }
             ActionKind::NoteAutoMergeBlocked { reason } => {
                 d.engine_auto_merge_blocked(task, pr, reason, since).await?
+            }
+            ActionKind::DequeueBlocked { threads, .. } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_auto_merge_dequeue(client, t.key, task, pr, threads, since)
+                    .await?
             }
             ActionKind::MergePr { .. }
             | ActionKind::MergeStack { .. }

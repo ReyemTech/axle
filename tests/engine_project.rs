@@ -1841,7 +1841,7 @@ store_matrix!(ready_to_merge_wait_follows_projection, |store| async move {
 });
 
 // A PR removed from its merge queue at its current head is not Ready, as the board's badge
-// says (`merge_readiness_with_removals`): the removal ends the open stretch with no sample,
+// says (`merge_readiness_with_blockers`): the removal ends the open stretch with no sample,
 // and a push (a new head the removal does not describe) lets the stack read Ready again.
 store_matrix!(
     queue_removal_at_the_head_ends_the_ready_wait,
