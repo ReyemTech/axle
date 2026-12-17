@@ -252,29 +252,17 @@ struct Conn {
     /// The running turn's id, or `None` when idle.
     turn: watch::Receiver<Option<String>>,
     watcher: tokio::task::JoinHandle<()>,
-    /// The thread's model when it was resumed (`thread/resume`'s `model`).
-    own_model: Option<String>,
-    /// A planning wake switched the thread to another model (`turn/start`'s `model` holds
-    /// for later turns too), so the next other wake switches it back to `own_model`.
-    switched: StdMutex<bool>,
 }
 
-impl Conn {
-    /// `turn/start` for `d`: on a planning wake's model, or back on the thread's own model
-    /// after one, else on whatever the thread runs.
-    async fn turn_start(&self, d: &Delivery) -> Result<(), RpcError> {
-        let switched = *self.switched.lock().expect("switched lock");
-        let model = match &d.model {
-            Some(m) => Some(m.as_str()),
-            None if switched => self.own_model.as_deref(),
-            None => None,
-        };
-        self.rpc
-            .request("turn/start", start_params(&self.thread, d, model))
-            .await?;
-        *self.switched.lock().expect("switched lock") = d.model.is_some();
-        Ok(())
-    }
+/// The thread's own model and whether a planning wake switched it away: kept by the adapter,
+/// so a reconnect in between still switches it back.
+#[derive(Debug, Default)]
+struct ModelSwitch {
+    /// The thread's model as `thread/resume` reported it while not switched.
+    own: Option<String>,
+    /// A planning wake started a turn on another model (`turn/start`'s `model` holds for
+    /// later turns too), so the next other wake switches back to `own`.
+    switched: bool,
 }
 
 impl Drop for Conn {
@@ -307,6 +295,7 @@ pub struct CodexAdapter {
     limit_poll: Duration,
     /// `model/list` was asked on the current connection (reset when one opens).
     models_asked: StdMutex<bool>,
+    model_switch: StdMutex<ModelSwitch>,
 }
 
 impl CodexAdapter {
@@ -333,6 +322,7 @@ impl CodexAdapter {
             rate_limits: Arc::new(StdMutex::new(RateLimits::default())),
             limit_poll: LIMIT_POLL,
             models_asked: StdMutex::new(false),
+            model_switch: StdMutex::new(ModelSwitch::default()),
         }
     }
 
@@ -459,6 +449,16 @@ impl CodexAdapter {
                 return Err(unsupported(&e, "thread/resume"));
             }
         };
+        {
+            // While switched, the thread reports the planning model: keep the own one.
+            let mut sw = self.model_switch.lock().expect("model lock");
+            if !sw.switched {
+                sw.own = resumed
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
         let (tx, turn) = watch::channel(active_turn(&resumed));
         let ours = thread.to_string();
         let limits = self.rate_limits.clone();
@@ -483,11 +483,6 @@ impl CodexAdapter {
             thread: thread.to_string(),
             turn,
             watcher,
-            own_model: resumed
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            switched: StdMutex::new(false),
         })
     }
 
@@ -503,10 +498,32 @@ impl CodexAdapter {
         if !self.still_bound(&conn.thread) {
             return self.unbound();
         }
-        match conn.turn_start(d).await {
+        match self.turn_start(conn, d).await {
             Ok(()) => PokeOutcome::Sent,
             Err(e) => self.failed(&e, "turn/start"),
         }
+    }
+
+    /// `turn/start` for `d`: on a planning wake's model, or back on the thread's own model
+    /// after one, else on whatever the thread runs.
+    async fn turn_start(&self, conn: &Conn, d: &Delivery) -> Result<(), RpcError> {
+        let model = {
+            let sw = self.model_switch.lock().expect("model lock");
+            match &d.model {
+                Some(m) => Some(m.clone()),
+                None if sw.switched => sw.own.clone(),
+                None => None,
+            }
+        };
+        conn.rpc
+            .request(
+                "turn/start",
+                start_params(&conn.thread, d, model.as_deref()),
+            )
+            .await?;
+        let mut sw = self.model_switch.lock().expect("model lock");
+        sw.switched = d.model.is_some() && sw.own.as_deref() != d.model.as_deref();
+        Ok(())
     }
 
     fn failed(&self, e: &RpcError, what: &str) -> PokeOutcome {
@@ -868,7 +885,7 @@ impl CodexAdapter {
         if !validity.is_valid().await {
             return None;
         }
-        match conn.turn_start(d).await {
+        match self.turn_start(conn, d).await {
             Ok(()) => Some(PokeOutcome::Sent),
             Err(e) => Some(self.failed(&e, "turn/start")),
         }

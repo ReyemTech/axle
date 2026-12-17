@@ -2915,6 +2915,14 @@ impl WakeService {
             return;
         };
         let mut text = deferred_wake_text_ready(&entries, &ready);
+        // A held wake about a task still in planning starts its turn on the planning model.
+        let mut planning_model = None;
+        for (_, task, ..) in &entries {
+            planning_model = self.planning_model(session, task).await;
+            if planning_model.is_some() {
+                break;
+            }
+        }
         for (_, task, ..) in entries
             .iter()
             .filter(|e| e.1.owner_session_id == Some(session))
@@ -2932,7 +2940,7 @@ impl WakeService {
             // Sent once the session is idle: nothing to steer.
             false,
             Some(new_wake_id()),
-            None,
+            planning_model,
         ))
         .await;
     }
