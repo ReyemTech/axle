@@ -1154,6 +1154,45 @@ store_matrix!(all_siblings_closed_cancels_from_the_parent, |store: Arc<
     assert_eq!(f.done("close_stack_order").await.len(), 1);
 });
 
+// A closed sibling's snapshot older than the pass allows cancels nothing: the PR may have
+// reopened. A read is queued; once it is fresh, the round is cancelled.
+store_matrix!(
+    a_stale_closed_sibling_waits_for_a_fresh_read,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        let at = |n: i64, target: &str, state: &str, clock: &TestClock| {
+            snap(
+                n,
+                target,
+                json!({"change": {"state": state}, "taken_at": clock.now().format(&time::format_description::well_known::Rfc3339).unwrap()}),
+            )
+        };
+        f.observed(&at(6, "feat/5", "closed", &f.clock)).await;
+        f.clock.advance(Duration::hours(2));
+        f.observed(&at(5, "main", "open", &f.clock)).await;
+        f.observed(&at(7, "feat/5", "open", &f.clock)).await;
+        let six = snap(6, "feat/5", json!({})).key();
+        assert!(f.store.engine_work(&six).await.unwrap().is_none());
+        let aged = || f.pass(true).with_max_snapshot_age(Duration::minutes(30));
+        aged().run().await;
+        assert_ne!(f.status(order.id).await, TaskStatus::Cancelled);
+        assert!(
+            f.store.engine_work(&six).await.unwrap().is_some(),
+            "no read queued for the stale closed sibling"
+        );
+        // The read: #6 is still closed, now freshly.
+        f.observed(&at(6, "feat/5", "closed", &f.clock)).await;
+        aged().run().await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Cancelled);
+    }
+);
+
 // A third sibling joins while the round for #6 and #7 is still open: no second ordering task
 // for the bigger set, so two rounds never pick competing bottoms.
 store_matrix!(a_sibling_joining_mid_round_waits, |store: Arc<

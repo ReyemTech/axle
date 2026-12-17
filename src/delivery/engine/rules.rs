@@ -1126,13 +1126,20 @@ impl RulePass {
                     None => None,
                 };
                 // Another PR's snapshot is read as stored: one the drain did not refresh
-                // holds an old head, which proves no rebase.
+                // holds an old head, which proves no rebase. A closed PR is not read again,
+                // but it may reopen: an old closed snapshot cancels no round either.
+                let now = self.clock.now();
                 let stale = *n != number
                     && snapshot.as_ref().is_some_and(|s| {
-                        self.max_snapshot_age
-                            .and_then(|max| stale_by(s, FieldSet::ALL, max, self.clock.now()))
-                            .is_some()
+                        self.max_snapshot_age.is_some_and(|max| {
+                            stale_by(s, FieldSet::ALL, max, now).is_some()
+                                || (s.change.state == CrState::Closed && now - s.taken_at > max)
+                        })
                     });
+                // The set waits for that read: ask for it.
+                if stale && let Some(s) = &snapshot {
+                    super::queue::enqueue_read(&*self.store, &s.key(), now).await?;
+                }
                 members.push(SetMember {
                     number: *n,
                     snapshot,
