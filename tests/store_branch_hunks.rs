@@ -191,6 +191,36 @@ store_matrix!(the_hook_wins_over_a_pr_at_the_same_head, |store: Arc<
     );
 });
 
+store_matrix!(
+    a_late_hook_set_beats_an_earlier_read_pr_set,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let task = env.claimed(&me).await.id;
+        let padded = set("src/a.rs", &[[1, 14]]);
+        let widened = set("src/a.rs", &[[2, 30]]);
+        // The hook read at T0, a webhook-driven PR read at T0 + 5 s was stored first, then the
+        // hook's report arrives: same head, so the hook's set wins although it is older.
+        let t1 = T0 + Duration::seconds(5);
+        assert!(write(&*store, task, "feat/a", SHA1, HunkSource::Pr, &padded, t1).await);
+        assert!(
+            write(
+                &*store,
+                task,
+                "feat/a",
+                SHA1,
+                HunkSource::Hook,
+                &widened,
+                T0
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!((rows[0].source, &rows[0].set), (HunkSource::Hook, &widened));
+        assert_eq!(rows[0].observed_at, T0);
+    }
+);
+
 store_matrix!(each_branch_and_task_keeps_its_own_set, |store: Arc<
     dyn Store,
 >| async move {

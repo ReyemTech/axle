@@ -1,8 +1,9 @@
 //! The `branch_hunks` area: each task branch's changed hunks at its latest head (fewer
 //! rebases, step 1; `delivery::hunks` builds them). One row per task and branch:
-//! - `record_branch_hunks` replaces the row's set when the write is not older than the
-//!   stored one (`observed`) and names another head, or the same head from a better source
-//!   (the push hook's, widened with the file content, over a PR patch's);
+//! - `record_branch_hunks` replaces the row's set when the write names another head and
+//!   is not older than the stored one (`observed`), or names the same head from a better
+//!   source (the push hook's, widened with the file content, over a PR patch's, whenever
+//!   either was read);
 //! - `task_branch_hunks` reads a task's rows, by branch.
 
 use time::OffsetDateTime;
@@ -46,7 +47,8 @@ pub struct BranchHunksWrite<'a> {
     pub source: HunkSource,
     pub set: &'a HunkSet,
     /// When the set was read, in server time (the hook's observation moved into the
-    /// server's clock, or the snapshot's read time). An older write never replaces a newer.
+    /// server's clock, or the snapshot's read time). An older write for another head never
+    /// replaces a newer one.
     pub observed: OffsetDateTime,
     pub now: OffsetDateTime,
 }

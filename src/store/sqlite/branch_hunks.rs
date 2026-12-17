@@ -14,8 +14,9 @@ impl SqliteStore {
         let hunks =
             serde_json::to_string(w.set).map_err(|e| StoreError::Corrupt(format!("hunks: {e}")))?;
         let mut tx = self.db.write().await?;
-        // The rule is the `WHERE`: not older than the stored set, and another head, or the
-        // same head from the hook over a PR's patches.
+        // The rule is the `WHERE`: another head not older than the stored set, or the same
+        // head from the hook over a PR's patches whenever it was read (a webhook-driven PR
+        // read can land between the hook's read and its report).
         let done = sqlx::query(
             "INSERT INTO task_branch_hunks
                     (scope_id, task_id, branch, head, source, hunks, observed_at, updated_at)
@@ -24,9 +25,10 @@ impl SqliteStore {
              ON CONFLICT (scope_id, task_id, branch) DO UPDATE
                 SET head = excluded.head, source = excluded.source, hunks = excluded.hunks,
                     observed_at = excluded.observed_at, updated_at = excluded.updated_at
-              WHERE task_branch_hunks.observed_at <= excluded.observed_at
-                AND (task_branch_hunks.head <> excluded.head
-                     OR (excluded.source = 'hook' AND task_branch_hunks.source = 'pr'))",
+              WHERE (task_branch_hunks.head <> excluded.head
+                     AND task_branch_hunks.observed_at <= excluded.observed_at)
+                 OR (task_branch_hunks.head = excluded.head
+                     AND excluded.source = 'hook' AND task_branch_hunks.source = 'pr')",
         )
         .bind(in_scope)
         .bind(w.task.to_string())
