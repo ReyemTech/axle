@@ -951,6 +951,33 @@ impl Projector {
                 )
                 .await?;
         }
+        // NOTE: a PR whose stored snapshot already carried its file list before hunks were
+        // read gets none until its head (or target) moves and the files are read again.
+        // Follow-up: read them once for such PRs.
+        // The branch's changed hunks from the PR's patches (pushes from machines without
+        // the hook), at a new head, a head whose files were not yet applied, or once first
+        // read. The store keeps a newer set, and the hook's over a PR's at the same head.
+        if fresh(SnapField::Files)
+            && let Some(set) = &snap.change.hunks
+            && (new_head || stale || previous.is_none_or(|p| p.change.hunks.is_none()))
+        {
+            let write = crate::store::BranchHunksWrite {
+                task: task.id,
+                branch: &snap.change.source_branch,
+                head,
+                source: crate::store::HunkSource::Pr,
+                set,
+                observed: snap.taken_at,
+                now: self.delivery.clock().now(),
+            };
+            // Hunks are a hint: a failed write never fails the observation.
+            if let Err(e) = self.delivery.store().record_branch_hunks(&write).await {
+                eprintln!(
+                    "axl: engine: storing PR hunks of task {} failed: {e}",
+                    task.id
+                );
+            }
+        }
         // The CI write may have moved the row; read it again for the review write.
         let pr = self.row(&task, &row.repo, row.number).await?.unwrap_or(pr);
         // The reviewer under the project's review settings (`review.reviewer_login`).

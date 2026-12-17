@@ -310,6 +310,186 @@ pub async fn body(dir: &Path) -> Option<Value> {
     }))
 }
 
+/// The most reading one push's hunks may take; less when the hook's budget runs short.
+pub const HUNKS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Below this much time to spare, hunks are not read at all.
+pub const HUNKS_MIN: std::time::Duration = std::time::Duration::from_millis(300);
+/// Rust files whose content at the merge base is read for widening, at most (the rest
+/// widen by `hunks::PAD`).
+const MAX_CONTENT_FILES: usize = 64;
+/// A file larger than this at the merge base is not read for widening.
+const MAX_CONTENT_BYTES: usize = 1 << 20;
+/// The diff is cut at a file boundary past this many bytes (the set is then truncated).
+const MAX_DIFF_BYTES: usize = 8 << 20;
+
+/// The `hunks` of a push report: the changed hunks of `head` against its merge base with
+/// origin's default branch (`origin/HEAD`, else `origin/main` or `origin/master`), as a
+/// `delivery::hunks::HunkSet`. Read for at most `spare` (capped at `HUNKS_TIMEOUT`; nothing
+/// is read under `HUNKS_MIN`) on a task of its own, so a failure, a timeout or even a panic
+/// only leaves them out: the report is sent without them (fail-open).
+pub async fn hunks(dir: &Path, head: &str, spare: std::time::Duration) -> Option<Value> {
+    let limit = spare.min(HUNKS_TIMEOUT);
+    if limit < HUNKS_MIN {
+        return None;
+    }
+    let (dir, head) = (dir.to_path_buf(), head.to_string());
+    let mut task = tokio::spawn(async move { read_hunks(&dir, &head).await });
+    let set = match tokio::time::timeout(limit, &mut task).await {
+        Ok(Ok(set)) => set?,
+        // A panic in the read: no hunks.
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            // Its git children are killed as the task drops.
+            task.abort();
+            return None;
+        }
+    };
+    serde_json::to_value(set).ok()
+}
+
+/// Origin's default branch as a ref: `origin/HEAD`'s target, else the first of
+/// `origin/main` and `origin/master` that exists.
+async fn default_ref(dir: &Path) -> Option<String> {
+    if let Some(r) = git(
+        dir,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )
+    .await
+    .filter(|r| !r.is_empty())
+    {
+        return Some(r);
+    }
+    for b in ["main", "master"] {
+        let r = format!("refs/remotes/origin/{b}");
+        if git(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{r}^{{commit}}"),
+            ],
+        )
+        .await
+        .is_some()
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+async fn read_hunks(dir: &Path, head: &str) -> Option<crate::delivery::hunks::HunkSet> {
+    use crate::delivery::hunks;
+    let default = default_ref(dir).await?;
+    let base = git(dir, &["merge-base", &default, head]).await?;
+    let mut diff = git(
+        dir,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            "--no-textconv",
+            "-M",
+            &base,
+            head,
+        ],
+    )
+    .await?;
+    let mut truncated = false;
+    if diff.len() > MAX_DIFF_BYTES {
+        let mut cut = MAX_DIFF_BYTES;
+        while !diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        cut = diff[..cut].rfind("\ndiff --git ").unwrap_or(0);
+        diff.truncate(cut);
+        truncated = true;
+    }
+    let files = hunks::parse_diff(&diff);
+    // The base content of the Rust files that change base lines, for widening.
+    let wanted: Vec<String> = files
+        .iter()
+        .filter(|f| !f.binary && f.status != "added" && hunks::is_rust(&f.path))
+        .map(|f| f.old_path.clone().unwrap_or_else(|| f.path.clone()))
+        .take(MAX_CONTENT_FILES)
+        .collect();
+    let mut contents = blobs(dir, &base, &wanted).await.unwrap_or_default();
+    Some(hunks::build(
+        Some(base),
+        files,
+        |f| contents.remove(f.old_path.as_deref().unwrap_or(&f.path)),
+        truncated,
+    ))
+}
+
+/// The text of each of `paths` at `rev` (one `git cat-file --batch`), by path. A missing,
+/// non-UTF-8 or too large (`MAX_CONTENT_BYTES`) file is left out.
+async fn blobs(
+    dir: &Path,
+    rev: &str,
+    paths: &[String],
+) -> Option<std::collections::HashMap<String, String>> {
+    use tokio::io::AsyncWriteExt;
+    if paths.is_empty() {
+        return Some(Default::default());
+    }
+    let mut child = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "--batch"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input: String = paths
+        .iter()
+        .filter(|p| !p.contains('\n'))
+        .map(|p| format!("{rev}:{p}\n"))
+        .collect();
+    // Written while the output is read, so a full pipe never stalls either side.
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(input.as_bytes()).await;
+    });
+    let out = child.wait_with_output().await.ok()?;
+    let _ = writer.await;
+    let mut found = std::collections::HashMap::new();
+    let mut rest: &[u8] = &out.stdout;
+    for p in paths.iter().filter(|p| !p.contains('\n')) {
+        let nl = rest.iter().position(|&b| b == b'\n')?;
+        let header = std::str::from_utf8(&rest[..nl]).ok()?;
+        rest = &rest[nl + 1..];
+        // `<oid> <type> <size>`, or `<object> missing` (no content follows).
+        let mut parts = header.rsplitn(3, ' ');
+        let (Some(size), Some(kind)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            continue;
+        };
+        let body = rest.get(..size)?;
+        rest = rest.get(size + 1..).unwrap_or_default();
+        if kind == "blob"
+            && size <= MAX_CONTENT_BYTES
+            && let Ok(text) = std::str::from_utf8(body)
+        {
+            found.insert(p.clone(), text.to_string());
+        }
+    }
+    Some(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

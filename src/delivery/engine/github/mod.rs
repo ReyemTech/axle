@@ -224,6 +224,8 @@ struct FilesRead {
     files: Vec<ChangedFile>,
     /// `files` is every file the PR changes.
     complete: bool,
+    /// The changed hunks from the files' patches (`delivery::hunks::from_patches`).
+    hunks: crate::delivery::hunks::HunkSet,
 }
 
 /// The part of `GET /repos/{o}/{r}/pulls/{n}` the head check reads.
@@ -275,6 +277,7 @@ impl GithubForge {
     async fn read_files(&self, r: &RepoRef, number: i64) -> Result<FilesRead, ObserveError> {
         let mut digests = Vec::new();
         let mut files: Vec<ChangedFile> = Vec::new();
+        let mut hunks = crate::delivery::hunks::HunkSet::default();
         // Paths `files` names (a rename names two), at most `MAX_PR_FILES`.
         let mut names = 0;
         let mut full = false;
@@ -293,6 +296,22 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
+            // NOTE: GitHub's patches are against the PR's base branch, so a stacked PR's
+            // ranges are against its parent's branch, while the hook's are against the
+            // default branch. Follow-up: tell the two apart before comparing them.
+            let page_hunks = crate::delivery::hunks::from_patches(
+                &got.iter()
+                    .map(|f| crate::delivery::hunks::PatchFile {
+                        filename: &f.filename,
+                        previous_filename: f.previous_filename.as_deref(),
+                        status: f.status.as_deref(),
+                        patch: f.patch.as_deref(),
+                    })
+                    .collect::<Vec<_>>(),
+                false,
+            );
+            hunks.truncated |= page_hunks.truncated;
+            hunks.files.extend(page_hunks.files);
             for f in got {
                 // A rename counts its old path too; a pair is kept whole or left out.
                 let need = 1 + usize::from(f.previous_filename.is_some());
@@ -316,14 +335,17 @@ impl GithubForge {
                         hash: patch::patch_hash(&digests),
                         complete: !full,
                         files,
+                        hunks: crate::delivery::hunks::cap(hunks),
                     });
                 }
             }
         }
+        hunks.truncated = true;
         Ok(FilesRead {
             hash: None,
             files,
             complete: false,
+            hunks: crate::delivery::hunks::cap(hunks),
         })
     }
 
@@ -456,6 +478,7 @@ impl GithubForge {
                     Some(ListedFiles {
                         files: read.files,
                         complete: read.complete,
+                        hunks: Some(read.hunks),
                     }),
                 ),
                 Ok(None) => (None, None, None),
@@ -479,6 +502,7 @@ impl GithubForge {
                         Some(ListedFiles {
                             files: read.files,
                             complete: read.complete,
+                            hunks: Some(read.hunks),
                         }),
                     )
                 }
@@ -526,6 +550,7 @@ impl GithubForge {
             snap.change.files = listed.files;
             snap.change.files_complete = listed.complete;
             snap.change.files_listed = true;
+            snap.change.hunks = listed.hunks;
         }
         Ok(snap)
     }

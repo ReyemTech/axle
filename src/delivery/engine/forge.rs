@@ -34,6 +34,9 @@ pub struct ListedFiles {
     pub files: Vec<ChangedFile>,
     /// The list holds every file; `false` when it was cut at `MAX_PR_FILES`.
     pub complete: bool,
+    /// The changed hunks read with the list (`ChangeRequest::hunks`); `None` from a stored
+    /// snapshot written before they were read.
+    pub hunks: Option<crate::delivery::hunks::HunkSet>,
 }
 
 /// Known heads by change request number.

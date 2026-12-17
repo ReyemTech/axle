@@ -21,6 +21,7 @@ pub mod sqlite;
 mod admin_grants;
 mod auth;
 mod autonomy;
+mod branch_hunks;
 mod capabilities;
 mod delegations;
 mod delivery;
@@ -63,6 +64,7 @@ mod workspace;
 pub use admin_grants::*;
 pub use auth::*;
 pub use autonomy::*;
+pub use branch_hunks::*;
 pub use capabilities::*;
 pub use delegations::*;
 pub use delivery::*;
@@ -1670,6 +1672,11 @@ pub trait Store: Send + Sync {
     async fn record_push(&self, w: &PushWrite<'_>) -> StoreResult<Vec<TaskId>>;
     /// The task's last recorded push, if any.
     async fn task_push(&self, task: TaskId) -> StoreResult<Option<TaskPush>>;
+    /// Stores a task branch's hunks (`store::branch_hunks` holds the rule); `true` when
+    /// written, `false` when the stored set is newer or better, or the task is gone.
+    async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool>;
+    /// The task's stored hunk sets, one per branch, ordered by branch.
+    async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<BranchHunks>>;
 
     // ---- file reservations ----
 

@@ -1635,18 +1635,24 @@ pub struct PushRequest {
     /// moves the observation into its own clock. Absent: no skew assumed.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub sent_at: Option<time::OffsetDateTime>,
+    /// The pushed branch's changed hunks against its merge base with the default branch
+    /// (`delivery::hunks::HunkSet`), on a fresh push. Read leniently: a set that does not
+    /// parse is dropped and the push is still recorded.
+    #[serde(default)]
+    pub hunks: Option<serde_json::Value>,
 }
 
 /// A `git push` the PostToolUse hook saw: recorded on the tasks the session holds on that
-/// worktree and branch (`TaskService::record_push`). `204`; a bad path, branch or head is a
-/// 400.
+/// worktree and branch (`TaskService::record_push`), with the branch's hunks when the
+/// report carries them (`TaskService::record_push_hunks`). `204`; a bad path, branch or
+/// head is a 400.
 async fn push(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
     Json(req): Json<PushRequest>,
 ) -> Result<StatusCode, ApiError> {
     let r = session_for(&state, token, req.session_id).await?;
-    state
+    let tasks = state
         .tasks
         .record_push(
             &r,
@@ -1665,6 +1671,30 @@ async fn push(
             }
             e => ApiError::internal(e),
         })?;
+    // A watch's report describes an older read of the worktree: only a fresh push's hunks
+    // are stored.
+    if !req.watched
+        && !tasks.is_empty()
+        && let Some(set) = req
+            .hunks
+            .and_then(|v| serde_json::from_value::<crate::delivery::hunks::HunkSet>(v).ok())
+    {
+        // The push is recorded: a failed hunk write is logged, never the push's failure.
+        if let Err(e) = state
+            .tasks
+            .record_push_hunks(
+                &tasks,
+                &req.branch,
+                &req.head,
+                set,
+                req.observed_at,
+                req.sent_at,
+            )
+            .await
+        {
+            eprintln!("axl: storing a push's hunks failed: {e}");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

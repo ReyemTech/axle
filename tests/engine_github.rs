@@ -557,6 +557,7 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                     files: Some(ListedFiles {
                         files: vec![],
                         complete: true,
+                        hunks: None,
                     }),
                 },
             )
@@ -800,6 +801,7 @@ async fn patch_hash_only_when_head_moved() {
             files: Some(ListedFiles {
                 files: vec![],
                 complete: true,
+                hunks: None,
             }),
         },
     );
@@ -1207,6 +1209,7 @@ fn listed(s: &axle::delivery::engine::model::PrSnapshot) -> Option<ListedFiles> 
     s.change.files_listed.then(|| ListedFiles {
         files: s.change.files.clone(),
         complete: s.change.files_complete,
+        hunks: s.change.hunks.clone(),
     })
 }
 

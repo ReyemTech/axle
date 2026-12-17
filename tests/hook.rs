@@ -5407,6 +5407,172 @@ store_matrix!(post_tool_use_push_records_the_pushed_head, |store: Arc<
     );
 });
 
+/// Sets up `home/work` on `feat/a` off `main` (pushed to `home/remote.git` when
+/// `with_main`), with `src/lib.rs` holding two functions, and the task's workspace there.
+async fn hunk_repo(l: &Live, home: &Path, task: axle::domain::TaskId, with_main: bool) -> PathBuf {
+    let work = home.join("work");
+    let remote = home.join("remote.git");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    git(home, &["init", "--bare", remote.to_str().unwrap()]);
+    git(&work, &["init"]);
+    let lib: String = (1..=30)
+        .map(|n| match n {
+            5 => "fn one() {\n".to_string(),
+            12 => "}\n".to_string(),
+            20 => "fn two() {\n".to_string(),
+            26 => "}\n".to_string(),
+            n => format!("    // line {n}\n"),
+        })
+        .collect();
+    std::fs::write(work.join("src/lib.rs"), &lib).unwrap();
+    std::fs::write(work.join("notes.md"), "a\nb\nc\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "base"]);
+    git(
+        &work,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    if with_main {
+        git(&work, &["push", "-q", "origin", "main"]);
+    }
+    git(&work, &["checkout", "-q", "-b", "feat/a"]);
+    // Line 8 sits in `one` (lines 5 to 12).
+    std::fs::write(
+        work.join("src/lib.rs"),
+        lib.replace("    // line 8\n", "    // changed\n"),
+    )
+    .unwrap();
+    std::fs::write(work.join("added.rs"), "fn x() {}\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "change"]);
+    git(&work, &["push", "-q", "origin", "feat/a"]);
+    let me = axle::service::identity::IdentityService::load(&*l.state.store, l.session)
+        .await
+        .unwrap()
+        .unwrap();
+    let ws =
+        axle::service::tasks::WorkspaceInput::new(work.to_str().unwrap(), Some("feat/a")).unwrap();
+    l.state.tasks.set_workspace(&me, task, &ws).await.unwrap();
+    work
+}
+
+fn push_call(home: &Path, token: &str, command: &str) -> tokio::task::JoinHandle<Out> {
+    let (h, t) = (home.to_path_buf(), token.to_string());
+    let stdin = json!({
+        "session_id": "s1",
+        "cwd": home,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "tool_response": {},
+    })
+    .to_string();
+    tokio::task::spawn_blocking(move || hook(&h, "post-tool-use", &stdin, Some(&t)))
+}
+
+store_matrix!(
+    a_push_sends_the_branch_hunks,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("ship it").await;
+        hunk_repo(&l, &home.0, task, true).await;
+        let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
+            .await
+            .unwrap();
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+        let push = l.state.store.task_push(task).await.unwrap().expect("push");
+        let rows = l.state.store.task_branch_hunks(task).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!((row.branch.as_str(), &row.head), ("feat/a", &push.head));
+        assert_eq!(row.source, axle::store::HunkSource::Hook);
+        assert!(row.set.base.is_some());
+        let files: Vec<_> = row
+            .set
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.ranges.clone()))
+            .collect();
+        // The changed line widens to `one`, read at the merge base; the new file has no base
+        // lines.
+        assert_eq!(
+            files,
+            vec![
+                ("added.rs", "added", vec![]),
+                ("src/lib.rs", "modified", vec![[5, 12]]),
+            ]
+        );
+    }
+);
+
+store_matrix!(
+    a_push_short_of_budget_is_reported_without_hunks,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        let task = l.hold("ship it").await;
+        hunk_repo(&l, &home.0, task, true).await;
+        // Under 1.5 s of budget leaves under 300 ms past the send allowance: no time for hunks.
+        let (h, t) = (home.0.clone(), l.token.clone());
+        let stdin = json!({
+            "session_id": "s1",
+            "cwd": home.0,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cd work && git push origin feat/a"},
+            "tool_response": {},
+        })
+        .to_string();
+        let o = tokio::task::spawn_blocking(move || {
+            hook_envs(
+                &h,
+                &["post-tool-use"],
+                &stdin,
+                Some(&t),
+                &[("AXL_HOOK_BUDGET_MS", "1490")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+        let push = l.state.store.task_push(task).await.unwrap().expect("push");
+        assert_eq!(push.branch, "feat/a");
+        assert!(
+            l.state
+                .store
+                .task_branch_hunks(task)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(a_push_whose_hunks_fail_is_still_reported, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let task = l.hold("ship it").await;
+    // No default branch on origin: no merge base, so no hunks.
+    hunk_repo(&l, &home.0, task, false).await;
+    let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
+        .await
+        .unwrap();
+    assert_eq!((o.code, o.stderr.as_str(), o.stdout.as_str()), (0, "", ""));
+    let push = l.state.store.task_push(task).await.unwrap().expect("push");
+    assert_eq!(push.branch, "feat/a");
+    assert!(
+        l.state
+            .store
+            .task_branch_hunks(task)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
 /// A `git` that runs the real one (its path in `real`, next to the link) and, once `armed`
 /// is there, edits `../work` and parks a request for another check (as a call that could not
 /// take the watch lock does) on the first `status` of a worktree named `work2`.

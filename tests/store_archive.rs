@@ -1037,7 +1037,8 @@ async fn check_backfill(raw: &RawDb) {
          'rollup_state', 'project_forge_repos', 'task_flow', 'task_flow_rollup', 'ci_episodes', \
          'autonomy_snapshots', 'delivery_merges', 'delivery_merge_files', 'delivery_waits', \
          'ui_sessions', 'rate_buckets', 'admin_grants', 'engine_patch_drift', \
-         'project_task_sources', 'external_refs', 'task_source_effects'";
+         'project_task_sources', 'external_refs', 'task_source_effects', \
+         'task_branch_hunks'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

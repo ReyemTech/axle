@@ -138,6 +138,33 @@ left unpushed: everything needed to fix the PR is on the branch. Anything unknow
 not ready. The hook is fail-open: outside git, on a detached head, or with no
 remote-tracking ref it sends nothing.
 
+### Changed hunks
+
+To tell branches that touch the same lines from branches that only touch the same files,
+Axle keeps each task branch's changed hunks at its latest head (one set per task and
+branch, in `task_branch_hunks`; nothing shows them yet). Two sources feed it:
+
+- **The push report.** On a fresh push the hook runs `git diff --unified=0` from the merge
+  base of the pushed head and origin's default branch (`origin/HEAD`, else `origin/main` or
+  `origin/master`) and sends the result with the report (`hunks`). Each range is in lines of
+  the file at the merge base. A Rust file's range widens to the innermost enclosing `fn` or
+  `impl` block (doc comments and attributes included), found with a brace scan of the file
+  at the merge base that skips strings, chars and comments; any other file's range, and a
+  Rust range no block encloses, widens by 5 lines. Binary files are left out, an added
+  file has no base lines. The read is capped (one second, and only the hook's network
+  budget left past 1.2 s kept for sending the report, skipped under 300 ms; 64 Rust files
+  read, 8 MiB of diff, 300 files and 64 KiB sent) and fail-open: any failure, even a crash
+  of the read, sends the report without it.
+- **A linked PR's patches,** for pushes from machines without the hook. When the delivery
+  engine reads a PR's files it derives the ranges from GitHub's per-file patches. No file
+  content is at hand there, so every range, Rust included, widens by 5 lines; a file
+  GitHub shows no patch for (binary or too large) is left out and the set is marked
+  truncated.
+
+A newer set (a later read time) replaces the stored one for another head, or for the same
+head from the same source (a retargeted PR's patches change without a new head); at the
+same head the hook's set replaces a PR's whichever was read first, never the reverse.
+
 ### Follow-ups any agent can claim
 
 Review feedback, failing CI, a conflict and a restack on a PR are noted in its task's thread

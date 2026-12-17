@@ -2025,6 +2025,19 @@ impl Store for PausingStore {
         self.inner.task_push(task).await
     }
 
+    async fn record_branch_hunks(
+        &self,
+        w: &axle::store::BranchHunksWrite<'_>,
+    ) -> StoreResult<bool> {
+        self.before("record_branch_hunks").await;
+        self.inner.record_branch_hunks(w).await
+    }
+
+    async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<axle::store::BranchHunks>> {
+        self.before("task_branch_hunks").await;
+        self.inner.task_branch_hunks(task).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         self.before("declare_paths").await;
         self.inner.declare_paths(d).await
