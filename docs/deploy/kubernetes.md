@@ -312,7 +312,10 @@ resources:
   `<fullname>-worker-metrics` (and a second ServiceMonitor). `worker.replicaCount`,
   `worker.resources` and `worker.probes` are its own; above one replica it gets a PDB.
 - With `worker.enabled: false` (the default) the chart renders what it always did: one
-  Deployment whose pods run every role.
+  Deployment whose pods run every role. Each pod's `axl serve` is then the supervisor, with a
+  web and a worker process in the one container (the worker on loopback port 7421); with
+  `metrics.enabled` the pod's `/metrics` carries both, labelled `role`. Add
+  `AXL_SUPERVISE=off` to `extraEnv` for one process per pod.
 
 The chart refuses `worker.enabled` with SQLite (schema and template), `autoscaling` without
 the worker or without `resources.requests.cpu`, and an `extraEnv` entry named `AXL_ROLE` beside the worker. The chart's

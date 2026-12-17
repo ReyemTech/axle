@@ -187,7 +187,8 @@ async fn keep(
         }
         let started = Instant::now();
         let failed = match spawn(&spec, &sink) {
-            Ok(mut child) => {
+            // `_stdin` stays open while the child runs (`Child::wait` would close it).
+            Ok((mut child, _stdin)) => {
                 tokio::select! {
                     status = child.wait() => match status {
                         Ok(status) if status.success() => {
@@ -263,7 +264,12 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
-fn spawn(spec: &ChildSpec, sink: &Sink) -> std::io::Result<Child> {
+/// Starts `spec`'s process with its output going through `sink`; its stdin is returned to be
+/// held for as long as it runs.
+fn spawn(
+    spec: &ChildSpec,
+    sink: &Sink,
+) -> std::io::Result<(Child, Option<tokio::process::ChildStdin>)> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .env(SUPERVISED_ENV, "1")
@@ -285,9 +291,11 @@ fn spawn(spec: &ChildSpec, sink: &Sink) -> std::io::Result<Child> {
     if let Some(err) = child.stderr.take() {
         tokio::spawn(copy_lines(err, prefix, Stream::Err, sink.clone()));
     }
-    // `child.stdin` stays in the `Child`: it closes when the child is dropped, after it
-    // exited, and when this process dies.
-    Ok(child)
+    // Held by the caller, not left in the `Child`: `Child::wait` closes the stdin it holds,
+    // and a supervised child stops at EOF. It closes when the child exited, and when this
+    // process dies.
+    let stdin = child.stdin.take();
+    Ok((child, stdin))
 }
 
 async fn copy_lines(from: impl AsyncRead + Unpin, prefix: String, stream: Stream, sink: Sink) {

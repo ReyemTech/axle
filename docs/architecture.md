@@ -554,6 +554,41 @@ answers `{"status":"ok","role":"web","version":"…"}`, and where background wor
 `"leader": true|false`, whether this process holds the lease now. `axl status` asks for it
 and shows the role.
 
+### `all` as two processes
+
+By default `axl serve --role all` is a small supervisor (`src/supervise/`), on SQLite and
+Postgres alike. It binds `AXL_BIND` with the startup listener (`/healthz` 200, `/readyz` 503)
+while it runs the pending migrations once, under the usual lock, then releases the port and
+starts two children of the same binary: `serve --role web` on `AXL_BIND`, and `serve --role
+worker` on `AXL_WORKER_BIND` (loopback, the next port, by default). Each child still opens
+the store the usual way and finds nothing pending.
+
+- **Logs:** each child's lines are prefixed `[web] ` or `[worker] `.
+- **Restarts:** a child that exits non-zero or by a signal restarts after 1 s, doubling to
+  30 s, reset after a minute up; 5 failures of one child within 5 minutes stop the other and
+  exit 1, for the service manager to handle. A child that exits 0 stopped on purpose (systemd
+  and a terminal signal the whole group): the supervisor stops the other and exits 0.
+- **Signals:** SIGTERM and SIGINT are forwarded as SIGTERM; a child still running 12 s later
+  is killed. Each child's stdin is a pipe from the supervisor: a supervised child
+  (`AXL_SUPERVISED=1`) stops when it reads EOF, so killing the supervisor outright leaves no
+  child holding the ports.
+- **Readiness:** the web child's JSON `/readyz` adds `"worker"`, the worker child's own
+  answer (or `{"status":"unreachable"}`), asked with a 1 s timeout, so `axl status` shows
+  both from one address. Plain probes never wait on the worker.
+- **Metrics:** unless `AXL_WORKER_METRICS_BIND` gives the worker a listener, the worker
+  serves `/metrics` on its loopback probe port and the web child's `/metrics` merges it, every
+  sample labelled `role`.
+- **Escape hatch:** `AXL_SUPERVISE=off` runs every role in one process. An in-memory SQLite
+  database, and a non-Unix build, always do.
+
+**SQLite with two processes.** Both children write the same file: WAL, the busy timeout
+(`AXL_SQLITE_BUSY_TIMEOUT_SECS`) and `BEGIN IMMEDIATE` for every write transaction make a
+writer wait its turn instead of failing. Events cross between them through the outbox: the
+relay polls it every 250 ms on SQLite (which has no `LISTEN`), reading only rows after its
+cursor, since SQLite commits outbox rows in order. Cluster locks (`Store::cluster_lock`,
+wake routing and **Merge PR**) are OS file locks in `<database>.locks/`, so they hold across
+both processes.
+
 On Kubernetes with Postgres, the chart's `worker.enabled` splits the roles into two
 Deployments ([kubernetes](deploy/kubernetes.md)): `<fullname>` runs `web` behind the
 Service and may autoscale; `<fullname>-worker` runs `worker`, with no Service port beyond
@@ -562,7 +597,8 @@ its probes and metrics.
 ## Running more than one replica
 
 With Postgres, Axle runs as several replicas behind one Service. SQLite stays one replica:
-its database is one file on one volume, served by one process, and the Helm chart refuses
+its database is one file on one volume, served by one machine (the supervisor's web and
+worker processes, see [`all` as two processes](#all-as-two-processes)), and the Helm chart refuses
 `replicaCount` above 1 with it (in the schema and in the template).
 
 Requirements for more than one replica:

@@ -13,7 +13,7 @@ variables.
 | `AXL_DB_POOL_SIZE` | backend default | Maximum connections in the runtime database pool. A positive whole number; in-memory SQLite stays at one connection. |
 | `AXL_SQLITE_BUSY_TIMEOUT_SECS` | `5` | Seconds each SQLite connection waits for a busy database before returning an error. A positive whole number. |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
-| `AXL_ROLE` | `all` | Which parts of the server this process runs; `axl serve --role` overrides it. `web` serves the API, MCP, the UI and the event streams and runs no background work (`api` is an alias of `web`). `worker` runs the background work (behind the leader lease on Postgres) and serves only `/healthz`, `/readyz` and metrics on `AXL_BIND`. `all` does both. `/readyz` reports the role when asked for JSON, and `axl status` shows it. See [Process roles](architecture.md#process-roles). A configured metrics listener works in every role. |
+| `AXL_ROLE` | `all` | Which parts of the server this process runs; `axl serve --role` overrides it. `web` serves the API, MCP, the UI and the event streams and runs no background work (`api` is an alias of `web`). `worker` runs the background work (behind the leader lease on Postgres) and serves only `/healthz`, `/readyz` and metrics on `AXL_BIND`. `all` does both: by default as a supervisor that runs a `web` and a `worker` child process of the same binary on this machine (`AXL_SUPERVISE`). `/readyz` reports the role when asked for JSON, and `axl status` shows it. See [Process roles](architecture.md#process-roles). A configured metrics listener works in every role. |
 | `AXL_UI_AUTH` | `auto` | How the human signs in to the web UI: `auto`, `none`, `secret` or `trusted-header`. See [UI sign-in](#ui-sign-in). |
 | `AXL_ADMIN_SECRET` | unset | The UI sign-in secret (also accepted as `X-Axl-Admin-Secret` by the owner-only `/v1/admin/*` routes `axl move` uses), at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
 | `AXL_TRUSTED_HEADER` | unset | A request header set by an authenticating proxy (for example `X-Auth-Request-Email`); requests that carry it are signed in. `--trusted-header` overrides it. |
@@ -44,6 +44,9 @@ variables.
 | `AXL_ENGINE_LOG_RETENTION_DAYS` | `30` | Days of engine snapshots, decisions (`engine_actions`), shadow comparisons (`engine_shadow_diffs`) and observe log (`engine_observations`, what the Engine page's Health tab reads), and of webhook delivery ids and health counts, kept, swept hourly. `0` keeps them forever. |
 | `AXL_SECRET_KEY` | unset | 32 random bytes in standard base64 (`openssl rand -base64 32`). Seals each project's [delivery webhook](delivery.md#signed-webhook) secret and each stored [GitHub credential](delivery.md#github-credentials) (tokens and the App's secrets) at rest (XChaCha20-Poly1305). Unset or blank: webhooks are off (their URLs answer `404`) and the Delivery panel says so; `axl report` with an agent token still works; storing a GitHub credential is refused, and a stored one reports `no_secret_key`. Anything else stops startup naming the variable. Keep it across restarts and upgrades: secrets sealed under another key no longer open, their webhooks answer `404` until you create a new secret, and each stored GitHub credential reports `key_mismatch` (naming the key it was stored under) until you store it again; Axle never falls back to another credential meanwhile. It also keys the web UI's session check, so changing it signs everyone out, and every replica on one database needs the same value ([security](security.md#rate-limits)). In Helm: `secretKeySecret`. |
 | `AXL_METRICS_BIND` | unset | Address of a second listener that serves only Prometheus metrics at `GET /metrics`, in the same forms as `AXL_BIND`, such as `0.0.0.0:9420`. It has **no sign-in**: keep it off the public ingress (see [Metrics](#metrics)). Unset or blank: no metrics listener. It must differ from `AXL_BIND`. |
+| `AXL_SUPERVISE` | `on` | Advanced. With role `all`, `on` runs the web and the worker as two child processes under a supervisor; `off` runs every role in one process, as before 0.3 (for tests and debugging). An in-memory SQLite database always runs in one process. See [Process roles](architecture.md#process-roles). |
+| `AXL_WORKER_BIND` | loopback, `AXL_BIND`'s port + 1 | Role `all` with the supervisor: where the worker child serves `/healthz`, `/readyz` and (see `AXL_WORKER_METRICS_BIND`) `/metrics`, in the same forms as `AXL_BIND`. Unset and that port taken: a free loopback port, logged at start. No sign-in: keep it on loopback or a private network. |
+| `AXL_WORKER_METRICS_BIND` | unset | Role `all` with the supervisor: the worker child's own metrics listener. Unset: the worker child opens none, and the web child's `/metrics` (on `AXL_METRICS_BIND`) includes the worker's series, every sample labelled `role="web"` or `role="worker"`. |
 | `AXL_UI_GALLERY` | `false` | Serves the web UI's component gallery at `/ui/components` (signed in, like every UI page): every component in every state, for reviewing a UI change. A development aid; leave it off in production. |
 
 GitHub tokens can be set three ways: in the server's environment (`AXL_GITHUB_TOKEN`,
@@ -397,6 +400,12 @@ that answers only `GET /metrics`, in [OpenMetrics](https://openmetrics.io/) text
 is `404`, and `/metrics` does not exist on the main port. The start-up log names the address
 (`axl: metrics: http://0.0.0.0:9420/metrics`) or says `axl: metrics: off`. The listener
 stops with the server.
+
+Under `axl serve` with role `all` (a web and a worker child process), the web child's
+`/metrics` also carries the worker child's series, which it reads from the worker's probe
+port: every sample then has a `role` label, `web` or `worker`, so a query that sums over a
+family (`sum by (route)`, `sum by (le)`) is unchanged. `AXL_WORKER_METRICS_BIND` gives the
+worker its own listener instead.
 
 The endpoint has no authentication, so only the scraper should reach it: a cluster-internal
 Service port, a private network or a loopback bind with a local agent. Never route it through
