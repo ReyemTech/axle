@@ -1251,7 +1251,7 @@ impl SqliteStore {
             r"SELECT DISTINCT p.task_id, m.forge, m.host, m.repo_path, m.number
                 FROM engine_marks m
                 JOIN task_prs p
-                  ON p.scope_id = m.scope_id AND p.repo = lower(m.repo_path)
+                  ON p.scope_id = ?1 AND p.repo = lower(m.repo_path)
                  AND p.number = m.number
                WHERE m.scope_id = ?1
                  AND m.rule LIKE 'pr\_followup:%' ESCAPE '\'
