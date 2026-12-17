@@ -384,12 +384,13 @@ Click **Key** for the legend.
 ### Queue
 
 **Queue** beside **Columns** at the top of the board bar (`/ui/board/queue`, keeping the
-board's project filter) lists the open tasks grouped by priority, urgent first, each group in
-the [pick order](concepts.md#autonomy) autonomy offers them in, numbered, with the reason
-each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
-open"). The groups are not the whole order: across priorities, a task others wait on is
-offered before every task nobody waits on, whatever its priority. Like the board's columns it updates live as tasks change, except while you are
-dragging a row.
+board's project filter) lists open tasks grouped by priority, urgent first, numbered with the
+reason each comes where it does ("unblocks 2 tasks", "high priority", "ranked by hand", "oldest
+open"). It shows the general [pick order](concepts.md#autonomy), not a guaranteed autonomy
+offer sequence: tasks a session marks incapable are skipped, and remaining offers are ordered
+by capability fit with an age bonus. Chain chooses the best-fitting task separately for each
+recipient. Session availability and wake gates can also change what is offered. Like the board's
+columns it updates live as tasks change, except while you are dragging a row.
 
 Rank a task within its priority by dragging its **drag** handle, or with its **Move up** and
 **Move down** buttons (keyboard and screen readers; they work without JavaScript too). The

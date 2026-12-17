@@ -1328,6 +1328,127 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    chain_ranks_each_offer_for_its_recipient_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.set(SettingScope::User, "work.wake_on_new_task", json!(false))
+            .await;
+        let rust = env.session_on(PA, "host-rust").await;
+        let go = env.session_on(PA, "host-go").await;
+        for s in [&rust, &go] {
+            env.subscription(s).await;
+            env.idle_for(s, 20).await;
+            env.alive(s).await;
+        }
+        env.store
+            .set_agent_capabilities(
+                rust.agent.id,
+                &CapabilityProfile::from_stored(
+                    r#"{"rust":{"state":"capable"},"go":{"state":"unknown"}}"#,
+                ),
+            )
+            .await
+            .unwrap();
+        env.store
+            .set_agent_capabilities(
+                go.agent.id,
+                &CapabilityProfile::from_stored(
+                    r#"{"rust":{"state":"unknown"},"go":{"state":"capable"}}"#,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let project = rust.agent.project_id.unwrap();
+        let make = |title: &str, requirement: &str| NewTask {
+            project_id: project,
+            title: title.into(),
+            estimate: NewEstimate {
+                requirements: vec![requirement.into()],
+                ..NewEstimate::default()
+            },
+            ..NewTask::default()
+        };
+        let rust_task = env
+            .tasks
+            .create(Caller::Human, make("Rust task", "rust"))
+            .await
+            .unwrap();
+        env.clock.advance(Duration::minutes(1));
+        let go_task = env
+            .tasks
+            .create(Caller::Human, make("Go task", "go"))
+            .await
+            .unwrap();
+        // Let both open offers satisfy the project's default 15-minute sitting window.
+        env.clock.advance(Duration::minutes(20));
+
+        // Go finished last, so it is the first chain target. A project-wide max score ties
+        // both tasks at 100 and would give it the older Rust task; recipient-specific scoring
+        // gives it the Go task instead.
+        env.mode(&rust, "chain").await;
+        let rust_finished = env.held(&rust, false).await;
+        env.tasks
+            .complete(
+                &rust,
+                rust_finished.id,
+                axle::service::tasks::Completion {
+                    summary: "finished Rust work".into(),
+                    changed_files: vec![],
+                    tests: vec![],
+                    links: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        env.clock.advance(Duration::minutes(1));
+        let go_finished = env.held(&go, false).await;
+        env.tasks
+            .complete(
+                &go,
+                go_finished.id,
+                axle::service::tasks::Completion {
+                    summary: "finished Go work".into(),
+                    changed_files: vec![],
+                    tests: vec![],
+                    links: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        env.alive(&rust).await;
+        env.alive(&go).await;
+
+        let report = env.autonomy.tick().await.unwrap();
+        assert_eq!(report.routed, 2);
+        let attempts = |task| AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: None,
+            task: Some(task),
+            from_agent: None,
+            triggers: Some(vec![WakeTrigger::AutonomyChain]),
+            since: T0 - Duration::days(1),
+            per_prompt: false,
+        };
+        let rust_rows = env
+            .store
+            .wake_attempts(&attempts(rust_task.id), 20)
+            .await
+            .unwrap();
+        let go_rows = env
+            .store
+            .wake_attempts(&attempts(go_task.id), 20)
+            .await
+            .unwrap();
+        assert_eq!(rust_rows.len(), 1);
+        assert_eq!(rust_rows[0].session_id, Some(rust.session.id));
+        assert_eq!(go_rows.len(), 1);
+        assert_eq!(go_rows[0].session_id, Some(go.session.id));
+    }
+);
+
 store_matrix!(one_pass_respects_the_machine_limit, |store: Arc<
     dyn Store,
 >| async move {
