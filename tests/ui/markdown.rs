@@ -151,6 +151,62 @@ async fn markdown_renders_in_plan_thread_inbox_and_needs_you() {
 }
 
 #[tokio::test]
+async fn code_blocks_keep_their_language_for_the_highlighter() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                title: "Code".into(),
+                body: "x".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(infra.agent.id, infra.session.id),
+            NewMessage {
+                to: Address::Task(task.id),
+                subject: None,
+                body: "```rust\nfn main() { \"<script>\" }\n```".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    // The fence's language is the class code.js keys on; the body stays escaped text.
+    assert_eq!(
+        select_texts(&page, ".thread .md pre > code.language-rust"),
+        ["fn main() { \"<script>\" }"]
+    );
+    assert!(!page.body.contains("\"<script>\""));
+    // The highlighter and its driver load from 'self', hashed; no inline script.
+    let scripts = page.attrs("script[src]", "src");
+    for f in ["highlight.min.js", "code.js"] {
+        assert!(scripts.contains(&axle::ui::assets::url(f)), "{scripts:?}");
+    }
+    assert!(
+        page.html()
+            .select(&Selector::parse("script:not([src])").unwrap())
+            .next()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn quick_replies_render_as_escaped_labelled_buttons() {
     let app = app().await;
     let cookie = app.login().await;

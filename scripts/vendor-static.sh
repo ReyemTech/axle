@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Refresh vendored htmx, its extensions, uPlot (Metrics charts), SortableJS (the Queue view)
-# and the Manrope heading font from npm, or check the current files offline.
+# Refresh vendored htmx, its extensions, uPlot (Metrics charts), SortableJS (the Queue view),
+# highlight.js (code blocks) and the Manrope heading font from npm, or check the current
+# files offline.
 set -euo pipefail
 
 check=false
@@ -101,6 +102,11 @@ vendor_asset uplot \
 vendor_asset sortablejs \
   Sortable.min.js sortable.min.js \
   LICENSE sortable.LICENSE
+# highlight.js (BSD-3-Clause, static/highlight.LICENSE), its common-languages build: syntax
+# colours for code blocks in rendered markdown, applied by static/code.js.
+vendor_asset @highlightjs/cdn-assets \
+  highlight.min.js highlight.min.js \
+  LICENSE highlight.LICENSE
 # Manrope (SIL OFL 1.1), the Latin subset of the variable font: headings only (DESIGN.md).
 vendor_asset @fontsource-variable/manrope \
   files/manrope-latin-wght-normal.woff2 fonts/manrope-latin.woff2 \

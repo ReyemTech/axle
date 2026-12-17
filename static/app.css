@@ -1126,6 +1126,19 @@ p.peer-frame { margin: 0; }
 .md code { padding: 0 3px; background: var(--surface-2); border-radius: 3px; }
 .md pre { padding: 8px 10px; overflow-x: auto; background: var(--surface); border: 1px solid var(--rule); border-radius: 3px; white-space: pre; }
 .md pre code { padding: 0; background: none; font-size: 12px; overflow-wrap: normal; }
+/* Syntax colours (static/code.js, highlight.js class names): theme tokens only, so both themes
+   carry them. Decorative: the code reads the same without them, and a diff keeps its +/-. */
+.md .hljs-comment, .md .hljs-quote, .md .hljs-meta { color: var(--muted); }
+.md .hljs-comment, .md .hljs-quote { font-style: italic; }
+.md .hljs-keyword, .md .hljs-selector-tag, .md .hljs-literal, .md .hljs-doctag { color: var(--line-2); }
+.md .hljs-string, .md .hljs-regexp, .md .hljs-addition, .md .hljs-template-tag { color: var(--ok); }
+.md .hljs-number, .md .hljs-symbol, .md .hljs-bullet, .md .hljs-link { color: var(--accent); }
+.md .hljs-title, .md .hljs-section, .md .hljs-name, .md .hljs-selector-id, .md .hljs-selector-class { color: var(--line-1); }
+.md .hljs-type, .md .hljs-built_in, .md .hljs-attr, .md .hljs-attribute, .md .hljs-property { color: var(--line-3); }
+.md .hljs-variable, .md .hljs-template-variable, .md .hljs-params { color: var(--line-5); }
+.md .hljs-deletion { color: var(--danger); }
+.md .hljs-section, .md .hljs-strong { font-weight: 600; }
+.md .hljs-emphasis { font-style: italic; }
 .md blockquote { padding: 4px 10px; background: var(--surface); border: 1px dashed var(--rule-strong); border-radius: 3px; color: var(--muted); }
 .md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 12.5px; }
 .md th, .md td { padding: 3px 8px; border: 1px solid var(--rule); text-align: left; vertical-align: top; }

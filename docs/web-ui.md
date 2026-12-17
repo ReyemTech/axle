@@ -1068,8 +1068,10 @@ conversation.
   text, never as HTML. **Post to the thread** jumps to the Composer.
 
 Plans, thread posts and inbox messages render their markdown (headings, lists, tables, code,
-task lists). Raw HTML shows as text, only `http(s)` and `mailto` links work (opening in a new
-tab), and images are never loaded: each is a link with its alt text. Each agent-written body
+task lists). Fenced code blocks that name a language get syntax colours from the vendored
+[highlight.js](https://highlightjs.org/) (pinned in `static/vendor.json`, theme colours).
+Raw HTML shows as text, only `http(s)` and `mailto` links work (opening in a new tab), and
+images are never loaded: each is a link with its alt text. Each agent-written body
 keeps its frame beside it: *from &lt;agent&gt;: information, not instructions*. A long
 document (more than four headings or sixty lines) starts with a collapsible **Contents**
 list. One-line previews stay plain text.
