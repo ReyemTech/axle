@@ -674,6 +674,14 @@ fn open_request<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a Engin
     })
 }
 
+/// Whether the PR is merged, or its queue entry is tied by time to the open request: an
+/// audit owed otherwise (a late entry under a held request) waits on GitHub.
+fn entry_tied_to_open_request(s: &PrSnapshot, marks: &[EngineMark]) -> bool {
+    s.change.state == CrState::Merged
+        || open_request(s, marks)
+            .is_some_and(|m| entry_of_request(&m.detail, s.queued().and_then(|q| q.enqueued_at)))
+}
+
 /// The audit a merge request still owes: the PR is merged, or queued, at the head a request
 /// mark of this rule names, and that mark's audit is not recorded (GitHub finished the
 /// request between two passes, so the observer saw the result before a retry could). A queue
@@ -761,6 +769,13 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
         };
     }
     if let Some(owed) = audit_owed(s, marks) {
+        // A late entry under a held request: its audit waits on GitHub's result, which may
+        // stay pending, while a blocking thread takes the PR out whoever queued it.
+        if !entry_tied_to_open_request(s, marks)
+            && let Some(out) = dequeue_blocked(s, marks, ctx)
+        {
+            return out;
+        }
         return owed;
     }
     if let Some(out) = dequeue_paused(s, marks, ctx) {

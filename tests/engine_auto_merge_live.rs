@@ -2411,6 +2411,13 @@ store_matrix!(
     |store: Arc<dyn Store>| async move { queued_with_open_thread(store, false, "duplicate").await }
 );
 
+store_matrix!(
+    a_blocking_thread_takes_the_pr_out_while_a_held_request_waits,
+    |store: Arc<dyn Store>| async move {
+        queued_with_open_thread(store, false, "pending_request").await
+    }
+);
+
 async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool, live_case: &str) {
     {
         // #453: queued (by anyone) while a P1 thread raised on an earlier head is still
@@ -2439,6 +2446,33 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool, live_case: 
         }))
         .unwrap();
         f.store_snap(&s).await;
+        if live_case == "pending_request" {
+            // Auto-merge's async request GitHub still holds, its entry not tied to it by
+            // time: the audit waits on GitHub, but the blocking thread does not wait for it.
+            let key = axle::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 9,
+            };
+            f.state
+                .store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &key,
+                    head_sha: &head,
+                    rule: axle::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE,
+                    detail: &json!({"up_to": 9, "heads": [[9, head]], "evidence": [],
+                                    "stack": false, "request": "r1", "uuid": UUID,
+                                    "requested_at": "2026-12-13T09:00:00Z", "audited": false}),
+                    now: f.state.clock.now(),
+                })
+                .await
+                .unwrap();
+            f.stub.get(
+                &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+                vec![StubResponse::ok(json!({ "status": "pending" }))],
+            );
+        }
         if !moved {
             f.live(9, &head, "clean");
         }
