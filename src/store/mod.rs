@@ -945,9 +945,13 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Every health row, by scope.
     async fn github_health(&self) -> StoreResult<Vec<GithubHealth>>;
-    /// Records the read token's expiry on the `token` health row (`None`: it does not
-    /// expire). Returns whether that row exists (with none, nothing is written).
-    async fn set_github_token_expiry(&self, at: Option<OffsetDateTime>) -> StoreResult<bool>;
+    /// Records the read token's expiry and the credential it belongs to (its label) on the
+    /// `token` health row (`None`: it does not expire). Returns whether that row exists
+    /// (with none, nothing is written).
+    async fn set_github_token_expiry(
+        &self,
+        expiry: Option<(OffsetDateTime, &str)>,
+    ) -> StoreResult<bool>;
 
     // ---- agents ----
 

@@ -1427,7 +1427,10 @@ The banner clears on the next good read. Nothing is lost while paused: the next 
 reads the current state. Cards of affected projects show `stalled · GitHub token rejected`
 (or the failure in the same words), and the Projects page's Delivery panel has a health line
 ("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
-within 7 days). **Recheck now** on the task page asks the engine to read the task's
+within 7 days). With several read credentials in use (the App for some repositories, a token
+for others), it shows the one that expires soonest among those that answered in the last day,
+and names it: "GitHub token (stored read
+token …abcd) expires 2027-01-10". **Recheck now** on the task page asks the engine to read the task's
 repository at once.
 
 ### The delivery engine

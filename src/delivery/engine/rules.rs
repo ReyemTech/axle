@@ -1979,7 +1979,10 @@ impl RulePass {
                 let Some(send) = self.store.engine_send(idempotency_key).await? else {
                     continue;
                 };
-                if matches!(send.state, SendState::Sending | SendState::Failed) {
+                // A send given up and recorded so stays quiet: the task is not picked again.
+                if matches!(send.state, SendState::Sending | SendState::Failed)
+                    && !super::execute::gave_up_recorded(&send, &action)
+                {
                     stage_replays.insert(action.rule);
                 }
             }

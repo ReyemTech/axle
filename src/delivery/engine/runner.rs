@@ -325,9 +325,10 @@ impl Engine {
         }
         // Stored, not only kept here, so every replica's UI shows it; written on a change.
         if let Some(at) = self.forge.transport().token_expires()
-            && self.handle.token_expires() != Some(at)
+            && self.handle.token_expires().as_ref() != Some(&at)
         {
-            match self.store.set_github_token_expiry(at).await {
+            let expiry = at.as_ref().map(|(t, l)| (*t, l.as_str()));
+            match self.store.set_github_token_expiry(expiry).await {
                 Ok(true) => self.handle.set_token_expires(at),
                 Ok(false) => {}
                 Err(e) => {

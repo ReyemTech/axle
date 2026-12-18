@@ -1119,6 +1119,57 @@ store_matrix!(
 );
 
 store_matrix!(
+    engine_pass_records_a_given_up_stage_send_once,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::engine::execute::MAX_SEND_ATTEMPTS;
+        use axle::store::{EngineActionFilter, SendState};
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone()).await;
+        let t = f.task().await;
+        store_snapshot(&f, &merged_released()).await;
+        let key = format!("stage_merged:{}", t.id.as_uuid());
+        let pass = live_pass(&f);
+        // Every attempt's signal write fails, until the send is given up.
+        for _ in 0..MAX_SEND_ATTEMPTS {
+            ps.fail_once("insert_signal");
+            pass.run().await;
+            f.clock.advance(Duration::hours(2));
+        }
+        let send = f.store.engine_send(&key).await.unwrap().unwrap();
+        assert_eq!(
+            (send.state, send.attempts),
+            (SendState::Failed, MAX_SEND_ATTEMPTS)
+        );
+        let rows = || {
+            let (store, key) = (f.store.clone(), key.clone());
+            async move {
+                store
+                    .list_engine_actions(&EngineActionFilter {
+                        idempotency_key: Some(key),
+                        include_terminal_skips: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        // The next pass records it given up, once.
+        pass.run().await;
+        let recorded = rows().await;
+        let gave_up = &recorded[0];
+        assert!(gave_up.reason.starts_with("gave up after"), "{gave_up:?}");
+        assert_eq!(gave_up.seen_count, 1, "{gave_up:?}");
+        // Later passes stay quiet: no new row, no bump.
+        for _ in 0..3 {
+            f.clock.advance(Duration::hours(2));
+            pass.run().await;
+        }
+        assert_eq!(rows().await, recorded);
+    }
+);
+
+store_matrix!(
     engine_pass_finishes_a_deploy_send_whose_signal_failed,
     |store: Arc<dyn Store>| async move {
         use axle::domain::{DeliverySignal, SignalKind, SignalOutcome};

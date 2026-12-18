@@ -3,10 +3,11 @@
 //! item in `engine_observations` (one row per finished lease).
 
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -38,6 +39,9 @@ pub enum ItemError {
     Store(StoreError),
     #[error("unknown forge `{0}`")]
     UnknownForge(String),
+    /// The item panicked; caught, so the drain and the projection go on.
+    #[error("panicked: {0}")]
+    Panic(String),
 }
 
 impl ItemError {
@@ -46,6 +50,7 @@ impl ItemError {
             Self::Observe(e) => e.class(),
             Self::Store(_) => "store",
             Self::UnknownForge(_) => "unknown_forge",
+            Self::Panic(_) => "panic",
         }
     }
 }
@@ -666,7 +671,8 @@ impl Observer {
                 // What is stored is projected whether the rest of the item succeeds or
                 // fails (a linked read, a store error after the upserts): the retry finds
                 // these heads already stored and would not project them again.
-                let rest: Result<(), ItemError> = super::source::background(async {
+                // A panic in the rest is caught too, so what was stored is still projected.
+                let rest = AssertUnwindSafe(Box::pin(super::source::background(async {
                     // The fallback match links unreported PRs before the linked set is read, so
                     // a PR linked now is observed in this same item.
                     self.link_recent(&repo).await;
@@ -840,8 +846,14 @@ impl Observer {
                         }
                     }
                     Ok(())
-                })
-                .await;
+                })))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|p| {
+                    Err(ItemError::Panic(crate::embed::supervisor::panic_message(
+                        &*p,
+                    )))
+                });
                 self.project_all(&repo, &snaps, &cached, &stored).await;
                 return rest;
             }
@@ -1278,11 +1290,18 @@ impl Observer {
         let timer = std::time::Instant::now();
         let mut report = ItemReport::default();
         // The item's reads use its origin's budget class and are recorded as its source.
-        let (result, source) = super::source::run(
-            work.origin,
-            work.origin_detail.clone(),
-            self.run_into(&work, &mut report),
-        )
+        let (result, source) = super::source::run(work.origin, work.origin_detail.clone(), async {
+            // Boxed: the leader loop's stack is tight.
+            match AssertUnwindSafe(Box::pin(self.run_into(&work, &mut report)))
+                .catch_unwind()
+                .await
+            {
+                Ok(r) => r,
+                Err(p) => Err(ItemError::Panic(crate::embed::supervisor::panic_message(
+                    &*p,
+                ))),
+            }
+        })
         .await;
         let duration_ms = i64::try_from(timer.elapsed().as_millis()).unwrap_or(i64::MAX);
         let now = self.clock.now();
@@ -1310,7 +1329,7 @@ impl Observer {
                 ItemError::UnknownForge(_) => {
                     retry_at(&ObserveError::NotFound, work.attempts, now, reconcile)
                 }
-                ItemError::Store(_) => retry_at(
+                ItemError::Store(_) | ItemError::Panic(_) => retry_at(
                     &ObserveError::Transient(String::new()),
                     work.attempts,
                     now,

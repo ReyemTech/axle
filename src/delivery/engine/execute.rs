@@ -38,7 +38,8 @@ use super::registry::ActionHandlers;
 use crate::domain::{PrState, ProjectId, Task, TaskPr};
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionFilter, EngineActionWrite,
-    EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
+    EngineSend, EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError,
+    StoreResult,
 };
 
 /// How long a send claim holds before another attempt may take it over.
@@ -512,11 +513,24 @@ impl Executor {
                 .await;
             }
             SendClaim::GaveUp(row) => {
+                // Recorded once: a later pass leaves the row as it is (no new row, no bump).
+                let recorded = self
+                    .store
+                    .list_engine_actions(&EngineActionFilter {
+                        idempotency_key: Some(a.idempotency_key.clone()),
+                        include_terminal_skips: true,
+                        limit: 1,
+                        ..Default::default()
+                    })
+                    .await?;
+                if let Some(previous) = recorded.first().filter(|r| gave_up_recorded(&row, r)) {
+                    return Ok(previous.clone());
+                }
                 return write(
                     ActionMode::Live,
                     ActionOutcome::Failed,
-                    row.error_class,
-                    format!("gave up after {} attempts: {}", row.attempts, row.reason),
+                    row.error_class.clone(),
+                    gave_up_reason(&row),
                 )
                 .await;
             }
@@ -627,6 +641,19 @@ impl Executor {
         };
         write(ActionMode::Live, outcome, class, reason).await
     }
+}
+
+/// What a given-up send is recorded with.
+fn gave_up_reason(send: &EngineSend) -> String {
+    format!("gave up after {} attempts: {}", send.attempts, send.reason)
+}
+
+/// Whether `latest`, the newest recorded row of `send`'s action, already records `send` as
+/// given up: then it is not recorded again.
+pub fn gave_up_recorded(send: &EngineSend, latest: &EngineAction) -> bool {
+    latest.outcome == ActionOutcome::Failed
+        && latest.idempotency_key.as_deref() == Some(send.send_key.as_str())
+        && latest.reason == gave_up_reason(send)
 }
 
 fn recent_identical_skip<'a>(

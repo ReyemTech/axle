@@ -1968,10 +1968,67 @@ async fn token_expiry_follows_the_latest_answer() {
     query(&f, "web").await.unwrap();
     assert_eq!(
         f.transport().token_expires(),
-        Some(Some(datetime!(2026-12-31 0:00 UTC)))
+        Some(Some((
+            datetime!(2026-12-31 0:00 UTC),
+            "AXL_GITHUB_TOKEN".into()
+        )))
     );
     query(&f, "web").await.unwrap();
     assert_eq!(f.transport().token_expires(), Some(None));
+}
+
+#[tokio::test]
+async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
+    let stub = GithubStub::start().await;
+    let expiring = |at: &str| {
+        StubResponse::ok(json!({ "data": { "x": 1 } }))
+            .header("github-authentication-token-expiration", at)
+    };
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            expiring("2027-01-10 00:00:00 UTC"),
+            expiring("2027-01-31 00:00:00 UTC"),
+            // The env token does not expire.
+            StubResponse::ok(json!({ "data": { "x": 1 } })),
+        ],
+    );
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(FakeCreds::default()),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: None,
+        },
+    );
+    let t = |q: &GithubForge| q.transport().token_expires();
+    query(&f, "p2").await.unwrap();
+    query(&f, "p1").await.unwrap();
+    query(&f, "web").await.unwrap();
+    // Not the last answer's (no expiry): the soonest, named.
+    assert_eq!(
+        t(&f),
+        Some(Some((
+            datetime!(2027-01-10 0:00 UTC),
+            "stored read token …p2".into()
+        )))
+    );
+    // A credential that stopped answering (its repository no longer delivered) stops
+    // counting after a day.
+    clock.advance(time::Duration::days(2));
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "x": 1 } }))],
+    );
+    query(&f, "web").await.unwrap();
+    assert_eq!(t(&f), Some(None));
+    // All aged out: still `Some(None)`, so the stored expiry is cleared, not kept.
+    clock.advance(time::Duration::days(2));
+    assert_eq!(t(&f), Some(None));
 }
 
 /// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most

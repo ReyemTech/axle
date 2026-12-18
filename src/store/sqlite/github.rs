@@ -1040,8 +1040,8 @@ impl SqliteStore {
     pub(super) async fn github_health(&self) -> StoreResult<Vec<GithubHealth>> {
         let in_scope = self.db.scope();
         sqlx::query(
-            "SELECT scope, state, since, until, last_ok_at, token_expires_at FROM github_health
-             WHERE scope_id = ?1 ORDER BY scope",
+            "SELECT scope, state, since, until, last_ok_at, token_expires_at, token_expires_label
+               FROM github_health WHERE scope_id = ?1 ORDER BY scope",
         )
         .bind(in_scope)
         .fetch_all(&mut *self.db.read().await?)
@@ -1060,6 +1060,7 @@ impl SqliteStore {
                 until: opt("until")?,
                 last_ok_at: opt("last_ok_at")?,
                 token_expires_at: opt("token_expires_at")?,
+                token_expires_label: row.try_get("token_expires_label")?,
             })
         })
         .collect()
@@ -1067,16 +1068,17 @@ impl SqliteStore {
 
     pub(super) async fn set_github_token_expiry(
         &self,
-        at: Option<OffsetDateTime>,
+        expiry: Option<(OffsetDateTime, &str)>,
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let found = sqlx::query(
-            "UPDATE github_health SET token_expires_at = ?2
+            "UPDATE github_health SET token_expires_at = ?2, token_expires_label = ?3
               WHERE scope_id = ?1 AND scope = 'token'",
         )
         .bind(in_scope)
-        .bind(at.map(ts::enc))
+        .bind(expiry.map(|e| ts::enc(e.0)))
+        .bind(expiry.map(|e| e.1))
         .execute(&mut *tx)
         .await?
         .rows_affected()

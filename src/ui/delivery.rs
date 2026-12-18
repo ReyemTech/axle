@@ -157,13 +157,15 @@ impl SourceHealth {
 
     /// The read token's expiry as the engine last stored it (any replica's engine); none
     /// while no read token is configured or the engine finds it missing, so a removed token's
-    /// expiry is not shown.
-    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+    /// expiry is not shown. With it, the credential it belongs to (the one expiring soonest
+    /// when several read credentials are in use), when the engine recorded one.
+    pub fn token_expires(&self) -> Option<(OffsetDateTime, Option<&str>)> {
         let row = self.rows.get(TOKEN_SCOPE)?;
         if !self.token_configured || row.state == HealthState::Missing {
             return None;
         }
         row.token_expires_at
+            .map(|at| (at, row.token_expires_label.as_deref()))
     }
 
     /// Whether `project` delivers through the GitHub source (stages on, a repo set).
@@ -613,6 +615,7 @@ mod tests {
             until: None,
             last_ok_at: None,
             token_expires_at: Some(at),
+            token_expires_label: Some("App".into()),
         };
         SourceHealth {
             token_configured: configured,

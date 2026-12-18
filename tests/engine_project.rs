@@ -472,6 +472,8 @@ pub struct ScriptedForge {
     pub contains_fails: std::sync::Mutex<bool>,
     /// `observe_one` of this number fails with a transient error.
     pub fail_one: std::sync::Mutex<Option<i64>>,
+    /// `observe_one` of this number panics.
+    pub panic_one: std::sync::Mutex<Option<i64>>,
 }
 
 #[async_trait::async_trait]
@@ -509,6 +511,9 @@ impl Forge for ScriptedForge {
     ) -> Result<Option<PrSnapshot>, ObserveError> {
         if *self.fail_one.lock().unwrap() == Some(number) {
             return Err(ObserveError::Transient("boom".into()));
+        }
+        if *self.panic_one.lock().unwrap() == Some(number) {
+            panic!("observe_one panicked");
         }
         let all: Vec<PrSnapshot> = self
             .ones
@@ -1677,6 +1682,29 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(live.len(), 1, "{live:?}");
+    }
+);
+
+store_matrix!(
+    a_panicking_linked_read_still_projects_and_counts_as_failed,
+    |store| async move {
+        let f = fx(store).await;
+        // PR 9 is open and stored with the repository; PR 11's linked read panics. The
+        // panic fails the item (counted, retried), and PR 9's row is projected all the same.
+        let other = f.unlinked_task("other").await;
+        f.delivery
+            .link_pr(Caller::Human, other, "https://github.com/acme/web/pull/11")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        *forge.open.lock().unwrap() = vec![snap(9, "aaaa1111")];
+        *forge.panic_one.lock().unwrap() = Some(11);
+        let obs = f.observer(forge, EngineHandle::new());
+        axle::delivery::engine::queue::enqueue_reconcile(&*f.store, "github.com", f.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(obs.drain(2, Duration::minutes(10)).await, (0, 1));
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
     }
 );
 
