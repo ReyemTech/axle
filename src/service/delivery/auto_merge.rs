@@ -431,14 +431,18 @@ impl DeliveryService {
             Ok(None) => {}
             Err(e) => return failed(MergeError::Delivery(e)),
         }
-        // An earlier request at this head still unfinished (its answer was pending, or lost):
-        // this attempt's failure does not show that one was refused, so it stays open.
-        // (Not the one whose merge parameters the queue refused: that one ended.)
-        let earlier = !via_queue && self.unfinished_request(req).await.is_some();
+        // An unfinished request for another run at this head may still complete if this
+        // attempt fails. A same-run mark is reopened just below for this send, so a returned
+        // refusal must close it instead of leaving a stale audit claim.
+        let earlier = !via_queue
+            && self
+                .unfinished_request(req)
+                .await
+                .is_some_and(|d| other_run(&d, req));
         // The request, recorded before it is sent: should its result arrive only through a
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
-        self.mark_request(req, false).await;
+        let previous_request = self.open_request_for_send(req).await;
         let (head, mut method, result) = match self
             .merge_pr(
                 client,
@@ -450,6 +454,16 @@ impl DeliveryService {
             .await
         {
             Ok(done) => done,
+            Err(MergeError::Read(e)) if previous_request.is_some() => {
+                // `merge_pr` reads the live PR and merge settings before sending anything.
+                // If one of those reads failed, restore the earlier ambiguous request: this
+                // resend never reached GitHub, so its fresh timestamp must not replace the
+                // original request's audit window.
+                if let Some(detail) = previous_request {
+                    self.restore_request(req, &detail).await;
+                }
+                return failed(MergeError::Read(e));
+            }
             Err(e) => return self.refused(req, earlier, e).await,
         };
         // A request GitHub already had (`409`) is auto-merge's only when it is for the decided
@@ -533,7 +547,17 @@ impl DeliveryService {
         earlier: bool,
         e: MergeError,
     ) -> MergeEffect {
-        if !earlier && !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
+        // A returned GitHub refusal is definite unless its response leaves acceptance
+        // uncertain: the transport failed, the accepted response could not be decoded, or
+        // GitHub returned a server error. Otherwise a later human merge at this head could
+        // be audited as Axle's.
+        let ambiguous_request = matches!(
+            &e,
+            MergeError::Refused(MergeRefused::Gh(
+                GhError::Unreachable | GhError::Decode | GhError::Server(_)
+            ))
+        );
+        if !earlier && !ambiguous_request {
             self.mark_request(req, true).await;
         }
         failed(e)
@@ -646,8 +670,9 @@ impl DeliveryService {
         let Some(mut detail) = self.unfinished_request(req).await else {
             return;
         };
-        let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
-            return;
+        let head = match req.heads.iter().find(|(n, _)| *n == req.up_to) {
+            Some((_, head)) => head,
+            None => return,
         };
         let Some(map) = detail.as_object_mut() else {
             return;
@@ -683,7 +708,13 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
-        self.mark_request_with(req, audited, false).await;
+        let _ = self.mark_request_with(req, audited, false).await;
+    }
+
+    /// Opens a fresh request mark immediately before sending, retaining the old same-run
+    /// detail so a pre-send read failure can restore its audit window.
+    async fn open_request_for_send(&self, req: &AutoMergeRequest<'_>) -> Option<serde_json::Value> {
+        self.mark_request_with(req, false, false).await
     }
 
     /// Closes the request mark once its audit is recorded, saying in the same write whether
@@ -691,18 +722,21 @@ impl DeliveryService {
     /// so the retry writes both.
     async fn mark_audited(&self, req: &AutoMergeRequest<'_>, outcome: &Outcome) {
         let queued = matches!(outcome, Outcome::Queued { .. });
-        self.mark_request_with(req, true, queued).await;
+        let _ = self.mark_request_with(req, true, queued).await;
     }
 
-    async fn mark_request_with(&self, req: &AutoMergeRequest<'_>, audited: bool, queued: bool) {
+    async fn mark_request_with(
+        &self,
+        req: &AutoMergeRequest<'_>,
+        audited: bool,
+        queued: bool,
+    ) -> Option<serde_json::Value> {
         use crate::delivery::engine::decide::auto_merge::{
             AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
-        let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
-            return;
-        };
+        let (_, head) = req.heads.iter().find(|(n, _)| *n == req.up_to)?;
         let top = PrKey {
             number: req.up_to,
             ..req.key.clone()
@@ -736,12 +770,26 @@ impl DeliveryService {
             detail: &detail,
             now: self.clock.now(),
         };
+        let mut previous = None;
         if let Ok(false) = self.store.put_engine_mark(&mark).await {
             // An unfinished request already covers this PR at this head (a stack whose
             // bottom merged first, the top now deciding alone): its run and task stay, and
             // closing it only flips its flag.
             let existing = self.unfinished_request(req).await;
+            let same_run = |d: &serde_json::Value| {
+                d.get("up_to").and_then(|v| v.as_i64()) == Some(req.up_to)
+                    && d.get("heads") == detail.get("heads")
+                    && d.get("stack").and_then(|v| v.as_bool()) == Some(req.stack)
+            };
             match (existing, audited) {
+                // This call is made immediately before a new send. If it is the same run,
+                // replace the mark's identity and time so the new GitHub queue entry can be
+                // matched to this request's audit. Retries with a pending UUID return above
+                // without reopening the mark.
+                (Some(d), false) if same_run(&d) => {
+                    previous = Some(d);
+                    let _ = self.store.update_engine_mark(&mark).await;
+                }
                 (Some(_), false) => {}
                 (Some(mut d), true) => {
                     d[AUDITED] = serde_json::json!(true);
@@ -758,6 +806,29 @@ impl DeliveryService {
                 }
             }
         }
+        previous
+    }
+
+    /// Restores a same-run request mark when the resend failed before reaching GitHub.
+    async fn restore_request(&self, req: &AutoMergeRequest<'_>, detail: &serde_json::Value) {
+        use crate::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE;
+        let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
+            return;
+        };
+        let top = PrKey {
+            number: req.up_to,
+            ..req.key.clone()
+        };
+        let _ = self
+            .store
+            .update_engine_mark(&EngineMarkWrite {
+                key: &top,
+                head_sha: head,
+                rule: REQUEST_MARK_RULE,
+                detail,
+                now: self.clock.now(),
+            })
+            .await;
     }
 
     /// The detail of an unfinished request mark on `req`'s top PR at its head, if any.
