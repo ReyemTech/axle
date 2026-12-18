@@ -222,6 +222,11 @@ const MAX_MERGE_PATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MERGE_HUNK_FILES: usize = 300;
 const MAX_MERGE_HUNK_LINES: u32 = 20_000;
 
+/// A listed file set from a pre-hunks snapshot must be fetched again once.
+fn known_files_have_hunks(files: Option<&ListedFiles>) -> bool {
+    files.is_none_or(|files| files.hunks.is_some())
+}
+
 /// One read of a pull request's files.
 struct FilesRead {
     /// `None` when a file's patch is unknown or the list ran past `MAX_FILE_PAGES`.
@@ -302,9 +307,9 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
-            // NOTE: GitHub's patches are against the PR's base branch, so a stacked PR's
-            // ranges are against its parent's branch, while the hook's are against the
-            // default branch. Follow-up: tell the two apart before comparing them.
+            // GitHub does not expose the merge-base SHA for these patches. Keep their
+            // HunkSet base unknown; consumers may compare ranges only when both sets name
+            // the same known base, so these cannot be mixed with hook ranges.
             let page_hunks = crate::delivery::hunks::from_patches(
                 &got.iter()
                     .map(|f| crate::delivery::hunks::PatchFile {
@@ -455,7 +460,9 @@ impl GithubForge {
                     .any(|f| matches!(f.change_type.as_deref(), Some("RENAMED" | "COPIED"))));
         let carried = recorded.filter(|k| {
             let listed = !merged_unlisted || k.files.is_some();
+            let has_hunks = known_files_have_hunks(k.files.as_ref());
             listed
+                && has_hunks
                 && match (&k.patch_hash, k.patch_failed_at) {
                     (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
                     _ => !open || k.files.is_some(),
@@ -1004,5 +1011,22 @@ mod tests {
         assert_eq!(github_host("https://api.github.com/"), "github.com");
         assert_eq!(github_host("https://ghe.acme.io/api/v3"), "ghe.acme.io");
         assert_eq!(github_host("http://127.0.0.1:9000"), "127.0.0.1:9000");
+    }
+
+    #[test]
+    fn legacy_listed_files_are_not_carried_without_hunks() {
+        let legacy = ListedFiles {
+            files: Vec::new(),
+            complete: true,
+            hunks: None,
+        };
+        assert!(!known_files_have_hunks(Some(&legacy)));
+
+        let backfilled = ListedFiles {
+            hunks: Some(crate::delivery::hunks::HunkSet::default()),
+            ..legacy.clone()
+        };
+        assert!(known_files_have_hunks(Some(&backfilled)));
+        assert!(known_files_have_hunks(None));
     }
 }

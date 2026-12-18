@@ -10,7 +10,9 @@
 //!   PR, where no file content is at hand, so every range is widened by `PAD` lines.
 //!
 //! Ranges are base-side (the merge base's line numbers), 1-based and inclusive, so ranges of
-//! two branches off the same base compare directly. A pure insertion after base line `n`
+//! two branches off the same known base compare directly. A set without a known base must
+//! not be compared with another set: GitHub's PR patches do not expose their merge base.
+//! A pure insertion after base line `n`
 //! touches `n..=n+1` (`n` is 0 at the top of the file: `1..=1`). An added file has no
 //! base-side lines (empty `ranges`, status `added`); a deleted file covers every base line.
 //! Binary files are left out: their lines are unknown.
@@ -960,6 +962,10 @@ fn free() {
                 },
             ],
             false,
+        );
+        assert!(
+            set.base.is_none(),
+            "GitHub patches do not identify their merge base"
         );
         assert!(set.truncated, "a file without a patch is unknown");
         assert_eq!(
