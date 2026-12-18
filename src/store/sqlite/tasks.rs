@@ -188,6 +188,18 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
             )
         };
     }
+    macro_rules! list_sql_by_status {
+        ($tail:expr) => {
+            concat!(
+                "SELECT ",
+                task_cols!(),
+                " FROM tasks INDEXED BY tasks_scope_status WHERE scope_id = ?1
+                   AND status = ?3 AND ",
+                task_where!(),
+                $tail
+            )
+        };
+    }
     macro_rules! created {
         () => {
             " AND (?12 IS NULL
@@ -239,7 +251,7 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
         ),
         (TaskOrder::Created, _, true, _) => list_sql!("parent_id = ?5 AND ", created!()),
         (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
-        (TaskOrder::Created, false, false, true) => list_sql!("status = ?3 AND ", created!()),
+        (TaskOrder::Created, false, false, true) => list_sql_by_status!(created!()),
         (TaskOrder::Created, false, false, false) => list_sql!("", created!()),
     }
 }

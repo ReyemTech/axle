@@ -332,12 +332,17 @@ async fn migration_keeps_earlier_columns_sqlite() {
     before.push("tasks_scope_status".to_string());
     // Task-source references add this composite key for scoped task foreign keys.
     before.push("tasks_scope_id_id".to_string());
+    // Project activity reads use indexed maxima for task creation and update times.
+    before.push("project_activity_tasks_created".to_string());
+    before.push("project_activity_tasks_updated".to_string());
     before.sort();
     assert_eq!(indexes, before, "the rebuild keeps every index on tasks");
     // Every index on `tasks` after 0011 (plus the primary key's), and the new one.
     assert_eq!(
         indexes,
         [
+            "project_activity_tasks_created",
+            "project_activity_tasks_updated",
             "sqlite_autoindex_tasks_1",
             "tasks_delivery",
             "tasks_done",
