@@ -47,10 +47,6 @@ use crate::store::{
 pub const RATIONALE_MAX: usize = 500;
 /// Longest note on one profile entry, in characters.
 pub const NOTE_MAX: usize = 500;
-/// The first page `SizingService::recommend` reads; when the project has more claimable
-/// tasks it reads them all (fit must rank the whole eligible set, never a truncated one).
-pub const RECOMMEND_FIRST_PAGE: u32 = 200;
-
 const _: () = assert!(CAPABILITY_ID_MAX == 64 && CAPABILITY_LIST_MAX == 64);
 
 #[derive(Debug, thiserror::Error)]
@@ -734,17 +730,13 @@ impl SizingService {
             host: caller.agent.host.clone(),
         };
         let now = self.clock.now();
-        let mut claimable = self
+        // One unlimited read: a first page then a re-read sized by its total could cut the
+        // second short when tasks became claimable in between.
+        // shortcut: loads the whole eligible set at once, batch it if backlogs reach the 10k's.
+        let claimable = self
             .store
-            .claimable_tasks(project, &claimant, now, RECOMMEND_FIRST_PAGE)
+            .claimable_tasks(project, &claimant, now, u32::MAX)
             .await?;
-        if claimable.total > claimable.tasks.len() as u64 {
-            let all = u32::try_from(claimable.total).unwrap_or(u32::MAX);
-            claimable = self
-                .store
-                .claimable_tasks(project, &claimant, now, all)
-                .await?;
-        }
         let mut view = self
             .rank_for(caller.agent.id, claimable.tasks, show_all)
             .await;

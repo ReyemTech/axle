@@ -392,6 +392,8 @@ pub(super) async fn retarget_eligible_host(
 /// state (sessions, delegations, reservations, task ownership and creation) moves; its
 /// cursor goes; mail it sent is acked for `target`. History keeps the old id. Also used by
 /// `axl move --merge` for an imported agent the target knows under another host name.
+/// Locks agent rows before task rows, the reverse of a claim's requirement check
+/// (`requirements_met`); every caller must hold `MERGE_LOCK` exclusively so they never meet.
 pub(super) async fn fold_agent(
     c: &mut PgConnection,
     from: Uuid,
