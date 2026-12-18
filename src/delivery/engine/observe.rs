@@ -672,7 +672,7 @@ impl Observer {
                 // fails (a linked read, a store error after the upserts): the retry finds
                 // these heads already stored and would not project them again.
                 // A panic in the rest is caught too, so what was stored is still projected.
-                let rest = AssertUnwindSafe(super::source::background(async {
+                let rest = AssertUnwindSafe(Box::pin(super::source::background(async {
                     // The fallback match links unreported PRs before the linked set is read, so
                     // a PR linked now is observed in this same item.
                     self.link_recent(&repo).await;
@@ -846,7 +846,7 @@ impl Observer {
                         }
                     }
                     Ok(())
-                }))
+                })))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|p| Err(ItemError::Panic(crate::embed::supervisor::panic_message(&*p))));
@@ -1290,7 +1290,8 @@ impl Observer {
             work.origin,
             work.origin_detail.clone(),
             async {
-                match AssertUnwindSafe(self.run_into(&work, &mut report))
+                // Boxed: the leader loop's stack is tight.
+                match AssertUnwindSafe(Box::pin(self.run_into(&work, &mut report)))
                     .catch_unwind()
                     .await
                 {
