@@ -218,13 +218,15 @@ store_matrix!(tool_schemas_have_no_identity_params, |store: Arc<
         "delegation_list",
         "delegation_get",
         "session_handoff",
+        "finding_post",
+        "finding_list",
     ] {
         assert!(
             names.contains(&expected),
             "missing tool {expected}: {names:?}"
         );
     }
-    assert_eq!(names.len(), 23, "unexpected tools: {names:?}");
+    assert_eq!(names.len(), 25, "unexpected tools: {names:?}");
     for tool in &tools {
         let description = tool.description.as_deref().unwrap_or_default();
         assert!(
@@ -3043,7 +3045,7 @@ store_matrix!(task_list_delivering, |store: Arc<dyn Store>| async move {
 store_matrix!(tool_count_unchanged, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let client = server.agent("mac", "claude-code").await;
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 23);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 25);
     client.cancel().await.unwrap();
 });
 

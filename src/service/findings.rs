@@ -1,0 +1,473 @@
+//! The findings board's rules (step 2): what `finding_post` accepts, and how `finding_list`
+//! ranks. The store folds and supersedes (`store::findings`); this module validates a post
+//! (limits, the evidence a `patch_summary` needs, the task and the note it resolves) and
+//! orders a read: a note on the asked paths (or the caller's live reservations) first, then
+//! one of the asked task (or the caller's held tasks), then pinned, then newest. Search is
+//! keyword only (`search: "keyword"`); a note not pinned and untouched for
+//! [`STALE_AFTER_DAYS`] is stale and left out, with closed ones, unless `include_closed`.
+
+use std::collections::HashSet;
+
+use time::{Duration, OffsetDateTime};
+
+use crate::domain::{AgentId, FindingId, ProjectId, SessionId, TaskId, TaskStatus};
+use crate::store::{
+    Finding, FindingAction, FindingFilter, FindingKind, FindingStatus, FindingStatusChange,
+    NewProjectFinding, PostedFinding, Store, StoreError, TaskFilter, globs_overlap, normalise_path,
+};
+
+pub const TITLE_MAX: usize = 200;
+pub const BODY_MAX: usize = 2000;
+pub const EVIDENCE_MAX: usize = 500;
+pub const PATHS_MAX: usize = 8;
+pub const TAGS_MAX: usize = 8;
+/// Longest path or symbol, in characters.
+pub const NAME_MAX: usize = 300;
+/// Longest tag, in characters.
+pub const TAG_MAX: usize = 50;
+/// A note not pinned whose text is older than this is stale.
+pub const STALE_AFTER_DAYS: i64 = 90;
+/// Notes listed when none is asked for, and the most allowed.
+pub const LIST_LIMIT: u32 = 20;
+pub const LIST_MAX: u32 = 100;
+/// Candidates read per store query before ranking (newest and pinned first).
+const CANDIDATES: u32 = 200;
+/// What `finding_list` reports as its search mode until the semantic blend (step 5).
+pub const SEARCH_MODE: &str = "keyword";
+
+#[derive(Debug, thiserror::Error)]
+pub enum FindingError {
+    /// Bad input the caller can fix.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+fn invalid<T>(m: impl Into<String>) -> Result<T, FindingError> {
+    Err(FindingError::Invalid(m.into()))
+}
+
+/// A note to post, as the caller sent it.
+#[derive(Debug, Clone)]
+pub struct PostInput {
+    pub kind: FindingKind,
+    pub title: String,
+    pub body: Option<String>,
+    pub evidence: Option<String>,
+    pub paths: Vec<String>,
+    pub symbol: Option<String>,
+    pub task: Option<TaskId>,
+    pub tags: Vec<String>,
+    /// An open note in the project this post resolves.
+    pub resolve: Option<FindingId>,
+}
+
+/// What a post did.
+#[derive(Debug, Clone)]
+pub struct Posted {
+    pub posted: PostedFinding,
+    /// The note `resolve` named, when it was open and is now resolved.
+    pub resolved: Option<FindingId>,
+}
+
+/// Whether `evidence` names a commit sha, a PR (URL or `#n`) or a test (`test:<name>`).
+pub fn has_evidence(evidence: &str) -> bool {
+    evidence.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.'));
+        let sha = (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit());
+        let pr_ref = w
+            .strip_prefix('#')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let pr_url = (w.starts_with("https://") || w.starts_with("http://"))
+            && w.split('/').collect::<Vec<_>>().windows(2).any(|p| {
+                matches!(p[0], "pull" | "pulls" | "merge_requests")
+                    && !p[1].is_empty()
+                    && p[1].chars().all(|c| c.is_ascii_digit())
+            });
+        let test = w.strip_prefix("test:").is_some_and(|n| !n.is_empty());
+        sha || pr_ref || pr_url || test
+    })
+}
+
+/// A path, symbol or tag: one token (no whitespace or control characters), so it cannot
+/// carry prose into a reader's context unframed.
+fn token(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
+    if s.is_empty() {
+        return invalid(format!("{what} is empty"));
+    }
+    if s.chars().count() > max {
+        return invalid(format!("{what} {s:?} is longer than {max} characters"));
+    }
+    // Zero-width and bidi characters too: `defuse` reads them as spaces between frame words.
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::mcp::invisible(c))
+    {
+        return invalid(format!("{what} {s:?} must be one word, without spaces"));
+    }
+    Ok(())
+}
+
+fn limit(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
+    if s.chars().count() > max {
+        return invalid(format!("{what} is longer than {max} characters"));
+    }
+    Ok(())
+}
+
+/// The project `id` now is: itself, or the project it was moved or merged into, as the
+/// store reads the board (a note keeps the `project_id` it was posted under).
+async fn live(store: &dyn Store, id: ProjectId) -> Result<ProjectId, StoreError> {
+    Ok(store.get_project(id).await?.map_or(id, |p| p.id))
+}
+
+/// Validates and posts a note in `project` (`author` `None`: the owner, through the UI), then
+/// resolves the note `resolve` names.
+pub async fn post(
+    store: &dyn Store,
+    project: ProjectId,
+    author: Option<AgentId>,
+    p: PostInput,
+    now: OffsetDateTime,
+) -> Result<Posted, FindingError> {
+    let title = p.title.trim();
+    if title.is_empty() {
+        return invalid("title is empty");
+    }
+    limit("title", title, TITLE_MAX)?;
+    let body = p.body.as_deref().map(str::trim).unwrap_or_default();
+    limit("body", body, BODY_MAX)?;
+    let evidence = p
+        .evidence
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    if let Some(e) = evidence {
+        limit("evidence", e, EVIDENCE_MAX)?;
+    }
+    if p.kind == FindingKind::PatchSummary && !evidence.is_some_and(has_evidence) {
+        return invalid(
+            "a patch_summary needs evidence: a commit sha, a PR URL or #n, or test:<name> \
+             (not empty or \"tbd\")",
+        );
+    }
+    if p.paths.len() > PATHS_MAX {
+        return invalid(format!("at most {PATHS_MAX} paths"));
+    }
+    let paths: Vec<String> = p.paths.iter().map(|s| normalise_path(s)).collect();
+    for path in &paths {
+        token("path", path, NAME_MAX)?;
+    }
+    let symbol = p.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(s) = symbol {
+        token("symbol", s, NAME_MAX)?;
+    }
+    if p.tags.len() > TAGS_MAX {
+        return invalid(format!("at most {TAGS_MAX} tags"));
+    }
+    let mut tags: Vec<String> = Vec::with_capacity(p.tags.len());
+    for t in &p.tags {
+        let t = t.trim().to_lowercase();
+        token("tag", &t, TAG_MAX)?;
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    let project = live(store, project).await?;
+    if let Some(task) = p.task {
+        let in_project = match store.get_task(task).await? {
+            None => false,
+            Some(t) if live(store, t.project_id).await? == project => true,
+            Some(_) => {
+                let mut found = false;
+                for p in store.task_projects(task).await? {
+                    found |= live(store, p).await? == project;
+                }
+                found
+            }
+        };
+        if !in_project {
+            return invalid(format!("task {task} is not a task of this project"));
+        }
+    }
+    if let Some(id) = p.resolve {
+        match store.get_finding(id).await? {
+            Some((f, _))
+                if f.status == FindingStatus::Open && live(store, f.project).await? == project => {}
+            _ => return invalid(format!("finding {id} is not an open note of this project")),
+        }
+    }
+    let posted = store
+        .post_finding(&NewProjectFinding {
+            id: FindingId::new(),
+            project,
+            kind: p.kind,
+            title,
+            body,
+            evidence,
+            paths: &paths,
+            symbol,
+            task: p.task,
+            tags: &tags,
+            author,
+            now,
+        })
+        .await?;
+    let resolved = match p.resolve {
+        // A post that folded into the note it names leaves it open.
+        Some(id) if id != posted.finding.id => store
+            .set_finding_status(&FindingStatusChange {
+                id,
+                action: FindingAction::Resolve,
+                agent: author,
+                now,
+            })
+            .await?
+            .then_some(id),
+        _ => None,
+    };
+    Ok(Posted { posted, resolved })
+}
+
+/// What a read asks for; `paths` and `tasks` rank, the rest filter.
+#[derive(Debug, Clone, Default)]
+pub struct ListInput {
+    /// Globs or paths, each optionally `path#symbol`; empty: the caller's reservations.
+    pub paths: Vec<String>,
+    /// Empty: the caller's held tasks.
+    pub tasks: Vec<TaskId>,
+    pub kind: Option<FindingKind>,
+    pub tag: Option<String>,
+    pub include_closed: bool,
+    pub query: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// One listed note and why it ranks where it does.
+#[derive(Debug, Clone)]
+pub struct Ranked {
+    pub finding: Finding,
+    pub path_match: bool,
+    pub task_match: bool,
+    pub stale: bool,
+}
+
+/// The paths of the live reservations `session` holds in `project`, and their tasks: what a
+/// read with no paths or task ranks by.
+pub async fn caller_context(
+    store: &dyn Store,
+    project: ProjectId,
+    session: SessionId,
+    now: OffsetDateTime,
+) -> Result<(Vec<String>, Vec<TaskId>), StoreError> {
+    let mut paths = Vec::new();
+    let mut tasks = Vec::new();
+    for r in store.live_reservations(Some(project), now).await? {
+        if r.task.owner_session_id != Some(session) {
+            continue;
+        }
+        if !tasks.contains(&r.task.id) {
+            tasks.push(r.task.id);
+        }
+        for p in r.paths {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    // Held tasks that declared no paths still rank their notes.
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Claimed,
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+    ] {
+        let held = store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(status),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in held {
+            let live = t.lease_expires_at.is_some_and(|e| e > now);
+            if t.owner_session_id == Some(session) && live && !tasks.contains(&t.id) {
+                tasks.push(t.id);
+            }
+        }
+    }
+    Ok((paths, tasks))
+}
+
+/// Whether the note is on one of `asked` (`glob` or `glob#symbol`): a path that overlaps
+/// the glob or lies under it as a directory, with the same symbol when one is asked.
+fn on_paths(f: &Finding, asked: &[(String, Option<String>)]) -> bool {
+    asked.iter().any(|(glob, symbol)| {
+        let symbol_ok = symbol.is_none() || symbol.as_deref() == f.symbol.as_deref();
+        let under = |a: &str, b: &str| {
+            a == b
+                || b.strip_prefix(a)
+                    .is_some_and(|r| a.ends_with('/') || r.starts_with('/'))
+        };
+        symbol_ok
+            && f.paths
+                .iter()
+                .any(|p| under(glob, p) || under(p, glob) || globs_overlap(glob, p))
+    })
+}
+
+/// The longest leading part of a glob without a wildcard: what the store's prefix filter
+/// takes.
+fn literal_prefix(glob: &str) -> &str {
+    let end = glob.find(['*', '?', '[', '{']).unwrap_or(glob.len());
+    &glob[..end]
+}
+
+/// Notes in `project` matching the filters, ranked (see the module doc). `context`: the
+/// caller's reservations and held tasks, used when the input names no paths or task.
+pub async fn list(
+    store: &dyn Store,
+    project: ProjectId,
+    input: &ListInput,
+    context: (Vec<String>, Vec<TaskId>),
+    now: OffsetDateTime,
+) -> Result<Vec<Ranked>, FindingError> {
+    let paths = if input.paths.is_empty() {
+        context.0
+    } else {
+        input.paths.clone()
+    };
+    if paths.len() > 50 {
+        return invalid("at most 50 paths");
+    }
+    let tasks = if input.tasks.is_empty() {
+        context.1
+    } else {
+        input.tasks.clone()
+    };
+    let asked: Vec<(String, Option<String>)> = paths
+        .iter()
+        .map(|p| match p.split_once('#') {
+            Some((p, s)) => (normalise_path(p), Some(s.trim().to_string())),
+            None => (normalise_path(p), None),
+        })
+        .filter(|(p, _)| !p.is_empty())
+        .collect();
+    let tags: Vec<String> = input
+        .tag
+        .as_deref()
+        .map(|t| vec![t.trim().to_lowercase()])
+        .unwrap_or_default();
+    let query = input
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
+    let base = FindingFilter {
+        project,
+        kind: input.kind,
+        status: None,
+        include_closed: input.include_closed,
+        task: None,
+        tags: &tags,
+        paths: &[],
+        query,
+        limit: CANDIDATES,
+    };
+    // The newest, and separately the ones under the asked paths, so an older note on them
+    // is not crowded out of the candidates. shortcut: past 200 of either, the oldest are
+    // not ranked; page in the store if projects outgrow that.
+    let mut found = store.list_findings(&base).await?;
+    let prefixes: Vec<String> = asked
+        .iter()
+        .map(|(p, _)| literal_prefix(p).to_string())
+        .collect();
+    if !prefixes.is_empty() {
+        found.extend(
+            store
+                .list_findings(&FindingFilter {
+                    paths: &prefixes,
+                    ..base
+                })
+                .await?,
+        );
+    }
+    // shortcut: the first 10 tasks only; a session rarely holds more.
+    for task in tasks.iter().take(10) {
+        found.extend(
+            store
+                .list_findings(&FindingFilter {
+                    task: Some(*task),
+                    ..base
+                })
+                .await?,
+        );
+    }
+    let stale_before = now - Duration::days(STALE_AFTER_DAYS);
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<Ranked> = found
+        .into_iter()
+        .filter(|f| seen.insert(f.id))
+        .map(|f| Ranked {
+            path_match: on_paths(&f, &asked),
+            task_match: f.task.is_some_and(|t| tasks.contains(&t)),
+            stale: !f.pinned && f.updated_at < stale_before,
+            finding: f,
+        })
+        .filter(|r| input.include_closed || !r.stale)
+        .collect();
+    ranked.sort_by(|a, b| {
+        (
+            b.path_match,
+            b.task_match,
+            b.finding.pinned,
+            b.finding.updated_at,
+            b.finding.id,
+        )
+            .cmp(&(
+                a.path_match,
+                a.task_match,
+                a.finding.pinned,
+                a.finding.updated_at,
+                a.finding.id,
+            ))
+    });
+    ranked.truncate(input.limit.unwrap_or(LIST_LIMIT).clamp(1, LIST_MAX) as usize);
+    Ok(ranked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_needs_a_sha_pr_or_test() {
+        for ok in [
+            "abc1234",
+            "fixed in #42",
+            "https://github.com/acme/web/pull/7",
+            "test:store_findings::fold",
+            "commits 0123456789abcdef0123456789abcdef01234567.",
+        ] {
+            assert!(has_evidence(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "tbd",
+            "TBD",
+            "#",
+            "test:",
+            "abc12",
+            "https://x/pull/",
+            "it works",
+        ] {
+            assert!(!has_evidence(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn glob_prefix_stops_at_the_first_wildcard() {
+        assert_eq!(literal_prefix("src/store/**"), "src/store/");
+        assert_eq!(literal_prefix("src/a.rs"), "src/a.rs");
+    }
+}

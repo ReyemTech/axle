@@ -73,6 +73,10 @@ pub fn routes() -> Router<AppState> {
         .route("/pr/thread/reply", post(pr_thread_reply))
         .route("/handoff/check", post(handoff_check))
         .route("/handoff/reset", post(handoff_reset))
+        .route(
+            "/findings",
+            get(super::findings::list).post(super::findings::post),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -823,7 +827,7 @@ fn identity_error(e: IdentityError) -> ApiError {
 }
 
 /// The registered session `id`, which must belong to `token`.
-async fn session_for(
+pub(super) async fn session_for(
     state: &AppState,
     token: crate::domain::TokenId,
     id: SessionId,
@@ -2189,7 +2193,7 @@ pub struct SessionQuery {
 /// The session a `/v1` read names: `?session=` (what clients from before the header send)
 /// or else the `X-Axl-Session` header (what this `axl` sends, so the id stays out of URLs
 /// and access logs). Neither, or a header that is not a session id, is a 400.
-fn named_session(
+pub(super) fn named_session(
     query: Option<SessionId>,
     headers: &axum::http::HeaderMap,
 ) -> Result<SessionId, ApiError> {
