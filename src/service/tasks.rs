@@ -3784,8 +3784,13 @@ impl TaskService {
             &declared.paths,
             &live,
         );
-        self.add_regions(declared.task.project_id, &[declared.task.id], &mut overlaps)
-            .await?;
+        self.add_regions(
+            declared.task.project_id,
+            &[declared.task.id],
+            &mut overlaps,
+            true,
+        )
+        .await?;
         self.add_branches(&mut overlaps).await?;
         if declared.changed() {
             self.changed(&declared.task, TaskEventKind::PathsDeclared)
@@ -3866,8 +3871,8 @@ impl TaskService {
         let mut overlaps = overlaps_except(project, &mine, &live, |t| {
             session.is_some() && t.owner_session_id == session
         });
-        // The committer's work is the tasks its session holds here: their pushed hunks stand
-        // for the staged change.
+        // The committer's work is the tasks its session holds here. Their pushed hunks name
+        // shared code, but they are not the staged change, so nothing is dropped.
         if let Some(s) = session
             && !overlaps.is_empty()
         {
@@ -3877,7 +3882,8 @@ impl TaskService {
                 .iter()
                 .map(|t| t.id)
                 .collect();
-            self.add_regions(project, &held, &mut overlaps).await?;
+            self.add_regions(project, &held, &mut overlaps, false)
+                .await?;
         }
         self.add_branches(&mut overlaps).await?;
         Ok(FilesCheck {
@@ -3916,17 +3922,17 @@ impl TaskService {
     /// Refines path overlaps with the region model (`delivery::regions`): when `mine` (the
     /// caller's tasks) and an overlapping task both have pushed hunks in `project`, the
     /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code.
-    /// It is dropped only when the hunks settle that nothing else is at stake: they share
-    /// files in different code, neither set was cut short, and each of the caller's
-    /// overlapping paths is a plain file its pushed branch already changes (a newly declared
-    /// path, a glob, or a staged file the branch has not pushed keeps the warning). Every
-    /// other overlap keeps the path overlap (`severity` `None`). A branch both sides hold is
-    /// the same work, not compared.
+    /// With `may_drop`, it is dropped only when the hunks settle that nothing else is at
+    /// stake: neither set was cut short and each of the caller's overlapping paths is a file
+    /// both branches change, in different code (a newly declared path, a glob, or a file
+    /// only one side changes keeps the warning). Every other overlap keeps the path overlap
+    /// (`severity` `None`). A branch both sides hold is the same work, not compared.
     async fn add_regions(
         &self,
         project: ProjectId,
         mine: &[TaskId],
         overlaps: &mut Vec<Overlap>,
+        may_drop: bool,
     ) -> Result<(), TaskError> {
         use crate::delivery::regions::{RegionOverlap, Severity, compare};
         if overlaps.is_empty() || mine.is_empty() {
@@ -3959,16 +3965,9 @@ impl TaskService {
                 }
                 Some(Severity::SameFile) => {
                     let complete = own.iter().chain(&theirs).all(|(_, r)| !r.set.truncated);
-                    let pushed = |g: &str| {
-                        !g.contains(['*', '?', '[', '{'])
-                            && own.iter().any(|(_, m)| {
-                                m.set
-                                    .files
-                                    .iter()
-                                    .any(|f| f.path == g || f.old_path.as_deref() == Some(g))
-                            })
-                    };
-                    !(complete && o.mine.iter().all(|g| pushed(g)))
+                    // Every overlapping path of the caller's was compared on both sides.
+                    let settled = complete && o.mine.iter().all(|g| shared.same_file.contains(g));
+                    !(may_drop && settled)
                 }
                 None => true,
             }

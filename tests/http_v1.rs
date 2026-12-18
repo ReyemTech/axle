@@ -2691,7 +2691,8 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
     let o = &body["overlaps"][0];
     assert_eq!(o["severity"], "same_region", "{body}");
     assert_eq!(o["regions"], json!(["lines 18–20 of `src/store/mod.rs`"]));
-    // Other code of the same file: not listed.
+    // Other code of the same file: the staged change is not the pushed one, so the path
+    // warning stays.
     push(their_task, "feat/theirs", [60, 70]).await;
     let (_, body) = check(
         Some(mine),
@@ -2699,7 +2700,7 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
         json!(["src/store/mod.rs"]),
     )
     .await;
-    assert!(body["overlaps"].as_array().unwrap().is_empty(), "{body}");
+    assert_eq!(body["overlaps"][0]["severity"], "paths", "{body}");
     // Back to the same code for the rest of this test's checks.
     push(their_task, "feat/theirs", [18, 30]).await;
 
