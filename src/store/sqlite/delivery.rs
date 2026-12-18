@@ -289,6 +289,8 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
                                       ELSE delivery_stage END,
                 status = CASE WHEN ?6 AND status = 'delivering' THEN 'done' ELSE status END,
                 done_at = CASE WHEN ?6 AND status = 'delivering' THEN ?2 ELSE done_at END,
+                acked_at = CASE WHEN ?6 AND status = 'delivering' AND {top_acked} THEN ?2
+                                ELSE acked_at END,
                 version = version + 1, updated_at = ?2
           WHERE scope_id = ?1 AND id = ?3 AND status <> 'cancelled'
             AND (status <> 'done' OR EXISTS (
@@ -297,7 +299,8 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
                     AND p.state <> 'closed' AND p.linked_at > tasks.done_at))
             AND (status = 'done' OR {STAGE_RANK_SQL} < ?5)
           RETURNING {}",
-        task_cols!()
+        task_cols!(),
+        top_acked = top_acked!("?3")
     )
 });
 
@@ -483,7 +486,10 @@ async fn apply_project_delivery(
         }
         let done = sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = ?2, version = version + 1, updated_at = ?2
+                SET status = 'done', done_at = ?2, version = version + 1, updated_at = ?2,
+                    acked_at = CASE WHEN ",
+            top_acked!("?3"),
+            " THEN ?2 ELSE acked_at END
               WHERE scope_id = ?1 AND id = ?3 AND status = 'delivering'
               RETURNING ",
             task_cols!()
@@ -963,7 +969,10 @@ impl SqliteStore {
         let mut tx = self.db.write().await?;
         let done = sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = ?2, version = version + 1, updated_at = ?2
+                SET status = 'done', done_at = ?2, version = version + 1, updated_at = ?2,
+                    acked_at = CASE WHEN ",
+            top_acked!("?3"),
+            " THEN ?2 ELSE acked_at END
               WHERE scope_id = ?1 AND id = ?3 AND status = 'delivering'
               RETURNING ",
             task_cols!()

@@ -215,10 +215,13 @@ impl AllEffective {
 
     /// Fills `filter`'s done cutoffs: the owner's as `done`'s `since` (unseen, or with
     /// `auto_acked` the auto-acked ones), and each project that sets its own in
-    /// `done_since_by_project`. A task always goes by its own project's setting.
+    /// `done_since_by_project`. A task always goes by its own project's setting. The
+    /// auto-acked set is top-level tasks only, like the board's Done column and its Ack: a
+    /// subtask is seen with its parent.
     pub fn done_filter(&self, filter: &mut TaskFilter, auto_acked: bool, now: OffsetDateTime) {
         let since = done_cutoff(&self.user, now);
         filter.done = if auto_acked {
+            filter.top_level = true;
             DoneFilter::AutoAckedUnseen { since }
         } else {
             DoneFilter::Unseen { since }

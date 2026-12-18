@@ -334,6 +334,25 @@ macro_rules! clear_block {
     };
 }
 
+/// Whether task `$id`'s top-level ancestor is acked: a subtask that reaches `done` under it
+/// is acked with it, since the board only offers top-level tasks to ack.
+macro_rules! top_acked {
+    ($id:literal) => {
+        concat!(
+            "EXISTS (WITH RECURSIVE up(id, parent_id, acked_at) AS (
+                         SELECT p.id, p.parent_id, p.acked_at FROM tasks c
+                           JOIN tasks p ON p.id = c.parent_id
+                          WHERE c.id = ",
+            $id,
+            "
+                         UNION
+                         SELECT t.id, t.parent_id, t.acked_at FROM tasks t
+                           JOIN up ON t.id = up.parent_id)
+                     SELECT 1 FROM up WHERE up.parent_id IS NULL AND up.acked_at IS NOT NULL)"
+        )
+    };
+}
+
 /// The lock order for `tasks` rows on Postgres, as a transaction-scoped advisory lock.
 ///
 /// **Rule:** a transaction that may lock more than one `tasks` row takes `TASK_LOCK` first,
@@ -1206,6 +1225,9 @@ async fn auto_finish_row(
         "UPDATE tasks
             SET status = $3, lease_expires_at = NULL,
                 done_at = CASE WHEN $3 = 'done' THEN $1 ELSE NULL END,
+                acked_at = CASE WHEN $3 = 'done' AND ",
+        top_acked!("$2"),
+        " THEN $1 ELSE acked_at END,
                 delivery_stage = COALESCE($4, delivery_stage),
                 version = version + 1, updated_at = $1
           WHERE id = $2 AND status = 'claimed'
@@ -1262,6 +1284,9 @@ pub(super) async fn follow_children(
         ParentMove::Done => sqlx::query(concat!(
             "UPDATE tasks
                 SET status = 'done', done_at = $1,
+                    acked_at = CASE WHEN ",
+            top_acked!("$2"),
+            " THEN $1 ELSE acked_at END,
                     delivery_stage = COALESCE($3, delivery_stage),
                     version = version + 1, updated_at = $1
               WHERE id = $2 AND status = 'delivering'
@@ -1679,8 +1704,11 @@ pub(super) async fn transition_in(
                                THEN $5
                                WHEN COALESCE($1::text, status) = 'done' THEN done_at
                                ELSE NULL END,
-                acked_at = CASE WHEN COALESCE($1::text, status) = 'done' THEN acked_at
-                                ELSE NULL END,
+                acked_at = CASE WHEN COALESCE($1::text, status) <> 'done' THEN NULL
+                                WHEN status <> 'done' AND ",
+        top_acked!("$6"),
+        " THEN $5
+                                ELSE acked_at END,
                 block_reason = CASE WHEN COALESCE($1::text, status) <> 'blocked' THEN NULL
                                     ELSE COALESCE($12::text, block_reason) END,
                 blocked_at = CASE WHEN COALESCE($1::text, status) <> 'blocked' THEN NULL

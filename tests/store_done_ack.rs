@@ -1008,3 +1008,56 @@ store_matrix!(per_project_cutoffs_replace_the_default, |store: Arc<
     // `Any` ignores the cutoffs.
     assert_eq!(env.list(with(DoneFilter::Any, None)).await.len(), 2);
 });
+
+store_matrix!(
+    subtask_done_under_an_acked_top_level_task_is_acked,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let p = env.create_titled("p", None).await;
+        let c = env.create_titled("c", Some(p)).await;
+        let g = env.create_titled("g", Some(c)).await;
+        let other = env.create_titled("other", None).await;
+        let other_child = env.create_titled("other child", Some(other)).await;
+        for id in [p, other] {
+            env.claim(id).await;
+            env.complete(id).await;
+        }
+        env.set_time(Duration::hours(1));
+        assert_eq!(env.svc.ack_done(&[p]).await.unwrap(), [p]);
+
+        // A grandchild finishing under a still-open child goes by the top-level task.
+        env.set_time(Duration::hours(2));
+        for id in [g, c] {
+            env.claim(id).await;
+            env.complete(id).await;
+            assert_eq!(env.get(id).await.acked_at, Some(T0 + Duration::hours(2)));
+        }
+        // The top-level task keeps its own ack; an unacked parent's subtask stays unseen.
+        assert_eq!(env.get(p).await.acked_at, Some(T0 + Duration::hours(1)));
+        env.claim(other_child).await;
+        env.complete(other_child).await;
+        assert_eq!(env.get(other_child).await.acked_at, None);
+    }
+);
+
+store_matrix!(
+    auto_acked_unseen_counts_top_level_tasks_only,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let open = env.create_titled("open parent", None).await;
+        env.finish("orphaned child", Some(open), Duration::ZERO)
+            .await;
+        env.finish("old top", None, Duration::ZERO).await;
+        let now = T0 + Duration::days(30);
+        let all = axle::service::settings::all_effective(&*env.store)
+            .await
+            .unwrap();
+        let mut filter = TaskFilter {
+            status: Some(TaskStatus::Done),
+            ..TaskFilter::default()
+        };
+        all.done_filter(&mut filter, true, now);
+        assert_eq!(env.store.count_tasks(&filter).await.unwrap(), 1);
+        assert_eq!(titles(env.list(filter).await), ["old top"]);
+    }
+);

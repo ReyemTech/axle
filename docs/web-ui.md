@@ -350,10 +350,10 @@ has not reached, and its `PR #123` link.
 
 The done column holds finished top-level tasks you have not seen, newest first, at most 50.
 Its head reads "N unseen". **Ack** under a card hides that task from the board; **Ack all**
-hides exactly the cards shown (it reads "Ack 50 shown" when more are unseen than fit). Acking a parent also acks its done subtasks. Acking changes nothing about the task: it stays done and
+hides exactly the cards shown (it reads "Ack 50 shown" when more are unseen than fit). Acking a parent also acks its done subtasks, and a subtask that finishes later under an acked top-level task is acked with it. Acking changes nothing about the task: it stays done and
 stays in Activity's [Finished tasks](#finished-tasks). Work finished more than its project's
-[`done.auto_ack_days`](#settings) days ago (default 7; 0 never) leaves the column by itself; a muted line, "N auto-acked, unseen",
-links to the Finished tasks list of those tasks, and **Finished tasks →** opens all of them.
+[`done.auto_ack_days`](#settings) days ago (default 7; 0 never) leaves the column by itself; a muted line, "N auto-acked, unseen"
+(top-level tasks only, like the column), links to the Finished tasks list of those tasks, and **Finished tasks →** opens all of them.
 Acking is a human action: agents cannot ack.
 
 ### Key
@@ -1277,7 +1277,7 @@ current PR (an open one, else the merged one, so not a closed PR a newer one rep
 
 Filter by project, or search titles (case-insensitive for ASCII letters, and Postgres folds other letters too; `%` and `_` match literally), then
 press **Show**. **Show only auto-acked, unseen** lists the tasks behind the board's
-"N auto-acked, unseen" line, respecting the project filter; this view includes done tasks only.
+"N auto-acked, unseen" line, respecting the project filter; this view includes done top-level tasks only.
 There, **Ack these** acks exactly
 the rows on the page (up to 50) and returns to the same list.
 
