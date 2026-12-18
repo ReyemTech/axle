@@ -115,6 +115,12 @@ fn limit(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
     Ok(())
 }
 
+/// The project `id` now is: itself, or the project it was moved or merged into, as the
+/// store reads the board (a note keeps the `project_id` it was posted under).
+async fn live(store: &dyn Store, id: ProjectId) -> Result<ProjectId, StoreError> {
+    Ok(store.get_project(id).await?.map_or(id, |p| p.id))
+}
+
 /// Validates and posts a note in `project` (`author` `None`: the owner, through the UI), then
 /// resolves the note `resolve` names.
 pub async fn post(
@@ -167,11 +173,18 @@ pub async fn post(
             tags.push(t);
         }
     }
+    let project = live(store, project).await?;
     if let Some(task) = p.task {
         let in_project = match store.get_task(task).await? {
             None => false,
-            Some(t) if t.project_id == project => true,
-            Some(_) => store.task_projects(task).await?.contains(&project),
+            Some(t) if live(store, t.project_id).await? == project => true,
+            Some(_) => {
+                let mut found = false;
+                for p in store.task_projects(task).await? {
+                    found |= live(store, p).await? == project;
+                }
+                found
+            }
         };
         if !in_project {
             return invalid(format!("task {task} is not a task of this project"));
@@ -179,7 +192,8 @@ pub async fn post(
     }
     if let Some(id) = p.resolve {
         match store.get_finding(id).await? {
-            Some((f, _)) if f.project == project && f.status == FindingStatus::Open => {}
+            Some((f, _))
+                if f.status == FindingStatus::Open && live(store, f.project).await? == project => {}
             _ => return invalid(format!("finding {id} is not an open note of this project")),
         }
     }

@@ -550,3 +550,72 @@ store_matrix!(a_held_task_without_paths_still_ranks, |store: Arc<
     assert_eq!(titles(&listed), ["of the task", "newer"]);
     assert_eq!(listed["findings"][0]["matched"], json!(["task"]));
 });
+
+store_matrix!(
+    a_note_moved_with_its_project_can_be_resolved,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        // A local project (a folder without a git remote), with a note, then moved by the owner.
+        let local = axle::service::identity::IdentityService::resolve(
+            &*server.store,
+            &*server.clock,
+            axle::service::identity::IdentityInput {
+                project_key: Some("local/mac/scratch".into()),
+                folder: Some("0123456789abcdef".into()),
+                host: "mac".into(),
+                harness: "codex".into(),
+                session: axle::domain::SessionId::new(),
+                token: crate::common::token(&*server.store).await,
+            },
+        )
+        .await
+        .unwrap();
+        let local_project = local.project.as_ref().unwrap().id;
+        let old = axle::service::findings::post(
+            &*server.store,
+            local_project,
+            Some(local.agent.id),
+            axle::service::findings::PostInput {
+                kind: axle::store::FindingKind::Failed,
+                title: "from the local project".into(),
+                body: None,
+                evidence: None,
+                paths: vec![],
+                symbol: None,
+                task: None,
+                tags: vec![],
+                resolve: None,
+            },
+            datetime!(2026-12-18 9:00 UTC),
+        )
+        .await
+        .unwrap()
+        .posted
+        .finding
+        .id;
+        let a = server.agent("claude-code", &session()).await;
+        ok(&a, "whoami", json!({})).await;
+        let target = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        server
+            .store
+            .move_project(local_project, target, datetime!(2026-12-18 9:30 UTC))
+            .await
+            .unwrap();
+        let listed = titles(&ok(&a, "finding_list", json!({})).await);
+        assert_eq!(listed, ["from the local project"]);
+        let fix = ok(
+            &a,
+            "finding_post",
+            json!({"kind": "fact", "title": "fixed", "resolve": old.to_string()}),
+        )
+        .await;
+        assert_eq!(fix["resolved"], json!(old));
+        assert_eq!(titles(&ok(&a, "finding_list", json!({})).await), ["fixed"]);
+    }
+);
