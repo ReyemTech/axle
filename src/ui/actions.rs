@@ -83,6 +83,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::WaitOnAncestor
         | TaskError::WaitCycle(_)
         | TaskError::EmptyPlan
+        | TaskError::InvalidSpecs(_)
         | TaskError::NoteRequired
         | TaskError::UnknownProject
         | TaskError::InvalidLeaseTtl

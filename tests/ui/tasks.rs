@@ -1789,3 +1789,32 @@ async fn dependency_rows_link_the_blockers_release() {
         [url]
     );
 }
+
+#[tokio::test]
+async fn the_plan_panel_shows_the_acceptance_specs() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = submitted_plan(&app, &a, "Split the bucket").await;
+    // A plan without specs shows no table.
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert!(spec_rows(&page, "#plan").is_empty());
+    propose_with_specs(&app, &a, t.id).await;
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let rows = spec_rows(&page, "#plan");
+    assert_eq!(
+        select_texts(&page, "#plan .plan-specs caption"),
+        ["Acceptance specs"]
+    );
+    assert!(select_texts(&page, "#plan .plan-specs .peer-frame")[0].contains("Agent-written"));
+
+    // Agent-written, framed, escaped: the script is text, not markup.
+    assert_eq!(
+        rows,
+        [
+            "reads-bucket | a bucket | the app reads it | it gets the file | cargo test bucket",
+            "no-script | a bucket | the app reads it | <script>alert(1)</script> shows as text | cargo test bucket",
+        ]
+    );
+    assert!(!page.body.contains("<script>alert(1)"));
+}

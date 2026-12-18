@@ -3297,3 +3297,28 @@ async fn a_folded_fixer_brings_a_dismissed_pr_card_back() {
     assert!(conflict_previews(&app, &cookie).await.is_empty());
     assert!(fixer_titles(&app, &cookie).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_plan_card_shows_the_acceptance_specs() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = submitted_plan(&app, &a, "Split the bucket").await;
+    propose_with_specs(&app, &a, t.id).await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let rows = spec_rows(&page, ".need-card[data-need=plan]");
+    assert!(
+        select_texts(&page, ".need-card[data-need=plan] .plan-specs .peer-frame")[0]
+            .contains("Agent-written")
+    );
+
+    // Agent-written, framed, escaped: the script is text, not markup.
+    assert_eq!(
+        rows,
+        [
+            "reads-bucket | a bucket | the app reads it | it gets the file | cargo test bucket",
+            "no-script | a bucket | the app reads it | <script>alert(1)</script> shows as text | cargo test bucket",
+        ]
+    );
+    assert!(!page.body.contains("<script>alert(1)"));
+}

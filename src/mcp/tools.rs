@@ -507,6 +507,10 @@ pub struct TaskProposePlanParams {
     /// The model the plan was written on (the one `task_claim`'s `next_step` named, from
     /// `work.planning_model`), shown to the human with the plan. Optional.
     pub model: Option<String>,
+    /// Acceptance specs: the behaviours the work must show, each with the command that checks
+    /// it (exit 0 = holds). At most 20; shown to the human as a table under the plan and
+    /// approved with it. A new plan replaces them. Optional; see docs/specs.md.
+    pub specs: Option<Vec<crate::service::specs::Spec>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1746,6 +1750,17 @@ impl AxleMcp {
                 })
             }
         };
+        // The latest plan's specs, and those of the plan the human approved (null if none).
+        let latest_plan = detail
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.kind == crate::domain::TaskEventKind::PlanSubmitted);
+        let specs = specs_json(&mut labels, latest_plan, detail.task.project_id).await?;
+        let approved_specs = match crate::service::specs::approved(&detail.events) {
+            Some(e) => specs_json(&mut labels, Some(e), detail.task.project_id).await?,
+            None => Value::Null,
+        };
         // Axle's own words (project keys, hosts, counts): why nobody was woken for it.
         let not_routed = match crate::service::wake::current_not_routed(
             &*self.state.store,
@@ -1778,6 +1793,8 @@ impl AxleMcp {
             "blocks": blocks,
             "events": events,
             "thread": messages,
+            "specs": specs,
+            "approved_specs": approved_specs,
         }))
     }
 
@@ -2286,10 +2303,25 @@ impl AxleMcp {
         let (task, plan) = self
             .state
             .tasks
-            .propose_plan_on(me, id, p.plan, p.options, p.model)
+            .propose_plan_on(
+                me,
+                id,
+                p.plan,
+                p.options,
+                p.model,
+                p.specs.unwrap_or_default(),
+            )
             .await?;
-        let mut v = self.summary(&mut self.labels(), &task).await?;
+        let mut labels = self.labels();
+        let mut v = self.summary(&mut labels, &task).await?;
         v["plan_message"] = json!(plan.id);
+        let specs = self
+            .state
+            .store
+            .latest_task_events(&[id], crate::domain::TaskEventKind::PlanSubmitted)
+            .await
+            .map_err(ToolError::from)?;
+        v["specs"] = specs_json(&mut labels, specs.first(), task.project_id).await?;
         v["next_step"] = json!(
             "Wait for the human's decision; it arrives as a message. Do not start the work until \
              the task is `claimed` (approved)."
@@ -2729,4 +2761,27 @@ fn delivery_fields(v: &mut Value, t: &Task, view: Option<crate::service::deliver
             })),
         }),
     };
+}
+
+/// The acceptance specs a `plan_submitted` event recorded, their text framed as its author's.
+async fn specs_json(
+    labels: &mut Labels<'_>,
+    event: Option<&crate::domain::TaskEvent>,
+    project: ProjectId,
+) -> Result<Value, ToolError> {
+    let Some(event) = event else {
+        return Ok(json!([]));
+    };
+    let mut out = Vec::new();
+    for s in crate::service::specs::of(event) {
+        let mut frame = async |t: &str| labels.wrap(event.actor, Some(project), t).await;
+        out.push(json!({
+            "name": s.name,
+            "given": frame(&s.given).await?,
+            "when": frame(&s.when).await?,
+            "then": frame(&s.then).await?,
+            "run": frame(&s.run).await?,
+        }));
+    }
+    Ok(Value::Array(out))
 }

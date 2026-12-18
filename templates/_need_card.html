@@ -1,5 +1,6 @@
 {% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
+{% import "components/specs.html" as specs %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. Each textarea has `placeholder=" "` (shows nothing) so app.css can tell a typed draft by `:placeholder-shown` and keep its group visible when the live count reaches 0. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
   <p class="need-what">{% call ui::state_with(n.aspect) %}{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
@@ -18,6 +19,7 @@
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
+  {% call specs::table(n.plan_specs) %}{% endcall %}
   {% if let Some(token) = csrf %}
   <div class="need-actions">
   {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}

@@ -258,6 +258,8 @@ pub struct PlanView {
     pub options: Vec<String>,
     /// The model it was written on, in words (`plan_model_words`).
     pub model: String,
+    /// Its acceptance specs (agent-written), shown as a table under it.
+    pub specs: Vec<crate::service::specs::Spec>,
 }
 
 impl PlanView {
@@ -1531,21 +1533,21 @@ pub(super) async fn render_task_page_with(
     }
 
     let plan = match latest_plan(state, id).await? {
-        Some(m) => Some(PlanView {
-            model: super::needs::plan_model_words(
-                state
-                    .store
-                    .latest_task_events(&[id], TaskEventKind::PlanSubmitted)
-                    .await?
-                    .first(),
-                &m,
-            ),
-            id: m.id.to_string(),
-            from: labels.actor_label(m.from).await?,
-            at: Stamp::new(now, m.created_at),
-            body: m.body,
-            options: m.options,
-        }),
+        Some(m) => {
+            let submitted = state
+                .store
+                .latest_task_events(&[id], TaskEventKind::PlanSubmitted)
+                .await?;
+            Some(PlanView {
+                model: super::needs::plan_model_words(submitted.first(), &m),
+                specs: crate::service::specs::of_plan(submitted.first(), m.id),
+                id: m.id.to_string(),
+                from: labels.actor_label(m.from).await?,
+                at: Stamp::new(now, m.created_at),
+                body: m.body,
+                options: m.options,
+            })
+        }
         None => None,
     };
     let mut addable = project_options(&labels, None);

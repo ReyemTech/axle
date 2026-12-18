@@ -13,6 +13,7 @@ human who runs them.
 ## Use
 
 - [MCP tools](mcp-tools.md): the 25 tools an agent can call.
+- [Acceptance specs](specs.md): Given/When/Then specs proposed and approved with a plan.
 - [Web UI](web-ui.md): the board, Needs you, plan approval, the inbox and the admin pages.
 - [Delivery stages](delivery.md): keep a task on the board until its pull request lands.
 - [Guardrails](guardrails.md): `axl check` runs a repository's `.axle/rules.toml` before a push.

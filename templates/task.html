@@ -3,6 +3,7 @@
 {% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% import "components/picker.html" as picker %}
+{% import "components/specs.html" as specs %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
 <div class="task-page">
@@ -64,6 +65,7 @@
     <p class="muted">Latest plan from <span class="owner">{{ p.from }}</span>, <time datetime="{{ p.at.iso }}" title="{{ p.at.text }}">{{ p.at.ago }}</time>. <span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text; earlier plans stay in the thread.</p>
     <p class="muted plan-model">{{ p.model }}</p>
     <div class="peer-text md plan-body">{{ p.body_html()|safe }}</div>
+    {% call specs::table(p.specs) %}{% endcall %}
     {% else %}
     {% call ui::empty_with() %}{% if task.status == "planning" %}The agent is writing the plan. It will appear here for you to approve.{% else %}No plan yet. The agent that claims this task writes one first.{% endif %}{% endcall %}
     {% endif %}

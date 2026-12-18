@@ -30,6 +30,7 @@ pub mod review_local;
 pub mod review_thread_reply;
 pub mod settings;
 pub mod sizing;
+pub mod specs;
 pub mod stalls;
 pub mod stats;
 pub mod task_fit;

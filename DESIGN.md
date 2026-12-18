@@ -428,6 +428,7 @@ state.
 | `picker::select(id, name, label, options, …)` | `components/picker.html` | A searchable single or multiple choice over a native select (`PickerOptions`, optional groups, optional server search); see Picker |
 | `ProjectPicker` | `src/ui/components/project_picker.rs` | Every project choice: the searchable picker over a labelled native select, a Recent group before typing, `org › name` labels, "All projects" is `""`, the key is each option's tooltip |
 | `DataTable` | `src/ui/components/table.rs` | A table with caption, numeric and mono columns and an empty line |
+| `specs::table(list)` | `components/specs.html` | A plan's acceptance specs under the plan (task page, Needs-you card): framed as agent-written, text cells wrap |
 | `ConfirmDialog` | `src/ui/components/dialog.rs` | A native `<dialog>` naming the act and its consequence before a destructive POST |
 | `Composer` | `src/ui/components/composer.rs` | A reply or post box with quick replies and importance |
 | Settings list editor | `templates/_setting_row.html` (`lines` fields), `static/settings.js` | A list-valued setting edited one entry per line, checked per line; see Settings list editor |

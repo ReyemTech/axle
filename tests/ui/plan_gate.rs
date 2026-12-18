@@ -1071,6 +1071,7 @@ async fn plan_shows_the_model_it_was_written_on() {
             "the same plan, on the top model".into(),
             None,
             Some("claude-opus-5-5".into()),
+            Vec::new(),
         )
         .await
         .unwrap();
