@@ -24,9 +24,15 @@ use crate::service::engine_health::{
 };
 use crate::service::settings;
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, ENGINE_LIST_MAX, EngineAction,
-    EngineActionFilter, PrKey,
+    ActionMode, ActionOutcome, DecisionKind, DependencyNotice, ENGINE_ACTIONS_LIMIT,
+    ENGINE_LIST_MAX, EngineAction, EngineActionFilter, NoticeKind, PrKey,
 };
+
+/// The Activity rule filter's word for the dependency notices (`dependency_notices`), listed
+/// beside the engine's decisions though no engine rule writes them.
+const DEPENDENTS: &str = "dependents";
+/// At most this many dependency notices on Activity.
+const NOTICES_MAX: u32 = 50;
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
@@ -81,6 +87,9 @@ pub(super) struct ActivityView {
     capped: bool,
     /// The rows' App installations' accounts, read once for the page.
     names: super::reason::InstallationNames,
+    /// The newest dependency notices (rule `dependents`), newest first; `None` when a filter
+    /// they have no field for is set.
+    notices: Option<Vec<DependencyNotice>>,
 }
 
 /// One entry of the rule filter.
@@ -243,6 +252,24 @@ impl EnginePage {
         }
     }
 
+    fn task(&self, id: &crate::domain::TaskId) -> String {
+        crate::domain::short_id(*id)
+    }
+
+    fn notice_kind(&self, n: &DependencyNotice) -> &'static str {
+        match n.kind {
+            NoticeKind::Unblock => "unblock (freed it)",
+            NoticeKind::Fyi => "fyi (no wake)",
+        }
+    }
+
+    /// A notice's release page, unless the ledger cut it at its cap: a cut URL leads elsewhere.
+    fn notice_url<'a>(&self, n: &'a DependencyNotice) -> Option<&'a str> {
+        n.url
+            .as_deref()
+            .filter(|u| u.chars().count() < crate::store::REACHED_URL_MAX)
+    }
+
     fn tab_strip(&self) -> bool {
         self.tabs.len() > 1
     }
@@ -309,6 +336,10 @@ async fn page(
                 id: r.id(),
                 label: r.label(),
             })
+            .chain([RuleOption {
+                id: DEPENDENTS,
+                label: "Dependents (dependency notices)",
+            }])
             .collect(),
         labels: state.engine_rules.clone(),
         outcomes: OUTCOMES,
@@ -483,9 +514,10 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         return Err(UiError::BadRequest("Unknown source."));
     }
     let rule = given(&q.rule);
+    let dependents = rule.as_deref() == Some(DEPENDENTS);
     if rule
         .as_deref()
-        .is_some_and(|r| state.engine_rules.get(r).is_none())
+        .is_some_and(|r| r != DEPENDENTS && state.engine_rules.get(r).is_none())
     {
         return Err(UiError::BadRequest("Unknown rule."));
     }
@@ -500,7 +532,11 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         limit: ENGINE_LIST_MAX,
         ..EngineActionFilter::default()
     };
-    let mut rows = state.store.list_engine_actions(&filter).await?;
+    let mut rows = if dependents {
+        Vec::new()
+    } else {
+        state.store.list_engine_actions(&filter).await?
+    };
     let mut capped = rows.len() as u32 >= ENGINE_LIST_MAX;
     rows.retain(|row| {
         !(row.rule == "pr_labels"
@@ -520,8 +556,21 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         .filter_map(|r| r.credential.as_deref())
         .collect();
     let names = super::reason::InstallationNames::load(state, &labels).await;
+    // Notices have no repository, PR, outcome, credential or source: any of those hides them.
+    let notices = if (rule.is_none() || dependents)
+        && [&filter.repo_path, &filter.credential, &filter.source]
+            .iter()
+            .all(|f| f.is_none())
+        && number.is_none()
+        && outcome.is_none()
+    {
+        Some(state.store.recent_notices(NOTICES_MAX).await?)
+    } else {
+        None
+    };
     Ok(ActivityView {
         names,
+        notices,
         repos,
         capped,
         filters: ActivityFilters {

@@ -1854,3 +1854,108 @@ async fn engine_health_shows_the_auto_merge_guard() {
         page.body
     );
 }
+
+#[tokio::test]
+async fn engine_activity_lists_dependency_notices() {
+    use axle::domain::{Actor, DeliveryStage, LinkKind};
+    use axle::store::{StageMove, UnblockRule};
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let lib = app.task(&infra, "Publish the library", None).await;
+    let app_task = app.task(&infra, "Use the library", None).await;
+    app.state
+        .tasks
+        .relate(
+            Caller::Human,
+            app_task.id,
+            &[(lib.id, LinkKind::Relates)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let url = "https://github.com/acme/lib/releases/tag/v2.0.0";
+    let now = app.state.clock.now();
+    let released = |task| StageMove {
+        task,
+        to: DeliveryStage::Released,
+        implied: vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        signal_id: None,
+        detail: None,
+        actor: Actor::Human,
+        token: None,
+        now,
+        unblock: Some(UnblockRule {
+            live_since: now - time::Duration::seconds(90),
+            default_ttl: time::Duration::minutes(15),
+        }),
+    };
+    app.state
+        .store
+        .advance_stage(&StageMove {
+            detail: Some(serde_json::json!({ "version": "v2.0.0", "url": url })),
+            ..released(lib.id)
+        })
+        .await
+        .unwrap();
+
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    let rows = select_texts(&page, "table.engine-notices tbody tr");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    for want in [
+        axle::domain::short_id(lib.id).as_str(),
+        axle::domain::short_id(app_task.id).as_str(),
+        "released",
+        "v2.0.0",
+        "fyi (no wake)",
+    ] {
+        assert!(row.contains(want), "missing {want}: {row}");
+    }
+    assert_eq!(page.attrs("table.engine-notices a[rel]", "href"), [url]);
+
+    // A URL the ledger cut at its cap is shown as text, not linked: it would lead elsewhere.
+    let cli = app.task(&infra, "Publish the cli", None).await;
+    app.state
+        .tasks
+        .relate(
+            Caller::Human,
+            app_task.id,
+            &[(cli.id, LinkKind::Relates)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let long = format!(
+        "https://github.com/acme/cli/releases/tag/{}",
+        "v".repeat(400)
+    );
+    app.state
+        .store
+        .advance_stage(&StageMove {
+            detail: Some(serde_json::json!({ "version": "v9", "url": long })),
+            ..released(cli.id)
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "table.engine-notices tbody tr").len(),
+        2
+    );
+    assert_eq!(page.attrs("table.engine-notices a[rel]", "href"), [url]);
+
+    // `rule=dependents` lists the notices alone; a filter they have no field for hides them.
+    let page = app
+        .get("/ui/engine/activity?rule=dependents", Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(
+        select_texts(&page, "table.engine-notices tbody tr").len(),
+        2
+    );
+    let page = app
+        .get("/ui/engine/activity?repo=acme/web", Some(&cookie))
+        .await;
+    assert!(select_texts(&page, "table.engine-notices").is_empty());
+}

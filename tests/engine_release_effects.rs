@@ -255,6 +255,16 @@ store_matrix!(two_tasks_in_one_release_both_move, |store| async move {
         let got = f.perform(i, released(r1.clone()), &s).await;
         assert!(matches!(got, Performed::Sent(_)), "{got:?}");
         assert_eq!(f.stage(i).await, Some(DeliveryStage::Released));
+        // The release page, built from the repo and tag, rides on the stage's detail.
+        let rows = f.store.task_stages(f.tasks[i]).await.unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.stage == DeliveryStage::Released)
+            .unwrap();
+        assert_eq!(
+            row.detail.as_ref().and_then(|d| d["url"].as_str()),
+            Some("https://github.com/acme/web/releases/tag/v1")
+        );
     }
     let v = f
         .store
@@ -432,3 +442,18 @@ store_matrix!(
         assert_eq!(delivered, 1, "the late link completes a new delivery cycle");
     }
 );
+
+#[test]
+fn release_url_encodes_the_tag() {
+    use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
+    use axle::delivery::engine::perform::release_url;
+    let repo = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "ghe.example.com".into(),
+        path: "acme/web".into(),
+    };
+    assert_eq!(
+        release_url(&repo, "web/v1.0#rc?1").as_deref(),
+        Some("https://ghe.example.com/acme/web/releases/tag/web%2Fv1.0%23rc%3F1")
+    );
+}

@@ -80,4 +80,40 @@
       </tbody>
   {% endcall %}
   {% endif %}
+  {% if let Some(notices) = a.notices %}
+  <div class="section-head">
+    <h3 id="engine-notices" class="section-title">Dependency notices</h3>
+    <span class="muted">Rule dependents: what a task reaching a stage told the tasks that wait on it or relate to it, newest first (the latest 50)</span>
+  </div>
+  {% if notices.is_empty() %}
+  {% call ui::empty_with() %}No dependency notices yet. One is recorded when a task reaches a stage another task waits for or relates to.{% endcall %}
+  {% else %}
+  {% call layout::table("Dependency notices", "engine-table engine-notices") %}
+      <thead>
+        <tr>
+          <th scope="col">When</th>
+          <th scope="col">Task</th>
+          <th scope="col">Stage</th>
+          <th scope="col">Release</th>
+          <th scope="col">Told task</th>
+          <th scope="col">Notice</th>
+          <th scope="col">Wake</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for n in notices %}
+        <tr>
+          <td><time datetime="{{ self.iso(n.created_at) }}" title="{{ self.iso(n.created_at) }}">{{ self.ago(n.created_at) }}</time></td>
+          <td class="mono"><a href="/ui/tasks/{{ n.blocker }}">{{ self.task(n.blocker) }}</a></td>
+          <td>{{ n.stage }}</td>
+          <td class="mono">{% if let Some(v) = n.version %}{% if let Some(u) = self.notice_url(n) %}<a href="{{ u }}" rel="noopener noreferrer">{{ v }}</a>{% else %}{{ v }}{% endif %}{% else if let Some(u) = self.notice_url(n) %}<a href="{{ u }}" rel="noopener noreferrer">release page</a>{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="mono"><a href="/ui/tasks/{{ n.dependent }}">{{ self.task(n.dependent) }}</a></td>
+          <td>{{ self.notice_kind(n) }}</td>
+          <td>{% if let Some(w) = n.woke %}{{ w.as_str() }}{% if let Some(r) = n.reason %}: {{ r }}{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+  {% endif %}
 </section>

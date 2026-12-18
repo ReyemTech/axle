@@ -1116,8 +1116,8 @@ impl DeliveryService {
         })
     }
 
-    /// Applies GitHub releases that contain `task`'s merge (`releases`: `(release id, tag)`,
-    /// oldest first) through the signal service, as the old poller did: each records its
+    /// Applies GitHub releases that contain `task`'s merge (`releases`: `(release id, tag,
+    /// release page url)`, oldest first) through the signal service, as the old poller did: each records its
     /// version with the task (so a deploy report naming it finds the task) and moves a task
     /// before Released to Released. Each release's delivery id names the task
     /// (`github:<release id>:<short id>`), so another task in the same release is applied by
@@ -1125,17 +1125,20 @@ impl DeliveryService {
     pub async fn engine_release(
         &self,
         task: &Task,
-        releases: &[(String, String)],
+        releases: &[(String, String, Option<String>)],
     ) -> Result<Effect, DeliveryError> {
         let sid = crate::domain::short_id(task.id);
         let mut applied = Vec::new();
-        for (id, tag) in releases {
+        for (id, tag, url) in releases {
             let r = self
                 .apply_release(ReleaseSignal {
                     project: task.project_id,
                     version: cap_chars(tag, 200),
                     sha: None,
-                    url: None,
+                    // Dropped, not refused, if it is not a valid signal url.
+                    url: url
+                        .clone()
+                        .filter(|u| crate::delivery::signal::check_url(u).is_ok()),
                     tasks: vec![TaskRef::Id(task.id)],
                     merge_shas: Vec::new(),
                     source: SignalSource::Github,

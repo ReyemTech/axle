@@ -645,7 +645,7 @@ store_matrix!(engine_effect_stages, |store: Arc<dyn Store>| async move {
     assert!(matches!(e, Effect::Already(_)), "{e:?}");
     let e = f
         .delivery
-        .engine_release(&t, &[("release:1".into(), "v1.2.0".into())])
+        .engine_release(&t, &[("release:1".into(), "v1.2.0".into(), None)])
         .await
         .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
@@ -702,7 +702,7 @@ store_matrix!(
                 })
                 .count()
         };
-        let release = [("release:1".to_string(), "v1.2.0".to_string())];
+        let release = [("release:1".to_string(), "v1.2.0".to_string(), None)];
         ps.fail_once("advance_stage");
         assert!(
             f.delivery

@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 
 use super::decide::findings_note;
 use super::decide::{Action, ActionKind};
-use super::model::PrSnapshot;
+use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
 use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
@@ -439,7 +439,7 @@ impl ServicePerformer {
             ActionKind::AdvanceReleased { .. } => {
                 // Every release the observer found to contain the merge, oldest first: the
                 // first moves the task, later ones record it in their versions.
-                let releases: Vec<(String, String)> = t
+                let releases: Vec<_> = t
                     .snapshot
                     .delivery
                     .as_ref()
@@ -447,7 +447,10 @@ impl ServicePerformer {
                     .into_iter()
                     .flatten()
                     .filter(|r| r.contains == Some(true))
-                    .map(|r| (r.id.clone(), r.tag.clone()))
+                    .map(|r| {
+                        let url = release_url(&t.snapshot.repo, &r.tag);
+                        (r.id.clone(), r.tag.clone(), url)
+                    })
                     .collect();
                 d.engine_release(task, &releases).await?
             }
@@ -787,4 +790,18 @@ impl Performer for ServicePerformer {
             },
         }
     }
+}
+
+/// The web page of release `tag` in `repo` (`https://<host>/<owner>/<name>/releases/tag/<tag>`,
+/// the tag percent-encoded); `None` off GitHub or when it does not parse.
+pub fn release_url(repo: &ForgeRepo, tag: &str) -> Option<String> {
+    if repo.forge != ForgeKind::Github {
+        return None;
+    }
+    let mut u = url::Url::parse(&format!("https://{}/", repo.host)).ok()?;
+    u.path_segments_mut()
+        .ok()?
+        .extend(repo.path.split('/'))
+        .extend(["releases", "tag", tag]);
+    Some(u.into())
 }
