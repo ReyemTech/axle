@@ -343,6 +343,7 @@ impl ServicePerformer {
                 | ActionKind::NoteMainFixed { .. }
                 | ActionKind::NoteAutoMergeBlocked { .. }
                 | ActionKind::DequeueBlocked { .. }
+                | ActionKind::DequeuePaused { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -704,6 +705,13 @@ impl ServicePerformer {
                     since,
                 )
                 .await?
+            }
+            ActionKind::DequeuePaused { head: decided } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_auto_merge_pause_dequeue(client, t.key, task, pr, decided, since)
+                    .await?
             }
             ActionKind::MergePr { .. }
             | ActionKind::MergeStack { .. }

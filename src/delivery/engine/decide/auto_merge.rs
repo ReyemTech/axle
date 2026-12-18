@@ -36,6 +36,12 @@
 //! per head and set of threads. A clean round on a newer head does not settle an older
 //! thread. The dequeue is recorded as Axle's own (as a pause's), so once the threads are
 //! resolved the gates may queue it again at the same head.
+//!
+//! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
+//! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head)
+//! that still sits in the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
+//! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
+//! so once the pause is lifted the gates may queue it again at the same head.
 
 use super::auto_complete::unclean;
 use super::main_red::held_on;
@@ -411,6 +417,43 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
     }))
 }
 
+/// The dequeue under the owner-wide pause (see the module comment): `None` when it does
+/// not apply.
+fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<Decision> {
+    let am = ctx.auto_merge;
+    if am.mode != Mode::On || !am.paused {
+        return None;
+    }
+    s.queued()?;
+    let head = s.change.head_sha.clone();
+    // Axle's own enqueue: its request mark sits on the queued (top) PR at the queued head.
+    let request = marks
+        .iter()
+        .rev()
+        .find(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(&head))?;
+    let n = s.change.number;
+    let why =
+        format!("auto-merge is paused everywhere and PR #{n} is in the merge queue Axle put it in");
+    if !ctx.can_write {
+        return Some(Decision::skip(
+            RuleId::AUTO_MERGE,
+            format!("{why}, but no write credential covers this repository to take it out"),
+        ));
+    }
+    let id = request
+        .detail
+        .get(REQUEST_ID)
+        .and_then(|v| v.as_str())
+        .map(|id| format!(":request:{id}"))
+        .unwrap_or_default();
+    Some(Decision::Act(Action {
+        rule: RuleId::AUTO_MERGE,
+        idempotency_key: format!("auto_merge:pause_dequeue:{}@{head}{id}", pr_label(s)),
+        reason: format!("{why}: take it out"),
+        kind: ActionKind::DequeuePaused { head },
+    }))
+}
+
 /// The per-PR gates, in order (see the module comment).
 pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     let am = ctx.auto_merge;
@@ -653,6 +696,9 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     }
     if let Some(owed) = audit_owed(s, marks) {
         return owed;
+    }
+    if let Some(out) = dequeue_paused(s, marks, ctx) {
+        return out;
     }
     if let Some(out) = dequeue_blocked(s, marks, ctx) {
         return out;
@@ -2343,6 +2389,68 @@ mod tests {
             ..ctx(TaskStatus::Delivering)
         };
         match rule(&s, &[], &c) {
+            Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn paused_everywhere_takes_out_only_what_axle_queued() {
+        let s = queued(pr(7, "feat/a", "main"));
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::On, &s)
+        };
+        // Queued by someone else: it stays.
+        assert!(!matches!(decide_with(&s, &[], &paused), Decision::Act(_)));
+        // Queued by Axle (its request mark at the head, audited): taken out, once per request.
+        let req = mark(
+            &s,
+            REQUEST_MARK_RULE,
+            json!({"up_to": 7, "heads": [[7, head(7)]], REQUEST_ID: "r1", AUDITED: true}),
+            AT,
+        );
+        let Decision::Act(a) = decide_with(&s, std::slice::from_ref(&req), &paused) else {
+            panic!("expected the dequeue");
+        };
+        assert_eq!(a.kind, ActionKind::DequeuePaused { head: head(7) });
+        assert_eq!(
+            a.idempotency_key,
+            format!(
+                "auto_merge:pause_dequeue:{}@{}:request:r1",
+                pr_label(&s),
+                head(7)
+            )
+        );
+        // Not unpaused, not in shadow, not off the queue, not at an older head's request.
+        let marks = std::slice::from_ref(&req);
+        assert!(!matches!(
+            decide_with(&s, marks, &am(Mode::On, &s)),
+            Decision::Act(_)
+        ));
+        let shadow = AutoMergeContext {
+            mode: Mode::Shadow,
+            ..paused.clone()
+        };
+        assert!(!matches!(decide_with(&s, marks, &shadow), Decision::Act(_)));
+        let out = pr(7, "feat/a", "main");
+        assert!(!matches!(
+            decide_with(&out, marks, &paused),
+            Decision::Act(_)
+        ));
+        let mut older = req.clone();
+        older.head_sha = "0ld000000".into();
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&older), &paused),
+            Decision::Act(_)
+        ));
+        // No write credential: says why, sends nothing.
+        let c = RuleContext {
+            auto_merge: &paused,
+            can_write: false,
+            ..ctx(TaskStatus::Delivering)
+        };
+        match rule(&s, marks, &c) {
             Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
             other => panic!("{other:?}"),
         }

@@ -2541,3 +2541,88 @@ async fn queued_with_open_thread(store: Arc<dyn Store>, moved: bool, live_case: 
         assert_eq!(dequeues().len(), 1);
     }
 }
+
+store_matrix!(
+    a_pause_everywhere_takes_axles_own_enqueue_back_out,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.set(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(true),
+        )
+        .await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&s).await;
+        f.live(9, &head, "clean");
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "dequeuePullRequest",
+            vec![StubResponse::ok(json!({
+                "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+            }))],
+        );
+        let dequeues = || {
+            f.stub
+                .requests()
+                .iter()
+                .filter(|r| r.body.contains("dequeuePullRequest"))
+                .count()
+        };
+        // Queued by someone else: it stays.
+        f.pass().await;
+        assert_eq!(dequeues(), 0, "{:?}", f.rows(9).await);
+        // Queued by Axle: its request mark at the head (audited).
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        let detail = json!({"up_to": 9, "heads": [[9, head]], "evidence": [], "stack": false,
+                        "task": f.tasks[0].to_string(), "request": "r1", "audited": true});
+        f.state
+            .store
+            .put_engine_mark(&axle::store::EngineMarkWrite {
+                key: &key,
+                head_sha: &head,
+                rule: "auto_merge_request",
+                detail: &detail,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        f.pass().await;
+        assert_eq!(dequeues(), 1, "{:?}", f.rows(9).await);
+        let done = f.newest(9).await;
+        assert_eq!(done.action_kind.as_deref(), Some("dequeue_paused"));
+        assert_eq!(done.outcome, ActionOutcome::Done, "{done:?}");
+        assert!(f.enqueues().is_empty() && f.puts().is_empty());
+        let notes = f
+            .notes(
+                f.tasks[0],
+                "Auto-merge paused: PR #9 taken out of the merge queue",
+            )
+            .await;
+        assert_eq!(notes.len(), 1);
+        // Recorded as Axle's own dequeue, so a resume may queue it again at this head.
+        let marks = f.state.store.engine_marks(&key).await.unwrap();
+        let mark = marks
+            .iter()
+            .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE)
+            .expect("the dequeue is recorded");
+        assert_eq!(mark.detail["dequeued_head"], json!(head));
+        // The same request: not again.
+        f.pass().await;
+        assert_eq!(dequeues(), 1);
+    }
+);
