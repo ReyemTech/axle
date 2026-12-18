@@ -295,6 +295,22 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("untracked_prs", "project_id", &["projects"], C),
         ("untracked_prs", "adopted_task", &["tasks"], C),
         ("review_findings", "task_id", &["tasks"], C),
+        ("project_findings", "project_id", &["projects"], C),
+        ("project_findings", "task_id", &["tasks"], C),
+        ("project_findings", "author_agent_id", &["agents"], C),
+        (
+            "project_findings",
+            "superseded_by",
+            &["project_findings"],
+            C,
+        ),
+        (
+            "project_finding_events",
+            "finding_id",
+            &["project_findings"],
+            C,
+        ),
+        ("project_finding_events", "agent_id", &["agents"], C),
         ("process_observations", "task_id", &["tasks"], C),
         ("delivery_merges", "project_id", &["projects"], C),
         ("delivery_waits", "task_id", &["tasks"], C),
@@ -367,6 +383,11 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         "the target's taskless inbox wake is kept",
     ),
     ("project_delivery", &["project_id"], "the newer row wins"),
+    (
+        "project_findings",
+        &["project_id", "kind", "fold_key", "status"],
+        "the target's open note is kept; the imported one arrives superseded",
+    ),
     (
         "delivery_signals",
         &["project_id", "delivery_id"],
@@ -1033,6 +1054,30 @@ impl Merger {
                 }
             }
             "task_prs" => self.task_pr(db, row).await?,
+            // One open note per project, kind and fold key: the target's stays open.
+            "project_findings" if s(row, "status") == Some("open") => {
+                let by: &[(&str, Col)] = &[
+                    ("project_id", Col::Uuid),
+                    ("kind", Col::Text),
+                    ("fold_key", Col::Text),
+                    ("status", Col::Text),
+                ];
+                if db.find(table, ID, by, row, false, "").await?.is_some() {
+                    row.insert("status".into(), Value::String("superseded".into()));
+                    let key = format!(
+                        "{} {}",
+                        self.project_text(s(row, "project_id")),
+                        s(row, "fold_key").unwrap_or("")
+                    );
+                    self.note(
+                        table,
+                        key,
+                        MergeAction::KeptTarget,
+                        "the target's open note is kept; the imported one is superseded".into(),
+                    );
+                }
+                Step::Insert
+            }
             "pending_pr_merges" => {
                 // The source PR link can be skipped when the target already owns it.
                 let skipped = s(row, "task_id")

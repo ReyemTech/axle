@@ -177,6 +177,7 @@ async fn seed_store(store: &dyn Store, raw: &RawDb) {
     .await;
     seed_delivery_merges(raw).await;
     seed_forge(raw).await;
+    seed_findings(raw).await;
     for kind in ["TaskChanged", "MessageCreated", "TaskChanged"] {
         store
             .insert_outbox(
