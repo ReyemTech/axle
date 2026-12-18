@@ -3923,7 +3923,10 @@ impl TaskService {
     /// caller's tasks) and an overlapping task both have pushed hunks in `project`, the
     /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code.
     /// With `may_drop`, it is dropped only when the hunks settle that nothing else is at
-    /// stake: neither set was cut short and each of the caller's overlapping paths is a file
+    /// stake: neither set was cut short, every set has the same known merge base (line
+    /// numbers against different bases do not compare), and each of the caller's overlapping
+    /// paths is a file only edited in place (no rename, delete, new file or mode change on
+    /// either side), and a file
     /// both branches change, in different code (a newly declared path, a glob, or a file
     /// only one side changes keeps the warning). Every other overlap keeps the path overlap
     /// (`severity` `None`). A branch both sides hold is the same work, not compared.
@@ -3964,9 +3967,30 @@ impl TaskService {
                     true
                 }
                 Some(Severity::SameFile) => {
-                    let complete = own.iter().chain(&theirs).all(|(_, r)| !r.set.truncated);
+                    let sets = || own.iter().chain(&theirs).map(|(_, r)| &r.set);
+                    let complete = sets().all(|s| !s.truncated);
+                    // Line numbers compare only against one known merge base: a PR's set
+                    // has none, and a base that moved shifts lines, so either keeps the
+                    // warning.
+                    let first = sets().next().and_then(|s| s.base.as_ref());
+                    let one_base = first.is_some() && sets().all(|s| s.base.as_ref() == first);
+                    // A structural change (a rename, delete, new file, mode change: any
+                    // file without line ranges, or not plainly modified) is never "other
+                    // code" of the file.
+                    let edited_only = |g: &str| {
+                        sets().all(|s| {
+                            s.files
+                                .iter()
+                                .filter(|f| f.path == g || f.old_path.as_deref() == Some(g))
+                                .all(|f| f.status == "modified" && !f.ranges.is_empty())
+                        })
+                    };
                     // Every overlapping path of the caller's was compared on both sides.
-                    let settled = complete && o.mine.iter().all(|g| shared.same_file.contains(g));
+                    let settled = complete
+                        && one_base
+                        && o.mine
+                            .iter()
+                            .all(|g| shared.same_file.contains(g) && edited_only(g));
                     !(may_drop && settled)
                 }
                 None => true,

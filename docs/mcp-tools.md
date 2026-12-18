@@ -928,9 +928,13 @@ widened to its enclosing Rust `fn` or `impl` (or by 5 lines). `severity` says wh
 
 When both branches share files only in different code, the task is left out of `overlaps`:
 other code of the same file needs no action. This holds only when each of your overlapping
-paths is a file both branches change, in different code, and neither branch's hunks were cut
-short. A newly declared file, a glob, a file only one side changes, or a cut set keeps the
-path warning (`severity` `paths`). The [git guard](cli.md#git-pre-commit-guard)
+paths is a file both branches change, in different code. Neither branch's hunks may be cut
+short, and both must be against the same known merge base: line numbers from different bases
+do not compare, and a PR's hunks have no known base. A structural change on either side (a rename, delete,
+new file or mode change) is never other code of the file. A newly declared file, a glob, a file
+only one side changes, a structural change, a cut set, or different or unknown bases keep the
+path warning (`severity`
+`paths`). The [git guard](cli.md#git-pre-commit-guard)
 gets the same `severity` and `regions` from `POST /v1/reservations/check`. There, the committer's
 side is the pushed branches of the tasks its session holds, and a same-code line ends with
 `; same code: lines 120–180 of src/…`. The staged change is not the pushed one, so the guard

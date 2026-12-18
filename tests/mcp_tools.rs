@@ -3846,7 +3846,29 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
 
 /// Stores `task`'s pushed hunks on `src/store/mod.rs` at `range`, as a push report would.
 async fn hunks(store: &dyn Store, task: &str, branch: &str, range: [u32; 2]) {
-    use axle::delivery::hunks::{FileHunks, HunkSet};
+    hunks_at(store, task, branch, range, "b").await;
+}
+
+/// `hunks` against merge base `base` (repeated to a SHA's length).
+async fn hunks_at(store: &dyn Store, task: &str, branch: &str, range: [u32; 2], base: &str) {
+    let file = axle::delivery::hunks::FileHunks {
+        path: "src/store/mod.rs".into(),
+        old_path: None,
+        status: "modified".into(),
+        ranges: vec![range],
+    };
+    hunks_files(store, task, branch, vec![file], base).await;
+}
+
+/// Stores `files` as `task`'s pushed hunks on `branch`, against merge base `base`.
+async fn hunks_files(
+    store: &dyn Store,
+    task: &str,
+    branch: &str,
+    files: Vec<axle::delivery::hunks::FileHunks>,
+    base: &str,
+) {
+    use axle::delivery::hunks::HunkSet;
     let at = datetime!(2026-11-27 9:00 UTC);
     store
         .record_branch_hunks(&axle::store::BranchHunksWrite {
@@ -3855,13 +3877,8 @@ async fn hunks(store: &dyn Store, task: &str, branch: &str, range: [u32; 2]) {
             head: &"a".repeat(40),
             source: axle::store::HunkSource::Hook,
             set: &HunkSet {
-                base: None,
-                files: vec![FileHunks {
-                    path: "src/store/mod.rs".into(),
-                    old_path: None,
-                    status: "modified".into(),
-                    ranges: vec![range],
-                }],
+                base: Some(base.repeat(40)),
+                files,
                 truncated: false,
             },
             observed: at,
@@ -3928,6 +3945,40 @@ store_matrix!(
         )
         .await;
         assert!(updated.get("overlaps").is_none(), "{updated}");
+        // The same, against another merge base: the lines do not compare, so the warning stays.
+        hunks_at(&*store, second_id, "feat/two", [40, 50], "c").await;
+        let updated = ok(
+            &b,
+            "task_update",
+            json!({"id": second_id, "paths": ["src/store/mod.rs", "docs/**"]}),
+        )
+        .await;
+        assert_eq!(updated["overlaps"][0]["severity"], "paths", "{updated}");
+        hunks_at(&*store, second_id, "feat/two", [40, 50], "b").await;
+        // One deletes the file, the other only renames it (no line ranges): a structural
+        // change is never other code of the file, so the warning stays.
+        use axle::delivery::hunks::FileHunks;
+        let deleted = FileHunks {
+            path: "src/store/mod.rs".into(),
+            old_path: None,
+            status: "deleted".into(),
+            ranges: vec![[1, 400]],
+        };
+        let renamed = FileHunks {
+            path: "src/store/moved.rs".into(),
+            old_path: Some("src/store/mod.rs".into()),
+            status: "renamed".into(),
+            ranges: Vec::new(),
+        };
+        hunks_files(&*store, first_id, "feat/one", vec![deleted], "b").await;
+        hunks_files(&*store, second_id, "feat/two", vec![renamed], "b").await;
+        let updated = ok(
+            &b,
+            "task_update",
+            json!({"id": second_id, "paths": ["src/store/mod.rs", "docs/**"]}),
+        )
+        .await;
+        assert_eq!(updated["overlaps"][0]["severity"], "paths", "{updated}");
         // A newly declared file the pushed branch does not change yet keeps the warning.
         let updated = ok(
             &b,
