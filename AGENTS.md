@@ -229,7 +229,7 @@ rebuild step. `tests/migrations.rs` pins this behaviour.
   recommended order (the second task stacks) only on a same-code overlap (`severity: same_region`, or a "Same code
   as task …" thread note); a `paths` overlap (same files only) is worked in parallel. When
   `delivery.auto_restack` is on, Axle restacks a clean child itself (`shadow`, the default,
-  only records): pull before pushing again.
+  only records): `git pull --rebase` before pushing again.
 - Update the user docs under `docs/` (`mcp-tools.md`, `configuration.md`, `cli.md`,
   `web-ui.md`, …) in the same change as anything a user would notice.
 - Larger changes get a design doc in `docs/superpowers/specs/` and a plan in

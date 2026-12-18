@@ -373,9 +373,9 @@ code)**. See [region overlap](delivery.md#region-overlap).
 
 When a stacked parent PR is force-pushed, its children need a restack. With
 `delivery.auto_restack` set to `on`, Axle restacks a child itself when its own commits touch
-none of the paths the parent's rewrite changed, and tells the child's owner to pull before
-pushing again; anything else gets the usual restack note. The default, `shadow`, only records
-on the Engine page what Axle would do. See [auto-restack](delivery.md#auto-restack) and
+none of the paths the parent's rewrite changed, and tells the child's owner to run
+`git pull --rebase` before pushing again; anything else gets the usual restack note. The
+default, `shadow`, only records on the Engine page what Axle would do. See [auto-restack](delivery.md#auto-restack) and
 [stacked pull requests](delivery.md#stacked-pull-requests).
 
 ## Wake-ups
