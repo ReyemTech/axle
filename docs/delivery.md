@@ -1295,7 +1295,7 @@ Auto-merge is only as good as what it merges, so Axle watches what happens after
 follow-up rate is the one on the [Metrics page](process-metrics.md#delivery-health): merges
 reverted or fixed forward within seven days, per 1,000 merges. For each project whose
 `delivery.auto_merge` is not `off`, the engine checks the rate over the last 30 days
-whenever it read new pull-request state, and at each reconcile. When it is above
+before each pass of its rules, so a pause it sets holds that pass's merges. When it is above
 `delivery.auto_merge_guard_rate` (200 by default, one merge in five) on at least
 `delivery.auto_merge_guard_min_merges` merges (20 by default; fewer and it never acts),
 `delivery.auto_merge_guard` decides what happens:

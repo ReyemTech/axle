@@ -851,3 +851,90 @@ async fn a_webhook_item_runs_on_the_reserve_reconcile_cannot_use() {
         1
     );
 }
+
+/// Every tick runs the auto-merge follow-up guard before the rules: one whose every
+/// observation job fails (a failed job keeps what it read before the error, which may be
+/// the follow-up that crosses the threshold), and one with nothing to observe after the
+/// owner switches the guard from `warn` to `pause`.
+#[tokio::test]
+async fn every_tick_runs_the_merge_guard() {
+    use axle::delivery::followups::revert_marks;
+    use axle::service::delivery::merge_guard::STATE_KEY;
+    use axle::settings::{Effective, SettingScope};
+    use axle::store::DeliveryMergeWrite;
+
+    let f = fx(&[], &["acme/web"]).await;
+    let mut d = f.store.list_project_delivery().await.unwrap().remove(0);
+    d.repo = Some("acme/web".into());
+    f.store.set_project_delivery(&d, None, None).await.unwrap();
+    let scope = SettingScope::Project(d.project_id);
+    for (key, value) in [
+        ("delivery.auto_merge", json!("on")),
+        ("delivery.auto_merge_guard", json!("warn")),
+    ] {
+        f.store
+            .put_setting(scope, key, Some(&value), "human", T0)
+            .await
+            .unwrap();
+    }
+    // 20 merges, 5 of them fixed forward: 250 per 1,000, over the default threshold.
+    for n in 1..=20i64 {
+        let (title, file, at) = match n {
+            1..=15 => (format!("feat: {n}"), format!("f{n}.rs"), Duration::days(20)),
+            _ => (
+                format!("fix: {n}"),
+                format!("f{}.rs", n - 15),
+                Duration::days(18),
+            ),
+        };
+        let revert = revert_marks(&title, None, "acme/web");
+        f.store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: "acme/web",
+                number: n,
+                title: &title,
+                merge_sha: Some(&format!("{n:0>8}deadbeef")),
+                merged_at: T0 - at + Duration::hours(n),
+                merged_by: None,
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &[file],
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // The fixture's nudge is due; its repo read fails.
+    f.stub
+        .on("POST", "/graphql", vec![StubResponse::json(502, json!({}))]);
+    let engine = Engine::from_state(&f.state).unwrap();
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (0, 1));
+    let rows = f.store.list_settings(scope).await.unwrap();
+    assert!(
+        rows.iter().any(|r| r.key == STATE_KEY),
+        "the guard ran and warned"
+    );
+    let paused = || async {
+        let user = f.store.list_settings(SettingScope::User).await.unwrap();
+        Effective::resolve(&user, None).auto_merge_paused()
+    };
+    assert!(!paused().await);
+
+    // The owner switches it to pause; the retry is not due, so nothing is drained.
+    f.store
+        .put_setting(
+            scope,
+            "delivery.auto_merge_guard",
+            Some(&json!("pause")),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (0, 0));
+    assert!(paused().await, "the guard ran and paused auto-merge");
+}

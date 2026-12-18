@@ -69,8 +69,6 @@ pub struct Engine {
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
     task_source: crate::delivery::github::task_sources::GithubTaskSource,
-    /// The auto-merge guard failed: run it again on the next tick, whatever that tick did.
-    guard_retry: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -181,7 +179,6 @@ impl Engine {
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
             task_source,
-            guard_retry: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -319,22 +316,18 @@ impl Engine {
                 (self.log)(format!("engine: resume late links: {e}"));
             }
         }
-        // The follow-up guard before the rules, so a pause it sets holds this pass's merges.
-        // Only when merges may have changed (a drained snapshot) or the window moved on. A
-        // guard that could not judge holds the whole pass (fail closed: it may be the one
-        // that pauses auto-merge); every next tick runs it until it can.
-        use std::sync::atomic::Ordering;
-        let retry = self.guard_retry.load(Ordering::Relaxed);
-        let guarded = !(reconcile || finished > 0 || retry)
-            || match Box::pin(self.delivery.auto_merge_guard()).await {
-                Ok(_) => true,
-                Err(e) => {
-                    errored = true;
-                    (self.log)(format!("engine: auto-merge guard: {e}; rule pass held"));
-                    false
-                }
-            };
-        self.guard_retry.store(!guarded, Ordering::Relaxed);
+        // The follow-up guard before every rule pass, so a pause it sets holds this pass's
+        // merges: merges can change without a finished job (a failed observation keeps what
+        // it read before the error) and so can its settings. A guard that could not judge
+        // holds the whole pass (fail closed: it may be the one that pauses auto-merge).
+        let guarded = match Box::pin(self.delivery.auto_merge_guard()).await {
+            Ok(_) => true,
+            Err(e) => {
+                errored = true;
+                (self.log)(format!("engine: auto-merge guard: {e}; rule pass held"));
+                false
+            }
+        };
         if guarded {
             report.decided = self.rules.run().await.prs;
         }
