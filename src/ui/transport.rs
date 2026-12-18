@@ -278,6 +278,27 @@ impl PulseHub {
 /// finished computation is not reused from here: the next miss computes again, so a request
 /// gets either the computation that was already running when it arrived or a new one.
 pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
+    snapshot_with(state, None).await
+}
+
+/// A read of every project's live reservations made by a render, with the `(published,
+/// generation)` stamp taken before it (`stamp`).
+pub type StampedLive = ((u64, u64), Vec<crate::store::LiveReservation>);
+
+/// What a snapshot computed now would be stamped with; take it before a read that
+/// `snapshot_with` may reuse.
+pub fn stamp(state: &AppState) -> (u64, u64) {
+    (
+        state.bus.published(),
+        state.ui.pulse.generation.load(Ordering::SeqCst),
+    )
+}
+
+/// `snapshot`, computed (if it must be) with `live`, a read of every project's live
+/// reservations made by the caller's render, instead of reading them again. The read is
+/// used only while nothing was published since its stamp: a snapshot is stamped as current
+/// and shared, so it must not carry an older read.
+pub async fn snapshot_with(state: &AppState, live: Option<StampedLive>) -> UiResult<Arc<Snapshot>> {
     let hub = &state.ui.pulse;
     if let Some(snap) = hub.fresh(state) {
         return Ok(snap);
@@ -299,7 +320,7 @@ pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
     };
     // A failed (or cancelled) computation leaves the cell empty: the next waiter computes.
     let snap = cell
-        .get_or_try_init(|| async { compute(state).await.map(Arc::new) })
+        .get_or_try_init(|| async { compute(state, live).await.map(Arc::new) })
         .await?
         .clone();
     hub.keep(&snap);
@@ -366,7 +387,7 @@ async fn run(state: AppState) {
         }
         last = Some(Instant::now());
         let computed = async {
-            let snap = Arc::new(compute(&state).await?);
+            let snap = Arc::new(compute(&state, None).await?);
             let mut frames = snap.frames()?;
             // The Needs you page re-fetches only when a card came, went or changed.
             if pushed.as_ref().is_some_and(|p| *p != snap.needs) {
@@ -389,12 +410,14 @@ async fn run(state: AppState) {
 
 /// One computation of the top bar's counts (`pulse`, with the Needs you tab's count out
 /// of band) and the strip's summary (`needs-strip`, rows loaded on open).
-async fn compute(state: &AppState) -> UiResult<Snapshot> {
-    let published = state.bus.published();
-    let generation = state.ui.pulse.generation.load(Ordering::SeqCst);
+async fn compute(state: &AppState, live: Option<StampedLive>) -> UiResult<Snapshot> {
+    let (published, generation) = stamp(state);
+    let live = live
+        .filter(|(at, _)| *at == (published, generation))
+        .map(|(_, live)| live);
     let at = Instant::now();
     let clock_at = state.clock.now();
-    let mut labels = Labels::load(&*state.store).await?;
+    let mut labels = Labels::load(&*state.store).await?.with_live(live);
     let needs = Needs::load(state, &mut labels).await?;
     let pulse = pulse_with(state, &mut labels, needs.len()).await?;
     let unread = state

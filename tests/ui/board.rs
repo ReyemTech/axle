@@ -3188,3 +3188,35 @@ async fn a_followup_shows_on_its_parents_card() {
     );
     assert!(rule.contains("var(--"), "{rule}");
 }
+
+/// The store calls of `method` so far, from the metered store.
+fn store_calls(app: &App, method: &str) -> u64 {
+    let prefix = format!("axl_store_query_seconds_count{{method=\"{method}\"}} ");
+    app.state
+        .metrics
+        .encode()
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix)?.trim().parse::<f64>().ok())
+        .map_or(0, |v| v as u64)
+}
+
+#[tokio::test]
+async fn a_full_board_render_reads_live_reservations_once() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.task(&infra, "a card", None).await;
+
+    let pid = infra.project.as_ref().unwrap().id;
+    for path in ["/ui/board".to_string(), format!("/ui/board?project={pid}")] {
+        let before = store_calls(&app, "live_reservations");
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("a card"), "{path}");
+        assert_eq!(
+            store_calls(&app, "live_reservations") - before,
+            1,
+            "the board and Needs you share one read: {path}"
+        );
+    }
+}

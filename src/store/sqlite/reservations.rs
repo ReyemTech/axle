@@ -1,11 +1,11 @@
 //! Advisory file reservations: a task's declared paths and the live reservations per project.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{Actor, PrState, ProjectId, Task, TaskEvent, TaskEventKind};
+use crate::domain::{Actor, PrState, ProjectId, Task, TaskEvent, TaskEventKind, TaskId};
 use crate::store::{
     LiveReservation, PathsDeclaration, PathsDeclared, PrPathsRecorded, PrPathsWrite,
     ReservationSource, StoreResult, paths_note, paths_payload, pr_paths_note, pr_paths_payload,
@@ -154,19 +154,19 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
         let in_scope = self.db.scope();
-        let mut c = self.db.read().await?;
+        // One snapshot: the reservations and their tasks are read at one point in time, so
+        // an entry never pairs a reservation with a later holder's task.
+        let mut c = self.db.snapshot().await?;
         // A folded project's id reads as its survivor's.
         let project = match project {
             Some(p) => Some(live_project(&mut c, in_scope, p).await?.to_string()),
             None => None,
         };
-        // No `file_reservations` column shares a name with a `tasks` one, so the task's
-        // columns need no qualifier.
+        // The reservation rows without their task's columns: one task's row is read once
+        // below, not once per glob.
         let rows = sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            ", r.source AS r_source, r.glob AS r_glob, r.pr_repo AS r_repo,
-                    r.pr_number AS r_pr, ",
+            "SELECT r.task_id AS r_task, r.source AS r_source, r.glob AS r_glob,
+                    r.pr_repo AS r_repo, r.pr_number AS r_pr, ",
             res_project!(),
             " AS r_project
                FROM file_reservations r JOIN tasks t ON t.scope_id = ?1 AND t.id = r.task_id
@@ -181,11 +181,31 @@ impl SqliteStore {
         .bind(&project)
         .fetch_all(&mut *c)
         .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<&str> = rows
+            .iter()
+            .map(|r| r.try_get::<&str, _>("r_task"))
+            .collect::<Result<_, _>>()?;
+        ids.dedup();
+        let tasks: HashMap<TaskId, Task> = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1 AND id IN (SELECT value FROM json_each(?2))"
+        ))
+        .bind(in_scope)
+        .bind(serde_json::Value::from(ids).to_string())
+        .fetch_all(&mut *c)
+        .await?
+        .iter()
+        .map(|r| task_from(r).map(|t| (t.id, t)))
+        .collect::<StoreResult<_>>()?;
         // One entry per task, source and (for `pr`) PR.
         let mut out: Vec<LiveReservation> = Vec::new();
         let mut last_repo = String::new();
         for r in rows {
-            let task_id = uuid_of(r.try_get::<&str, _>("id")?)?;
+            let task_id = uuid_of(r.try_get::<&str, _>("r_task")?)?;
             let source = parse_text(r.try_get::<&str, _>("r_source")?)?;
             let glob: String = r.try_get("r_glob")?;
             let repo: String = r.try_get("r_repo")?;
@@ -203,9 +223,13 @@ impl SqliteStore {
                     last.paths.push(glob)
                 }
                 _ => {
+                    // A task gone between the two reads has no reservations left.
+                    let Some(task) = tasks.get(&task_id) else {
+                        continue;
+                    };
                     last_repo = repo;
                     out.push(LiveReservation {
-                        task: task_from(&r)?,
+                        task: task.clone(),
                         source,
                         paths: vec![glob],
                         pr,

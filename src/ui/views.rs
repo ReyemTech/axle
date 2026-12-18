@@ -192,6 +192,9 @@ pub(super) struct Labels<'a> {
     only: Option<Vec<TaskId>>,
     /// The `only` tasks, read once.
     only_read: Option<Vec<Task>>,
+    /// Every project's live reservations, read once per render: the board's overlap chips
+    /// and Needs you's PR overlap cards share them.
+    live: Option<Vec<crate::store::LiveReservation>>,
 }
 
 impl<'a> Labels<'a> {
@@ -214,7 +217,30 @@ impl<'a> Labels<'a> {
             children: HashMap::new(),
             only: None,
             only_read: None,
+            live: None,
         })
+    }
+
+    /// Starts this render with `live` (another render's read of the same moment), if any.
+    pub(super) fn with_live(mut self, live: Option<Vec<crate::store::LiveReservation>>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Hands this render's live reservations read (if it made one) to another render.
+    pub(super) fn take_live(&mut self) -> Option<Vec<crate::store::LiveReservation>> {
+        self.live.take()
+    }
+
+    /// Every project's live reservations, read once per render.
+    pub(super) async fn live_reservations(
+        &mut self,
+        now: OffsetDateTime,
+    ) -> StoreResult<&[crate::store::LiveReservation]> {
+        if self.live.is_none() {
+            self.live = Some(self.store.live_reservations(None, now).await?);
+        }
+        Ok(self.live.as_deref().unwrap_or_default())
     }
 
     /// Narrows `tasks_in` to `ids` (each read by id): what checking one Needs you card
@@ -1284,11 +1310,21 @@ impl OverlapCounts {
         now: OffsetDateTime,
     ) -> StoreResult<Self> {
         let live = store.live_reservations(project, now).await?;
+        Self::of_live(store, project, &live).await
+    }
+
+    /// The counts from `live`, the live reservations of `project` (or every project); reads
+    /// only the live hunks.
+    async fn of_live(
+        store: &dyn Store,
+        project: Option<ProjectId>,
+        live: &[crate::store::LiveReservation],
+    ) -> StoreResult<Self> {
         // Every glob compiled once, not once per comparison.
-        let counts = crate::store::PreparedReservations::new(&live).overlap_counts();
+        let counts = crate::store::PreparedReservations::new(live).overlap_counts();
         // A partner by its oldest open PR, else its short id.
         let mut prs: HashMap<TaskId, i64> = HashMap::new();
-        for r in &live {
+        for r in live {
             if let Some(n) = r.pr {
                 let e = prs.entry(r.task.id).or_insert(n);
                 *e = (*e).min(n);
@@ -1317,6 +1353,29 @@ impl OverlapCounts {
         now: OffsetDateTime,
     ) -> StoreResult<Self> {
         let mut me = Self::load(&*state.store, project, now).await?;
+        me.1 = state.autonomy.current_snapshot().await?.nudge_map();
+        Ok(me)
+    }
+
+    /// `with_nudges` from the render's one read of every project's live reservations
+    /// (`Labels::live_reservations`), narrowed to `project`'s.
+    pub(super) async fn with_nudges_from(
+        state: &AppState,
+        labels: &mut Labels<'_>,
+        project: Option<ProjectId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Self> {
+        let all = labels.live_reservations(now).await?;
+        // The store's own filter: the reservation's files' project (`project` is live).
+        let narrowed: Vec<_>;
+        let live = match project {
+            None => all,
+            Some(p) => {
+                narrowed = all.iter().filter(|r| r.project_id == p).cloned().collect();
+                &narrowed
+            }
+        };
+        let mut me = Self::of_live(&*state.store, project, live).await?;
         me.1 = state.autonomy.current_snapshot().await?.nudge_map();
         Ok(me)
     }
@@ -2041,8 +2100,8 @@ async fn columns(
         .await?
         .into_iter()
         .collect();
-    // One snapshot of the live reservations for every card on the board.
-    let overlaps = OverlapCounts::with_nudges(state, project, ctx.now).await?;
+    // One snapshot of the live reservations for every card on the board (and Needs you).
+    let overlaps = OverlapCounts::with_nudges_from(state, labels, project, ctx.now).await?;
     let mut out = Vec::with_capacity(COLUMNS.len());
     let stages = StageBoard::load(state, scope, stage_columns).await?;
     for (status, label) in COLUMNS {
@@ -2808,6 +2867,8 @@ pub async fn board(
     };
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
+    // Before the columns read the live reservations that Needs you may reuse.
+    let stamp = super::transport::stamp(&state);
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
     let density_href = |set: &str| {
         let base = with_query("/ui/board/density", scope, &expand.statuses);
@@ -2820,7 +2881,9 @@ pub async fn board(
     let (shell, strip) = if session.partial {
         (Shell::content_only(&session, Nav::Board), None)
     } else {
-        let snap = super::transport::snapshot(&state).await?;
+        // Needs you reuses the columns' live reservations read.
+        let snap =
+            super::transport::snapshot_with(&state, labels.take_live().map(|l| (stamp, l))).await?;
         (
             Shell::with_pulse(&session, Nav::Board, snap.pulse.clone()),
             Some(snap.strip.clone()),
