@@ -1291,8 +1291,8 @@ leave a note in the task's thread. `delivery.auto_merge_paused` pauses every pro
 While it is on (and `delivery.auto_merge` is `on`), a PR that auto-merge itself put in the
 merge queue, and that is still there at the head it queued, is taken back out on the next
 pass, once per request, with a quiet note in the task's thread (`dequeue_paused`). A PR
-someone else queued stays queued, and so does one queued again at that head more than 15
-minutes after auto-merge's request (after a removal, say), or whose queue time GitHub did
+someone else queued stays queued, and so does one queued again at that head more than two
+minutes from auto-merge's request (after a removal, say), or whose queue time GitHub did
 not give. The dequeue counts as Axle's own, so once the pause is
 lifted auto-merge may queue the PR again at the same head.
 

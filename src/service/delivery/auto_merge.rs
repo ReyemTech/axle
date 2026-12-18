@@ -1423,15 +1423,25 @@ impl DeliveryService {
                  pass decides again"
             )));
         }
-        // Recorded before the dequeue: should the dequeue land and anything after it fail,
-        // the removal still reads as Axle's own once the observer sees it.
-        self.record_own_dequeue(key, decided_head).await?;
+        // The pause may have been lifted since the decision: then the entry stays.
+        let user = self
+            .store
+            .list_settings(crate::settings::SettingScope::User)
+            .await?;
+        if !crate::settings::Effective::resolve(&user, None).auto_merge_paused() {
+            return Ok(Effect::Moved(
+                "auto-merge is no longer paused everywhere; the next pass decides again".into(),
+            ));
+        }
         if let Err(e) = client
             .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
             .await
         {
             return Ok(failed(e.to_string()));
         }
+        // Recorded only once the dequeue landed: a failed one must not make a later removal
+        // by GitHub read as Axle's own.
+        self.record_own_dequeue(key, decided_head).await?;
         let body = format!(
             "Auto-merge is paused everywhere (delivery.auto_merge_paused), so Axle took PR \
              #{number} ({}), which it had queued, out of the merge queue at `{}`. Axle queues \

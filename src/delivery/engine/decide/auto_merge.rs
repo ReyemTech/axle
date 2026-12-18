@@ -39,7 +39,7 @@
 //!
 //! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
 //! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head,
-//! and a queue entry made within [`OWN_ENQUEUE_WINDOW`] of that request) that still sits in
+//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] of that request) that still sits in
 //! the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
 //! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
 //! so once the pause is lifted the gates may queue it again at the same head.
@@ -99,10 +99,6 @@ pub const DEQUEUED_AT: &str = "dequeued_at";
 /// How far apart Axle's dequeue time and GitHub's removal time may be (clock skew, latency)
 /// for the removal to be that dequeue.
 pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
-
-/// How long after a merge request its queue entry may be made and still be read as Axle's
-/// own (the owner-wide pause takes only those back out).
-pub const OWN_ENQUEUE_WINDOW: time::Duration = time::Duration::minutes(15);
 
 fn rfc3339(v: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
     v.and_then(|v| v.as_str()).and_then(|t| {
@@ -439,7 +435,7 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
         .rev()
         .find(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(&head))?;
     let requested = rfc3339(request.detail.get(REQUESTED_AT))?;
-    if enqueued < requested - DEQUEUE_MATCH_SLACK || enqueued > requested + OWN_ENQUEUE_WINDOW {
+    if (enqueued - requested).abs() > DEQUEUE_MATCH_SLACK {
         return None;
     }
     let n = s.change.number;
