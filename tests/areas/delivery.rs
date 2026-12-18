@@ -41,6 +41,8 @@ mod github_admin;
 mod github_app;
 #[path = "../github_client.rs"]
 mod github_client;
+#[path = "../github_rebuild.rs"]
+mod github_rebuild;
 #[path = "../github_resolver.rs"]
 mod github_resolver;
 #[path = "../github_stacks.rs"]

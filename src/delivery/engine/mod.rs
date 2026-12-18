@@ -3,6 +3,7 @@
 //! modules.
 
 pub mod ancestry;
+pub mod auto_restack;
 pub mod backfill;
 pub mod budget;
 pub mod compare;

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use super::auto_restack::{self, RestackAsk, RestackPlan, Restacker};
 use super::forge::{Forge, ObserveError, RecentChange};
 use super::handle::EngineHandle;
 use super::model::{
@@ -25,7 +26,9 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
-use crate::store::{BranchSide, InFlight};
+use crate::store::{
+    ActionMode, ActionOutcome, BranchSide, DecisionKind, EngineActionWrite, InFlight,
+};
 use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
 
 /// The health scope of the read credential (project scopes are project ids).
@@ -33,6 +36,15 @@ pub const TOKEN_SCOPE: &str = "token";
 
 /// Fields a restack or retarget reads: while one is stale, both wait for a full read.
 const MOVE_FIELDS: FieldSet = FieldSet::of(&[SnapField::Head, SnapField::Base, SnapField::Commits]);
+
+/// How an auto-restack decision is logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    Skip,
+    Would,
+    Done,
+    Failed,
+}
 
 /// The longest check name kept in a failing list.
 const CHECK_NAME_MAX: usize = 100;
@@ -48,6 +60,8 @@ pub struct Projector {
     forge: Option<Arc<dyn Forge>>,
     /// Opens and closes PR follow-up subtasks (`service::delivery::followup`); none without.
     tasks: Option<Arc<crate::service::tasks::TaskService>>,
+    /// Plans and performs `delivery.auto_restack`; none without (the note only).
+    restacker: Option<Arc<dyn Restacker>>,
 }
 
 /// `owner/name` the way Axle's PR rows hold it (lowercased by `RepoRef`).
@@ -232,7 +246,14 @@ impl Projector {
             events: None,
             forge: None,
             tasks: None,
+            restacker: None,
         }
+    }
+
+    /// Restacks a child PR itself where `delivery.auto_restack` allows it.
+    pub fn with_restacker(mut self, restacker: Arc<dyn Restacker>) -> Self {
+        self.restacker = Some(restacker);
+        self
     }
 
     /// Opens and closes PR follow-up subtasks with `tasks`.
@@ -507,6 +528,22 @@ impl Projector {
                     Ok(Some(false) | None) => {}
                 }
             }
+            // Not with ownerless branches below it: those are the note's to carry.
+            if branches.len() == 1
+                && self
+                    .auto_restack(
+                        snap,
+                        child,
+                        (child_number, child_ref),
+                        child_head,
+                        (number, parent_ref),
+                        (old_head, new_head),
+                    )
+                    .await?
+            {
+                store.claim_restack(&child.pr.url, new_head).await?;
+                continue;
+            }
             let branches: Vec<(&str, &str)> = branches
                 .iter()
                 .map(|(b, sha)| (b.as_str(), sha.as_str()))
@@ -574,6 +611,142 @@ impl Projector {
             store.claim_restack(&child.pr.url, new_head).await?;
         }
         Ok(complete)
+    }
+
+    /// `delivery.auto_restack` for one child PR of a force-pushed parent: `true` when Axle
+    /// restacked and pushed it (its owner is told), `false` when the restack note is still
+    /// the way (off, shadow, the child moved since Axle saw it, not certain to apply cleanly,
+    /// or any error: fail closed). Each decision but `off` goes to the engine log.
+    async fn auto_restack(
+        &self,
+        snap: &PrSnapshot,
+        child: &InFlight,
+        (child_number, child_ref): (i64, &str),
+        child_head: Option<&str>,
+        (parent_number, parent_ref): (i64, &str),
+        (old_head, new_head): (&str, &str),
+    ) -> Result<bool, DeliveryError> {
+        let Some(restacker) = &self.restacker else {
+            return Ok(false);
+        };
+        let store = self.delivery.store();
+        let mode = crate::service::settings::effective(&**store, Some(child.task.project_id))
+            .await?
+            .auto_restack();
+        if mode == "off" {
+            return Ok(false);
+        }
+        let live = mode == "on";
+        let Some(repo) = RepoRef::parse(&snap.repo.path) else {
+            return Ok(false);
+        };
+        let seen = child.pr.head_sha.as_deref().unwrap_or_default();
+        let ask = RestackAsk {
+            repo: &repo,
+            branch: child_ref,
+            old_parent: old_head,
+            new_parent: new_head,
+            child_head: seen,
+        };
+        let what = format!("restack #{child_number} onto #{parent_number}'s new head");
+        let (outcome, reason, class) =
+            if seen.is_empty() || !child_head.is_some_and(|h| h.eq_ignore_ascii_case(seen)) {
+                // Never clobber a push Axle has not seen.
+                (
+                    Logged::Skip,
+                    format!("not {what}: its head moved since Axle last saw it"),
+                    None,
+                )
+            } else {
+                match tokio::time::timeout(auto_restack::DEADLINE, restacker.plan(&ask)).await {
+                    Err(_) => (
+                        Logged::Failed,
+                        format!("not {what}: the check timed out"),
+                        Some("deadline".to_string()),
+                    ),
+                    Ok(Err(class)) => (
+                        Logged::Failed,
+                        format!("not {what}: the check failed"),
+                        Some(class),
+                    ),
+                    Ok(Ok(RestackPlan::Fallback(why))) => {
+                        (Logged::Skip, format!("not {what}: {why}"), None)
+                    }
+                    Ok(Ok(RestackPlan::Clean { .. })) if !live => (
+                        Logged::Would,
+                        format!("would {what}: it applies cleanly"),
+                        None,
+                    ),
+                    Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
+                        match restacker.apply(&ask, &commits, &overlay).await {
+                            Ok(pushed) => {
+                                self.delivery
+                                    .note_auto_restacked(
+                                        &child.task,
+                                        child_number,
+                                        child_ref,
+                                        parent_number,
+                                        parent_ref,
+                                        (old_head, new_head),
+                                        &pushed,
+                                    )
+                                    .await?;
+                                (Logged::Done, format!("{what}: pushed {pushed}"), None)
+                            }
+                            Err(class) => (
+                                Logged::Failed,
+                                format!("not {what}: the push failed"),
+                                Some(class),
+                            ),
+                        }
+                    }
+                }
+            };
+        let done = outcome == Logged::Done;
+        let (decision, out) = match outcome {
+            Logged::Skip => (DecisionKind::Skip, ActionOutcome::Skipped),
+            Logged::Would => (DecisionKind::Action, ActionOutcome::Pending),
+            Logged::Done => (DecisionKind::Action, ActionOutcome::Done),
+            Logged::Failed => (DecisionKind::Action, ActionOutcome::Failed),
+        };
+        let key = snap.repo.key(child_number);
+        let idem = format!("{}:{}:{new_head}", auto_restack::RULE, child.pr.url);
+        let detail = serde_json::json!({
+            "parent_number": parent_number,
+            "old_parent_tip": old_head,
+            "new_parent_tip": new_head,
+        });
+        // A log failure must not undo a push that happened; it is only logged.
+        if let Err(e) = store
+            .record_engine_action(&EngineActionWrite {
+                key: &key,
+                head_sha: seen,
+                rule: auto_restack::RULE,
+                task_id: Some(child.task.id.as_uuid()),
+                decision,
+                action_kind: Some("restack"),
+                idempotency_key: Some(&idem),
+                reason: &reason,
+                mode: if live {
+                    ActionMode::Live
+                } else {
+                    ActionMode::Shadow
+                },
+                outcome: out,
+                error_class: class.as_deref(),
+                credential: None,
+                detail: &detail,
+                source: None,
+                now: self.delivery.clock().now(),
+            })
+            .await
+        {
+            eprintln!(
+                "axl: auto-restack log of {}#{child_number}: {e}",
+                snap.repo.path
+            );
+        }
+        Ok(done)
     }
 
     /// The branch may have received ordinary commits after the last parent rewrite, without

@@ -285,7 +285,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 53] = [
+pub static KEYS: [KeySpec; 54] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -479,6 +479,20 @@ pub static KEYS: [KeySpec; 53] = [
         per_project: true,
         enforced: true,
         default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.auto_restack",
+        label: "Restack stacked PRs automatically",
+        help: "When a stacked parent PR is force-pushed, rebase each child PR onto the \
+               parent's new head with the write credential, but only when the child's own \
+               commits touch no path the parent's rewrite changed, and push it only if the \
+               child's branch is still at the head Axle last saw. Otherwise the child's owner \
+               gets the restack note as before. off, shadow (the default: record on the Engine \
+               page what it would do, pushing nothing) or on.",
+        kind: Kind::Choice(AUTO_MERGE_MODES),
+        per_project: true,
+        enforced: true,
+        default: || json!("shadow"),
     },
     KeySpec {
         key: "delivery.register_stacks",
@@ -1761,6 +1775,16 @@ impl Effective {
         self.value("delivery.retarget_stacked")
             .as_bool()
             .unwrap_or(true)
+    }
+
+    /// `delivery.auto_restack`: `off`, `shadow` or `on`.
+    pub fn auto_restack(&self) -> &'static str {
+        let v = self.value("delivery.auto_restack");
+        AUTO_MERGE_MODES
+            .iter()
+            .copied()
+            .find(|m| v.as_str() == Some(*m))
+            .unwrap_or("shadow")
     }
 
     /// `delivery.register_stacks`.

@@ -1547,6 +1547,37 @@ told once it moves; that push is not news to the PR that carried it, so it gets 
 note for it). An ownerless child with nothing stacked on it keeps
 its note in its own thread, for whoever claims the task.
 
+#### Auto-restack
+
+With [`delivery.auto_restack`](web-ui.md#settings) set to `on`, Axle restacks a child
+itself when its parent is force-pushed, instead of only sending the note, but only when the
+result is certain:
+
+1. The child's branch must still be at the head Axle last saw. A push Axle has not seen yet
+   is never overwritten.
+2. The child's own commits (those since the parent's old head; at most 20, none a merge
+   commit) must touch no path the parent's rewrite changed between its old and new head (a
+   directory and a file inside it count as the same path). Then the commits apply without
+   any merge, so there is no conflict to resolve.
+3. Axle rebuilds each commit with GitHub's Git Data API (one tree and one commit per commit,
+   keeping its message and author; the committer is the write credential and signatures are
+   not kept) and moves the branch with GraphQL `updateRefs`, leased on the exact old head
+   (`beforeOid`): if the branch moved in the meantime, GitHub refuses and nothing changes.
+4. The child's task gets **Restacked #N onto #P's new head**, asking its owner to update
+   their clone (`git pull --rebase`) before they push again. The push is a rewrite of the
+   child, so PRs stacked on it are handled the same way in turn.
+
+Anything else (an overlapping path, a merge commit, more than 20 commits, a tree too large
+to read whole, a refused lease, any error, or a check that takes over a minute) falls back
+to the restack note above. Axle never resolves a conflict. A child that carries ownerless
+branches below it always gets the note.
+
+Axle restacks without a clone, because the container image has no `git`: it needs only the
+write credential (the GitHub App with Contents: write, or a merge token), and uses no disk.
+In `shadow` (the default) Axle makes the same reads and records on the Engine page, rule
+`auto_restack`, what it would do (`would restack #N…` or why not), pushing nothing; `off`
+skips the check. Decisions in `on` are recorded there too.
+
 After a parent merges, GitHub may already have changed an open child's base. If it has not,
 Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` when
 [`delivery.retarget_stacked`](web-ui.md#settings) is on. Otherwise the child thread gives the

@@ -1507,6 +1507,239 @@ store_matrix!(
     }
 );
 
+// ---------------------------------------------------------------- auto-restack
+
+use axle::delivery::engine::auto_restack::{
+    ChildCommit, Overlay, RestackAsk, RestackPlan, Restacker,
+};
+
+/// A restacker whose plan is scripted; it records what was applied.
+#[derive(Default)]
+struct FakeRestacker {
+    plan: std::sync::Mutex<Option<RestackPlan>>,
+    plans: std::sync::Mutex<usize>,
+    /// `(branch, lease head, new parent)` of each apply.
+    applied: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl Restacker for FakeRestacker {
+    async fn plan(&self, _ask: &RestackAsk<'_>) -> Result<RestackPlan, String> {
+        *self.plans.lock().unwrap() += 1;
+        self.plan
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "server".into())
+    }
+    async fn apply(
+        &self,
+        ask: &RestackAsk<'_>,
+        _commits: &[ChildCommit],
+        _overlay: &[Overlay],
+    ) -> Result<String, String> {
+        self.applied.lock().unwrap().push((
+            ask.branch.into(),
+            ask.child_head.into(),
+            ask.new_parent.into(),
+        ));
+        Ok("kkkk9999".into())
+    }
+}
+
+fn clean_plan() -> RestackPlan {
+    RestackPlan::Clean {
+        commits: vec![ChildCommit {
+            sha: "kkkk1111".into(),
+            tree: "tree".into(),
+            message: "m".into(),
+            author: serde_json::json!({}),
+            parents: 1,
+            paths: vec!["src/child.rs".into()],
+        }],
+        overlay: vec![],
+    }
+}
+
+impl Fx {
+    fn restack_observer(&self, forge: Arc<ScriptedForge>, r: Arc<FakeRestacker>) -> Observer {
+        Observer::new(
+            self.store.clone(),
+            self.clock.clone(),
+            forge.clone(),
+            Arc::new(|_| {}),
+        )
+        .with_projector(Arc::new(
+            self.projector().with_forge(forge).with_restacker(r),
+        ))
+    }
+
+    async fn auto_restack(&self, mode: &str) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            axle::settings::SettingScope::Project(self.project.id),
+            "delivery.auto_restack",
+            &serde_json::json!(mode),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn restack_log(&self) -> Vec<axle::store::EngineAction> {
+        self.store
+            .list_engine_actions(&axle::store::EngineActionFilter {
+                rule: Some("auto_restack".into()),
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+}
+
+store_matrix!(
+    auto_restack_on_pushes_a_clean_child_and_says_so,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(clean_plan());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        assert_eq!(
+            *r.applied.lock().unwrap(),
+            [(
+                "feat/child".to_string(),
+                "kkkk1111".to_string(),
+                "pppp2222".to_string()
+            )]
+        );
+        let done = f
+            .notes_titled(child, "Restacked #12 onto #9's new head")
+            .await;
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].contains("`feat/child` is now `kkkk999`"),
+            "{}",
+            done[0]
+        );
+        assert!(f.notes_titled(child, "Restack PR #12").await.is_empty());
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));
+        let log = f.restack_log().await;
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].mode, axle::store::ActionMode::Live);
+        assert_eq!(log[0].outcome, axle::store::ActionOutcome::Done);
+    }
+);
+
+store_matrix!(
+    auto_restack_falls_back_to_the_note_on_a_conflict,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(RestackPlan::Fallback(
+            "the PR and the parent's rewrite both change `src/a.rs`".into(),
+        ));
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert!(r.applied.lock().unwrap().is_empty());
+        assert_eq!(f.notes_titled(child, "Restack PR #12").await.len(), 1);
+        assert!(f.notes_titled(child, "Restacked").await.is_empty());
+        let log = f.restack_log().await;
+        assert_eq!(log[0].outcome, axle::store::ActionOutcome::Skipped);
+        assert!(log[0].reason.contains("src/a.rs"), "{}", log[0].reason);
+    }
+);
+
+store_matrix!(
+    auto_restack_failure_falls_back_to_the_note,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        // No scripted plan: the check fails.
+        let r = Arc::new(FakeRestacker::default());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert!(r.applied.lock().unwrap().is_empty());
+        assert_eq!(f.notes_titled(child, "Restack PR #12").await.len(), 1);
+        let log = f.restack_log().await;
+        assert_eq!(log[0].outcome, axle::store::ActionOutcome::Failed);
+        assert_eq!(log[0].error_class.as_deref(), Some("server"));
+    }
+);
+
+store_matrix!(
+    auto_restack_never_pushes_over_an_unseen_child_head,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(clean_plan());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        // The child moved in the same read: its row still holds the head Axle last saw.
+        parent.change.head_sha = "pppp2222".into();
+        kid.change.head_sha = "kkkk2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert!(r.applied.lock().unwrap().is_empty());
+        assert_eq!(*r.plans.lock().unwrap(), 0);
+        assert_eq!(f.notes_titled(child, "Restack PR #12").await.len(), 1);
+        let log = f.restack_log().await;
+        assert!(log[0].reason.contains("moved since"), "{}", log[0].reason);
+    }
+);
+
+store_matrix!(
+    auto_restack_shadow_records_and_pushes_nothing,
+    |store| async move {
+        // No setting: shadow is the default.
+        let f = fx(store).await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(clean_plan());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert!(r.applied.lock().unwrap().is_empty());
+        assert_eq!(f.notes_titled(child, "Restack PR #12").await.len(), 1);
+        let log = f.restack_log().await;
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].mode, axle::store::ActionMode::Shadow);
+        assert_eq!(log[0].outcome, axle::store::ActionOutcome::Pending);
+        assert!(
+            log[0].reason.starts_with("would restack #12"),
+            "{}",
+            log[0].reason
+        );
+        assert_eq!(*r.plans.lock().unwrap(), 1);
+    }
+);
+
 store_matrix!(fast_forward_parent_is_quiet, |store| async move {
     let f = fx(store).await;
     let (child, forge, mut parent, kid) = f.stack().await;

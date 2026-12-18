@@ -361,6 +361,65 @@ impl DeliveryService {
         .await
     }
 
+    /// The note after Axle restacked child PR `child_number` (`child_ref`) onto parent PR
+    /// `parent_number`'s new head itself (`delivery.auto_restack`), with its restack marker;
+    /// once per new parent tip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn note_auto_restacked(
+        &self,
+        task: &Task,
+        child_number: i64,
+        child_ref: &str,
+        parent_number: i64,
+        parent_ref: &str,
+        (old_parent_tip, new_parent_tip): (&str, &str),
+        new_child_head: &str,
+    ) -> Result<(), DeliveryError> {
+        use crate::delivery::engine::restack::shell_word;
+        self.record_restack_marker(
+            task,
+            child_number,
+            &[],
+            parent_number,
+            parent_ref,
+            old_parent_tip,
+            new_parent_tip,
+        )
+        .await?;
+        let short = |s: &str| cap_chars(s, 7);
+        let subject = format!(
+            "Restacked #{child_number} onto #{parent_number}'s new head {}",
+            short(new_parent_tip)
+        );
+        let exists = self
+            .store
+            .task_thread(task.id)
+            .await?
+            .iter()
+            .any(|message| message.subject.as_deref() == Some(subject.as_str()));
+        if exists {
+            return Ok(());
+        }
+        let branch = defuse(&shell_word(child_ref));
+        let note = self.system_note(
+            task,
+            subject,
+            format!(
+                "Axle restacked #{child_number} onto #{parent_number}'s new head `{}`: parent PR \
+                 #{parent_number} was force-pushed, your commits touched none of the paths it \
+                 changed, and `{branch}` is now `{}`. Update your clone before you push again \
+                 (`git switch {branch} && git pull --rebase`).",
+                short(new_parent_tip),
+                short(new_child_head),
+            ),
+            true,
+        );
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier().changed(task, TaskEventKind::Restack).await;
+        Ok(())
+    }
+
     /// [`Self::record_restack_marker`], plus `first_head`: the head of the first branch the
     /// note restacks, so a later rewrite of the same parent can tell it has not moved since.
     #[allow(clippy::too_many_arguments)]

@@ -26,6 +26,9 @@ use crate::delivery::links::RepoRef;
 pub use crate::domain::MergeMethod;
 use crate::store::Store;
 
+#[path = "rebuild.rs"]
+mod rebuild;
+
 /// How long one request may take.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
