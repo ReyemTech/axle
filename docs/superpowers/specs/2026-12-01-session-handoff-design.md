@@ -236,7 +236,13 @@ Hand off button)." The answer tells the agent what happens next, and so what to 
 A session is at a safe point when, all at once (`HandoffService::safe_point`):
 
 1. its turn state is `idle` for at least `IDLE_SETTLE` (5 s), or the call is the Stop hook of
-   a turn that is ending (the hook path);
+   a turn that is ending (the hook path).
+   *Amendment (axl-9c8e6a9d):* for the **reset**, an `idle` session needs no settle: the save
+   stamps the turn busy, so idle after it means the saving turn ended, and the reset starts at
+   that idle report. The bridge's `ready` check then refuses (409) and cancels the handoff as
+   outdated, asking again, when the turn state flipped after `reset_at` or a wake was sent
+   since the save (`rules::turned_since_reset`), so a prompt queued behind the saving turn is
+   not lost to the clear. The tmux driver keeps its own 5 s turn-file settle;
 2. it has no open delegation (`active` or `quiet`; `lost` and finished ones do not count).
    *Amendment (axl-b5059457):* skipped on Claude Code (`SafeInput::subagents_survive_clear`),
    whose subagents keep running through `/clear` and report to the fresh session;
