@@ -251,6 +251,29 @@ async fn ack_these_clears_the_auto_acked_count() {
 }
 
 #[tokio::test]
+async fn auto_acked_count_skips_subtasks_like_the_done_column() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let old = app.task(&infra, "old top", None).await;
+    app.complete(&infra, old.id).await;
+    let open = app.task(&infra, "open parent", None).await;
+    let child = app.task(&infra, "old child", Some(open.id)).await;
+    app.complete(&infra, child.id).await;
+    app.clock.advance(time::Duration::days(8));
+    let cookie = app.login().await;
+
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, ".auto-acked"),
+        ["1 auto-acked, unseen →"]
+    );
+    let page = app
+        .get("/ui/activity?view=finished&unseen=auto", Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&page, ".history-row .title"), ["old top"]);
+}
+
+#[tokio::test]
 async fn board_finished_links_keep_an_explicit_all_projects() {
     let app = app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;

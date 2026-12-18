@@ -278,6 +278,8 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
                               ELSE status END,
                 done_at = CASE WHEN $5::boolean AND status = 'delivering' THEN $1
                                ELSE done_at END,
+                acked_at = CASE WHEN $5::boolean AND status = 'delivering' AND {top_acked}
+                                THEN $1 ELSE acked_at END,
                 version = version + 1, updated_at = $1
           WHERE id = $2 AND status <> 'cancelled'
             AND (status <> 'done' OR EXISTS (
@@ -286,7 +288,8 @@ static ADVANCE_SQL: LazyLock<String> = LazyLock::new(|| {
                     AND p.state <> 'closed' AND p.linked_at > tasks.done_at))
             AND (status = 'done' OR {STAGE_RANK_SQL} < $4::int4)
           RETURNING {}",
-        task_cols!()
+        task_cols!(),
+        top_acked = top_acked!("$2")
     )
 });
 
@@ -488,7 +491,10 @@ async fn apply_project_delivery(
         }
         let done = sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = $1, version = version + 1, updated_at = $1
+                SET status = 'done', done_at = $1, version = version + 1, updated_at = $1,
+                    acked_at = CASE WHEN ",
+            top_acked!("$2"),
+            " THEN $1 ELSE acked_at END
               WHERE id = $2 AND status = 'delivering'
               RETURNING ",
             task_cols!()
@@ -972,7 +978,10 @@ impl PostgresStore {
         // The guarded update locks the task row before the parent rule locks its parent.
         let done = sqlx::query(concat!(
             "UPDATE tasks
-                SET status = 'done', done_at = $1, version = version + 1, updated_at = $1
+                SET status = 'done', done_at = $1, version = version + 1, updated_at = $1,
+                    acked_at = CASE WHEN ",
+            top_acked!("$2"),
+            " THEN $1 ELSE acked_at END
               WHERE id = $2 AND status = 'delivering'
               RETURNING ",
             task_cols!()
