@@ -579,6 +579,7 @@ mod tests {
 
     #[test]
     fn overlaps_with_a_branch_advise_stacking_on_the_newest_pr() {
+        // No `severity` (a server before region overlap): every overlap gets the advice.
         let mut old = overlap("old");
         old.short_id = "axl-0000aaaa".into();
         old.branch = Some("feat/axl-0000aaaa-old".into());
