@@ -833,20 +833,23 @@ impl DeliveryService {
                             req.up_to
                         )));
                     }
-                    Err(MergeRefused::Gh(e)) if !matches!(e, GhError::NotFound) => {
-                        return Ok(Err(format!(
-                            "PR #{} is queued, and auto-merge's request {uuid} could not be \
-                             read ({e}); tried again",
-                            req.up_to
-                        )));
-                    }
                     // Failed, or no longer known: the entry is not shown to be auto-merge's,
                     // so the request is closed without claiming it.
-                    _ => {
+                    Ok(AsyncMergeResult::Failed { .. })
+                    | Err(MergeRefused::Gh(GhError::NotFound)) => {
                         self.mark_request(req, true).await;
                         return Ok(Ok(format!(
                             "PR #{} is queued, but not by auto-merge's request {uuid}; nothing \
                              recorded",
+                            req.up_to
+                        )));
+                    }
+                    // Not read (a forge error, no merge credential): tried again, the request
+                    // kept open.
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "PR #{} is queued, and auto-merge's request {uuid} could not be \
+                             read ({e}); tried again",
                             req.up_to
                         )));
                     }

@@ -39,7 +39,7 @@
 //!
 //! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
 //! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head,
-//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] of that request) that still sits in
+//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] after that request) that still sits in
 //! the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
 //! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
 //! so once the pause is lifted the gates may queue it again at the same head.
@@ -102,6 +102,9 @@ pub const DEQUEUED_AT: &str = "dequeued_at";
 /// How far apart Axle's dequeue time and GitHub's removal time may be (clock skew, latency)
 /// for the removal to be that dequeue.
 pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
+/// How far GitHub's queue time may read before Axle's request time (clock skew) for the
+/// entry to still be that request's.
+pub const ENQUEUE_SKEW: time::Duration = time::Duration::seconds(10);
 
 fn rfc3339(v: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
     v.and_then(|v| v.as_str()).and_then(|t| {
@@ -432,7 +435,8 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
 }
 
 /// Whether a queue entry made at `enqueued` is the one a request (its mark's `detail`) put there:
-/// it was made within [`DEQUEUE_MATCH_SLACK`] of the request. An entry whose time is unknown,
+/// it was made within [`DEQUEUE_MATCH_SLACK`] after the request (no more than
+/// [`ENQUEUE_SKEW`] before it). An entry whose time is unknown,
 /// or a request without its time (older marks), is not matched: a human's enqueue is never
 /// read as Axle's.
 pub fn entry_of_request(
@@ -442,8 +446,12 @@ pub fn entry_of_request(
     let Some(enqueued) = enqueued else {
         return false;
     };
-    rfc3339(detail.get(REQUESTED_AT))
-        .is_some_and(|requested| (enqueued - requested).abs() <= DEQUEUE_MATCH_SLACK)
+    // The mark is written before the request is sent, so its entry comes after it (give or
+    // take the clock skew between Axle and GitHub); one made before it is someone else's.
+    rfc3339(detail.get(REQUESTED_AT)).is_some_and(|requested| {
+        let after = enqueued - requested;
+        after >= -ENQUEUE_SKEW && after <= DEQUEUE_MATCH_SLACK
+    })
 }
 
 /// The dequeue under the owner-wide pause (see the module comment): `None` when it does
@@ -2164,6 +2172,8 @@ mod tests {
         // time (older marks), or the entry's time is unknown: not audited as Axle's.
         assert!(!audits(&s, &open(Some("2026-12-09T09:00:00Z"))));
         assert!(!audits(&s, &open(None)));
+        // Queued a minute before the request: someone else's entry.
+        assert!(!audits(&s, &open(Some("2026-12-09T11:01:00Z"))));
         let mut unknown = s.clone();
         unknown
             .merge_queue

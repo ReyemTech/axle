@@ -1259,7 +1259,7 @@ with GitHub's message on the Engine page ("GitHub could not merge PR #437: …")
 still pending (some hours, with the backoff) auto-merge stops waiting on it; should GitHub
 still finish it, the observer records the audit. The observer records a merge at the
 requested head as the request's, but a queue entry only when GitHub made it within two
-minutes of the request (as the pause's dequeue reads it, below), or, while GitHub still held
+minutes after the request (as the pause's dequeue reads it, below), or, while GitHub still held
 the request (its UUID kept), once that request's result says it queued the PR. A held
 request whose result failed or expired is closed without claiming the entry. A late entry
 recorded that way is still not one the pause takes out (below): nothing ties that entry to
@@ -1299,8 +1299,8 @@ leave a note in the task's thread. `delivery.auto_merge_paused` pauses every pro
 While it is on (and `delivery.auto_merge` is `on`), a PR that auto-merge's own request put
 in the merge queue, and that is still there at the head it queued, is taken back out on the next
 pass, once per request, with a quiet note in the task's thread (`dequeue_paused`). A PR
-someone else queued stays queued, and so does one queued again at that head more than two
-minutes from auto-merge's request (after a removal, say), or whose queue time GitHub did
+someone else queued stays queued, and so does one queued before auto-merge's request or
+more than two minutes after it (after a removal, say), or whose queue time GitHub did
 not give. The dequeue counts as Axle's own, so once the pause is
 lifted auto-merge may queue the PR again at the same head. A PR auto-merge queued before
 this check shipped (its request recorded without the `queued` flag) is not taken out: Axle
