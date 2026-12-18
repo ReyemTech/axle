@@ -1996,6 +1996,47 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    ready_accepts_an_idle_report_landing_during_a_tick,
+    |store: Arc<dyn Store>| async move {
+        // The ticker took its `now`, then the saving turn's idle report landed (stamped
+        // later) before the tick reached the handoff: that idle is not a turn since the reset.
+        let paused = crate::common::pausing_store::PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        let hold = paused.pause_at("due_handoffs");
+        let report = async {
+            let mut hold = hold;
+            hold.reached().await;
+            env.advance(Duration::seconds(1));
+            env.state
+                .wake
+                .on_turn_report(
+                    a.session.id,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::ClaudeSocket),
+                    None,
+                )
+                .await
+                .unwrap();
+            hold.resume();
+        };
+        let (ticked, ()) = tokio::join!(env.state.handoff.tick(), report);
+        ticked.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        assert!(
+            env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+    }
+);
+
 // ---------------------------------------------------------------- PR 4: triggers
 
 store_matrix!(context_over_threshold_requests_at_stop, |store: Arc<

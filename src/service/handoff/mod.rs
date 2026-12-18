@@ -1103,7 +1103,10 @@ impl HandoffService {
                 )
                 .is_ok() =>
             {
-                self.start_reset(&h, now).await?;
+                // Not before the idle just read: a ticker's `now` can predate it, and
+                // `still_wanted` would take that idle for a turn since the reset.
+                let at = s.turn_state_at.map_or(now, |at| at.max(now));
+                self.start_reset(&h, at).await?;
             }
             _ => {}
         }
