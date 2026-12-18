@@ -1532,18 +1532,22 @@ impl Restacker for FakeRestacker {
             .clone()
             .ok_or_else(|| "server".into())
     }
-    async fn apply(
+    async fn build(
         &self,
-        ask: &RestackAsk<'_>,
+        _ask: &RestackAsk<'_>,
         _commits: &[ChildCommit],
         _overlay: &[Overlay],
     ) -> Result<String, String> {
+        Ok("kkkk9999".into())
+    }
+    async fn push(&self, ask: &RestackAsk<'_>, head: &str) -> Result<(), String> {
+        assert_eq!(head, "kkkk9999");
         self.applied.lock().unwrap().push((
             ask.branch.into(),
             ask.child_head.into(),
             ask.new_parent.into(),
         ));
-        Ok("kkkk9999".into())
+        Ok(())
     }
 }
 
@@ -1633,10 +1637,13 @@ store_matrix!(
         assert!(f.notes_titled(child, "Restack PR #12").await.is_empty());
         let row = &f.store.task_prs(&[child]).await.unwrap()[0];
         assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));
+        // The intent before the push, then the push.
         let log = f.restack_log().await;
-        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log.len(), 2, "{log:?}");
         assert_eq!(log[0].mode, axle::store::ActionMode::Live);
         assert_eq!(log[0].outcome, axle::store::ActionOutcome::Done);
+        assert_eq!(log[1].outcome, axle::store::ActionOutcome::Pending);
+        assert_eq!(log[1].detail["pushed"], "kkkk9999");
     }
 );
 
@@ -1779,6 +1786,59 @@ store_matrix!(
             .await
             .unwrap();
         parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        assert!(r.applied.lock().unwrap().is_empty());
+        let done = f
+            .notes_titled(child, "Restacked #12 onto #9's new head")
+            .await;
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(f.notes_titled(child, "Restack PR #12").await.is_empty());
+    }
+);
+
+store_matrix!(
+    auto_restack_tells_the_owner_after_a_push_logged_only_as_intent,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(clean_plan());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        // An earlier pass logged its intent and pushed, then stopped before logging the push.
+        let detail = serde_json::json!({"pushed": "kkkk9999"});
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 12,
+        };
+        f.store
+            .record_engine_action(&axle::store::EngineActionWrite {
+                key: &key,
+                head_sha: "kkkk1111",
+                rule: "auto_restack",
+                task_id: Some(child.as_uuid()),
+                decision: axle::store::DecisionKind::Action,
+                action_kind: Some("restack"),
+                idempotency_key: Some("auto_restack:https://github.com/acme/web/pull/12:pppp2222"),
+                reason: "pushed",
+                mode: axle::store::ActionMode::Live,
+                outcome: axle::store::ActionOutcome::Pending,
+                error_class: None,
+                credential: None,
+                detail: &detail,
+                source: None,
+                now: f.clock.now(),
+            })
+            .await
+            .unwrap();
+        parent.change.head_sha = "pppp2222".into();
+        // The child is now at the pushed head.
+        kid.change.head_sha = "kkkk9999".into();
         *forge.open.lock().unwrap() = vec![parent, kid];
         *forge.contains.lock().unwrap() = Some(false);
         f.next_drain(&obs).await;

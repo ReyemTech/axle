@@ -214,7 +214,7 @@ impl Restacker for GithubClient {
         Ok(plan(commits, &old, &new))
     }
 
-    async fn apply(
+    async fn build(
         &self,
         ask: &RestackAsk<'_>,
         commits: &[ChildCommit],
@@ -260,7 +260,14 @@ impl Restacker for GithubClient {
             }
             base = made.sha;
         }
+        Ok(base)
+    }
 
+    async fn push(&self, ask: &RestackAsk<'_>, head: &str) -> Result<(), String> {
+        checked(ask)?;
+        if !sha_segment(head) {
+            return Err("invalid".into());
+        }
         let repo: RepoId = self
             .rebuild_graphql(
                 ask,
@@ -282,12 +289,12 @@ impl Restacker for GithubClient {
                     "refUpdates": [{
                         "name": format!("refs/heads/{}", ask.branch),
                         "beforeOid": ask.child_head,
-                        "afterOid": base,
+                        "afterOid": head,
                         "force": true,
                     }],
                 }}),
             )
             .await?;
-        Ok(base)
+        Ok(())
     }
 }

@@ -1563,6 +1563,8 @@ result is certain:
    keeping its message and author; the committer is the write credential and signatures are
    not kept) and moves the branch with GraphQL `updateRefs`, leased on the exact old head
    (`beforeOid`): if the branch moved in the meantime, GitHub refuses and nothing changes.
+   Before the branch moves, the Engine page records the head it is about to push, so if Axle
+   stops after the push it still tells the owner once it sees the child at that head.
 4. The child's task gets **Restacked #N onto #P's new head**, asking its owner to update
    their clone (`git pull --rebase`) before they push again. The push is a rewrite of the
    child, so PRs stacked on it are handled the same way in turn.

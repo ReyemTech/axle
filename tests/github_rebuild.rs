@@ -127,8 +127,9 @@ async fn a_clean_child_is_rebuilt_and_pushed_with_a_lease() {
         panic!("expected a clean plan");
     };
     assert_eq!(overlay.len(), 1);
-    let pushed = c.apply(&ask(&repo), &commits, &overlay).await.unwrap();
-    assert_eq!(pushed, "4444444444444444444444444444444444444444");
+    let built = c.build(&ask(&repo), &commits, &overlay).await.unwrap();
+    assert_eq!(built, "4444444444444444444444444444444444444444");
+    c.push(&ask(&repo), &built).await.unwrap();
 
     let reqs = stub.requests();
     let body = |path: &str, needle: &str| -> serde_json::Value {
@@ -213,8 +214,9 @@ async fn a_refused_lease_is_an_error() {
     let RestackPlan::Clean { commits, overlay } = c.plan(&ask(&repo)).await.unwrap() else {
         panic!("expected a clean plan");
     };
+    let built = c.build(&ask(&repo), &commits, &overlay).await.unwrap();
     assert_eq!(
-        c.apply(&ask(&repo), &commits, &overlay).await,
+        c.push(&ask(&repo), &built).await,
         Err("refused".to_string())
     );
 }
@@ -250,10 +252,8 @@ async fn a_passed_deadline_moves_no_ref() {
     };
     let mut late = ask(&repo);
     late.deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    assert_eq!(
-        c.apply(&late, &commits, &overlay).await,
-        Err("deadline".to_string())
-    );
+    let built = c.build(&late, &commits, &overlay).await.unwrap();
+    assert_eq!(c.push(&late, &built).await, Err("deadline".to_string()));
     assert!(
         stub.requests()
             .iter()

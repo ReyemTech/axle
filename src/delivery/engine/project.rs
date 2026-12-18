@@ -42,6 +42,15 @@ fn auto_restack_key(url: &str, tip: &str) -> String {
     format!("{}:{url}:{tip}", auto_restack::RULE)
 }
 
+/// What every auto-restack row of one decision shares.
+struct RestackLog<'a> {
+    key: crate::store::PrKey,
+    seen: &'a str,
+    child: &'a InFlight,
+    live: bool,
+    detail: serde_json::Value,
+}
+
 /// How an auto-restack decision is logged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Logged {
@@ -513,6 +522,7 @@ impl Projector {
                     .auto_restacked(
                         child,
                         (child_number, child_ref),
+                        child_head,
                         (number, parent_ref),
                         (old_head, new_head),
                     )
@@ -667,6 +677,17 @@ impl Projector {
             child_head: seen,
             deadline: std::time::Instant::now() + auto_restack::DEADLINE,
         };
+        let log = RestackLog {
+            key: snap.repo.key(child_number),
+            seen,
+            child,
+            live,
+            detail: serde_json::json!({
+                "parent_number": parent_number,
+                "old_parent_tip": old_head,
+                "new_parent_tip": new_head,
+            }),
+        };
         let what = format!("restack #{child_number} onto #{parent_number}'s new head");
         let (outcome, reason, class) =
             if seen.is_empty() || !child_head.is_some_and(|h| h.eq_ignore_ascii_case(seen)) {
@@ -697,64 +718,56 @@ impl Projector {
                         None,
                     ),
                     Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
-                        match restacker.apply(&ask, &commits, &overlay).await {
-                            Ok(pushed) => (
-                                Logged::Done,
-                                format!("{what}: pushed {pushed}"),
-                                Some(pushed),
-                            ),
-                            Err(class) => (
+                        let built = tokio::time::timeout_at(
+                            ask.deadline.into(),
+                            restacker.build(&ask, &commits, &overlay),
+                        )
+                        .await;
+                        match built {
+                            Err(_) => (
                                 Logged::Failed,
-                                format!("not {what}: the push failed"),
+                                format!("not {what}: the rebuild timed out"),
+                                Some("deadline".to_string()),
+                            ),
+                            Ok(Err(class)) => (
+                                Logged::Failed,
+                                format!("not {what}: the rebuild failed"),
                                 Some(class),
                             ),
+                            Ok(Ok(head)) => {
+                                // The intent goes in before the branch moves, so a failure after a
+                                // push that landed is found by `auto_restacked` (no row: no push).
+                                self.log_restack(
+                                    &log,
+                                    Logged::Would,
+                                    &format!("{what}: pushing {head}"),
+                                    None,
+                                    Some(&head),
+                                )
+                                .await?;
+                                // Not under the timeout: an update cut off in flight may still land.
+                                match restacker.push(&ask, &head).await {
+                                    Ok(()) => {
+                                        (Logged::Done, format!("{what}: pushed {head}"), Some(head))
+                                    }
+                                    Err(class) => (
+                                        Logged::Failed,
+                                        format!("not {what}: the push failed"),
+                                        Some(class),
+                                    ),
+                                }
+                            }
                         }
                     }
                 }
             };
         let done = outcome == Logged::Done;
-        let (decision, out) = match outcome {
-            Logged::Skip => (DecisionKind::Skip, ActionOutcome::Skipped),
-            Logged::Would => (DecisionKind::Action, ActionOutcome::Pending),
-            Logged::Done => (DecisionKind::Action, ActionOutcome::Done),
-            Logged::Failed => (DecisionKind::Action, ActionOutcome::Failed),
-        };
-        let key = snap.repo.key(child_number);
-        let idem = auto_restack_key(&child.pr.url, new_head);
         // On `Done` the third word is the pushed head, not an error class.
-        let pushed = class.as_deref().filter(|_| done);
-        let detail = serde_json::json!({
-            "parent_number": parent_number,
-            "old_parent_tip": old_head,
-            "new_parent_tip": new_head,
-            "pushed": pushed,
-        });
-        let logged = store
-            .record_engine_action(&EngineActionWrite {
-                key: &key,
-                head_sha: seen,
-                rule: auto_restack::RULE,
-                task_id: Some(child.task.id.as_uuid()),
-                decision,
-                action_kind: Some("restack"),
-                idempotency_key: Some(&idem),
-                reason: &reason,
-                mode: if live {
-                    ActionMode::Live
-                } else {
-                    ActionMode::Shadow
-                },
-                outcome: out,
-                error_class: class.as_deref().filter(|_| !done),
-                credential: None,
-                detail: &detail,
-                source: None,
-                now: self.delivery.clock().now(),
-            })
+        let (class, pushed) = if done { (None, class) } else { (class, None) };
+        let logged = self
+            .log_restack(&log, outcome, &reason, class.as_deref(), pushed.as_deref())
             .await;
         match (logged, pushed) {
-            // The `Done` row is what `auto_restacked` finds to tell the owner if the note
-            // below is lost; without it the error retries the projection.
             (Err(e), Some(_)) => return Err(e.into()),
             (Err(e), None) => eprintln!(
                 "axl: auto-restack log of {}#{child_number}: {e}",
@@ -769,7 +782,7 @@ impl Projector {
                         parent_number,
                         parent_ref,
                         (old_head, new_head),
-                        pushed,
+                        &pushed,
                     )
                     .await?;
             }
@@ -778,13 +791,61 @@ impl Projector {
         Ok(done)
     }
 
-    /// Whether Axle already pushed this child's restack onto `new_head` (a `Done` row in the
-    /// engine log): its note is posted again if it was lost (it is posted once), so an
-    /// error after the push never leaves the owner untold.
+    /// One auto-restack row in the engine log; `pushed`: the rebuilt head it moves (or
+    /// moved) the branch to.
+    async fn log_restack(
+        &self,
+        log: &RestackLog<'_>,
+        outcome: Logged,
+        reason: &str,
+        class: Option<&str>,
+        pushed: Option<&str>,
+    ) -> Result<(), crate::store::StoreError> {
+        let (decision, out) = match outcome {
+            Logged::Skip => (DecisionKind::Skip, ActionOutcome::Skipped),
+            Logged::Would => (DecisionKind::Action, ActionOutcome::Pending),
+            Logged::Done => (DecisionKind::Action, ActionOutcome::Done),
+            Logged::Failed => (DecisionKind::Action, ActionOutcome::Failed),
+        };
+        let mut detail = log.detail.clone();
+        detail["pushed"] = serde_json::json!(pushed);
+        let new_head = log.detail["new_parent_tip"].as_str().unwrap_or_default();
+        self.delivery
+            .store()
+            .record_engine_action(&EngineActionWrite {
+                key: &log.key,
+                head_sha: log.seen,
+                rule: auto_restack::RULE,
+                task_id: Some(log.child.task.id.as_uuid()),
+                decision,
+                action_kind: Some("restack"),
+                idempotency_key: Some(&auto_restack_key(&log.child.pr.url, new_head)),
+                reason,
+                mode: if log.live {
+                    ActionMode::Live
+                } else {
+                    ActionMode::Shadow
+                },
+                outcome: out,
+                error_class: class,
+                credential: None,
+                detail: &detail,
+                source: None,
+                now: self.delivery.clock().now(),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether Axle already pushed this child's restack onto `new_head`: a `Done` row in the
+    /// engine log, or the intent row of a push whose head the child now has. Its note is
+    /// posted again if it was lost (it is posted once), so a failure after the push never
+    /// leaves the owner untold.
     async fn auto_restacked(
         &self,
         child: &InFlight,
         (child_number, child_ref): (i64, &str),
+        child_head: Option<&str>,
         (parent_number, parent_ref): (i64, &str),
         (old_head, new_head): (&str, &str),
     ) -> Result<bool, DeliveryError> {
@@ -796,16 +857,16 @@ impl Projector {
             .store()
             .list_engine_actions(&crate::store::EngineActionFilter {
                 idempotency_key: Some(auto_restack_key(&child.pr.url, new_head)),
-                outcome: Some(ActionOutcome::Done),
                 include_terminal_skips: true,
-                limit: 1,
                 ..Default::default()
             })
             .await?;
-        let Some(pushed) = rows
-            .first()
-            .and_then(|r| r.detail["pushed"].as_str().map(str::to_string))
-        else {
+        let Some(pushed) = rows.iter().find_map(|r| {
+            let pushed = r.detail["pushed"].as_str()?;
+            (r.outcome == ActionOutcome::Done
+                || child_head.is_some_and(|h| h.eq_ignore_ascii_case(pushed)))
+            .then(|| pushed.to_string())
+        }) else {
             return Ok(false);
         };
         self.delivery

@@ -98,14 +98,17 @@ pub enum RestackPlan {
 pub trait Restacker: Send + Sync {
     /// Reads only.
     async fn plan(&self, ask: &RestackAsk<'_>) -> Result<RestackPlan, String>;
-    /// Rebuilds `commits` onto the new parent head and moves the branch from
-    /// `ask.child_head` with a lease; the new head.
-    async fn apply(
+    /// Rebuilds `commits` onto the new parent head as new, unreferenced commits; the new
+    /// head. Nothing a user sees changes.
+    async fn build(
         &self,
         ask: &RestackAsk<'_>,
         commits: &[ChildCommit],
         overlay: &[Overlay],
     ) -> Result<String, String>;
+    /// Moves the branch from `ask.child_head` to `head` with a lease, unless the deadline
+    /// has passed.
+    async fn push(&self, ask: &RestackAsk<'_>, head: &str) -> Result<(), String>;
 }
 
 /// Whether `a` and `b` are one path, or one is a directory holding the other.
