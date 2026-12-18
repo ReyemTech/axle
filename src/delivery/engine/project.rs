@@ -647,6 +647,7 @@ impl Projector {
             old_parent: old_head,
             new_parent: new_head,
             child_head: seen,
+            deadline: std::time::Instant::now() + auto_restack::DEADLINE,
         };
         let what = format!("restack #{child_number} onto #{parent_number}'s new head");
         let (outcome, reason, class) =
@@ -658,7 +659,7 @@ impl Projector {
                     None,
                 )
             } else {
-                match tokio::time::timeout(auto_restack::DEADLINE, restacker.plan(&ask)).await {
+                match tokio::time::timeout_at(ask.deadline.into(), restacker.plan(&ask)).await {
                     Err(_) => (
                         Logged::Failed,
                         format!("not {what}: the check timed out"),

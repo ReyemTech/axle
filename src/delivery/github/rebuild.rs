@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 use super::super::credentials::TokenPurpose;
 use super::{GhError, GithubClient, sha_segment};
 use crate::delivery::engine::auto_restack::{
-    ChildCommit, DEADLINE, FILES_CAP, MAX_COMMITS, Overlay, RestackAsk, RestackPlan, Restacker,
-    TreeEntry, plan,
+    ChildCommit, FILES_CAP, MAX_COMMITS, Overlay, RestackAsk, RestackPlan, Restacker, TreeEntry,
+    plan,
 };
 use crate::delivery::engine::perform::gh_class;
 
@@ -219,7 +219,6 @@ impl Restacker for GithubClient {
         overlay: &[Overlay],
     ) -> Result<String, String> {
         checked(ask)?;
-        let started = Instant::now();
         let entries: Vec<serde_json::Value> = overlay
             .iter()
             .map(|o| {
@@ -259,9 +258,7 @@ impl Restacker for GithubClient {
             }
             base = made.sha;
         }
-        if started.elapsed() > DEADLINE {
-            return Err("deadline".into());
-        }
+
         let repo: RepoId = self
             .rebuild_graphql(
                 ask,
@@ -270,6 +267,9 @@ impl Restacker for GithubClient {
             )
             .await?;
         let id = repo.repository.ok_or_else(|| "not_found".to_string())?.id;
+        if Instant::now() > ask.deadline {
+            return Err("deadline".into());
+        }
         // The lease: GitHub moves the branch only while it still points at `child_head`.
         let _: serde_json::Value = self
             .rebuild_graphql(

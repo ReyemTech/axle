@@ -85,6 +85,7 @@ fn ask(repo: &RepoRef) -> RestackAsk<'_> {
         old_parent: OLD,
         new_parent: NEW,
         child_head: KID,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
     }
 }
 
@@ -215,5 +216,47 @@ async fn a_refused_lease_is_an_error() {
     assert_eq!(
         c.apply(&ask(&repo), &commits, &overlay).await,
         Err("refused".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_passed_deadline_moves_no_ref() {
+    let stub = GithubStub::start().await;
+    script(&stub, "src/child.rs");
+    stub.on(
+        "POST",
+        "/repos/acme/web/git/trees",
+        vec![StubResponse::ok(json!({"sha": "newtree"}))],
+    );
+    stub.on(
+        "POST",
+        "/repos/acme/web/git/commits",
+        vec![StubResponse::ok(
+            json!({"sha": "4444444444444444444444444444444444444444"}),
+        )],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "repository(owner",
+        vec![StubResponse::ok(
+            json!({"data": {"repository": {"id": "R_1"}}}),
+        )],
+    );
+    let (c, _db) = client(&stub).await;
+    let repo = RepoRef::parse("acme/web").unwrap();
+    let RestackPlan::Clean { commits, overlay } = c.plan(&ask(&repo)).await.unwrap() else {
+        panic!("expected a clean plan");
+    };
+    let mut late = ask(&repo);
+    late.deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert_eq!(
+        c.apply(&late, &commits, &overlay).await,
+        Err("deadline".to_string())
+    );
+    assert!(
+        stub.requests()
+            .iter()
+            .all(|r| !r.body.contains("updateRefs"))
     );
 }

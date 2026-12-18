@@ -28,8 +28,8 @@ pub const MAX_COMMITS: usize = 20;
 pub const MAX_OVERLAY: usize = 1000;
 /// A commit whose diff lists this many files may have more (GitHub caps the list).
 pub const FILES_CAP: usize = 300;
-/// The longest the reads and object writes of one restack may take; the ref is not moved
-/// once it has passed.
+/// The longest one restack may take from the start of its check: the check is cut off at
+/// it, and the branch is not moved once it has passed.
 pub const DEADLINE: Duration = Duration::from_secs(60);
 /// The engine log's rule id for these decisions.
 pub const RULE: &str = "auto_restack";
@@ -44,6 +44,8 @@ pub struct RestackAsk<'a> {
     pub new_parent: &'a str,
     /// The child head Axle last saw: the plan reads from it and the push leases on it.
     pub child_head: &'a str,
+    /// When the check started plus [`DEADLINE`]: no ref moves after it.
+    pub deadline: std::time::Instant,
 }
 
 /// One entry of a recursive tree read (`GET git/trees/{sha}?recursive=1`).
