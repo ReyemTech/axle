@@ -2867,6 +2867,8 @@ pub async fn board(
     };
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
+    // Before the columns read the live reservations that Needs you may reuse.
+    let stamp = super::transport::stamp(&state);
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
     let density_href = |set: &str| {
         let base = with_query("/ui/board/density", scope, &expand.statuses);
@@ -2880,7 +2882,8 @@ pub async fn board(
         (Shell::content_only(&session, Nav::Board), None)
     } else {
         // Needs you reuses the columns' live reservations read.
-        let snap = super::transport::snapshot_with(&state, labels.take_live()).await?;
+        let snap =
+            super::transport::snapshot_with(&state, labels.take_live().map(|l| (stamp, l))).await?;
         (
             Shell::with_pulse(&session, Nav::Board, snap.pulse.clone()),
             Some(snap.strip.clone()),

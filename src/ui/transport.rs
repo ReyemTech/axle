@@ -281,12 +281,24 @@ pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
     snapshot_with(state, None).await
 }
 
+/// A read of every project's live reservations made by a render, with the `(published,
+/// generation)` stamp taken before it (`stamp`).
+pub type StampedLive = ((u64, u64), Vec<crate::store::LiveReservation>);
+
+/// What a snapshot computed now would be stamped with; take it before a read that
+/// `snapshot_with` may reuse.
+pub fn stamp(state: &AppState) -> (u64, u64) {
+    (
+        state.bus.published(),
+        state.ui.pulse.generation.load(Ordering::SeqCst),
+    )
+}
+
 /// `snapshot`, computed (if it must be) with `live`, a read of every project's live
-/// reservations made by the caller's render just now, instead of reading them again.
-pub async fn snapshot_with(
-    state: &AppState,
-    live: Option<Vec<crate::store::LiveReservation>>,
-) -> UiResult<Arc<Snapshot>> {
+/// reservations made by the caller's render, instead of reading them again. The read is
+/// used only while nothing was published since its stamp: a snapshot is stamped as current
+/// and shared, so it must not carry an older read.
+pub async fn snapshot_with(state: &AppState, live: Option<StampedLive>) -> UiResult<Arc<Snapshot>> {
     let hub = &state.ui.pulse;
     if let Some(snap) = hub.fresh(state) {
         return Ok(snap);
@@ -398,12 +410,11 @@ async fn run(state: AppState) {
 
 /// One computation of the top bar's counts (`pulse`, with the Needs you tab's count out
 /// of band) and the strip's summary (`needs-strip`, rows loaded on open).
-async fn compute(
-    state: &AppState,
-    live: Option<Vec<crate::store::LiveReservation>>,
-) -> UiResult<Snapshot> {
-    let published = state.bus.published();
-    let generation = state.ui.pulse.generation.load(Ordering::SeqCst);
+async fn compute(state: &AppState, live: Option<StampedLive>) -> UiResult<Snapshot> {
+    let (published, generation) = stamp(state);
+    let live = live
+        .filter(|(at, _)| *at == (published, generation))
+        .map(|(_, live)| live);
     let at = Instant::now();
     let clock_at = state.clock.now();
     let mut labels = Labels::load(&*state.store).await?.with_live(live);
