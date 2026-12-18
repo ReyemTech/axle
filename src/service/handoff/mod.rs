@@ -607,8 +607,8 @@ impl HandoffService {
     /// The bridge of `session` reports how the reset of `handoff` went. `Ready` (its check
     /// just before it types) cancels a handoff whose session started a turn or was woken
     /// since the reset began, and asks again; `Sent` keeps it `resetting` (the SessionStart
-    /// of the clear consumes it, or `RESET_CONFIRM` falls back); `Refused` and `Failed` fall
-    /// back to the human at once, with the bridge's detail. `false` when the handoff is not
+    /// of the clear consumes it, or `RESET_CONFIRM` falls back); `Refused` and `Failed` do
+    /// the same check, then fall back to the human at once, with the bridge's detail. `false` when the handoff is not
     /// that session's, or not resetting (or no longer wanted).
     pub async fn reset_result(
         &self,
@@ -626,8 +626,11 @@ impl HandoffService {
         if matches!(report, ResetReport::Sent) {
             return Ok(true);
         }
-        if matches!(report, ResetReport::Ready) {
-            return self.still_wanted(h).await;
+        // Not only `Ready`: a driver refuses a pane busy with a turn since the reset, and
+        // that handoff is outdated (asked again), not the human's to clear.
+        let wanted = self.still_wanted(h.clone()).await?;
+        if !wanted || matches!(report, ResetReport::Ready) {
+            return Ok(wanted);
         }
         let why = detail
             .map(|d| d.chars().take(300).collect::<String>())

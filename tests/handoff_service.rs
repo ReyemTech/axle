@@ -1879,6 +1879,34 @@ store_matrix!(
     }
 );
 
+store_matrix!(refused_after_a_new_turn_asks_again, |store: Arc<
+    dyn Store,
+>| async move {
+    // A queued prompt started before the driver checked the pane: it refuses the busy
+    // pane, and the handoff, outdated, is asked again rather than handed to the human.
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    let h = env.saved(&a).await;
+    env.turn_ends(&a).await;
+    env.advance(Duration::seconds(1));
+    env.busy(&a).await;
+    env.advance(Duration::seconds(1));
+    env.turn_ends(&a).await;
+    assert!(
+        !env.state
+            .handoff
+            .reset_result(a.session.id, h.id, ResetReport::Refused, Some("busy"))
+            .await
+            .unwrap()
+    );
+    let got = env.get(&h).await;
+    assert_eq!(got.state, HandoffState::Cancelled);
+    assert_eq!(got.detail.as_deref(), Some(text::OUTDATED));
+    let again = live(&env, &a).await.expect("asked again");
+    assert_eq!(again.state, HandoffState::Requested);
+});
+
 store_matrix!(reset_report_other_session_refused, |store: Arc<
     dyn Store,
 >| async move {
