@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step, supersedes,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -225,16 +225,17 @@ impl PostgresStore {
             StoreError::Corrupt("finding fold: the open row kept changing".into())
         })?;
         let mut superseded = Vec::new();
-        if let (FindingKind::Failed, Some(key)) = (f.kind, &fold) {
+        for kind in supersedes(f.kind) {
+            let Some(key) = &fold else { break };
             let ids: Vec<Uuid> = sqlx::query_scalar(
                 "UPDATE project_findings SET status = 'superseded', superseded_by = $4
-                  WHERE kind = $2 AND fold_key = $3 AND status = 'open'
+                  WHERE kind = $2 AND fold_key = $3 AND status = 'open' AND id <> $4
                     AND (project_id = $1 OR project_id IN
                          (SELECT id FROM projects WHERE merged_into = $1))
                  RETURNING id",
             )
             .bind(project)
-            .bind(FindingKind::PatchSummary.as_str())
+            .bind(kind.as_str())
             .bind(key)
             .bind(id)
             .fetch_all(&mut *tx)
@@ -265,6 +266,8 @@ impl PostgresStore {
     }
 
     pub(super) async fn list_findings(&self, q: &FindingFilter<'_>) -> StoreResult<Vec<Finding>> {
+        let mut c = self.db.read().await?;
+        let project = live_project(&mut c, q.project).await?;
         let paths: Vec<String> = q.paths.iter().map(|p| normalise_path(p)).collect();
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -284,7 +287,7 @@ impl PostgresStore {
               ORDER BY pinned DESC, updated_at DESC, id DESC
               LIMIT $9"
         ))
-        .bind(q.project.as_uuid())
+        .bind(project.as_uuid())
         .bind(q.kind.map(FindingKind::as_str))
         .bind(q.status.map(FindingStatus::as_str))
         .bind(q.include_closed)
@@ -293,7 +296,7 @@ impl PostgresStore {
         .bind(&paths)
         .bind(query_terms(q.query))
         .bind(i64::from(q.limit))
-        .fetch_all(&mut *self.db.read().await?)
+        .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()
     }

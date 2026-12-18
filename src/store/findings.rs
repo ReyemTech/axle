@@ -216,11 +216,24 @@ pub fn normalise_path(p: &str) -> String {
 }
 
 /// The key notes fold on: the normalised first path, `#`, and the trimmed symbol; `None`
-/// when either is missing or empty.
+/// when either is missing or empty. A `%` or `#` in the path is percent-encoded, so no
+/// path and symbol pair spells another's key.
 pub fn fold_key(paths: &[String], symbol: Option<&str>) -> Option<String> {
     let path = normalise_path(paths.first()?);
     let symbol = symbol?.trim();
+    let path = path.replace('%', "%25").replace('#', "%23");
     (!path.is_empty() && !symbol.is_empty()).then(|| format!("{path}#{symbol}"))
+}
+
+/// The kinds whose open notes with the same fold key a post of `kind` supersedes: its own
+/// (a twin left open when two projects merged), and for `failed` the `patch_summary`.
+pub(crate) fn supersedes(kind: FindingKind) -> &'static [FindingKind] {
+    match kind {
+        FindingKind::Failed => &[FindingKind::Failed, FindingKind::PatchSummary],
+        FindingKind::Fact => &[FindingKind::Fact],
+        FindingKind::PatchSummary => &[FindingKind::PatchSummary],
+        FindingKind::Suggestion => &[FindingKind::Suggestion],
+    }
 }
 
 /// The `search` column: title and body, lower-cased as the query terms are.
@@ -330,6 +343,10 @@ mod tests {
         assert_eq!(fold_key(&p(&["a.rs"]), Some(" ")), None);
         assert_eq!(fold_key(&[], Some("x")), None);
         assert_eq!(fold_key(&p(&["./"]), Some("x")), None);
+        assert_ne!(
+            fold_key(&p(&["a#b"]), Some("c")),
+            fold_key(&p(&["a"]), Some("b#c"))
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step, supersedes,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -225,17 +225,19 @@ impl SqliteStore {
             }
         };
         let mut superseded = Vec::new();
-        if let (FindingKind::Failed, Some(key)) = (f.kind, &fold) {
+        for kind in supersedes(f.kind) {
+            let Some(key) = &fold else { break };
             let ids: Vec<String> = sqlx::query_scalar(
                 "UPDATE project_findings SET status = 'superseded', superseded_by = ?5
                   WHERE scope_id = ?1 AND kind = ?3 AND fold_key = ?4 AND status = 'open'
+                    AND id <> ?5
                     AND (project_id = ?2 OR project_id IN
                          (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
                  RETURNING id",
             )
             .bind(in_scope)
             .bind(&project)
-            .bind(FindingKind::PatchSummary.as_str())
+            .bind(kind.as_str())
             .bind(key)
             .bind(&id)
             .fetch_all(&mut *tx)
@@ -268,6 +270,8 @@ impl SqliteStore {
 
     pub(super) async fn list_findings(&self, q: &FindingFilter<'_>) -> StoreResult<Vec<Finding>> {
         let in_scope = self.db.scope();
+        let mut c = self.db.read().await?;
+        let project = live_project(&mut c, in_scope, q.project).await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
@@ -289,7 +293,7 @@ impl SqliteStore {
               LIMIT ?10"
         ))
         .bind(in_scope)
-        .bind(q.project.to_string())
+        .bind(project.to_string())
         .bind(q.kind.map(FindingKind::as_str))
         .bind(q.status.map(FindingStatus::as_str))
         .bind(q.include_closed)
@@ -303,7 +307,7 @@ impl SqliteStore {
         ))
         .bind(json_text(&query_terms(q.query)))
         .bind(i64::from(q.limit))
-        .fetch_all(&mut *self.db.read().await?)
+        .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()
     }

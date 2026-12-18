@@ -745,13 +745,64 @@ store_matrix!(
             .await
             .unwrap()
             .finding;
+        let paths2 = strings(&["src/b.rs"]);
+        let twin_paths = strings(&["src/b.rs"]);
+        let local_b = env
+            .store
+            .post_finding(&NewProjectFinding {
+                project: local_project,
+                ..note(&env, FindingKind::Fact, "b, local", &paths2, Some("y"), 0)
+            })
+            .await
+            .unwrap()
+            .finding;
+        let target_b = env
+            .store
+            .post_finding(&note(
+                &env,
+                FindingKind::Fact,
+                "b, target",
+                &twin_paths,
+                Some("y"),
+                1,
+            ))
+            .await
+            .unwrap()
+            .finding;
         env.store
             .move_project(local_project, env.project, T0)
             .await
             .unwrap();
-        // Listed under the target, and a post there folds into it rather than adding a twin.
+        // Listed under the target, also through the retired id, and a post there folds into
+        // the moved note rather than adding a twin.
         let listed = list_ids(&*env.store, env.filter()).await;
-        assert_eq!(listed, vec![old.id]);
+        assert_eq!(listed, vec![target_b.id, local_b.id, old.id]);
+        let via_retired = list_ids(
+            &*env.store,
+            FindingFilter {
+                project: local_project,
+                ..env.filter()
+            },
+        )
+        .await;
+        assert_eq!(via_retired, listed);
+        // Twins the move left open: the next post folds into the newest and supersedes the
+        // other.
+        let b = env
+            .store
+            .post_finding(&note(
+                &env,
+                FindingKind::Fact,
+                "b, again",
+                &paths2,
+                Some("y"),
+                2,
+            ))
+            .await
+            .unwrap();
+        assert!(b.folded);
+        assert_eq!(b.finding.id, target_b.id);
+        assert_eq!(b.superseded, vec![local_b.id]);
         let again = env
             .store
             .post_finding(&note(
@@ -777,12 +828,15 @@ store_matrix!(
                     "via the old id",
                     &paths,
                     Some("x"),
-                    2,
+                    3,
                 )
             })
             .await
             .unwrap();
         assert_eq!(via_old.finding.id, old.id);
-        assert_eq!(list_ids(&*env.store, env.filter()).await, vec![old.id]);
+        assert_eq!(
+            list_ids(&*env.store, env.filter()).await,
+            vec![old.id, target_b.id]
+        );
     }
 );
