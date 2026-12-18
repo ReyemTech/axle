@@ -1259,9 +1259,10 @@ with GitHub's message on the Engine page ("GitHub could not merge PR #437: …")
 still pending (some hours, with the backoff) auto-merge stops waiting on it; should GitHub
 still finish it, the observer records the audit. The observer records a merge at the
 requested head as the request's, but a queue entry only when GitHub made it within two
-minutes of the request (as the pause's dequeue reads it, below): an entry made later, or
-whose queue time GitHub did not give, may be someone else's and is not recorded as
-auto-merge's. A result GitHub no longer has (it keeps them
+minutes of the request (as the pause's dequeue reads it, below), or while GitHub still held
+the request (its UUID kept): then the entry is that request's result, however late, and its
+queue time is recorded so the pause's dequeue knows it. Any other entry, or one whose queue
+time GitHub did not give, may be someone else's and is not recorded as auto-merge's. A result GitHub no longer has (it keeps them
 for 24 hours) is no answer: the PR is read again and a new request may go.
 
 **What it records.** A comment on each merged PR (tagged `<!-- axl:auto-merge -->`), a note

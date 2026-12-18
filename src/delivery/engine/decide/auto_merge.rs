@@ -72,6 +72,9 @@ pub const AUDITED: &str = "audited";
 /// Set on the request mark once its request put the PR in the merge queue (not on a
 /// refusal or a merge): only such a request's entry is Axle's to take out under a pause.
 pub const QUEUED: &str = "queued";
+/// When the queue entry the observer's audit claimed was made (GitHub's `enqueuedAt`, RFC
+/// 3339): an async request GitHub queued long after it was sent is matched by it.
+pub const QUEUED_AT: &str = "queued_at";
 /// The request mark's identity, new each time a request opens the mark (a first request, or
 /// a later one at the same head after the earlier was audited: a pause took the PR out of
 /// the queue and a resume asked again). Every key derived from the request carries it, so
@@ -432,14 +435,16 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
 }
 
 /// Whether a queue entry made at `enqueued` is the one `request` (a request mark) put there:
-/// it was made within [`DEQUEUE_MATCH_SLACK`] of the request. An entry whose time is unknown,
-/// or a request without its time (older marks), is not matched: a human's enqueue is never
-/// read as Axle's.
+/// it was made within [`DEQUEUE_MATCH_SLACK`] of the request, or it is the entry the audit
+/// recorded ([`QUEUED_AT`]). An entry whose time is unknown, or a request without its time
+/// (older marks), is not matched: a human's enqueue is never read as Axle's.
 fn entry_of_request(request: &EngineMark, enqueued: Option<time::OffsetDateTime>) -> bool {
-    match (rfc3339(request.detail.get(REQUESTED_AT)), enqueued) {
-        (Some(requested), Some(enqueued)) => (enqueued - requested).abs() <= DEQUEUE_MATCH_SLACK,
-        _ => false,
-    }
+    let Some(enqueued) = enqueued else {
+        return false;
+    };
+    rfc3339(request.detail.get(REQUESTED_AT))
+        .is_some_and(|requested| (enqueued - requested).abs() <= DEQUEUE_MATCH_SLACK)
+        || rfc3339(request.detail.get(QUEUED_AT)) == Some(enqueued)
 }
 
 /// The dequeue under the owner-wide pause (see the module comment): `None` when it does
@@ -666,11 +671,15 @@ fn open_request<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a Engin
 /// mark of this rule names, and that mark's audit is not recorded (GitHub finished the
 /// request between two passes, so the observer saw the result before a retry could). A queue
 /// entry counts only when it is the request's own ([`entry_of_request`], as the pause's
-/// dequeue reads it): someone else's enqueue at that head is not audited as Axle's, nor
-/// marked as one Axle queued.
+/// dequeue reads it), or GitHub holds the request still being processed ([`REQUEST_UUID`]):
+/// its result is that enqueue, however late. Someone else's enqueue at that head is not
+/// audited as Axle's, nor marked as one Axle queued.
 fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
     let m = open_request(s, marks)?;
-    if s.change.state != CrState::Merged && !entry_of_request(m, s.queued()?.enqueued_at) {
+    if s.change.state != CrState::Merged
+        && m.detail.get(REQUEST_UUID).is_none()
+        && !entry_of_request(m, s.queued()?.enqueued_at)
+    {
         return None;
     }
     let head = s.change.head_sha.as_str();
@@ -2165,6 +2174,31 @@ mod tests {
             .unwrap()
             .enqueued_at = None;
         assert!(!audits(&unknown, &own));
+        // GitHub still held Axle's async request (its UUID on the mark): the late entry is
+        // that request's result.
+        let mut pending = open(Some("2026-12-09T09:00:00Z"));
+        pending.detail[REQUEST_UUID] = json!("u1");
+        assert!(audits(&s, &pending));
+        // Once audited with the entry's time, the pause's dequeue matches it by that time.
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::On, &s)
+        };
+        let mut late = open(Some("2026-12-09T09:00:00Z"));
+        late.detail[AUDITED] = json!(true);
+        late.detail[QUEUED] = json!(true);
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&late), &paused),
+            Decision::Act(_)
+        ));
+        late.detail[QUEUED_AT] = json!("2026-12-09T11:00:00Z");
+        assert!(matches!(
+            decide_with(&s, std::slice::from_ref(&late), &paused),
+            Decision::Act(Action {
+                kind: ActionKind::DequeuePaused { .. },
+                ..
+            })
+        ));
         // A merge at the head is still the request's, whatever the times.
         let mut merged = pr(7, "feat/a", "main");
         merged.change.state = CrState::Merged;

@@ -2131,6 +2131,13 @@ store_matrix!(
             .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE)
             .unwrap();
         assert_eq!(request.detail["audited"], json!(true));
+        // The observer's audit records the entry it claimed, for the pause's dequeue.
+        assert_eq!(request.detail["queued"], json!(true));
+        assert!(
+            request.detail["queued_at"].is_string(),
+            "{}",
+            request.detail
+        );
     }
 );
 
