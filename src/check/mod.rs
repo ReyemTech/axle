@@ -172,6 +172,7 @@ pub async fn check(
             None
         }
     };
+    let mut stop = run::Stop::listen();
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
         if !rule.applies(&diff.changed_files) {
@@ -186,7 +187,7 @@ pub async fn check(
             });
             continue;
         }
-        let ran = run::run(root, rule, &changed, files.as_deref()).await;
+        let ran = run::run(root, rule, &changed, files.as_deref(), &mut stop).await;
         let reason = reasons.get(&rule.id).cloned();
         let status = match (ran.passed(), &reason) {
             (true, _) => Status::Pass,

@@ -489,7 +489,8 @@ pull request body. Each rule is a shell command, given the changed files in the 
 | `--reason <rule-id>="why"` | Override that blocking rule with a reason, shown in the table and the block. Repeat for each rule. |
 | `--json` | Print the result as JSON instead of the table and the block. |
 
-- **Exit 1** when a rule blocks and has no reason; exit 0 otherwise.
+- **Exit 1** when a rule blocks and has no reason; exit 0 otherwise. Ctrl-C or SIGTERM
+  stops the running rule (its whole process group) and exits 130 or 143.
 - **Fails open.** Outside a git repository, with no rules file, with an invalid one, or on
   an error in `axl`, it prints one line on stderr, checks nothing and exits 0.
 

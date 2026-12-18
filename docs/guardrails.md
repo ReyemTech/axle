@@ -104,3 +104,7 @@ one line on stderr, checks nothing and exits 0:
 - `axl` itself fails.
 
 A rule that times out is not a problem of `axl`'s: it blocks like any other failure.
+
+An interrupted check does not pass either. On Ctrl-C (SIGINT) or SIGTERM while a rule runs,
+`axl check` kills the rule's process group, waits for it, and exits 130 (SIGINT) or 143
+(SIGTERM).

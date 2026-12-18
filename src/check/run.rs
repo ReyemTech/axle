@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::{CHANGED_FILES_ENV, CHANGED_FILES_FILE_ENV, Rule};
 
@@ -38,7 +39,13 @@ impl Ran {
 /// Runs `rule` in `root`; `files` holds the changed files, one per line (`None` when it
 /// could not be written: the list then always goes in the environment). A command that
 /// cannot start counts as failed, with the error as its output.
-pub async fn run(root: &Path, rule: &Rule, changed: &str, files: Option<&Path>) -> Ran {
+pub async fn run(
+    root: &Path,
+    rule: &Rule,
+    changed: &str,
+    files: Option<&Path>,
+    stop: &mut Stop,
+) -> Ran {
     let started = Instant::now();
     let failed = |output: String| Ran {
         exit_code: None,
@@ -88,17 +95,30 @@ pub async fn run(root: &Path, rule: &Rule, changed: &str, files: Option<&Path>) 
         buf
     });
     let pid = child.id().and_then(|p| i32::try_from(p).ok());
-    let (status, timed_out) = match tokio::time::timeout(rule.timeout, child.wait()).await {
-        Ok(status) => {
-            // Background processes the command left behind would hold the pipe (and run
-            // on). shortcut: the leader is already reaped, so in theory its pid could be
-            // reused as another group's id; the window is microseconds after a pid wrap.
+    let (status, timed_out) = tokio::select! {
+        waited = tokio::time::timeout(rule.timeout, child.wait()) => match waited {
+            Ok(status) => {
+                // Background processes the command left behind would hold the pipe (and
+                // run on). shortcut: the leader is already reaped, so in theory its pid
+                // could be reused as another group's id; the window is microseconds after
+                // a pid wrap.
+                kill_group(pid);
+                (status.ok(), false)
+            }
+            Err(_) => {
+                kill_group(pid);
+                (child.wait().await.ok(), true)
+            }
+        },
+        code = stop.recv() => {
             kill_group(pid);
-            (status.ok(), false)
-        }
-        Err(_) => {
-            kill_group(pid);
-            (child.wait().await.ok(), true)
+            let _ = child.wait().await;
+            if let Some(files) = files {
+                let _ = std::fs::remove_file(files);
+            }
+            // An interrupted check is not a pass: exit as the signal's default action would.
+            eprintln!("axl check: interrupted; rule `{}` stopped", rule.id);
+            std::process::exit(code);
         }
     };
     let buf = tokio::time::timeout(DRAIN, reader)
@@ -123,6 +143,39 @@ pub async fn run(root: &Path, rule: &Rule, changed: &str, files: Option<&Path>) 
         timed_out,
         duration: started.elapsed(),
         output,
+    }
+}
+
+/// SIGINT and SIGTERM during a check. The rule's own process group never sees the
+/// terminal's Ctrl-C, so axl has to stop it. Made once, before the first rule, so a signal
+/// that lands between rules stops the next one.
+pub struct Stop {
+    int: Option<Signal>,
+    term: Option<Signal>,
+}
+
+impl Stop {
+    pub fn listen() -> Self {
+        Stop {
+            int: signal(SignalKind::interrupt()).ok(),
+            term: signal(SignalKind::terminate()).ok(),
+        }
+    }
+
+    /// The exit code for the first signal: 130 for SIGINT, 143 for SIGTERM.
+    async fn recv(&mut self) -> i32 {
+        async fn on(sig: &mut Option<Signal>) {
+            match sig {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = on(&mut self.int) => 130,
+            () = on(&mut self.term) => 143,
+        }
     }
 }
 

@@ -291,3 +291,50 @@ fn a_large_diff_passes_the_list_in_a_file() {
     let out = axl(&repo.0, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
 }
+
+#[test]
+fn an_interrupted_check_stops_the_rule_and_does_not_pass() {
+    let repo = repo();
+    // The rule records its background child's pid, then waits.
+    let slow = rule_bin(
+        &repo.0,
+        "slow",
+        "sleep 60 &\necho $! > \"$(dirname \"$0\")/child.pid\"\nwait",
+    );
+    rules(
+        &repo.0,
+        &format!("[[rule]]\nid = \"slow\"\nrun = \"{}\"\n", slow.display()),
+    );
+    let child = isolated(&mut Command::new(AXL), &repo.0)
+        .arg("check")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid_file = repo.0.join("bin/child.pid");
+    let started = std::time::Instant::now();
+    while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
+        assert!(started.elapsed().as_secs() < 20, "the rule never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let sleeper: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: plain kill(2) on the axl child this test spawned.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
+    // The rule's background child is gone (killed with its group, and reaped by init).
+    let gone = (0..100).any(|_| {
+        // SAFETY: signal 0 only checks whether the pid exists.
+        let alive = unsafe { libc::kill(sleeper, 0) } == 0;
+        if alive {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !alive
+    });
+    assert!(gone, "the rule's child {sleeper} still runs");
+}
