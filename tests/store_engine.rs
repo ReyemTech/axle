@@ -2314,3 +2314,38 @@ store_matrix!(
         );
     }
 );
+
+// A snapshot is as new as its read's start, not as when it was stored: one read at T0 and
+// stored (taken) after a "not found" read at T1 neither clears T1's mark nor blocks it.
+store_matrix!(
+    pr_gone_orders_by_read_start,
+    |store: Arc<dyn Store>| async move {
+        let gone = || store.repo_prs_gone("github", "github.com", "reyemtech/axle");
+        let sweep = || store.clear_found_prs("github", "github.com", "reyemtech/axle");
+        let t1 = T0 + Duration::seconds(30);
+        let t2 = T0 + Duration::minutes(1);
+        store.mark_pr_gone(&key(9), t1).await.unwrap();
+        let read_at_t0 = serde_json::json!({ "read_started_at": "2026-12-09T09:00:00Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &read_at_t0, t2))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        assert_eq!(gone().await.unwrap(), vec![(9, t1)]);
+        // Nor does that snapshot refuse a later mark from a read after its start.
+        store
+            .upsert_pr_snapshot(&write(&key(4), "aaa", &read_at_t0, t2))
+            .await
+            .unwrap();
+        store.mark_pr_gone(&key(4), t1).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(4, t1), (9, t1)]);
+        // A read that started after the mark clears it, whenever it was stored.
+        let read_at_t2 = serde_json::json!({ "read_started_at": "2026-12-09T09:01:00.250Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(9), "bbb", &read_at_t2, t2))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 1);
+        assert_eq!(gone().await.unwrap(), vec![(4, t1)]);
+    }
+);

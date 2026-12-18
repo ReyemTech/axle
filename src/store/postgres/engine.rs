@@ -531,7 +531,9 @@ impl PostgresStore {
               WHERE NOT EXISTS (
                   SELECT 1 FROM pr_snapshots s
                    WHERE s.forge = $1 AND s.host = $2 AND s.repo_path = $3
-                     AND s.number = $4 AND s.taken_at >= $5)
+                     AND s.number = $4
+                     AND COALESCE((s.snapshot ->> 'read_started_at')::timestamptz, s.taken_at)
+                         >= $5)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  gone_at = excluded.gone_at
              WHERE excluded.gone_at > pr_gone.gone_at",
@@ -562,7 +564,8 @@ impl PostgresStore {
                     SELECT 1 FROM pr_snapshots s
                      WHERE s.scope_id = g.scope_id AND s.forge = g.forge AND s.host = g.host
                        AND s.repo_path = g.repo_path AND s.number = g.number
-                       AND s.taken_at >= g.gone_at)",
+                       AND COALESCE((s.snapshot ->> 'read_started_at')::timestamptz, s.taken_at)
+                           >= g.gone_at)",
         )
         .bind(forge)
         .bind(host)

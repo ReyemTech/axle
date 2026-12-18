@@ -546,7 +546,9 @@ impl SqliteStore {
               WHERE NOT EXISTS (
                   SELECT 1 FROM pr_snapshots s
                    WHERE s.scope_id = ?1 AND s.forge = ?2 AND s.host = ?3
-                     AND s.repo_path = ?4 AND s.number = ?5 AND s.taken_at >= ?6)
+                     AND s.repo_path = ?4 AND s.number = ?5
+                     AND julianday(COALESCE(json_extract(s.snapshot, '$.read_started_at'),
+                                            s.taken_at)) >= julianday(?6))
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  gone_at = excluded.gone_at
              WHERE excluded.gone_at > pr_gone.gone_at",
@@ -579,7 +581,8 @@ impl SqliteStore {
                      WHERE s.scope_id = ?1 AND s.scope_id = pr_gone.scope_id
                        AND s.forge = pr_gone.forge AND s.host = pr_gone.host
                        AND s.repo_path = pr_gone.repo_path AND s.number = pr_gone.number
-                       AND s.taken_at >= pr_gone.gone_at)",
+                       AND julianday(COALESCE(json_extract(s.snapshot, '$.read_started_at'),
+                                              s.taken_at)) >= julianday(pr_gone.gone_at))",
         )
         .bind(in_scope)
         .bind(forge)
