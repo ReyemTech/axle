@@ -36,7 +36,8 @@ Pass `specs` to [`task_propose_plan`](mcp-tools.md#task_propose_plan) with the p
 | `then` | The expected outcome. One line, 1 to 500 characters. |
 | `run` | The shell command that checks it: exit 0 means it holds. One line, 1 to 500 characters. |
 
-A plan has at most 20 specs. Leading and trailing spaces are trimmed. A spec that breaks a
+One line means no line breaks, tabs, other control characters or invisible formatting
+characters (zero-width, bidi), so what you read is what runs. A plan has at most 20 specs. Leading and trailing spaces are trimmed. A spec that breaks a
 rule refuses the whole plan with `invalid specs: <why>`.
 
 ## Where they live
