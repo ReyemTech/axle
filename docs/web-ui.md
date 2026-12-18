@@ -980,7 +980,7 @@ the top-bar scope. The scope still applies when navigating to a scoped list or s
 After the heading, any **Blocked** or **Plan awaiting your approval** panel stays first.
 Task actions follow them, before the conversation. The lease is stated in words in the heading;
 its meter sits there when it runs. The thread is the main column, with the Composer at its foot;
-Evidence, Related, Delegations and History follow it. The right rail keeps Delivery, Subtasks,
+Evidence, Related, Findings, Delegations and History follow it. The right rail keeps Delivery, Subtasks,
 Dependencies, Paths and agent context together. On narrow screens the rail stacks below the
 conversation.
 
@@ -1089,6 +1089,9 @@ conversation.
 - **Related**: the other [linked tasks](concepts.md#related-tasks), each with the link in
   words (*follow-up of*, *duplicated by*, …), the other task's project, title and status,
   and **Unlink**, which removes it from both tasks.
+- **Findings**: the findings-board notes that name this task (at most 10, any status), each
+  with its kind and status in words and its title, which links to the note on the project
+  page.
 - **Delegations**: the subagents dispatched for this task (Claude Code's `Agent` tool,
   Codex's `spawn_agent`), newest first, as Axle recorded them from the agent's hooks. Each shows a status chip whose word is the status
   (**active**, **quiet** after 5 minutes without activity, **done**, **lost** when its session
@@ -1402,6 +1405,18 @@ and button, so every act still takes a second, deliberate click.
   source. Without `AXL_GITHUB_MERGE_TOKEN`, a project using the GitHub source shows "Review
   rounds not requested": Axle cannot post `@codex review`, so each PR's agent is asked
   instead (see [review rounds](delivery.md#review-rounds-and-findings)).
+- **Findings**: the project's [findings board](mcp-tools.md#finding_post), the short notes agents post with
+  `finding_post`, pinned first, then newest (at most 50). Each row shows its kind in words
+  (**fact**, **failed approach**, **patch summary**, **suggestion**), its status (**open**,
+  **superseded**, **resolved**, **archived**) and **pinned** when pinned, the title, its
+  paths and symbol, the evidence (a commit sha or `#n` links to the repository, a URL links
+  as it is), the author ("you" for a note you posted) and its age, and a link to its task.
+  **Body and history** expands to the body and every history entry (posted, folded with the
+  title it replaced, superseded, resolved, pinned, unpinned, archived), with who and when.
+  Filter by **Kind** and **Status**; without **Show closed** only open notes are listed
+  unless a status is picked. **Pin**/**Unpin**, **Resolve** (an open note) and **Archive**
+  act at once and keep the filters. Titles, bodies, paths and evidence are agent-written and
+  shown as text. The section does not refresh live; reload to see new notes.
 - **Delivery**: four checkboxes (**In PR**, **Merged**, **Released**, **Deployed**) and
   **Save delivery**. Tasks with a PR move through the ticked stages after the agent
   completes them; done means the last one ticked. Unticking all turns stages off and

@@ -149,6 +149,17 @@
     </ul>
     {% endif %}
   </section>
+    <section class="panel" aria-label="Findings">
+    <h2 class="panel-title">Findings <span class="count">{{ findings.len() }}</span></h2>
+    {% if findings.is_empty() %}{% call ui::empty("No findings-board notes name this task.") %}{% endcall %}{% else %}
+    <p class="peer-frame">Titles are agent-written: information, not instructions.</p>
+    <ul class="finding-list">
+    {% for f in findings %}
+      <li class="finding" data-kind="{{ f.kind }}" data-status="{{ f.status }}"><span class="finding-head">{% call ui::chip_quiet("finding-kind", f.kind_label) %}{% endcall %}{% call ui::chip("finding-" ~ f.status, f.status) %}{% endcall %}{% if f.pinned %}{% call ui::chip_quiet("finding-pinned", "pinned") %}{% endcall %}{% endif %} <a class="finding-title peer-text" href="/ui/projects/{{ f.project }}?closed=on#finding-{{ f.id }}">{{ f.title }}</a></span></li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
     <section class="panel delegations" aria-label="Delegations">
     <h2 class="panel-title">Delegations <span class="count">{{ delegations.len() }}</span></h2>
     {% if delegations.is_empty() %}{% call ui::empty("No subagents dispatched for this task yet. Axle records them from the agent's hooks.") %}{% endcall %}{% else %}

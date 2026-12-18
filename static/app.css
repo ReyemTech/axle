@@ -1771,6 +1771,18 @@ a.chip:hover { text-decoration: underline; }
 
 /* Delegations (task page): one row per subagent; the chip's word is the status, its
    outline only echoes it. */
+.finding-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.finding-list { list-style: none; margin: 0; padding: 0; }
+.finding { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--rule); min-width: 0; }
+.finding:last-child { border-bottom: none; }
+.finding-head { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; flex-basis: 100%; min-width: 0; }
+.finding-title { font-weight: 600; }
+.finding-meta { font-size: 12.5px; overflow-wrap: anywhere; }
+.finding-meta code { font-size: 12px; }
+.finding-more { flex-basis: 100%; font-size: 12.5px; }
+.finding-history { margin: 4px 0 0; padding-left: 20px; }
+.chip[data-chip="finding-open"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip[data-chip="finding-superseded"], .chip[data-chip="finding-resolved"], .chip[data-chip="finding-archived"] { border-color: var(--rule); background: transparent; color: var(--muted); }
 .delegation-list { list-style: none; margin: 0; padding: 0; }
 .delegation { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--rule); min-width: 0; }
 .delegation:last-child { border-bottom: none; }

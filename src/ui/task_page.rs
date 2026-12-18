@@ -761,6 +761,8 @@ struct TaskPage {
     /// Other live tasks whose branches change the same files as this one's (hunks).
     regions: Vec<RegionRow>,
     delegations: Vec<DelegationRow>,
+    /// The findings-board notes linked to this task, agent-written.
+    findings: Vec<super::findings::TaskFindingRow>,
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
     /// A decision was refused because the plan changed.
@@ -1648,6 +1650,7 @@ pub(super) async fn render_task_page_with(
         overlaps,
         regions,
         delegations,
+        findings: super::findings::for_task(&*state.store, task.project_id, task.id).await?,
         evidence,
         child_picker: picker_over(
             ProjectPicker::new("child-project", "project", "Project")

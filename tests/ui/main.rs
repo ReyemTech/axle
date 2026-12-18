@@ -41,6 +41,7 @@ mod delegations;
 mod delivery_panel;
 mod delivery_signals;
 mod engine;
+mod findings;
 mod github_source;
 mod handoff;
 mod home;
