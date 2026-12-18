@@ -47,6 +47,8 @@ async fn human_creates_task_visible_on_board() {
     let task = app.state.store.get_task(id).await.unwrap().unwrap();
     assert_eq!(task.created_by, Actor::Human);
     assert_eq!(task.title, "Rotate the creds");
+    assert_eq!(task.size, axle::store::TaskSize::M);
+    assert!(task.requirements.as_slice().is_empty());
     // Published like an agent's create, so agents wake and boards update.
     let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
         .await
@@ -120,6 +122,229 @@ async fn human_creates_task_visible_on_board() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn create_form_saves_estimate_and_capability_requirements() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let project = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app
+        .post_form(
+            "/ui/tasks",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("project", &project.to_string()),
+                    ("title", "Build index"),
+                    ("size", "L"),
+                    ("estimate_rationale", "Several coupled migrations"),
+                    ("requirements", "rust, postgres"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let id: TaskId = page
+        .location
+        .unwrap()
+        .strip_prefix("/ui/tasks/")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let task = app.state.store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(task.size, axle::store::TaskSize::L);
+    assert_eq!(
+        task.requirements
+            .as_slice()
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        ["postgres", "rust"]
+    );
+    let detail = app.get(&format!("/ui/tasks/{id}"), Some(&cookie)).await;
+    assert!(detail.body.contains("Size rubric"), "{}", detail.body);
+    assert!(detail.body.contains("Several coupled migrations"));
+    assert!(detail.body.contains("requires: postgres, rust"));
+}
+
+#[tokio::test]
+async fn estimate_revision_and_profile_editor_save_without_showing_private_notes() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "claude-code").await;
+    let project = agent.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app
+        .post_form(
+            "/ui/tasks",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("project", &project.to_string()),
+                    ("title", "Revise estimate"),
+                    ("size", "M"),
+                ],
+            ),
+        )
+        .await;
+    let id = page
+        .location
+        .unwrap()
+        .trim_start_matches("/ui/tasks/")
+        .parse::<TaskId>()
+        .unwrap();
+    let mut events = app.state.bus.subscribe();
+    let page = app
+        .post_form(
+            &format!("/ui/tasks/{id}/estimate"),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("size", "XL"),
+                    ("rationale", "More integration work than expected"),
+                    ("requirements", "rust"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let task = app.state.store.get_task(id).await.unwrap().unwrap();
+    assert_eq!(task.size, axle::store::TaskSize::Xl);
+    assert_eq!(task.requirements.as_slice()[0].as_str(), "rust");
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, axle::events::Event::TaskChanged { id: changed, .. } if changed == id),
+            "{event:?}"
+        );
+    }
+
+    let svc =
+        axle::service::sizing::SizingService::new(app.state.store.clone(), app.state.clock.clone());
+    svc.set_profile(
+        axle::service::tasks::Caller::Human,
+        agent.agent.id,
+        &[axle::service::sizing::ProfileEntryInput {
+            capability: "rust".into(),
+            state: "capable".into(),
+            note: Some("PRIVATE NOTE".into()),
+        }],
+    )
+    .await
+    .unwrap();
+    let page = app
+        .get(
+            &format!("/ui/capabilities?agent={}", agent.agent.id),
+            Some(&cookie),
+        )
+        .await;
+    assert!(page.body.contains("rust=capable"));
+    assert!(!page.body.contains("PRIVATE NOTE"));
+    let page = app
+        .post_form(
+            "/ui/capabilities",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("agent", &agent.agent.id.to_string()),
+                    ("profile", "rust=incapable\ngit=unknown"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let profile = svc
+        .profile(axle::service::tasks::Caller::Human, agent.agent.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        profile.state(&axle::store::CapabilityId::parse("rust").unwrap()),
+        axle::store::CapabilityState::Incapable
+    );
+    let rust = axle::store::CapabilityId::parse("rust").unwrap();
+    assert_eq!(
+        profile.0.get(&rust).and_then(|entry| entry.note.as_deref()),
+        Some("PRIVATE NOTE")
+    );
+}
+
+#[tokio::test]
+async fn task_fit_offers_expose_lower_fit_candidates_through_show_all() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "claude-code").await;
+    let project = agent.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let svc =
+        axle::service::sizing::SizingService::new(app.state.store.clone(), app.state.clock.clone());
+    svc.set_profile(
+        axle::service::tasks::Caller::Human,
+        agent.agent.id,
+        &[axle::service::sizing::ProfileEntryInput {
+            capability: "rust".into(),
+            state: "capable".into(),
+            note: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let page = app
+        .post_form(
+            "/ui/tasks",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("project", &project.to_string()),
+                    ("title", "Postgres integration"),
+                    ("size", "L"),
+                    ("requirements", "postgres"),
+                    ("plan_first", "off"),
+                    ("start_now", "on"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let offer = app
+        .get(
+            &format!("/ui/offers?agent={}", agent.agent.id),
+            Some(&cookie),
+        )
+        .await;
+    assert!(
+        offer.body.contains("Show all 1 lower-fit tasks"),
+        "{}",
+        offer.body
+    );
+    assert!(
+        offer
+            .body
+            .contains("fit explains declared capability matches")
+    );
+    let all = app
+        .get(
+            &format!("/ui/offers?agent={}&show_all=true", agent.agent.id),
+            Some(&cookie),
+        )
+        .await;
+    assert!(all.body.contains("Postgres integration"), "{}", all.body);
+    assert!(
+        all.body.contains("fit: unknown fit: postgres"),
+        "{}",
+        all.body
+    );
+    assert!(all.body.contains("size: L"), "{}", all.body);
 }
 
 #[tokio::test]

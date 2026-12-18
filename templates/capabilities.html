@@ -1,0 +1,17 @@
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
+{% block title %}Declared capabilities{% endblock %}
+{% block content %}
+<main class="page">
+  {% call layout::page_head("Declared capabilities") %}<p>These are owner-declared skills. Axle does not discover hardware or infer capability. Notes are private and are not shown here.</p>{% endcall %}
+  {% if let Some(agent) = agent %}<p><a href="/ui/offers?agent={{ agent }}">View claimable tasks and fit</a></p>{% else %}<ul>{% for (id, label) in agents %}<li><a href="/ui/capabilities?agent={{ id }}">{{ label }}</a></li>{% endfor %}</ul>{% endif %}
+  {% if let Some(agent) = agent %}{% if let Some(token) = shell.csrf %}<form class="stack panel" method="post" action="/ui/capabilities">
+    {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="agent" value="{{ agent }}">
+    <label for="capability-profile">One capability per line: <code>identifier=capable</code>, <code>identifier=incapable</code> or <code>identifier=unknown</code></label>
+    <textarea id="capability-profile" name="profile" rows="8" spellcheck="false">{{ profile }}</textarea>
+    <p class="hint">Unlisted capabilities are unknown. This profile affects claim eligibility only when a task explicitly requires a capability.</p>
+    <button type="submit">Save declared profile</button>
+  </form>{% endif %}{% endif %}
+</main>
+{% endblock %}

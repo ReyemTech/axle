@@ -6,6 +6,7 @@
 {% call layout::page_head("Settings") %}
   <p class="muted">Your defaults apply everywhere; a project can override most of them for itself, and inherits the rest. A change saves as soon as you make it, takes effect at once, and can be undone from the note that confirms it. Agents read these settings but never change them.</p>
 {% endcall %}
+<p class="settings-capability-link">Maintain declared agent capability profiles: <a href="/ui/capabilities">Agent profiles</a>.</p>
 <div class="settings-bar">
   <p class="settings-editing">Editing: {% if let Some((_, name)) = project %}<strong>{{ name }}</strong>{% else %}<strong>Your defaults</strong>{% endif %}<span class="muted"> · change scope in the top bar</span></p>
   <form class="list-search" method="get" action="/ui/settings" role="search" hx-boost="false">

@@ -1495,7 +1495,7 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 /* ---------------------------------------------------------------- settings */
 .settings-editing { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 .settings-editing strong { color: var(--text); }
-.settings-scope { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.settings-scope, .settings-capability-link { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
 .setting { align-items: flex-start; }
 .setting-main { display: grid; gap: 2px; flex: 1 1 280px; min-width: 0; max-width: 60ch; }
 .setting-main .row-title { font-size: 14px; }

@@ -763,8 +763,9 @@ async fn store_calls_per_route() {
     budget("setting saved in place", &setting_saved, 5);
     budget("needs", &needs, 25);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    // A task page reads its external source reference for the issue link.
-    budget("task page", &task, 52);
+    // It reads the latest estimate event, or the creation event when no revision exists.
+    // A task page also reads its external source reference for the issue link.
+    budget("task page", &task, 54);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and

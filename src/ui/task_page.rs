@@ -370,6 +370,9 @@ pub struct TaskView {
     pub workspace: Option<WorkspaceView>,
     /// The task's priority (`low`, `normal`, `high`, `urgent`).
     pub priority: &'static str,
+    pub size: &'static str,
+    pub requirements: Vec<String>,
+    pub estimate_rationale: Option<String>,
     /// Not done or cancelled: the human can change the priority.
     pub can_set_priority: bool,
 }
@@ -1110,6 +1113,31 @@ pub(super) async fn render_task_page_with(
     };
     let extra = store.task_projects(id).await?;
     let (aspect, label) = state_mark(&task);
+    let estimate_event = store
+        .task_events_page(id, Some(TaskEventKind::EstimateRevised), None, 1)
+        .await?
+        .into_iter()
+        .next();
+    let estimate_rationale = match estimate_event {
+        Some(event) => event
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("rationale").or_else(|| p.get("estimate_rationale")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        None => store
+            .task_events_page(id, Some(TaskEventKind::Created), None, 1)
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|event| {
+                event.payload.and_then(|p| {
+                    p.get("estimate_rationale")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+            }),
+    };
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
     // The usage summary also needs to know whether subtasks exist, so fetch the list once.
     let kids = store
@@ -1170,6 +1198,14 @@ pub(super) async fn render_task_page_with(
         can_cancel: !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled),
         can_mark_done: crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status),
         priority: task.priority.as_str(),
+        size: crate::service::sizing::size_str(task.size),
+        requirements: task
+            .requirements
+            .as_slice()
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect(),
+        estimate_rationale,
         can_set_priority: open,
         usage: usage_line(state, id, task.project_id, !kids.is_empty()).await?,
         workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {

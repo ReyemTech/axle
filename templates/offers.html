@@ -1,0 +1,14 @@
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
+{% block title %}Task fit{% endblock %}
+{% block content %}
+<main class="page">
+  {% call layout::page_head("Claimable tasks") %}<p>For agent <code>{{ agent }}</code>. Size is an advisory estimate; fit explains declared capability matches. Unknown declarations remain eligible. The claim service still checks all hard gates.</p>{% endcall %}
+  {% if hidden > 0 && !show_all %}<p class="panel">{{ hidden }} other hard-eligible {% if hidden == 1 %}task has{% else %}tasks have{% endif %} lower or unknown fit.
+    <a href="/ui/offers?agent={{ agent }}&amp;show_all=true">Show all {{ hidden }} lower-fit tasks</a></p>{% endif %}
+  {% if rows.is_empty() %}<p class="muted">No claimable tasks fit this view.</p>{% else %}<ul class="task-list">
+    {% for row in rows %}<li><a href="/ui/tasks/{{ row.id }}">{{ row.title }}</a> <span class="task-size">size: {{ row.size }}</span> <span class="task-fit">fit: {{ row.fit }}</span></li>{% endfor %}
+  </ul>{% endif %}
+</main>
+{% endblock %}
