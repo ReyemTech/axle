@@ -1300,6 +1300,9 @@ store_matrix!(
             .await
             .unwrap();
         env.to_minute(15).await;
+        for s in [&capable, &incapable, &unknown] {
+            env.alive(s).await;
+        }
         env.mode(&capable, "pickup").await;
         let report = env.autonomy.tick().await.unwrap();
         assert_eq!(report.routed, 2);
