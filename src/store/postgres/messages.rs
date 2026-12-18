@@ -10,8 +10,8 @@ use crate::domain::{
     TokenId,
 };
 use crate::store::{
-    AttentionThresholds, InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult,
-    options_from,
+    AttentionThresholds, InboxFilter, MessageReceipt, PusherNoteRequest, Recipient, StoreError,
+    StoreResult, options_from,
 };
 
 use super::PostgresStore;
@@ -292,6 +292,44 @@ async fn assign_inbox_sequences(
 }
 
 impl PostgresStore {
+    pub(super) async fn insert_free_pusher_note(
+        &self,
+        req: &PusherNoteRequest,
+    ) -> StoreResult<Option<Message>> {
+        let mut tx = begin(&self.db).await?;
+        let eligible = sqlx::query(
+            "SELECT f.id
+               FROM tasks f
+                JOIN task_prs pr ON pr.task_id = $2 AND pr.repo = $3 AND pr.number = $4
+                JOIN tasks p ON p.id = pr.task_id
+                WHERE f.id = $1 AND f.created_by_agent_id IS NULL
+                  AND f.parent_id IS NOT NULL
+                  AND right(f.body, length($6)) = $6
+                  AND (pr.task_id = f.parent_id OR EXISTS
+                       (SELECT 1 FROM tasks sibling WHERE sibling.id = pr.task_id
+                          AND sibling.parent_id = f.parent_id))
+                  AND NOT (f.status = 'claimed' AND COALESCE(f.lease_expires_at > $5, false)
+                           AND f.owner_agent_id IS NOT NULL AND f.owner_session_id IS NOT NULL
+                           AND f.owner_session_id IS DISTINCT FROM p.owner_session_id)
+                FOR UPDATE OF f, p, pr",
+        )
+        .bind(req.followup_id.as_uuid())
+        .bind(req.pr_task_id.as_uuid())
+        .bind(&req.repo)
+        .bind(req.number)
+        .bind(req.now)
+        .bind(&req.terminal_tag)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !eligible {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, &req.message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn insert_message(
         &self,
         message: &Message,

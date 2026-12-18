@@ -3,11 +3,13 @@ use crate::common;
 use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
-use axle::domain::{Actor, Address, Importance, MessageId, ProjectId, SessionId};
+use axle::domain::{
+    Actor, Address, Importance, Message, MessageId, MessageKind, ProjectId, SessionId,
+};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{InboxFilter, MessageError, MessageService, NewMessage};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskError, TaskService};
-use axle::store::{AttentionThresholds, Store};
+use axle::store::{AttentionThresholds, PusherNoteRequest, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -2138,5 +2140,138 @@ backend_matrix!(
         assert_eq!(rows_of(&*store, acked).await, 1, "the acked row is kept");
         assert_eq!(rows_of(&*store, elsewhere).await, 0);
         assert_eq!(human_reads(&*store).await, (1, vec![pending], vec![]));
+    }
+);
+
+async fn pusher_note_fixture(
+    store: Arc<dyn Store>,
+    same_session: bool,
+) -> (
+    Env,
+    axle::domain::Task,
+    axle::domain::Task,
+    Resolved,
+    Resolved,
+) {
+    use axle::service::delivery::DeliveryService;
+    let env = Env::new(store);
+    let owner = env.session("github.com/acme/web", "owner").await;
+    let fixer = env.session("github.com/acme/web", "fixer").await;
+    let parent = env
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project_of(&owner),
+                title: "PR task".into(),
+                start_now: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    env.tasks.claim(&owner, parent.id).await.unwrap();
+    DeliveryService::new(env.store.clone(), env.clock.clone())
+        .link_pr(
+            Caller::Human,
+            parent.id,
+            "https://github.com/acme/web/pull/123",
+        )
+        .await
+        .unwrap();
+    let tag = "Axle follow-up round: github.com/acme/web#123 head rule";
+    let followup = env
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project_of(&owner),
+                parent_id: Some(parent.id),
+                title: "Follow-up".into(),
+                body: format!("fix it\n\n{tag}"),
+                start_now: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    env.tasks
+        .claim(if same_session { &owner } else { &fixer }, followup.id)
+        .await
+        .unwrap();
+    (env, parent, followup, owner, fixer)
+}
+
+fn free_pusher_request(
+    env: &Env,
+    parent: &axle::domain::Task,
+    followup: &axle::domain::Task,
+) -> PusherNoteRequest {
+    let tag = followup.body.rsplit('\n').next().unwrap().to_owned();
+    PusherNoteRequest {
+        message: Message {
+            id: MessageId::new(),
+            project_id: Some(parent.project_id),
+            from: Actor::Human,
+            to: Address::Task(parent.id),
+            subject: Some("PR branch free again".into()),
+            body: format!(
+                "Follow-up {} is done: you can push again.",
+                axle::domain::short_id(followup.id)
+            ),
+            importance: Importance::Normal,
+            task_id: Some(parent.id),
+            reply_to: None,
+            created_at: env.clock.now(),
+            kind: MessageKind::System,
+            options: Vec::new(),
+        },
+        followup_id: followup.id,
+        pr_task_id: parent.id,
+        repo: "acme/web".into(),
+        number: 123,
+        terminal_tag: tag,
+        now: env.clock.now(),
+    }
+}
+
+store_matrix!(
+    free_pusher_note_inserts_while_candidate_is_still_free,
+    |store: Arc<dyn Store>| async move {
+        let (env, parent, followup, _, _) = pusher_note_fixture(store, true).await;
+        let req = free_pusher_request(&env, &parent, &followup);
+        assert!(
+            env.store
+                .insert_free_pusher_note(&req)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+);
+
+store_matrix!(
+    free_pusher_note_guard_refuses_after_candidate_becomes_held,
+    |store: Arc<dyn Store>| async move {
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let (env, parent, followup, owner, fixer) =
+            pusher_note_fixture(pausing.clone(), true).await;
+        let req = free_pusher_request(&env, &parent, &followup);
+        let mut pause = pausing.pause_at("insert_free_pusher_note");
+        let writing_store = env.store.clone();
+        let write = tokio::spawn(async move { writing_store.insert_free_pusher_note(&req).await });
+        pause.reached().await;
+        env.tasks.release(&owner, followup.id, None).await.unwrap();
+        env.tasks.claim(&fixer, followup.id).await.unwrap();
+        pause.resume();
+        assert!(write.await.unwrap().unwrap().is_none());
+        assert!(
+            env.store
+                .task_thread(parent.id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|m| m.subject.as_deref() != Some("PR branch free again"))
+        );
     }
 );

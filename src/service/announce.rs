@@ -12,7 +12,9 @@ use crate::domain::{
 use crate::events::{Event, EventBus, TaskAudience};
 use crate::service::throttle::SessionThrottle;
 use crate::service::wake::{RouteOutcome, WakeService};
-use crate::store::{NoticeKey, NoticeKind, NoticeWoke, Store, TaskFilter, Unblocked};
+use crate::store::{
+    NoticeKey, NoticeKind, NoticeWoke, PusherNoteRequest, Store, TaskFilter, Unblocked,
+};
 
 /// The changes after which the delivery engine re-reads the task's PRs at once: status
 /// moves (claimed, released, blocked, unblocked, review, done or delivering, cancelled,
@@ -183,9 +185,9 @@ impl Notifier {
                         && p.repo.eq_ignore_ascii_case(&pr.repo)
                 });
             let thread = self.store.task_thread(owner.id).await?;
-            Ok::<_, crate::store::StoreError>(Some((owner.id, held, other, thread)))
+            Ok::<_, crate::store::StoreError>(Some((owner.id, owner.id, pr, held, other, thread)))
         };
-        let (parent, held, other, thread) = match read.await {
+        let (parent, pr_task, pr, held, other, thread) = match read.await {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err(e) => {
@@ -230,14 +232,7 @@ impl Notifier {
             }
             _ => return,
         };
-        // `task` (and the reads above) may be stale: a holder that renewed meanwhile still
-        // holds the branch. So the free note goes out only if the follow-up, read again now,
-        // is still not held. shortcut: a renewal landing between this read and the insert
-        // can still be told "free"; its own announcement re-posts "held" unless it read the
-        // thread first. A guarded store write would close that; upgrade if it shows up.
-        if subject == FREE_SUBJECT && self.held_now(task).await {
-            return;
-        }
+        // The store revalidates the pusher state atomically with a free-note insert.
         let message = Message {
             id: MessageId::new(),
             project_id: Some(task.project_id),
@@ -252,24 +247,28 @@ impl Notifier {
             kind: MessageKind::System,
             options: Vec::new(),
         };
-        match self.store.insert_message(&message, None).await {
-            Ok(stored) => self.message_created(&stored).await,
-            Err(e) => eprintln!("axl: cannot post the pusher note on task {parent}: {e}"),
-        }
-    }
-
-    /// Whether follow-up `task`, read from the store now, is held by a session other than its
-    /// PR task's owner. A failed read counts as held: no "free" note on a guess.
-    async fn held_now(&self, task: &Task) -> bool {
-        use crate::service::delivery::followup::pushers;
-        let fresh = match self.store.get_task(task.id).await {
-            Ok(Some(t)) => t,
-            Ok(None) => return false,
-            Err(_) => return true,
+        let result = if subject == FREE_SUBJECT {
+            let Some(number) = pr.number else { return };
+            let terminal_tag = task.body.rsplit('\n').next().unwrap_or_default().to_owned();
+            let guard_now = self.clock.now();
+            self.store
+                .insert_free_pusher_note(&PusherNoteRequest {
+                    message,
+                    followup_id: task.id,
+                    pr_task_id: pr_task,
+                    repo: pr.repo,
+                    number,
+                    terminal_tag,
+                    now: guard_now,
+                })
+                .await
+        } else {
+            self.store.insert_message(&message, None).await.map(Some)
         };
-        match pushers(&*self.store, vec![fresh], self.clock.now()).await {
-            Ok(p) => p.iter().any(|p| !p.owner_held()),
-            Err(_) => true,
+        match result {
+            Ok(Some(stored)) => self.message_created(&stored).await,
+            Ok(None) => {}
+            Err(e) => eprintln!("axl: cannot post the pusher note on task {parent}: {e}"),
         }
     }
 

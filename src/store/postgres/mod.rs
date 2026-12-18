@@ -1834,6 +1834,13 @@ impl Store for PostgresStore {
         PostgresStore::insert_message_once(self, message).await
     }
 
+    async fn insert_free_pusher_note(
+        &self,
+        req: &super::PusherNoteRequest,
+    ) -> StoreResult<Option<Message>> {
+        PostgresStore::insert_free_pusher_note(self, req).await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,
