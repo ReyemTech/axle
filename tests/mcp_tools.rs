@@ -3928,6 +3928,14 @@ store_matrix!(
         )
         .await;
         assert!(updated.get("overlaps").is_none(), "{updated}");
+        // A newly declared file the pushed branch does not change yet keeps the warning.
+        let updated = ok(
+            &b,
+            "task_update",
+            json!({"id": second_id, "paths": ["src/store/mod.rs", "src/store/new.rs"]}),
+        )
+        .await;
+        assert_eq!(updated["overlaps"][0]["severity"], "paths", "{updated}");
         a.cancel().await.unwrap();
         b.cancel().await.unwrap();
     }

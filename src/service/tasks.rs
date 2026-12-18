@@ -3915,10 +3915,13 @@ impl TaskService {
 
     /// Refines path overlaps with the region model (`delivery::regions`): when `mine` (the
     /// caller's tasks) and an overlapping task both have pushed hunks in `project`, the
-    /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code,
-    /// and is dropped if they only share files (other code of the same file, or no file at
-    /// all). An overlap with a task without hunks, or when `mine` has none, keeps the path
-    /// overlap (`severity` `None`). A branch both sides hold is the same work, not compared.
+    /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code.
+    /// It is dropped only when the hunks settle that nothing else is at stake: they share
+    /// files in different code, neither set was cut short, and each of the caller's
+    /// overlapping paths is a plain file its pushed branch already changes (a newly declared
+    /// path, a glob, or a staged file the branch has not pushed keeps the warning). Every
+    /// other overlap keeps the path overlap (`severity` `None`). A branch both sides hold is
+    /// the same work, not compared.
     async fn add_regions(
         &self,
         project: ProjectId,
@@ -3948,12 +3951,27 @@ impl TaskService {
                     shared.absorb(compare(&m.set, &t.set));
                 }
             }
-            if shared.severity() != Some(Severity::SameRegion) {
-                return false;
+            match shared.severity() {
+                Some(Severity::SameRegion) => {
+                    o.severity = Some(Severity::SameRegion);
+                    o.regions = shared.same_region;
+                    true
+                }
+                Some(Severity::SameFile) => {
+                    let complete = own.iter().chain(&theirs).all(|(_, r)| !r.set.truncated);
+                    let pushed = |g: &str| {
+                        !g.contains(['*', '?', '[', '{'])
+                            && own.iter().any(|(_, m)| {
+                                m.set
+                                    .files
+                                    .iter()
+                                    .any(|f| f.path == g || f.old_path.as_deref() == Some(g))
+                            })
+                    };
+                    !(complete && o.mine.iter().all(|g| pushed(g)))
+                }
+                None => true,
             }
-            o.severity = Some(Severity::SameRegion);
-            o.regions = shared.same_region;
-            true
         });
         Ok(())
     }

@@ -926,8 +926,11 @@ widened to its enclosing Rust `fn` or `impl` (or by 5 lines). `severity` says wh
 - `paths`: either task has no pushed hunks yet, so the path overlap above is all that is
   known (`regions` is empty), as before.
 
-When both branches only share files in different code, or no file at all, the task is left out
-of `overlaps`: other code of the same file needs no action. The [git guard](cli.md#git-pre-commit-guard)
+When both branches share files only in different code, the task is left out of `overlaps`:
+other code of the same file needs no action. This holds only when each of your overlapping
+paths is a plain file your pushed branch already changes, and neither branch's hunks were cut
+short. A newly declared file, a glob, a file you staged but have not pushed, or a cut set keeps
+the path warning (`severity` `paths`). The [git guard](cli.md#git-pre-commit-guard)
 gets the same `severity` and `regions` from `POST /v1/reservations/check`. There, the committer's
 side is the pushed branches of the tasks its session holds, and a same-code line ends with
 `; same code: lines 120–180 of src/…`.
