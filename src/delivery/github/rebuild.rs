@@ -87,6 +87,8 @@ struct NodeId {
 
 const REPO_ID: &str =
     "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }";
+// `updateRefs` and `RefUpdate.beforeOid` are in GitHub's public GraphQL schema (checked by
+// introspection against api.github.com on 2026-12-17); `beforeOid` is the lease.
 const UPDATE_REFS: &str =
     "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
 

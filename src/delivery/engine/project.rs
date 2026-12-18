@@ -37,6 +37,11 @@ pub const TOKEN_SCOPE: &str = "token";
 /// Fields a restack or retarget reads: while one is stale, both wait for a full read.
 const MOVE_FIELDS: FieldSet = FieldSet::of(&[SnapField::Head, SnapField::Base, SnapField::Commits]);
 
+/// The engine log's idempotency key of the auto-restack of PR `url` onto parent head `tip`.
+fn auto_restack_key(url: &str, tip: &str) -> String {
+    format!("{}:{url}:{tip}", auto_restack::RULE)
+}
+
 /// How an auto-restack decision is logged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Logged {
@@ -503,6 +508,19 @@ impl Projector {
                     }
                 }
             }
+            if branches.len() == 1
+                && self
+                    .auto_restacked(
+                        child,
+                        (child_number, child_ref),
+                        (number, parent_ref),
+                        (old_head, new_head),
+                    )
+                    .await?
+            {
+                store.claim_restack(&child.pr.url, new_head).await?;
+                continue;
+            }
             // The child may have been rebased onto this exact parent head before this
             // observation. Treat that as a completed restack so the parent projection can
             // advance instead of retrying forever because no old parent tip remains in the
@@ -680,20 +698,11 @@ impl Projector {
                     ),
                     Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
                         match restacker.apply(&ask, &commits, &overlay).await {
-                            Ok(pushed) => {
-                                self.delivery
-                                    .note_auto_restacked(
-                                        &child.task,
-                                        child_number,
-                                        child_ref,
-                                        parent_number,
-                                        parent_ref,
-                                        (old_head, new_head),
-                                        &pushed,
-                                    )
-                                    .await?;
-                                (Logged::Done, format!("{what}: pushed {pushed}"), None)
-                            }
+                            Ok(pushed) => (
+                                Logged::Done,
+                                format!("{what}: pushed {pushed}"),
+                                Some(pushed),
+                            ),
                             Err(class) => (
                                 Logged::Failed,
                                 format!("not {what}: the push failed"),
@@ -711,14 +720,16 @@ impl Projector {
             Logged::Failed => (DecisionKind::Action, ActionOutcome::Failed),
         };
         let key = snap.repo.key(child_number);
-        let idem = format!("{}:{}:{new_head}", auto_restack::RULE, child.pr.url);
+        let idem = auto_restack_key(&child.pr.url, new_head);
+        // On `Done` the third word is the pushed head, not an error class.
+        let pushed = class.as_deref().filter(|_| done);
         let detail = serde_json::json!({
             "parent_number": parent_number,
             "old_parent_tip": old_head,
             "new_parent_tip": new_head,
+            "pushed": pushed,
         });
-        // A log failure must not undo a push that happened; it is only logged.
-        if let Err(e) = store
+        let logged = store
             .record_engine_action(&EngineActionWrite {
                 key: &key,
                 head_sha: seen,
@@ -734,20 +745,81 @@ impl Projector {
                     ActionMode::Shadow
                 },
                 outcome: out,
-                error_class: class.as_deref(),
+                error_class: class.as_deref().filter(|_| !done),
                 credential: None,
                 detail: &detail,
                 source: None,
                 now: self.delivery.clock().now(),
             })
-            .await
-        {
-            eprintln!(
+            .await;
+        match (logged, pushed) {
+            // The `Done` row is what `auto_restacked` finds to tell the owner if the note
+            // below is lost; without it the error retries the projection.
+            (Err(e), Some(_)) => return Err(e.into()),
+            (Err(e), None) => eprintln!(
                 "axl: auto-restack log of {}#{child_number}: {e}",
                 snap.repo.path
-            );
+            ),
+            (Ok(_), Some(pushed)) => {
+                self.delivery
+                    .note_auto_restacked(
+                        &child.task,
+                        child_number,
+                        child_ref,
+                        parent_number,
+                        parent_ref,
+                        (old_head, new_head),
+                        pushed,
+                    )
+                    .await?;
+            }
+            (Ok(_), None) => {}
         }
         Ok(done)
+    }
+
+    /// Whether Axle already pushed this child's restack onto `new_head` (a `Done` row in the
+    /// engine log): its note is posted again if it was lost (it is posted once), so an
+    /// error after the push never leaves the owner untold.
+    async fn auto_restacked(
+        &self,
+        child: &InFlight,
+        (child_number, child_ref): (i64, &str),
+        (parent_number, parent_ref): (i64, &str),
+        (old_head, new_head): (&str, &str),
+    ) -> Result<bool, DeliveryError> {
+        if self.restacker.is_none() {
+            return Ok(false);
+        }
+        let rows = self
+            .delivery
+            .store()
+            .list_engine_actions(&crate::store::EngineActionFilter {
+                idempotency_key: Some(auto_restack_key(&child.pr.url, new_head)),
+                outcome: Some(ActionOutcome::Done),
+                include_terminal_skips: true,
+                limit: 1,
+                ..Default::default()
+            })
+            .await?;
+        let Some(pushed) = rows
+            .first()
+            .and_then(|r| r.detail["pushed"].as_str().map(str::to_string))
+        else {
+            return Ok(false);
+        };
+        self.delivery
+            .note_auto_restacked(
+                &child.task,
+                child_number,
+                child_ref,
+                parent_number,
+                parent_ref,
+                (old_head, new_head),
+                &pushed,
+            )
+            .await?;
+        Ok(true)
     }
 
     /// The branch may have received ordinary commits after the last parent rewrite, without
