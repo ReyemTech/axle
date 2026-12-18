@@ -9,6 +9,8 @@ mod common;
 
 #[path = "../delivery_merge.rs"]
 mod delivery_merge;
+#[path = "../delivery_merge_guard.rs"]
+mod delivery_merge_guard;
 #[path = "../delivery_nudge.rs"]
 mod delivery_nudge;
 #[path = "../delivery_signals.rs"]

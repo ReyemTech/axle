@@ -316,7 +316,21 @@ impl Engine {
                 (self.log)(format!("engine: resume late links: {e}"));
             }
         }
-        report.decided = self.rules.run().await.prs;
+        // The follow-up guard before every rule pass, so a pause it sets holds this pass's
+        // merges: merges can change without a finished job (a failed observation keeps what
+        // it read before the error) and so can its settings. A guard that could not judge
+        // holds the whole pass (fail closed: it may be the one that pauses auto-merge).
+        let guarded = match Box::pin(self.delivery.auto_merge_guard()).await {
+            Ok(_) => true,
+            Err(e) => {
+                errored = true;
+                (self.log)(format!("engine: auto-merge guard: {e}; rule pass held"));
+                false
+            }
+        };
+        if guarded {
+            report.decided = self.rules.run().await.prs;
+        }
         // A follow-up round its creator left open on a PR that ended meanwhile: no
         // projection reaches a terminal PR again. Boxed: the leader loop's stack is tight.
         if reconcile

@@ -1797,3 +1797,60 @@ async fn health_shows_webhook_patch_drift_by_field_and_event() {
         ["3", "2", "1"]
     );
 }
+
+/// The Health tab's auto-merge follow-up guard: one row per project with auto-merge and the
+/// guard on, with its rate, threshold, sample and state; none says so.
+#[tokio::test]
+async fn engine_health_shows_the_auto_merge_guard() {
+    use axle::clock::Clock;
+    use axle::settings::SettingScope;
+    use serde_json::json;
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        page.text()
+            .contains("No project runs auto-merge with the guard on."),
+        "{}",
+        page.body
+    );
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let project = alice.project.as_ref().unwrap().id;
+    let now = app.clock.now();
+    for (key, value) in [
+        ("delivery.auto_merge", json!("on")),
+        ("delivery.auto_merge_guard", json!("pause")),
+        ("delivery.auto_merge_guard_rate", json!(150)),
+    ] {
+        app.state
+            .store
+            .put_setting(
+                SettingScope::Project(project),
+                key,
+                Some(&value),
+                "human",
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let row = select_texts(&page, &format!("tr[data-guard-project=\"{project}\"] td"));
+    assert_eq!(
+        row,
+        [
+            alice.project.as_ref().unwrap().display_name.clone(),
+            "pause".to_string(),
+            "no merges".to_string(),
+            "above 150 per 1,000, at least 20 merges".to_string(),
+            "Not judged: 0 of the 20 merges it needs".to_string(),
+        ]
+    );
+    assert!(
+        page.text().contains("Pause auto-merge is off"),
+        "{}",
+        page.body
+    );
+}

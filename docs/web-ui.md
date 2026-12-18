@@ -521,7 +521,14 @@ decided and did (it runs whenever a GitHub credential is configured, see
 a pull request. Engine status and history are server-wide, regardless of the selected project
 scope, because the engine runs and reconciles across the server.
 
-On the **Health** tab, under its panel, **Rule owners** lists every rule with who acts for it under your defaults,
+On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project
+whose auto-merge and [follow-up guard](delivery.md#the-follow-up-guard) are on: the guard's
+mode, the follow-up rate over the last 30 days (follow-ups of merges), the threshold and
+minimum merges, and its state (not judged on too few merges, under the threshold, warned,
+paused auto-merge, or resumed by you and waiting for a new follow-up), with whether Pause
+auto-merge is on.
+
+Under it, **Rule owners** lists every rule with who acts for it under your defaults,
 as a word and in words: **engine** (the engine acts: every built-in rule) or **shadow** (the
 engine records only: an embedder's rule until it is set to engine), and why (built-in, not
 set, set in `delivery.engine_rules`, or an ignored entry for a built-in rule). Projects with
@@ -1673,6 +1680,9 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.pr_labels` | JSON `{"mode": "shadow" or "live", "names": {key: name}}` | Pull request labels: record the labels Axle would apply (shadow) or create and reconcile them (live, needs Issues: write), with optional names of your own. Edited as a mode and `key = Name` lines, see [Pull request labels](#lists-of-globs). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
+| `delivery.auto_merge_guard` | off, warn, pause | Auto-merge: what the follow-up guard does when the follow-up rate is too high ([the guard](delivery.md#the-follow-up-guard)). |
+| `delivery.auto_merge_guard_rate` | 1–1000 | Auto-merge: the guard's threshold, follow-ups per 1,000 merges. |
+| `delivery.auto_merge_guard_min_merges` | 5–1000 | Auto-merge: the fewest merges the guard judges. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |

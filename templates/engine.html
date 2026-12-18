@@ -24,6 +24,6 @@
   {% if s.groups.is_empty() && s.filtered %}<p class="muted">Every stage rule runs for this project.</p>{% endif %}
   {% if s.hidden > 0 %}<p class="muted engine-stage-hidden">{{ s.hidden_text() }}</p>{% endif %}
 </section>
-{% endif %}{% if label_permission_notice %}<aside class="notice warning" role="status"><strong>Pull-request labels need GitHub permission.</strong> The GitHub App was denied label management. Grant <strong>Issues: write</strong> to the App and approve the updated installation permissions; the engine will retry on a new push.</aside>{% endif %}{% include "_engine_owners.html" %}{% endif %}
+{% endif %}{% if label_permission_notice %}<aside class="notice warning" role="status"><strong>Pull-request labels need GitHub permission.</strong> The GitHub App was denied label management. Grant <strong>Issues: write</strong> to the App and approve the updated installation permissions; the engine will retry on a new push.</aside>{% endif %}{% include "_engine_guard.html" %}{% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
 {% endblock %}
