@@ -24,7 +24,7 @@ mod job;
 mod routes;
 mod server;
 mod subscriber;
-mod supervisor;
+pub(crate) mod supervisor;
 pub(crate) mod tools;
 
 /// The task lifecycle policy (`ServerBuilder::with_lifecycle_policy`).
