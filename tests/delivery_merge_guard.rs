@@ -10,6 +10,7 @@ use axle::clock::TestClock;
 use axle::delivery::followups::{RevertMarks, revert_marks};
 use axle::domain::{Importance, ProjectDelivery, ProjectId, SessionId};
 use axle::service::delivery::DeliveryService;
+use axle::service::delivery::merge_guard::STATE_KEY;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::settings::{Effective, SettingScope};
 use axle::store::{AttentionThresholds, DeliveryMergeWrite, Store};
@@ -223,3 +224,35 @@ store_matrix!(a_warned_project_pauses_once_set_to_pause, |store: Arc<
     assert_eq!(notes(&*store).await.len(), 2);
     assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
 });
+
+store_matrix!(
+    switching_the_guard_off_forgets_what_it_acted_on,
+    |store: Arc<dyn Store>| async move {
+        let (delivery, project) = setup(&store, &[]).await;
+        assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+        let scope = SettingScope::Project(project);
+        let guard = |mode: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .put_setting(
+                        scope,
+                        "delivery.auto_merge_guard",
+                        Some(&json!(mode)),
+                        "human",
+                        T0,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        guard("off").await;
+        assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+        let rows = store.list_settings(scope).await.unwrap();
+        assert!(!rows.iter().any(|r| r.key == STATE_KEY), "{rows:?}");
+        // Back on, the same window is a fresh rise: it warns again.
+        guard("warn").await;
+        assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+        assert_eq!(notes(&*store).await.len(), 2);
+    }
+);

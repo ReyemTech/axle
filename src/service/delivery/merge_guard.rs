@@ -168,6 +168,16 @@ pub async fn views(
     store: &dyn Store,
     now: OffsetDateTime,
 ) -> Result<(Vec<GuardView>, bool), StoreError> {
+    let (views, paused, _) = views_and_stale(store, now).await?;
+    Ok((views, paused))
+}
+
+/// `views`, and the projects not watched now that still hold a guard state: one switched
+/// off keeps none, so switching it back on judges afresh.
+async fn views_and_stale(
+    store: &dyn Store,
+    now: OffsetDateTime,
+) -> Result<(Vec<GuardView>, bool, Vec<ProjectId>), StoreError> {
     let mut user = Vec::new();
     let mut own: std::collections::HashMap<ProjectId, Vec<StoredSetting>> = Default::default();
     for (scope, row) in store.all_settings().await? {
@@ -178,14 +188,17 @@ pub async fn views(
     }
     let paused = Effective::resolve(&user, None).auto_merge_paused();
     let mut out = Vec::new();
+    let mut stale = Vec::new();
     for p in store.list_projects().await? {
         let rows = own.remove(&p.id).unwrap_or_default();
         let settings = Effective::resolve(&user, Some(&rows));
-        if let Some(v) = view(store, &p, &settings, &rows, now).await? {
-            out.push(v);
+        match view(store, &p, &settings, &rows, now).await? {
+            Some(v) => out.push(v),
+            None if rows.iter().any(|r| r.key == STATE_KEY) => stale.push(p.id),
+            None => {}
         }
     }
-    Ok((out, paused))
+    Ok((out, paused, stale))
 }
 
 impl DeliveryService {
@@ -194,7 +207,10 @@ impl DeliveryService {
     /// The projects it acted on.
     pub async fn auto_merge_guard(&self) -> Result<Vec<ProjectId>, DeliveryError> {
         let now = self.clock.now();
-        let (views, mut paused) = views(&*self.store, now).await?;
+        let (views, mut paused, stale) = views_and_stale(&*self.store, now).await?;
+        for p in stale {
+            self.put_state(SettingScope::Project(p), None, now).await?;
+        }
         let mut acted = Vec::new();
         for v in views {
             let scope = SettingScope::Project(v.project);

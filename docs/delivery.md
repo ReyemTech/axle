@@ -1312,8 +1312,8 @@ up when it acted, and acts again only when another one is (or when a project it 
 warned is switched to `pause`). So when you turn Pause
 auto-merge off in Settings, it does not pause again on the same data, nor because a plain
 merge arrived; a new revert or fix-forward while the rate is still too high does pause
-again. Once the rate drops to the threshold or under (or the sample below its minimum), it
-forgets, and the next rise acts afresh. It never resumes auto-merge on its own. The Engine
+again. Once the rate drops to the threshold or under (or the sample below its minimum), or
+the guard or auto-merge is switched off, it forgets, and the next rise acts afresh. It never resumes auto-merge on its own. The Engine
 page's Health tab shows each watched project's rate, threshold, sample and state, and
 whether Pause auto-merge is on. If the guard cannot read what it needs, the engine holds
 that whole rule pass rather than let auto-merge run unchecked, and tries again on its next
