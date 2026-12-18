@@ -27,13 +27,18 @@ struct Env {
     task: TaskId,
 }
 
-async fn resolve(store: &Arc<dyn Store>, clock: &TestClock, key: &str) -> Resolved {
+async fn resolve(
+    store: &Arc<dyn Store>,
+    clock: &TestClock,
+    key: &str,
+    folder: Option<&str>,
+) -> Resolved {
     IdentityService::resolve(
         &**store,
         clock,
         IdentityInput {
             project_key: Some(key.into()),
-            folder: None,
+            folder: folder.map(str::to_string),
             host: "mac".into(),
             harness: "claude-code".into(),
             session: SessionId::new(),
@@ -47,7 +52,7 @@ async fn resolve(store: &Arc<dyn Store>, clock: &TestClock, key: &str) -> Resolv
 impl Env {
     async fn new(store: Arc<dyn Store>) -> Self {
         let clock = Arc::new(TestClock::new(T0));
-        let me = resolve(&store, &clock, "github.com/acme/findings").await;
+        let me = resolve(&store, &clock, "github.com/acme/findings", None).await;
         let project = me.project.as_ref().unwrap().id;
         let tasks = TaskService::new(
             store.clone(),
@@ -484,7 +489,7 @@ store_matrix!(
                 ..note(
                     &env,
                     FindingKind::Fact,
-                    "Box::pin in tests",
+                    "Box::pin in tests, été",
                     &store_paths,
                     None,
                     0,
@@ -524,6 +529,15 @@ store_matrix!(
         assert_eq!(
             by(FindingFilter {
                 query: Some("STACK debug"),
+                ..env.filter()
+            })
+            .await,
+            vec![a.id]
+        );
+        // Case folds beyond ASCII on both backends.
+        assert_eq!(
+            by(FindingFilter {
+                query: Some("ÉTÉ"),
                 ..env.filter()
             })
             .await,
@@ -633,7 +647,8 @@ store_matrix!(embeddings_are_kept_until_the_text_changes, |store: Arc<
         id: f.id,
         model: "m1",
         vector: &v,
-        seen_updated_at: f.updated_at,
+        title: &f.title,
+        body: &f.body,
     };
     assert!(s.set_finding_embedding(&write).await.unwrap());
     let got = s
@@ -659,7 +674,8 @@ store_matrix!(embeddings_are_kept_until_the_text_changes, |store: Arc<
             .len(),
         1
     );
-    // A fold clears the vector, and a vector of the old text no longer lands.
+    // A fold clears the vector, and a vector of the old text no longer lands, even when
+    // the fold carries the same timestamp.
     let folded = s
         .post_finding(&note(
             &env,
@@ -667,7 +683,7 @@ store_matrix!(embeddings_are_kept_until_the_text_changes, |store: Arc<
             "a, again",
             &paths,
             Some("x"),
-            1,
+            0,
         ))
         .await
         .unwrap()
@@ -697,3 +713,76 @@ store_matrix!(embeddings_are_kept_until_the_text_changes, |store: Arc<
             .is_empty()
     );
 });
+
+store_matrix!(
+    a_moved_project_s_notes_fold_and_list_under_the_target,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let clock = TestClock::new(T0);
+        let local = resolve(
+            &env.store,
+            &clock,
+            "local/mac/notes",
+            Some("0123456789abcdef"),
+        )
+        .await;
+        let local_project = local.project.as_ref().unwrap().id;
+        let paths = strings(&["src/a.rs"]);
+        let old = env
+            .store
+            .post_finding(&NewProjectFinding {
+                project: local_project,
+                author: Some(local.agent.id),
+                ..note(
+                    &env,
+                    FindingKind::Fact,
+                    "before the move",
+                    &paths,
+                    Some("x"),
+                    0,
+                )
+            })
+            .await
+            .unwrap()
+            .finding;
+        env.store
+            .move_project(local_project, env.project, T0)
+            .await
+            .unwrap();
+        // Listed under the target, and a post there folds into it rather than adding a twin.
+        let listed = list_ids(&*env.store, env.filter()).await;
+        assert_eq!(listed, vec![old.id]);
+        let again = env
+            .store
+            .post_finding(&note(
+                &env,
+                FindingKind::Fact,
+                "after the move",
+                &paths,
+                Some("x"),
+                1,
+            ))
+            .await
+            .unwrap();
+        assert!(again.folded);
+        assert_eq!(again.finding.id, old.id);
+        // A post on the retired id lands on the target too.
+        let via_old = env
+            .store
+            .post_finding(&NewProjectFinding {
+                project: local_project,
+                ..note(
+                    &env,
+                    FindingKind::Fact,
+                    "via the old id",
+                    &paths,
+                    Some("x"),
+                    2,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(via_old.finding.id, old.id);
+        assert_eq!(list_ids(&*env.store, env.filter()).await, vec![old.id]);
+    }
+);

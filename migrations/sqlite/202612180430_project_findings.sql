@@ -6,8 +6,9 @@
 -- and the symbol (NULL when either is missing: such notes never fold), and at most one open
 -- row per project, kind and fold key exists. `paths` and `tags` are JSON arrays of text.
 -- `embedding` is the note's vector as little-endian f32 bytes, written by
--- `set_finding_embedding` and cleared whenever title or body change. Keyword search scans
--- title and body (a project holds hundreds of notes, not millions), so no FTS table.
+-- `set_finding_embedding` and cleared whenever title or body change. `search` is title and
+-- body lower-cased in Rust; keyword search scans it (a project holds hundreds of notes, not
+-- millions), so no FTS table.
 -- `project_finding_events` is the history: one row per change, `previous` the replaced
 -- values as JSON. Additive only: new tables, no rows written.
 CREATE UNIQUE INDEX IF NOT EXISTS projects_scope_id_id ON projects(scope_id, id);
@@ -32,6 +33,7 @@ CREATE TABLE project_findings (
     author_agent_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    search TEXT NOT NULL DEFAULT '',
     embedding BLOB,
     embedding_model TEXT,
     embedding_dim INTEGER,

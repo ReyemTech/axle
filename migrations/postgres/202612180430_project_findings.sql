@@ -3,8 +3,8 @@
 -- migrations/sqlite/202612180430_project_findings.sql (see there for the columns).
 --
 -- `embedding` is the note's vector as little-endian f32 bytes (bytea, as SQLite's BLOB, so
--- both backends bind the same value). Keyword search scans title and body in both backends,
--- so no tsvector. Additive only: new tables, no rows written.
+-- both backends bind the same value). Keyword search scans `search` (title and body lower-cased
+-- in Rust) in both backends, so no tsvector. Additive only: new tables, no rows written.
 SET LOCAL lock_timeout = '5s';
 CREATE TABLE project_findings (
     scope_id uuid NOT NULL DEFAULT axl_current_scope(),
@@ -25,6 +25,7 @@ CREATE TABLE project_findings (
     author_agent_id uuid,
     created_at timestamptz NOT NULL,
     updated_at timestamptz NOT NULL,
+    search text NOT NULL DEFAULT '',
     embedding bytea,
     embedding_model text,
     embedding_dim integer,

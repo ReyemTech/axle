@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, status_step,
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -125,13 +125,16 @@ impl SqliteStore {
         };
         let now = ts::enc(f.now);
         let task = f.task.map(|t| t.to_string());
+        let search = search_text(f.title, f.body);
         // BEGIN IMMEDIATE holds the one write lock: the open row read here is the one updated.
         let open: Option<String> = match &fold {
             Some(key) => {
                 sqlx::query_scalar(
                     "SELECT id FROM project_findings
-                      WHERE scope_id = ?1 AND project_id = ?2 AND kind = ?3 AND fold_key = ?4
-                        AND status = 'open'",
+                      WHERE scope_id = ?1 AND kind = ?3 AND fold_key = ?4 AND status = 'open'
+                        AND (project_id = ?2 OR project_id IN
+                             (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
+                      ORDER BY updated_at DESC LIMIT 1",
                 )
                 .bind(in_scope)
                 .bind(&project)
@@ -151,7 +154,8 @@ impl SqliteStore {
                     "UPDATE project_findings
                         SET title = ?3, body = ?4, evidence = ?5, paths = ?6, symbol = ?7,
                             task_id = COALESCE(?8, task_id), tags = ?9, updated_at = ?10,
-                            embedding = NULL, embedding_model = NULL, embedding_dim = NULL
+                            search = ?11, embedding = NULL, embedding_model = NULL,
+                            embedding_dim = NULL
                       WHERE scope_id = ?1 AND id = ?2 AND status = 'open'",
                 )
                 .bind(in_scope)
@@ -164,6 +168,7 @@ impl SqliteStore {
                 .bind(&task)
                 .bind(json_text(f.tags))
                 .bind(&now)
+                .bind(&search)
                 .execute(&mut *tx)
                 .await?;
                 let prev = fold_previous(&before);
@@ -185,9 +190,9 @@ impl SqliteStore {
                     "INSERT INTO project_findings
                             (scope_id, id, project_id, kind, title, body, evidence, paths, symbol,
                              fold_key, task_id, tags, status, pinned, author_agent_id, created_at,
-                             updated_at)
+                             updated_at, search)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', 0, ?13,
-                             ?14, ?14)",
+                             ?14, ?14, ?15)",
                 )
                 .bind(in_scope)
                 .bind(&id)
@@ -203,6 +208,7 @@ impl SqliteStore {
                 .bind(json_text(f.tags))
                 .bind(author.map(|a| a.to_string()))
                 .bind(&now)
+                .bind(&search)
                 .execute(&mut *tx)
                 .await?;
                 event(
@@ -222,8 +228,9 @@ impl SqliteStore {
         if let (FindingKind::Failed, Some(key)) = (f.kind, &fold) {
             let ids: Vec<String> = sqlx::query_scalar(
                 "UPDATE project_findings SET status = 'superseded', superseded_by = ?5
-                  WHERE scope_id = ?1 AND project_id = ?2 AND kind = ?3 AND fold_key = ?4
-                    AND status = 'open'
+                  WHERE scope_id = ?1 AND kind = ?3 AND fold_key = ?4 AND status = 'open'
+                    AND (project_id = ?2 OR project_id IN
+                         (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
                  RETURNING id",
             )
             .bind(in_scope)
@@ -277,7 +284,7 @@ impl SqliteStore {
                      (SELECT 1 FROM json_each(f.paths) p, json_each(?8) w
                        WHERE substr(p.value, 1, length(w.value)) = w.value))
                 AND NOT EXISTS (SELECT 1 FROM json_each(?9) w
-                                 WHERE instr(lower(f.title || ' ' || f.body), w.value) = 0)
+                                 WHERE instr(f.search, w.value) = 0)
               ORDER BY pinned DESC, updated_at DESC, id DESC
               LIMIT ?10"
         ))
@@ -383,14 +390,15 @@ impl SqliteStore {
         let done = sqlx::query(
             "UPDATE project_findings
                 SET embedding = ?4, embedding_model = ?5, embedding_dim = ?6
-              WHERE scope_id = ?1 AND id = ?2 AND updated_at = ?3",
+              WHERE scope_id = ?1 AND id = ?2 AND title = ?3 AND body = ?7",
         )
         .bind(in_scope)
         .bind(w.id.to_string())
-        .bind(ts::enc(w.seen_updated_at))
+        .bind(w.title)
         .bind(embedding_bytes(w.vector))
         .bind(w.model)
         .bind(w.vector.len() as i64)
+        .bind(w.body)
         .execute(&mut *tx)
         .await?
         .rows_affected();

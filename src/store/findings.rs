@@ -4,9 +4,12 @@
 //!   and [`fold_key`] (updating it and recording a `folded` event with the replaced values);
 //!   a `failed` note also supersedes the open `patch_summary` with that fold key;
 //! - `set_finding_status` resolves, archives, pins or unpins, guarded on the current state;
-//! - `set_finding_embedding` stores a vector only while the note's text is the one embedded
-//!   (`updated_at` unchanged); a fold clears it, so `list_findings_needing_embedding` lists
-//!   the note again.
+//! - `set_finding_embedding` stores a vector only while the note's title and body are the
+//!   ones embedded; a fold clears it, so `list_findings_needing_embedding` lists the note
+//!   again.
+//!
+//! Keyword search matches lower-cased terms against `search`, the title and body lower-cased
+//! in Rust when written, so both backends fold case alike (SQLite's `lower()` is ASCII only).
 //!
 //! `updated_at` moves only when the text does (post or fold); status changes are events.
 
@@ -192,8 +195,9 @@ pub struct FindingEmbeddingWrite<'a> {
     pub id: FindingId,
     pub model: &'a str,
     pub vector: &'a [f32],
-    /// The note's `updated_at` when its text was read: a newer text keeps the vector out.
-    pub seen_updated_at: OffsetDateTime,
+    /// The title and body the vector was computed from: another text keeps it out.
+    pub title: &'a str,
+    pub body: &'a str,
 }
 
 /// A path as notes store it: trimmed, `\` as `/`, no leading `./` or `/`.
@@ -217,6 +221,11 @@ pub fn fold_key(paths: &[String], symbol: Option<&str>) -> Option<String> {
     let path = normalise_path(paths.first()?);
     let symbol = symbol?.trim();
     (!path.is_empty() && !symbol.is_empty()).then(|| format!("{path}#{symbol}"))
+}
+
+/// The `search` column: title and body, lower-cased as the query terms are.
+pub(crate) fn search_text(title: &str, body: &str) -> String {
+    format!("{title}\n{body}").to_lowercase()
 }
 
 /// The lower-cased search terms of a keyword query.

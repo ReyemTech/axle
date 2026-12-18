@@ -57,7 +57,8 @@ pg_scope_matrix!(
             id: f.id,
             model: "m",
             vector: &[1.0],
-            seen_updated_at: f.updated_at,
+            title: &f.title,
+            body: &f.body,
         };
         assert!(!w.b.set_finding_embedding(&write).await.unwrap());
         assert_eq!(w.a.get_finding(f.id).await.unwrap(), in_a);

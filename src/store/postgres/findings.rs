@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, FindingId};
 use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, status_step,
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -121,6 +121,7 @@ impl PostgresStore {
             None => None,
         };
         let task = f.task.map(|t| t.as_uuid());
+        let search = search_text(f.title, f.body);
         // Fold into the open row, or insert one. A concurrent post with the same fold key
         // makes the insert do nothing (the open-fold unique index), once that post commits;
         // the next round then sees its row and folds into it.
@@ -131,8 +132,10 @@ impl PostgresStore {
                 Some(key) => {
                     sqlx::query_scalar(
                         "SELECT id FROM project_findings
-                          WHERE project_id = $1 AND kind = $2 AND fold_key = $3
-                            AND status = 'open'
+                          WHERE kind = $2 AND fold_key = $3 AND status = 'open'
+                            AND (project_id = $1 OR project_id IN
+                                 (SELECT id FROM projects WHERE merged_into = $1))
+                          ORDER BY updated_at DESC LIMIT 1
                             FOR UPDATE",
                     )
                     .bind(project)
@@ -151,7 +154,8 @@ impl PostgresStore {
                     "UPDATE project_findings
                         SET title = $2, body = $3, evidence = $4, paths = $5, symbol = $6,
                             task_id = COALESCE($7, task_id), tags = $8, updated_at = $9,
-                            embedding = NULL, embedding_model = NULL, embedding_dim = NULL
+                            search = $10, embedding = NULL, embedding_model = NULL,
+                            embedding_dim = NULL
                       WHERE id = $1 AND status = 'open'",
                 )
                 .bind(open)
@@ -163,6 +167,7 @@ impl PostgresStore {
                 .bind(task)
                 .bind(json(f.tags))
                 .bind(f.now)
+                .bind(&search)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -187,9 +192,10 @@ impl PostgresStore {
             let done = sqlx::query(
                 "INSERT INTO project_findings
                         (id, project_id, kind, title, body, evidence, paths, symbol, fold_key,
-                         task_id, tags, status, pinned, author_agent_id, created_at, updated_at)
+                         task_id, tags, status, pinned, author_agent_id, created_at, updated_at,
+                         search)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'open', false, $12, $13,
-                         $13)
+                         $13, $14)
                  ON CONFLICT DO NOTHING",
             )
             .bind(new)
@@ -205,6 +211,7 @@ impl PostgresStore {
             .bind(json(f.tags))
             .bind(author.map(|a| a.as_uuid()))
             .bind(f.now)
+            .bind(&search)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -221,7 +228,9 @@ impl PostgresStore {
         if let (FindingKind::Failed, Some(key)) = (f.kind, &fold) {
             let ids: Vec<Uuid> = sqlx::query_scalar(
                 "UPDATE project_findings SET status = 'superseded', superseded_by = $4
-                  WHERE project_id = $1 AND kind = $2 AND fold_key = $3 AND status = 'open'
+                  WHERE kind = $2 AND fold_key = $3 AND status = 'open'
+                    AND (project_id = $1 OR project_id IN
+                         (SELECT id FROM projects WHERE merged_into = $1))
                  RETURNING id",
             )
             .bind(project)
@@ -271,7 +280,7 @@ impl PostgresStore {
                      (SELECT 1 FROM jsonb_array_elements_text(f.paths) p, unnest($7::text[]) w
                        WHERE starts_with(p, w)))
                 AND NOT EXISTS (SELECT 1 FROM unnest($8::text[]) w
-                                 WHERE strpos(lower(f.title || ' ' || f.body), w) = 0)
+                                 WHERE strpos(f.search, w) = 0)
               ORDER BY pinned DESC, updated_at DESC, id DESC
               LIMIT $9"
         ))
@@ -364,13 +373,14 @@ impl PostgresStore {
         let done = sqlx::query(
             "UPDATE project_findings
                 SET embedding = $3, embedding_model = $4, embedding_dim = $5
-              WHERE id = $1 AND updated_at = $2",
+              WHERE id = $1 AND title = $2 AND body = $6",
         )
         .bind(w.id.as_uuid())
-        .bind(w.seen_updated_at)
+        .bind(w.title)
         .bind(embedding_bytes(w.vector))
         .bind(w.model)
         .bind(dim)
+        .bind(w.body)
         .execute(&mut *tx)
         .await?
         .rows_affected();
