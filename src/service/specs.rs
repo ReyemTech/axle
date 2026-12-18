@@ -32,7 +32,7 @@ pub struct Spec {
 
 /// `specs` trimmed, or why they are refused: more than `MAX_SPECS`, a name outside
 /// `[a-z0-9-]` or longer than `NAME_MAX`, a repeated name, or a blank, multi-line or too
-/// long `given`/`when`/`then`/`run`.
+/// long `given`/`when`/`then`/`run` (one line: no control characters, so no hidden escapes).
 pub fn validate(specs: Vec<Spec>) -> Result<Vec<Spec>, String> {
     if specs.len() > MAX_SPECS {
         return Err(format!("at most {MAX_SPECS} specs (got {})", specs.len()));
@@ -56,7 +56,10 @@ pub fn validate(specs: Vec<Spec>) -> Result<Vec<Spec>, String> {
         }
         let line = |field: &str, text: String| {
             let text = text.trim().to_string();
-            if text.is_empty() || text.chars().count() > TEXT_MAX || text.contains(['\n', '\r']) {
+            if text.is_empty()
+                || text.chars().count() > TEXT_MAX
+                || text.chars().any(char::is_control)
+            {
                 Err(format!(
                     "spec `{name}`: `{field}` must be one line of 1 to {TEXT_MAX} characters"
                 ))
@@ -140,6 +143,9 @@ mod tests {
         let mut long = spec("x");
         long.run = "é".repeat(501);
         assert!(validate(vec![long]).is_err());
+        let mut escape = spec("x");
+        escape.run = "ls\x1b[2K".into();
+        assert!(validate(vec![escape]).is_err());
         let mut blank = spec("x");
         blank.given = "  ".into();
         assert!(validate(vec![blank]).is_err());
