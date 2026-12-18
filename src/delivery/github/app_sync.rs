@@ -208,7 +208,8 @@ pub fn diff(desired: &Desired, app: &AppSettings, hook: &HookConfig) -> AppDiff 
     }
 }
 
-fn is_org(kind: &str) -> bool {
+/// Whether a GitHub account `type` is an organization (not a user).
+pub fn is_org(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("organization")
 }
 

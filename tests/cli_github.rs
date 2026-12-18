@@ -1632,3 +1632,46 @@ async fn repos_sync_json_and_unknown_installation() {
     .await;
     assert!(err.is_err());
 }
+
+/// GitHub never grants organization permissions to a personal installation, so one that
+/// lacks them has no drift; an organization installation lacking them still does.
+#[tokio::test]
+async fn organization_permissions_are_asked_only_of_organizations() {
+    use axle::service::github_app_sync::check;
+    let mut perms = full_perms();
+    perms.retain(|(n, _)| !n.starts_with("organization_"));
+    for (kind, drift) in [("User", false), ("Organization", true)] {
+        let mut inst = installations_json(&perms, &full_events());
+        inst[0]["account"]["type"] = json!(kind);
+        let s = server_with_app(inst.clone()).await;
+        s.stub.on(
+            "GET",
+            "/app",
+            vec![StubResponse::ok(app_json(&full_perms(), &full_events()))],
+        );
+        s.stub.get(
+            "/app/hook/config",
+            vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+        );
+        s.stub.get(
+            "/app/installations?per_page=100&page=1",
+            vec![StubResponse::ok(inst)],
+        );
+        let resolver = s.state.credentials.clone().unwrap();
+        let report = check(&resolver, &*s.state.store, None, false, s.state.clock.now())
+            .await
+            .unwrap();
+        let lines = report.lines();
+        if drift {
+            assert_eq!(report.installations.len(), 1, "{kind}: {lines:?}");
+            let names: Vec<&str> = report.installations[0]
+                .permissions
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            assert_eq!(names, ["organization_projects"], "{kind}: {lines:?}");
+        } else {
+            assert!(report.installations.is_empty(), "{kind}: {lines:?}");
+        }
+    }
+}

@@ -18,8 +18,8 @@ use time::OffsetDateTime;
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::github::app_sync::{
-    AppDiff, Desired, MissingPermission, WebhookChange, diff, installation_url, missing_events,
-    missing_permissions, permissions_url,
+    AppDiff, Desired, MissingPermission, WebhookChange, diff, installation_url, is_org,
+    missing_events, missing_permissions, permissions_url,
 };
 use crate::delivery::github::resolver::{CredentialResolver, FORGE};
 use crate::delivery::github::verify::web_url;
@@ -237,7 +237,14 @@ pub async fn check(
                     .collect()
             })
             .unwrap_or_default();
-        let permissions = missing_permissions(&desired.permissions, &have);
+        // GitHub never grants organization permissions to a personal installation.
+        let wanted: Vec<(String, String)> = desired
+            .permissions
+            .iter()
+            .filter(|(name, _)| is_org(&inst.account_kind) || !name.starts_with("organization_"))
+            .cloned()
+            .collect();
+        let permissions = missing_permissions(&wanted, &have);
         let events = missing_events(&desired.events, &inst.events);
         if permissions.is_empty() && events.is_empty() {
             continue;
