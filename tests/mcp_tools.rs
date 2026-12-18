@@ -3937,7 +3937,7 @@ store_matrix!(
         );
         // Same code: follow the thread note's order; no branch to stack on, so coordinate.
         assert!(
-            note.contains("Follow the order") && note.contains("or wait"),
+            note.contains("goes first (it was created first)") && note.contains("or wait"),
             "{note}"
         );
         assert!(!note.contains("work in parallel"), "{note}");
@@ -4184,6 +4184,85 @@ store_matrix!(overlaps_advise_stacking_on_the_newest_pr, |store: Arc<
             && note.contains(&format!("`feat/unpushed` ({}, no PR yet)", short(&ids[2]))),
         "{note}"
     );
+    for agent in [a, b, c, d] {
+        agent.cancel().await.unwrap();
+    }
+});
+
+store_matrix!(overlap_note_follows_each_pairs_order, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("mac", "claude-code").await;
+    let b = server.agent("linux", "codex").await;
+    let c = server.agent("mini", "opencode").await;
+    let d = server.agent("box", "claude-code").await;
+    let mut ids = Vec::new();
+    for (agent, title) in [(&a, "Older PR"), (&b, "Newer PR"), (&c, "No PR")] {
+        let t = ok(agent, "task_create", json!({"title": title, "body": ""})).await;
+        let id = t["id"].as_str().unwrap().to_string();
+        ok(agent, "task_claim", json!({"id": id})).await;
+        ids.push(id);
+    }
+    let mine = ok(&d, "task_create", json!({"title": "Mine", "body": ""})).await;
+    let mine_id = mine["id"].as_str().unwrap();
+    ok(&d, "task_claim", json!({"id": mine_id})).await;
+    // PR #3 is older than mine (#5), #9 newer; the third has none (and is older than mine).
+    open_pr(&server, &a, &ids[0], 3, "feat/older").await;
+    open_pr(&server, &b, &ids[1], 9, "feat/newer").await;
+    open_pr(&server, &d, mine_id, 5, "feat/mine").await;
+    ok(
+        &c,
+        "task_update",
+        json!({"id": ids[2], "workspace": {"path": "/work/x", "branch": "feat/nopr"}}),
+    )
+    .await;
+    for ((id, branch), agent) in ids
+        .iter()
+        .zip(["feat/older", "feat/newer", "feat/nopr"])
+        .zip([&a, &b, &c])
+    {
+        ok(
+            agent,
+            "task_update",
+            json!({"id": id, "paths": ["src/store/**"]}),
+        )
+        .await;
+        hunks(&*server.store, id, branch, [10, 20]).await;
+    }
+    hunks(&*server.store, mine_id, "feat/mine", [15, 30]).await;
+    let updated = ok(
+        &d,
+        "task_update",
+        json!({"id": mine_id, "paths": ["src/store/mod.rs"]}),
+    )
+    .await;
+    assert_eq!(updated["overlaps"].as_array().unwrap().len(), 3, "{updated}");
+    let note = updated["overlap_note"].as_str().unwrap();
+    let short = |id: &str| format!("axl-{}", &id[id.len() - 8..]);
+    // The pair notes: #3 before mine, mine before #9 and before the task with no PR.
+    assert!(
+        note.contains(&format!("{} goes first (its PR is older).", short(&ids[0]))),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("Ahead of {} you go first (yours: its PR is older)", short(&ids[1]))),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("Ahead of {} you go first (yours: it has an open PR)", short(&ids[2]))),
+        "{note}"
+    );
+    // Stack on the one that goes first, never on the newest PR, which stacks on mine.
+    assert!(
+        note.contains(&format!(
+            "start your branch from `feat/older` ({}, PR #3)",
+            short(&ids[0])
+        )),
+        "{note}"
+    );
+    assert!(!note.contains("`feat/newer`"), "{note}");
+    assert!(!note.contains("Also overlapping"), "{note}");
     for agent in [a, b, c, d] {
         agent.cancel().await.unwrap();
     }

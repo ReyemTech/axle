@@ -3996,6 +3996,34 @@ impl TaskService {
                 None => true,
             }
         });
+        // The order each pair's "Same code as task" thread note recommends, from the same
+        // pairs and branches the note is written from.
+        if overlaps.iter().any(|o| !o.regions.is_empty()) {
+            use crate::service::region_overlap::{Side, order, pairs};
+            let pairs = pairs(&rows);
+            for o in overlaps.iter_mut().filter(|o| !o.regions.is_empty()) {
+                let Some((me, mine_branch, theirs_branch)) = pairs.iter().find_map(|p| {
+                    let (a, b) = p.branches.as_ref()?;
+                    if p.b == o.task.id && mine.contains(&p.a) {
+                        Some((p.a, a, b))
+                    } else if p.a == o.task.id && mine.contains(&p.b) {
+                        Some((p.b, b, a))
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                let Some(me) = self.store.get_task(me).await? else {
+                    continue;
+                };
+                let prs = self.store.task_prs(&[me.id, o.task.id]).await?;
+                let me = Side::of(&me, &prs, mine_branch);
+                let them = Side::of(&o.task, &prs, theirs_branch);
+                let (first, _, why) = order(&me, &them);
+                o.first = Some((first.id, why));
+            }
+        }
         Ok(())
     }
 

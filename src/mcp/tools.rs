@@ -2475,8 +2475,10 @@ async fn add_paths(
 }
 
 /// What to do about `overlaps`: only a same-code overlap (`severity` `same_region`) gets
-/// stacking advice (the newest overlapping PR's branch, or a known workspace branch), else
-/// coordinate or wait; overlapping paths alone mean work in parallel.
+/// advice per task, in the order of that pair's "Same code as task" thread note
+/// (`Overlap::first`): carry on ahead of the tasks you go before; stack on the ones that go
+/// first (the newest such PR's branch, or a known workspace branch), else coordinate or wait.
+/// Overlapping paths alone mean work in parallel.
 fn overlap_note(overlaps: &[Overlap]) -> String {
     const FOUND: &str = "Other live work in this project reserves overlapping paths: declared \
          by its holder (`sources` has `declared`) or changed in its open PR (`pr`, the PR \
@@ -2492,8 +2494,37 @@ fn overlap_note(overlaps: &[Overlap]) -> String {
              code. Reservations warn, they never block."
         );
     }
-    let ids: Vec<String> = same.iter().map(|o| short_id(o.task.id)).collect();
-    let candidates: Vec<crate::store::StackCandidate<'_>> = same
+    let mut s = format!(
+        "{FOUND}{} Per task, follow the order in its \"Same code as task\" thread note:",
+        same_code_note(overlaps)
+    );
+    // An unknown order (no comparable branch pair) counts as theirs first: the cautious side.
+    let (after_you, before_you): (Vec<&Overlap>, Vec<&Overlap>) = same
+        .into_iter()
+        .partition(|o| o.first.is_some_and(|(id, _)| id != o.task.id));
+    for o in &before_you {
+        match o.first {
+            Some((_, why)) => s.push_str(&format!(" {} goes first ({why}).", short_id(o.task.id))),
+            None => s.push_str(&format!(" {} goes first.", short_id(o.task.id))),
+        }
+    }
+    for o in &after_you {
+        let why = o.first.map_or("", |(_, why)| why);
+        s.push_str(&format!(
+            " Ahead of {} you go first (yours: {why}): carry on; it stacks on your branch, so do \
+             not rebase onto its branch.",
+            short_id(o.task.id)
+        ));
+    }
+    if before_you.is_empty() {
+        s.push_str(
+            " If you disagree with an order, say so in that task's thread (task_post). \
+             Reservations warn, they never block.",
+        );
+        return s;
+    }
+    let ids: Vec<String> = before_you.iter().map(|o| short_id(o.task.id)).collect();
+    let candidates: Vec<crate::store::StackCandidate<'_>> = before_you
         .iter()
         .zip(&ids)
         .map(|(o, id)| crate::store::StackCandidate {
@@ -2502,22 +2533,18 @@ fn overlap_note(overlaps: &[Overlap]) -> String {
             open_pr: o.open_pr,
         })
         .collect();
-    let found = format!(
-        "{FOUND}{} Follow the order in the \"Same code as task\" thread note: if it names you \
-         first, carry on.",
-        same_code_note(overlaps)
-    );
     match crate::store::stack_advice(&candidates) {
-        Some(advice) => format!(
-            "{found} Otherwise: {advice} Say so in that task's thread (task_post); do not edit \
-             the same code in parallel off main."
-        ),
-        None => format!(
-            "{found} Otherwise coordinate in that task's thread (task_post) or wait for it \
-             before editing that code (for a PR, until it merges, then rebase); do not edit the \
-             same code in parallel. Reservations warn, they never block."
+        Some(advice) => s.push_str(&format!(
+            " {advice} Say so in that task's thread (task_post); do not edit the same code in \
+             parallel off main."
+        )),
+        None => s.push_str(
+            " Coordinate in that task's thread (task_post) or wait for it before editing that \
+             code (for a PR, until it merges, then rebase); do not edit the same code in \
+             parallel. Reservations warn, they never block.",
         ),
     }
+    s
 }
 
 /// " Your pushed branch changes the same code as axl-…: lines 4–8 of `src/x.rs`." for each

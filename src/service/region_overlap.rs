@@ -129,7 +129,7 @@ pub struct Side {
 }
 
 impl Side {
-    fn of(task: &Task, prs: &[TaskPr], branch: &str) -> Self {
+    pub(crate) fn of(task: &Task, prs: &[TaskPr], branch: &str) -> Self {
         let pr = prs
             .iter()
             .filter(|p| {

@@ -911,7 +911,7 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title and each of
       "regions": ["lines 120–180 of `src/store/sqlite/tasks.rs`"]
     }
   ],
-  "overlap_note": "Other live work in this project reserves overlapping paths: … Follow the order in the \"Same code as task\" thread note: if it names you first, carry on. Otherwise: Stack on it rather than wait: start your branch from `feat/axl-a159bf8e-store-rework` (axl-a159bf8e, PR #41) and open your PR with base `feat/axl-a159bf8e-store-rework`. Axle registers the GitHub stack when `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base with another; otherwise run `gh stack init --base main <branches…> && gh stack submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your branch and push only your branch with `git push --force-with-lease` (or `git rebase --onto origin/main origin/feat/axl-a159bf8e-store-rework` before a fetch prunes `origin/feat/axl-a159bf8e-store-rework`). Never merge their PR yourself; reservations warn, they never block. …",
+  "overlap_note": "Other live work in this project reserves overlapping paths: … Per task, follow the order in its \"Same code as task\" thread note: axl-a159bf8e goes first (its PR is older). Stack on it rather than wait: start your branch from `feat/axl-a159bf8e-store-rework` (axl-a159bf8e, PR #41) and open your PR with base `feat/axl-a159bf8e-store-rework`. Axle registers the GitHub stack when `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base with another; otherwise run `gh stack init --base main <branches…> && gh stack submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your branch and push only your branch with `git push --force-with-lease` (or `git rebase --onto origin/main origin/feat/axl-a159bf8e-store-rework` before a fetch prunes `origin/feat/axl-a159bf8e-store-rework`). Never merge their PR yourself; reservations warn, they never block. …",
   "…": "…"
 }
 ```
@@ -945,8 +945,12 @@ never drops a path warning.
 - **Only `paths` overlaps:** work in parallel, with no stacking or waiting, and push early so
   Axle can compare the code.
 
-For a `same_region` overlap, the note says to follow the order in the "Same code as task"
-thread note (the first task carries on), and otherwise:
+For `same_region` overlaps, the note gives each task's place in the order of that pair's
+"Same code as task" thread note, with its reason: "axl-… goes first (its PR is older)", or
+"Ahead of axl-… you go first (yours: it has an open PR): carry on". With several overlaps the orders can
+differ per task: you carry on ahead of the ones you go before, and the advice below names only
+the ones that go first. When you go before every one, that is all the note says. For the
+tasks that go first:
 
 - **A branch** (an open PR, or a recorded workspace branch): stack on it rather than wait.
   Start your branch from theirs and open your PR with their branch as its base; Axle
@@ -954,8 +958,8 @@ thread note (the first task carries on), and otherwise:
   `gh stack init --base main <branches…> && gh stack submit` yourself). After theirs merges,
   run `gh stack rebase --upstack` on your branch and push only your branch with
   `git push --force-with-lease` (or `git rebase --onto origin/main origin/<their-branch>`,
-  before a fetch prunes `origin/<their-branch>`). With several, the
-  note picks the newest open PR (the highest number; a task with a PR beats one with only a
+  before a fetch prunes `origin/<their-branch>`). With several that
+  go first, the note picks the newest open PR (the highest number; a task with a PR beats one with only a
   workspace branch) and lists the others under "Also overlapping". A workspace branch with no
   PR yet may not be pushed: the note says to ask its holder to push it.
 - **No branch:** coordinate in that task's thread (`task_post`) or wait
