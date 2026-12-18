@@ -7,6 +7,69 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.13](https://github.com/ReyemTech/axle/compare/v0.2.12...v0.2.13) - 2026-12-18
+
+### Added
+
+- *(ui)* link the blocker's release on the task page's Dependencies rows
+- *(findings)* finding_post and finding_list tools and /v1/findings with keyword ranking
+- *(ui)* Engine Activity lists dependency notices (rule dependents)
+- *(delivery)* the engine's release records the GitHub release page url
+- *(store)* export findings in axl move; an imported open twin arrives superseded
+- *(store)* findings board tables and store methods
+- *(delivery)* auto-merge follow-up guard warns or pauses on a high follow-up rate
+
+### Fixed
+
+- *(findings)* resolve a note's and a task's project through moves before checking it
+- *(findings)* refuse invisible characters in paths, symbols and tags; rank every held task
+- refresh auto-merge request audit marks
+- *(ui)* link a dependency notice's release only when the ledger kept the whole URL
+- *(store)* scope pusher note eligibility queries
+- *(store)* read live reservations and their tasks from one snapshot
+- *(delivery)* the blocking-thread dequeue is keyed by the queue entry, so a later entry at the same head is taken out again
+- *(delivery)* a blocking thread takes the PR out while a held request's audit waits on GitHub
+- *(delivery)* an entry queued before the request is not its own; an unread held request stays open
+- *(delivery)* a per-PR pause leaves a late entry the observer's audit could not tie to the request
+- *(delivery)* the pause never takes out a late entry the held request's result vouches for
+- *(delivery)* a late entry is claimed only when the held request's result says it queued the PR
+- *(delivery)* a late enqueue of Axle's held async request is still audited and paused out
+- *(delivery)* the observer's audit claims only the queue entry Axle's request made
+- *(delivery)* the queued flag is written with the audit that closes the request
+- *(delivery)* a removal after Axle queued the PR again is not its own pause dequeue
+- *(delivery)* only an entry Axle's request queued is taken out, and a failed dequeue is forgotten
+- *(delivery)* the pause dequeue rechecks the pause and records only a landed dequeue
+- *(delivery)* the pause dequeue rechecks the queue entry live before taking it out
+- *(delivery)* the pause dequeue only takes an entry made right after Axle's request
+- *(delivery)* the owner-wide auto-merge pause takes Axle's own enqueues back out of the merge queue
+- *(overlap)* keep the order the thread note already gave the pair
+- *(overlap)* give overlap_note's same-code advice per task, in each pair's order
+- *(handoff)* a driver's refusal after a new turn asks for the handoff again
+- *(handoff)* stamp a reset no earlier than the idle report it follows
+- *(store)* list through a retired project id, supersede twins a merge left open, escape fold-key paths
+- *(store)* fold across moved projects, guard embeddings on text, fold case in Rust
+- *(delivery)* the auto-merge guard forgets what it acted on when switched off
+- *(delivery)* run the auto-merge guard before every rule pass
+- *(handoff)* reset a saved handoff the moment its saving turn ends
+- import built-in rule check
+- document shadow cleanup
+- drop redundant embedder shadow diffs
+- guard pusher free notes against races
+- *(store)* preserve sqlite parent list index plan
+- *(store)* stabilize sqlite query plans after activity indexes
+
+### Other
+
+- Merge pull request #578 from ReyemTech/feat/axl-60d1f1e8-findings-tools
+- Merge pull request #558 from ReyemTech/fix/axl-0e19542c-pusher-announcement-stack
+- *(ui)* reuse the board's reservations read only while nothing was published since
+- *(ui)* a full board render reads live reservations once
+- *(store)* read each live reservation's task once, not once per glob
+- cargo fmt
+- Merge pull request #546 from ReyemTech/axl-a461f677
+- Merge pull request #564 from ReyemTech/fix/axl-2b552647-shadow-diff-cleanup
+- *(store)* index project activity and split attention
+
 ## [0.2.12](https://github.com/ReyemTech/axle/compare/v0.2.11...v0.2.12) - 2026-12-18
 
 ### Added
