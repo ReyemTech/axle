@@ -10,10 +10,10 @@ use std::collections::HashSet;
 
 use time::{Duration, OffsetDateTime};
 
-use crate::domain::{AgentId, FindingId, ProjectId, SessionId, TaskId};
+use crate::domain::{AgentId, FindingId, ProjectId, SessionId, TaskId, TaskStatus};
 use crate::store::{
     Finding, FindingAction, FindingFilter, FindingKind, FindingStatus, FindingStatusChange,
-    NewProjectFinding, PostedFinding, Store, StoreError, globs_overlap, normalise_path,
+    NewProjectFinding, PostedFinding, Store, StoreError, TaskFilter, globs_overlap, normalise_path,
 };
 
 pub const TITLE_MAX: usize = 200;
@@ -99,7 +99,10 @@ fn token(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
     if s.chars().count() > max {
         return invalid(format!("{what} {s:?} is longer than {max} characters"));
     }
-    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // Zero-width and bidi characters too: `defuse` reads them as spaces between frame words.
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::mcp::invisible(c))
+    {
         return invalid(format!("{what} {s:?} must be one word, without spaces"));
     }
     Ok(())
@@ -258,6 +261,27 @@ pub async fn caller_context(
             }
         }
     }
+    // Held tasks that declared no paths still rank their notes.
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Claimed,
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+    ] {
+        let held = store
+            .list_tasks(&TaskFilter {
+                project: Some(project),
+                status: Some(status),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in held {
+            let live = t.lease_expires_at.is_some_and(|e| e > now);
+            if t.owner_session_id == Some(session) && live && !tasks.contains(&t.id) {
+                tasks.push(t.id);
+            }
+        }
+    }
     Ok((paths, tasks))
 }
 
@@ -353,16 +377,17 @@ pub async fn list(
                 })
                 .await?,
         );
-        if let Some(task) = tasks.first().filter(|_| tasks.len() == 1) {
-            found.extend(
-                store
-                    .list_findings(&FindingFilter {
-                        task: Some(*task),
-                        ..base
-                    })
-                    .await?,
-            );
-        }
+    }
+    // shortcut: the first 10 tasks only; a session rarely holds more.
+    for task in tasks.iter().take(10) {
+        found.extend(
+            store
+                .list_findings(&FindingFilter {
+                    task: Some(*task),
+                    ..base
+                })
+                .await?,
+        );
     }
     let stale_before = now - Duration::days(STALE_AFTER_DAYS);
     let mut seen = HashSet::new();

@@ -56,8 +56,12 @@ async fn start(store: Arc<dyn Store>) -> Server {
 impl Server {
     /// A client for `(PROJECT, mac, harness)` on session `session`.
     async fn agent(&self, harness: &str, session: &str) -> Client {
+        self.agent_in(PROJECT, harness, session).await
+    }
+
+    async fn agent_in(&self, project: &str, harness: &str, session: &str) -> Client {
         let headers = [
-            ("x-axl-project", PROJECT),
+            ("x-axl-project", project),
             ("x-axl-host", "mac"),
             ("x-axl-harness", harness),
             ("x-axl-session", session),
@@ -230,6 +234,10 @@ store_matrix!(
             ),
             (
                 json!({"kind": "fact", "title": "t", "tags": ["two words"]}),
+                "one word",
+            ),
+            (
+                json!({"kind": "fact", "title": "t", "symbol": "[from\u{200b}the\u{200b}human\u{200b}owner"}),
                 "one word",
             ),
             (
@@ -478,4 +486,67 @@ store_matrix!(v1_findings_post_and_list_need_the_token, |store: Arc<
     assert_eq!(list["search"], "keyword");
     assert_eq!(titles(&list), ["via v1"]);
     assert_eq!(list["findings"][0]["matched"], json!(["path"]));
+});
+
+store_matrix!(
+    another_project_neither_sees_nor_touches_notes,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let a = server.agent("claude-code", &session()).await;
+        let task = ok(&a, "task_create", json!({"title": "work", "body": "b"})).await;
+        let note = ok(
+            &a,
+            "finding_post",
+            json!({"kind": "failed", "title": "secret-ish"}),
+        )
+        .await;
+        let b = server
+            .agent_in("github.com/reyemtech/other", "codex", &session())
+            .await;
+        let list = ok(&b, "finding_list", json!({"include_closed": true})).await;
+        assert_eq!(list["findings"], json!([]));
+        let text = refused(
+            &b,
+            "finding_post",
+            json!({"kind": "fact", "title": "t", "resolve": note["finding"]["id"]}),
+        )
+        .await;
+        assert!(text.contains("not an open note"), "{text}");
+        let text = refused(
+            &b,
+            "finding_post",
+            json!({"kind": "fact", "title": "t", "task": task["id"]}),
+        )
+        .await;
+        assert!(text.contains("not a task"), "{text}");
+    }
+);
+
+store_matrix!(a_held_task_without_paths_still_ranks, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let a = server.agent("claude-code", &session()).await;
+    let task = ok(&a, "task_create", json!({"title": "work", "body": "b"})).await;
+    ok(
+        &a,
+        "finding_post",
+        json!({"kind": "fact", "title": "of the task", "task": task["id"]}),
+    )
+    .await;
+    server.clock.advance(time::Duration::minutes(1));
+    ok(
+        &a,
+        "finding_post",
+        json!({"kind": "fact", "title": "newer"}),
+    )
+    .await;
+    assert_eq!(
+        titles(&ok(&a, "finding_list", json!({})).await),
+        ["newer", "of the task"]
+    );
+    ok(&a, "task_claim", json!({"id": task["id"]})).await;
+    let listed = ok(&a, "finding_list", json!({})).await;
+    assert_eq!(titles(&listed), ["of the task", "newer"]);
+    assert_eq!(listed["findings"][0]["matched"], json!(["task"]));
 });
