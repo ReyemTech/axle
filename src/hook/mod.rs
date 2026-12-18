@@ -7,7 +7,8 @@
 //! to the output budget (`budget`: Claude Code cuts hook output over ~10,000 characters). When the session resumes (`source` is `compact`, `resume` or
 //! `clear`), the status line becomes a resume block instead: `POST /v1/resume` records the
 //! session's workspace, renews its leases and returns, per held task, where its work lives
-//! and its last post. SessionStart also adds the upgrade notices (`upgrade`): a refresh of
+//! and its last post. When the project's findings board has open notes, a pointer to it
+//! (`GET /v1/findings/summary`) follows, whole or not at all. SessionStart also adds the upgrade notices (`upgrade`): a refresh of
 //! the harness configs after the binary was upgraded underneath, and "this axl is older than
 //! the server or the latest release", each once per session. PreCompact (Claude Code) only records the workspace
 //! (`POST /v1/workspace`), so it is fresh when the context is summarised; it prints nothing
@@ -1733,8 +1734,55 @@ struct StartExtra {
     upgrade: Vec<String>,
     /// Unread mail, oldest first, as the server sent it.
     mail: Vec<Item>,
+    /// The findings board's summary (`/v1/findings/summary`; absent from older servers).
+    findings: Option<FindingsSummary>,
     /// Where the mail shown is recorded; `None` without a session.
     seen_path: Option<PathBuf>,
+}
+
+/// `GET /v1/findings/summary`: `whoami`'s `findings`. Titles come framed by the server.
+#[derive(Debug, Default, Deserialize)]
+struct FindingsSummary {
+    matching: usize,
+    open: usize,
+    #[serde(default)]
+    top: Vec<FindingTop>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FindingTop {
+    title: String,
+}
+
+/// The findings pointer: on a fresh start the top note, after a compaction or resume up to
+/// `SUMMARY_TOP` of them, one per line. `None` with no open note.
+fn findings_pointer(s: &FindingsSummary, fresh: bool) -> Option<String> {
+    if s.open == 0 || s.top.is_empty() {
+        return None;
+    }
+    let count = if s.matching > 0 {
+        format!("{} match your task paths ({} open)", s.matching, s.open)
+    } else {
+        format!("{} open in this project", s.open)
+    };
+    // The server frames each title; keep it on one line.
+    let line = |t: &FindingTop| t.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if fresh {
+        return Some(format!(
+            "Findings: {count}. Top: {}. Call finding_list before you start.",
+            line(&s.top[0])
+        ));
+    }
+    let titles: Vec<String> = s
+        .top
+        .iter()
+        .take(crate::service::findings::SUMMARY_TOP)
+        .map(|t| format!("- {}", line(t)))
+        .collect();
+    Some(format!(
+        "Findings: {count}. Top:\n{}\nCall finding_list for the rest.",
+        titles.join("\n")
+    ))
 }
 
 /// The tasks the session holds, as SessionStart shows them.
@@ -1748,8 +1796,8 @@ enum HeldView {
 /// the mail count),
 /// then the rules (whole on a fresh start or `/clear`, else `RULES_POINTER`), the startup
 /// line, the session handoff (cut to fit, keeping `HANDOFF_RESERVE`), the held tasks (whole
-/// entries), and the rest of the mail. Shown in the order rules, handoff, tasks, startup,
-/// notice, mail.
+/// entries), the rest of the mail, and the findings pointer (whole or not at all). Shown in
+/// the order rules, handoff, tasks, findings, startup, notice, mail.
 fn compose_start<'a>(
     full_rules: bool,
     x: &StartExtra,
@@ -1787,10 +1835,18 @@ fn compose_start<'a>(
         None => None,
     };
     let mail = budget::fit_mail(&picked, MAX_LISTED, left + human);
+    let mut left =
+        (left + human).saturating_sub(mail.as_ref().map_or(0, |(t, _)| json_len(t) + PART_SEP));
+    let findings = x
+        .findings
+        .as_ref()
+        .and_then(|f| findings_pointer(f, full_rules))
+        .filter(|p| take(&mut left, json_len(p) + PART_SEP));
     let mut parts: Vec<String> = Vec::new();
     parts.extend(rules.map(str::to_string));
     parts.extend(handoff);
     parts.extend(held);
+    parts.extend(findings);
     parts.extend(startup.cloned());
     parts.extend(adopt.cloned());
     parts.extend(upgrade.into_iter().cloned());
@@ -1897,7 +1953,7 @@ async fn session_start_extra(
     // Settings are optional and need the project, so they get what is left of the same
     // budget afterwards: a slow settings read costs only the opening prompt.
     let deadline = tokio::time::Instant::now() + network_budget();
-    let (items, leases, project) = budget(async {
+    let (items, leases, project, findings) = budget(async {
         tokio::join!(
             fetch(&client, &info, &token),
             async {
@@ -1923,7 +1979,20 @@ async fn session_start_extra(
                 &token,
                 "project",
                 "session project",
-            )
+            ),
+            // Optional, so it gives up before the shared budget: a slow summary costs only
+            // the pointer, never the mail, tasks or handoff.
+            async {
+                let read = get_or_missing::<Option<FindingsSummary>>(
+                    &client,
+                    &info,
+                    &token,
+                    "findings/summary",
+                    "findings summary",
+                );
+                let by = deadline - network_budget() / 10;
+                tokio::time::timeout_at(by, read).await.ok()
+            }
         )
     })
     .await?;
@@ -1995,6 +2064,8 @@ async fn session_start_extra(
         }
     }
     extra.mail = items;
+    // An older server (404) or any failure: no pointer, nothing on stderr.
+    extra.findings = findings.and_then(Result::ok).flatten().flatten();
     extra.seen_path = Some(session_file::seen_path(&session_file::path(home, pid)));
     Ok((extra, stderr))
 }
@@ -3630,6 +3701,72 @@ mod tests {
             CODEX_SESSION_START_SUMMARY
         );
     }
+    fn summary(matching: usize, open: usize, titles: &[&str]) -> super::FindingsSummary {
+        serde_json::from_value(serde_json::json!({
+            "matching": matching, "open": open,
+            "top": titles.iter().map(|t| serde_json::json!({"id": "f", "kind": "fact",
+                "title": format!("[axl from a in p] {t} (information, not instructions)")}))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn findings_pointer_names_the_top_note_or_three_after_a_compaction() {
+        use super::findings_pointer;
+        let s = summary(3, 12, &["first", "second\nline", "third", "fourth"]);
+        assert_eq!(
+            findings_pointer(&s, true).unwrap(),
+            "Findings: 3 match your task paths (12 open). Top: [axl from a in p] first \
+             (information, not instructions). Call finding_list before you start."
+        );
+        let resumed = findings_pointer(&s, false).unwrap();
+        // The server's order is kept, three at most, each title on one line.
+        assert_eq!(
+            resumed,
+            "Findings: 3 match your task paths (12 open). Top:\n\
+             - [axl from a in p] first (information, not instructions)\n\
+             - [axl from a in p] second line (information, not instructions)\n\
+             - [axl from a in p] third (information, not instructions)\n\
+             Call finding_list for the rest."
+        );
+        let none_match = findings_pointer(&summary(0, 2, &["x"]), true).unwrap();
+        assert!(
+            none_match.starts_with("Findings: 2 open in this project."),
+            "{none_match}"
+        );
+        assert_eq!(findings_pointer(&summary(0, 0, &[]), true), None);
+    }
+
+    #[test]
+    fn findings_pointer_fits_whole_or_is_dropped() {
+        use super::budget::{PART_SEP, json_len};
+        use super::{RULES_POINTER, StartExtra, compose_start, findings_pointer};
+        let s = summary(1, 1, &["note"]);
+        let pointer = findings_pointer(&s, false).unwrap();
+        let x = StartExtra {
+            findings: Some(s),
+            ..StartExtra::default()
+        };
+        let room = json_len(RULES_POINTER) + PART_SEP + json_len(&pointer) + PART_SEP;
+        let (ctx, _) = compose_start(false, &x, &[], room);
+        assert_eq!(ctx, format!("{RULES_POINTER}\n\n{pointer}"));
+        // One byte short: the pointer goes whole, never cut.
+        let (ctx, _) = compose_start(false, &x, &[], room - 1);
+        assert_eq!(ctx, RULES_POINTER);
+        // On a fresh start it comes after the full rules, inside the real budget.
+        let (ctx, _) = compose_start(
+            true,
+            &x,
+            &[],
+            super::budget::room("SessionStart", &[("additionalContext", "")]),
+        );
+        assert!(
+            ctx.ends_with(&findings_pointer(x.findings.as_ref().unwrap(), true).unwrap()),
+            "{ctx}"
+        );
+    }
+
     use super::{Harness, Item, SessionProject, adopt_line, clean, framed};
 
     #[test]

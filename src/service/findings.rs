@@ -260,21 +260,7 @@ pub async fn caller_context(
     session: SessionId,
     now: OffsetDateTime,
 ) -> Result<(Vec<String>, Vec<TaskId>), StoreError> {
-    let mut paths = Vec::new();
-    let mut tasks = Vec::new();
-    for r in store.live_reservations(Some(project), now).await? {
-        if r.task.owner_session_id != Some(session) {
-            continue;
-        }
-        if !tasks.contains(&r.task.id) {
-            tasks.push(r.task.id);
-        }
-        for p in r.paths {
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
-        }
-    }
+    let (paths, mut tasks) = reserved(store, project, session, now).await?;
     // Held tasks that declared no paths still rank their notes.
     for status in [
         TaskStatus::Planning,
@@ -293,6 +279,31 @@ pub async fn caller_context(
             let live = t.lease_expires_at.is_some_and(|e| e > now);
             if t.owner_session_id == Some(session) && live && !tasks.contains(&t.id) {
                 tasks.push(t.id);
+            }
+        }
+    }
+    Ok((paths, tasks))
+}
+
+/// The paths of the live reservations `session` holds in `project`, and their tasks.
+async fn reserved(
+    store: &dyn Store,
+    project: ProjectId,
+    session: SessionId,
+    now: OffsetDateTime,
+) -> Result<(Vec<String>, Vec<TaskId>), StoreError> {
+    let mut paths = Vec::new();
+    let mut tasks = Vec::new();
+    for r in store.live_reservations(Some(project), now).await? {
+        if r.task.owner_session_id != Some(session) {
+            continue;
+        }
+        if !tasks.contains(&r.task.id) {
+            tasks.push(r.task.id);
+        }
+        for p in r.paths {
+            if !paths.contains(&p) {
+                paths.push(p);
             }
         }
     }
@@ -434,6 +445,63 @@ pub async fn list(
     });
     ranked.truncate(input.limit.unwrap_or(LIST_LIMIT).clamp(1, LIST_MAX) as usize);
     Ok(ranked)
+}
+
+/// Notes the SessionStart pointer and `whoami` name.
+pub const SUMMARY_TOP: usize = 3;
+
+/// What SessionStart and `whoami` say about the board: how many open notes match the
+/// session's reservations or held tasks, how many are open, and the top ones, ranked as
+/// `finding_list` with no arguments ranks them.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub matching: usize,
+    pub open: usize,
+    pub top: Vec<Finding>,
+}
+
+/// The board's summary for `session` in `project`. `held`: the live tasks the session holds
+/// in `project`, when the caller already read them (`whoami`); else they are read here.
+pub async fn summary(
+    store: &dyn Store,
+    project: ProjectId,
+    session: SessionId,
+    held: Option<Vec<TaskId>>,
+    now: OffsetDateTime,
+) -> Result<Summary, FindingError> {
+    let (mut paths, tasks) = match held {
+        None => caller_context(store, project, session, now).await?,
+        Some(held) => {
+            let (paths, mut tasks) = reserved(store, project, session, now).await?;
+            for t in held {
+                if !tasks.contains(&t) {
+                    tasks.push(t);
+                }
+            }
+            (paths, tasks)
+        }
+    };
+    // `list` refuses more than 50 paths; a summary ranks by the first 50.
+    paths.truncate(50);
+    let context = (paths, tasks);
+    // shortcut: both counts stop at LIST_MAX notes; count in the store if boards outgrow it.
+    let input = ListInput {
+        limit: Some(LIST_MAX),
+        ..ListInput::default()
+    };
+    let ranked = list(store, project, &input, context, now).await?;
+    Ok(Summary {
+        matching: ranked
+            .iter()
+            .filter(|r| r.path_match || r.task_match)
+            .count(),
+        open: ranked.len(),
+        top: ranked
+            .into_iter()
+            .take(SUMMARY_TOP)
+            .map(|r| r.finding)
+            .collect(),
+    })
 }
 
 #[cfg(test)]

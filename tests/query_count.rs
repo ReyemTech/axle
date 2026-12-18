@@ -780,7 +780,8 @@ async fn store_calls_per_route() {
     budget("engine", &engine, 37);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
-    budget("mcp whoami", &whoami, 7);
+    // whoami's findings summary: the session's reservations and two board reads.
+    budget("mcp whoami", &whoami, 10);
     budget("mcp fetch_inbox", &fetch_inbox, 7);
     budget("mcp task_list", &task_list, 11);
     // Every authenticated call checks its token and grants in one read, and an MCP call

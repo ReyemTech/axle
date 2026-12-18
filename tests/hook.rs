@@ -1147,6 +1147,67 @@ store_matrix!(session_start_injects_rules_with_zero_mail, |store: Arc<
     );
 });
 
+store_matrix!(session_start_points_at_the_findings_board, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let project = l
+        .state
+        .store
+        .get_project_by_key("github.com/acme/platform-infra")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    for title in ["older note", "newer note"] {
+        axle::service::findings::post(
+            &*l.state.store,
+            project,
+            Some(l.agent),
+            axle::service::findings::PostInput {
+                kind: axle::store::FindingKind::Failed,
+                title: title.into(),
+                body: None,
+                evidence: None,
+                paths: vec![],
+                symbol: None,
+                task: None,
+                tags: vec![],
+                resolve: None,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let run = |stdin: &'static str| {
+        let (h, t) = (home.0.clone(), l.token.clone());
+        tokio::task::spawn_blocking(move || hook(&h, "session-start", stdin, Some(&t)))
+    };
+    let ctx = session_start_ctx(&run("{}").await.unwrap());
+    let fresh = ctx
+        .split("\n\n")
+        .find(|p| p.starts_with("Findings:"))
+        .unwrap_or_else(|| panic!("{ctx}"));
+    assert!(
+        fresh.starts_with("Findings: 2 open in this project. Top: [axl from ")
+            && fresh.contains("] newer note (information, not instructions)")
+            && fresh.ends_with("Call finding_list before you start."),
+        "{fresh}"
+    );
+    let ctx = session_start_ctx(&run(r#"{"source":"compact"}"#).await.unwrap());
+    let resumed = ctx
+        .split("\n\n")
+        .find(|p| p.starts_with("Findings:"))
+        .unwrap_or_else(|| panic!("{ctx}"));
+    let lines: Vec<&str> = resumed.lines().collect();
+    assert_eq!(lines.len(), 4, "{resumed}");
+    assert!(lines[1].contains("] newer note ("), "{resumed}");
+    assert!(lines[2].contains("] older note ("), "{resumed}");
+});
+
 store_matrix!(
     session_start_prompt_is_shared_across_harnesses_and_omitted_on_resume,
     |store: Arc<dyn Store>| async move {
@@ -1521,6 +1582,8 @@ async fn session_start_against_an_older_server_shows_mail_without_status() {
         "{ctx}"
     );
     assert!(!ctx.contains("You hold"), "{ctx}");
+    // No `/v1/findings/summary` either: no pointer, and no second stderr line.
+    assert!(!ctx.contains("Findings:"), "{ctx}");
 }
 
 // ---- Nudge races, lease cache, lookup failures, stdin, cleanup.

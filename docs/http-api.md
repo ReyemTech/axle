@@ -1019,6 +1019,10 @@ comma-separated, so no `{a,b}` globs, `task`, `kind`, `tag`, `query`, `include_c
 `{"finding","folded","superseded","resolved"}`. 400 with `{"error"}` for a refused post or
 list, 401 without a valid token.
 
+`GET /v1/findings/summary` returns the [`whoami`](mcp-tools.md#whoami) `findings` object
+(`{"matching","open","top"}`, or `null` without a home project). The SessionStart hook
+turns it into its findings pointer; a 404 from an older server means no pointer.
+
 ## `GET /v1/project`
 
 The session's home project, or `null` without one. The SessionStart hook uses it to tell the

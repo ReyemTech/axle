@@ -1,6 +1,7 @@
 //! `/v1/findings` (behind the `/v1` bearer auth): `GET` lists the findings board as
-//! `finding_list` does, `POST` posts as `finding_post` does, for the session the token
-//! registered (`?session=` or `X-Axl-Session`). Same objects as the tools, texts framed.
+//! `finding_list` does, `POST` posts as `finding_post` does, and `GET /v1/findings/summary`
+//! answers `whoami`'s `findings`, for the session the token registered (`?session=` or
+//! `X-Axl-Session`). Same objects as the tools, texts framed.
 
 use axum::Extension;
 use axum::Json;
@@ -75,6 +76,20 @@ pub(super) async fn list(
         limit: q.limit,
     };
     crate::mcp::findings::list_for(&state, &me, params)
+        .await
+        .map(Json)
+        .map_err(api_error)
+}
+
+/// The board's summary for the session (`whoami`'s `findings`), for the SessionStart hook.
+pub(super) async fn summary(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let me = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    crate::mcp::findings::summary_for(&state, &me, None)
         .await
         .map(Json)
         .map_err(api_error)
