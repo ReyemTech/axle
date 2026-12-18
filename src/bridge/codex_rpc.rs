@@ -98,7 +98,52 @@ pub struct CodexRpc {
     /// Why the connection ended, when a transport error ended it.
     failure: Arc<StdMutex<Option<String>>>,
     tasks: Vec<JoinHandle<()>>,
-    _child: Option<tokio::process::Child>,
+    /// The proxy process, until [`CodexRpc::stop_child`] takes it.
+    child: StdMutex<Option<Proxy>>,
+}
+
+/// The pids of `app-server proxy` children this process holds and has not waited on: an
+/// in-place switch signals and hands over the ones a connection still being opened holds.
+static PROXIES: StdMutex<std::collections::BTreeSet<u32>> =
+    StdMutex::new(std::collections::BTreeSet::new());
+
+/// A proxy child, registered in `PROXIES` for as long as it is held. The registration is
+/// dropped first, so a pid is never listed once the child may have been reaped.
+type Proxy = (ProxyPid, tokio::process::Child);
+
+struct ProxyPid(Option<u32>);
+
+impl ProxyPid {
+    fn new(pid: Option<u32>) -> Self {
+        if let Some(pid) = pid {
+            PROXIES.lock().expect("proxies lock").insert(pid);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for ProxyPid {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            PROXIES.lock().expect("proxies lock").remove(&pid);
+        }
+    }
+}
+
+/// Before an in-place switch: sends SIGTERM to every proxy child still held (one a
+/// connection being opened holds, which the adapter could not stop), and returns their
+/// pids for the next process image to reap.
+pub fn signal_held_proxies() -> Vec<u32> {
+    // Locked throughout: a registration is dropped before its child, so no child listed
+    // here can be dropped and reaped (and its pid reused) until every signal is sent.
+    let held = PROXIES.lock().expect("proxies lock");
+    for &pid in held.iter() {
+        if let Ok(raw) = libc::pid_t::try_from(pid) {
+            // SAFETY: a registered pid is a held, unwaited child, so it is not reused.
+            unsafe { libc::kill(raw, libc::SIGTERM) };
+        }
+    }
+    held.iter().copied().collect()
 }
 
 impl Drop for CodexRpc {
@@ -123,7 +168,8 @@ impl CodexRpc {
             return Err(std::io::Error::other("codex app-server proxy has no stdio"));
         };
         let stream = tokio::io::join(stdout, stdin);
-        Self::handshake(stream, Some(child), ws_config()).await
+        let proxy = (ProxyPid::new(child.id()), child);
+        Self::handshake(stream, Some(proxy), ws_config()).await
     }
 
     /// Connects to `ws://host:port` or `unix://PATH`.
@@ -157,7 +203,7 @@ impl CodexRpc {
 
     async fn handshake<S>(
         stream: S,
-        child: Option<tokio::process::Child>,
+        child: Option<Proxy>,
         config: WebSocketConfig,
     ) -> std::io::Result<Self>
     where
@@ -173,10 +219,7 @@ impl CodexRpc {
         Ok(Self::start(ws, child))
     }
 
-    fn start<S>(
-        ws: tokio_tungstenite::WebSocketStream<S>,
-        child: Option<tokio::process::Child>,
-    ) -> Self
+    fn start<S>(ws: tokio_tungstenite::WebSocketStream<S>, child: Option<Proxy>) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -252,8 +295,18 @@ impl CodexRpc {
             closed,
             failure,
             tasks: vec![writer, reader],
-            _child: child,
+            child: StdMutex::new(child),
         }
+    }
+
+    /// Stops the proxy process, if any, before an in-place switch (`reexec`): an exec would
+    /// leave it without its pipes, and unreaped. Returns its pid when it was not reaped
+    /// within twice `grace`, for the next process image to reap.
+    pub async fn stop_child(&self, grace: Duration) -> Option<u32> {
+        let (registered, child) = self.child.lock().expect("child lock").take()?;
+        // Unlisted before it is waited on: a listed pid is never one that may be reaped.
+        drop(registered);
+        stop_child(child, grace).await
     }
 
     /// Sends a request and waits for its answer (at most `REQUEST_TIMEOUT`).
@@ -359,9 +412,78 @@ fn timed_out() -> std::io::Error {
     )
 }
 
+/// Sends `child` SIGTERM and waits up to `grace`, then SIGKILL and up to `grace` again;
+/// the pid when it is still not reaped.
+pub async fn stop_child(mut child: tokio::process::Child, grace: Duration) -> Option<u32> {
+    let pid = child.id()?;
+    if let Ok(raw) = libc::pid_t::try_from(pid) {
+        // SAFETY: `pid` is our unreaped child (tokio has not waited on it), so not reused.
+        unsafe { libc::kill(raw, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        return None;
+    }
+    let _ = child.start_kill();
+    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        return None;
+    }
+    Some(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gone(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks the pid; a zombie still answers.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) != 0 }
+    }
+
+    /// The proxy is stopped and reaped before an exec, even one that ignores SIGTERM.
+    #[tokio::test]
+    async fn a_child_is_stopped_and_reaped() {
+        for (script, slow) in [
+            ("exec sleep 30", false),
+            ("trap '' TERM; exec sleep 30", true),
+        ] {
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            // Let the shell set its trap before it is signalled.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = std::time::Instant::now();
+            assert_eq!(stop_child(child, Duration::from_millis(500)).await, None);
+            assert_eq!(
+                started.elapsed() >= Duration::from_millis(500),
+                slow,
+                "{script}"
+            );
+            assert!(gone(pid), "{script}: reaped, not a zombie");
+        }
+    }
+
+    /// A proxy held by a connection still being opened is signalled and handed over;
+    /// once dropped it is no longer listed.
+    #[tokio::test]
+    async fn a_held_proxy_is_signalled_and_listed() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let registered = ProxyPid::new(Some(pid));
+        assert!(signal_held_proxies().contains(&pid));
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("SIGTERM ends it")
+            .unwrap();
+        drop(registered);
+        assert!(!signal_held_proxies().contains(&pid));
+    }
 
     #[test]
     fn the_limits_admit_a_long_thread() {

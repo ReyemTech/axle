@@ -725,7 +725,7 @@ fn upgrade_runs_the_new_binarys_refresh_and_names_changed_harnesses() {
 }
 
 #[test]
-fn upgrade_without_harness_changes_still_says_to_restart() {
+fn upgrade_without_harness_changes_says_sessions_switch_in_place() {
     let (runner, outcome, out) = upgrade_with_refresh(
         Some((
             true,
@@ -736,7 +736,9 @@ fn upgrade_without_harness_changes_still_says_to_restart() {
     assert_eq!(outcome, UpgradeOutcome::Upgraded);
     assert_eq!(runner.captured.borrow().len(), 1);
     assert!(
-        out.contains("No harness changes; restart sessions to pick up the new axl."),
+        out.contains(
+            "No harness changes. Running sessions switch to the new axl in place within about a minute on Unix"
+        ),
         "{out}"
     );
     // Nothing installed is the same: no harness changed.
