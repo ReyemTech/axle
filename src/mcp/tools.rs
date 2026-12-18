@@ -2463,6 +2463,10 @@ async fn add_paths(
             "pr": o.pr,
             // The branch to stack on: its open PR's head, else its workspace branch.
             "branch": o.branch,
+            // `same_region` when both pushed branches change the same code (`regions` says
+            // where); `paths` while either has no pushed hunks.
+            "severity": o.severity_word(),
+            "regions": o.regions.iter().map(|r| r.describe()).collect::<Vec<_>>(),
         }));
     }
     v["overlaps"] = json!(out);
@@ -2486,16 +2490,48 @@ fn overlap_note(overlaps: &[Overlap]) -> String {
             open_pr: o.open_pr,
         })
         .collect();
+    let found = format!("{FOUND}{}", same_code_note(overlaps));
     match crate::store::stack_advice(&candidates) {
         Some(advice) => format!(
-            "{FOUND} {advice} Say so in that task's thread (task_post); do not start parallel \
+            "{found} {advice} Say so in that task's thread (task_post); do not start parallel \
              edits to the same hot files off main."
         ),
         None => format!(
-            "{FOUND} Coordinate in that task's thread (task_post) or wait for it before editing \
+            "{found} Coordinate in that task's thread (task_post) or wait for it before editing \
              those files (for a PR, until it merges, then rebase); do not start parallel edits \
              to the same hot files. Reservations warn, they never block."
         ),
+    }
+}
+
+/// " Your pushed branch changes the same code as axl-…: lines 4–8 of `src/x.rs`." for each
+/// overlap whose branch meets yours (`severity` `same_region`), else nothing.
+pub(crate) fn same_code_note(overlaps: &[Overlap]) -> String {
+    let same: Vec<String> = overlaps
+        .iter()
+        .filter(|o| !o.regions.is_empty())
+        .map(|o| {
+            let places: Vec<String> = o.regions.iter().take(3).map(|r| r.describe()).collect();
+            let more = o.regions.len().saturating_sub(3);
+            format!(
+                "{} ({}{})",
+                short_id(o.task.id),
+                places.join(", "),
+                if more > 0 {
+                    format!(", {more} more")
+                } else {
+                    String::new()
+                }
+            )
+        })
+        .collect();
+    if same.is_empty() {
+        String::new()
+    } else {
+        crate::mcp::defuse(&format!(
+            " Your pushed branch changes the same code as {}.",
+            same.join("; ")
+        ))
     }
 }
 

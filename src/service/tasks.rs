@@ -3784,6 +3784,8 @@ impl TaskService {
             &declared.paths,
             &live,
         );
+        self.add_regions(declared.task.project_id, &[declared.task.id], &mut overlaps)
+            .await?;
         self.add_branches(&mut overlaps).await?;
         if declared.changed() {
             self.changed(&declared.task, TaskEventKind::PathsDeclared)
@@ -3864,6 +3866,19 @@ impl TaskService {
         let mut overlaps = overlaps_except(project, &mine, &live, |t| {
             session.is_some() && t.owner_session_id == session
         });
+        // The committer's work is the tasks its session holds here: their pushed hunks stand
+        // for the staged change.
+        if let Some(s) = session
+            && !overlaps.is_empty()
+        {
+            let held: Vec<TaskId> = self
+                .held_by_session(project, s)
+                .await?
+                .iter()
+                .map(|t| t.id)
+                .collect();
+            self.add_regions(project, &held, &mut overlaps).await?;
+        }
         self.add_branches(&mut overlaps).await?;
         Ok(FilesCheck {
             checked: mine.len(),
@@ -3896,6 +3911,51 @@ impl TaskService {
         }
         held.sort_by_key(|t| (t.created_at, t.id));
         Ok(held)
+    }
+
+    /// Refines path overlaps with the region model (`delivery::regions`): when `mine` (the
+    /// caller's tasks) and an overlapping task both have pushed hunks in `project`, the
+    /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code,
+    /// and is dropped if they only share files (other code of the same file, or no file at
+    /// all). An overlap with a task without hunks, or when `mine` has none, keeps the path
+    /// overlap (`severity` `None`). A branch both sides hold is the same work, not compared.
+    async fn add_regions(
+        &self,
+        project: ProjectId,
+        mine: &[TaskId],
+        overlaps: &mut Vec<Overlap>,
+    ) -> Result<(), TaskError> {
+        use crate::delivery::regions::{RegionOverlap, Severity, compare};
+        if overlaps.is_empty() || mine.is_empty() {
+            return Ok(());
+        }
+        let rows = self.store.live_branch_hunks(Some(project)).await?;
+        let own: Vec<_> = rows
+            .iter()
+            .filter(|(_, r)| mine.contains(&r.task))
+            .collect();
+        if own.is_empty() {
+            return Ok(());
+        }
+        overlaps.retain_mut(|o| {
+            let theirs: Vec<_> = rows.iter().filter(|(_, r)| r.task == o.task.id).collect();
+            if theirs.is_empty() {
+                return true;
+            }
+            let mut shared = RegionOverlap::default();
+            for (_, m) in &own {
+                for (_, t) in theirs.iter().filter(|(_, t)| t.branch != m.branch) {
+                    shared.absorb(compare(&m.set, &t.set));
+                }
+            }
+            if shared.severity() != Some(Severity::SameRegion) {
+                return false;
+            }
+            o.severity = Some(Severity::SameRegion);
+            o.regions = shared.same_region;
+            true
+        });
+        Ok(())
     }
 
     /// Fills each overlap's `branch` and `open_pr`, for stacking advice: the branch is its open

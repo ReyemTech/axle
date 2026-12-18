@@ -438,6 +438,12 @@ pub struct CheckOverlap {
     pub branch: Option<String>,
     /// Its open PR's number, whichever files that PR changes.
     pub open_pr: Option<i64>,
+    /// `same_region` when its pushed branch changes the same code as a branch the
+    /// committing session's tasks pushed (`regions` says where); `paths` while either has no
+    /// pushed hunks. A same-file, different-code match is not listed.
+    pub severity: &'static str,
+    /// Where both change the same code ("lines 4–8 of `src/x.rs`").
+    pub regions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -523,6 +529,8 @@ async fn reservations_check(
             None => None,
         };
         let sources = o.sources();
+        let severity = o.severity_word();
+        let regions = o.regions.iter().map(|r| r.describe()).collect();
         overlaps.push(CheckOverlap {
             task: o.task.id,
             short_id: crate::domain::short_id(o.task.id),
@@ -537,6 +545,8 @@ async fn reservations_check(
             pr: o.pr,
             branch: o.branch,
             open_pr: o.open_pr,
+            severity,
+            regions,
         });
     }
     let held = match session {

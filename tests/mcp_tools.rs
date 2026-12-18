@@ -3844,6 +3844,95 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
     b.cancel().await.unwrap();
 });
 
+/// Stores `task`'s pushed hunks on `src/store/mod.rs` at `range`, as a push report would.
+async fn hunks(store: &dyn Store, task: &str, branch: &str, range: [u32; 2]) {
+    use axle::delivery::hunks::{FileHunks, HunkSet};
+    let at = datetime!(2026-11-27 9:00 UTC);
+    store
+        .record_branch_hunks(&axle::store::BranchHunksWrite {
+            task: task.parse::<uuid::Uuid>().unwrap().into(),
+            branch,
+            head: &"a".repeat(40),
+            source: axle::store::HunkSource::Hook,
+            set: &HunkSet {
+                base: None,
+                files: vec![FileHunks {
+                    path: "src/store/mod.rs".into(),
+                    old_path: None,
+                    status: "modified".into(),
+                    ranges: vec![range],
+                }],
+                truncated: false,
+            },
+            observed: at,
+            now: at,
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    overlaps_report_the_region_once_branches_are_pushed,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store.clone()).await;
+        let a = server.agent("mac", "claude-code").await;
+        let b = server.agent("linux", "codex").await;
+        let first = ok(&a, "task_create", json!({"title": "One", "body": ""})).await;
+        let second = ok(&b, "task_create", json!({"title": "Two", "body": ""})).await;
+        let (first_id, second_id) = (
+            first["id"].as_str().unwrap(),
+            second["id"].as_str().unwrap(),
+        );
+        ok(
+            &a,
+            "task_claim",
+            json!({"id": first_id, "paths": ["src/store/**"]}),
+        )
+        .await;
+        // No hunks yet on either side: the path overlap, as before.
+        let claimed = ok(
+            &b,
+            "task_claim",
+            json!({"id": second_id, "paths": ["src/store/mod.rs"]}),
+        )
+        .await;
+        let o = &claimed["overlaps"][0];
+        assert_eq!(o["severity"], "paths", "{claimed}");
+        assert_eq!(o["regions"], json!([]));
+
+        // Both pushed, changing the same code: named, with the stack note's region.
+        hunks(&*store, first_id, "feat/one", [10, 20]).await;
+        hunks(&*store, second_id, "feat/two", [15, 30]).await;
+        let updated = ok(
+            &b,
+            "task_update",
+            json!({"id": second_id, "paths": ["src/store/mod.rs", "docs/**"]}),
+        )
+        .await;
+        let o = &updated["overlaps"][0];
+        assert_eq!(o["severity"], "same_region", "{updated}");
+        assert_eq!(o["regions"], json!(["lines 15–20 of `src/store/mod.rs`"]));
+        let note = updated["overlap_note"].as_str().unwrap();
+        assert!(
+            note.contains("Your pushed branch changes the same code as axl-")
+                && note.contains("lines 15–20 of `src/store/mod.rs`"),
+            "{note}"
+        );
+
+        // Other code of the same file: quiet.
+        hunks(&*store, second_id, "feat/two", [40, 50]).await;
+        let updated = ok(
+            &b,
+            "task_update",
+            json!({"id": second_id, "paths": ["src/store/mod.rs"]}),
+        )
+        .await;
+        assert!(updated.get("overlaps").is_none(), "{updated}");
+        a.cancel().await.unwrap();
+        b.cancel().await.unwrap();
+    }
+);
+
 store_matrix!(
     overlaps_with_a_pr_name_the_pr,
     |store: Arc<dyn Store>| async move {
