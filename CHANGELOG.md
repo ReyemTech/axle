@@ -7,6 +7,46 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.12](https://github.com/ReyemTech/axle/compare/v0.2.11...v0.2.12) - 2026-12-18
+
+### Added
+
+- *(install)* stack only on same-code overlaps; mention auto-restack in agent instructions
+- *(delivery)* restack a stacked child PR onto its force-pushed parent automatically
+
+### Fixed
+
+- *(github)* ask organization permissions only of organization installations
+- *(guard)* advise stacking only on same-code overlaps; paths-only overlaps work in parallel
+- *(ui)* count only top-level tasks as auto-acked, unseen; ack subtasks that finish under an acked task
+- *(mcp)* overlap_note advises stacking only on same-code overlaps; paths-only overlaps work in parallel
+- *(install)* sync an auto-restacked branch with git pull --rebase
+- *(install)* on a same-code overlap follow the note's order; only the second task stacks
+- *(delivery)* read a bounded page of each commit's files; hold an unanswered auto-restack push until it can be told
+- *(delivery)* a 304 keeps a credential in use; all aged out clears the expiry
+- *(delivery)* look a given-up send up by its key; age out idle credentials' expiry
+- *(delivery)* box the observer item futures the panic guard wraps
+- *(delivery)* show the soonest read-credential expiry, named, not the last answer's
+- *(delivery)* a panicking observer item still projects what it stored
+- *(delivery)* record a given-up stage send once, then stay quiet
+- *(delivery)* auto-restack only a child confirmed in the parent's repository; add the design and plan
+- *(delivery)* log the auto-restack intent before the branch moves; bound the rebuild by the deadline
+- *(delivery)* tell the owner of an auto-restack whose note was lost after the push
+- *(delivery)* one auto-restack deadline across the check and the push
+- *(delivery)* compare SQLite read starts at microsecond precision
+- *(delivery)* order gone marks by a snapshot's read start, not its store time
+- *(sizing)* read the claimable set once in recommend
+- *(delivery)* serialize gone marks with the sweep; only a missing PR lookup is null
+- *(delivery)* clear gone marks by sweeping against stored snapshots
+- *(delivery)* mark only a missing PR gone, and order gone marks by read time
+- *(delivery)* rest gone PRs and rewind the rotation on a failed store write
+
+### Other
+
+- Merge pull request #556 from ReyemTech/feat/axl-0e908c80-auto-restack
+- *(guard)* a paths-only overlap with a known branch warns to work in parallel
+- *(delivery)* format and simplify the expiry hand-off
+
 ## [0.2.11](https://github.com/ReyemTech/axle/compare/v0.2.10...v0.2.11) - 2026-12-18
 
 ### Added
