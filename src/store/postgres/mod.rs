@@ -1830,6 +1830,10 @@ impl Store for PostgresStore {
         PostgresStore::insert_message(self, message, token).await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        PostgresStore::insert_message_once(self, message).await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,

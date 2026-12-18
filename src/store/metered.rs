@@ -1792,6 +1792,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        self.timed(
+            "insert_message_once",
+            self.inner.insert_message_once(message),
+        )
+        .await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,

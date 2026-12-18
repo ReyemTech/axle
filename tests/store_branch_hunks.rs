@@ -635,3 +635,104 @@ store_matrix!(
         assert_eq!(got, vec!["feat/old".to_string(), "feat/parent".to_string()]);
     }
 );
+
+store_matrix!(
+    a_note_once_is_inserted_once_under_concurrency,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::{Actor, Address, Importance, Message, MessageId, MessageKind};
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let task = env.claimed(&me).await;
+        let note = |subject: &str| Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(task.id),
+            subject: Some(subject.into()),
+            body: "b".into(),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: T0,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let tries: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                let m = note("Same code as task x");
+                tokio::spawn(async move { store.insert_message_once(&m).await.unwrap() })
+            })
+            .collect();
+        let mut inserted = 0;
+        for t in tries {
+            inserted += usize::from(t.await.unwrap().is_some());
+        }
+        assert_eq!(inserted, 1);
+        // Another subject is its own note.
+        assert!(
+            store
+                .insert_message_once(&note("other"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let thread = store.task_thread(task.id).await.unwrap();
+        let count = |s: &str| {
+            thread
+                .iter()
+                .filter(|m| m.subject.as_deref() == Some(s))
+                .count()
+        };
+        assert_eq!((count("Same code as task x"), count("other")), (1, 1));
+    }
+);
+
+store_matrix!(
+    concurrent_passes_post_one_note_in_each_thread,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let me = env.session().await;
+        let first = env.claimed(&me).await.id;
+        let second = env.claimed(&me).await.id;
+        let svc = env.svc.clone();
+        let (one, two) = ([first], [second]);
+        // Both branches pushed at once, each pass finding the other's hunks (or not yet).
+        for head in [SHA1, SHA2] {
+            let (a, b) = tokio::join!(
+                svc.record_push_hunks(
+                    &one,
+                    "feat/first",
+                    head,
+                    set("src/a.rs", &[[10, 20]]),
+                    None,
+                    None
+                ),
+                svc.record_push_hunks(
+                    &two,
+                    "feat/second",
+                    head,
+                    set("src/a.rs", &[[15, 30]]),
+                    None,
+                    None
+                ),
+            );
+            a.unwrap();
+            b.unwrap();
+        }
+        for t in [first, second] {
+            let notes = store
+                .task_thread(t)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| {
+                    m.subject
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Same code as task"))
+                })
+                .count();
+            assert_eq!(notes, 1, "task {t}");
+        }
+    }
+);

@@ -1809,6 +1809,10 @@ impl Store for SqliteStore {
         SqliteStore::insert_message(self, message, token).await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        SqliteStore::insert_message_once(self, message).await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,

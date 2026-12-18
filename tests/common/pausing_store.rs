@@ -1357,6 +1357,12 @@ impl Store for PausingStore {
         self.inner.insert_message(message, token).await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        self.before("insert_message_once").await;
+        self.maybe_fail("insert_message_once")?;
+        self.inner.insert_message_once(message).await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,

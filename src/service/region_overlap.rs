@@ -39,7 +39,8 @@ pub struct Pair {
 }
 
 /// Every pair of tasks of the same project in `rows` (`Store::live_branch_hunks`) whose
-/// branches share a file.
+/// branches share a file. One branch held by two tasks (a session holding both in one
+/// worktree pushes it for each) is the same work, never an overlap with itself.
 pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<Pair> {
     let mut by_task: BTreeMap<(ProjectId, TaskId), Vec<&BranchHunks>> = BTreeMap::new();
     for (project, r) in rows {
@@ -55,7 +56,7 @@ pub fn pairs(rows: &[(ProjectId, BranchHunks)]) -> Vec<Pair> {
             let mut overlap = RegionOverlap::default();
             let mut branches = None;
             for m in mine {
-                for t in theirs {
+                for t in theirs.iter().filter(|t| t.branch != m.branch) {
                     let o = compare(&m.set, &t.set);
                     if branches.is_none() && o.severity() == Some(Severity::SameRegion) {
                         branches = Some((m.branch.clone(), t.branch.clone()));
@@ -216,11 +217,6 @@ pub fn note_body(me: &Side, them: &Side, shared: &RegionOverlap) -> String {
     defuse(&body)
 }
 
-/// One note pass at a time in this process, so two pushes of a pair do not both find the
-/// threads without the note. shortcut: replicas on Postgres can still race (read, then
-/// insert); a guarded insert would close it, upgrade if duplicates show up.
-static NOTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 impl Notifier {
     /// The live tasks whose branches share files with `task`'s now: read before its hunks
     /// change, so `region_overlap_notes` refreshes the boards of partners it loses.
@@ -254,7 +250,6 @@ impl Notifier {
     }
 
     async fn post_region_notes(&self, id: TaskId, before: &[TaskId]) -> StoreResult<()> {
-        let _one = NOTES.lock().await;
         let store = self.store();
         let Some(task) = store.get_task(id).await? else {
             return Ok(());
@@ -286,14 +281,6 @@ impl Notifier {
             let them = Side::of(&other, &prs, theirs);
             for (to, from, about) in [(&task, &me, &them), (&other, &them, &me)] {
                 let subject = subject(about.id);
-                if store
-                    .task_thread(to.id)
-                    .await?
-                    .iter()
-                    .any(|m| m.subject.as_deref() == Some(subject.as_str()))
-                {
-                    continue;
-                }
                 let note = Message {
                     id: MessageId::new(),
                     project_id: Some(to.project_id),
@@ -308,8 +295,10 @@ impl Notifier {
                     kind: MessageKind::System,
                     options: Vec::new(),
                 };
-                let stored = store.insert_message(&note, None).await?;
-                self.message_created(&stored).await;
+                // Once per pair and thread, whatever runs concurrently on any replica.
+                if let Some(stored) = store.insert_message_once(&note).await? {
+                    self.message_created(&stored).await;
+                }
             }
         }
         Ok(())
@@ -372,6 +361,9 @@ mod tests {
             row(id(4), "d", "src/y.rs", [1, 10]),
             // Another project's file of the same name shares nothing.
             row(id(5), "e", "src/x.rs", [1, 10]),
+            // The same branch pushed for two tasks of one session is not an overlap.
+            row(id(6), "same", "src/z.rs", [1, 10]),
+            row(id(7), "same", "src/z.rs", [1, 10]),
         ];
         let p = pairs(&rows);
         let find = |a, b| p.iter().find(|x| x.a == id(a) && x.b == id(b));
@@ -389,6 +381,7 @@ mod tests {
             Some(Severity::SameFile)
         );
         assert!(find(1, 4).is_none());
+        assert!(find(6, 7).is_none(), "one branch never overlaps itself");
         assert!(
             p.iter()
                 .all(|x| ![id(4), id(5)].contains(&x.a) && ![id(4), id(5)].contains(&x.b))

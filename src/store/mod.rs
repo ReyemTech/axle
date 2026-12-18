@@ -1819,6 +1819,11 @@ pub trait Store: Send + Sync {
         message: &Message,
         token: Option<TokenId>,
     ) -> StoreResult<Message>;
+    /// Inserts `message` (addressed to a task thread, with a subject) unless that thread
+    /// already holds a message with the same subject: the check and the insert are one
+    /// transaction that locks the task (on Postgres the task row, across replicas; SQLite's
+    /// write lock), so concurrent calls insert it once. `None` when it was already there.
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>>;
     /// Inserts the human's reply `message` and, in the same transaction, archives (acks) the
     /// human's copy of the message it answers (`message.reply_to`). Returns the message as
     /// stored, as `insert_message` does.
