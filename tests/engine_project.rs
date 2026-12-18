@@ -1590,6 +1590,18 @@ impl Fx {
         .unwrap();
     }
 
+    /// `stack`, with the child's head branch in the parent's repository (`Some(false)`), in
+    /// a fork (`Some(true)`) or not known (`None`).
+    async fn same_repo_stack(
+        &self,
+        cross: Option<bool>,
+    ) -> (TaskId, Arc<ScriptedForge>, PrSnapshot, PrSnapshot) {
+        let (child, forge, parent, mut kid) = self.stack().await;
+        kid.change.cross_repository = cross;
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        (child, forge, parent, kid)
+    }
+
     async fn restack_log(&self) -> Vec<axle::store::EngineAction> {
         self.store
             .list_engine_actions(&axle::store::EngineActionFilter {
@@ -1607,7 +1619,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, kid) = f.stack().await;
+        let (child, forge, mut parent, kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(clean_plan());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1652,7 +1664,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, kid) = f.stack().await;
+        let (child, forge, mut parent, kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(RestackPlan::Fallback(
             "the PR and the parent's rewrite both change `src/a.rs`".into(),
@@ -1677,7 +1689,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, kid) = f.stack().await;
+        let (child, forge, mut parent, kid) = f.same_repo_stack(Some(false)).await;
         // No scripted plan: the check fails.
         let r = Arc::new(FakeRestacker::default());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1699,7 +1711,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let (child, forge, mut parent, mut kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(clean_plan());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1723,7 +1735,7 @@ store_matrix!(
     |store| async move {
         // No setting: shadow is the default.
         let f = fx(store).await;
-        let (child, forge, mut parent, kid) = f.stack().await;
+        let (child, forge, mut parent, kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(clean_plan());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1752,7 +1764,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, kid) = f.stack().await;
+        let (child, forge, mut parent, kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(clean_plan());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1803,7 +1815,7 @@ store_matrix!(
     |store| async move {
         let f = fx(store).await;
         f.auto_restack("on").await;
-        let (child, forge, mut parent, mut kid) = f.stack().await;
+        let (child, forge, mut parent, mut kid) = f.same_repo_stack(Some(false)).await;
         let r = Arc::new(FakeRestacker::default());
         *r.plan.lock().unwrap() = Some(clean_plan());
         let obs = f.restack_observer(forge.clone(), r.clone());
@@ -1848,6 +1860,38 @@ store_matrix!(
             .await;
         assert_eq!(done.len(), 1, "{done:?}");
         assert!(f.notes_titled(child, "Restack PR #12").await.is_empty());
+    }
+);
+
+/// A child whose head branch is in a fork (or not known to be in the parent's repository)
+/// is never planned or pushed: it gets the restack note.
+async fn unconfirmed_child_gets_the_note(store: Arc<dyn Store>, cross: Option<bool>) {
+    let f = fx(store).await;
+    f.auto_restack("on").await;
+    let (child, forge, mut parent, kid) = f.same_repo_stack(cross).await;
+    let r = Arc::new(FakeRestacker::default());
+    *r.plan.lock().unwrap() = Some(clean_plan());
+    let obs = f.restack_observer(forge.clone(), r.clone());
+    f.drain(&obs).await;
+    parent.change.head_sha = "pppp2222".into();
+    *forge.open.lock().unwrap() = vec![parent, kid];
+    *forge.contains.lock().unwrap() = Some(false);
+    f.next_drain(&obs).await;
+    assert_eq!(*r.plans.lock().unwrap(), 0);
+    assert!(r.applied.lock().unwrap().is_empty());
+    assert_eq!(f.notes_titled(child, "Restack PR #12").await.len(), 1);
+    let log = f.restack_log().await;
+    assert!(log[0].reason.contains("not confirmed"), "{}", log[0].reason);
+}
+
+store_matrix!(auto_restack_never_writes_a_fork_child, |store| async move {
+    unconfirmed_child_gets_the_note(store, Some(true)).await;
+});
+
+store_matrix!(
+    auto_restack_never_writes_an_unknown_child,
+    |store| async move {
+        unconfirmed_child_gets_the_note(store, None).await;
     }
 );
 

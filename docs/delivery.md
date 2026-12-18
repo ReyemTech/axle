@@ -1553,8 +1553,8 @@ With [`delivery.auto_restack`](web-ui.md#settings) set to `on`, Axle restacks a 
 itself when its parent is force-pushed, instead of only sending the note, but only when the
 result is certain:
 
-1. The child's branch must still be at the head Axle last saw. A push Axle has not seen yet
-   is never overwritten.
+1. The child's branch must be in the parent's repository (GitHub says it is not a fork's)
+   and still at the head Axle last saw. A push Axle has not seen yet is never overwritten.
 2. The child's own commits (those since the parent's old head; at most 20, none a merge
    commit) must touch no path the parent's rewrite changed between its old and new head (a
    directory and a file inside it count as the same path). Then the commits apply without

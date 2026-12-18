@@ -563,7 +563,12 @@ impl Projector {
                         snap,
                         child,
                         (child_number, child_ref),
-                        child_head,
+                        (
+                            child_head,
+                            latest_child
+                                .as_ref()
+                                .and_then(|c| c.change.cross_repository),
+                        ),
                         (number, parent_ref),
                         (old_head, new_head),
                     )
@@ -650,7 +655,7 @@ impl Projector {
         snap: &PrSnapshot,
         child: &InFlight,
         (child_number, child_ref): (i64, &str),
-        child_head: Option<&str>,
+        (child_head, cross_repository): (Option<&str>, Option<bool>),
         (parent_number, parent_ref): (i64, &str),
         (old_head, new_head): (&str, &str),
     ) -> Result<bool, DeliveryError> {
@@ -689,78 +694,85 @@ impl Projector {
             }),
         };
         let what = format!("restack #{child_number} onto #{parent_number}'s new head");
-        let (outcome, reason, class) =
-            if seen.is_empty() || !child_head.is_some_and(|h| h.eq_ignore_ascii_case(seen)) {
-                // Never clobber a push Axle has not seen.
-                (
-                    Logged::Skip,
-                    format!("not {what}: its head moved since Axle last saw it"),
+        let (outcome, reason, class) = if cross_repository != Some(false) {
+            // The write names the branch in the parent's repository: a fork's branch of the
+            // same name is not the PR's head.
+            (
+                Logged::Skip,
+                format!("not {what}: its branch is not confirmed in this repository"),
+                None,
+            )
+        } else if seen.is_empty() || !child_head.is_some_and(|h| h.eq_ignore_ascii_case(seen)) {
+            // Never clobber a push Axle has not seen.
+            (
+                Logged::Skip,
+                format!("not {what}: its head moved since Axle last saw it"),
+                None,
+            )
+        } else {
+            match tokio::time::timeout_at(ask.deadline.into(), restacker.plan(&ask)).await {
+                Err(_) => (
+                    Logged::Failed,
+                    format!("not {what}: the check timed out"),
+                    Some("deadline".to_string()),
+                ),
+                Ok(Err(class)) => (
+                    Logged::Failed,
+                    format!("not {what}: the check failed"),
+                    Some(class),
+                ),
+                Ok(Ok(RestackPlan::Fallback(why))) => {
+                    (Logged::Skip, format!("not {what}: {why}"), None)
+                }
+                Ok(Ok(RestackPlan::Clean { .. })) if !live => (
+                    Logged::Would,
+                    format!("would {what}: it applies cleanly"),
                     None,
-                )
-            } else {
-                match tokio::time::timeout_at(ask.deadline.into(), restacker.plan(&ask)).await {
-                    Err(_) => (
-                        Logged::Failed,
-                        format!("not {what}: the check timed out"),
-                        Some("deadline".to_string()),
-                    ),
-                    Ok(Err(class)) => (
-                        Logged::Failed,
-                        format!("not {what}: the check failed"),
-                        Some(class),
-                    ),
-                    Ok(Ok(RestackPlan::Fallback(why))) => {
-                        (Logged::Skip, format!("not {what}: {why}"), None)
-                    }
-                    Ok(Ok(RestackPlan::Clean { .. })) if !live => (
-                        Logged::Would,
-                        format!("would {what}: it applies cleanly"),
-                        None,
-                    ),
-                    Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
-                        let built = tokio::time::timeout_at(
-                            ask.deadline.into(),
-                            restacker.build(&ask, &commits, &overlay),
-                        )
-                        .await;
-                        match built {
-                            Err(_) => (
-                                Logged::Failed,
-                                format!("not {what}: the rebuild timed out"),
-                                Some("deadline".to_string()),
-                            ),
-                            Ok(Err(class)) => (
-                                Logged::Failed,
-                                format!("not {what}: the rebuild failed"),
-                                Some(class),
-                            ),
-                            Ok(Ok(head)) => {
-                                // The intent goes in before the branch moves, so a failure after a
-                                // push that landed is found by `auto_restacked` (no row: no push).
-                                self.log_restack(
-                                    &log,
-                                    Logged::Would,
-                                    &format!("{what}: pushing {head}"),
-                                    None,
-                                    Some(&head),
-                                )
-                                .await?;
-                                // Not under the timeout: an update cut off in flight may still land.
-                                match restacker.push(&ask, &head).await {
-                                    Ok(()) => {
-                                        (Logged::Done, format!("{what}: pushed {head}"), Some(head))
-                                    }
-                                    Err(class) => (
-                                        Logged::Failed,
-                                        format!("not {what}: the push failed"),
-                                        Some(class),
-                                    ),
+                ),
+                Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
+                    let built = tokio::time::timeout_at(
+                        ask.deadline.into(),
+                        restacker.build(&ask, &commits, &overlay),
+                    )
+                    .await;
+                    match built {
+                        Err(_) => (
+                            Logged::Failed,
+                            format!("not {what}: the rebuild timed out"),
+                            Some("deadline".to_string()),
+                        ),
+                        Ok(Err(class)) => (
+                            Logged::Failed,
+                            format!("not {what}: the rebuild failed"),
+                            Some(class),
+                        ),
+                        Ok(Ok(head)) => {
+                            // The intent goes in before the branch moves, so a failure after a
+                            // push that landed is found by `auto_restacked` (no row: no push).
+                            self.log_restack(
+                                &log,
+                                Logged::Would,
+                                &format!("{what}: pushing {head}"),
+                                None,
+                                Some(&head),
+                            )
+                            .await?;
+                            // Not under the timeout: an update cut off in flight may still land.
+                            match restacker.push(&ask, &head).await {
+                                Ok(()) => {
+                                    (Logged::Done, format!("{what}: pushed {head}"), Some(head))
                                 }
+                                Err(class) => (
+                                    Logged::Failed,
+                                    format!("not {what}: the push failed"),
+                                    Some(class),
+                                ),
                             }
                         }
                     }
                 }
-            };
+            }
+        };
         let done = outcome == Logged::Done;
         // On `Done` the third word is the pushed head, not an error class.
         let (class, pushed) = if done { (None, class) } else { (class, None) };
