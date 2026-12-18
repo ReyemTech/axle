@@ -352,6 +352,9 @@ impl Drop for Reservation {
     }
 }
 
+/// How long a credential that stopped answering still counts for `Transport::token_expires`.
+const EXPIRY_IN_USE: time::Duration = time::Duration::days(1);
+
 pub struct Transport {
     http: reqwest::Client,
     api_url: String,
@@ -368,9 +371,9 @@ pub struct Transport {
     served_by: Mutex<HashMap<String, String>>,
     /// The short name of that credential, for error words.
     served_names: Mutex<HashMap<String, String>>,
-    /// Each credential's description and expiry, keyed like `lanes`, from its latest
-    /// `github-authentication-token-expiration` (`None`: it does not expire).
-    token_expires: Mutex<HashMap<String, (String, Option<OffsetDateTime>)>>,
+    /// Each credential's description, expiry and when it last answered, keyed like `lanes`,
+    /// from its latest `github-authentication-token-expiration` (`None`: it does not expire).
+    token_expires: Mutex<HashMap<String, (String, Option<OffsetDateTime>, OffsetDateTime)>>,
     /// REST answers with an ETag, for conditional requests.
     etags: Mutex<EtagCache>,
     clock: Arc<dyn Clock>,
@@ -455,8 +458,9 @@ impl Transport {
             .for_repos(repos.iter().map(String::as_str))
     }
 
-    /// The soonest expiry among the credentials serving a repository now, with that
-    /// credential's description, as GitHub last said: `Some(None)` when none of them
+    /// The soonest expiry among the credentials serving a repository now that answered in
+    /// the last `EXPIRY_IN_USE` (a repository no longer delivered stops counting then), with
+    /// that credential's description, as GitHub last said: `Some(None)` when none of them
     /// expires, `None` before any successful answer.
     pub fn token_expires(&self) -> Option<Option<(OffsetDateTime, String)>> {
         let serving: std::collections::HashSet<String> = self
@@ -467,14 +471,15 @@ impl Transport {
             .cloned()
             .collect();
         let known = self.token_expires.lock().unwrap_or_else(|e| e.into_inner());
+        let since = self.clock.now() - EXPIRY_IN_USE;
         let mut answered = known
             .iter()
-            .filter(|(k, _)| serving.contains(*k))
+            .filter(|(k, (_, _, last))| serving.contains(*k) && *last >= since)
             .peekable();
         answered.peek()?;
         Some(
             answered
-                .filter_map(|(_, (name, at))| at.map(|at| (at, name.clone())))
+                .filter_map(|(_, (name, at, _))| at.map(|at| (at, name.clone())))
                 .min(),
         )
     }
@@ -679,6 +684,7 @@ impl Transport {
                         described.clone(),
                         header_str(&headers, "github-authentication-token-expiration")
                             .and_then(crate::delivery::github::client::expiry_time),
+                        self.clock.now(),
                     ),
                 );
         }

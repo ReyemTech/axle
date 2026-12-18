@@ -1994,7 +1994,16 @@ async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
             StubResponse::ok(json!({ "data": { "x": 1 } })),
         ],
     );
-    let f = lane_forge(&stub, Arc::new(FakeCreds::default()), 4, None);
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(FakeCreds::default()),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: None,
+        },
+    );
     let t = |q: &GithubForge| q.transport().token_expires();
     query(&f, "p2").await.unwrap();
     query(&f, "p1").await.unwrap();
@@ -2007,6 +2016,16 @@ async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
             "stored read token …p2".into()
         )))
     );
+    // A credential that stopped answering (its repository no longer delivered) stops
+    // counting after a day.
+    clock.advance(time::Duration::days(2));
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "x": 1 } }))],
+    );
+    query(&f, "web").await.unwrap();
+    assert_eq!(t(&f), Some(None));
 }
 
 /// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most
