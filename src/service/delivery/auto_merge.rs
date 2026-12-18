@@ -798,10 +798,63 @@ impl DeliveryService {
         let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
             DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
         })?;
+        // A late entry the held request's result vouches for: recorded, never taken out.
+        let mut unverified = false;
         let outcome = if snapshot.change.state == CrState::Merged {
             Outcome::Merged(snapshot.change.merge_commit_sha.clone())
         } else {
             let entry = snapshot.queued();
+            // An entry not made right after the request is recorded only when GitHub, still
+            // holding the request, says it queued the PR (someone may have queued it
+            // instead). Even then the pause's dequeue leaves the entry alone: it may be a
+            // re-enqueue after a removal, which nothing here tells apart.
+            if let Some(d) = self.unfinished_request(req).await
+                && !crate::delivery::engine::decide::auto_merge::entry_of_request(
+                    &d,
+                    entry.and_then(|e| e.enqueued_at),
+                )
+                && let Some(uuid) = d.get(REQUEST_UUID).and_then(|v| v.as_str())
+            {
+                match client.async_merge_result(&repo, req.up_to, uuid).await {
+                    Ok(AsyncMergeResult::Enqueued { .. }) => unverified = true,
+                    Ok(AsyncMergeResult::Pending { .. }) => {
+                        return Ok(Err(format!(
+                            "PR #{} is queued while GitHub still processes auto-merge's request \
+                             {uuid}; whose entry it is waits on that request's result",
+                            req.up_to
+                        )));
+                    }
+                    // The request merged it: this read is older, and the merge's audit follows
+                    // once the observer reads it merged.
+                    Ok(AsyncMergeResult::Merged { .. }) => {
+                        return Ok(Err(format!(
+                            "auto-merge's request {uuid} merged PR #{}; its audit waits for the \
+                             observer to read the merge",
+                            req.up_to
+                        )));
+                    }
+                    // Failed, or no longer known: the entry is not shown to be auto-merge's,
+                    // so the request is closed without claiming it.
+                    Ok(AsyncMergeResult::Failed { .. })
+                    | Err(MergeRefused::Gh(GhError::NotFound)) => {
+                        self.mark_request(req, true).await;
+                        return Ok(Ok(format!(
+                            "PR #{} is queued, but not by auto-merge's request {uuid}; nothing \
+                             recorded",
+                            req.up_to
+                        )));
+                    }
+                    // Not read (a forge error, no merge credential): tried again, the request
+                    // kept open.
+                    Err(e) => {
+                        return Ok(Err(format!(
+                            "PR #{} is queued, and auto-merge's request {uuid} could not be \
+                             read ({e}); tried again",
+                            req.up_to
+                        )));
+                    }
+                }
+            }
             Outcome::Queued {
                 position: entry.map(|e| e.position).filter(|p| *p > 0),
                 state: entry.map(|e| e.state.as_str().to_ascii_uppercase()),
@@ -814,6 +867,7 @@ impl DeliveryService {
             .await?;
         // A request GitHub took before a pause, queued only after the pause read the queue.
         let extra = match outcome {
+            Outcome::Queued { .. } if unverified => String::new(),
             Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, &repo, &req).await
             {
                 Some(Err(why)) => return Ok(Err(format!("{}{why}", outcome.words(&req)))),

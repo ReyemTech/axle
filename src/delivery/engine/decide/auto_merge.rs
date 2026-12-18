@@ -39,7 +39,7 @@
 //!
 //! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
 //! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head,
-//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] of that request) that still sits in
+//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] after that request) that still sits in
 //! the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
 //! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
 //! so once the pause is lifted the gates may queue it again at the same head.
@@ -102,6 +102,9 @@ pub const DEQUEUED_AT: &str = "dequeued_at";
 /// How far apart Axle's dequeue time and GitHub's removal time may be (clock skew, latency)
 /// for the removal to be that dequeue.
 pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
+/// How far GitHub's queue time may read before Axle's request time (clock skew) for the
+/// entry to still be that request's.
+pub const ENQUEUE_SKEW: time::Duration = time::Duration::seconds(10);
 
 fn rfc3339(v: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
     v.and_then(|v| v.as_str()).and_then(|t| {
@@ -374,7 +377,7 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
     if am.mode != Mode::On || am.paused || pause_marked(marks) {
         return None;
     }
-    s.queued()?;
+    let entry = s.queued()?;
     let live = super::review_round::live_marks(s, marks);
     let threads = blocking_threads(s, &live, am.blocking_severity);
     if threads.is_empty() {
@@ -418,10 +421,17 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
         .collect();
     Some(Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
+        // Keyed by the queue entry too, when GitHub gives its time: the PR queued again at
+        // this head (a held request GitHub finished late, someone re-queuing) is taken out
+        // again.
         idempotency_key: format!(
-            "auto_merge:dequeue:{}@{head}:{}",
+            "auto_merge:dequeue:{}@{head}:{}{}",
             pr_label(s),
-            fingerprint(ids)
+            fingerprint(ids),
+            entry
+                .enqueued_at
+                .map(|t| format!(":entry:{}", t.unix_timestamp()))
+                .unwrap_or_default()
         ),
         reason: format!("{why}: take it out"),
         kind: ActionKind::DequeueBlocked {
@@ -429,6 +439,26 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
             threads: blocking,
         },
     }))
+}
+
+/// Whether a queue entry made at `enqueued` is the one a request (its mark's `detail`) put there:
+/// it was made within [`DEQUEUE_MATCH_SLACK`] after the request (no more than
+/// [`ENQUEUE_SKEW`] before it). An entry whose time is unknown,
+/// or a request without its time (older marks), is not matched: a human's enqueue is never
+/// read as Axle's.
+pub fn entry_of_request(
+    detail: &serde_json::Value,
+    enqueued: Option<time::OffsetDateTime>,
+) -> bool {
+    let Some(enqueued) = enqueued else {
+        return false;
+    };
+    // The mark is written before the request is sent, so its entry comes after it (give or
+    // take the clock skew between Axle and GitHub); one made before it is someone else's.
+    rfc3339(detail.get(REQUESTED_AT)).is_some_and(|requested| {
+        let after = enqueued - requested;
+        after >= -ENQUEUE_SKEW && after <= DEQUEUE_MATCH_SLACK
+    })
 }
 
 /// The dequeue under the owner-wide pause (see the module comment): `None` when it does
@@ -448,8 +478,7 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
             && m.head_sha.eq_ignore_ascii_case(&head)
             && m.detail.get(QUEUED).and_then(|v| v.as_bool()) == Some(true)
     })?;
-    let requested = rfc3339(request.detail.get(REQUESTED_AT))?;
-    if (enqueued - requested).abs() > DEQUEUE_MATCH_SLACK {
+    if !entry_of_request(&request.detail, Some(enqueued)) {
         return None;
     }
     let n = s.change.number;
@@ -637,20 +666,46 @@ fn default_branch(s: &PrSnapshot) -> Option<&str> {
         .or(s.main.as_ref().map(|m| m.branch.as_str()))
 }
 
-/// The audit a merge request still owes: the PR is merged, or queued, at the head a request
-/// mark of this rule names, and that mark's audit is not recorded (GitHub finished the
-/// request between two passes, so the observer saw the result before a retry could).
-fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+/// The unaudited request mark at the head of a PR that is merged, or queued, at that head:
+/// an audit may be owed (whether it is, [`audit_owed`] decides on a full read).
+fn open_request<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a EngineMark> {
     let landed = s.change.state == CrState::Merged || s.queued().is_some();
     if !landed {
         return None;
     }
     let head = s.change.head_sha.as_str();
-    let m = marks.iter().rev().find(|m| {
+    marks.iter().rev().find(|m| {
         m.rule == REQUEST_MARK_RULE
             && m.head_sha.eq_ignore_ascii_case(head)
             && m.detail.get(AUDITED).and_then(|v| v.as_bool()) != Some(true)
-    })?;
+    })
+}
+
+/// Whether the PR is merged, or its queue entry is tied by time to the open request: an
+/// audit owed otherwise (a late entry under a held request) waits on GitHub.
+fn entry_tied_to_open_request(s: &PrSnapshot, marks: &[EngineMark]) -> bool {
+    s.change.state == CrState::Merged
+        || open_request(s, marks)
+            .is_some_and(|m| entry_of_request(&m.detail, s.queued().and_then(|q| q.enqueued_at)))
+}
+
+/// The audit a merge request still owes: the PR is merged, or queued, at the head a request
+/// mark of this rule names, and that mark's audit is not recorded (GitHub finished the
+/// request between two passes, so the observer saw the result before a retry could). A queue
+/// entry counts only when it is the request's own ([`entry_of_request`], as the pause's
+/// dequeue reads it), or GitHub holds the request ([`REQUEST_UUID`]): the audit then records
+/// a late entry only once that request's result says it queued the PR, and even so the pause
+/// never takes that entry out (it may be someone's re-enqueue after a removal). Someone
+/// else's enqueue at that head is not audited as Axle's.
+fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+    let m = open_request(s, marks)?;
+    if s.change.state != CrState::Merged
+        && m.detail.get(REQUEST_UUID).is_none()
+        && !entry_of_request(&m.detail, s.queued()?.enqueued_at)
+    {
+        return None;
+    }
+    let head = s.change.head_sha.as_str();
     let d = &m.detail;
     let up_to = d.get("up_to").and_then(|v| v.as_i64())?;
     let heads: Vec<(i64, String)> = d
@@ -710,7 +765,9 @@ pub fn patched_since_read(s: &PrSnapshot) -> bool {
 
 pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision {
     // Off, with no audit owed, it never acts: no read is worth queuing for it.
-    if patched_since_read(s) && (ctx.auto_merge.mode != Mode::Off || audit_owed(s, marks).is_some())
+    // A webhook patch leaves the queue time unknown, so a possible audit waits for the read.
+    if patched_since_read(s)
+        && (ctx.auto_merge.mode != Mode::Off || open_request(s, marks).is_some())
     {
         return Decision::Skip {
             rule: RuleId::AUTO_MERGE,
@@ -719,6 +776,13 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
         };
     }
     if let Some(owed) = audit_owed(s, marks) {
+        // A late entry under a held request: its audit waits on GitHub's result, which may
+        // stay pending, while a blocking thread takes the PR out whoever queued it.
+        if !entry_tied_to_open_request(s, marks)
+            && let Some(out) = dequeue_blocked(s, marks, ctx)
+        {
+            return out;
+        }
         return owed;
     }
     if let Some(out) = dequeue_paused(s, marks, ctx) {
@@ -2100,6 +2164,84 @@ mod tests {
         ));
     }
 
+    /// The observer's audit claims a queue entry only as the pause's dequeue does: one made
+    /// within the slack of the open request. Someone else's enqueue at that head (or one
+    /// whose time is unknown, or under a request without its time) is not Axle's.
+    #[test]
+    fn the_observers_audit_claims_only_the_requests_own_queue_entry() {
+        let s = queued(pr(7, "feat/a", "main"));
+        let open = |requested_at: Option<&str>| {
+            let mut d = json!({"up_to": 7, "heads": [[7, head(7)]], "evidence": [],
+                               "stack": false, REQUEST_ID: "r1", AUDITED: false});
+            if let Some(t) = requested_at {
+                d[REQUESTED_AT] = json!(t);
+            }
+            mark(&s, REQUEST_MARK_RULE, d, AT)
+        };
+        let audits = |s: &PrSnapshot, m: &EngineMark| {
+            matches!(
+                decide_with(s, std::slice::from_ref(m), &am(Mode::On, s)),
+                Decision::Act(Action {
+                    kind: ActionKind::RecordAutoMerge { .. },
+                    ..
+                })
+            )
+        };
+        // Queued 30s after the request: its own entry.
+        let own = open(Some("2026-12-09T10:59:30Z"));
+        assert!(audits(&s, &own));
+        // Queued two hours after the request (someone queued it), or the request has no
+        // time (older marks), or the entry's time is unknown: not audited as Axle's.
+        assert!(!audits(&s, &open(Some("2026-12-09T09:00:00Z"))));
+        assert!(!audits(&s, &open(None)));
+        // Queued a minute before the request: someone else's entry.
+        assert!(!audits(&s, &open(Some("2026-12-09T11:01:00Z"))));
+        let mut unknown = s.clone();
+        unknown
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = None;
+        assert!(!audits(&unknown, &own));
+        // GitHub still held Axle's async request (its UUID on the mark): the late entry is
+        // that request's result.
+        let mut pending = open(Some("2026-12-09T09:00:00Z"));
+        pending.detail[REQUEST_UUID] = json!("u1");
+        assert!(audits(&s, &pending));
+        // Audited as queued by the request, the late entry is still not the pause's to take
+        // out: nothing ties it to the request.
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::On, &s)
+        };
+        let mut late = open(Some("2026-12-09T09:00:00Z"));
+        late.detail[AUDITED] = json!(true);
+        late.detail[QUEUED] = json!(true);
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&late), &paused),
+            Decision::Act(_)
+        ));
+        // A merge at the head is still the request's, whatever the times.
+        let mut merged = pr(7, "feat/a", "main");
+        merged.change.state = CrState::Merged;
+        assert!(audits(&merged, &open(None)));
+        // A webhook patch leaves the queue time unknown: even with auto-merge off, the open
+        // request waits for a full read instead of being dropped.
+        unknown.read_started_at = Some(unknown.taken_at - time::Duration::minutes(2));
+        unknown.patched_at = Some(unknown.taken_at - time::Duration::minutes(1));
+        assert!(
+            decide_with(
+                &unknown,
+                std::slice::from_ref(&own),
+                &am(Mode::Off, &unknown)
+            )
+            .waits_for_read()
+        );
+    }
+
     /// The dequeue recorded on the stack's top (paused itself, or taken out when the PR
     /// below it was paused) re-arms the bottom's stack merge: its key changes with it.
     #[test]
@@ -2378,6 +2520,20 @@ mod tests {
             other => panic!("expected the dequeue, got {other:?}"),
         }
         assert!(a.idempotency_key.starts_with("auto_merge:dequeue:"));
+        // Queued again at the same head (a later entry): a new dequeue, not the done one.
+        let mut again = s.clone();
+        again
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = Some(AT + time::Duration::hours(1));
+        let Decision::Act(b) = decide_with(&again, &[], &am(Mode::On, &again)) else {
+            panic!("expected the dequeue");
+        };
+        assert_ne!(a.idempotency_key, b.idempotency_key);
         // Whatever the task's status (#453's task was blocked).
         let c = RuleContext {
             auto_merge: &am(Mode::On, &s),
