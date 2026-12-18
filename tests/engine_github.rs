@@ -2026,6 +2026,9 @@ async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
     );
     query(&f, "web").await.unwrap();
     assert_eq!(t(&f), Some(None));
+    // All aged out: still `Some(None)`, so the stored expiry is cleared, not kept.
+    clock.advance(time::Duration::days(2));
+    assert_eq!(t(&f), Some(None));
 }
 
 /// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most
