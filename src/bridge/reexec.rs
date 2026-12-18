@@ -24,6 +24,10 @@
 //!   heartbeats as the same Axle session, and tells the client
 //!   `notifications/tools/list_changed`. An unusable file still resumes, with a default
 //!   `initialize` and a new session, so the pipe keeps working.
+//! - **Children**: just before the exec, the wake adapter stops the child processes it holds
+//!   (Codex's `app-server proxy`), within [`STOP_CHILDREN`]; a pid not reaped by then is
+//!   carried in the resume file, and the new process reaps it ([`reap`]). Neither step can
+//!   hold up the switch.
 //! - **Fail-safe**: an exec that fails leaves the old binary serving (logged once); at most
 //!   one switch per [`COOLDOWN`]; `AXL_BRIDGE_AUTO_REEXEC=off` turns all of it off.
 
@@ -65,6 +69,10 @@ pub const MIN_AGE: Duration = Duration::from_secs(3);
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest new requests are held while the bridge waits for a safe point.
 pub const HOLD: Duration = Duration::from_secs(10);
+/// The longest the wake adapter's children may take to stop before the exec.
+pub const STOP_CHILDREN: Duration = Duration::from_secs(3);
+/// How long the new process keeps trying to reap a child the old one could not.
+const REAP_FOR: Duration = Duration::from_secs(30);
 /// At most one switch per process in this time.
 pub const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// The resume file's format; another one is not read.
@@ -261,6 +269,10 @@ pub struct Resume {
     /// Each session's wake lanes' book ([`WakeBook`]).
     #[serde(default)]
     pub wake_books: Vec<(SessionId, WakeBook)>,
+    /// Children the old process stopped but could not reap before the exec: still this
+    /// process's, so the new image reaps them.
+    #[serde(default)]
+    pub children: Vec<u32>,
 }
 
 /// One mapped OpenCode chat across a switch.
@@ -1290,7 +1302,8 @@ pub async fn watch(bridge: Bridge, shared: Arc<Shared>, w: Watch) {
             shared.unpause();
             continue;
         }
-        let failed = switch(&bridge, &shared, &w, &version);
+        let children = stop_children(&bridge).await;
+        let failed = switch(&bridge, &shared, &w, &version, children);
         // Still here: the exec failed. Stay on this binary, and never retry this file.
         eprintln!(
             "axl: could not switch the bridge to axl {version} ({failed}); staying on {}",
@@ -1334,8 +1347,48 @@ async fn wait_readers(busy: &Busy, limit: Duration) -> bool {
     true
 }
 
+/// Has the wake adapter stop its children; the pids not reaped. Bounded by
+/// [`STOP_CHILDREN`], and empty on any failure: the switch goes ahead regardless.
+async fn stop_children(bridge: &Bridge) -> Vec<u32> {
+    let adapter = lock(&bridge.inner.adapter).clone();
+    let Some(adapter) = adapter else {
+        return Vec::new();
+    };
+    tokio::time::timeout(STOP_CHILDREN, adapter.stop_children(STOP_CHILDREN / 3))
+        .await
+        .unwrap_or_default()
+}
+
+/// Reaps, in the background, the children the process before the exec left unreaped
+/// (`Resume::children`). Only waits: a pid that is not this process's child is ignored.
+pub fn reap(pids: Vec<u32>) {
+    if pids.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut left: Vec<libc::pid_t> = pids
+            .into_iter()
+            .filter_map(|p| libc::pid_t::try_from(p).ok())
+            .collect();
+        let deadline = tokio::time::Instant::now() + REAP_FOR;
+        while !left.is_empty() && tokio::time::Instant::now() < deadline {
+            // SAFETY: WNOHANG never blocks; a null status pointer is allowed.
+            left.retain(
+                |&pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0,
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
+
 /// Writes the resume file and execs the launch path; returns only on failure, with why.
-fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String {
+fn switch(
+    bridge: &Bridge,
+    shared: &Shared,
+    w: &Watch,
+    version: &str,
+    children: Vec<u32>,
+) -> String {
     let pid = std::process::id();
     let c = &bridge.inner.config;
     let Some(home) = c.home.as_deref() else {
@@ -1368,6 +1421,7 @@ fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String 
         listeners_stopped_ms: busy.replay_from().map(unix_ms),
         seen: busy.seen_ids(),
         wake_books: busy.wake_books(),
+        children,
     };
     let path = resume_path(home, pid);
     if let Err(e) = super::session_file::write_private_json(&path, &resume) {
@@ -1616,6 +1670,7 @@ mod tests {
                     unsettled: None,
                 },
             )],
+            children: vec![77],
         }
     }
 
@@ -1971,6 +2026,25 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    // A child the old image left unreaped is reaped by the new one; a pid that is not
+    // this process's child is left alone.
+    #[tokio::test]
+    async fn leftover_children_are_reaped() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        drop(child);
+        reap(vec![pid, 1]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks the pid; a zombie still answers.
+        while unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) } == 0 {
+            assert!(std::time::Instant::now() < deadline, "still a zombie");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[test]

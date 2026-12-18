@@ -247,6 +247,12 @@ pub trait WakeAdapter: Send + Sync {
     async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
         None
     }
+    /// Stops the child processes the adapter holds, before an in-place switch (`reexec`);
+    /// returns the pids not reaped in `grace`, for the new process to reap. The default
+    /// holds none.
+    async fn stop_children(&self, _grace: Duration) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 /// The adapter for a harness with no wake channel: never wakeable.

@@ -900,6 +900,15 @@ impl WakeAdapter for CodexAdapter {
     /// Asks `model/list` once per connection (again after a failed read). Fail open: an
     /// app-server without it, an error or an empty list reports nothing, and the wake
     /// channel is left alone.
+    async fn stop_children(&self, grace: Duration) -> Vec<u32> {
+        // Taken, so a switch that fails afterwards opens a new connection.
+        let conn = self.conn.lock().await.take();
+        match conn {
+            Some(conn) => conn.rpc.stop_child(grace).await.into_iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
     async fn models(&self) -> Option<Vec<crate::store::ReportedModel>> {
         let conn = self.current().await?;
         if *self.models_asked.lock().expect("models lock") {

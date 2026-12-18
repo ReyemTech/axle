@@ -609,7 +609,9 @@ new version. It never runs a full `axl install`. Then it ends with what to resta
 
 - harness configs changed: `Harness configs changed. Restart these harness sessions to load
   the new axl: Claude Code, Codex.`
-- nothing changed: `No harness changes; restart sessions to pick up the new axl.`
+- nothing changed: `No harness changes. Running sessions switch to the new axl in place within
+  about a minute on Unix; restart a session only on other platforms, with
+  AXL_BRIDGE_AUTO_REEXEC=off, or if its Axle tools look stale.`
 
 A running session's bridge does not need that restart to run the new `axl`: it
 [switches to it in place](#the-bridge-switches-to-a-new-axl-in-place) within about a minute.
@@ -661,7 +663,10 @@ harness keeps its MCP session and needs no restart. Unix only (macOS and Linux).
   [configuration](configuration.md#bridge-and-hooks-axl-bridge-axl-hook).
 
 A wake channel the bridge holds open (a Codex app-server connection, say) is opened again by
-the new process.
+the new process. Just before the exec the bridge stops the `codex app-server proxy` it runs for
+that connection (SIGTERM, then SIGKILL, at most 3 seconds in all), so no orphaned proxy is
+left; one it could not reap in time is reaped by the new process. Neither step can hold up
+the switch.
 
 ### Version notices
 

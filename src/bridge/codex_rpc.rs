@@ -98,7 +98,8 @@ pub struct CodexRpc {
     /// Why the connection ended, when a transport error ended it.
     failure: Arc<StdMutex<Option<String>>>,
     tasks: Vec<JoinHandle<()>>,
-    _child: Option<tokio::process::Child>,
+    /// The proxy process, until [`CodexRpc::stop_child`] takes it.
+    child: StdMutex<Option<tokio::process::Child>>,
 }
 
 impl Drop for CodexRpc {
@@ -252,8 +253,16 @@ impl CodexRpc {
             closed,
             failure,
             tasks: vec![writer, reader],
-            _child: child,
+            child: StdMutex::new(child),
         }
+    }
+
+    /// Stops the proxy process, if any, before an in-place switch (`reexec`): an exec would
+    /// leave it without its pipes, and unreaped. Returns its pid when it was not reaped
+    /// within twice `grace`, for the next process image to reap.
+    pub async fn stop_child(&self, grace: Duration) -> Option<u32> {
+        let child = self.child.lock().expect("child lock").take()?;
+        stop_child(child, grace).await
     }
 
     /// Sends a request and waits for its answer (at most `REQUEST_TIMEOUT`).
@@ -359,9 +368,58 @@ fn timed_out() -> std::io::Error {
     )
 }
 
+/// Sends `child` SIGTERM and waits up to `grace`, then SIGKILL and up to `grace` again;
+/// the pid when it is still not reaped.
+pub async fn stop_child(mut child: tokio::process::Child, grace: Duration) -> Option<u32> {
+    let pid = child.id()?;
+    if let Ok(raw) = libc::pid_t::try_from(pid) {
+        // SAFETY: `pid` is our unreaped child (tokio has not waited on it), so not reused.
+        unsafe { libc::kill(raw, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        return None;
+    }
+    let _ = child.start_kill();
+    if tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        return None;
+    }
+    Some(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gone(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks the pid; a zombie still answers.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) != 0 }
+    }
+
+    /// The proxy is stopped and reaped before an exec, even one that ignores SIGTERM.
+    #[tokio::test]
+    async fn a_child_is_stopped_and_reaped() {
+        for (script, slow) in [
+            ("exec sleep 30", false),
+            ("trap '' TERM; exec sleep 30", true),
+        ] {
+            let child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            // Let the shell set its trap before it is signalled.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let started = std::time::Instant::now();
+            assert_eq!(stop_child(child, Duration::from_millis(500)).await, None);
+            assert_eq!(
+                started.elapsed() >= Duration::from_millis(500),
+                slow,
+                "{script}"
+            );
+            assert!(gone(pid), "{script}: reaped, not a zombie");
+        }
+    }
 
     #[test]
     fn the_limits_admit_a_long_thread() {

@@ -367,9 +367,10 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
             "Harness configs changed. Restart these harness sessions to load the new axl: {}.",
             names.join(", ")
         ),
-        Refresh::Changed(_) => {
-            "No harness changes; restart sessions to pick up the new axl.".to_string()
-        }
+        Refresh::Changed(_) => "No harness changes. Running sessions switch to the new axl in \
+             place within about a minute on Unix; restart a session only on other platforms, \
+             with AXL_BRIDGE_AUTO_REEXEC=off, or if its Axle tools look stale."
+            .to_string(),
         Refresh::Skipped => "Skipped `axl install --refresh` (--no-install or AXL_NO_INSTALL); \
              run it to update harness configs. Restart sessions to pick up the new axl."
             .to_string(),
