@@ -517,38 +517,54 @@ impl PostgresStore {
         rows.iter().map(snapshot_from).collect()
     }
 
-    pub(super) async fn set_pr_gone(
-        &self,
-        key: &PrKey,
-        gone: bool,
-        at: OffsetDateTime,
-    ) -> StoreResult<()> {
+    pub(super) async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
-        let sql = if gone {
+        sqlx::query(
             "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
              SELECT $1, $2, $3, $4, $5
               WHERE NOT EXISTS (
                   SELECT 1 FROM pr_snapshots s
                    WHERE s.forge = $1 AND s.host = $2 AND s.repo_path = $3
-                     AND s.number = $4 AND s.taken_at > $5)
+                     AND s.number = $4 AND s.taken_at >= $5)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  gone_at = excluded.gone_at
-             WHERE excluded.gone_at > pr_gone.gone_at"
-        } else {
-            "DELETE FROM pr_gone
-              WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
-                AND gone_at <= $5"
-        };
-        sqlx::query(sql)
-            .bind(&key.forge)
-            .bind(&key.host)
-            .bind(&key.repo_path)
-            .bind(key.number)
-            .bind(at)
-            .execute(&mut *tx)
-            .await?;
+             WHERE excluded.gone_at > pr_gone.gone_at",
+        )
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn clear_found_prs(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<u64> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "DELETE FROM pr_gone g
+              WHERE g.forge = $1 AND g.host = $2 AND g.repo_path = $3
+                AND EXISTS (
+                    SELECT 1 FROM pr_snapshots s
+                     WHERE s.scope_id = g.scope_id AND s.forge = g.forge AND s.host = g.host
+                       AND s.repo_path = g.repo_path AND s.number = g.number
+                       AND s.taken_at >= g.gone_at)",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
     }
 
     pub(super) async fn repo_prs_gone(

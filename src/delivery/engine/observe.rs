@@ -61,7 +61,7 @@ pub const LANDING_RECHECK: time::Duration = time::Duration::minutes(1);
 /// A PR merged longer ago than this is not checked for landing any more: whatever it shows
 /// then is final.
 pub const LANDING_MAX_AGE: time::Duration = time::Duration::days(14);
-/// How long a PR the forge answered "not found" for (`Store::set_pr_gone`) is left unread
+/// How long a PR the forge answered "not found" for (`Store::mark_pr_gone`) is left unread
 /// by the reconcile before it is read once more. A webhook naming it, an owner's Recheck or
 /// a task change reads it at once.
 // shortcut: `pr_gone` rows are not pruned (one per linked PR found gone, so few); add them
@@ -78,7 +78,7 @@ pub struct ItemReport {
     /// PRs read one by one because they were linked but not open.
     pub observed_one: usize,
     /// Linked PRs the forge no longer shows, skipped without failing the item: the PR is
-    /// gone (marked, `Store::set_pr_gone`) or its repository is (`NotFound`, e.g. after a
+    /// gone (marked, `Store::mark_pr_gone`) or its repository is (`NotFound`, e.g. after a
     /// transfer).
     pub linked_missing: usize,
     /// PRs not read because they are marked gone and the mark is younger than
@@ -462,27 +462,28 @@ impl Observer {
         started: OffsetDateTime,
     ) -> Result<(), ItemError> {
         self.store
-            .set_pr_gone(&repo.key(number), true, started)
+            .mark_pr_gone(&repo.key(number), started)
             .await
             .map_err(ItemError::Store)
     }
 
-    /// Clears the gone mark of each of `snaps` that has one (in `gone`) and is not newer
-    /// than the read: a read found it.
+    /// Clears the gone marks of `repo`'s PRs a stored snapshot is as new as: run after
+    /// storing reads, when something is marked (`gone`) or this item read a PR whose mark an
+    /// older read may have written meanwhile (`read`).
     async fn found_again(
         &self,
+        repo: &super::model::ForgeRepo,
         gone: &[(i64, OffsetDateTime)],
-        snaps: &[PrSnapshot],
+        read: bool,
     ) -> Result<(), ItemError> {
-        for s in snaps {
-            if gone.iter().any(|(n, _)| *n == s.change.number) {
-                self.store
-                    .set_pr_gone(&s.key(), false, s.taken_at)
-                    .await
-                    .map_err(ItemError::Store)?;
-            }
+        if gone.is_empty() && !read {
+            return Ok(());
         }
-        Ok(())
+        self.store
+            .clear_found_prs(repo.forge.as_str(), &repo.host, &repo.path)
+            .await
+            .map(|_| ())
+            .map_err(ItemError::Store)
     }
 
     /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
@@ -521,7 +522,7 @@ impl Observer {
     /// part-way (`RepoObservation::stopped`) stores the PRs it finished, then fails; a full
     /// pass stores its open PRs before the linked reads start, and each linked PR is stored
     /// as soon as it is read. A linked PR the repository no longer has (`observe_one`
-    /// answers `None`) is marked gone (`Store::set_pr_gone`); one whose repository the
+    /// answers `None`) is marked gone (`Store::mark_pr_gone`); one whose repository the
     /// forge no longer shows (`NotFound`, e.g. after a transfer) is logged and skipped; any
     /// other linked read error fails the item after all that is stored, so the retry does
     /// not lose it. A PR item whose PR the repository no longer has is marked gone and
@@ -614,7 +615,7 @@ impl Observer {
                                 report.written += 1;
                             }
                         }
-                        self.found_again(&gone, &finished).await
+                        self.found_again(&repo, &gone, !finished.is_empty()).await
                     }
                     .await;
                     if kept.is_err() {
@@ -652,7 +653,7 @@ impl Observer {
                             report.written += 1;
                         }
                     }
-                    self.found_again(&gone, &snaps).await
+                    self.found_again(&repo, &gone, !snaps.is_empty()).await
                 }
                 .await;
                 if kept.is_err() {
@@ -736,7 +737,7 @@ impl Observer {
                                 if self.upsert(&s).await? {
                                     report.written += 1;
                                 }
-                                self.found_again(&gone, std::slice::from_ref(&s)).await?;
+                                self.found_again(&repo, &gone, true).await?;
                                 snaps.push(s);
                             }
                             Ok(None) => {
@@ -854,7 +855,7 @@ impl Observer {
                 report.written += 1;
             }
         }
-        self.found_again(&gone, &snaps).await
+        self.found_again(&repo, &gone, !snaps.is_empty()).await
     }
 
     /// Reads whether each linked merged PR of `repo` whose stack walk does not reach the

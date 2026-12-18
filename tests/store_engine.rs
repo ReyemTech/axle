@@ -2272,48 +2272,45 @@ store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
 });
 
 // A gone mark per PR: a later mark replaces an earlier one (never the reverse), a mark
-// from a read older than a stored snapshot is refused, a clear from a read older than the
-// mark is refused, and a repo lists only its own.
+// from a read no newer than a stored snapshot is refused, a sweep clears only the marks a
+// stored snapshot is as new as, and a repo lists and sweeps only its own.
 store_matrix!(
     pr_gone_marks_and_clears,
     |store: Arc<dyn Store>| async move {
         let gone = || store.repo_prs_gone("github", "github.com", "reyemtech/axle");
+        let sweep = || store.clear_found_prs("github", "github.com", "reyemtech/axle");
         assert!(gone().await.unwrap().is_empty());
-        store.set_pr_gone(&key(9), true, T0).await.unwrap();
-        store.set_pr_gone(&key(3), true, T0).await.unwrap();
-        store
-            .set_pr_gone(&elsewhere_repo(), true, T0)
-            .await
-            .unwrap();
+        store.mark_pr_gone(&key(9), T0).await.unwrap();
+        store.mark_pr_gone(&key(3), T0).await.unwrap();
+        store.mark_pr_gone(&elsewhere_repo(), T0).await.unwrap();
         assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, T0)]);
         let later = T0 + Duration::hours(1);
-        store.set_pr_gone(&key(9), true, later).await.unwrap();
-        store.set_pr_gone(&key(9), true, T0).await.unwrap();
+        store.mark_pr_gone(&key(9), later).await.unwrap();
+        store.mark_pr_gone(&key(9), T0).await.unwrap();
         assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, later)]);
-        // A read that started before the mark found the PR: the mark stands.
-        store.set_pr_gone(&key(9), false, T0).await.unwrap();
-        assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, later)]);
-        store.set_pr_gone(&key(9), false, later).await.unwrap();
-        store.set_pr_gone(&key(9), false, later).await.unwrap();
-        assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
-        // A snapshot taken after a "not found" read started: that read is older, no mark.
+        // A snapshot of 9 read before its newest mark clears nothing; one as new clears it.
         let json = snapshot_json("aaa");
         store
-            .upsert_pr_snapshot(&write(&key(5), "aaa", &json, later))
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &json, T0))
             .await
             .unwrap();
-        store.set_pr_gone(&key(5), true, T0).await.unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        store
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &json, later))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 1);
         assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
-        store.set_pr_gone(&key(5), true, later).await.unwrap();
-        assert_eq!(gone().await.unwrap(), vec![(3, T0), (5, later)]);
+        // A "not found" read that started no later than the stored snapshot: no mark.
+        store.mark_pr_gone(&key(9), later).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
         let e = elsewhere_repo();
         assert_eq!(
             store
                 .repo_prs_gone(&e.forge, &e.host, &e.repo_path)
                 .await
-                .unwrap()
-                .len(),
-            1
+                .unwrap(),
+            vec![(0, T0)]
         );
     }
 );

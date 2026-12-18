@@ -3507,9 +3507,17 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn set_pr_gone(&self, key: &PrKey, gone: bool, at: OffsetDateTime) -> StoreResult<()> {
-        self.timed("set_pr_gone", self.inner.set_pr_gone(key, gone, at))
+    async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
+        self.timed("mark_pr_gone", self.inner.mark_pr_gone(key, at))
             .await
+    }
+
+    async fn clear_found_prs(&self, forge: &str, host: &str, repo_path: &str) -> StoreResult<u64> {
+        self.timed(
+            "clear_found_prs",
+            self.inner.clear_found_prs(forge, host, repo_path),
+        )
+        .await
     }
 
     async fn repo_prs_gone(

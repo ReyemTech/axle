@@ -537,40 +537,59 @@ impl SqliteStore {
         rows.iter().map(snapshot_from).collect()
     }
 
-    pub(super) async fn set_pr_gone(
-        &self,
-        key: &PrKey,
-        gone: bool,
-        at: OffsetDateTime,
-    ) -> StoreResult<()> {
+    pub(super) async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let sql = if gone {
+        sqlx::query(
             "INSERT INTO pr_gone (scope_id, forge, host, repo_path, number, gone_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
               WHERE NOT EXISTS (
                   SELECT 1 FROM pr_snapshots s
                    WHERE s.scope_id = ?1 AND s.forge = ?2 AND s.host = ?3
-                     AND s.repo_path = ?4 AND s.number = ?5 AND s.taken_at > ?6)
+                     AND s.repo_path = ?4 AND s.number = ?5 AND s.taken_at >= ?6)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  gone_at = excluded.gone_at
-             WHERE excluded.gone_at > pr_gone.gone_at"
-        } else {
-            "DELETE FROM pr_gone
-              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
-                AND number = ?5 AND gone_at <= ?6"
-        };
-        sqlx::query(sql)
-            .bind(in_scope)
-            .bind(&key.forge)
-            .bind(&key.host)
-            .bind(&key.repo_path)
-            .bind(key.number)
-            .bind(ts::enc(at))
-            .execute(&mut *tx)
-            .await?;
+             WHERE excluded.gone_at > pr_gone.gone_at",
+        )
+        .bind(in_scope)
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .bind(ts::enc(at))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn clear_found_prs(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query(
+            "DELETE FROM pr_gone
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                AND EXISTS (
+                    SELECT 1 FROM pr_snapshots s
+                     WHERE s.scope_id = ?1 AND s.scope_id = pr_gone.scope_id
+                       AND s.forge = pr_gone.forge AND s.host = pr_gone.host
+                       AND s.repo_path = pr_gone.repo_path AND s.number = pr_gone.number
+                       AND s.taken_at >= pr_gone.gone_at)",
+        )
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
     }
 
     pub(super) async fn repo_prs_gone(

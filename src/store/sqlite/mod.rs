@@ -2486,13 +2486,12 @@ impl Store for SqliteStore {
         SqliteStore::repo_pr_snapshots(self, forge, host, repo_path).await
     }
 
-    async fn set_pr_gone(
-        &self,
-        key: &super::PrKey,
-        gone: bool,
-        at: time::OffsetDateTime,
-    ) -> StoreResult<()> {
-        SqliteStore::set_pr_gone(self, key, gone, at).await
+    async fn mark_pr_gone(&self, key: &super::PrKey, at: time::OffsetDateTime) -> StoreResult<()> {
+        SqliteStore::mark_pr_gone(self, key, at).await
+    }
+
+    async fn clear_found_prs(&self, forge: &str, host: &str, repo_path: &str) -> StoreResult<u64> {
+        SqliteStore::clear_found_prs(self, forge, host, repo_path).await
     }
 
     async fn repo_prs_gone(
