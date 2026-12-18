@@ -845,3 +845,91 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    live_reservations_group_globs_per_task_source_and_pr,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{LiveReservation, PathsDeclaration};
+        let px = Px::new(store).await;
+        // One task with declared paths and two PRs of a stack, globs recorded out of order.
+        let t = px.linked(3, "c3").await;
+        px.read_branch(3, "c3", PrState::Open, "feat/b", "feat/a")
+            .await;
+        px.delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/1")
+            .await
+            .unwrap();
+        px.read_branch(1, "c1", PrState::Open, "feat/a", "main")
+            .await;
+        px.record(&t, 3, Some("c3"), &["src/z.rs", "src/b.rs"], vec![])
+            .await
+            .unwrap();
+        px.record(
+            &t,
+            1,
+            Some("c1"),
+            &["src/a.rs", "docs/a.md", "src/b.rs"],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let declared = strings(&["tests/**", "src/**"]);
+        px.store
+            .declare_paths(&PathsDeclaration {
+                task: t.id,
+                session: px.owner.session.id,
+                actor: Actor::Agent(px.owner.agent.id, px.owner.session.id),
+                paths: &declared,
+                now: px.clock.now(),
+                token: Some(px.owner.session.token_id),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        // A second task, created later (a larger id), with one PR.
+        let u = px.linked(5, "c5").await;
+        px.record(&u, 5, Some("c5"), &["src/y.rs"], vec![])
+            .await
+            .unwrap();
+
+        let t = px.store.get_task(t.id).await.unwrap().unwrap();
+        let u = px.store.get_task(u.id).await.unwrap().unwrap();
+        let entry = |task: &Task, source, pr, paths: &[&str]| LiveReservation {
+            task: task.clone(),
+            source,
+            paths: strings(paths),
+            pr,
+            project_id: px.project.id,
+        };
+        let want = vec![
+            entry(
+                &t,
+                ReservationSource::Declared,
+                None,
+                &["src/**", "tests/**"],
+            ),
+            entry(
+                &t,
+                ReservationSource::Pr,
+                Some(1),
+                &["docs/a.md", "src/a.rs", "src/b.rs"],
+            ),
+            entry(
+                &t,
+                ReservationSource::Pr,
+                Some(3),
+                &["src/b.rs", "src/z.rs"],
+            ),
+            entry(&u, ReservationSource::Pr, Some(5), &["src/y.rs"]),
+        ];
+        let now = px.clock.now();
+        assert_eq!(px.store.live_reservations(None, now).await.unwrap(), want);
+        assert_eq!(
+            px.store
+                .live_reservations(Some(px.project.id), now)
+                .await
+                .unwrap(),
+            want
+        );
+    }
+);

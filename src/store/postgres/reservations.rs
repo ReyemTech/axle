@@ -1,6 +1,6 @@
 //! Advisory file reservations: a task's declared paths and the live reservations per project.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use sqlx::Row;
 use time::OffsetDateTime;
@@ -151,13 +151,11 @@ impl PostgresStore {
             Some(p) => Some(live_project(&mut c, p).await?.as_uuid()),
             None => None,
         };
-        // No `file_reservations` column shares a name with a `tasks` one, so the task's
-        // columns need no qualifier.
+        // The reservation rows without their task's columns: one task's row is read once
+        // below, not once per glob.
         let rows = sqlx::query(concat!(
-            "SELECT ",
-            task_cols!(),
-            ", r.source AS r_source, r.glob AS r_glob, r.pr_repo AS r_repo,
-                    r.pr_number AS r_pr, ",
+            "SELECT r.task_id AS r_task, r.source AS r_source, r.glob AS r_glob,
+                    r.pr_repo AS r_repo, r.pr_number AS r_pr, ",
             res_project!(),
             " AS r_project
                FROM file_reservations r JOIN tasks t ON t.id = r.task_id
@@ -171,11 +169,30 @@ impl PostgresStore {
         .bind(project)
         .fetch_all(&mut *c)
         .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<Uuid> = rows
+            .iter()
+            .map(|r| r.try_get::<Uuid, _>("r_task"))
+            .collect::<Result<_, _>>()?;
+        ids.dedup();
+        let tasks: HashMap<Uuid, Task> = sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE id = ANY($1)"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *c)
+        .await?
+        .iter()
+        .map(|r| task_from(r).map(|t| (t.id.as_uuid(), t)))
+        .collect::<StoreResult<_>>()?;
         // One entry per task, source and (for `pr`) PR.
         let mut out: Vec<LiveReservation> = Vec::new();
         let mut last_repo = String::new();
         for r in rows {
-            let task_id: Uuid = r.try_get("id")?;
+            let task_id: Uuid = r.try_get("r_task")?;
             let source = parse_text(r.try_get::<&str, _>("r_source")?)?;
             let glob: String = r.try_get("r_glob")?;
             let repo: String = r.try_get("r_repo")?;
@@ -193,9 +210,13 @@ impl PostgresStore {
                     last.paths.push(glob)
                 }
                 _ => {
+                    // A task gone between the two reads has no reservations left.
+                    let Some(task) = tasks.get(&task_id) else {
+                        continue;
+                    };
                     last_repo = repo;
                     out.push(LiveReservation {
-                        task: task_from(&r)?,
+                        task: task.clone(),
                         source,
                         paths: vec![glob],
                         pr,
