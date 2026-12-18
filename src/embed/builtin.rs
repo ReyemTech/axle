@@ -23,9 +23,11 @@ pub(crate) const LEADER: &str = "leader";
 pub(crate) const METRICS: &str = "metrics";
 /// Server-owned, once at start: bound installations' repositories become projects.
 pub(crate) const GITHUB_REPOSITORIES: &str = "github-repositories";
+/// Embeds findings notes when a provider is configured (`service::embeddings`).
+pub(crate) const FINDINGS_EMBEDDINGS: &str = "findings-embeddings";
 
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 7] = [
+pub(crate) const RESERVED: [&str; 8] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -33,6 +35,7 @@ pub(crate) const RESERVED: [&str; 7] = [
     LEADER,
     METRICS,
     GITHUB_REPOSITORIES,
+    FINDINGS_EMBEDDINGS,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -141,6 +144,17 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             Arc::new(WebhookPrune(state.clone())),
         ));
     }
+    // Off until a provider is configured: each run reads the settings, so turning it on
+    // needs no restart.
+    jobs.push(
+        JobSpec::every(
+            FINDINGS_EMBEDDINGS,
+            crate::service::embeddings::JOB_EVERY,
+            Arc::new(crate::service::embeddings::EmbedJob),
+        )
+        .on_workers()
+        .per_scope(),
+    );
     Startup { jobs, repositories }
 }
 
@@ -179,7 +193,10 @@ async fn github_credentials(
     }
     let pats: Vec<&str> = stored
         .iter()
-        .filter(|c| c.kind == crate::store::ForgeCredentialKind::Pat)
+        .filter(|c| {
+            c.kind == crate::store::ForgeCredentialKind::Pat
+                && c.forge != crate::service::embeddings::FORGE
+        })
         .map(|c| c.purpose.as_str())
         .collect();
     if !pats.is_empty() {

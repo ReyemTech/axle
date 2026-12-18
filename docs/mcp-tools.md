@@ -1278,8 +1278,10 @@ none`.
 Read-only. Notes of your home project (and of projects merged into it), ranked: a note on
 the paths first, then a note of the task, then pinned, then newest. A note not pinned whose
 text is older than 90 days is stale and left out unless `include_closed`. `search` says how
-`query` matched (`keyword`). Each note is the `finding_post` object plus `matched` (`path`,
-`task`) and `stale`. Titles, bodies and evidence are framed as their author's words; a note
+`query` matched: `keyword`, or `semantic` when [embeddings](configuration.md#findings-embeddings)
+are on and answered (a note then also matches by meaning, and the matches rank by
+similarity, a keyword match adding to it, after the path and task ranking). Each note is the
+`finding_post` object plus `matched` (`path`, `task`, `meaning`) and `stale`. Titles, bodies and evidence are framed as their author's words; a note
 the owner wrote in the UI has the human frame.
 
 ```json

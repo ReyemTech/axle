@@ -675,6 +675,7 @@ async fn health_panel_html(
     let names = super::reason::InstallationNames::load(state, &labels).await;
     Ok(HealthPanel {
         h,
+        embeddings: crate::service::embeddings::status_line(&*state.store).await,
         app_settings,
         app_checklist,
         names,
@@ -692,6 +693,8 @@ const BUDGET_SETTING_HREF: &str = "/ui/settings?scope=user#setting-delivery.gith
 #[template(path = "_engine_health.html")]
 struct HealthPanel {
     h: EngineHealth,
+    /// The findings embeddings provider's state (`service::embeddings::status_line`).
+    embeddings: String,
     /// The GitHub App's settings against the manifest (`service::github_app_sync`): "in
     /// sync" or "N missing"; `None` before the server checked an App.
     app_settings: Option<String>,

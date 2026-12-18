@@ -321,6 +321,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/admin/info", get(info))
         .route("/admin/export", get(export))
         .route("/admin/import", post(import))
+        .route(
+            "/admin/findings/embeddings/{provider}/key",
+            axum::routing::put(super::embeddings_admin::put_key)
+                .delete(super::embeddings_admin::delete_key),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_owner));
     let rename = Router::new()
         .route("/admin/host/rename", post(host_rename))

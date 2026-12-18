@@ -57,6 +57,7 @@ the App's installations (at most 15 s), then starts under one supervisor:
 | `github-repositories` | server task, once | a GitHub App is configured |
 | `github-app-checks` | job, daily | a GitHub credential can exist (token, App or `AXL_SECRET_KEY`) |
 | `forge-webhook-prune` | job, hourly | forge webhooks can be verified |
+| `findings-embeddings` | job, every 30 s, on workers, per scope | always; it does nothing until [findings embeddings](configuration.md#findings-embeddings) are configured |
 | your jobs | job | always |
 | `metrics` | server task | `Server::with_metrics_listener` was given |
 | `leader` | server task | always: the leader campaign; while this replica leads, the wake, handoff and autonomy ticks, the autonomy snapshot publisher, the stats reconciler, the hourly credential refresh and the delivery engine |

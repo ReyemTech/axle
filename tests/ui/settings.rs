@@ -42,7 +42,7 @@ async fn stored(app: &App, scope: SettingScope, key: &str) -> Option<serde_json:
 }
 
 #[tokio::test]
-async fn every_key_sits_in_one_of_eight_sections() {
+async fn every_key_sits_in_one_of_nine_sections() {
     let app = app().await;
     let cookie = app.login().await;
     let page = app.get("/ui/settings", Some(&cookie)).await;
@@ -61,6 +61,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Delivery 17",
             "Needs you 3",
             "Handoff 5",
+            "Findings 4",
             "Done 1",
         ]
     );
@@ -648,7 +649,7 @@ async fn without_script_a_section_saves_only_what_changed() {
         .await;
     // Each section is one form with one Save button (hidden while script saves in place).
     let forms = tab.attrs(".settings-section form.settings-form", "action");
-    assert_eq!(forms.len(), 8);
+    assert_eq!(forms.len(), 9);
     assert!(forms.iter().all(|a| a == "/ui/settings/section"));
     assert_eq!(
         select_texts(&tab, "#section-review [data-nojs-only] button"),

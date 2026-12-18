@@ -785,8 +785,11 @@ code ([`finding_post`](mcp-tools.md#finding_post), read with
 
 A note with the same kind, first path and symbol as an open one updates it, keeping the
 replaced text in its history. A list ranks the notes on the paths your live tasks declared
-first, then those of the tasks you hold, then pinned, then newest; keyword search only for
-now. Notes untouched for 90 days and not pinned go stale and drop out of a list, with
+first, then those of the tasks you hold, then pinned, then newest. A `query` matches by keyword; with
+[embeddings](configuration.md#findings-embeddings) configured it also matches by meaning,
+and ranks the matches by how close they are (a note that also has the keywords ranks
+higher). Embeddings are off by default; when the provider is down, search falls back to
+keywords by itself. Notes untouched for 90 days and not pinned go stale and drop out of a list, with
 resolved ones, unless asked for. Notes are peer text, framed like messages, and must never
 hold secrets. The SessionStart hook points at the board when it has open notes, and
 `whoami` carries the same summary (`findings`) for harnesses without hooks.

@@ -290,7 +290,10 @@ impl ForgeCredentialService {
 
     /// The current stored credentials, without secrets.
     pub async fn list(&self) -> Result<Vec<ForgeCredentialInfo>, ForgeCredentialError> {
-        Ok(self.store.list_forge_credentials().await?)
+        let mut rows = self.store.list_forge_credentials().await?;
+        // The findings embeddings key shares the table; it is not a forge credential.
+        rows.retain(|r| r.forge != crate::service::embeddings::FORGE);
+        Ok(rows)
     }
 
     /// The repositories an installation grants: none listed for `All`, else read with a

@@ -28,6 +28,7 @@ pub(super) struct ScopedPool {
     /// pool's connect options), shared by every handle on this pool.
     routing_locks: PgPool,
     merge_locks: PgPool,
+    embedding_locks: PgPool,
     scope: ScopeId,
     /// Shared by every handle on this pool (`rebound`).
     acquire: Arc<AcquireSlot>,
@@ -43,6 +44,7 @@ impl ScopedPool {
         Self {
             routing_locks: lock_pool(ClusterLock::WakeRouting),
             merge_locks: lock_pool(ClusterLock::UiMerge),
+            embedding_locks: lock_pool(ClusterLock::FindingsEmbeddings),
             pool,
             scope,
             acquire: Arc::default(),
@@ -55,6 +57,7 @@ impl ScopedPool {
             pool: self.pool.clone(),
             routing_locks: self.routing_locks.clone(),
             merge_locks: self.merge_locks.clone(),
+            embedding_locks: self.embedding_locks.clone(),
             scope,
             acquire: self.acquire.clone(),
         }
@@ -131,6 +134,7 @@ impl ScopedPool {
         let pool = match kind {
             ClusterLock::WakeRouting => &self.routing_locks,
             ClusterLock::UiMerge => &self.merge_locks,
+            ClusterLock::FindingsEmbeddings => &self.embedding_locks,
         };
         Self::begin_on(
             pool,
