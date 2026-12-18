@@ -1802,12 +1802,12 @@ async fn overlap_needs(
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{TaskEvent, TaskEventKind};
     use crate::store::{PreparedReservations, ReservationSource};
-    let prs: Vec<_> = state
-        .store
-        .live_reservations(None, now)
+    let prs: Vec<_> = labels
+        .live_reservations(now)
         .await?
-        .into_iter()
+        .iter()
         .filter(|r| r.source == ReservationSource::Pr)
+        .cloned()
         .collect();
     // One pair per two PRs (`live_reservations` gives one entry per PR, so each PR of a
     // stack pairs on its own, as `pr_overlap` events do), both directions once: from the
