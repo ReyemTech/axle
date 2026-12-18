@@ -929,7 +929,7 @@ pub static KEYS: [KeySpec; 61] = [
         help: "Which embeddings service ranks finding_list searches by meaning as well as by \
                keyword. Off: keyword search only. openai is any OpenAI-compatible \
                /v1/embeddings endpoint (OpenAI, OpenRouter, TEI); bedrock is AWS Bedrock with \
-               access keys. Store the key with PUT /v1/admin/findings/embeddings/key.",
+               access keys. Store the key with PUT /v1/admin/findings/embeddings/<provider>/key.",
         kind: Kind::Choice(crate::service::embeddings::PROVIDERS),
         per_project: false,
         enforced: true,

@@ -17,6 +17,9 @@ pub enum ClusterLock {
     /// One task's **Merge PR** from the UI (`DeliveryService::merge_from_ui`). The key is the
     /// task id.
     UiMerge,
+    /// One scope's findings embeddings pass (`service::embeddings::embed_pending`), so
+    /// several worker replicas do not pay the provider for the same notes. One key.
+    FindingsEmbeddings,
 }
 
 /// Holds the cluster locks taken by `Store::cluster_lock` until it is dropped.

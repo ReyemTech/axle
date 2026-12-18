@@ -27,11 +27,12 @@ use super::PostgresStore;
 /// one for its duration (a caller waiting for a lock holds one only for each short try);
 /// the in-process locks in front (`WakeService`, `DeliveryService`) queue a second caller
 /// for the same project or task inside the replica. The pools connect lazily and count
-/// toward the database's `max_connections`: up to 6 per replica.
+/// toward the database's `max_connections`: up to 7 per replica.
 pub fn pool_size(kind: ClusterLock) -> u32 {
     match kind {
         ClusterLock::WakeRouting => 4,
         ClusterLock::UiMerge => 2,
+        ClusterLock::FindingsEmbeddings => 1,
     }
 }
 
@@ -45,11 +46,14 @@ const MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 const WAKE_ROUTING_LOCK: i32 = 0x6178_6c71;
 /// **Merge PR** from the UI per task ("axlu").
 const UI_MERGE_LOCK: i32 = 0x6178_6c75;
+/// A scope's findings embeddings pass ("axlh").
+const FINDINGS_EMBEDDINGS_LOCK: i32 = 0x6178_6c68;
 
 fn class(kind: ClusterLock) -> i32 {
     match kind {
         ClusterLock::WakeRouting => WAKE_ROUTING_LOCK,
         ClusterLock::UiMerge => UI_MERGE_LOCK,
+        ClusterLock::FindingsEmbeddings => FINDINGS_EMBEDDINGS_LOCK,
     }
 }
 

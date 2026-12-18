@@ -79,6 +79,10 @@ async fn openai(
     if !seen(&fake, &headers, "/v1/embeddings".into()) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // A text the model refuses (too long, say) fails its whole batch.
+    if body["input"].to_string().contains("poison") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let data: Vec<Value> = body["input"]
         .as_array()
         .unwrap()
@@ -383,7 +387,7 @@ store_matrix!(
                 .unwrap()
         );
         let later = T0 + Duration::hours(1);
-        assert_eq!(search(&*store, p, "storage", later).await.1, false);
+        assert!(!search(&*store, p, "storage", later).await.1);
     }
 );
 
@@ -456,3 +460,91 @@ async fn the_key_is_never_answered() {
         .unwrap();
     assert_eq!(res.json::<Value>().await.unwrap()["revoked"], true);
 }
+
+store_matrix!(a_refused_note_does_not_block_the_rest, |store: Arc<
+    dyn Store,
+>| async move {
+    let (_fake, base) = fake().await;
+    let p = project(&store).await;
+    let key = secret_key();
+    let poison = post(&*store, p, "poison pill note", T0).await;
+    let sqlite = post(&*store, p, "sqlite locking under load", T0).await;
+    configure(&*store, "openai", &base, "m1").await;
+    embeddings::store_key(
+        &*store,
+        Some(&key),
+        ProviderKind::OpenAi,
+        KeyInput::ApiKey(API_KEY.into()),
+        T0,
+    )
+    .await
+    .unwrap();
+    embed_pending(&*store, Some(&key), T0).await.unwrap();
+    assert_eq!(status_line(&*store).await, "on (openai:m1)");
+    let (refused, _) = store.get_finding(poison).await.unwrap().unwrap();
+    assert_eq!(refused.embedding.unwrap().vector, Vec::<f32>::new());
+    assert_eq!(
+        models(&*store, &[sqlite]).await,
+        vec![Some("openai:m1".into())]
+    );
+    assert!(
+        store
+            .list_findings_needing_embedding("openai:m1", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Still found by keyword; the other by meaning.
+    assert_eq!(search(&*store, p, "pill", T0).await, (vec![poison], true));
+    assert_eq!(
+        search(&*store, p, "storage", T0).await,
+        (vec![sqlite], true)
+    );
+});
+
+store_matrix!(
+    an_idle_outage_is_noticed,
+    |store: Arc<dyn Store>| async move {
+        let (fake, base) = fake().await;
+        let p = project(&store).await;
+        let key = secret_key();
+        post(&*store, p, "login token expiry", T0).await;
+        configure(&*store, "openai", &base, "m1").await;
+        embeddings::store_key(
+            &*store,
+            Some(&key),
+            ProviderKind::OpenAi,
+            KeyInput::ApiKey(API_KEY.into()),
+            T0,
+        )
+        .await
+        .unwrap();
+        embed_pending(&*store, Some(&key), T0).await.unwrap();
+        fake.fail.store(true, Ordering::SeqCst);
+
+        // A failed query is recorded, so the next one does not wait on the provider.
+        let now = T0 + Duration::seconds(1);
+        assert!(!search(&*store, p, "login", now).await.1);
+        assert!(status_line(&*store).await.starts_with("unreachable since"));
+        let calls = fake.calls.load(Ordering::SeqCst);
+        assert!(!search(&*store, p, "login", now).await.1);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls);
+
+        // With nothing to embed, the job probes a provider it last saw failing, and a healthy
+        // one every few minutes.
+        fake.fail.store(false, Ordering::SeqCst);
+        embed_pending(&*store, Some(&key), now + Duration::minutes(1))
+            .await
+            .unwrap();
+        assert_eq!(status_line(&*store).await, "on (openai:m1)");
+        fake.fail.store(true, Ordering::SeqCst);
+        embed_pending(&*store, Some(&key), now + Duration::minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(status_line(&*store).await, "on (openai:m1)");
+        embed_pending(&*store, Some(&key), now + Duration::minutes(7))
+            .await
+            .unwrap();
+        assert!(status_line(&*store).await.starts_with("unreachable since"));
+    }
+);

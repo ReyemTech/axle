@@ -31,7 +31,7 @@ use crate::domain::{GithubHealth, HealthState};
 use crate::embed::{Job, JobContext, JobError};
 use crate::settings::Effective;
 use crate::store::{
-    CredentialPurpose, FindingEmbedding, FindingEmbeddingWrite, ForgeCredentialKind,
+    ClusterLock, CredentialPurpose, FindingEmbedding, FindingEmbeddingWrite, ForgeCredentialKind,
     ForgeCredentialStatus, NewForgeCredential, Store, StoreError,
 };
 
@@ -46,6 +46,8 @@ pub const JOB_EVERY: Duration = Duration::from_secs(30);
 /// Notes per provider call, and calls per job run.
 pub const BATCH: u32 = 32;
 const BATCHES_PER_RUN: usize = 4;
+/// How often an idle job checks that a healthy provider still answers.
+const PROBE_EVERY: time::Duration = time::Duration::minutes(5);
 /// The longest a failing provider is left alone.
 pub const MAX_BACKOFF: time::Duration = time::Duration::minutes(30);
 /// How long `finding_list` waits for a query's vector before it ranks by keyword alone.
@@ -179,6 +181,10 @@ impl EmbedError {
     /// From a failed send or a non-success status, without the body.
     pub(crate) fn http(what: &str, status: Option<reqwest::StatusCode>) -> Self {
         match status {
+            // A rate limit or a timeout passes; any other 4xx is a refusal.
+            Some(s) if s.as_u16() == 429 || s.as_u16() == 408 => {
+                Self::Unreachable(format!("{what} answered {s}"))
+            }
             Some(s) if s.is_client_error() => Self::Rejected(format!("{what} answered {s}")),
             Some(s) => Self::Unreachable(format!("{what} answered {s}")),
             None => Self::Unreachable(format!("{what} did not answer")),
@@ -252,6 +258,17 @@ impl std::fmt::Debug for KeyInput {
     }
 }
 
+/// Why a key was not stored.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyError {
+    #[error("AXL_SECRET_KEY is not set, so the server cannot seal the key")]
+    NoSecretKey,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// Seals and stores `provider`'s key, replacing the current one, and clears the provider's
 /// backoff so the job tries it at its next run.
 pub async fn store_key(
@@ -260,9 +277,8 @@ pub async fn store_key(
     provider: ProviderKind,
     key: KeyInput,
     now: OffsetDateTime,
-) -> Result<(), String> {
-    let secret_key =
-        secret_key.ok_or("AXL_SECRET_KEY is not set, so the server cannot seal the key")?;
+) -> Result<(), KeyError> {
+    let secret_key = secret_key.ok_or(KeyError::NoSecretKey)?;
     let plain = match (provider, key) {
         (ProviderKind::OpenAi, KeyInput::ApiKey(k)) => k.trim().to_string(),
         (
@@ -272,9 +288,11 @@ pub async fn store_key(
                 secret_access_key,
             },
         ) => format!("{}:{}", access_key_id.trim(), secret_access_key.trim()),
-        (ProviderKind::OpenAi, _) => return Err("openai takes api_key".into()),
+        (ProviderKind::OpenAi, _) => return Err(KeyError::Invalid("openai takes api_key")),
         (ProviderKind::Bedrock, _) => {
-            return Err("bedrock takes access_key_id and secret_access_key".into());
+            return Err(KeyError::Invalid(
+                "bedrock takes access_key_id and secret_access_key",
+            ));
         }
     };
     if plain.is_empty()
@@ -282,7 +300,7 @@ pub async fn store_key(
         || plain.ends_with(':')
         || plain.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err("the key is empty or holds spaces".into());
+        return Err(KeyError::Invalid("the key is empty or holds spaces"));
     }
     let sealed = seal::seal_credential(secret_key, &aad(provider), &plain);
     store
@@ -300,12 +318,10 @@ pub async fn store_key(
             created_by: "owner",
             now,
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     store
         .set_github_health(HEALTH_SCOPE, HealthState::Missing, None, now)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(())
 }
 
@@ -444,8 +460,32 @@ async fn record(
     }
 }
 
-/// One pass of the job over a scope's store: embeds up to [`BATCHES_PER_RUN`] batches of
-/// notes that need it, or probes the provider when none does and it was last seen failing.
+/// Stores `vector` for `note` under `tag` (an empty one marks a note the provider refuses:
+/// it is matched by keyword until its text changes).
+async fn write(
+    store: &dyn Store,
+    note: &crate::store::Finding,
+    tag: &str,
+    vector: &[f32],
+) -> Result<(), StoreError> {
+    store
+        .set_finding_embedding(&FindingEmbeddingWrite {
+            id: note.id,
+            model: tag,
+            vector,
+            title: &note.title,
+            body: &note.body,
+        })
+        .await
+        .map(|_| ())
+}
+
+/// One pass of the job over a scope's store, under the scope's cluster lock so worker
+/// replicas never pay twice for a note: embeds up to [`BATCHES_PER_RUN`] batches of notes
+/// that need it; with none, probes the provider when it was last seen failing or not for
+/// [`PROBE_EVERY`]. A batch the provider refuses while it answers a probe is embedded one
+/// note at a time, and a note refused alone gets an empty vector, so it cannot hold up the
+/// rest.
 pub async fn embed_pending(
     store: &dyn Store,
     secret_key: Option<&SecretKey>,
@@ -454,6 +494,15 @@ pub async fn embed_pending(
     let settings = crate::service::settings::effective(store, None).await?;
     let Some(config) = Config::from_settings(&settings) else {
         return Ok(());
+    };
+    let _pass = match store
+        .cluster_lock(ClusterLock::FindingsEmbeddings, &["pass".to_string()])
+        .await
+    {
+        Ok(g) => g,
+        // Another replica's pass held it throughout: it did this work.
+        Err(StoreError::LockTimedOut) => return Ok(()),
+        Err(e) => return Err(e),
     };
     let before = health(store).await;
     if backing_off(before.as_ref(), now) {
@@ -470,7 +519,10 @@ pub async fn embed_pending(
     for i in 0..BATCHES_PER_RUN {
         let notes = store.list_findings_needing_embedding(&tag, BATCH).await?;
         if notes.is_empty() {
-            if i == 0 && before.as_ref().is_none_or(|h| h.state != HealthState::Ok) {
+            let due = before.as_ref().is_none_or(|h| {
+                h.state != HealthState::Ok || h.last_ok_at.is_none_or(|t| t + PROBE_EVERY <= now)
+            });
+            if i == 0 && due {
                 let probed = provider.probe().await.map(|_| ());
                 record(store, before.as_ref(), probed.as_ref().map(|_| ()), now).await;
             }
@@ -480,23 +532,30 @@ pub async fn embed_pending(
         match provider.embed(&texts, Purpose::Document).await {
             Ok(vectors) => {
                 for (n, v) in notes.iter().zip(&vectors) {
-                    store
-                        .set_finding_embedding(&FindingEmbeddingWrite {
-                            id: n.id,
-                            model: &tag,
-                            vector: v,
-                            title: &n.title,
-                            body: &n.body,
-                        })
-                        .await?;
+                    write(store, n, &tag, v).await?;
                 }
-                record(store, before.as_ref(), Ok(()), now).await;
+            }
+            Err(EmbedError::Rejected(_)) if provider.probe().await.is_ok() => {
+                for (n, text) in notes.iter().zip(&texts) {
+                    match provider
+                        .embed(std::slice::from_ref(text), Purpose::Document)
+                        .await
+                    {
+                        Ok(v) => write(store, n, &tag, &v[0]).await?,
+                        Err(EmbedError::Rejected(_)) => write(store, n, &tag, &[]).await?,
+                        Err(e) => {
+                            record(store, before.as_ref(), Err(&e), now).await;
+                            return Ok(());
+                        }
+                    }
+                }
             }
             Err(e) => {
                 record(store, before.as_ref(), Err(&e), now).await;
                 return Ok(());
             }
         }
+        record(store, before.as_ref(), Ok(()), now).await;
         if notes.len() < BATCH as usize {
             return Ok(());
         }
@@ -505,7 +564,8 @@ pub async fn embed_pending(
 }
 
 /// The vector of a `finding_list` query, or `None` (keyword search) when embeddings are off,
-/// the provider backs off, fails or takes longer than [`QUERY_TIMEOUT`].
+/// the provider backs off, fails or takes longer than [`QUERY_TIMEOUT`]. A failure is
+/// recorded, so the next queries skip the provider while it backs off.
 pub async fn query_embedding(
     store: &dyn Store,
     secret_key: Option<&SecretKey>,
@@ -516,19 +576,31 @@ pub async fn query_embedding(
         .await
         .ok()?;
     let config = Config::from_settings(&settings)?;
-    if backing_off(health(store).await.as_ref(), now) {
+    let before = health(store).await;
+    if backing_off(before.as_ref(), now) {
         return None;
     }
-    let provider = provider(store, secret_key, &config).await.ok()?;
     let texts = [query.to_string()];
-    let v = tokio::time::timeout(QUERY_TIMEOUT, provider.embed(&texts, Purpose::Query))
-        .await
-        .ok()?
-        .ok()?;
-    Some(FindingEmbedding {
-        model: config.model_tag(),
-        vector: v.into_iter().next()?,
-    })
+    let answer = match provider(store, secret_key, &config).await {
+        Ok(p) => tokio::time::timeout(QUERY_TIMEOUT, p.embed(&texts, Purpose::Query))
+            .await
+            .unwrap_or_else(|_| {
+                Err(EmbedError::Unreachable(
+                    "the provider took longer than the query timeout".into(),
+                ))
+            }),
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(v) => Some(FindingEmbedding {
+            model: config.model_tag(),
+            vector: v.into_iter().next()?,
+        }),
+        Err(e) => {
+            record(store, before.as_ref(), Err(&e), now).await;
+            None
+        }
+    }
 }
 
 /// The Engine health page's line: `off`, `on (…)`, or `unreachable since …`.

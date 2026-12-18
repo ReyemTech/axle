@@ -32,6 +32,7 @@ fn kind_name(kind: ClusterLock) -> &'static str {
     match kind {
         ClusterLock::WakeRouting => "wake-routing",
         ClusterLock::UiMerge => "ui-merge",
+        ClusterLock::FindingsEmbeddings => "findings-embeddings",
     }
 }
 

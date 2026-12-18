@@ -23,10 +23,9 @@ pub struct KeyRequest {
     secret_access_key: Option<String>,
 }
 
-fn provider(p: &str) -> Result<ProviderKind, Response> {
-    ProviderKind::parse(p).ok_or_else(|| {
-        ApiError::new(StatusCode::NOT_FOUND, "provider must be openai or bedrock").into_response()
-    })
+fn provider(p: &str) -> Result<ProviderKind, ApiError> {
+    ProviderKind::parse(p)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "provider must be openai or bedrock"))
 }
 
 pub async fn put_key(
@@ -36,7 +35,7 @@ pub async fn put_key(
 ) -> Response {
     let kind = match provider(&p) {
         Ok(k) => k,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
     let key = match req {
         KeyRequest {
@@ -68,14 +67,20 @@ pub async fn put_key(
     .await
     {
         Ok(()) => Json(json!({ "stored": true, "provider": kind.as_str() })).into_response(),
-        Err(why) => ApiError::new(StatusCode::CONFLICT, &why).into_response(),
+        Err(e @ embeddings::KeyError::NoSecretKey) => {
+            ApiError::new(StatusCode::CONFLICT, e.to_string()).into_response()
+        }
+        Err(e @ embeddings::KeyError::Invalid(_)) => {
+            ApiError::new(StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+        Err(embeddings::KeyError::Store(e)) => ApiError::internal(e).into_response(),
     }
 }
 
 pub async fn delete_key(State(state): State<AppState>, Path(p): Path<String>) -> Response {
     let kind = match provider(&p) {
         Ok(k) => k,
-        Err(r) => return r,
+        Err(r) => return r.into_response(),
     };
     match embeddings::revoke_key(&*state.store, kind, state.clock.now()).await {
         Ok(revoked) => {

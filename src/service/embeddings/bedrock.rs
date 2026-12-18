@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use super::{Config, EmbedError, Provider, Purpose, checked, client, sigv4};
 
 pub struct Bedrock {
-    endpoint: String,
+    /// Scheme and host, no path.
+    origin: String,
+    /// The endpoint's own path (a proxy's prefix), as sent; empty for none.
+    base_path: String,
     host: String,
     region: String,
     model: String,
@@ -32,7 +35,8 @@ impl Bedrock {
             None => host.to_string(),
         };
         Ok(Self {
-            endpoint: config.endpoint.trim_end_matches('/').to_string(),
+            origin: format!("{}://{host}", url.scheme()),
+            base_path: url.path().trim_end_matches('/').to_string(),
             host,
             region: config.region.clone(),
             model: config.model.clone(),
@@ -46,7 +50,11 @@ impl Bedrock {
     }
 
     async fn invoke(&self, body: &Value) -> Result<Value, EmbedError> {
-        let path = format!("/model/{}/invoke", sigv4::uri_encode(&self.model));
+        let path = format!(
+            "{}/model/{}/invoke",
+            self.base_path,
+            sigv4::uri_encode(&self.model)
+        );
         let body = serde_json::to_vec(body).expect("JSON serialises");
         let headers = [
             ("content-type", "application/json"),
@@ -64,7 +72,7 @@ impl Bedrock {
             at: time::OffsetDateTime::now_utc(),
         });
         let mut req = client()
-            .post(format!("{}{path}", self.endpoint))
+            .post(format!("{}{path}", self.origin))
             .header("content-type", "application/json")
             .header("accept", "application/json")
             .body(body);
