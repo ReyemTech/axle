@@ -33,7 +33,7 @@ use super::execute::{Executor, LivePr, PrDecisions};
 use super::forge::ObserveError;
 use super::log::LogSink;
 use super::model::{CrState, FieldSet, ForgeKind, ForgeRepo, PrSnapshot};
-use super::owners::{Owner, owner};
+use super::owners::{Owner, builtin, owner};
 use super::perform::Performer;
 use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
@@ -2361,9 +2361,7 @@ impl RulePass {
                 // skips are not compared.
                 // Embedder rules have no legacy counterpart; their decisions are not useful
                 // shadow comparisons. Built-in rules can still produce engine-only rows.
-                None if owners::builtin(diff_rule)
-                    && (e.decision == DecisionKind::Action || e.acted) =>
-                {
+                None if builtin(diff_rule) && (e.decision == DecisionKind::Action || e.acted) => {
                     (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
                 }
                 None => continue,
