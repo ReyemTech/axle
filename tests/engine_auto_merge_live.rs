@@ -239,6 +239,16 @@ impl Fx {
         .await;
     }
 
+    /// Now, as GitHub writes a queue entry's `enqueuedAt`: an entry Axle's request made
+    /// moments ago.
+    fn queued_at(&self) -> String {
+        self.state
+            .clock
+            .now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    }
+
     /// One live rule pass a minute after the last: every built-in rule acts, writes with the
     /// merge credential.
     async fn pass(&self) {
@@ -1645,7 +1655,7 @@ store_matrix!(
         let mut queued = blocked(&b);
         queued.merge_queue = Some(
             serde_json::from_value(json!({
-                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
             }))
             .unwrap(),
         );
@@ -1776,7 +1786,7 @@ store_matrix!(
         let mut queued = snap(9, "feat-a", "main", &head);
         queued.merge_queue = Some(
             serde_json::from_value(json!({
-                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
             }))
             .unwrap(),
         );
@@ -1867,7 +1877,7 @@ store_matrix!(
         let mut queued = snap(9, "feat-a", "main", &head);
         queued.merge_queue = Some(
             serde_json::from_value(json!({
-                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
             }))
             .unwrap(),
         );
@@ -1956,7 +1966,7 @@ store_matrix!(
         let mut queued = snap(9, "feat-a", "main", &head);
         queued.merge_queue = Some(
             serde_json::from_value(json!({
-                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
             }))
             .unwrap(),
         );
@@ -2043,7 +2053,7 @@ store_matrix!(
             let mut s = snap(9, "feat-a", "main", &head);
             s.merge_queue = Some(
                 serde_json::from_value(json!({
-                    "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                    "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
                 }))
                 .unwrap(),
             );
