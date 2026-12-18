@@ -7,6 +7,104 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.11](https://github.com/ReyemTech/axle/compare/v0.2.10...v0.2.11) - 2026-12-18
+
+### Added
+
+- claim overlaps and the git guard report the region once branches are pushed
+- region-level overlap between live task branches
+- rank autonomous pickup by capability fit
+- add task sizing and capability profile UI
+- post review-thread replies as configured identity
+- *(ui)* live relative times in the viewer's locale
+- keep a supervised child's stdin open, test the supervisor, and document it
+- axl serve --role all supervises a web and a worker process
+- *(ui)* syntax highlighting for code blocks
+- best planning model from what each harness reports
+- planning runs on the best model (work.planning_model)
+- *(delivery)* derive branch hunks from linked PR patches
+- *(hook)* send the pushed branch's hunks with the push report
+- *(store)* keep each task branch's hunks at its latest head
+- *(delivery)* parse and widen a branch's changed hunks
+- serve --role with web as the role name, the role in /readyz and axl status, and the Helm worker split
+- add task sizing and fit service rules
+- persist capability profiles and gate claims on requirements
+- *(ui)* GitHub App card as a checklist, split by who can act
+- *(ui)* structured editors for PR labels and custom presets
+- persist task estimates and requirements
+- add GitHub issue task sources
+
+### Fixed
+
+- keep the path warning across different merge bases and structural changes
+- drop a same-file overlap only when every path was compared; the guard never drops
+- keep path warnings the pushed hunks do not settle
+- post each overlap note once across replicas; one branch held by two tasks is not an overlap
+- stack command checks out the overlapping branch; a reopened PR keeps its branch compared
+- stacked-branch check matches the parent PR's repository and open state
+- name the overlapping branch pair, skip stacked branches, refresh lost partners
+- *(ui)* distinguish settings capability link
+- rank chain offers for recipient fit
+- *(ui)* preserve capability notes and publish task changes
+- *(ui)* remove no-op estimate option fallback
+- reach a worker bound to an unspecified IPv6 address over ::1
+- report a worker without an address as unreachable, and exit when the stdin watcher cannot start
+- stop supervised children promptly, give the worker a port it reports, fail SQLite locks closed, and sweep only old backups
+- box the leader's background work so it never overflows a test stack
+- frame imported GitHub issue titles as untrusted
+- ignore inactive tasks in autonomy pickup
+- box planning-model futures on the leader path (stack headroom)
+- *(delivery)* announce a resumed late link on the event bus
+- let a newer read from the same source replace hunks at the same head
+- *(bridge)* keep the own model before the switching turn starts; report the pages read
+- *(delivery)* leave a late link done when In PR is the last stage
+- *(delivery)* resume only on this tick's snapshot of the engine's host
+- *(bridge)* a restarted bridge still switches a Codex thread back; page model/list; /v1/models checks the harness
+- retry failed model reports; a claim never fails on the model lookup
+- *(bridge)* deferred planning wakes carry the model; a reconnect still switches back
+- *(delivery)* resume a late link only on a fresh open snapshot
+- *(delivery)* recover done tasks whose linked PR is still open
+- keep the later read time when the hook's hunks replace a PR's
+- read push hunks within the hook's budget and isolate failures
+- let the hook's hunks replace a PR's at the same head whenever read
+- keep hunk parsing panic-free and skip byte and C raw strings
+- require a CPU request for the web autoscaler, set worker components once, and word a non-leading status honestly
+- *(ui)* Check again keeps keyboard focus across its refresh
+- *(ui)* keep focus protection; only Check again's own refresh passes
+- *(delivery)* handle null completion payloads
+- *(ui)* a focused button no longer holds a Needs you refresh
+- *(delivery)* distinguish late-link restarts from delivery completion
+- guard estimate revisions on open tasks and rank the whole eligible set
+- *(ui)* your presets keep their posted order after an in-place save
+- *(delivery)* isolate late-link delivery cycle
+- *(ui)* testing a path never writes the tiers; refused tiers clear the cover
+- *(delivery)* reset late-link acknowledgment
+- *(delivery)* track late-linked task PRs
+- preserve task sizing in archive imports
+- cover task source CI expectations
+- account for task source references in CI
+- queue source effects on delivery completion
+- bound GitHub task source reconciliation
+
+### Other
+
+- shorten leader lease and pulse waits through a timing seam
+- group integration tests into area binaries
+- *(ui)* format sizing service builder
+- Merge pull request #540 from ReyemTech/perf/axl-368d66d2-inbox
+- *(store)* fast inbox for many unread messages
+- Merge pull request #537 from ReyemTech/feat/axl-03b9f8d0-role-supervisor
+- Merge pull request #539 from ReyemTech/fix/axl-8430dcb7-leader-stack
+- Merge pull request #533 from ReyemTech/feat/axl-742a1a2e-branch-hunks
+- keep the supervisor's tests last
+- rustfmt the supervisor branch
+- Merge pull request #536 from ReyemTech/feat/axl-03b9f8d0-process-roles
+- Merge pull request #528 from ReyemTech/feat/axl-850a15bb-planning-model
+- Merge pull request #527 from ReyemTech/feat/axl-f6fa7fc3-github-app-card
+- rustfmt and a clippy type alias for the hunk changes
+- Merge pull request #524 from ReyemTech/feat/axl-fca48849-delivery-link
+- format task sizing changes
+
 ## [0.2.10](https://github.com/ReyemTech/axle/compare/v0.2.9...v0.2.10) - 2026-12-17
 
 ### Added
