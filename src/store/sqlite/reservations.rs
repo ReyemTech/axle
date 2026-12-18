@@ -154,7 +154,9 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
         let in_scope = self.db.scope();
-        let mut c = self.db.read().await?;
+        // One snapshot: the reservations and their tasks are read at one point in time, so
+        // an entry never pairs a reservation with a later holder's task.
+        let mut c = self.db.snapshot().await?;
         // A folded project's id reads as its survivor's.
         let project = match project {
             Some(p) => Some(live_project(&mut c, in_scope, p).await?.to_string()),

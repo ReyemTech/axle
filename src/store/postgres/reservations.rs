@@ -145,7 +145,9 @@ impl PostgresStore {
         project: Option<ProjectId>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<LiveReservation>> {
-        let mut c = self.db.read().await?;
+        // One snapshot: the reservations and their tasks are read at one point in time, so
+        // an entry never pairs a reservation with a later holder's task.
+        let mut c = self.db.snapshot().await?;
         // A folded project's id reads as its survivor's.
         let project: Option<Uuid> = match project {
             Some(p) => Some(live_project(&mut c, p).await?.as_uuid()),
