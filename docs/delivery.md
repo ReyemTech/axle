@@ -1260,11 +1260,13 @@ still pending (some hours, with the backoff) auto-merge stops waiting on it; sho
 still finish it, the observer records the audit. The observer records a merge at the
 requested head as the request's, but a queue entry only when GitHub made it within two
 minutes of the request (as the pause's dequeue reads it, below), or, while GitHub still held
-the request (its UUID kept), once that request's result says it queued the PR: then its
-queue time is recorded so the pause's dequeue knows the entry, however late. A held request
-whose result failed or expired is closed without claiming the entry. Any other entry, or one whose queue
-time GitHub did not give, may be someone else's and is not recorded as auto-merge's. A result GitHub no longer has (it keeps them
-for 24 hours) is no answer: the PR is read again and a new request may go.
+the request (its UUID kept), once that request's result says it queued the PR. A held
+request whose result failed or expired is closed without claiming the entry. A late entry
+recorded that way is still not one the pause takes out (below): nothing ties that entry to
+the request, since someone may have queued the PR again after a removal. Any other entry,
+or one whose queue time GitHub did not give, may be someone else's and is not recorded as
+auto-merge's. A result GitHub no longer has (it keeps them for 24 hours) is no answer: the
+PR is read again and a new request may go.
 
 **What it records.** A comment on each merged PR (tagged `<!-- axl:auto-merge -->`), a note
 in the task's thread listing the heads, CI, the review rounds relied on, the risk verdict

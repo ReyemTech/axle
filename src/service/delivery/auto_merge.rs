@@ -301,7 +301,7 @@ impl DeliveryService {
                     .await
                 {
                     Ok(()) => {
-                        self.mark_audited(req, &outcome, None).await;
+                        self.mark_audited(req, &outcome).await;
                         MergeEffect::Done(outcome.words(req))
                     }
                     Err(e) => MergeEffect::Done(format!(
@@ -622,7 +622,7 @@ impl DeliveryService {
             .record_auto_merge(client, repo, task, pr, req, method, &outcome)
             .await
         {
-            Ok(()) => self.mark_audited(req, &outcome, None).await,
+            Ok(()) => self.mark_audited(req, &outcome).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
                 return MergeEffect::Done(format!(
@@ -683,38 +683,21 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
-        self.mark_request_with(req, audited, false, None).await;
+        self.mark_request_with(req, audited, false).await;
     }
 
     /// Closes the request mark once its audit is recorded, saying in the same write whether
     /// the request queued the PR (`auto_merge::QUEUED`): a failed write leaves the audit owed,
-    /// so the retry writes both. `queued_at`: when the queue entry it claims was made, if
-    /// known (the observer's audit), so the pause's dequeue matches a late one by it.
-    async fn mark_audited(
-        &self,
-        req: &AutoMergeRequest<'_>,
-        outcome: &Outcome,
-        queued_at: Option<OffsetDateTime>,
-    ) {
+    /// so the retry writes both.
+    async fn mark_audited(&self, req: &AutoMergeRequest<'_>, outcome: &Outcome) {
         let queued = matches!(outcome, Outcome::Queued { .. });
-        self.mark_request_with(req, true, queued, queued_at.filter(|_| queued))
-            .await;
+        self.mark_request_with(req, true, queued).await;
     }
 
-    async fn mark_request_with(
-        &self,
-        req: &AutoMergeRequest<'_>,
-        audited: bool,
-        queued: bool,
-        queued_at: Option<OffsetDateTime>,
-    ) {
+    async fn mark_request_with(&self, req: &AutoMergeRequest<'_>, audited: bool, queued: bool) {
         use crate::delivery::engine::decide::auto_merge::{
-            AUDITED, QUEUED, QUEUED_AT, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
+            AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
-        let queued_at = queued_at.and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        });
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
         let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
@@ -745,9 +728,6 @@ impl DeliveryService {
         });
         if queued {
             detail[QUEUED] = serde_json::json!(true);
-            if let Some(at) = &queued_at {
-                detail[QUEUED_AT] = serde_json::json!(at);
-            }
         }
         let mark = EngineMarkWrite {
             key: &top,
@@ -767,9 +747,6 @@ impl DeliveryService {
                     d[AUDITED] = serde_json::json!(true);
                     if queued {
                         d[QUEUED] = serde_json::json!(true);
-                        if let Some(at) = &queued_at {
-                            d[QUEUED_AT] = serde_json::json!(at);
-                        }
                     }
                     let _ = self
                         .store
@@ -825,8 +802,10 @@ impl DeliveryService {
             Outcome::Merged(snapshot.change.merge_commit_sha.clone())
         } else {
             let entry = snapshot.queued();
-            // An entry made long after the request is the request's only when GitHub, still
-            // holding it, says it queued the PR: someone may have queued it meanwhile.
+            // An entry not made right after the request is recorded only when GitHub, still
+            // holding the request, says it queued the PR (someone may have queued it
+            // instead). Even then the pause's dequeue leaves the entry alone: it may be a
+            // re-enqueue after a removal, which nothing here tells apart.
             if let Some(d) = self.unfinished_request(req).await
                 && !crate::delivery::engine::decide::auto_merge::entry_of_request(
                     &d,
@@ -891,8 +870,7 @@ impl DeliveryService {
             },
             Outcome::Merged(_) => String::new(),
         };
-        let queued_at = snapshot.queued().and_then(|e| e.enqueued_at);
-        self.mark_audited(&req, &outcome, queued_at).await;
+        self.mark_audited(&req, &outcome).await;
         Ok(Ok(format!("{}{extra}", outcome.words(&req))))
     }
 

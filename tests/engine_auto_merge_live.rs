@@ -2131,13 +2131,7 @@ store_matrix!(
             .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE)
             .unwrap();
         assert_eq!(request.detail["audited"], json!(true));
-        // The observer's audit records the entry it claimed, for the pause's dequeue.
         assert_eq!(request.detail["queued"], json!(true));
-        assert!(
-            request.detail["queued_at"].is_string(),
-            "{}",
-            request.detail
-        );
     }
 );
 
@@ -2746,11 +2740,6 @@ async fn late_entry_under_a_held_request(store: Arc<dyn Store>, queued_by_reques
         assert_eq!(notes.len(), 1, "{:?}", f.rows(9).await);
         assert_eq!(events.len(), 1);
         assert_eq!(request.detail["queued"], json!(true));
-        assert!(
-            request.detail["queued_at"].is_string(),
-            "{}",
-            request.detail
-        );
     } else {
         assert!(notes.is_empty(), "{notes:?}");
         assert!(events.is_empty());
