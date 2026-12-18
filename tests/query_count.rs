@@ -719,7 +719,9 @@ async fn store_calls_per_route() {
     budget("counters, shared", &counters_shared, 1);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
-    budget("board, boosted", &board_boosted, 39);
+    // Rebases 2/5: the cards' "overlaps #N (same code)" chips read every live branch's
+    // hunks once per render (`live_branch_hunks`, one read).
+    budget("board, boosted", &board_boosted, 40);
     // Hiding a plan card rebuilds it, with its plan's `plan_submitted` event (one read).
     budget("snooze in place", &snooze, 6);
     budget("ack in place", &ack, 7);
@@ -740,7 +742,8 @@ async fn store_calls_per_route() {
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 63);
+    // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
+    budget("board", &board_page, 64);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
@@ -764,7 +767,8 @@ async fn store_calls_per_route() {
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
-    budget("task page", &task, 54);
+    // Rebases 2/5: its Same code list reads the project's live hunks (one read).
+    budget("task page", &task, 55);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
