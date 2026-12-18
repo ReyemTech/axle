@@ -194,9 +194,19 @@ pub fn removal_is_own_dequeue(
         .then(|| rfc3339(d.get(PAUSED_AT)))
         .flatten()
         .filter(|r| *r >= sent);
+    // Queued again by Axle since the dequeue (a request at this head after it, as after
+    // the owner-wide pause is lifted, which writes no resume on the PR): a removal after
+    // that request is of the new entry, not the dequeue.
+    let requested_since = marks
+        .iter()
+        .filter(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(head))
+        .filter_map(|m| rfc3339(m.detail.get(REQUESTED_AT)))
+        .filter(|r| *r > sent)
+        .min();
     at_head
         && (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK
         && resumed_at.is_none_or(|r| removed.at <= r)
+        && requested_since.is_none_or(|r| removed.at <= r)
 }
 
 /// The most high-risk paths a gate reason names.
@@ -2510,5 +2520,67 @@ mod tests {
             Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The owner-wide pause took the PR out, the pause was lifted (no resume on the PR),
+    /// auto-merge queued it again, and GitHub removed it within the dequeue's slack: that
+    /// removal is GitHub's, so it holds the PR; the dequeue itself still re-arms it.
+    #[test]
+    fn a_removal_after_a_requeue_since_a_global_pause_dequeue_is_not_axles() {
+        let removal = |at| {
+            let mut s = pr(1, "feat/1", "main");
+            s.merge_queue = Some(MergeQueueView {
+                entry: None,
+                removed: Some(QueueRemoval {
+                    id: "R".into(),
+                    at,
+                    reason: None,
+                    head_sha: Some(head(1)),
+                    failed_jobs: vec![],
+                    failed_test: None,
+                }),
+            });
+            s
+        };
+        let s = removal(AT);
+        // The global pause's dequeue: only the dequeue's fields, no `paused`.
+        let dequeued = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({ DEQUEUED_HEAD: head(1), DEQUEUED_AT: "2026-12-09T11:00:00Z" }),
+            AT,
+        );
+        let requeued = mark(
+            &s,
+            REQUEST_MARK_RULE,
+            json!({ REQUEST_ID: "r2", REQUESTED_AT: "2026-12-09T11:00:30Z", QUEUED: true }),
+            AT + time::Duration::seconds(30),
+        );
+        let marks = [dequeued.clone(), requeued];
+        let task = Some(link(TaskStatus::Delivering));
+        // The dequeue's own removal: Axle's, so the PR is not held for it.
+        let own = removal(AT + time::Duration::seconds(1));
+        assert!(removal_is_own_dequeue(
+            own.dequeued().unwrap(),
+            &marks,
+            &head(1)
+        ));
+        // GitHub's removal of the new entry, a minute later: not Axle's, held.
+        let later = removal(AT + time::Duration::seconds(60));
+        assert!(!removal_is_own_dequeue(
+            later.dequeued().unwrap(),
+            &marks,
+            &head(1)
+        ));
+        fails(
+            gate_of(&later, &marks, task, &am(Mode::On, &later)),
+            "removed from the merge queue",
+        );
+        // Without the later request the same removal would read as Axle's.
+        assert!(removal_is_own_dequeue(
+            later.dequeued().unwrap(),
+            std::slice::from_ref(&dequeued),
+            &head(1)
+        ));
     }
 }
