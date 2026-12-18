@@ -20,6 +20,17 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{opt_uuid, parse_text, ts, uuid_of};
 
+/// When snapshot `s` was read (`read_started_at` in its JSON, else `taken_at`) in the
+/// fixed-width `ts::enc` text (microseconds, `Z`), so it orders as text against `gone_at`
+/// without losing precision. The JSON's RFC 3339 is UTC (`Z`) with 0-9 fraction digits.
+macro_rules! read_start {
+    () => {
+        "(SELECT substr(x, 1, 19) || '.' || substr(CASE WHEN substr(x, 20, 1) = '.' \
+           THEN substr(x, 21, instr(x, 'Z') - 21) ELSE '' END || '000000', 1, 6) || 'Z' \
+           FROM (SELECT COALESCE(json_extract(s.snapshot, '$.read_started_at'), s.taken_at) AS x))"
+    };
+}
+
 macro_rules! work_cols {
     () => {
         "id, forge, host, repo_path, number, reason, priority, origin, origin_detail, state, \
@@ -540,19 +551,19 @@ impl SqliteStore {
     pub(super) async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        sqlx::query(concat!(
             "INSERT INTO pr_gone (scope_id, forge, host, repo_path, number, gone_at)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6
               WHERE NOT EXISTS (
                   SELECT 1 FROM pr_snapshots s
                    WHERE s.scope_id = ?1 AND s.forge = ?2 AND s.host = ?3
-                     AND s.repo_path = ?4 AND s.number = ?5
-                     AND julianday(COALESCE(json_extract(s.snapshot, '$.read_started_at'),
-                                            s.taken_at)) >= julianday(?6))
+                     AND s.repo_path = ?4 AND s.number = ?5 AND ",
+            read_start!(),
+            " >= ?6)
              ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
                  gone_at = excluded.gone_at
-             WHERE excluded.gone_at > pr_gone.gone_at",
-        )
+             WHERE excluded.gone_at > pr_gone.gone_at"
+        ))
         .bind(in_scope)
         .bind(&key.forge)
         .bind(&key.host)
@@ -573,7 +584,7 @@ impl SqliteStore {
     ) -> StoreResult<u64> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let n = sqlx::query(
+        let n = sqlx::query(concat!(
             "DELETE FROM pr_gone
               WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
                 AND EXISTS (
@@ -581,9 +592,10 @@ impl SqliteStore {
                      WHERE s.scope_id = ?1 AND s.scope_id = pr_gone.scope_id
                        AND s.forge = pr_gone.forge AND s.host = pr_gone.host
                        AND s.repo_path = pr_gone.repo_path AND s.number = pr_gone.number
-                       AND julianday(COALESCE(json_extract(s.snapshot, '$.read_started_at'),
-                                              s.taken_at)) >= julianday(pr_gone.gone_at))",
-        )
+                       AND ",
+            read_start!(),
+            " >= pr_gone.gone_at)"
+        ))
         .bind(in_scope)
         .bind(forge)
         .bind(host)
