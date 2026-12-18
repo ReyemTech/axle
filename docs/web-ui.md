@@ -639,6 +639,15 @@ It has two tabs:
   with the reason, such as when no eligible release contains the merge commit yet or the
   deployment has not been read.
 
+  Under the decisions, **Dependency notices** (rule **Dependents**) lists the latest 50
+  notices Axle issued when a task reached a stage, newest first: when, the task that
+  reached it, the stage, the release (its version, linked to the GitHub release page when
+  known), the task told, the notice (**unblock (freed it)** for a dependent the stage freed,
+  **fyi (no wake)** for a related or follow-up task) and how its wake went (**sent**,
+  **deferred**, or **none** with the reason). The rule filter's **Dependents** shows the
+  notices alone; a repository, PR, outcome, credential or source filter hides them, since a
+  notice has none of those. Notices are per scope.
+
 For PR labels, Health shows a permission notice when GitHub refuses a write; grant the App
 **Issues: write**, approve the installation update, then push a new commit to retry. Activity
 shows completed label changes and failed writes, while no-op checks are hidden.
