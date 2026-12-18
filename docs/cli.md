@@ -666,7 +666,7 @@ A wake channel the bridge holds open (a Codex app-server connection, say) is ope
 the new process. Just before the exec the bridge stops the `codex app-server proxy` it runs for
 that connection (SIGTERM, then SIGKILL, at most 3 seconds in all), and sends SIGTERM to one a
 connection still being opened holds, so no stray proxy is left; one it could not reap in time
-is reaped by the new process. Neither step can hold up
+is reaped by the new process (killed first if it is still running 5 seconds after the switch). Neither step can hold up
 the switch.
 
 ### Version notices

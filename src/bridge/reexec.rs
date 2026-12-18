@@ -71,6 +71,8 @@ pub const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HOLD: Duration = Duration::from_secs(10);
 /// The longest the wake adapter's children may take to stop before the exec.
 pub const STOP_CHILDREN: Duration = Duration::from_secs(3);
+/// When the new process kills a handed-over child that has not exited yet.
+const KILL_AFTER: Duration = Duration::from_secs(5);
 /// How long the new process keeps trying to reap a child the old one could not.
 const REAP_FOR: Duration = Duration::from_secs(30);
 /// At most one switch per process in this time.
@@ -1366,7 +1368,8 @@ async fn stop_children(bridge: &Bridge) -> Vec<u32> {
 }
 
 /// Reaps, in the background, the children the process before the exec left unreaped
-/// (`Resume::children`). Only waits: a pid that is not this process's child is ignored.
+/// (`Resume::children`); one still running after [`KILL_AFTER`] is killed. A pid that is not
+/// this process's child is ignored.
 pub fn reap(pids: Vec<u32>) {
     if pids.is_empty() {
         return;
@@ -1376,12 +1379,21 @@ pub fn reap(pids: Vec<u32>) {
             .into_iter()
             .filter_map(|p| libc::pid_t::try_from(p).ok())
             .collect();
-        let deadline = tokio::time::Instant::now() + REAP_FOR;
-        while !left.is_empty() && tokio::time::Instant::now() < deadline {
-            // SAFETY: WNOHANG never blocks; a null status pointer is allowed.
+        let started = tokio::time::Instant::now();
+        let mut killed = false;
+        while !left.is_empty() && started.elapsed() < REAP_FOR {
+            // SAFETY: WNOHANG never blocks; a null status pointer is allowed. 0 means a
+            // live child of this process, which only this loop reaps.
             left.retain(
                 |&pid| unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0,
             );
+            if !killed && started.elapsed() >= KILL_AFTER {
+                killed = true;
+                for &pid in &left {
+                    // SAFETY: just seen as a live, unreaped child: its pid is not reused.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
@@ -2044,12 +2056,21 @@ mod tests {
             .unwrap();
         let pid = child.id();
         drop(child);
-        reap(vec![pid, 1]);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only checks the pid; a zombie still answers.
-        while unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) } == 0 {
-            assert!(std::time::Instant::now() < deadline, "still a zombie");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // A child still running when handed over is killed, then reaped.
+        let live = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; exec sleep 60"])
+            .spawn()
+            .unwrap();
+        let live_pid = live.id();
+        drop(live);
+        reap(vec![pid, live_pid, 1]);
+        let deadline = std::time::Instant::now() + KILL_AFTER + Duration::from_secs(5);
+        for pid in [pid, live_pid] {
+            // SAFETY: signal 0 only checks the pid; a zombie still answers.
+            while unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) } == 0 {
+                assert!(std::time::Instant::now() < deadline, "{pid} not reaped");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 

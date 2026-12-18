@@ -134,19 +134,16 @@ impl Drop for ProxyPid {
 /// connection being opened holds, which the adapter could not stop), and returns their
 /// pids for the next process image to reap.
 pub fn signal_held_proxies() -> Vec<u32> {
-    let pids: Vec<u32> = PROXIES
-        .lock()
-        .expect("proxies lock")
-        .iter()
-        .copied()
-        .collect();
-    for &pid in &pids {
+    // Locked throughout: a registration is dropped before its child, so no child listed
+    // here can be dropped and reaped (and its pid reused) until every signal is sent.
+    let held = PROXIES.lock().expect("proxies lock");
+    for &pid in held.iter() {
         if let Ok(raw) = libc::pid_t::try_from(pid) {
             // SAFETY: a registered pid is a held, unwaited child, so it is not reused.
             unsafe { libc::kill(raw, libc::SIGTERM) };
         }
     }
-    pids
+    held.iter().copied().collect()
 }
 
 impl Drop for CodexRpc {
@@ -306,7 +303,9 @@ impl CodexRpc {
     /// leave it without its pipes, and unreaped. Returns its pid when it was not reaped
     /// within twice `grace`, for the next process image to reap.
     pub async fn stop_child(&self, grace: Duration) -> Option<u32> {
-        let (_registered, child) = self.child.lock().expect("child lock").take()?;
+        let (registered, child) = self.child.lock().expect("child lock").take()?;
+        // Unlisted before it is waited on: a listed pid is never one that may be reaped.
+        drop(registered);
         stop_child(child, grace).await
     }
 
