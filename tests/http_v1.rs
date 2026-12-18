@@ -2647,6 +2647,62 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
     assert_eq!(o["yours"], json!(["src/store/mod.rs"]));
     assert_eq!(o["sources"], json!(["declared"]));
     assert_eq!(o["pr"], Value::Null);
+    // Neither has pushed hunks: the path overlap.
+    assert_eq!(o["severity"], "paths");
+    assert_eq!(o["regions"], json!([]));
+
+    // Once both pushed, the committer's branch (its session's task) is compared with theirs.
+    let push = |task: TaskId, branch: &'static str, range: [u32; 2]| {
+        let store = app.state.store.clone();
+        async move {
+            let set = axle::delivery::hunks::HunkSet {
+                base: None,
+                files: vec![axle::delivery::hunks::FileHunks {
+                    path: "src/store/mod.rs".into(),
+                    old_path: None,
+                    status: "modified".into(),
+                    ranges: vec![range],
+                }],
+                truncated: false,
+            };
+            let at = time::OffsetDateTime::now_utc();
+            store
+                .record_branch_hunks(&axle::store::BranchHunksWrite {
+                    task,
+                    branch,
+                    head: &"a".repeat(40),
+                    source: axle::store::HunkSource::Hook,
+                    set: &set,
+                    observed: at,
+                    now: at,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    push(my_task, "feat/mine", [10, 20]).await;
+    push(their_task, "feat/theirs", [18, 30]).await;
+    let (_, body) = check(
+        Some(mine),
+        "github.com/acme/platform-infra",
+        json!(["src/store/mod.rs"]),
+    )
+    .await;
+    let o = &body["overlaps"][0];
+    assert_eq!(o["severity"], "same_region", "{body}");
+    assert_eq!(o["regions"], json!(["lines 18–20 of `src/store/mod.rs`"]));
+    // Other code of the same file: the staged change is not the pushed one, so the path
+    // warning stays.
+    push(their_task, "feat/theirs", [60, 70]).await;
+    let (_, body) = check(
+        Some(mine),
+        "github.com/acme/platform-infra",
+        json!(["src/store/mod.rs"]),
+    )
+    .await;
+    assert_eq!(body["overlaps"][0]["severity"], "paths", "{body}");
+    // Back to the same code for the rest of this test's checks.
+    push(their_task, "feat/theirs", [18, 30]).await;
 
     // Without a session (a human's commit) every live task counts.
     let (_, body) = check(

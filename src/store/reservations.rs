@@ -475,6 +475,13 @@ pub struct Overlap {
     pub branch: Option<String>,
     /// The number of its open PR, whichever files that PR changes.
     pub open_pr: Option<i64>,
+    /// What both tasks' pushed branches (their changed hunks) say, filled in by
+    /// `TaskService::add_regions`: `Some(SameRegion)` when they change the same code; `None`
+    /// while either has no hunks, so the path overlap is all that is known. (A same-file,
+    /// different-code match is dropped, not listed.)
+    pub severity: Option<crate::delivery::regions::Severity>,
+    /// Where both change the same code, with `severity` `SameRegion`.
+    pub regions: Vec<crate::delivery::regions::SharedRegion>,
 }
 
 impl Overlap {
@@ -488,6 +495,11 @@ impl Overlap {
             v.push(ReservationSource::Pr.as_str());
         }
         v
+    }
+
+    /// `severity` as a word: `same_region`, or `paths` while only the paths are known.
+    pub fn severity_word(&self) -> &'static str {
+        self.severity.map_or("paths", |s| s.as_str())
     }
 
     /// The sources in words: "declared", "in PR #12", or both.
@@ -640,6 +652,8 @@ impl<'a> PreparedReservations<'a> {
                     pr: hit.pr,
                     branch: None,
                     open_pr: None,
+                    severity: None,
+                    regions: Vec::new(),
                 }
             })
             .collect()

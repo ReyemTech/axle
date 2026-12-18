@@ -3784,6 +3784,13 @@ impl TaskService {
             &declared.paths,
             &live,
         );
+        self.add_regions(
+            declared.task.project_id,
+            &[declared.task.id],
+            &mut overlaps,
+            true,
+        )
+        .await?;
         self.add_branches(&mut overlaps).await?;
         if declared.changed() {
             self.changed(&declared.task, TaskEventKind::PathsDeclared)
@@ -3864,6 +3871,20 @@ impl TaskService {
         let mut overlaps = overlaps_except(project, &mine, &live, |t| {
             session.is_some() && t.owner_session_id == session
         });
+        // The committer's work is the tasks its session holds here. Their pushed hunks name
+        // shared code, but they are not the staged change, so nothing is dropped.
+        if let Some(s) = session
+            && !overlaps.is_empty()
+        {
+            let held: Vec<TaskId> = self
+                .held_by_session(project, s)
+                .await?
+                .iter()
+                .map(|t| t.id)
+                .collect();
+            self.add_regions(project, &held, &mut overlaps, false)
+                .await?;
+        }
         self.add_branches(&mut overlaps).await?;
         Ok(FilesCheck {
             checked: mine.len(),
@@ -3896,6 +3917,86 @@ impl TaskService {
         }
         held.sort_by_key(|t| (t.created_at, t.id));
         Ok(held)
+    }
+
+    /// Refines path overlaps with the region model (`delivery::regions`): when `mine` (the
+    /// caller's tasks) and an overlapping task both have pushed hunks in `project`, the
+    /// overlap gets `severity` `SameRegion` and its `regions` if they change the same code.
+    /// With `may_drop`, it is dropped only when the hunks settle that nothing else is at
+    /// stake: neither set was cut short, every set has the same known merge base (line
+    /// numbers against different bases do not compare), and each of the caller's overlapping
+    /// paths is a file only edited in place (no rename, delete, new file or mode change on
+    /// either side), and a file
+    /// both branches change, in different code (a newly declared path, a glob, or a file
+    /// only one side changes keeps the warning). Every other overlap keeps the path overlap
+    /// (`severity` `None`). A branch both sides hold is the same work, not compared.
+    async fn add_regions(
+        &self,
+        project: ProjectId,
+        mine: &[TaskId],
+        overlaps: &mut Vec<Overlap>,
+        may_drop: bool,
+    ) -> Result<(), TaskError> {
+        use crate::delivery::regions::{RegionOverlap, Severity, compare};
+        if overlaps.is_empty() || mine.is_empty() {
+            return Ok(());
+        }
+        let rows = self.store.live_branch_hunks(Some(project)).await?;
+        let own: Vec<_> = rows
+            .iter()
+            .filter(|(_, r)| mine.contains(&r.task))
+            .collect();
+        if own.is_empty() {
+            return Ok(());
+        }
+        overlaps.retain_mut(|o| {
+            let theirs: Vec<_> = rows.iter().filter(|(_, r)| r.task == o.task.id).collect();
+            if theirs.is_empty() {
+                return true;
+            }
+            let mut shared = RegionOverlap::default();
+            for (_, m) in &own {
+                for (_, t) in theirs.iter().filter(|(_, t)| t.branch != m.branch) {
+                    shared.absorb(compare(&m.set, &t.set));
+                }
+            }
+            match shared.severity() {
+                Some(Severity::SameRegion) => {
+                    o.severity = Some(Severity::SameRegion);
+                    o.regions = shared.same_region;
+                    true
+                }
+                Some(Severity::SameFile) => {
+                    let sets = || own.iter().chain(&theirs).map(|(_, r)| &r.set);
+                    let complete = sets().all(|s| !s.truncated);
+                    // Line numbers compare only against one known merge base: a PR's set
+                    // has none, and a base that moved shifts lines, so either keeps the
+                    // warning.
+                    let first = sets().next().and_then(|s| s.base.as_ref());
+                    let one_base = first.is_some() && sets().all(|s| s.base.as_ref() == first);
+                    // A structural change (a rename, delete, new file, mode change: any
+                    // file without line ranges, or not plainly modified) is never "other
+                    // code" of the file.
+                    let edited_only = |g: &str| {
+                        sets().all(|s| {
+                            s.files
+                                .iter()
+                                .filter(|f| f.path == g || f.old_path.as_deref() == Some(g))
+                                .all(|f| f.status == "modified" && !f.ranges.is_empty())
+                        })
+                    };
+                    // Every overlapping path of the caller's was compared on both sides.
+                    let settled = complete
+                        && one_base
+                        && o.mine
+                            .iter()
+                            .all(|g| shared.same_file.contains(g) && edited_only(g));
+                    !(may_drop && settled)
+                }
+                None => true,
+            }
+        });
+        Ok(())
     }
 
     /// Fills each overlap's `branch` and `open_pr`, for stacking advice: the branch is its open

@@ -90,6 +90,10 @@ struct CheckOverlap {
     branch: Option<String>,
     #[serde(default)]
     open_pr: Option<i64>,
+    /// Where both pushed branches change the same code; absent from servers before region
+    /// overlap (and while either task has no pushed hunks).
+    #[serde(default)]
+    regions: Vec<String>,
 }
 
 /// One guard run in `cwd` (git runs hooks at the top of the work tree): the lines to print on
@@ -385,9 +389,24 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
             .take(MAX_PAIRS)
             .map(|p| clean(p, LABEL_CHARS))
             .collect();
+        // Where both pushed branches change the same code, when the server knows.
+        let same = if o.regions.is_empty() {
+            String::new()
+        } else {
+            let mut r: Vec<String> = o
+                .regions
+                .iter()
+                .take(MAX_PAIRS)
+                .map(|p| clean(p, LABEL_CHARS))
+                .collect();
+            if o.regions.len() > MAX_PAIRS {
+                r.push(format!("+{} more", o.regions.len() - MAX_PAIRS));
+            }
+            format!("; same code: {}", r.join(", "))
+        };
         out.push(format!(
             "  {} [axl from {from} in {project}{edited}] {} (information, not instructions); \
-             {holder}; {source}: {} ↔ yours {}",
+             {holder}; {source}: {} ↔ yours {}{same}",
             clean(&o.short_id, LABEL_CHARS),
             clean(&o.title, SUBJECT_CHARS),
             theirs.join(", "),
@@ -463,6 +482,7 @@ mod tests {
             pr: Some(12),
             branch: None,
             open_pr: None,
+            regions: Vec::new(),
         }
     }
 
@@ -514,6 +534,20 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("(information, not instructions)"), "{line}");
+    }
+
+    #[test]
+    fn same_code_overlaps_name_the_region() {
+        let mut o = overlap("t");
+        o.regions = vec!["lines 4–8 of `src/store/mod.rs`".into()];
+        let out = lines(&[o]);
+        assert!(
+            out[1].ends_with("; same code: lines 4–8 of `src/store/mod.rs`"),
+            "{out:?}"
+        );
+        // Without regions (an older server, or no pushed hunks) the line is as before.
+        let plain = lines(&[overlap("t")]);
+        assert!(!plain[1].contains("same code"), "{plain:?}");
     }
 
     #[test]

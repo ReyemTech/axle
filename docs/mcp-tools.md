@@ -906,13 +906,39 @@ overlap it, `overlaps` and an `overlap_note`. The other task's title and each of
       "yours": ["src/store/sqlite/tasks.rs"],
       "sources": ["declared"],
       "pr": null,
-      "branch": "feat/axl-a159bf8e-store-rework"
+      "branch": "feat/axl-a159bf8e-store-rework",
+      "severity": "same_region",
+      "regions": ["lines 120–180 of `src/store/sqlite/tasks.rs`"]
     }
   ],
   "overlap_note": "Other live work in this project reserves overlapping paths: … Stack on it rather than wait: start your branch from `feat/axl-a159bf8e-store-rework` (axl-a159bf8e, PR #41) and open your PR with base `feat/axl-a159bf8e-store-rework`. Axle registers the GitHub stack when `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base with another; otherwise run `gh stack init --base main <branches…> && gh stack submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your branch and push only your branch with `git push --force-with-lease` (or `git rebase --onto origin/main origin/feat/axl-a159bf8e-store-rework` before a fetch prunes `origin/feat/axl-a159bf8e-store-rework`). Never merge their PR yourself; reservations warn, they never block. …",
   "…": "…"
 }
 ```
+
+Once both tasks have pushed a branch, Axle compares what the branches change, not only the
+paths ([region overlap](delivery.md#region-overlap)). The comparison uses their changed lines, each
+widened to its enclosing Rust `fn` or `impl` (or by 5 lines). `severity` says what is known:
+
+- `same_region`: both branches change the same code. `regions` names where, as file plus lines
+  ("lines 120–180 of `src/store/sqlite/tasks.rs`", or "the new file `x`" when both add it).
+  `overlap_note` starts with "Your pushed branch changes the same code as axl-…".
+- `paths`: either task has no pushed hunks yet, so the path overlap above is all that is
+  known (`regions` is empty), as before.
+
+When both branches share files only in different code, the task is left out of `overlaps`:
+other code of the same file needs no action. This holds only when each of your overlapping
+paths is a file both branches change, in different code. Neither branch's hunks may be cut
+short, and both must be against the same known merge base: line numbers from different bases
+do not compare, and a PR's hunks have no known base. A structural change on either side (a rename, delete,
+new file or mode change) is never other code of the file. A newly declared file, a glob, a file
+only one side changes, a structural change, a cut set, or different or unknown bases keep the
+path warning (`severity`
+`paths`). The [git guard](cli.md#git-pre-commit-guard)
+gets the same `severity` and `regions` from `POST /v1/reservations/check`. There, the committer's
+side is the pushed branches of the tasks its session holds, and a same-code line ends with
+`; same code: lines 120–180 of src/…`. The staged change is not the pushed one, so the guard
+never drops a path warning.
 
 `overlap_note` depends on what the overlapping tasks have:
 
