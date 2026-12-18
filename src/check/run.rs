@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
-use super::{CHANGED_FILES_ENV, Rule};
+use super::{CHANGED_FILES_ENV, CHANGED_FILES_FILE_ENV, Rule};
 
 /// The most output kept per rule (its end).
 const OUTPUT_KEEP: usize = 4000;
+/// The largest `AXL_CHANGED_FILES` set; past it only `AXL_CHANGED_FILES_FILE` is, since an
+/// environment string over 128 KiB fails `execve` on Linux.
+const ENV_MAX: usize = 64 * 1024;
 /// How long to wait for the rest of the output once the command has exited: a background
 /// process it left running (or one that left its group) may still hold the pipe.
 const DRAIN: Duration = Duration::from_secs(1);
@@ -32,9 +35,9 @@ impl Ran {
     }
 }
 
-/// Runs `rule` in `root`. A command that cannot start counts as failed, with the error as
-/// its output.
-pub async fn run(root: &Path, rule: &Rule, changed: &[String]) -> Ran {
+/// Runs `rule` in `root`; `files` holds the changed files, one per line. A command that
+/// cannot start counts as failed, with the error as its output.
+pub async fn run(root: &Path, rule: &Rule, changed: &str, files: &Path) -> Ran {
     let started = Instant::now();
     let failed = |output: String| Ran {
         exit_code: None,
@@ -43,12 +46,17 @@ pub async fn run(root: &Path, rule: &Rule, changed: &[String]) -> Ran {
         duration: started.elapsed(),
         output,
     };
-    let mut child = match tokio::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
         // stderr joins stdout, so the output keeps its order.
         .arg(format!("exec 2>&1\n{}", rule.run))
         .current_dir(root)
-        .env(CHANGED_FILES_ENV, changed.join("\n"))
+        .env(CHANGED_FILES_FILE_ENV, files)
+        .env_remove(CHANGED_FILES_ENV);
+    if changed.len() <= ENV_MAX {
+        cmd.env(CHANGED_FILES_ENV, changed);
+    }
+    let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -60,24 +68,31 @@ pub async fn run(root: &Path, rule: &Rule, changed: &[String]) -> Ran {
         Err(e) => return failed(format!("could not start sh: {e}")),
     };
     let mut stdout = child.stdout.take().expect("stdout is piped");
+    // Keeps only the end of the output, so a flood cannot exhaust memory.
     let reader = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > 2 * OUTPUT_KEEP {
+                buf.drain(..buf.len() - OUTPUT_KEEP);
+            }
+        }
         buf
     });
+    let pid = child.id().and_then(|p| i32::try_from(p).ok());
     let (status, timed_out) = match tokio::time::timeout(rule.timeout, child.wait()).await {
         Ok(status) => (status.ok(), false),
         Err(_) => {
-            if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
-                // SAFETY: kill(2) with a negative pid signals that process group; the group
-                // is the child's own (`process_group(0)`).
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
+            kill_group(pid);
             (child.wait().await.ok(), true)
         }
     };
+    // Background processes the command left behind would hold the pipe (and run on).
+    kill_group(pid);
     let buf = tokio::time::timeout(DRAIN, reader)
         .await
         .ok()
@@ -100,6 +115,16 @@ pub async fn run(root: &Path, rule: &Rule, changed: &[String]) -> Ran {
         timed_out,
         duration: started.elapsed(),
         output,
+    }
+}
+
+/// SIGKILLs the command's process group (its own, from `process_group(0)`).
+fn kill_group(pid: Option<i32>) {
+    if let Some(pid) = pid {
+        // SAFETY: kill(2) with a negative pid signals that process group and nothing else.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
 }
 

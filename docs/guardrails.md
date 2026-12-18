@@ -41,10 +41,13 @@ Unknown keys, an empty or repeated `id` and a bad glob make the file invalid (se
   git does not ignore. A deleted file is listed too, and a rename lists both names. The
   default branch is `origin/HEAD`'s target, else the first of `origin/main`,
   `origin/master`, `main`, `master` that exists.
-- **`AXL_CHANGED_FILES`**: those paths, relative to the root, one per line.
+- **`AXL_CHANGED_FILES`**: those paths, relative to the root, one per line. It is unset
+  when the list is over 64 KiB (an environment variable that large can stop a command from
+  starting); **`AXL_CHANGED_FILES_FILE`**, always set, names a file with the same list.
 - **No stdin.** stdout and stderr are kept together; the end of a failing rule's output is
   shown under the table.
-- The command runs in its own process group, and the whole group is killed at the timeout.
+- The command runs in its own process group. The whole group is killed at the timeout, and
+  when the command exits, so nothing it started in the background runs on.
   Rule commands are code from the branch and run with the agent's rights, like its tests.
 
 ## Results

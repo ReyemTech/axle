@@ -6,6 +6,7 @@
 //! check nothing (fail open).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::process::ExitCode;
 
 use crate::check::{self, report};
@@ -65,16 +66,16 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         }
     }
     let report = check::check(&root, diff, &rules, &reasons).await;
-    if args.json {
+    // Write errors (a closed pipe) are ignored: the exit code still tells a block.
+    let text = if args.json {
         match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
+            Ok(json) => json + "\n",
             Err(e) => return fail_open(&format!("JSON: {e}")),
         }
     } else {
-        print!("{}", report::human(&report));
-        println!();
-        print!("{}", report::markdown(&report));
-    }
+        format!("{}\n{}", report::human(&report), report::markdown(&report))
+    };
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
     if report.blocked() {
         ExitCode::FAILURE
     } else {

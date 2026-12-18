@@ -269,3 +269,25 @@ fn outside_a_git_repository_fails_open() {
     );
     assert!(!dir.0.join("bin/bad.files").exists(), "the rule ran");
 }
+
+#[test]
+fn a_large_diff_passes_the_list_in_a_file() {
+    let repo = repo();
+    let many = repo.0.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    // About 74 KB of names: over the 64 KiB cap on AXL_CHANGED_FILES.
+    for i in 0..2000 {
+        std::fs::write(many.join(format!("file-with-a-long-name-{i:05}.txt")), "").unwrap();
+    }
+    let bin = rule_bin(
+        &repo.0,
+        "big",
+        "test -z \"$AXL_CHANGED_FILES\" && grep -q many/file-with-a-long-name-01999.txt \"$AXL_CHANGED_FILES_FILE\"",
+    );
+    rules(
+        &repo.0,
+        &format!("[[rule]]\nid = \"big\"\nrun = \"{}\"\n", bin.display()),
+    );
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+}

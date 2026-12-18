@@ -21,7 +21,10 @@ pub const RULES_FILE: &str = ".axle/rules.toml";
 /// A rule's timeout when it names none, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// The environment variable that carries the changed files to each rule, one per line.
+/// It is not set when the list is over 64 KiB; [`CHANGED_FILES_FILE_ENV`] always is.
 pub const CHANGED_FILES_ENV: &str = "AXL_CHANGED_FILES";
+/// The environment variable naming a file with the changed files, one per line.
+pub const CHANGED_FILES_FILE_ENV: &str = "AXL_CHANGED_FILES_FILE";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +163,11 @@ pub async fn check(
     rules: &[Rule],
     reasons: &BTreeMap<String, String>,
 ) -> Report {
+    let changed = diff.changed_files.join("\n");
+    let files = std::env::temp_dir().join(format!("axl-check-{}.txt", uuid::Uuid::now_v7()));
+    if let Err(e) = std::fs::write(&files, &changed) {
+        eprintln!("axl check: {}: {e}", files.display());
+    }
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
         if !rule.applies(&diff.changed_files) {
@@ -174,7 +182,7 @@ pub async fn check(
             });
             continue;
         }
-        let ran = run::run(root, rule, &diff.changed_files).await;
+        let ran = run::run(root, rule, &changed, &files).await;
         let reason = reasons.get(&rule.id).cloned();
         let status = match (ran.passed(), &reason) {
             (true, _) => Status::Pass,
@@ -199,6 +207,7 @@ pub async fn check(
             },
         });
     }
+    let _ = std::fs::remove_file(&files);
     Report {
         head: diff.head,
         base: diff.base,
