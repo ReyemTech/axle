@@ -232,6 +232,9 @@ async fn requirements_met(
     if requirements.is_empty() {
         return Ok(true);
     }
+    // Task row, then agent row: the reverse of `fold_agent` and `merge_project` (agents,
+    // then tasks). They cannot deadlock: both of those run under `MERGE_LOCK` exclusive,
+    // and this claim holds it shared (`begin`), so they never overlap.
     let stored: Option<String> =
         sqlx::query_scalar("SELECT capabilities_json::text FROM agents WHERE id = $1 FOR SHARE")
             .bind(agent.as_uuid())

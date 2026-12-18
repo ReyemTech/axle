@@ -829,7 +829,8 @@ store_matrix!(
 );
 
 store_matrix!(recommend_ranks_the_whole_eligible_set, |store| async move {
-    let env = Env::new(store);
+    let paused = common::pausing_store::PausingStore::new(store);
+    let env = Env::new(paused.clone());
     let me = env.session(HOME, "laptop").await;
     let home = project(&me);
     env.declare(&me, &[("rust", "capable", None)]).await;
@@ -848,4 +849,7 @@ store_matrix!(recommend_ranks_the_whole_eligible_set, |store| async move {
     let all = env.sizing.recommend(&me, home, 300, true).await.unwrap();
     assert_eq!(all.tasks.len(), 206);
     assert_eq!(all.tasks[0].task.id, fitting.id);
+    // One read each: a second, sized by the first's total, could miss tasks that became
+    // claimable in between.
+    assert_eq!(paused.calls("claimable_tasks"), 2);
 });
