@@ -128,17 +128,7 @@ pub(crate) struct Startup {
 /// credentials and forge webhooks it has, binds the App's installations (15 s at most), and
 /// picks the built-in jobs that apply.
 pub(crate) async fn startup(state: &AppState) -> Startup {
-    // Off until a provider is configured: each run reads the settings, so turning it on
-    // needs no restart.
-    let mut jobs = vec![
-        JobSpec::every(
-            FINDINGS_EMBEDDINGS,
-            crate::service::embeddings::JOB_EVERY,
-            Arc::new(crate::service::embeddings::EmbedJob),
-        )
-        .on_workers()
-        .per_scope(),
-    ];
+    let mut jobs = Vec::new();
     let repositories = github_credentials(state).await;
     if state.credentials.is_some() {
         jobs.push(JobSpec::every(
@@ -154,6 +144,17 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
             Arc::new(WebhookPrune(state.clone())),
         ));
     }
+    // Off until a provider is configured: each run reads the settings, so turning it on
+    // needs no restart.
+    jobs.push(
+        JobSpec::every(
+            FINDINGS_EMBEDDINGS,
+            crate::service::embeddings::JOB_EVERY,
+            Arc::new(crate::service::embeddings::EmbedJob),
+        )
+        .on_workers()
+        .per_scope(),
+    );
     Startup { jobs, repositories }
 }
 

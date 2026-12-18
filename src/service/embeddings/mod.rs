@@ -506,9 +506,14 @@ pub async fn embed_pending(
         .await
     {
         Ok(g) => g,
-        // Another replica's pass held it throughout, or every lock connection is busy with
-        // other scopes' passes: the next run tries again.
-        Err(_) => return Ok(()),
+        // Another replica's pass held it throughout: it did this work.
+        Err(StoreError::LockTimedOut) => return Ok(()),
+        // Every lock connection busy with other scopes' passes, or the database is away:
+        // the next run tries again.
+        Err(e) => {
+            eprintln!("axl: findings embeddings: no pass lock: {e}");
+            return Ok(());
+        }
     };
     let before = health(store).await;
     if backing_off(before.as_ref(), now) {
@@ -541,7 +546,12 @@ pub async fn embed_pending(
                     write(store, n, &tag, v).await?;
                 }
             }
-            Err(EmbedError::BadInput(_)) if provider.probe().await.is_ok() => {
+            Err(EmbedError::BadInput(_)) => {
+                // The provider answers a probe: one of these notes is what it refuses.
+                if let Err(e) = provider.probe().await {
+                    record(store, before.as_ref(), Err(&e), now).await;
+                    return Ok(());
+                }
                 for (n, text) in notes.iter().zip(&texts) {
                     match provider
                         .embed(std::slice::from_ref(text), Purpose::Document)

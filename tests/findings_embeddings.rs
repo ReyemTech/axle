@@ -7,7 +7,7 @@
 use crate::common;
 
 use std::future::IntoFuture;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axle::clock::TestClock;
@@ -40,6 +40,8 @@ const AWS_SECRET: &str = "wJalrXUtnFEMI-test-secret";
 struct Fake {
     calls: AtomicUsize,
     fail: AtomicBool,
+    /// Answers every embeddings request with this status when set.
+    status: AtomicU16,
     auth: Mutex<Vec<String>>,
     paths: Mutex<Vec<String>>,
 }
@@ -78,6 +80,10 @@ async fn openai(
 ) -> Response {
     if !seen(&fake, &headers, "/v1/embeddings".into()) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let status = fake.status.load(Ordering::SeqCst);
+    if status != 0 {
+        return StatusCode::from_u16(status).unwrap().into_response();
     }
     // A text the model refuses (too long, say) fails its whole batch.
     if body["input"].to_string().contains("poison") {
@@ -546,5 +552,37 @@ store_matrix!(
             .await
             .unwrap();
         assert!(status_line(&*store).await.starts_with("unreachable since"));
+    }
+);
+
+store_matrix!(
+    a_refused_key_marks_no_note,
+    |store: Arc<dyn Store>| async move {
+        let (fake, base) = fake().await;
+        let p = project(&store).await;
+        let key = secret_key();
+        let note = post(&*store, p, "login token expiry", T0).await;
+        configure(&*store, "openai", &base, "m1").await;
+        embeddings::store_key(
+            &*store,
+            Some(&key),
+            ProviderKind::OpenAi,
+            KeyInput::ApiKey(API_KEY.into()),
+            T0,
+        )
+        .await
+        .unwrap();
+        // A query the model refuses leaves the provider alone.
+        fake.status.store(400, Ordering::SeqCst);
+        assert!(!search(&*store, p, "login", T0).await.1);
+        assert_eq!(
+            status_line(&*store).await,
+            "on (openai:m1), not checked yet"
+        );
+
+        fake.status.store(401, Ordering::SeqCst);
+        embed_pending(&*store, Some(&key), T0).await.unwrap();
+        assert_eq!(models(&*store, &[note]).await, vec![None]);
+        assert!(status_line(&*store).await.starts_with("rejected since"));
     }
 );
