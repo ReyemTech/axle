@@ -26,7 +26,7 @@ use crate::http::Shutdown;
 use crate::service::tasks::TaskService;
 use crate::service::wake::{NudgeOutcome, RouteOpts, RouteOutcome, WakeService};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
@@ -188,6 +188,7 @@ pub struct AccountStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionGate {
     pub session: SessionId,
+    pub agent: crate::domain::AgentId,
     /// Its agent's machine.
     pub host: String,
     /// Its agent's harness.
@@ -576,14 +577,55 @@ impl AutonomyService {
             .iter()
             .map(|g| (g.session, (g.host.as_str(), g.harness.as_str())))
             .collect();
-        // A task none of the allowed sessions' machines and harnesses may take is passed over
-        // without a route, so tasks restricted elsewhere never use up the pass's routes.
-        let fits = |task: &Task, allow: &[SessionId]| {
+        // Read profiles only for sessions that passed every existing pickup gate. A failed
+        // profile read is unknown, which keeps this ranking advisory and fail-open.
+        let agents: HashMap<SessionId, crate::domain::AgentId> = status
+            .sessions
+            .iter()
+            .map(|g| (g.session, g.agent))
+            .collect();
+        let mut profiles = HashMap::new();
+        for session in &allow {
+            if let Some(agent) = agents.get(session) {
+                let profile = self.store.agent_capabilities(*agent).await.ok().flatten();
+                profiles.insert(*session, profile.map_or_else(BTreeMap::new, |p| p.states()));
+            }
+        }
+        let eligible_for = |task: &Task, allow: &[SessionId]| {
             allow.iter().any(|s| {
-                who.get(s)
-                    .is_some_and(|(host, harness)| fits(task, host, harness))
+                who.get(s).is_some_and(|(host, harness)| {
+                    fits(task, host, harness)
+                        && crate::service::task_fit::capability_fit(
+                            &task.requirements,
+                            profiles.get(s).unwrap_or(&BTreeMap::new()),
+                        )
+                        .match_state
+                            != crate::service::task_fit::RequirementMatch::Incapable
+                })
             })
         };
+        let fit_for = |task: &Task, session: SessionId| {
+            let (host, harness) = who.get(&session)?;
+            if !fits(task, host, harness) {
+                return None;
+            }
+            let fit = crate::service::task_fit::capability_fit(
+                &task.requirements,
+                profiles.get(&session).unwrap_or(&BTreeMap::new()),
+            );
+            (fit.match_state != crate::service::task_fit::RequirementMatch::Incapable)
+                .then(|| crate::service::task_fit::aged_score(fit, task.created_at, now))
+        };
+        // Keep the existing pick order for equal fit. Better fit is advisory ranking only.
+        let mut ranked = Vec::new();
+        for (index, pick) in offer.drain(..).enumerate() {
+            let best = allow.iter().filter_map(|s| fit_for(&pick.task, *s)).max();
+            if let Some(score) = best {
+                ranked.push((pick, score, index));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        offer = ranked.into_iter().map(|(pick, _, _)| pick).collect();
         let mut started = |session: SessionId, allow: &mut Vec<SessionId>| {
             if let Some(host) = host_of.get(&session) {
                 let n = load.entry(host.clone()).or_insert(0);
@@ -602,7 +644,14 @@ impl AutonomyService {
                 if !allow.contains(&session) {
                     continue;
                 }
-                let Some(at) = offer.iter().position(|p| fits(&p.task, &[session])) else {
+                let Some((at, _)) = offer
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, p)| fit_for(&p.task, session).map(|score| (at, score)))
+                    .max_by(|(at_a, score_a), (at_b, score_b)| {
+                        score_a.cmp(score_b).then_with(|| at_b.cmp(at_a))
+                    })
+                else {
                     continue;
                 };
                 let pick = offer[at].clone();
@@ -646,7 +695,7 @@ impl AutonomyService {
             }
             let task = &pick.task;
             let urgent = task.priority == Priority::Urgent;
-            if !fits(task, &allow) {
+            if !eligible_for(task, &allow) {
                 continue;
             }
             let reason = pick.reason();
@@ -658,11 +707,16 @@ impl AutonomyService {
             } else {
                 now - Duration::minutes(i64::from(a.idle_minutes))
             };
+            let task_allow: Vec<SessionId> = allow
+                .iter()
+                .copied()
+                .filter(|session| eligible_for(task, &[*session]))
+                .collect();
             let opts = RouteOpts {
                 idle_before: Some(idle_before),
                 allow_unsanctioned: true,
                 quiet: true,
-                allow: Some(allow.clone()),
+                allow: Some(task_allow),
                 text: Some(text::autonomy_wake_text(
                     WakeTrigger::AutonomyPickup,
                     task,

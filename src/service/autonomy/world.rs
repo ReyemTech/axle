@@ -733,6 +733,7 @@ impl GateCtx<'_> {
             };
             gates.push(SessionGate {
                 session: session.id,
+                agent: agent.id,
                 host: agent.host.clone(),
                 harness: agent.harness.clone(),
                 who,
