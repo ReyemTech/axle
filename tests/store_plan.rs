@@ -316,6 +316,7 @@ store_matrix!(a_plan_records_the_model_it_was_written_on, |store: Arc<
             "plan two".into(),
             None,
             Some(" claude-opus-5-5 ".into()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -332,7 +333,14 @@ store_matrix!(a_plan_records_the_model_it_was_written_on, |store: Arc<
     // A model that is not one short line is refused.
     assert!(matches!(
         env.svc
-            .propose_plan_on(&lead, gated.id, "p".into(), None, Some("a\nb".into()))
+            .propose_plan_on(
+                &lead,
+                gated.id,
+                "p".into(),
+                None,
+                Some("a\nb".into()),
+                Vec::new(),
+            )
             .await,
         Err(TaskError::InvalidField { field: "model", .. })
     ));

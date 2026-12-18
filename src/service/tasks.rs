@@ -578,6 +578,9 @@ pub enum TaskError {
     NoPlanToReview(PlanState),
     #[error("a plan needs some text")]
     EmptyPlan,
+    /// The plan's acceptance specs break a rule (`service::specs::validate`).
+    #[error("invalid specs: {0}")]
+    InvalidSpecs(String),
     /// The decision named a plan that has since been replaced.
     #[error("the plan changed — review the new version")]
     PlanChanged,
@@ -1925,12 +1928,14 @@ impl TaskService {
         plan: String,
         options: Option<Vec<String>>,
     ) -> Result<(Task, Message), TaskError> {
-        self.propose_plan_on(caller, id, plan, options, None).await
+        self.propose_plan_on(caller, id, plan, options, None, Vec::new())
+            .await
     }
 
     /// `propose_plan`, recording the `model` the plan was written on (`work.planning_model`)
-    /// in the `plan_submitted` event's payload as `{"plan": <message id>, "model": …}`. A blank
-    /// model is not recorded; a plan without one is accepted (the UI flags it).
+    /// and its acceptance `specs` in the `plan_submitted` event's payload as
+    /// `{"plan": <message id>, "model": …, "specs": […]}`. A blank model is not recorded; a
+    /// plan without one is accepted (the UI flags it). A new plan replaces the specs.
     pub async fn propose_plan_on(
         &self,
         caller: &Resolved,
@@ -1938,6 +1943,7 @@ impl TaskService {
         plan: String,
         options: Option<Vec<String>>,
         model: Option<String>,
+        specs: Vec<crate::service::specs::Spec>,
     ) -> Result<(Task, Message), TaskError> {
         if plan.trim().is_empty() {
             return Err(TaskError::EmptyPlan);
@@ -1955,6 +1961,7 @@ impl TaskService {
                 reason: "at most 100 characters, one line",
             });
         }
+        let specs = crate::service::specs::validate(specs).map_err(TaskError::InvalidSpecs)?;
         let options = match options.filter(|o| !o.is_empty()) {
             Some(explicit) => crate::service::messages::check_options(&explicit)?,
             None => crate::service::messages::plan_options(&plan),
@@ -1986,7 +1993,16 @@ impl TaskService {
                     plan_to: Some(PlanState::Submitted),
                     message: Some(message.clone()),
                     archive_plans: true,
-                    payload: model.map(|m| serde_json::json!({"plan": message.id, "model": m})),
+                    payload: (model.is_some() || !specs.is_empty()).then(|| {
+                        let mut p = serde_json::json!({"plan": message.id});
+                        if let Some(m) = model {
+                            p["model"] = m.into();
+                        }
+                        if !specs.is_empty() {
+                            p["specs"] = serde_json::json!(specs);
+                        }
+                        p
+                    }),
                     ..Guarded::new(TaskEventKind::PlanSubmitted)
                 },
             )

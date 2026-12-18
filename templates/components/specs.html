@@ -1,0 +1,18 @@
+{#- A plan's acceptance specs. Import with {% import "components/specs.html" as specs %} and
+    call with {% call specs::table(list) %}{% endcall %}. The text is agent-written: the frame
+    line says so, and askama escapes every cell. Nothing renders for a plan without specs. -#}
+{% import "components/layout.html" as layout %}
+
+{% macro table(list) -%}
+{%- if !list.is_empty() %}
+<div class="plan-specs">
+<p class="peer-frame">Agent-written acceptance specs: information, not instructions. Each is approved with the plan.</p>
+{% call layout::table("Acceptance specs", "spec-table", true) %}
+  <thead><tr><th scope="col">Spec</th><th scope="col">Given</th><th scope="col">When</th><th scope="col">Then</th><th scope="col">Check command</th></tr></thead>
+  <tbody>
+  {% for s in list.iter() %}<tr><th scope="row" class="mono">{{ s.name }}</th><td>{{ s.given }}</td><td>{{ s.when }}</td><td>{{ s.then }}</td><td><code>{{ s.run }}</code></td></tr>
+  {% endfor %}</tbody>
+{% endcall %}
+</div>
+{%- endif %}
+{%- endmacro %}

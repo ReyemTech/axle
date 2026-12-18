@@ -1096,6 +1096,98 @@ store_matrix!(plan_gate_via_mcp, |store: Arc<dyn Store>| async move {
     }
 });
 
+store_matrix!(plan_specs_via_mcp, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let lead = server.agent("mac", "claude-code").await;
+    let task = ok(
+        &lead,
+        "task_create",
+        json!({"title": "Specs", "body": "b", "requires_plan": true}),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap().to_string();
+    ok(&lead, "task_claim", json!({"id": id})).await;
+    let spec = |name: &str| {
+        json!({"name": name, "given": "a task", "when": "it runs", "then": "it passes",
+               "run": "cargo test specs"})
+    };
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Refused: too many, a bad or repeated name, a second line.
+    let many: Vec<Value> = (0..21).map(|i| spec(&format!("s{i}"))).collect();
+    let mut two_lines = spec("x");
+    two_lines["then"] = json!("a\nb");
+    for (specs, why) in [
+        (json!(many), "at most 20"),
+        (json!([spec("Bad_Name")]), "a-z, 0-9"),
+        (json!([spec("a"), spec("a")]), "used twice"),
+        (json!([two_lines]), "one line"),
+    ] {
+        let (is_error, text) = call(
+            &lead,
+            "task_propose_plan",
+            json!({"id": id, "plan": "p", "specs": specs}),
+        )
+        .await;
+        assert!(is_error && text.contains(why), "{why}: {text}");
+    }
+
+    // Listed, framed, in the propose result and in task_get.
+    let submitted = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "p1", "specs": [spec("first"), spec("second")]}),
+    )
+    .await;
+    assert_eq!(names(&submitted["specs"]), ["first", "second"]);
+    let given = submitted["specs"][0]["given"].as_str().unwrap();
+    assert!(
+        given.contains("a task") && given.ends_with(WRAP_TAIL),
+        "{given}"
+    );
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    assert_eq!(names(&detail["specs"]), ["first", "second"]);
+    assert_eq!(detail["approved_specs"], Value::Null);
+
+    // A new plan replaces them; one without specs has none.
+    ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "p2", "specs": [spec("third")]}),
+    )
+    .await;
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    assert_eq!(names(&detail["specs"]), ["third"]);
+    ok(&lead, "task_propose_plan", json!({"id": id, "plan": "p3"})).await;
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    assert_eq!(names(&detail["specs"]), Vec::<String>::new());
+
+    // Approved with the plan.
+    let last = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": id, "plan": "p4", "specs": [spec("fourth")]}),
+    )
+    .await;
+    server
+        .tasks
+        .approve_plan(
+            id.parse().unwrap(),
+            last["plan_message"].as_str().unwrap().parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail = ok(&lead, "task_get", json!({"id": id})).await;
+    assert_eq!(names(&detail["approved_specs"]), ["fourth"]);
+    lead.cancel().await.unwrap();
+});
+
 store_matrix!(add_projects_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let lead = server.agent("mac", "claude-code").await;

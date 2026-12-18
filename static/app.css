@@ -1158,6 +1158,10 @@ p.peer-frame { margin: 0; }
 .need-plan { max-height: 8.6em; overflow: hidden; font-size: 12.5px; color: var(--muted); }
 .need-plan h3, .need-plan h4, .need-plan h5, .need-plan h6 { margin: 4px 0 2px; font-size: 12.5px; color: var(--muted); }
 .need-plan pre { padding: 4px 6px; }
+.plan-specs { margin-top: 8px; }
+.spec-table caption { text-align: left; font-weight: 600; font-size: 12.5px; padding-bottom: 2px; }
+.spec-table th, .spec-table td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.spec-table tbody th.mono { font: 12.5px var(--mono); min-width: 0; }
 .importance { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; font-weight: 600; color: var(--warn); }
 [data-importance="urgent"] .importance { color: var(--danger); }
 .receipt { font-size: 12px; color: var(--muted); }

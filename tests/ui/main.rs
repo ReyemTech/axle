@@ -546,6 +546,41 @@ async fn submitted_plan(app: &App, by: &Resolved, title: &str) -> Task {
     task
 }
 
+/// Resubmits `task`'s plan with two acceptance specs, one carrying markup to escape.
+async fn propose_with_specs(app: &App, by: &Resolved, task: TaskId) {
+    let spec = |name: &str, then: &str| axle::service::specs::Spec {
+        name: name.into(),
+        given: "a bucket".into(),
+        when: "the app reads it".into(),
+        then: then.into(),
+        run: "cargo test bucket".into(),
+    };
+    app.state
+        .tasks
+        .propose_plan_on(
+            by,
+            task,
+            "1. add the bucket".into(),
+            None,
+            None,
+            vec![
+                spec("reads-bucket", "it gets the file"),
+                spec("no-script", "<script>alert(1)</script> shows as text"),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// The plan specs table rows under `scope` on `page`: each row's cells joined by ` | `.
+fn spec_rows(page: &Page, scope: &str) -> Vec<String> {
+    let sel = Selector::parse(&format!("{scope} .plan-specs .spec-table tbody tr")).unwrap();
+    page.html()
+        .select(&sel)
+        .map(|r| shown_text(r, " | ").trim().to_string())
+        .collect()
+}
+
 fn input_value(page: &Page, css: &str) -> String {
     let sel = Selector::parse(css).unwrap();
     page.html()

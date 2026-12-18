@@ -651,6 +651,11 @@ sessions registered under a `local/…` project on a host the task's projects us
 }
 ```
 
+`specs` lists the latest plan's acceptance specs (`[]` without any), and `approved_specs` those
+of the plan the human approved last (`null` before an approval). Each is
+`{ "name", "given", "when", "then", "run" }`; every field but `name` is framed as its author's
+peer text. See [Acceptance specs](specs.md).
+
 Event kinds: `created`, `claimed`, `renewed`, `released`, `blocked`, `review`, `done`,
 `cancelled`, `lease_expired_takeover`, `force_released`, `child_claimed`, `child_blocked`,
 `child_done`, `child_cancelled`, `children_complete`, `edited`, `plan_submitted`,
@@ -1029,6 +1034,7 @@ the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-pl
 | `id` | string, required | A task you hold in `planning`. |
 | `plan` | string, required | The plan as text, at most 64 KB. For a parent spanning projects, list the subtasks per project. |
 | `model` | string | The model the plan was written on, as `task_claim`'s `next_step` named it; at most 100 characters, one line. Shown with the plan as "Planned on &lt;model&gt;"; without it the human sees "Model not reported" (the plan is still accepted). |
+| `specs` | object array | Acceptance specs, at most 20: `{ name, given, when, then, run }` each. `name` is 1 to 60 of `a-z`, `0-9` and `-`, unique in the plan; `given`, `when`, `then` and `run` are one line of 1 to 500 characters each. Shown to the human as a table under the plan and approved with it; a new plan replaces them. See [Acceptance specs](specs.md). |
 | `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
 
 ```json
@@ -1054,12 +1060,13 @@ Labels are cut to 80 characters. So ask "which path?" in the plan rather than in
 message.
 
 Returns the task object (`plan_state: "submitted"`, `lease_expires_at: null`) plus
-`plan_message` (the plan's message id) and
+`plan_message` (the plan's message id), `specs` (the plan's specs, as `task_get` lists them) and
 ``next_step: "Wait for the human's decision; it arrives as a message. Do not start the work until the task is `claimed` (approved)."``
 
 Errors: `a plan can only be proposed while the task is planning (it is <status>)`,
 `a plan needs some text`, `not the owner of this task`, `options: <why>` (an invalid
-`options` set), `invalid model: at most 100 characters, one line`.
+`options` set), `invalid model: at most 100 characters, one line`, `invalid specs: <why>`
+(for example `at most 20 specs (got 21)` or `spec name `a` is used twice`).
 
 ### `task_renew`
 

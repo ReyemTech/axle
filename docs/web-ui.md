@@ -791,7 +791,9 @@ A card is one of:
 - **Approve plan**: a planning task whose plan was submitted, with **Approve plan** and
   **Request changes** inline and a link to the full plan, and under the plan "Planned on
   &lt;model&gt;" (the model the agent reported, see `work.planning_model`) or "Model not
-  reported", a flag only. When the plan offers paths (the
+  reported", a flag only. A plan with [acceptance specs](specs.md) shows them below as an
+  **Acceptance specs** table (spec, given, when, then, check command), marked as
+  agent-written. When the plan offers paths (the
   agent's `options`, or lettered options in the plan such as `A)`, `Option A:` or a
   `| **A** | … |` table row, 2 to 4 of them; see
   [`task_propose_plan`](mcp-tools.md#task_propose_plan)), each path is a primary
@@ -992,6 +994,8 @@ conversation.
   never be unblocked that way.
 - **Plan awaiting your approval** (when there is one): the latest plan as written, "Planned
   on &lt;model&gt;" or "Model not reported" under its heading line, its
+  **Acceptance specs** table when it has [specs](specs.md) (marked as agent-written; you
+  approve them with the plan), its
   path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
   and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
   with a required note. Earlier plans stay in the thread.
