@@ -263,6 +263,13 @@ impl EnginePage {
         }
     }
 
+    /// A notice's release page, unless the ledger cut it at its cap: a cut URL leads elsewhere.
+    fn notice_url<'a>(&self, n: &'a DependencyNotice) -> Option<&'a str> {
+        n.url
+            .as_deref()
+            .filter(|u| u.chars().count() < crate::store::REACHED_URL_MAX)
+    }
+
     fn tab_strip(&self) -> bool {
         self.tabs.len() > 1
     }

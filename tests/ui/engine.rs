@@ -1876,21 +1876,25 @@ async fn engine_activity_lists_dependency_notices() {
         .unwrap();
     let url = "https://github.com/acme/lib/releases/tag/v2.0.0";
     let now = app.state.clock.now();
+    let released = |task| StageMove {
+        task,
+        to: DeliveryStage::Released,
+        implied: vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        signal_id: None,
+        detail: None,
+        actor: Actor::Human,
+        token: None,
+        now,
+        unblock: Some(UnblockRule {
+            live_since: now - time::Duration::seconds(90),
+            default_ttl: time::Duration::minutes(15),
+        }),
+    };
     app.state
         .store
         .advance_stage(&StageMove {
-            task: lib.id,
-            to: DeliveryStage::Released,
-            implied: vec![DeliveryStage::InPr, DeliveryStage::Merged],
-            signal_id: None,
             detail: Some(serde_json::json!({ "version": "v2.0.0", "url": url })),
-            actor: Actor::Human,
-            token: None,
-            now,
-            unblock: Some(UnblockRule {
-                live_since: now - time::Duration::seconds(90),
-                default_ttl: time::Duration::minutes(15),
-            }),
+            ..released(lib.id)
         })
         .await
         .unwrap();
@@ -1910,12 +1914,46 @@ async fn engine_activity_lists_dependency_notices() {
     }
     assert_eq!(page.attrs("table.engine-notices a[rel]", "href"), [url]);
 
+    // A URL the ledger cut at its cap is shown as text, not linked: it would lead elsewhere.
+    let cli = app.task(&infra, "Publish the cli", None).await;
+    app.state
+        .tasks
+        .relate(
+            Caller::Human,
+            app_task.id,
+            &[(cli.id, LinkKind::Relates)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let long = format!(
+        "https://github.com/acme/cli/releases/tag/{}",
+        "v".repeat(400)
+    );
+    app.state
+        .store
+        .advance_stage(&StageMove {
+            detail: Some(serde_json::json!({ "version": "v9", "url": long })),
+            ..released(cli.id)
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/engine/activity", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "table.engine-notices tbody tr").len(),
+        2
+    );
+    assert_eq!(page.attrs("table.engine-notices a[rel]", "href"), [url]);
+
     // `rule=dependents` lists the notices alone; a filter they have no field for hides them.
     let page = app
         .get("/ui/engine/activity?rule=dependents", Some(&cookie))
         .await;
     assert_eq!(page.status, StatusCode::OK);
-    assert_eq!(select_texts(&page, "table.engine-notices tbody tr").len(), 1);
+    assert_eq!(
+        select_texts(&page, "table.engine-notices tbody tr").len(),
+        2
+    );
     let page = app
         .get("/ui/engine/activity?repo=acme/web", Some(&cookie))
         .await;

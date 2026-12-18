@@ -106,7 +106,7 @@
           <td><time datetime="{{ self.iso(n.created_at) }}" title="{{ self.iso(n.created_at) }}">{{ self.ago(n.created_at) }}</time></td>
           <td class="mono"><a href="/ui/tasks/{{ n.blocker }}">{{ self.task(n.blocker) }}</a></td>
           <td>{{ n.stage }}</td>
-          <td class="mono">{% if let Some(v) = n.version %}{% if let Some(u) = n.url %}<a href="{{ u }}" rel="noopener noreferrer">{{ v }}</a>{% else %}{{ v }}{% endif %}{% else if let Some(u) = n.url %}<a href="{{ u }}" rel="noopener noreferrer">release page</a>{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="mono">{% if let Some(v) = n.version %}{% if let Some(u) = self.notice_url(n) %}<a href="{{ u }}" rel="noopener noreferrer">{{ v }}</a>{% else %}{{ v }}{% endif %}{% else if let Some(u) = self.notice_url(n) %}<a href="{{ u }}" rel="noopener noreferrer">release page</a>{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="mono"><a href="/ui/tasks/{{ n.dependent }}">{{ self.task(n.dependent) }}</a></td>
           <td>{{ self.notice_kind(n) }}</td>
           <td>{% if let Some(w) = n.woke %}{{ w.as_str() }}{% if let Some(r) = n.reason %}: {{ r }}{% endif %}{% else %}<span class="muted">none</span>{% endif %}</td>
