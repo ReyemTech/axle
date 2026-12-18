@@ -65,9 +65,10 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      task, report it at once with `task_update { id, pr: \"<url>\" }`. Put the task's short id \
      (`axl-xxxxxxxx`, given by `task_claim`) in the branch name. After `task_complete`, Axle \
      follows the PR to merge, release and deploy; you are done with the task. When you claim \
-     larger work, declare the files it touches with `paths`; if a response reports `overlaps`, \
-     coordinate in the other task's thread and prefer stacking on its `branch` (see \
-     `overlap_note`) over waiting; never edit the same files in parallel off main. When Axle \
+     larger work, declare the files it touches with `paths`; if a response reports `overlaps` \
+     with `severity: same_region` (the same code), stack on its `branch` (see `overlap_note`) \
+     rather than wait, and never edit that code in parallel off main; a `paths` overlap (the \
+     same files only) needs no stacking: work in parallel and push early. When Axle \
      asks you to write a session handoff, write it and save it with `session_handoff`; never \
      start one on your own. After you claim a task, do its work in a subagent, in its own git \
      worktree on a branch named with the task's short id. Never edit on main in your main \
