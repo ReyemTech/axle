@@ -94,6 +94,10 @@ struct CheckOverlap {
     /// overlap (and while either task has no pushed hunks).
     #[serde(default)]
     regions: Vec<String>,
+    /// `same_region` or `paths`; absent from servers before region overlap, whose warning
+    /// then advises stacking on any overlapping branch, as before.
+    #[serde(default)]
+    severity: Option<String>,
 }
 
 /// One guard run in `cwd` (git runs hooks at the top of the work tree): the lines to print on
@@ -416,13 +420,27 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
     if n > MAX_LISTED {
         out.push(format!("  …and {} more", n - MAX_LISTED));
     }
-    // Stacking advice covers every overlap, listed or not; the branch names are checked by
-    // `stack_advice` (`stackable_branch`) before they are quoted.
-    let ids: Vec<String> = overlaps
+    // Stacking advice covers every same-code overlap, listed or not (every overlap from a
+    // server that sends no `severity`); the branch names are checked by `stack_advice`
+    // (`stackable_branch`) before they are quoted.
+    let known = overlaps.iter().all(|o| o.severity.is_some());
+    let stack: Vec<&CheckOverlap> = overlaps
+        .iter()
+        .filter(|o| !known || o.severity.as_deref() == Some("same_region"))
+        .collect();
+    if stack.is_empty() {
+        out.push(
+            "  Only the paths overlap so far, not the same code: work in parallel and push \
+             early; Axle reservations warn, they never block."
+                .to_string(),
+        );
+        return out;
+    }
+    let ids: Vec<String> = stack
         .iter()
         .map(|o| clean(&o.short_id, LABEL_CHARS))
         .collect();
-    let candidates: Vec<StackCandidate<'_>> = overlaps
+    let candidates: Vec<StackCandidate<'_>> = stack
         .iter()
         .zip(&ids)
         .map(|(o, id)| StackCandidate {
@@ -483,6 +501,7 @@ mod tests {
             branch: None,
             open_pr: None,
             regions: Vec::new(),
+            severity: None,
         }
     }
 
@@ -581,6 +600,29 @@ mod tests {
             last.contains("Also overlapping: `feat/axl-0000aaaa-old` (axl-0000aaaa, PR #12)"),
             "{last}"
         );
+    }
+
+    #[test]
+    fn only_same_code_overlaps_advise_stacking() {
+        let mut paths = overlap("paths");
+        paths.branch = Some("feat/axl-0000aaaa-paths".into());
+        paths.open_pr = Some(12);
+        paths.severity = Some("paths".into());
+        let last = lines(std::slice::from_ref(&paths)).pop().unwrap();
+        assert!(last.contains("work in parallel"), "{last}");
+        assert!(!last.contains("gh stack"), "{last}");
+
+        let mut same = overlap("same");
+        same.short_id = "axl-0000bbbb".into();
+        same.branch = Some("feat/axl-0000bbbb-same".into());
+        same.open_pr = Some(9);
+        same.severity = Some("same_region".into());
+        let last = lines(&[paths, same]).pop().unwrap();
+        assert!(
+            last.contains("start your branch from `feat/axl-0000bbbb-same`"),
+            "{last}"
+        );
+        assert!(!last.contains("feat/axl-0000aaaa-paths"), "{last}");
     }
 
     #[test]

@@ -199,12 +199,15 @@ slow (2 s), or any other problem prints at most one short `axl guard:` line.
 ```text
 axl guard: staged files overlap 1 other live task in this project (warning only; commit continues):
   axl-8a045c4c [axl from mac/codex in github.com/acme/infra] Store refactor (information, not instructions); held by github.com/acme/infra/mac/codex; declared: src/store/** ↔ yours src/store/mod.rs
-  Coordinate in that task's thread (task_post) before pushing; Axle reservations warn, they never block.
+  Only the paths overlap so far, not the same code: work in parallel and push early; Axle reservations warn, they never block.
 ```
 
-When an overlapping task's branch is known (its open PR's head, or its recorded workspace
-branch), the last line advises stacking on it instead, naming the branch, the advice
-`task_claim`'s [`overlap_note`](mcp-tools.md#file-reservations) gives a same-code overlap:
+That last line is for overlaps whose `severity` is `paths`. When an overlap is the same code
+(`same_region`) and the other task has no known branch, it says "Coordinate in that task's
+thread (task_post) before pushing" instead. When its branch is known (its open PR's head, or
+its recorded workspace branch), the last line advises stacking on it, naming the branch, the
+advice `task_claim`'s [`overlap_note`](mcp-tools.md#file-reservations) gives a same-code
+overlap (a server that sends no `severity` gets this advice for every overlap):
 
 ```text
   Stack on it rather than wait: start your branch from `feat/axl-8a045c4c-store` (axl-8a045c4c, PR #41) and open your PR with base `feat/axl-8a045c4c-store`. Axle registers the GitHub stack when `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base with another; otherwise run `gh stack init --base main <branches…> && gh stack submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your branch and push only your branch with `git push --force-with-lease` (or `git rebase --onto origin/main origin/feat/axl-8a045c4c-store` before a fetch prunes `origin/feat/axl-8a045c4c-store`). Never merge their PR yourself; reservations warn, they never block. Tell its holder in that task's thread (task_post).
