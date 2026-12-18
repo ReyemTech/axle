@@ -2,8 +2,7 @@
 //! and revoked in one transaction with the sealed value wiped, a listing without secrets,
 //! and installation bindings that keep their first binding across refreshes.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -12,6 +12,9 @@ repository = "https://github.com/ReyemTech/axle"
 homepage = "https://github.com/ReyemTech/axle#readme"
 documentation = "https://github.com/ReyemTech/axle/tree/main/docs"
 readme = "README.md"
+# Integration tests are a few area binaries (`[[test]]` below), each holding many
+# `tests/*.rs` files as modules: one binary per file cost ~2.7 s of fixed build time each.
+autotests = false
 keywords = ["mcp", "ai-agents", "claude-code", "coordination", "task-queue"]
 categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 include = [
@@ -87,6 +90,51 @@ clap_mangen = "0.2"
 
 [features]
 pg-tests = []
+
+# One test binary per area; `tests/areas/<name>.rs` lists its files. See scripts/ci/test-units.sh.
+[[test]]
+name = "store"
+path = "tests/areas/store.rs"
+
+[[test]]
+name = "store_work"
+path = "tests/areas/store_work.rs"
+
+[[test]]
+name = "store_ship"
+path = "tests/areas/store_ship.rs"
+
+[[test]]
+name = "engine"
+path = "tests/areas/engine.rs"
+
+[[test]]
+name = "delivery"
+path = "tests/areas/delivery.rs"
+
+[[test]]
+name = "server"
+path = "tests/areas/server.rs"
+
+[[test]]
+name = "wake"
+path = "tests/areas/wake.rs"
+
+[[test]]
+name = "client"
+path = "tests/areas/client.rs"
+
+[[test]]
+name = "cli"
+path = "tests/areas/cli.rs"
+
+[[test]]
+name = "misc"
+path = "tests/areas/misc.rs"
+
+[[test]]
+name = "ui"
+path = "tests/ui/main.rs"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

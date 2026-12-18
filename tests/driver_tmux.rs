@@ -1,7 +1,6 @@
 //! The tmux pane driver (opt-in, unverified) against a fake `tmux`. Never the real tmux.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::time::Duration;

@@ -2,8 +2,7 @@
 //! a secondary limit backs the credential off, concurrency is bounded, and no token text
 //! reaches an error.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -1339,7 +1338,7 @@ async fn hash_unknown_by_nature_is_carried_without_a_reread() {
 }
 
 /// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.
-/// Runs with `cargo test --test engine_github -- --ignored` and `AXL_LIVE_GITHUB_TOKEN` set.
+/// Runs with `cargo test --test delivery engine_github:: -- --ignored` and `AXL_LIVE_GITHUB_TOKEN` set.
 #[tokio::test]
 #[ignore]
 async fn live_queries_validate_against_github() {

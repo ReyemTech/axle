@@ -2,8 +2,7 @@
 //! kept by `set_ci` and recomputed by a rebuild, they give the raw flakes query's counts for
 //! every window and project, on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

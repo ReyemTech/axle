@@ -6,8 +6,7 @@
 //! connections or schema of another test.
 #![cfg(feature = "pg-tests")]
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

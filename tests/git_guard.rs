@@ -3,8 +3,7 @@
 //! and with none. The test process is the guard's ancestor (test → git → sh → axl), so the
 //! session file is `<this pid>.json`.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::future::IntoFuture;
 use std::os::unix::fs::PermissionsExt;

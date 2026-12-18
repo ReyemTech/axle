@@ -2,8 +2,7 @@
 //! place, and the warning when herdr's Claude hook is missing. Fakes only, never the real
 //! herdr.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

@@ -1,8 +1,7 @@
 //! Store behaviour of generic delivery signals, on both backends: released versions, the
 //! merge-SHA and short-id lookups, the signal log and the webhook hooks.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -22,6 +21,7 @@ const T0: time::OffsetDateTime = datetime!(2026-11-28 10:00 UTC);
 const T1: time::OffsetDateTime = datetime!(2026-11-28 10:02 UTC);
 const T2: time::OffsetDateTime = datetime!(2026-11-28 10:05 UTC);
 
+#[allow(dead_code)] // Part of the fixture's shape even where no test reads it.
 pub struct Sx {
     pub store: Arc<dyn Store>,
     pub tasks: TaskService,

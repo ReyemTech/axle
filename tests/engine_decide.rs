@@ -2,8 +2,7 @@
 //! `engine_actions` row per decision and counts repeats, and the rule pass runs the rules
 //! for in-flight PRs, compares them with the old poller and writes nothing else.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

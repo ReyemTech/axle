@@ -2,8 +2,7 @@
 //! scripted GitHub stub: what it sends (a direct merge, an enqueue, a stack merge up to the
 //! top cleared PR, nothing at all), what it refuses, and what it records.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

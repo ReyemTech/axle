@@ -1,7 +1,6 @@
 //! Needs you hides (`needs_you_hides`): snoozed and dismissed cards, on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

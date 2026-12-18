@@ -1,8 +1,7 @@
 //! The herdr pane driver against a fake `herdr` (it records its arguments and answers from
 //! files beside it), and how the bridge finds its pane. Never the real herdr.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

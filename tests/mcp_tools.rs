@@ -1,8 +1,7 @@
 //! MCP tools on `/mcp` (rmcp Streamable HTTP), driven by a real rmcp client over TCP, on
 //! both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::future::IntoFuture;

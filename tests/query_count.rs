@@ -1,11 +1,10 @@
 //! Store calls per request, on a realistic board: 10 projects, 20 agent sessions, 50 active
 //! tasks (planning, claimed, blocked, delivering with PRs and stages). Every query is a round
 //! trip in production, so these budgets pin the query count of the pages and API calls that
-//! run most often. `cargo test --test query_count -- --nocapture` prints each route's calls
+//! run most often. `cargo test --test store query_count:: -- --nocapture` prints each route's calls
 //! by store method and its time.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::future::IntoFuture;

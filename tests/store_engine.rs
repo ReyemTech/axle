@@ -2,9 +2,6 @@
 //! backed-off row forward unless nudged, a claim is one guarded statement that leases a due
 //! row once, an expired lease is taken over, and finish acts only under the live lease token.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::store::BranchSide;

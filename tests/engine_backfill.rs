@@ -3,8 +3,7 @@
 //! poller's records made while the engine owned the rule (a CI event or conflict episode with
 //! no note) never count; and it is idempotent.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

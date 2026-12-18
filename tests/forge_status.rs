@@ -1,8 +1,7 @@
 //! `axl github status`'s data: per project repo, which credential reads and writes, what it
 //! lacks, its rate limit, webhook health and the last observe, against a stub and SQLite.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

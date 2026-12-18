@@ -1,7 +1,7 @@
 //! The bridge's model probes (`bridge::models`): Claude Code answers an `initialize` control
 //! request with its models, and a missing or failing `claude` reports nothing.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::time::Duration;

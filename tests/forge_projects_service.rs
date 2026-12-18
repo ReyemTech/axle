@@ -1,8 +1,7 @@
 //! Projects from the GitHub App, phase 2: listing an installation's repositories on a stub
 //! GitHub and recording them (`service::forge_projects`).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,7 +1,6 @@
 //! Per-session turn state, guarded wake reservations and the wake queue.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

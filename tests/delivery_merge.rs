@@ -2,8 +2,7 @@
 //! GitHub stub: readiness is checked again before the merge, the head is guarded with `sha`,
 //! the repository's merge method is used, and every refusal merges nothing.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

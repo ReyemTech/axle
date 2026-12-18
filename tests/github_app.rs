@@ -2,8 +2,7 @@
 //! their failures named, installations and their repositories paged, and a token cache that
 //! mints once per installation until shortly before expiry.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

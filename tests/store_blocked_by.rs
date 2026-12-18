@@ -2,8 +2,7 @@
 //! both backends: the links, the claim gate, the unblock notice and wake, and `waiting_on`
 //! following a merged target.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

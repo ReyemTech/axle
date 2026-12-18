@@ -3,8 +3,7 @@
 //! forge writes) a `GithubClient` against the scripted GitHub stub: a stacked retarget, the
 //! Released and Deployed stages, and the `@codex review` comment.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

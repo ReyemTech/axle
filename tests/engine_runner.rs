@@ -1,8 +1,7 @@
 //! The delivery engine's loop against the GitHub stub: it runs whenever a GitHub credential
 //! is configured, observes, projects into Axle's rows and runs the rules.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

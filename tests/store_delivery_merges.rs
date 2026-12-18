@@ -3,8 +3,7 @@
 //! fix, release PRs left out), the outcomes the metrics read, and the migration's backfill,
 //! on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

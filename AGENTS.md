@@ -20,18 +20,29 @@ cargo test                                                      # fallback witho
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests   # fallback, full
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker; AXL_SMOKE_IMAGE reuses an image)
-AXL_BENCH_SCALE=1 cargo test --test bench_stats -- --ignored --nocapture   # stats read timings (default scale 0.1)
-cargo test --release --test bench_ui -- --ignored --nocapture   # /ui/, board, needs: time and store calls by method
+AXL_BENCH_SCALE=1 cargo test --test misc bench_stats:: -- --ignored --nocapture   # stats read timings (default scale 0.1)
+cargo test --release --test misc bench_ui:: -- --ignored --nocapture   # /ui/, board, needs: time and store calls by method
 DATABASE_URL=sqlite://./axl.db cargo run -- serve   # local server on 127.0.0.1:7420, UI at /ui
 ```
 
-Single test binary / single test:
+Single test file / single test:
 
 ```sh
-cargo nextest run --features pg-tests -E 'binary(store_tasks)'                          # one file under tests/
-cargo nextest run --features pg-tests -E 'binary(store_tasks) & test(lease_boundary)'   # filter by name
-cargo test --test store_tasks lease_boundary::sqlite      # fallback: one backend with cargo test
+cargo nextest run --features pg-tests -E 'test(/^store_tasks::/)'                  # one file under tests/
+cargo nextest run --features pg-tests -E 'test(/^store_tasks::lease_boundary/)'    # filter by name
+cargo test --test store_work store_tasks::lease_boundary::sqlite   # fallback: one backend with cargo test
 ```
+
+Integration tests build into a few area binaries, not one per file (`autotests = false`;
+each binary costs seconds of fixed build time): `store`, `store_work`, `store_ship`,
+`engine`, `delivery`, `server`, `wake`, `client`, `cli`, `misc` (`tests/areas/<area>.rs`)
+and `ui` (`tests/ui/main.rs`). Each file `tests/<file>.rs` (or directory
+`tests/<dir>/main.rs`) is a module of one of them, so its tests are named `<file>::…`. Pick
+the area by what the file exercises; a new test file needs a `#[path = "../<file>.rs"] mod <file>;`
+line in its area's root (`misc`'s `every_test_file_is_in_an_area` fails otherwise). Files
+reach the shared helpers with `use crate::common;` (the area root declares `common` once,
+with its macros) instead of `mod common;`. `scripts/ci/test-units.sh` lists which binary
+holds which file.
 
 nextest runs each test in its own process, four at a time (`[profile.default]` in
 `.config/nextest.toml`); CI runs the same suite with `--profile ci` in four shards. Under
@@ -41,7 +52,7 @@ the migrator's advisory lock is per database.
 
 **No clippy while iterating.** Clippy over every target is slow and pegs the CPU. After each
 edit, check with `cargo check --all-targets` (add `--features pg-tests` when you touched
-pg-gated code) and run only the affected test file (`cargo nextest run -E 'binary(<file>)'`). Run
+pg-gated code) and run only the affected test file (`cargo nextest run -E 'test(/^<file>::/)'`). Run
 `just lint` once, at the end of the task, before committing or pushing.
 
 Before pushing code, run the full SQLite suite (`cargo test`, or the configured full
@@ -89,7 +100,7 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
     trait method in `mod.rs`, the shared types in `store/<area>.rs`, the body in each
     backend's `<area>.rs`, a one-line delegate in each backend's `mod.rs`, and a one-line
     timed delegate in `src/store/metered.rs` (plus `tests/common/pausing_store.rs`).
-  - `tests/ui/main.rs` is one test binary (`cargo test --test ui`) with the test app and
+  - `tests/ui/main.rs` is the `ui` test binary (`cargo test --test ui`) with the test app and
     shared helpers; each area is a module (`tests/ui/board.rs`, `tests/ui/tasks.rs`, …) that
     starts with `use super::*`. Add UI tests to the area's module, not to `main.rs`.
 - **Two stores, one behaviour.** Every store method exists in both backends with identical
@@ -138,7 +149,7 @@ rebuild step. `tests/migrations.rs` pins this behaviour.
   the later-stamped one applies the earlier-stamped one on its next start, after it. So a
   migration must not depend on another pending migration from a parallel branch; if it does,
   re-stamp it (rename the file) before it merges, never after.
-- `cargo test --test migrations` fails if the two directories hold different versions or
+- `cargo test --test store migrations::` fails if the two directories hold different versions or
   names, or if a migration after `0015` uses a short sequential number.
 - A shipped migration that is too slow is fixed by a patched copy, never by editing it:
   `migrations/patched/<backend>/<same file name>` holds the copy, and

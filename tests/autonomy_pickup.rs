@@ -5,8 +5,7 @@
 //! pick up only takes tasks already **sitting**: open at least the idle minutes, and with no
 //! wake sent for them within that window (spec, "Ruling: pick up after new-task wakes").
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

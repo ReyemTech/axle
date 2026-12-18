@@ -2,7 +2,7 @@
 //! server on a Unix socket, reached through a fake `codex` whose `app-server proxy` relays
 //! its stdio to that socket (as the real one relays to the daemon's control socket).
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

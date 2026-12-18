@@ -3,8 +3,7 @@
 //! transitions, GitHub reads, the delivery engine's tick, store query latency, background tick durations, and the
 //! database pool, table-size and WAL gauges.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

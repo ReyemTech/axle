@@ -4,8 +4,7 @@
 //! reservation keep the wake caps and the one-steer rule across both.
 #![cfg(feature = "pg-tests")]
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

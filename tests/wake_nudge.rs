@@ -2,8 +2,7 @@
 //! session idle long enough, within every wake gate, and when it cannot go it leaves no
 //! trace (no deferred wake, no wake-log row): the autonomy pass simply tries again later.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

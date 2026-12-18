@@ -7,8 +7,8 @@
 //! `axl_store_query_seconds` counts. It is ignored by default:
 //!
 //! ```sh
-//! cargo test --test idle_polls -- --ignored --nocapture
-//! AXL_TEST_PG_URL=… cargo test --features pg-tests --test idle_polls -- --ignored --nocapture
+//! cargo test --test server idle_polls:: -- --ignored --nocapture
+//! AXL_TEST_PG_URL=… cargo test --features pg-tests --test server idle_polls:: -- --ignored --nocapture
 //! ```
 //!
 //! Each line is `IDLE <backend> <method> <calls/min>`, then `IDLE <backend> total <calls/min>`.
@@ -19,8 +19,7 @@
 //! SQLite every pass runs its full set of reads and writes, exactly as before the Postgres
 //! idle checks; on Postgres an idle pass is one `*_tick_due` read.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

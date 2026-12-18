@@ -1,8 +1,7 @@
 //! `POST /v1/delivery/report` (agent token) and the signed webhook
 //! `POST /hooks/delivery/{hook_id}`, end to end through the router.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

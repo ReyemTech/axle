@@ -1,8 +1,7 @@
 //! Delivery across a project merge (adopting a git remote): stage settings, PR links and
 //! signals of a folded project resolve to its survivor.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

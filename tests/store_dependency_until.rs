@@ -4,8 +4,7 @@
 //! for a cross-project dependency; a changed `until` re-arming the gate; waits on a task;
 //! and the release detail the unblock note carries.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

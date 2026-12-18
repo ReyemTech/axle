@@ -2,8 +2,7 @@
 //! task's PRs at once (`Notifier::changed`), so gates reading task state do not wait for the
 //! reconcile sweep.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

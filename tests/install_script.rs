@@ -1,6 +1,6 @@
 //! `GET /install.sh`: the served script, and the script's own guard rails.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::Command;

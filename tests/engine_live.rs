@@ -3,8 +3,7 @@
 //! embedder's rule is recorded in shadow until it is set to `engine`. Also backoff with a
 //! named error class, one failure not stopping the others, and taking over a lost attempt.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

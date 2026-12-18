@@ -3,8 +3,7 @@
 //! review carried forward (a reviewed-head mark) instead of a new round, while a head that
 //! changes the patch still gets its round.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -8,7 +8,7 @@ use axle::cli::opencode::{
     new_session_id, prepare_session, refusal, resolve_directory, resolve_server, tui_args,
 };
 
-mod common;
+use crate::common;
 
 struct TempDir(PathBuf);
 

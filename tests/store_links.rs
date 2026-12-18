@@ -1,8 +1,7 @@
 //! Related links between tasks (docs/superpowers/specs/2026-11-28-related-links-design.md),
 //! on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

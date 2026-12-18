@@ -1,7 +1,5 @@
 //! Cross-replica delivery through the PostgreSQL event outbox.
 
-mod common;
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_event_published_on_one_app_state_reaches_another_with_its_variant() {
     use std::sync::Arc;

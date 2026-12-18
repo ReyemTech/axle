@@ -1,8 +1,7 @@
 //! Store behaviour of the GitHub source, on both backends: what is in flight, fallback
 //! candidates, PR snapshots, CI writes and notes, review cursors and source health.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

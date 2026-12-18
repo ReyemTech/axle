@@ -2,8 +2,7 @@
 //! per new head or set, notes only with the event, the clear, and liveness while the PR is
 //! open whatever the task's lease.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

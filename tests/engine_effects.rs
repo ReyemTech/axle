@@ -1,8 +1,7 @@
 //! What the engine does when it acts for a rule it owns: each effect is the poller's own (or
 //! the poller's words), is safe to run again after a lost attempt, and names its failure.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

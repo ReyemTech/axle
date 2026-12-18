@@ -2,7 +2,7 @@
 //! are steered only by wakes the owner allows, the version gate fails closed, and a session
 //! with no mapped chat is never woken.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

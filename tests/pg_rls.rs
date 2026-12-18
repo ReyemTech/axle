@@ -3,8 +3,7 @@
 //! under a role that bypasses it. Postgres only (`--features pg-tests`).
 #![cfg(feature = "pg-tests")]
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use axle::config::{Backend, PgUrls};
 use axle::store::{

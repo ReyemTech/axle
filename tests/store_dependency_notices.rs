@@ -4,8 +4,7 @@
 //! stage moves; FYI notes to `relates` and `follow-up` tasks in both directions, never for a
 //! done or cancelled task and never waking anyone; and the wake outcome recorded after commit.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

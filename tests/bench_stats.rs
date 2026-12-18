@@ -6,14 +6,13 @@
 //! and on Postgres in any build:
 //!
 //! ```sh
-//! AXL_BENCH_SCALE=1 cargo test --release --test bench_stats -- --ignored --nocapture
-//! AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test bench_stats -- --ignored --nocapture
+//! AXL_BENCH_SCALE=1 cargo test --release --test misc bench_stats:: -- --ignored --nocapture
+//! AXL_TEST_PG_URL=… cargo test --release --features pg-tests --test misc bench_stats:: -- --ignored --nocapture
 //! ```
 //!
 //! Each line is `BENCH <backend> <read> best <ms> first <ms> worst <ms>` over a few runs.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,8 +1,7 @@
 //! Picker searches (`Store::agent_options`, `Store::task_options`) on both backends: the
 //! text match, the project filter, the ranking (prefix, then recent activity) and the limit.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

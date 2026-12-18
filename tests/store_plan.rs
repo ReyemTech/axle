@@ -1,8 +1,7 @@
 //! The plan gate and append-only participating projects
 //! (docs/superpowers/specs/2026-11-27-plan-gate-and-projects-design.md), on both backends.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,8 +1,7 @@
 //! `axl bridge`: project resolution, and the real binary driven over stdio by an rmcp
 //! client, both without a server (fail-open) and against an in-process server.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::future::IntoFuture;
 use std::os::unix::fs::PermissionsExt;

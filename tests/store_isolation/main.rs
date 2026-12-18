@@ -4,9 +4,7 @@
 //! `axl_test_app`, a role row-level security applies to (`pg_scope_matrix!`).
 #![cfg(feature = "pg-tests")]
 
-#[macro_use]
-#[path = "../common/mod.rs"]
-mod common;
+use crate::common;
 
 mod agents;
 mod archive;
@@ -64,6 +62,7 @@ pub const HARNESS: &str = "claude-code";
 /// What scope A holds before each test: a token, a pending enrollment, a project with two
 /// agents (`me` and `peer`, one session each), a task `me` claimed, and a message from
 /// `peer` to `me`.
+#[allow(dead_code)] // Part of the fixture's shape even where no test reads it.
 pub struct World {
     pub a: Arc<dyn Store>,
     pub b: Arc<dyn Store>,

@@ -4,8 +4,7 @@
 //! id is refused. The same registrations through `embed::ServerBuilder` reach the Engine
 //! page, and `build()` runs the registry's checks.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

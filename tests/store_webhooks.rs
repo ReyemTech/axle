@@ -1,9 +1,6 @@
 //! Forge webhook bookkeeping in the store: a delivery id is taken once per scope, and each
 //! delivery is counted in its (forge, host, source, UTC day) bucket.
 
-#[macro_use]
-mod common;
-
 use std::sync::Arc;
 
 use axle::store::{Store, WebhookOutcome, WebhookRecord, webhook_day};

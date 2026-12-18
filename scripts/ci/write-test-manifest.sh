@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Emit binaries whose complete queue test coverage passed in this PR run.
+# Emit the unit test binaries and integration test units (scripts/ci/test-units.sh) whose
+# complete queue test coverage passed in this PR run. UNITS is affected-tests.sh's `units`.
 set -euo pipefail
-[[ $# == 4 ]] || { echo "usage: $0 TREE TESTS PG FILTER" >&2; exit 2; }
+[[ $# == 4 ]] || { echo "usage: $0 TREE UNITS PG FILTER" >&2; exit 2; }
 tree=$1
 tests=$2
 pg=$3
@@ -12,20 +13,14 @@ root=${AFFECTED_TESTS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 # binary as complete queue coverage.
 binaries=(axl)
 [[ $pg == true ]] && binaries+=(lib)
+all_units=()
+while read -r unit _; do all_units+=("$unit"); done < <(AFFECTED_TESTS_ROOT=$root "$(dirname "${BASH_SOURCE[0]}")/test-units.sh")
 if [[ $filter == all\(\) ]]; then
-  for f in "$root"/tests/*.rs "$root"/tests/*/main.rs; do
-    [[ -e $f ]] || continue
-    case $f in */main.rs) f=${f%/main.rs} ;; *) f=${f%.rs} ;; esac
-    binaries+=("${f##*/}")
-  done
+  binaries+=("${all_units[@]}")
 else
   selected=()
   if [[ $tests == all ]]; then
-    for f in "$root"/tests/*.rs "$root"/tests/*/main.rs; do
-      [[ -e $f ]] || continue
-      case $f in */main.rs) f=${f%/main.rs} ;; *) f=${f%.rs} ;; esac
-      selected+=("${f##*/}")
-    done
+    selected=("${all_units[@]}")
   else
     read -r -a selected <<<"$tests"
   fi

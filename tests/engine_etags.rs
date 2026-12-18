@@ -1,7 +1,7 @@
 //! The engine's REST transport asks with `If-None-Match` and takes a 304 as a free answer:
 //! the kept body, no share spent, counted per credential.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

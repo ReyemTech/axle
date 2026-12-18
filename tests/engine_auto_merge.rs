@@ -2,8 +2,7 @@
 //! (#9 onto `main`, #10 onto #9's branch). The bottom records the prefix it would merge,
 //! the child is covered by it or waits on it, and nothing is sent.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

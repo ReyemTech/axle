@@ -2,8 +2,7 @@
 //! forge read, the rules act on it, a later full read keeps or judges it, and the drift
 //! counters count it.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -1,8 +1,7 @@
 //! `POST /v1/forge/{forge}/webhook` and `GET /v1/forge/{forge}/install/callback`, end to end
 //! through the router, with the GitHub stub standing in for the App API.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

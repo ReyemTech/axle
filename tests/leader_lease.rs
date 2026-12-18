@@ -1,6 +1,6 @@
 //! Leadership is exposed on the metrics endpoint, including when no worker runs.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

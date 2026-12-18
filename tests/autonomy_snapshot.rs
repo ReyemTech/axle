@@ -2,8 +2,7 @@
 //! never runs the pass serves the stored row, falls back to its own computation once the row
 //! is stale, and the worker recomputes shortly after an autonomy-relevant event.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};

@@ -2,8 +2,7 @@
 //! `create_stack`, `add_to_stack` and `unstack` (which credential each uses, the request
 //! bodies, the error classes), and the engine adapter's one list read per repository.
 
-#[allow(unused_macros)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

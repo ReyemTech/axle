@@ -1,8 +1,7 @@
 //! `axl hook`: the real binary driven with crafted stdin and a temp `HOME`. The test
 //! process is the hook's parent, so the session file is `<this pid>.json`.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::future::IntoFuture;
 use std::io::Write;

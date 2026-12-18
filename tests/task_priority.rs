@@ -1,8 +1,7 @@
 //! Task priority in `TaskService`: set on create, request and update; no inheritance; only
 //! the human sets or clears `urgent`.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

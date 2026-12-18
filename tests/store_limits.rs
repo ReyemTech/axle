@@ -1,7 +1,6 @@
 //! `account_limits`: the latest harness rate-limit reading per account and window.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

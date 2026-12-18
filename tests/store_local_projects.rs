@@ -1,8 +1,7 @@
 //! Local projects for folders without a git remote, and adopting the remote later
 //! (docs/superpowers/specs/2026-11-28-local-projects-design.md).
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

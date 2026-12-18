@@ -2,8 +2,7 @@
 //! snapshot's compare-and-swap, so only the winning write records one, and a write that
 //! failed or lost leaves the retry to record it.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

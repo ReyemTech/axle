@@ -1,8 +1,7 @@
 //! The `metrics` store area: `metrics_counts`, the grouped counts `/metrics` reports as
 //! scrape-time gauges, and `db_stats`, the pool, table-size and WAL readings.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

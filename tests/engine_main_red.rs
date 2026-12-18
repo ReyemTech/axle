@@ -3,8 +3,7 @@
 //! failure main does not have, and nudges a held PR once when main is green again. One
 //! repository's red main never holds another's PR.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

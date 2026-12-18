@@ -1,8 +1,7 @@
 //! Web UI sessions (`ui_sessions`) and the shared request limits (`rate_buckets`) in the
 //! database, so a sign-in and a limit hold on every replica of one database.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

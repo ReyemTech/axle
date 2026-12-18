@@ -3,8 +3,7 @@
 //! requirement hard gate in the guarded claim, and advisory fit ranking with aging and
 //! show-all.
 
-#[macro_use]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
