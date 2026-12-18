@@ -32,7 +32,8 @@ pub struct SafeInput {
     pub turn: TurnState,
     /// How long the session has been idle (`None`: unknown, or not idle).
     pub idle_for: Option<Duration>,
-    /// The call is the Stop hook of a turn that is ending: that replaces the idle check.
+    /// The turn is known to have ended (the Stop hook of the turn, or a saved handoff's
+    /// session idle after its save): that replaces the idle check.
     pub at_stop: bool,
     /// Delegations of the session that are open (`active` or `quiet`).
     pub open_delegations: u32,
@@ -160,6 +161,17 @@ pub fn outdated(
 ) -> bool {
     let new_turn = turn == TurnState::Busy && turn_at.is_some_and(|at| at > saved_at);
     new_turn || wakes_since > 0
+}
+
+/// Whether a resetting handoff is no longer wanted when the driver is about to type: its
+/// session's turn state changed after the reset began (`reset_at`), or it was woken since
+/// the save.
+pub fn turned_since_reset(
+    reset_at: OffsetDateTime,
+    turn_at: Option<OffsetDateTime>,
+    wakes_since: u32,
+) -> bool {
+    turn_at.is_some_and(|at| at > reset_at) || wakes_since > 0
 }
 
 #[cfg(test)]
@@ -346,6 +358,23 @@ mod tests {
         assert!(!task_done_due(true, true, &herdr, true), "holds another");
         assert!(!task_done_due(false, true, &herdr, false));
         assert!(!task_done_due(true, false, &herdr, false));
+    }
+
+    #[test]
+    fn turned_since_reset_rules() {
+        let later = NOW + Duration::seconds(1);
+        assert!(turned_since_reset(NOW, Some(later), 0), "a new turn");
+        assert!(
+            !turned_since_reset(NOW, Some(NOW), 0),
+            "the idle that reset it"
+        );
+        assert!(!turned_since_reset(
+            NOW,
+            Some(NOW - Duration::seconds(5)),
+            0
+        ));
+        assert!(!turned_since_reset(NOW, None, 0));
+        assert!(turned_since_reset(NOW, Some(NOW), 1), "woken since");
     }
 
     #[test]

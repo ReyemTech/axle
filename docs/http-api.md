@@ -979,7 +979,8 @@ unknown session is 404, another token's 403.
 
 Just before it types, the bridge sends `"outcome": "ready"` (no state change): `204` while
 the server still wants the reset, `409` once it does not (the owner cancelled the handoff
-meanwhile), and then nothing is typed. Every driver command has a deadline (10 seconds, the
+meanwhile, or the session started a turn or was woken since the reset began: the handoff is
+then cancelled as outdated and asked again), and then nothing is typed. Every driver command has a deadline (10 seconds, the
 idle wait 30 seconds more); one that does not finish is killed and counts as a refusal or
 failure.
 

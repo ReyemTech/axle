@@ -604,10 +604,12 @@ impl HandoffService {
         Ok(())
     }
 
-    /// The bridge of `session` reports how the reset of `handoff` went. `Sent` keeps it
-    /// `resetting` (the SessionStart of the clear consumes it, or `RESET_CONFIRM` falls
-    /// back); `Refused` and `Failed` fall back to the human at once, with the bridge's
-    /// detail. `false` when the handoff is not that session's, or not resetting.
+    /// The bridge of `session` reports how the reset of `handoff` went. `Ready` (its check
+    /// just before it types) cancels a handoff whose session started a turn or was woken
+    /// since the reset began, and asks again; `Sent` keeps it `resetting` (the SessionStart
+    /// of the clear consumes it, or `RESET_CONFIRM` falls back); `Refused` and `Failed` do
+    /// the same check, then fall back to the human at once, with the bridge's detail. `false` when the handoff is not
+    /// that session's, or not resetting (or no longer wanted).
     pub async fn reset_result(
         &self,
         session: SessionId,
@@ -621,8 +623,14 @@ impl HandoffService {
         if h.session_id != session || h.state != HandoffState::Resetting {
             return Ok(false);
         }
-        if matches!(report, ResetReport::Sent | ResetReport::Ready) {
+        if matches!(report, ResetReport::Sent) {
             return Ok(true);
+        }
+        // Not only `Ready`: a driver refuses a pane busy with a turn since the reset, and
+        // that handoff is outdated (asked again), not the human's to clear.
+        let wanted = self.still_wanted(h.clone()).await?;
+        if !wanted || matches!(report, ResetReport::Ready) {
+            return Ok(wanted);
         }
         let why = detail
             .map(|d| d.chars().take(300).collect::<String>())
@@ -944,19 +952,50 @@ impl HandoffService {
         if !rules::outdated(saved_at, s.turn_state, s.turn_state_at, wakes) {
             return Ok(Some(h));
         }
+        self.cancel_outdated(&h, &stale, &s, reask).await?;
+        Ok(None)
+    }
+
+    /// Whether the resetting `h` may still be typed: not when its session started a turn or
+    /// was woken since the reset began (`rules::turned_since_reset`); it is then cancelled
+    /// as outdated and asked again.
+    async fn still_wanted(&self, h: Handoff) -> StoreResult<bool> {
+        let (Some(reset_at), Some(saved_at)) = (h.reset_at, h.saved_at) else {
+            return Ok(true);
+        };
+        let Some(s) = self.store.get_session(h.session_id).await? else {
+            return Ok(true);
+        };
+        let wakes = self.wakes_since(h.session_id, saved_at).await?;
+        if !rules::turned_since_reset(reset_at, s.turn_state_at, wakes) {
+            return Ok(true);
+        }
+        self.cancel_outdated(&h, &[HandoffState::Resetting], &s, true)
+            .await?;
+        Ok(false)
+    }
+
+    /// Cancels `h` (still in one of `from`) as outdated, and with `reask` asks again.
+    async fn cancel_outdated(
+        &self,
+        h: &Handoff,
+        from: &[HandoffState],
+        s: &Session,
+        reask: bool,
+    ) -> StoreResult<()> {
         let change = HandoffChange {
             detail: Some(text::OUTDATED),
             ..HandoffChange::to(HandoffState::Cancelled, self.clock.now())
         };
         // Guarded: of this and a consume racing, one wins.
-        let Some(cancelled) = self.transition(h.id, &stale, &change).await? else {
-            return Ok(None);
+        let Some(cancelled) = self.transition(h.id, from, &change).await? else {
+            return Ok(());
         };
         self.emit(&cancelled).await;
         if reask {
-            self.reask(&cancelled, &s).await?;
+            self.reask(&cancelled, s).await?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Wakes sent to `session` since `since`, other than a handoff's compose and continue.
@@ -1057,10 +1096,20 @@ impl HandoffService {
             HandoffState::Requested => {
                 self.try_compose_wake(h, &s, now).await?;
             }
+            // `save` stamps the turn busy, so an idle session has ended the saving turn: no
+            // settle (the driver checks idle itself, and `Ready` catches a turn since).
             HandoffState::Saved
-                if rules::safe_point(&self.safe_input(&s, false, now).await?).is_ok() =>
+                if rules::safe_point(
+                    &self
+                        .safe_input(&s, s.turn_state == TurnState::Idle, now)
+                        .await?,
+                )
+                .is_ok() =>
             {
-                self.start_reset(&h, now).await?;
+                // Not before the idle just read: a ticker's `now` can predate it, and
+                // `still_wanted` would take that idle for a turn since the reset.
+                let at = s.turn_state_at.map_or(now, |at| at.max(now));
+                self.start_reset(&h, at).await?;
             }
             _ => {}
         }

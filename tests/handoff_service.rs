@@ -99,6 +99,25 @@ impl Env {
         self.beat(s).await;
     }
 
+    /// An idle report, as `/v1/turn` makes it at the end of a turn, with no settle.
+    async fn turn_ends(&self, s: &Resolved) {
+        self.state
+            .wake
+            .on_turn_report(
+                s.session.id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                None,
+            )
+            .await
+            .unwrap();
+        self.state
+            .handoff
+            .on_turn(s.session.id, Some(TurnState::Idle))
+            .await
+            .unwrap();
+    }
+
     /// A busy report, as `/v1/turn` makes it: the wake service, then the handoff service.
     async fn busy(&self, s: &Resolved) {
         self.state
@@ -789,7 +808,8 @@ store_matrix!(
     reset_waits_for_safe_point,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
-        // Busy, settling, a subagent open: the saved handoff stays saved.
+        // Busy, a subagent open: the saved handoff stays saved. Idle without the settle:
+        // the saving turn has ended, so it resets.
         let busy = env.session().await;
         let h_busy = env.saved(&busy).await;
         env.busy(&busy).await;
@@ -813,9 +833,13 @@ store_matrix!(
             env.beat(s).await;
         }
         env.state.handoff.tick().await.unwrap();
-        for h in [&h_busy, &h_settling, &h_sub] {
+        for h in [&h_busy, &h_sub] {
             assert_eq!(env.get(h).await.state, HandoffState::Saved);
         }
+        assert_eq!(
+            env.get(&h_settling).await.state,
+            HandoffState::AwaitingClear
+        );
         // A Claude Code subagent does not hold the reset: it survives the /clear.
         let cc = env.session().await;
         let h_cc = env.saved(&cc).await;
@@ -826,6 +850,89 @@ store_matrix!(
         assert_eq!(env.get(&h_cc).await.state, HandoffState::AwaitingClear);
     }
 );
+
+store_matrix!(
+    saved_resets_at_the_idle_report,
+    |store: Arc<dyn Store>| async move {
+        // The idle report that ends the saving turn resets at once: no settle, no tick.
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        env.resets();
+        env.turn_ends(&a).await;
+        let got = env.get(&h).await;
+        assert_eq!(got.state, HandoffState::Resetting);
+        assert_eq!(got.reset_at, Some(env.now()));
+        let resets = env.resets();
+        assert_eq!(resets.len(), 1, "{resets:?}");
+        assert_eq!(resets[0].1, h.id);
+        // With no driver: the human is asked at once.
+        let b = env.session().await;
+        let h = env.saved(&b).await;
+        env.turn_ends(&b).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+    }
+);
+
+store_matrix!(
+    saved_resets_at_once_with_open_claude_subagents,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        let h = env.saved(&a).await;
+        env.dispatch(&a).await;
+        env.turn_ends(&a).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+        // Codex subagents end with the session: it waits for them.
+        let c = env.session_as("mac", "codex").await;
+        let h = env.saved(&c).await;
+        env.dispatch(&c).await;
+        env.turn_ends(&c).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+    }
+);
+
+store_matrix!(saved_waits_while_a_wake_is_reserved, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = env.saved(&a).await;
+    env.state
+        .wake
+        .on_turn_report(
+            a.session.id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            None,
+        )
+        .await
+        .unwrap();
+    env.beat(&a).await;
+    let now = env.now();
+    assert!(
+        env.store()
+            .reserve_session(&axle::store::Reservation {
+                session: a.session.id,
+                task: None,
+                now,
+                until: now + Duration::seconds(30),
+                live_since: now - Duration::seconds(90),
+                idle_before: now,
+                new_job: false,
+                allow_unsanctioned: false,
+            })
+            .await
+            .unwrap()
+    );
+    env.state
+        .handoff
+        .on_turn(a.session.id, Some(TurnState::Idle))
+        .await
+        .unwrap();
+    assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+});
 
 store_matrix!(
     idle_saved_goes_awaiting_clear,
@@ -1772,6 +1879,34 @@ store_matrix!(
     }
 );
 
+store_matrix!(refused_after_a_new_turn_asks_again, |store: Arc<
+    dyn Store,
+>| async move {
+    // A queued prompt started before the driver checked the pane: it refuses the busy
+    // pane, and the handoff, outdated, is asked again rather than handed to the human.
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.pane(&a, PaneDriver::Herdr, true).await;
+    let h = env.saved(&a).await;
+    env.turn_ends(&a).await;
+    env.advance(Duration::seconds(1));
+    env.busy(&a).await;
+    env.advance(Duration::seconds(1));
+    env.turn_ends(&a).await;
+    assert!(
+        !env.state
+            .handoff
+            .reset_result(a.session.id, h.id, ResetReport::Refused, Some("busy"))
+            .await
+            .unwrap()
+    );
+    let got = env.get(&h).await;
+    assert_eq!(got.state, HandoffState::Cancelled);
+    assert_eq!(got.detail.as_deref(), Some(text::OUTDATED));
+    let again = live(&env, &a).await.expect("asked again");
+    assert_eq!(again.state, HandoffState::Requested);
+});
+
 store_matrix!(reset_report_other_session_refused, |store: Arc<
     dyn Store,
 >| async move {
@@ -1850,6 +1985,83 @@ store_matrix!(
                 .await
                 .unwrap()
         );
+    }
+);
+
+store_matrix!(
+    ready_refuses_after_a_new_turn,
+    |store: Arc<dyn Store>| async move {
+        // A turn that started after the reset began (a queued prompt) makes the handoff
+        // outdated: the driver is refused before it types, and the handoff asked again.
+        let env = Env::new(store);
+        for idle_again in [false, true] {
+            let a = env.session().await;
+            env.pane(&a, PaneDriver::Herdr, true).await;
+            let h = env.saved(&a).await;
+            env.turn_ends(&a).await;
+            assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+            env.advance(Duration::seconds(1));
+            env.busy(&a).await;
+            assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+            if idle_again {
+                env.advance(Duration::seconds(1));
+                env.turn_ends(&a).await;
+            }
+            assert!(
+                !env.state
+                    .handoff
+                    .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                    .await
+                    .unwrap()
+            );
+            let got = env.get(&h).await;
+            assert_eq!(got.state, HandoffState::Cancelled);
+            assert_eq!(got.detail.as_deref(), Some(text::OUTDATED));
+            let again = live(&env, &a).await.expect("asked again");
+            assert_ne!(again.id, h.id);
+            assert_eq!(again.state, HandoffState::Requested);
+        }
+    }
+);
+
+store_matrix!(
+    ready_accepts_an_idle_report_landing_during_a_tick,
+    |store: Arc<dyn Store>| async move {
+        // The ticker took its `now`, then the saving turn's idle report landed (stamped
+        // later) before the tick reached the handoff: that idle is not a turn since the reset.
+        let paused = crate::common::pausing_store::PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        let h = env.saved(&a).await;
+        let hold = paused.pause_at("due_handoffs");
+        let report = async {
+            let mut hold = hold;
+            hold.reached().await;
+            env.advance(Duration::seconds(1));
+            env.state
+                .wake
+                .on_turn_report(
+                    a.session.id,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::ClaudeSocket),
+                    None,
+                )
+                .await
+                .unwrap();
+            hold.resume();
+        };
+        let (ticked, ()) = tokio::join!(env.state.handoff.tick(), report);
+        ticked.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        assert!(
+            env.state
+                .handoff
+                .reset_result(a.session.id, h.id, ResetReport::Ready, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
     }
 );
 
