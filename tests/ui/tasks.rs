@@ -1703,3 +1703,89 @@ async fn task_page_says_why_a_task_was_not_routed() {
         .await;
     assert!(select_texts(&page, "[data-not-routed]").is_empty());
 }
+
+#[tokio::test]
+async fn dependency_rows_link_the_blockers_release() {
+    use axle::domain::{DeliveryStage, LinkKind};
+    use axle::store::StageMove;
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let lib = app.task(&infra, "Publish the library", None).await;
+    let cli = app.task(&infra, "Publish the cli", None).await;
+    let user = app.task(&infra, "Use them", None).await;
+    app.state
+        .tasks
+        .relate(
+            Caller::Human,
+            user.id,
+            &[(lib.id, LinkKind::BlockedBy), (cli.id, LinkKind::BlockedBy)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", user.id);
+
+    // Before a release the rows carry no release chip.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(select_texts(&page, ".dep [data-chip=release]").is_empty());
+
+    let release = |task, detail| StageMove {
+        task,
+        to: DeliveryStage::Released,
+        implied: vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        signal_id: None,
+        detail: Some(detail),
+        actor: Actor::Human,
+        token: None,
+        now: axle::clock::Clock::now(&*app.clock),
+        unblock: None,
+    };
+    // The whole stored URL is linked, past the 300 characters an unblock note keeps.
+    let url = format!(
+        "https://github.com/acme/lib/releases/tag/v2.0.0?{}",
+        "x".repeat(400)
+    );
+    app.state
+        .store
+        .advance_stage(&release(
+            lib.id,
+            serde_json::json!({ "version": "v2.0.0", "url": &url }),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    // A release page that is not `https` is shown as text, not linked.
+    let long = "http://example.com/cli/releases/v9";
+    app.state
+        .store
+        .advance_stage(&release(
+            cli.id,
+            serde_json::json!({ "version": "v9", "url": long }),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let page = app.get(&path, Some(&cookie)).await;
+    let mut chips = select_texts(&page, "[data-deps=blocked-by] .dep [data-chip=release]");
+    chips.sort();
+    assert_eq!(chips, ["released v2.0.0", "released v9"]);
+    assert_eq!(
+        page.attrs("[data-deps=blocked-by] .dep a[data-chip=release]", "href"),
+        std::slice::from_ref(&url)
+    );
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocked-by] .dep a[data-chip=release]"),
+        ["released v2.0.0"]
+    );
+
+    // The blocker's own page shows its release on its Blocks row too.
+    let page = app
+        .get(&format!("/ui/tasks/{}", lib.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        page.attrs("[data-deps=blocks] .dep a[data-chip=release]", "href"),
+        [url]
+    );
+}

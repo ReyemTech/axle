@@ -15,7 +15,7 @@ use crate::domain::{
     Actor, Address, AgentId, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind,
     Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId,
     ReleaseSource, RequestState, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink,
-    TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
+    TaskStageRow, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -461,6 +461,8 @@ pub struct Dependency {
     pub until: DependUntil,
     /// The blocker's own furthest delivery stage (`None`: none yet).
     pub blocker_stage: Option<DeliveryStage>,
+    /// The blocker's Released stage row (its `detail` holds the version and release page).
+    pub blocker_release: Option<TaskStageRow>,
 }
 
 impl Dependency {
@@ -3257,7 +3259,7 @@ impl TaskService {
     pub async fn dependencies(&self, id: TaskId) -> Result<Dependencies, TaskError> {
         let mut out = Dependencies::default();
         let mine = self.store.unsatisfied_blockers(id).await?;
-        let mut own: Option<Option<DeliveryStage>> = None;
+        let mut own: Option<(Option<DeliveryStage>, Option<TaskStageRow>)> = None;
         for r in self.related(id).await? {
             if r.link.kind != LinkKind::BlockedBy {
                 continue;
@@ -3265,12 +3267,13 @@ impl TaskService {
             let until = r.link.until.unwrap_or(DependUntil::Merged);
             if r.outgoing {
                 let satisfied = !mine.iter().any(|b| b.id == r.other.id);
-                let blocker_stage = self.own_stage(r.other.id).await?;
+                let (blocker_stage, release) = self.own_stage(r.other.id).await?;
                 out.blocked_by.push(Dependency {
                     other: r.other,
                     satisfied,
                     until,
                     blocker_stage,
+                    blocker_release: release,
                 });
             } else {
                 let theirs = self.store.unsatisfied_blockers(r.other.id).await?;
@@ -3278,26 +3281,32 @@ impl TaskService {
                 if own.is_none() {
                     own = Some(self.own_stage(id).await?);
                 }
+                let (blocker_stage, release) = own.clone().unwrap_or_default();
                 out.blocks.push(Dependency {
                     other: r.other,
                     satisfied,
                     until,
-                    blocker_stage: own.flatten(),
+                    blocker_stage,
+                    blocker_release: release,
                 });
             }
         }
         Ok(out)
     }
 
-    /// Task `id`'s own furthest delivery stage (its `task_stages`).
-    async fn own_stage(&self, id: TaskId) -> Result<Option<DeliveryStage>, TaskError> {
-        Ok(self
-            .store
-            .task_stages(id)
-            .await?
-            .iter()
-            .map(|s| s.stage)
-            .max())
+    /// Task `id`'s own furthest delivery stage (its `task_stages`), and its
+    /// Released stage row.
+    async fn own_stage(
+        &self,
+        id: TaskId,
+    ) -> Result<(Option<DeliveryStage>, Option<TaskStageRow>), TaskError> {
+        let rows = self.store.task_stages(id).await?;
+        let furthest = rows.iter().map(|s| s.stage).max();
+        Ok((
+            furthest,
+            rows.into_iter()
+                .find(|s| s.stage == DeliveryStage::Released),
+        ))
     }
 
     /// Cancels a not-yet-closed task. Allowed for the human and for the creating agent.

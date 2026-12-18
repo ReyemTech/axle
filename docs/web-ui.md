@@ -1082,9 +1082,10 @@ conversation.
   [blocked-by dependencies](concepts.md#blocked-by-dependencies)). Each row shows the link's
   state in words, the other task's short id, project, title and status, the stage the link
   waits for and where the blocker is now (*Waits for axl-0d189b87 to be released (merged
-  now)*), and **Unlink**. In Blocked by the state is the blocker's: *waiting* until it is
-  satisfied, then the stage that satisfied it (*merged*, *released*, *deployed*), *done* or
-  *cancelled*. In Blocks it is this task's own state, the one the other task waits for.
+  now)*), the blocker's release once it is released (*released v2.0.0*, linked to its
+  release page when that is an `https` address), and **Unlink**. In Blocked by the state is
+  the blocker's: *waiting* until it is satisfied, then the stage that satisfied it
+  (*merged*, *released*, *deployed*), *done* or *cancelled*. In Blocks it is this task's own state, the one the other task waits for.
 - **Related**: the other [linked tasks](concepts.md#related-tasks), each with the link in
   words (*follow-up of*, *duplicated by*, …), the other task's project, title and status,
   and **Unlink**, which removes it from both tasks.
