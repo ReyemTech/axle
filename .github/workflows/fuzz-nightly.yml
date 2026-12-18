@@ -28,4 +28,4 @@ jobs:
         with:
           shared-key: untrusted-inputs
       - name: Run extended untrusted-input properties
-        run: cargo test --test server untrusted_inputs::
+        run: "cargo test --test server untrusted_inputs::"

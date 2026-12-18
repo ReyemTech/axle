@@ -83,10 +83,10 @@ check "store postgres area" pg=true \
   "units=pg_rls query_count sqlite_scope_lint store_scope store_tasks" -- src/store/postgres/tasks.rs
 # An area without store tests of its own runs every store test.
 check "store area without its own tests" pg=false 'shards=[1,2]' \
-  "filter=($UNIT | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_scope::/)) | (binary(=store) & test(/^pg_rls::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
+  "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_scope::/)) | (binary(=store) & test(/^pg_rls::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   src/store/sqlite/wake_queue.rs
 check "migrations" code=true pg=false 'shards=[1,2]' \
-  "filter=($UNIT | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^migrations::/)) | (binary(=store) & test(/^pg_[^:]*::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
+  "filter=($UNIT | (binary(=store) & test(/^store_[^:]*::/)) | (binary(=store_ship) & test(/^store_[^:]*::/)) | (binary(=store_work) & test(/^store_[^:]*::/)) | (binary(=store) & test(/^migrations::/)) | (binary(=store) & test(/^pg_[^:]*::/)) | (binary(=store) & test(/^sqlite_scope_lint::/)) | (binary(=store) & test(/^query_count::/))) - ($NOPG)" -- \
   migrations/sqlite/202612020000_x.sql
 check "postgres migration" pg=true -- migrations/postgres/202612020000_x.sql
 check "wake service" "filter=($UNIT | (binary(=wake) & test(/^wake_[^:]*::/)) | (binary(=wake) & test(/^autonomy_[^:]*::/)) | (binary(=client) & test(/^hook[^:]*::/))) - ($NOPG)" -- \

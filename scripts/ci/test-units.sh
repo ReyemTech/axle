@@ -10,6 +10,8 @@
 # `ui`'s own modules, which are the `ui` binary's root. The CI scripts select, attest and
 # report units; cargo and nextest see the binaries.
 set -euo pipefail
+# Byte order for the area glob, so macOS and Linux list `store` before `store_ship`.
+export LC_ALL=C
 root=${AFFECTED_TESTS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 
 [[ -e $root/tests/ui/main.rs ]] && echo "ui ui"
