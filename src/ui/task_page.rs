@@ -186,6 +186,8 @@ pub struct DependencyLink {
     /// "Waits for axl-x to be released (merged now)": the blocker, the stage the link waits
     /// for and where the blocker is now. Axle's own words (ids and stages only).
     pub label: String,
+    /// The blocker's released version, linked to its release page when that is `https`.
+    pub release: Option<super::signals::LinkChip>,
 }
 
 /// The Dependencies panel's Blocked by or Blocks list (shown only when it has links).
@@ -1378,18 +1380,25 @@ pub(super) async fn render_task_page_with(
         crate::service::tasks::TaskError::Store(e) => UiError::from(e),
         e => UiError::Invalid(e.to_string()),
     })?;
-    let dependency = |other: Task,
+    let dependency = |d: crate::service::tasks::Dependency,
                       state: &'static str,
-                      until: &'static str,
                       label: String,
                       labels: &Labels<'_>| DependencyLink {
-        id: other.id.to_string(),
-        short_id: crate::domain::short_id(other.id),
-        status: other.status.as_str(),
-        project: labels.project(other.project_id),
-        title: other.title,
+        release: d
+            .blocker_release
+            .as_ref()
+            .and_then(super::signals::stage_detail)
+            .map(|c| super::signals::LinkChip {
+                text: format!("released {}", c.text),
+                ..c
+            }),
+        until: d.until.as_str(),
+        id: d.other.id.to_string(),
+        short_id: crate::domain::short_id(d.other.id),
+        status: d.other.status.as_str(),
+        project: labels.project(d.other.project_id),
+        title: d.other.title,
         state,
-        until,
         label,
     };
     let blocked_by: Vec<DependencyLink> = deps
@@ -1398,7 +1407,7 @@ pub(super) async fn render_task_page_with(
         .map(|d| {
             let st = dependency_state(&d.other, d.satisfied, d.blocker_stage);
             let label = dependency_label(&d.other, &d);
-            dependency(d.other, st, d.until.as_str(), label, &labels)
+            dependency(d, st, label, &labels)
         })
         .collect();
     let blocks: Vec<DependencyLink> = deps
@@ -1407,7 +1416,7 @@ pub(super) async fn render_task_page_with(
         .map(|d| {
             let st = dependency_state(&task, d.satisfied, d.blocker_stage);
             let label = dependency_label(&task, &d);
-            dependency(d.other, st, d.until.as_str(), label, &labels)
+            dependency(d, st, label, &labels)
         })
         .collect();
     let dependencies: Vec<DependencyGroup> = [

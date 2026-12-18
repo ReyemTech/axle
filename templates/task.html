@@ -505,6 +505,7 @@
         <a class="child-title" href="/ui/tasks/{{ d.id }}"><span class="short-id" title="Task id">{{ d.short_id }}</span> {% call ui::pill(d.project) %}{% endcall %} {{ d.title }}</a>
         <span class="child-owner"><span class="child-state">{{ d.status }}</span></span>
         <span class="dep-until muted" data-until="{{ d.until }}">{{ d.label }}</span>
+        {% if let Some(r) = d.release %}{% if let Some(h) = r.href %}{% call ui::chip_link("release", r.text, h, "The blocker's release: open its release page") %}{% endcall %}{% else %}{% call ui::chip("release", r.text, "The blocker's release") %}{% endcall %}{% endif %}{% endif %}
         {% if let Some(token) = shell.csrf %}
         <span class="related-remove">{% call confirm::dialog("dep-remove-" ~ d.id, "Unlink…", "Remove this dependency?", "Both tasks stop showing it, and neither waits on the other any more.", "/ui/tasks/" ~ task.id ~ "/related/" ~ d.id ~ "/remove", "Remove dependency", token, false, "link") %}{% endcall %}</span>
         {% endif %}
