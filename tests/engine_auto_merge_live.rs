@@ -2717,13 +2717,33 @@ async fn late_entry_under_a_held_request(store: Arc<dyn Store>, queued_by_reques
         .unwrap(),
     );
     f.store_snap(&queued).await;
-    f.pass().await;
     let key = axle::store::PrKey {
         forge: "github".into(),
         host: "github.com".into(),
         repo_path: "acme/web".into(),
         number: 9,
     };
+    // Paused on the PR meanwhile: a late entry, even one the request's result vouches for,
+    // may be someone's re-enqueue, so the audit does not take it out.
+    f.state
+        .store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key,
+            head_sha: axle::delivery::engine::decide::auto_merge::PAUSE_MARK_HEAD,
+            rule: axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE,
+            detail: &json!({ "paused": true }),
+            now: f.state.clock.now(),
+        })
+        .await
+        .unwrap();
+    f.pass().await;
+    assert!(
+        !f.stub
+            .requests()
+            .iter()
+            .any(|r| r.body.contains("dequeuePullRequest")),
+        "the late entry stays queued"
+    );
     let request = f
         .state
         .store

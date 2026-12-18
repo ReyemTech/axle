@@ -798,6 +798,8 @@ impl DeliveryService {
         let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
             DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
         })?;
+        // A late entry the held request's result vouches for: recorded, never taken out.
+        let mut unverified = false;
         let outcome = if snapshot.change.state == CrState::Merged {
             Outcome::Merged(snapshot.change.merge_commit_sha.clone())
         } else {
@@ -814,7 +816,7 @@ impl DeliveryService {
                 && let Some(uuid) = d.get(REQUEST_UUID).and_then(|v| v.as_str())
             {
                 match client.async_merge_result(&repo, req.up_to, uuid).await {
-                    Ok(AsyncMergeResult::Enqueued { .. }) => {}
+                    Ok(AsyncMergeResult::Enqueued { .. }) => unverified = true,
                     Ok(AsyncMergeResult::Pending { .. }) => {
                         return Ok(Err(format!(
                             "PR #{} is queued while GitHub still processes auto-merge's request \
@@ -862,6 +864,7 @@ impl DeliveryService {
             .await?;
         // A request GitHub took before a pause, queued only after the pause read the queue.
         let extra = match outcome {
+            Outcome::Queued { .. } if unverified => String::new(),
             Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, &repo, &req).await
             {
                 Some(Err(why)) => return Ok(Err(format!("{}{why}", outcome.words(&req)))),
