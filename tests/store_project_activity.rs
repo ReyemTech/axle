@@ -156,3 +156,69 @@ store_matrix!(
         assert_eq!(activity[0].project_key, "github.com/acme/alpha");
     }
 );
+
+pg_scope_matrix!(
+    activity_is_isolated_between_scopes,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        let base = datetime!(2026-12-12 12:00 UTC);
+        let a_project = a
+            .upsert_project("github.com/acme/alpha", "alpha", base)
+            .await
+            .unwrap();
+        let b_project = b
+            .upsert_project("github.com/acme/bravo", "bravo", base)
+            .await
+            .unwrap();
+        let clock = Arc::new(TestClock::new(base));
+        let tasks_a = TaskService::new(
+            a.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let tasks_b = TaskService::new(
+            b.clone(),
+            clock,
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        for (tasks, project, title) in [
+            (&tasks_a, a_project.id, "alpha work"),
+            (&tasks_b, b_project.id, "bravo work"),
+        ] {
+            tasks
+                .create(
+                    Caller::Human,
+                    NewTask {
+                        project_id: project,
+                        title: title.into(),
+                        body: "body".into(),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            a.project_activity()
+                .await
+                .unwrap()
+                .iter()
+                .map(|activity| activity.project_name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha"]
+        );
+        assert_eq!(
+            b.project_activity()
+                .await
+                .unwrap()
+                .iter()
+                .map(|activity| activity.project_name.as_str())
+                .collect::<Vec<_>>(),
+            ["bravo"]
+        );
+    }
+);

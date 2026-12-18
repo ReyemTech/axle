@@ -144,6 +144,35 @@ fn human_attention_sql() -> &'static str {
     )
 }
 
+/// `human_attention_split`: `$1` per-bucket limit, `$2` thresholds and `$3` now. Rank each
+/// snooze bucket after evaluating the common candidate set once.
+fn human_attention_split_sql() -> &'static str {
+    concat!(
+        "WITH candidates AS MATERIALIZED (
+             SELECT m.seq, ",
+        message_cols!(),
+        ", EXISTS (
+                 SELECT 1 FROM needs_you_hides h
+                  WHERE h.card_key = 'reply:' || m.id::text
+                    AND (h.until IS NULL OR h.until > $3)
+             ) AS snoozed",
+        human_open_rows!(),
+        " AND ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                   >= COALESCE(
+                       ($2::jsonb ->> (SELECT COALESCE(p.merged_into, p.id)::text
+                                         FROM projects p WHERE p.id = m.project_id))::bigint,
+                       ($2::jsonb ->> '*')::bigint)
+                 OR m.options IS NOT NULL)
+            AND m.kind <> 'plan'
+         ), ranked AS (
+             SELECT candidates.*,
+                    ROW_NUMBER() OVER (PARTITION BY snoozed ORDER BY seq) AS bucket_rank
+               FROM candidates
+         )
+         SELECT * FROM ranked WHERE bucket_rank <= $1 ORDER BY snoozed, seq"
+    )
+}
+
 /// `urgent_attention_tasks`: the tasks of the human's open urgent rows, each once.
 fn urgent_attention_tasks_sql() -> &'static str {
     concat!(
@@ -570,10 +599,22 @@ impl PostgresStore {
         min: &AttentionThresholds,
         now: OffsetDateTime,
     ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
-        Ok((
-            self.attention(limit, min, 1, Some(now)).await?,
-            self.attention(limit, min, 2, Some(now)).await?,
-        ))
+        let rows = sqlx::query(human_attention_split_sql())
+            .bind(i64::from(limit))
+            .bind(min.to_json())
+            .bind(now)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        let (mut shown, mut snoozed) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let message = message_from(row)?;
+            if row.try_get::<bool, _>("snoozed")? {
+                snoozed.push(message);
+            } else {
+                shown.push(message);
+            }
+        }
+        Ok((shown, snoozed))
     }
 
     /// `human_attention`; `snoozed` 0 lists every message, 1 those whose Reply card is not

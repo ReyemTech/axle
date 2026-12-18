@@ -567,20 +567,24 @@ impl PostgresStore {
 
     pub(super) async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         let rows = sqlx::query(
-            "WITH activity(project_id, at) AS (
-                 SELECT project_id, GREATEST(created_at, updated_at) FROM tasks
-                   WHERE scope_id = axl_current_scope()
-                 UNION ALL
-                 SELECT project_id, created_at FROM messages
-                   WHERE scope_id = axl_current_scope() AND project_id IS NOT NULL
-                 UNION ALL
-                 SELECT project_id, checked_at FROM task_prs
-                   WHERE scope_id = axl_current_scope() AND checked_at IS NOT NULL
-             )
-             SELECT p.id, p.display_name, p.key, MAX(a.at) AS latest_at FROM projects p
-             LEFT JOIN activity a ON a.project_id = p.id
+            "SELECT p.id, p.display_name, p.key,
+                    NULLIF(GREATEST(
+                        COALESCE((SELECT MAX(t.created_at) FROM tasks t
+                                   WHERE t.scope_id = axl_current_scope()
+                                     AND t.project_id = p.id), '-infinity'::timestamptz),
+                        COALESCE((SELECT MAX(t.updated_at) FROM tasks t
+                                   WHERE t.scope_id = axl_current_scope()
+                                     AND t.project_id = p.id), '-infinity'::timestamptz),
+                        COALESCE((SELECT MAX(m.created_at) FROM messages m
+                                   WHERE m.scope_id = axl_current_scope()
+                                     AND m.project_id = p.id), '-infinity'::timestamptz),
+                        COALESCE((SELECT MAX(pr.checked_at) FROM task_prs pr
+                                   WHERE pr.scope_id = axl_current_scope()
+                                     AND pr.project_id = p.id AND pr.checked_at IS NOT NULL),
+                                 '-infinity'::timestamptz)
+                    ), '-infinity'::timestamptz) AS latest_at
+             FROM projects p
              WHERE p.scope_id = axl_current_scope() AND p.merged_into IS NULL
-             GROUP BY p.id, p.display_name, p.key
              ORDER BY latest_at DESC NULLS LAST, p.display_name, p.key",
         )
         .fetch_all(&mut *self.db.read().await?)

@@ -156,6 +156,37 @@ pub fn human_attention_sql() -> &'static str {
     )
 }
 
+/// `human_attention_split`: `$1` scope, `$2` per-bucket limit, `$3` thresholds and `$4` now.
+/// Rank each snooze bucket after evaluating the common candidate set once.
+fn human_attention_split_sql() -> &'static str {
+    concat!(
+        "WITH candidates AS MATERIALIZED (
+             SELECT m.seq, ",
+        message_cols!(),
+        ", EXISTS (
+                 SELECT 1 FROM needs_you_hides h
+                  WHERE h.scope_id = ?1 AND h.card_key = 'reply:' || m.id
+                    AND (h.until IS NULL OR h.until > ?4)
+             ) AS snoozed",
+        human_open_rows!(),
+        " AND ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                   >= COALESCE(
+                       json_extract(?3, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
+                                                      FROM projects p
+                                                     WHERE p.scope_id = ?1
+                                                       AND p.id = m.project_id) || '\"'),
+                       json_extract(?3, '$.\"*\"'))
+                 OR m.options IS NOT NULL)
+            AND m.kind <> 'plan'
+         ), ranked AS (
+             SELECT candidates.*,
+                    ROW_NUMBER() OVER (PARTITION BY snoozed ORDER BY seq) AS bucket_rank
+               FROM candidates
+         )
+         SELECT * FROM ranked WHERE bucket_rank <= ?2 ORDER BY snoozed, seq"
+    )
+}
+
 /// `urgent_attention_tasks`: the tasks of the human's open urgent rows, each once.
 #[doc(hidden)]
 pub fn urgent_attention_tasks_sql() -> &'static str {
@@ -576,10 +607,23 @@ impl SqliteStore {
         min: &AttentionThresholds,
         now: OffsetDateTime,
     ) -> StoreResult<(Vec<Message>, Vec<Message>)> {
-        Ok((
-            self.attention(limit, min, 1, Some(now)).await?,
-            self.attention(limit, min, 2, Some(now)).await?,
-        ))
+        let rows = sqlx::query(human_attention_split_sql())
+            .bind(self.db.scope())
+            .bind(i64::from(limit))
+            .bind(min.to_json())
+            .bind(ts::enc(now))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        let (mut shown, mut snoozed) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let message = message_from(row)?;
+            if row.try_get::<i64, _>("snoozed")? != 0 {
+                snoozed.push(message);
+            } else {
+                shown.push(message);
+            }
+        }
+        Ok((shown, snoozed))
     }
 
     /// `human_attention`; `snoozed` 0 lists every message, 1 those whose Reply card is not

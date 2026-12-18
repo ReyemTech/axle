@@ -638,19 +638,20 @@ impl SqliteStore {
     pub(super) async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(
-            "WITH activity(project_id, at) AS (
-                 SELECT project_id, MAX(created_at, updated_at) FROM tasks WHERE scope_id = ?1
-                 UNION ALL
-                 SELECT project_id, created_at FROM messages
-                   WHERE scope_id = ?1 AND project_id IS NOT NULL
-                 UNION ALL
-                 SELECT project_id, checked_at FROM task_prs
-                   WHERE scope_id = ?1 AND checked_at IS NOT NULL
-             )
-             SELECT p.id, p.display_name, p.key, MAX(a.at) AS latest_at FROM projects p
-             LEFT JOIN activity a ON a.project_id = p.id
+            "SELECT p.id, p.display_name, p.key,
+                    NULLIF(MAX(
+                        COALESCE((SELECT MAX(t.created_at) FROM tasks t
+                                   WHERE t.scope_id = ?1 AND t.project_id = p.id), ''),
+                        COALESCE((SELECT MAX(t.updated_at) FROM tasks t
+                                   WHERE t.scope_id = ?1 AND t.project_id = p.id), ''),
+                        COALESCE((SELECT MAX(m.created_at) FROM messages m
+                                   WHERE m.scope_id = ?1 AND m.project_id = p.id), ''),
+                        COALESCE((SELECT MAX(pr.checked_at) FROM task_prs pr
+                                   WHERE pr.scope_id = ?1 AND pr.project_id = p.id
+                                     AND pr.checked_at IS NOT NULL), '')
+                    ), '') AS latest_at
+             FROM projects p
              WHERE p.scope_id = ?1 AND p.merged_into IS NULL
-             GROUP BY p.id, p.display_name, p.key
              ORDER BY latest_at DESC, p.display_name, p.key",
         )
         .bind(in_scope)
