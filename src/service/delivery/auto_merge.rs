@@ -301,7 +301,7 @@ impl DeliveryService {
                     .await
                 {
                     Ok(()) => {
-                        self.mark_request(req, true).await;
+                        self.mark_audited(req, &outcome).await;
                         MergeEffect::Done(outcome.words(req))
                     }
                     Err(e) => MergeEffect::Done(format!(
@@ -622,7 +622,7 @@ impl DeliveryService {
             .record_auto_merge(client, repo, task, pr, req, method, &outcome)
             .await
         {
-            Ok(()) => self.mark_request(req, true).await,
+            Ok(()) => self.mark_audited(req, &outcome).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
                 return MergeEffect::Done(format!(
@@ -683,8 +683,20 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
+        self.mark_request_with(req, audited, false).await;
+    }
+
+    /// Closes the request mark once its audit is recorded, saying in the same write whether
+    /// the request queued the PR (`auto_merge::QUEUED`): a failed write leaves the audit owed,
+    /// so the retry writes both.
+    async fn mark_audited(&self, req: &AutoMergeRequest<'_>, outcome: &Outcome) {
+        let queued = matches!(outcome, Outcome::Queued { .. });
+        self.mark_request_with(req, true, queued).await;
+    }
+
+    async fn mark_request_with(&self, req: &AutoMergeRequest<'_>, audited: bool, queued: bool) {
         use crate::delivery::engine::decide::auto_merge::{
-            AUDITED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
+            AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
@@ -704,7 +716,7 @@ impl DeliveryService {
             .unwrap_or(now)
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        let detail = serde_json::json!({
+        let mut detail = serde_json::json!({
             "up_to": req.up_to,
             "heads": req.heads.iter().map(|(n, h)| serde_json::json!([n, h])).collect::<Vec<_>>(),
             "evidence": req.evidence,
@@ -714,6 +726,9 @@ impl DeliveryService {
             REQUESTED_AT: opened,
             AUDITED: audited,
         });
+        if queued {
+            detail[QUEUED] = serde_json::json!(true);
+        }
         let mark = EngineMarkWrite {
             key: &top,
             head_sha: head,
@@ -730,6 +745,9 @@ impl DeliveryService {
                 (Some(_), false) => {}
                 (Some(mut d), true) => {
                     d[AUDITED] = serde_json::json!(true);
+                    if queued {
+                        d[QUEUED] = serde_json::json!(true);
+                    }
                     let _ = self
                         .store
                         .update_engine_mark(&EngineMarkWrite { detail: &d, ..mark })
@@ -804,7 +822,7 @@ impl DeliveryService {
             },
             Outcome::Merged(_) => String::new(),
         };
-        self.mark_request(&req, true).await;
+        self.mark_audited(&req, &outcome).await;
         Ok(Ok(format!("{}{extra}", outcome.words(&req))))
     }
 
@@ -820,13 +838,6 @@ impl DeliveryService {
         method: Option<MergeMethod>,
         outcome: &Outcome,
     ) -> Result<(), DeliveryError> {
-        if let Outcome::Queued { .. } = outcome {
-            use crate::delivery::engine::decide::auto_merge::QUEUED;
-            self.patch_request(req, |d| {
-                d.insert(QUEUED.into(), serde_json::json!(true));
-            })
-            .await;
-        }
         let subject = format!("{} by auto-merge", outcome.subject(req));
         let kind = match outcome {
             Outcome::Merged(_) => TaskEventKind::AutoMerged,
