@@ -366,8 +366,9 @@ the answer.
   was reached. Filter by repository, PR, rule, outcome, credential and source. The task page shows the same per PR under "What Axle did and why".
 
 The Shadow tab is gone (`/ui/engine/shadow` redirects to Activity). An embedder's
-recorded-only rules show on Activity; their comparison rows are still written to
-`engine_shadow_diffs` and pruned with the log.
+recorded-only rules show on Activity as **not sent (shadow)**. Because the legacy poller has
+no counterpart for those rules, Axle does not write comparison rows for them to
+`engine_shadow_diffs`; the table remains for comparable rules and is pruned with the log.
 
 **Healthy looks like this:** the status line says `running · acts for every delivery rule`,
 the reconcile says `webhooks healthy` (if you set them up), the work queue is short with no
