@@ -577,6 +577,11 @@ pub async fn seed_later(raw: &RawDb) {
             ts(33)
         ),
         format!(
+            "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at) VALUES ('github', \
+             'github.com', 'acme/web', 13, {})",
+            ts(33)
+        ),
+        format!(
             "INSERT INTO engine_marks (id, forge, host, repo_path, number, head_sha, rule, \
              detail, created_at) VALUES ('{EM1}', 'github', 'github.com', 'acme/web', 12, \
              'def', 'rule', '{{}}', {})",

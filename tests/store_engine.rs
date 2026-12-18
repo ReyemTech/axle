@@ -2270,3 +2270,36 @@ store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
             .collect::<Vec<_>>()
     );
 });
+
+// A gone mark per PR: a later mark replaces an earlier one (never the reverse), a clear
+// deletes it, and a repo lists only its own.
+store_matrix!(
+    pr_gone_marks_and_clears,
+    |store: Arc<dyn Store>| async move {
+        let gone = || store.repo_prs_gone("github", "github.com", "reyemtech/axle");
+        assert!(gone().await.unwrap().is_empty());
+        store.set_pr_gone(&key(9), Some(T0)).await.unwrap();
+        store.set_pr_gone(&key(3), Some(T0)).await.unwrap();
+        store
+            .set_pr_gone(&elsewhere_repo(), Some(T0))
+            .await
+            .unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, T0)]);
+        let later = T0 + Duration::hours(1);
+        store.set_pr_gone(&key(9), Some(later)).await.unwrap();
+        store.set_pr_gone(&key(9), Some(T0)).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, later)]);
+        store.set_pr_gone(&key(9), None).await.unwrap();
+        store.set_pr_gone(&key(9), None).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
+        let e = elsewhere_repo();
+        assert_eq!(
+            store
+                .repo_prs_gone(&e.forge, &e.host, &e.repo_path)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+);

@@ -517,6 +517,67 @@ impl PostgresStore {
         rows.iter().map(snapshot_from).collect()
     }
 
+    pub(super) async fn set_pr_gone(
+        &self,
+        key: &PrKey,
+        at: Option<OffsetDateTime>,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        match at {
+            Some(at) => {
+                sqlx::query(
+                    "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                         gone_at = excluded.gone_at
+                     WHERE excluded.gone_at > pr_gone.gone_at",
+                )
+                .bind(&key.forge)
+                .bind(&key.host)
+                .bind(&key.repo_path)
+                .bind(key.number)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM pr_gone
+                      WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4",
+                )
+                .bind(&key.forge)
+                .bind(&key.host)
+                .bind(&key.repo_path)
+                .bind(key.number)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, OffsetDateTime)>> {
+        let rows = sqlx::query(
+            "SELECT number, gone_at FROM pr_gone
+              WHERE forge = $1 AND host = $2 AND repo_path = $3
+              ORDER BY number",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("number")?, r.try_get("gone_at")?)))
+            .collect()
+    }
+
     pub(super) async fn open_snapshots_by_branch(
         &self,
         forge: &str,

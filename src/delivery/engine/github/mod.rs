@@ -153,6 +153,8 @@ pub struct GithubForge {
     /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
     /// rotation.
     cursors: Mutex<HashMap<String, String>>,
+    /// Per repository, the cursor the last `observe_repo` started from, for `rewind`.
+    rewind_to: Mutex<HashMap<String, Option<String>>>,
     /// Settled deployment statuses (success, or failed for good), keyed by the lowercased
     /// repository path and the deployment id: a settled status is not read again. In memory.
     deploy_states: Mutex<HashMap<(String, i64), SettledDeploy>>,
@@ -186,6 +188,7 @@ impl GithubForge {
             host,
             clock,
             cursors: Mutex::new(HashMap::new()),
+            rewind_to: Mutex::new(HashMap::new()),
             deploy_states: Mutex::new(HashMap::new()),
             deploy_cursors: Mutex::new(HashMap::new()),
             queue_off: Mutex::new(HashMap::new()),
@@ -677,6 +680,10 @@ impl Forge for GithubForge {
         let r = Self::repo_ref(repo)?;
         let key = repo.path.to_ascii_lowercase();
         let mut cursor = self.cursors.lock().unwrap().get(&key).cloned();
+        self.rewind_to
+            .lock()
+            .unwrap()
+            .insert(key.clone(), cursor.clone());
         // The cursor past the last page whose PRs are all in `snapshots`.
         let mut done = cursor.clone();
         let mut snapshots = Vec::new();
@@ -762,6 +769,18 @@ impl Forge for GithubForge {
                 stopped: Some(e),
             }),
         }
+    }
+
+    fn rewind(&self, repo: &ForgeRepo) {
+        let key = repo.path.to_ascii_lowercase();
+        let Some(before) = self.rewind_to.lock().unwrap().remove(&key) else {
+            return;
+        };
+        let mut kept = self.cursors.lock().unwrap();
+        match before {
+            Some(c) => kept.insert(key, c),
+            None => kept.remove(&key),
+        };
     }
 
     async fn observe_one(

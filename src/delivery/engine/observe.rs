@@ -61,6 +61,12 @@ pub const LANDING_RECHECK: time::Duration = time::Duration::minutes(1);
 /// A PR merged longer ago than this is not checked for landing any more: whatever it shows
 /// then is final.
 pub const LANDING_MAX_AGE: time::Duration = time::Duration::days(14);
+/// How long a PR the forge answered "not found" for (`Store::set_pr_gone`) is left unread
+/// by the reconcile before it is read once more. A webhook naming it, an owner's Recheck or
+/// a task change reads it at once.
+// shortcut: `pr_gone` rows are not pruned (one per linked PR found gone, so few); add them
+// to `prune_engine_log` if they ever pile up.
+pub const GONE_RECHECK: time::Duration = time::Duration::hours(24);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ItemReport {
@@ -72,8 +78,11 @@ pub struct ItemReport {
     /// PRs read one by one because they were linked but not open.
     pub observed_one: usize,
     /// Linked PRs the forge no longer shows (`NotFound`, e.g. after a repository transfer),
-    /// skipped without failing the item.
+    /// marked gone (`Store::set_pr_gone`) without failing the item.
     pub linked_missing: usize,
+    /// PRs not read because they are marked gone and the mark is younger than
+    /// `GONE_RECHECK`.
+    pub gone_skipped: usize,
     pub truncated: bool,
 }
 
@@ -444,6 +453,35 @@ impl Observer {
         }
     }
 
+    /// Marks `number` of `repo` gone: the forge answered "not found" for it.
+    async fn mark_gone(
+        &self,
+        repo: &super::model::ForgeRepo,
+        number: i64,
+    ) -> Result<(), ItemError> {
+        self.store
+            .set_pr_gone(&repo.key(number), Some(self.clock.now()))
+            .await
+            .map_err(ItemError::Store)
+    }
+
+    /// Clears the gone mark of each of `snaps` that has one (in `gone`): a read found it.
+    async fn found_again(
+        &self,
+        gone: &[(i64, OffsetDateTime)],
+        snaps: &[PrSnapshot],
+    ) -> Result<(), ItemError> {
+        for s in snaps {
+            if gone.iter().any(|(n, _)| *n == s.change.number) {
+                self.store
+                    .set_pr_gone(&s.key(), None)
+                    .await
+                    .map_err(ItemError::Store)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stores `snap`, a full read, unless the stored row was taken later. A stored row is
     /// replaced under its revision (a compare-and-swap) after `patch::rebase`: webhook
     /// patches received after the read started are applied again on top of it, and the
@@ -479,10 +517,15 @@ impl Observer {
     /// A repo item stores what it finished before a later read can fail it: a pass stopped
     /// part-way (`RepoObservation::stopped`) stores the PRs it finished, then fails; a full
     /// pass stores its open PRs before the linked reads start, and each linked PR is stored
-    /// as soon as it is read. A linked PR the forge no longer shows (`NotFound`) is logged
-    /// and skipped; any other linked read error fails the item after all that is stored, so
-    /// the retry does not lose it. The delivery read comes last and stores what it found
-    /// on top of the PRs already stored.
+    /// as soon as it is read. A linked PR the forge no longer shows (`NotFound`) is marked
+    /// gone and skipped; any other linked read error fails the item after all that is
+    /// stored, so the retry does not lose it. A PR item the forge answers "not found" for
+    /// is marked gone and finishes. A PR marked gone less than `GONE_RECHECK` ago is not
+    /// read by the reconcile (a webhook naming it, a Recheck or a task change still reads
+    /// it); a read that finds it clears the mark. If storing a pass's open PRs fails, the
+    /// forge's rotation cursor is put back (`Forge::rewind`), so those pages are read again.
+    /// The delivery read comes last and stores what it found on top of the PRs already
+    /// stored.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
         let mut report = ItemReport::default();
         self.run_into(work, &mut report).await.map(|()| report)
@@ -500,18 +543,45 @@ impl Observer {
             .repo_pr_snapshots(&work.key.forge, &repo.host, &repo.path)
             .await
             .map_err(ItemError::Store)?;
+        let gone = self
+            .store
+            .repo_prs_gone(&work.key.forge, &repo.host, &repo.path)
+            .await
+            .map_err(ItemError::Store)?;
+        let now = self.clock.now();
+        // A webhook naming the PR, an owner's Recheck or a task change reads a gone PR anyway.
+        let asked = match work.origin {
+            crate::store::WorkOrigin::Manual | crate::store::WorkOrigin::Rule => true,
+            crate::store::WorkOrigin::Webhook => pr.is_some(),
+            crate::store::WorkOrigin::Reconcile => false,
+        };
+        let resting = |n: i64| {
+            !asked
+                && gone
+                    .iter()
+                    .any(|(g, at)| *g == n && now - *at < GONE_RECHECK)
+        };
         match pr {
             Some(number) => {
+                if resting(number) {
+                    report.gone_skipped += 1;
+                    return Ok(());
+                }
                 let known = stored.iter().find(|s| s.key.number == number).map(known_of);
                 report.observed_one += 1;
-                if let Some(s) = self
-                    .forge
-                    .observe_one(&repo, number, known.as_ref())
-                    .await
-                    .map_err(ItemError::Observe)?
-                {
-                    report.read += 1;
-                    snaps.push(s);
+                match self.forge.observe_one(&repo, number, known.as_ref()).await {
+                    Ok(Some(s)) => {
+                        report.read += 1;
+                        snaps.push(s);
+                    }
+                    Ok(None) | Err(ObserveError::NotFound) => {
+                        (self.log)(format!(
+                            "engine: observe {}/{}: PR #{number} not found, marked gone",
+                            repo.host, repo.path
+                        ));
+                        return self.mark_gone(&repo, number).await;
+                    }
+                    Err(e) => return Err(ItemError::Observe(e)),
                 }
                 carry_repo_pass(&mut snaps, &stored);
             }
@@ -528,11 +598,19 @@ impl Observer {
                     let mut finished = obs.snapshots;
                     carry_stack(&mut finished, &stored);
                     self.extend(&mut finished).await;
-                    for s in &finished {
-                        if self.store_and_project(s, &stored).await? {
-                            report.written += 1;
+                    let kept: Result<(), ItemError> = async {
+                        for s in &finished {
+                            if self.store_and_project(s, &stored).await? {
+                                report.written += 1;
+                            }
                         }
+                        self.found_again(&gone, &finished).await
                     }
+                    .await;
+                    if kept.is_err() {
+                        self.forge.rewind(&repo);
+                    }
+                    kept?;
                     return Err(ItemError::Observe(e));
                 }
                 report.truncated = obs.truncated;
@@ -558,11 +636,19 @@ impl Observer {
                 }
                 carry_stack(&mut snaps, &stored);
                 self.extend(&mut snaps).await;
-                for s in &snaps {
-                    if self.upsert(s).await? {
-                        report.written += 1;
+                let kept: Result<(), ItemError> = async {
+                    for s in &snaps {
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
                     }
+                    self.found_again(&gone, &snaps).await
                 }
+                .await;
+                if kept.is_err() {
+                    self.forge.rewind(&repo);
+                }
+                kept?;
                 // Stored merged or closed snapshots of linked rows still open: projected
                 // with the rest, never read again.
                 let mut cached: Vec<PrSnapshot> = Vec::new();
@@ -598,6 +684,7 @@ impl Observer {
                                 || s.state == CrState::Closed.as_str()
                         });
                         match done {
+                            None if resting(n) => report.gone_skipped += 1,
                             None => wanted.push(n),
                             // Stored merged or closed (a webhook saw it before the link, or
                             // its projection failed): not read again, but a row still open
@@ -638,15 +725,16 @@ impl Observer {
                                 if self.upsert(&s).await? {
                                     report.written += 1;
                                 }
+                                self.found_again(&gone, std::slice::from_ref(&s)).await?;
                                 snaps.push(s);
                             }
-                            Ok(None) => {}
-                            Err(ObserveError::NotFound) => {
+                            Ok(None) | Err(ObserveError::NotFound) => {
                                 report.linked_missing += 1;
                                 (self.log)(format!(
-                                    "engine: observe {}/{}: linked PR #{n} not found, skipped",
+                                    "engine: observe {}/{}: linked PR #{n} not found, marked gone",
                                     repo.host, repo.path
                                 ));
+                                self.mark_gone(&repo, n).await?;
                             }
                             Err(e) => return Err(ItemError::Observe(e)),
                         }
@@ -748,7 +836,7 @@ impl Observer {
                 report.written += 1;
             }
         }
-        Ok(())
+        self.found_again(&gone, &snaps).await
     }
 
     /// Reads whether each linked merged PR of `repo` whose stack walk does not reach the

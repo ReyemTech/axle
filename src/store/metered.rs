@@ -3507,6 +3507,24 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn set_pr_gone(&self, key: &PrKey, at: Option<OffsetDateTime>) -> StoreResult<()> {
+        self.timed("set_pr_gone", self.inner.set_pr_gone(key, at))
+            .await
+    }
+
+    async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, OffsetDateTime)>> {
+        self.timed(
+            "repo_prs_gone",
+            self.inner.repo_prs_gone(forge, host, repo_path),
+        )
+        .await
+    }
+
     async fn open_snapshots_by_branch(
         &self,
         forge: &str,

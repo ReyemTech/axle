@@ -181,6 +181,12 @@ pub trait Forge: Send + Sync {
         known: &KnownHeads,
     ) -> Result<RepoObservation, ObserveError>;
 
+    /// Puts back where the next `observe_repo` of `repo` starts, as it was before the last
+    /// one: the engine could not store what that pass read, so its pages are read again
+    /// instead of skipped until the rotation comes round. Adapters that keep no cursor do
+    /// nothing.
+    fn rewind(&self, _repo: &ForgeRepo) {}
+
     /// One change request in any state; `None` when the forge shows none.
     async fn observe_one(
         &self,

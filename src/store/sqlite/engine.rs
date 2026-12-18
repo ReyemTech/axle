@@ -537,6 +537,73 @@ impl SqliteStore {
         rows.iter().map(snapshot_from).collect()
     }
 
+    pub(super) async fn set_pr_gone(
+        &self,
+        key: &PrKey,
+        at: Option<OffsetDateTime>,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        match at {
+            Some(at) => {
+                sqlx::query(
+                    "INSERT INTO pr_gone (scope_id, forge, host, repo_path, number, gone_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                         gone_at = excluded.gone_at
+                     WHERE excluded.gone_at > pr_gone.gone_at",
+                )
+                .bind(in_scope)
+                .bind(&key.forge)
+                .bind(&key.host)
+                .bind(&key.repo_path)
+                .bind(key.number)
+                .bind(ts::enc(at))
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "DELETE FROM pr_gone
+                      WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                        AND number = ?5",
+                )
+                .bind(in_scope)
+                .bind(&key.forge)
+                .bind(&key.host)
+                .bind(&key.repo_path)
+                .bind(key.number)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, OffsetDateTime)>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT number, gone_at FROM pr_gone
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+              ORDER BY number",
+        )
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("number")?, ts::dec(r.try_get("gone_at")?)?)))
+            .collect()
+    }
+
     pub(super) async fn open_snapshots_by_branch(
         &self,
         forge: &str,

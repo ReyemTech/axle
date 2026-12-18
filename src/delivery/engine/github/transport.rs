@@ -839,7 +839,8 @@ pub fn classify(
     }
 }
 
-/// A `FORBIDDEN` error is a missing permission (naming the field path), `RATE_LIMITED` a
+/// A `FORBIDDEN` error is a missing permission (naming the field path), `NOT_FOUND` a
+/// missing PR or repository (`NotFound`), `RATE_LIMITED` a
 /// primary limit; anything else is a rejected query.
 pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveError {
     if let Some(e) = errors
@@ -858,6 +859,13 @@ pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveErro
             credential: String::new(),
             permission: Some(format!("graphql: {}", path.join("."))),
         };
+    }
+    // `Could not resolve to a PullRequest` (or a Repository): the same answer as a REST 404.
+    if errors
+        .iter()
+        .any(|e| e.kind.as_deref() == Some("NOT_FOUND"))
+    {
+        return ObserveError::NotFound;
     }
     if errors
         .iter()
@@ -1362,6 +1370,13 @@ mod tests {
             ObserveError::RateLimited {
                 until: T0 + Duration::seconds(60)
             }
+        );
+        assert_eq!(
+            classify_graphql(
+                &[err(Some("NOT_FOUND"), &["repository", "pullRequest"])],
+                T0
+            ),
+            ObserveError::NotFound
         );
         assert_eq!(
             classify_graphql(&[err(None, &[])], T0),

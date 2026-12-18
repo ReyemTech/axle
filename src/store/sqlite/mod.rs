@@ -2486,6 +2486,23 @@ impl Store for SqliteStore {
         SqliteStore::repo_pr_snapshots(self, forge, host, repo_path).await
     }
 
+    async fn set_pr_gone(
+        &self,
+        key: &super::PrKey,
+        at: Option<time::OffsetDateTime>,
+    ) -> StoreResult<()> {
+        SqliteStore::set_pr_gone(self, key, at).await
+    }
+
+    async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, time::OffsetDateTime)>> {
+        SqliteStore::repo_prs_gone(self, forge, host, repo_path).await
+    }
+
     async fn open_snapshots_by_branch(
         &self,
         forge: &str,

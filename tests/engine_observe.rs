@@ -141,6 +141,8 @@ struct FakeForge {
     /// What `stacks` answers (`None`: no stacks); how often it was asked.
     stacks: Mutex<Option<Result<StackList, ObserveError>>>,
     stacks_asked: Mutex<usize>,
+    /// How often `rewind` was called.
+    rewinds: Mutex<usize>,
 }
 
 #[async_trait]
@@ -192,6 +194,9 @@ impl Forge for FakeForge {
                 stopped: None,
             }),
         }
+    }
+    fn rewind(&self, _repo: &ForgeRepo) {
+        *self.rewinds.lock().unwrap() += 1;
     }
     async fn observe_one(
         &self,
@@ -2407,3 +2412,142 @@ store_matrix!(observer_reads_cross_project_linked_pr, |store: Arc<
             .is_some()
     );
 });
+
+/// Queues a PR item for `n` of `acme/web` from `origin`.
+async fn queue_pr(store: &Arc<dyn Store>, n: i64, origin: WorkOrigin, now: OffsetDateTime) {
+    store
+        .enqueue_engine_work(&axle::store::NewEngineWork {
+            key: &repo("acme/web").key(n),
+            reason: WorkReason::Nudge,
+            origin,
+            origin_detail: None,
+            not_before: now,
+            now,
+        })
+        .await
+        .unwrap();
+}
+
+async fn gone(store: &Arc<dyn Store>) -> Vec<i64> {
+    store
+        .repo_prs_gone("github", "github.com", "acme/web")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect()
+}
+
+// A linked PR GitHub answers "not found" for is marked gone: the reconcile stops reading it
+// (repo and PR items alike) until GONE_RECHECK passes, a webhook naming it reads it at once,
+// and a read that finds it clears the mark.
+store_matrix!(a_gone_linked_pr_is_not_read_again, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::clock::Clock;
+    use axle::delivery::engine::observe::GONE_RECHECK;
+    link_prs(&store, &[9]).await;
+    let f = fx(store.clone());
+    f.forge
+        .one_errors
+        .lock()
+        .unwrap()
+        .insert(9, ObserveError::NotFound);
+    let web = repo("acme/web");
+    let reconcile = |at| enqueue_nudge(&*store, &web, WorkOrigin::Reconcile, at);
+    reconcile(T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+    assert_eq!(gone(&store).await, vec![9]);
+
+    // The next reconciles, and a rule's read of the PR, leave it alone.
+    f.clock.advance(Duration::hours(1));
+    reconcile(f.clock.now()).await.unwrap();
+    queue_pr(&store, 9, WorkOrigin::Reconcile, f.clock.now()).await;
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (2, 0));
+    assert_eq!(
+        *f.forge.one_calls.lock().unwrap(),
+        vec![9],
+        "not read again"
+    );
+
+    // Once the mark is GONE_RECHECK old, the reconcile reads it once more; still gone.
+    f.clock.advance(GONE_RECHECK);
+    reconcile(f.clock.now()).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9, 9]);
+    assert_eq!(gone(&store).await, vec![9]);
+
+    // Readable again: a webhook naming it reads it at once, stores it and clears the mark.
+    f.forge.one_errors.lock().unwrap().clear();
+    f.forge
+        .ones
+        .lock()
+        .unwrap()
+        .insert(9, snap("acme/web", 9, "z9", CrState::Open));
+    f.clock.advance(Duration::minutes(1));
+    queue_pr(&store, 9, WorkOrigin::Webhook, f.clock.now()).await;
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9, 9, 9]);
+    assert!(gone(&store).await.is_empty());
+    assert!(
+        store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .is_some()
+    );
+});
+
+// A PR item GitHub answers "not found" for finishes (no retry) with the PR marked gone, and
+// a repository pass that lists the PR open again clears the mark.
+store_matrix!(a_gone_pr_item_finishes_and_recovers, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    queue_pr(&store, 5, WorkOrigin::Webhook, T0).await;
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(gone(&store).await, vec![5], "observe_one answered none");
+    assert!(
+        store
+            .engine_work(&repo("acme/web").key(5))
+            .await
+            .unwrap()
+            .is_none(),
+        "the item finished"
+    );
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![snap("acme/web", 5, "a5", CrState::Open)]),
+    );
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Reconcile, T0)
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert!(gone(&store).await.is_empty());
+});
+
+// If the observer cannot store a pass's open PRs, the forge's rotation cursor is put back,
+// so the pages that pass read are read again instead of skipped.
+#[tokio::test]
+async fn a_failed_store_write_rewinds_the_rotation() {
+    let (inner, _db) = common::sqlite_store().await;
+    let paused = common::pausing_store::PausingStore::new(inner);
+    let store: Arc<dyn Store> = paused.clone();
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+    );
+    enqueue_nudge(&*store, &repo("acme/web"), WorkOrigin::Manual, T0)
+        .await
+        .unwrap();
+    paused.fail_once("write_pr_snapshot_merge");
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    assert_eq!(*f.forge.rewinds.lock().unwrap(), 1);
+
+    // A pass whose writes succeed leaves the cursor where the forge put it.
+    f.clock.advance(Duration::hours(1));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(*f.forge.rewinds.lock().unwrap(), 1);
+}

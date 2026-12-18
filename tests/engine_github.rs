@@ -605,6 +605,32 @@ async fn observe_repo_rotates_past_the_page_cap() {
 }
 
 #[tokio::test]
+async fn rewind_puts_the_rotation_cursor_back() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    assert!(f.observe_repo(&repo, &known).await.unwrap().truncated);
+    // The engine could not store that pass: the next one reads its pages again.
+    f.rewind(&repo);
+    stub.clear();
+    let again = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&again), (1..=100).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":null"));
+    // Rewinding that pass puts back its start (the top); a second rewind changes nothing.
+    stub.clear();
+    f.rewind(&repo);
+    f.rewind(&repo);
+    let top = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&top), (1..=100).collect::<Vec<_>>());
+    // Without a rewind the rotation goes on past the cap.
+    stub.clear();
+    let next = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&next), (101..=120).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":\"c5\""));
+}
+
+#[tokio::test]
 async fn observe_repo_drops_a_rejected_cursor() {
     let stub = GithubStub::start().await;
     let known = script_rotation(&stub);
