@@ -1299,6 +1299,7 @@ store_matrix!(
             .create(Caller::Human, make("known fit", "rust"))
             .await
             .unwrap();
+        env.to_minute(15).await;
         env.mode(&capable, "pickup").await;
         let report = env.autonomy.tick().await.unwrap();
         assert_eq!(report.routed, 2);
