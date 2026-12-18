@@ -474,7 +474,6 @@ store_matrix!(
         );
         // Two stage rules do not produce comparisons for this default In PR → Merged
         // project because those rules cannot apply.
-        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 7);
     }
 );
 

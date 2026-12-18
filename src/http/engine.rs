@@ -159,7 +159,6 @@ async fn shadow(
     match api.shadow(&q).await {
         Ok(page) => Json(json!({
             "rows": page.rows.iter().map(engine_api::diff_json).collect::<Vec<_>>(),
-            "counts": engine_api::counts_json(&page.counts),
             "next_cursor": page.next_cursor,
         }))
         .into_response(),

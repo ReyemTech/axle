@@ -2,7 +2,7 @@
 //! of a task that just left the in-flight set) with a stored snapshot goes through `decide`.
 //! A live pass (`with_live`) performs the actions of the rules the engine owns (every
 //! built-in rule, and an embedder's rule set to `engine`); the rest are recorded in shadow,
-//! and an embedder's rule in shadow gets an engine-only shadow diff for its actions.
+//! and shadow rules are compared with the legacy poller when one exists.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2359,7 +2359,14 @@ impl RulePass {
                 },
                 // A rule the old poller does not have: its actions are engine-only, its
                 // skips are not compared.
-                None if e.decision == DecisionKind::Action || e.acted => {
+                // Embedder rules have no legacy counterpart; their decisions are not useful
+                // shadow comparisons. Built-in rules can still produce engine-only rows.
+                None if RuleRegistry::builtin()
+                    .rules()
+                    .iter()
+                    .any(|builtin| builtin.id() == diff_rule)
+                    && (e.decision == DecisionKind::Action || e.acted) =>
+                {
                     (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
                 }
                 None => continue,

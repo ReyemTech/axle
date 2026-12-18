@@ -30,8 +30,8 @@ use crate::settings::SettingScope;
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction,
     EngineActionFilter, EngineActionWrite, EngineSend, EngineSendClaim, EngineSendFinish, PrKey,
-    ReadPath, SendClaim, SendState, ShadowCounts, ShadowDiff, ShadowDiffFilter, ShadowVerdict,
-    Source, Store, StoreError, WorkOrigin,
+    ReadPath, SendClaim, SendState, ShadowDiff, ShadowDiffFilter, ShadowVerdict, Source, Store,
+    StoreError, WorkOrigin,
 };
 
 /// The rule a manual action is recorded under (`engine_actions.rule`, `engine_sends.rule`).
@@ -130,7 +130,6 @@ pub struct ShadowQuery {
 #[derive(Debug, Clone)]
 pub struct ShadowPage {
     pub rows: Vec<ShadowDiff>,
-    pub counts: ShadowCounts,
     pub next_cursor: Option<String>,
 }
 
@@ -327,8 +326,7 @@ impl EngineApi {
     }
 
     /// One page of shadow comparisons, newest first by when each was first written (a rule
-    /// pass rewrites them, so the newest comparison would move between pages), with the
-    /// counts by verdict over all of them.
+    /// pass rewrites them, so the newest comparison would move between pages).
     pub async fn shadow(&self, q: &ShadowQuery) -> Result<ShadowPage> {
         let verdict = match given(&q.verdict) {
             Some(v) => Some(v.parse::<ShadowVerdict>().map_err(|_| {
@@ -347,15 +345,10 @@ impl EngineApi {
             limit: q.limit.filter(|n| *n > 0).unwrap_or(ENGINE_ACTIONS_LIMIT),
         };
         let rows = self.store.list_shadow_diffs(&filter).await?;
-        let counts = self.store.shadow_diff_counts().await?;
         let next_cursor = (rows.len() as i64 >= filter.row_limit())
             .then(|| rows.last().map(|r| encode_cursor(r.first_seen_at, r.id)))
             .flatten();
-        Ok(ShadowPage {
-            rows,
-            counts,
-            next_cursor,
-        })
+        Ok(ShadowPage { rows, next_cursor })
     }
 
     /// The project `key`, or `None` for none given.
@@ -785,15 +778,6 @@ pub fn diff_json(d: &ShadowDiff) -> Value {
         "first_seen_at": rfc3339(d.first_seen_at),
         "last_seen_at": rfc3339(d.last_seen_at),
         "seen_count": d.seen_count,
-    })
-}
-
-pub fn counts_json(c: &ShadowCounts) -> Value {
-    json!({
-        "match": c.matches,
-        "engine_only": c.engine_only,
-        "old_only": c.old_only,
-        "mismatch": c.mismatch,
     })
 }
 

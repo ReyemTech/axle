@@ -2630,10 +2630,6 @@ impl Store for SqliteStore {
         SqliteStore::list_shadow_diffs(self, f).await
     }
 
-    async fn shadow_diff_counts(&self) -> StoreResult<super::ShadowCounts> {
-        SqliteStore::shadow_diff_counts(self).await
-    }
-
     async fn record_engine_observation(
         &self,
         o: &super::NewEngineObservation<'_>,

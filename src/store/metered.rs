@@ -3691,11 +3691,6 @@ impl Store for MeteredStore {
             .await
     }
 
-    async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
-        self.timed("shadow_diff_counts", self.inner.shadow_diff_counts())
-            .await
-    }
-
     async fn record_engine_observation(
         &self,
         o: &super::NewEngineObservation<'_>,

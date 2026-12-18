@@ -3024,11 +3024,6 @@ impl Store for PausingStore {
         self.inner.list_shadow_diffs(f).await
     }
 
-    async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
-        self.before("shadow_diff_counts").await;
-        self.inner.shadow_diff_counts().await
-    }
-
     async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()> {
         self.before("record_engine_observation").await;
         self.maybe_fail("record_engine_observation")?;
