@@ -294,8 +294,8 @@ tagged with its provider, model and dimension; `finding_post` never waits for it
 the provider or model re-embeds every note in the background; until a note has a vector of
 the current model it is matched by keyword only. When the provider fails, the job backs off
 (30 seconds, doubling to 30 minutes) and search uses keywords alone meanwhile; a query also
-falls back to keywords when the provider takes more than 3 seconds, and a failed query
-starts the same backoff. With nothing to embed, the job checks a healthy provider every 5
+falls back to keywords when the provider takes more than 3 seconds, and a query the provider
+does not answer (no reply, a server error, a refused key) starts the same backoff. With nothing to embed, the job checks a healthy provider every 5
 minutes with a one-word request. A note the provider refuses on its own (too long for the
 model, say) is marked and matched by keyword until its text changes, so it never holds up
 the others. With several worker replicas, one at a time embeds a scope's notes. A note

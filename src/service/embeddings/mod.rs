@@ -161,9 +161,12 @@ pub enum EmbedError {
     /// Not configured: no stored key, or no `AXL_SECRET_KEY` to open it.
     #[error("{0}")]
     Missing(String),
-    /// The service refused the request (HTTP 4xx: a bad key, model or request).
+    /// The service refused the caller (HTTP 401, 403, 404: a bad key or model).
     #[error("{0}")]
     Rejected(String),
+    /// The service refused these texts (any other 4xx: too long, say).
+    #[error("{0}")]
+    BadInput(String),
     /// No answer, a 5xx, or an answer that is not the vectors asked for.
     #[error("{0}")]
     Unreachable(String),
@@ -173,7 +176,7 @@ impl EmbedError {
     fn health(&self) -> HealthState {
         match self {
             Self::Missing(_) => HealthState::Missing,
-            Self::Rejected(_) => HealthState::Rejected,
+            Self::Rejected(_) | Self::BadInput(_) => HealthState::Rejected,
             Self::Unreachable(_) => HealthState::Unreachable,
         }
     }
@@ -185,7 +188,10 @@ impl EmbedError {
             Some(s) if s.as_u16() == 429 || s.as_u16() == 408 => {
                 Self::Unreachable(format!("{what} answered {s}"))
             }
-            Some(s) if s.is_client_error() => Self::Rejected(format!("{what} answered {s}")),
+            Some(s) if matches!(s.as_u16(), 401 | 403 | 404) => {
+                Self::Rejected(format!("{what} answered {s}"))
+            }
+            Some(s) if s.is_client_error() => Self::BadInput(format!("{what} answered {s}")),
             Some(s) => Self::Unreachable(format!("{what} answered {s}")),
             None => Self::Unreachable(format!("{what} did not answer")),
         }
@@ -500,9 +506,9 @@ pub async fn embed_pending(
         .await
     {
         Ok(g) => g,
-        // Another replica's pass held it throughout: it did this work.
-        Err(StoreError::LockTimedOut) => return Ok(()),
-        Err(e) => return Err(e),
+        // Another replica's pass held it throughout, or every lock connection is busy with
+        // other scopes' passes: the next run tries again.
+        Err(_) => return Ok(()),
     };
     let before = health(store).await;
     if backing_off(before.as_ref(), now) {
@@ -535,14 +541,14 @@ pub async fn embed_pending(
                     write(store, n, &tag, v).await?;
                 }
             }
-            Err(EmbedError::Rejected(_)) if provider.probe().await.is_ok() => {
+            Err(EmbedError::BadInput(_)) if provider.probe().await.is_ok() => {
                 for (n, text) in notes.iter().zip(&texts) {
                     match provider
                         .embed(std::slice::from_ref(text), Purpose::Document)
                         .await
                     {
                         Ok(v) => write(store, n, &tag, &v[0]).await?,
-                        Err(EmbedError::Rejected(_)) => write(store, n, &tag, &[]).await?,
+                        Err(EmbedError::BadInput(_)) => write(store, n, &tag, &[]).await?,
                         Err(e) => {
                             record(store, before.as_ref(), Err(&e), now).await;
                             return Ok(());
@@ -582,13 +588,11 @@ pub async fn query_embedding(
     }
     let texts = [query.to_string()];
     let answer = match provider(store, secret_key, &config).await {
-        Ok(p) => tokio::time::timeout(QUERY_TIMEOUT, p.embed(&texts, Purpose::Query))
-            .await
-            .unwrap_or_else(|_| {
-                Err(EmbedError::Unreachable(
-                    "the provider took longer than the query timeout".into(),
-                ))
-            }),
+        Ok(p) => match tokio::time::timeout(QUERY_TIMEOUT, p.embed(&texts, Purpose::Query)).await {
+            Ok(a) => a,
+            // Slow is not down: the job, with its longer timeout, may still get answers.
+            Err(_) => return None,
+        },
         Err(e) => Err(e),
     };
     match answer {
@@ -596,6 +600,8 @@ pub async fn query_embedding(
             model: config.model_tag(),
             vector: v.into_iter().next()?,
         }),
+        // A query the model refuses says nothing about the provider.
+        Err(EmbedError::BadInput(_)) => None,
         Err(e) => {
             record(store, before.as_ref(), Err(&e), now).await;
             None

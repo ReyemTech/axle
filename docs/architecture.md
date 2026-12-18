@@ -653,11 +653,12 @@ What used to hold the server to one replica, and where it lives now:
   their in-process locks. Routing that contends for one project's sessions
   (`WakeService::lock_projects`) holds a lock per project, and **Merge PR** from the task
   page (`DeliveryService::merge_from_ui`) one per task, so two replicas never route the same
-  project's sessions at once or submit one task's merge twice. On Postgres each is a
+  project's sessions at once or submit one task's merge twice; the findings embeddings pass
+takes one per scope, so worker replicas never embed the same notes twice. On Postgres each is a
   transaction-level advisory lock (`(class, hashtext(schema:scope:key))`,
-  classes "axlq" for routing and "axlu" for merges, apart from every other lock class and
+  classes "axlq" for routing, "axlu" for merges and "axlh" for embeddings, apart from every other lock class and
   from the leader lease's one-key lock), held by a transaction on a dedicated lock pool per
-  kind (4 connections for routing, 2 for merges, per replica: `postgres::locks::pool_size`,
+  kind (4 connections for routing, 2 for merges, 2 for embeddings, per replica: `postgres::locks::pool_size`,
   outside `AXL_DB_POOL_SIZE`, so holders never starve the queries they serialise and slow
   merges never block routing). A caller tries all its keys at once
   (`pg_try_advisory_xact_lock`); one that misses any releases what it got and its

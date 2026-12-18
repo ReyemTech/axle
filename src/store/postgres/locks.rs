@@ -27,12 +27,12 @@ use super::PostgresStore;
 /// one for its duration (a caller waiting for a lock holds one only for each short try);
 /// the in-process locks in front (`WakeService`, `DeliveryService`) queue a second caller
 /// for the same project or task inside the replica. The pools connect lazily and count
-/// toward the database's `max_connections`: up to 7 per replica.
+/// toward the database's `max_connections`: up to 8 per replica.
 pub fn pool_size(kind: ClusterLock) -> u32 {
     match kind {
         ClusterLock::WakeRouting => 4,
         ClusterLock::UiMerge => 2,
-        ClusterLock::FindingsEmbeddings => 1,
+        ClusterLock::FindingsEmbeddings => 2,
     }
 }
 
