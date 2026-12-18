@@ -499,14 +499,18 @@ impl Transport {
             None => lane.charge(Api::Graphql, 1),
         }
         drop(reservation);
-        // An object looked up below the repository that does not exist (`pullRequest(number:)`
-        // for a deleted PR) is `NOT_FOUND` beside `null` data: answered as that `null`, so the
-        // caller tells a missing PR from a missing repository.
+        // `repository.pullRequest(number:)` for a PR the repository does not have is
+        // `NOT_FOUND` beside `null` data: answered as that `null`, so the caller tells a
+        // missing PR from a missing repository. Any other error is an error.
         let nested_missing = envelope.data.is_some()
-            && envelope
-                .errors
-                .iter()
-                .all(|e| e.kind.as_deref() == Some("NOT_FOUND") && e.path.len() > 1);
+            && envelope.errors.iter().all(|e| {
+                e.kind.as_deref() == Some("NOT_FOUND")
+                    && e.path
+                        == [
+                            serde_json::json!("repository"),
+                            serde_json::json!("pullRequest"),
+                        ]
+            });
         if !envelope.errors.is_empty() && !nested_missing {
             let err = classify_graphql(&envelope.errors, now);
             lane.note_limit(&err);

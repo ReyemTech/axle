@@ -20,6 +20,9 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, parse_text, scope_lock};
 
+/// Serializes `mark_pr_gone` with `clear_found_prs` within a scope.
+const PR_GONE_LOCK: i32 = 0x6178_6c67; // "axlg"
+
 macro_rules! work_cols {
     () => {
         "id, forge, host, repo_path, number, reason, priority, origin, origin_detail, state, \
@@ -519,6 +522,9 @@ impl PostgresStore {
 
     pub(super) async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
+        // Serialized with `clear_found_prs`: a snapshot committed while this mark checks for
+        // one is then either seen here or swept after this commits.
+        scope_lock(&mut tx, PR_GONE_LOCK).await?;
         sqlx::query(
             "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
              SELECT $1, $2, $3, $4, $5
@@ -548,6 +554,7 @@ impl PostgresStore {
         repo_path: &str,
     ) -> StoreResult<u64> {
         let mut tx = begin(&self.db).await?;
+        scope_lock(&mut tx, PR_GONE_LOCK).await?;
         let n = sqlx::query(
             "DELETE FROM pr_gone g
               WHERE g.forge = $1 AND g.host = $2 AND g.repo_path = $3

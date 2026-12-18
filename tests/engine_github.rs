@@ -973,6 +973,17 @@ async fn observe_one_not_found_pr_is_none_but_a_missing_repo_is_an_error() {
             .unwrap_err(),
         ObserveError::NotFound
     );
+    // A NOT_FOUND on any other field is an error, never a missing PR.
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest", "author"],
+                "message": "Could not resolve to a User."}]
+        }))],
+    );
+    assert!(f.observe_one(&forge_repo(&stub), 9, None).await.is_err());
 }
 
 #[tokio::test]
