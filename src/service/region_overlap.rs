@@ -165,7 +165,11 @@ pub fn order<'a>(a: &'a Side, b: &'a Side) -> (&'a Side, &'a Side, &'static str)
 }
 
 /// The reasons `order` gives.
-const WHYS: [&str; 3] = ["its PR is older", "it has an open PR", "it was created first"];
+const WHYS: [&str; 3] = [
+    "its PR is older",
+    "it has an open PR",
+    "it was created first",
+];
 
 /// The first task's short id and the reason in a note `note_body` wrote: the order the pair
 /// was told, which stays even when the PRs change later (the note is written once).
@@ -388,7 +392,10 @@ mod tests {
                 assert_eq!(recorded_order(&body), Some((first.as_str(), why)), "{body}");
             }
         }
-        assert_eq!(recorded_order("Recommended order: x first (made up), then y."), None);
+        assert_eq!(
+            recorded_order("Recommended order: x first (made up), then y."),
+            None
+        );
     }
 
     #[test]

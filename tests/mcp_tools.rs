@@ -4237,7 +4237,11 @@ store_matrix!(overlap_note_follows_each_pairs_order, |store: Arc<
         json!({"id": mine_id, "paths": ["src/store/mod.rs"]}),
     )
     .await;
-    assert_eq!(updated["overlaps"].as_array().unwrap().len(), 3, "{updated}");
+    assert_eq!(
+        updated["overlaps"].as_array().unwrap().len(),
+        3,
+        "{updated}"
+    );
     let note = updated["overlap_note"].as_str().unwrap();
     let short = |id: &str| format!("axl-{}", &id[id.len() - 8..]);
     // The pair notes: #3 before mine, mine before #9 and before the task with no PR.
@@ -4246,11 +4250,17 @@ store_matrix!(overlap_note_follows_each_pairs_order, |store: Arc<
         "{note}"
     );
     assert!(
-        note.contains(&format!("Ahead of {} you go first (yours: its PR is older)", short(&ids[1]))),
+        note.contains(&format!(
+            "Ahead of {} you go first (yours: its PR is older)",
+            short(&ids[1])
+        )),
         "{note}"
     );
     assert!(
-        note.contains(&format!("Ahead of {} you go first (yours: it has an open PR)", short(&ids[2]))),
+        note.contains(&format!(
+            "Ahead of {} you go first (yours: it has an open PR)",
+            short(&ids[2])
+        )),
         "{note}"
     );
     // Stack on the one that goes first, never on the newest PR, which stacks on mine.
@@ -4268,74 +4278,75 @@ store_matrix!(overlap_note_follows_each_pairs_order, |store: Arc<
     }
 });
 
-store_matrix!(overlap_note_keeps_the_order_the_thread_note_gave, |store: Arc<
-    dyn Store,
->| async move {
-    use axle::domain::{Actor, Address, Importance, Message, MessageId, MessageKind};
-    let server = start(store).await;
-    let a = server.agent("mac", "claude-code").await;
-    let d = server.agent("box", "claude-code").await;
-    let mine = ok(&d, "task_create", json!({"title": "Mine", "body": ""})).await;
-    let mine_id = mine["id"].as_str().unwrap();
-    ok(&d, "task_claim", json!({"id": mine_id})).await;
-    let other = ok(&a, "task_create", json!({"title": "Other", "body": ""})).await;
-    let other_id = other["id"].as_str().unwrap();
-    ok(
-        &a,
-        "task_claim",
-        json!({"id": other_id, "paths": ["src/store/**"]}),
-    )
-    .await;
-    let short = |id: &str| format!("axl-{}", &id[id.len() - 8..]);
-    // The note was written before either had a PR: mine, created first, goes first. Its PR
-    // opened since would put it first now, but the pair was already told.
-    let me: TaskId = mine_id.parse().unwrap();
-    let task = server.store.get_task(me).await.unwrap().unwrap();
-    server
-        .store
-        .insert_message_once(&Message {
-            id: MessageId::new(),
-            project_id: Some(task.project_id),
-            from: Actor::Human,
-            to: Address::Task(me),
-            subject: Some(format!("Same code as task {}", short(other_id))),
-            body: format!(
-                "Task {} changes the same code as this task: both change lines 10–20 of \
+store_matrix!(
+    overlap_note_keeps_the_order_the_thread_note_gave,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::{Actor, Address, Importance, Message, MessageId, MessageKind};
+        let server = start(store).await;
+        let a = server.agent("mac", "claude-code").await;
+        let d = server.agent("box", "claude-code").await;
+        let mine = ok(&d, "task_create", json!({"title": "Mine", "body": ""})).await;
+        let mine_id = mine["id"].as_str().unwrap();
+        ok(&d, "task_claim", json!({"id": mine_id})).await;
+        let other = ok(&a, "task_create", json!({"title": "Other", "body": ""})).await;
+        let other_id = other["id"].as_str().unwrap();
+        ok(
+            &a,
+            "task_claim",
+            json!({"id": other_id, "paths": ["src/store/**"]}),
+        )
+        .await;
+        let short = |id: &str| format!("axl-{}", &id[id.len() - 8..]);
+        // The note was written before either had a PR: mine, created first, goes first. Its PR
+        // opened since would put it first now, but the pair was already told.
+        let me: TaskId = mine_id.parse().unwrap();
+        let task = server.store.get_task(me).await.unwrap().unwrap();
+        server
+            .store
+            .insert_message_once(&Message {
+                id: MessageId::new(),
+                project_id: Some(task.project_id),
+                from: Actor::Human,
+                to: Address::Task(me),
+                subject: Some(format!("Same code as task {}", short(other_id))),
+                body: format!(
+                    "Task {} changes the same code as this task: both change lines 10–20 of \
                  `src/store/mod.rs`. Recommended order: {} first (it was created first), then {}.",
-                short(other_id),
-                short(mine_id),
+                    short(other_id),
+                    short(mine_id),
+                    short(other_id)
+                ),
+                importance: Importance::Normal,
+                task_id: Some(me),
+                reply_to: None,
+                created_at: server.clock.now(),
+                kind: MessageKind::System,
+                options: Vec::new(),
+            })
+            .await
+            .unwrap();
+        open_pr(&server, &a, other_id, 9, "feat/other").await;
+        hunks(&*server.store, other_id, "feat/other", [10, 20]).await;
+        hunks(&*server.store, mine_id, "feat/mine", [15, 30]).await;
+        let updated = ok(
+            &d,
+            "task_update",
+            json!({"id": mine_id, "paths": ["src/store/mod.rs"]}),
+        )
+        .await;
+        let note = updated["overlap_note"].as_str().unwrap();
+        assert!(
+            note.contains(&format!(
+                "Ahead of {} you go first (yours: it was created first)",
                 short(other_id)
-            ),
-            importance: Importance::Normal,
-            task_id: Some(me),
-            reply_to: None,
-            created_at: server.clock.now(),
-            kind: MessageKind::System,
-            options: Vec::new(),
-        })
-        .await
-        .unwrap();
-    open_pr(&server, &a, other_id, 9, "feat/other").await;
-    hunks(&*server.store, other_id, "feat/other", [10, 20]).await;
-    hunks(&*server.store, mine_id, "feat/mine", [15, 30]).await;
-    let updated = ok(
-        &d,
-        "task_update",
-        json!({"id": mine_id, "paths": ["src/store/mod.rs"]}),
-    )
-    .await;
-    let note = updated["overlap_note"].as_str().unwrap();
-    assert!(
-        note.contains(&format!(
-            "Ahead of {} you go first (yours: it was created first)",
-            short(other_id)
-        )),
-        "{note}"
-    );
-    assert!(!note.contains("start your branch from"), "{note}");
-    a.cancel().await.unwrap();
-    d.cancel().await.unwrap();
-});
+            )),
+            "{note}"
+        );
+        assert!(!note.contains("start your branch from"), "{note}");
+        a.cancel().await.unwrap();
+        d.cancel().await.unwrap();
+    }
+);
 
 store_matrix!(update_with_paths_replaces_the_set, |store: Arc<
     dyn Store,
