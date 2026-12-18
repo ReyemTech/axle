@@ -198,6 +198,7 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.pr_labels` | per project | JSON `{"mode": "shadow" \| "live", "names": {key: name}}` | `{"mode":"shadow","names":{}}` | Plan or reconcile Axle-owned labels on linked pull requests. Live mode requires GitHub App Issues: write. A key is one of `axle`, `feature`, `bug`, `performance`, `refactor`, `docs`, `tests`, `chore`, `ci`, `build`, `security`, `breaking`, `release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked`, `agent` (the prefix of `agent:<harness>`); a key not named keeps its default name, the key itself. The web UI edits it as a mode and `key = Name` lines. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
+| `delivery.auto_restack` | per project | `off`, `shadow`, `on` | `shadow` | When a stacked parent PR is force-pushed: `on` rebases a child onto the new head with the write credential when its own commits touch none of the paths the rewrite changed, leased on the child head Axle last saw, and otherwise sends the restack note; `shadow` records what it would do on the Engine page; `off` only sends the note. See [Auto-restack](delivery.md#auto-restack). |
 
 `delivery.auto_merge_tiers` rules: a path matching a `high` glob is high even when a `low`
 glob matches it too; a path matching neither takes `default`; a renamed file is checked with

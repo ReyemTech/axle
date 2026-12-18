@@ -701,6 +701,8 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("review.request_as", "none") => "Nobody: don't request reviews",
         ("delivery.auto_merge", "shadow") => "Shadow: record what it would merge",
         ("delivery.auto_merge", "on") => "On: merge when every gate passes",
+        ("delivery.auto_restack", "shadow") => "Shadow: record what it would restack",
+        ("delivery.auto_restack", "on") => "On: restack when it applies cleanly",
         ("delivery.auto_merge_tiers.default", "low") => "Low risk",
         ("delivery.pr_labels.mode", "shadow") => "Shadow: record the labels it would apply",
         ("delivery.pr_labels.mode", "live") => {

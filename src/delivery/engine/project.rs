@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use super::auto_restack::{self, RestackAsk, RestackPlan, Restacker};
 use super::forge::{Forge, ObserveError, RecentChange};
 use super::handle::EngineHandle;
 use super::model::{
@@ -25,7 +26,9 @@ use crate::domain::{
 use crate::events::{Event, EventBus};
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
-use crate::store::{BranchSide, InFlight};
+use crate::store::{
+    ActionMode, ActionOutcome, BranchSide, DecisionKind, EngineActionWrite, InFlight,
+};
 use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
 
 /// The health scope of the read credential (project scopes are project ids).
@@ -33,6 +36,43 @@ pub const TOKEN_SCOPE: &str = "token";
 
 /// Fields a restack or retarget reads: while one is stale, both wait for a full read.
 const MOVE_FIELDS: FieldSet = FieldSet::of(&[SnapField::Head, SnapField::Base, SnapField::Commits]);
+
+/// The engine log's idempotency key of the auto-restack of PR `url` onto parent head `tip`.
+fn auto_restack_key(url: &str, tip: &str) -> String {
+    format!("{}:{url}:{tip}", auto_restack::RULE)
+}
+
+/// What an auto-restack attempt leaves to the restack loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restacked {
+    /// Axle pushed it and told the owner: claim the restack.
+    Pushed,
+    /// The note is the way.
+    Note,
+    /// The push may have landed: neither note nor claim; the next pass looks again.
+    Retry,
+}
+
+/// Unclear push answers one restack retries before it falls back to the note.
+const AMBIGUOUS_RETRIES: usize = 3;
+
+/// What every auto-restack row of one decision shares.
+struct RestackLog<'a> {
+    key: crate::store::PrKey,
+    seen: &'a str,
+    child: &'a InFlight,
+    live: bool,
+    detail: serde_json::Value,
+}
+
+/// How an auto-restack decision is logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    Skip,
+    Would,
+    Done,
+    Failed,
+}
 
 /// The longest check name kept in a failing list.
 const CHECK_NAME_MAX: usize = 100;
@@ -48,6 +88,8 @@ pub struct Projector {
     forge: Option<Arc<dyn Forge>>,
     /// Opens and closes PR follow-up subtasks (`service::delivery::followup`); none without.
     tasks: Option<Arc<crate::service::tasks::TaskService>>,
+    /// Plans and performs `delivery.auto_restack`; none without (the note only).
+    restacker: Option<Arc<dyn Restacker>>,
 }
 
 /// `owner/name` the way Axle's PR rows hold it (lowercased by `RepoRef`).
@@ -232,7 +274,14 @@ impl Projector {
             events: None,
             forge: None,
             tasks: None,
+            restacker: None,
         }
+    }
+
+    /// Restacks a child PR itself where `delivery.auto_restack` allows it.
+    pub fn with_restacker(mut self, restacker: Arc<dyn Restacker>) -> Self {
+        self.restacker = Some(restacker);
+        self
     }
 
     /// Opens and closes PR follow-up subtasks with `tasks`.
@@ -482,6 +531,20 @@ impl Projector {
                     }
                 }
             }
+            if branches.len() == 1
+                && self
+                    .auto_restacked(
+                        child,
+                        (child_number, child_ref),
+                        child_head,
+                        (number, parent_ref),
+                        (old_head, new_head),
+                    )
+                    .await?
+            {
+                store.claim_restack(&child.pr.url, new_head).await?;
+                continue;
+            }
             // The child may have been rebased onto this exact parent head before this
             // observation. Treat that as a completed restack so the parent projection can
             // advance instead of retrying forever because no old parent tip remains in the
@@ -506,6 +569,37 @@ impl Projector {
                     Err(_) => return Ok(false),
                     Ok(Some(false) | None) => {}
                 }
+            }
+            // Not with ownerless branches below it: those are the note's to carry.
+            let auto = if branches.len() == 1 {
+                self.auto_restack(
+                    snap,
+                    child,
+                    (child_number, child_ref),
+                    (
+                        child_head,
+                        latest_child
+                            .as_ref()
+                            .and_then(|c| c.change.cross_repository),
+                    ),
+                    (number, parent_ref),
+                    (old_head, new_head),
+                )
+                .await?
+            } else {
+                Restacked::Note
+            };
+            match auto {
+                Restacked::Pushed => {
+                    store.claim_restack(&child.pr.url, new_head).await?;
+                    continue;
+                }
+                // The push may have landed: no note until the next pass can tell.
+                Restacked::Retry => {
+                    complete = false;
+                    continue;
+                }
+                Restacked::Note => {}
             }
             let branches: Vec<(&str, &str)> = branches
                 .iter()
@@ -574,6 +668,297 @@ impl Projector {
             store.claim_restack(&child.pr.url, new_head).await?;
         }
         Ok(complete)
+    }
+
+    /// `delivery.auto_restack` for one child PR of a force-pushed parent: `true` when Axle
+    /// restacked and pushed it (its owner is told), `false` when the restack note is still
+    /// the way (off, shadow, the child moved since Axle saw it, not certain to apply cleanly,
+    /// or any error: fail closed). Each decision but `off` goes to the engine log.
+    async fn auto_restack(
+        &self,
+        snap: &PrSnapshot,
+        child: &InFlight,
+        (child_number, child_ref): (i64, &str),
+        (child_head, cross_repository): (Option<&str>, Option<bool>),
+        (parent_number, parent_ref): (i64, &str),
+        (old_head, new_head): (&str, &str),
+    ) -> Result<Restacked, DeliveryError> {
+        let Some(restacker) = &self.restacker else {
+            return Ok(Restacked::Note);
+        };
+        let store = self.delivery.store();
+        let mode = crate::service::settings::effective(&**store, Some(child.task.project_id))
+            .await?
+            .auto_restack();
+        if mode == "off" {
+            return Ok(Restacked::Note);
+        }
+        let live = mode == "on";
+        let Some(repo) = RepoRef::parse(&snap.repo.path) else {
+            return Ok(Restacked::Note);
+        };
+        let seen = child.pr.head_sha.as_deref().unwrap_or_default();
+        let ask = RestackAsk {
+            repo: &repo,
+            branch: child_ref,
+            old_parent: old_head,
+            new_parent: new_head,
+            child_head: seen,
+            deadline: std::time::Instant::now() + auto_restack::DEADLINE,
+        };
+        let log = RestackLog {
+            key: snap.repo.key(child_number),
+            seen,
+            child,
+            live,
+            detail: serde_json::json!({
+                "parent_number": parent_number,
+                "old_parent_tip": old_head,
+                "new_parent_tip": new_head,
+            }),
+        };
+        let what = format!("restack #{child_number} onto #{parent_number}'s new head");
+        let mut retry = false;
+        let (outcome, reason, class) = if cross_repository != Some(false) {
+            // The write names the branch in the parent's repository: a fork's branch of the
+            // same name is not the PR's head.
+            (
+                Logged::Skip,
+                format!("not {what}: its branch is not confirmed in this repository"),
+                None,
+            )
+        } else if seen.is_empty() || !child_head.is_some_and(|h| h.eq_ignore_ascii_case(seen)) {
+            // Never clobber a push Axle has not seen.
+            (
+                Logged::Skip,
+                format!("not {what}: its head moved since Axle last saw it"),
+                None,
+            )
+        } else {
+            match tokio::time::timeout_at(ask.deadline.into(), restacker.plan(&ask)).await {
+                Err(_) => (
+                    Logged::Failed,
+                    format!("not {what}: the check timed out"),
+                    Some("deadline".to_string()),
+                ),
+                Ok(Err(class)) => (
+                    Logged::Failed,
+                    format!("not {what}: the check failed"),
+                    Some(class),
+                ),
+                Ok(Ok(RestackPlan::Fallback(why))) => {
+                    (Logged::Skip, format!("not {what}: {why}"), None)
+                }
+                Ok(Ok(RestackPlan::Clean { .. })) if !live => (
+                    Logged::Would,
+                    format!("would {what}: it applies cleanly"),
+                    None,
+                ),
+                Ok(Ok(RestackPlan::Clean { commits, overlay })) => {
+                    let built = tokio::time::timeout_at(
+                        ask.deadline.into(),
+                        restacker.build(&ask, &commits, &overlay),
+                    )
+                    .await;
+                    match built {
+                        Err(_) => (
+                            Logged::Failed,
+                            format!("not {what}: the rebuild timed out"),
+                            Some("deadline".to_string()),
+                        ),
+                        Ok(Err(class)) => (
+                            Logged::Failed,
+                            format!("not {what}: the rebuild failed"),
+                            Some(class),
+                        ),
+                        Ok(Ok(head)) => {
+                            // The intent goes in before the branch moves, so a failure after a
+                            // push that landed is found by `auto_restacked` (no row: no push).
+                            self.log_restack(
+                                &log,
+                                Logged::Would,
+                                &format!("{what}: pushing {head}"),
+                                None,
+                                Some(&head),
+                            )
+                            .await?;
+                            // Not under the timeout: an update cut off in flight may still land.
+                            match restacker.push(&ask, &head).await {
+                                Ok(()) => {
+                                    (Logged::Done, format!("{what}: pushed {head}"), Some(head))
+                                }
+                                // No answer, or a server error: GitHub may have moved the
+                                // branch. Retried (recovered from the intent row if it did),
+                                // up to `AMBIGUOUS_RETRIES` times, before the note.
+                                Err(class)
+                                    if matches!(
+                                        class.as_str(),
+                                        "unreachable" | "server" | "decode" | "unexpected"
+                                    ) && self.ambiguous_pushes(&log).await?
+                                        < AMBIGUOUS_RETRIES =>
+                                {
+                                    retry = true;
+                                    (
+                                        Logged::Failed,
+                                        format!("{what}: the push may have landed; checking again"),
+                                        Some(class),
+                                    )
+                                }
+                                Err(class) => (
+                                    Logged::Failed,
+                                    format!("not {what}: the push failed"),
+                                    Some(class),
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let done = outcome == Logged::Done;
+        // On `Done` the third word is the pushed head, not an error class.
+        let (class, pushed) = if done { (None, class) } else { (class, None) };
+        let logged = self
+            .log_restack(&log, outcome, &reason, class.as_deref(), pushed.as_deref())
+            .await;
+        match (logged, pushed) {
+            (Err(e), Some(_)) => return Err(e.into()),
+            (Err(e), None) => eprintln!(
+                "axl: auto-restack log of {}#{child_number}: {e}",
+                snap.repo.path
+            ),
+            (Ok(_), Some(pushed)) => {
+                self.delivery
+                    .note_auto_restacked(
+                        &child.task,
+                        child_number,
+                        child_ref,
+                        parent_number,
+                        parent_ref,
+                        (old_head, new_head),
+                        &pushed,
+                    )
+                    .await?;
+            }
+            (Ok(_), None) => {}
+        }
+        Ok(if done {
+            Restacked::Pushed
+        } else if retry {
+            Restacked::Retry
+        } else {
+            Restacked::Note
+        })
+    }
+
+    /// How many pushes of this restack already ended without a clear answer.
+    async fn ambiguous_pushes(&self, log: &RestackLog<'_>) -> Result<usize, DeliveryError> {
+        let new_head = log.detail["new_parent_tip"].as_str().unwrap_or_default();
+        Ok(self
+            .delivery
+            .store()
+            .list_engine_actions(&crate::store::EngineActionFilter {
+                idempotency_key: Some(auto_restack_key(&log.child.pr.url, new_head)),
+                outcome: Some(ActionOutcome::Failed),
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await?
+            .iter()
+            .filter(|r| r.reason.ends_with("checking again"))
+            .count())
+    }
+
+    /// One auto-restack row in the engine log; `pushed`: the rebuilt head it moves (or
+    /// moved) the branch to.
+    async fn log_restack(
+        &self,
+        log: &RestackLog<'_>,
+        outcome: Logged,
+        reason: &str,
+        class: Option<&str>,
+        pushed: Option<&str>,
+    ) -> Result<(), crate::store::StoreError> {
+        let (decision, out) = match outcome {
+            Logged::Skip => (DecisionKind::Skip, ActionOutcome::Skipped),
+            Logged::Would => (DecisionKind::Action, ActionOutcome::Pending),
+            Logged::Done => (DecisionKind::Action, ActionOutcome::Done),
+            Logged::Failed => (DecisionKind::Action, ActionOutcome::Failed),
+        };
+        let mut detail = log.detail.clone();
+        detail["pushed"] = serde_json::json!(pushed);
+        let new_head = log.detail["new_parent_tip"].as_str().unwrap_or_default();
+        self.delivery
+            .store()
+            .record_engine_action(&EngineActionWrite {
+                key: &log.key,
+                head_sha: log.seen,
+                rule: auto_restack::RULE,
+                task_id: Some(log.child.task.id.as_uuid()),
+                decision,
+                action_kind: Some("restack"),
+                idempotency_key: Some(&auto_restack_key(&log.child.pr.url, new_head)),
+                reason,
+                mode: if log.live {
+                    ActionMode::Live
+                } else {
+                    ActionMode::Shadow
+                },
+                outcome: out,
+                error_class: class,
+                credential: None,
+                detail: &detail,
+                source: None,
+                now: self.delivery.clock().now(),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether Axle already pushed this child's restack onto `new_head`: a `Done` row in the
+    /// engine log, or the intent row of a push whose head the child now has. Its note is
+    /// posted again if it was lost (it is posted once), so a failure after the push never
+    /// leaves the owner untold.
+    async fn auto_restacked(
+        &self,
+        child: &InFlight,
+        (child_number, child_ref): (i64, &str),
+        child_head: Option<&str>,
+        (parent_number, parent_ref): (i64, &str),
+        (old_head, new_head): (&str, &str),
+    ) -> Result<bool, DeliveryError> {
+        if self.restacker.is_none() {
+            return Ok(false);
+        }
+        let rows = self
+            .delivery
+            .store()
+            .list_engine_actions(&crate::store::EngineActionFilter {
+                idempotency_key: Some(auto_restack_key(&child.pr.url, new_head)),
+                include_terminal_skips: true,
+                ..Default::default()
+            })
+            .await?;
+        let Some(pushed) = rows.iter().find_map(|r| {
+            let pushed = r.detail["pushed"].as_str()?;
+            (r.outcome == ActionOutcome::Done
+                || child_head.is_some_and(|h| h.eq_ignore_ascii_case(pushed)))
+            .then(|| pushed.to_string())
+        }) else {
+            return Ok(false);
+        };
+        self.delivery
+            .note_auto_restacked(
+                &child.task,
+                child_number,
+                child_ref,
+                parent_number,
+                parent_ref,
+                (old_head, new_head),
+                &pushed,
+            )
+            .await?;
+        Ok(true)
     }
 
     /// The branch may have received ordinary commits after the last parent rewrite, without
