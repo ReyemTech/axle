@@ -3832,14 +3832,14 @@ store_matrix!(claim_with_paths_reports_overlaps, |store: Arc<
     // Declared by its holder, not from a PR.
     assert_eq!(o["sources"], json!(["declared"]));
     assert_eq!(o["pr"], json!(null));
-    // No PR and no workspace branch: nothing to stack on, so coordinate or wait.
     assert_eq!(o["branch"], json!(null));
+    // Only the paths overlap: work in parallel, no stacking or waiting.
     let note = claimed["overlap_note"].as_str().unwrap();
+    assert!(note.contains("work in parallel"), "{note}");
     assert!(
-        note.contains("thread") && note.contains("or wait"),
+        !note.contains("gh stack") && !note.contains("start your branch"),
         "{note}"
     );
-    assert!(!note.contains("gh stack"), "{note}");
     a.cancel().await.unwrap();
     b.cancel().await.unwrap();
 });
@@ -3935,6 +3935,12 @@ store_matrix!(
                 && note.contains("lines 15–20 of `src/store/mod.rs`"),
             "{note}"
         );
+        // Same code: follow the thread note's order; no branch to stack on, so coordinate.
+        assert!(
+            note.contains("Follow the order") && note.contains("or wait"),
+            "{note}"
+        );
+        assert!(!note.contains("work in parallel"), "{note}");
 
         // Other code of the same file: quiet.
         hunks(&*store, second_id, "feat/two", [40, 50]).await;
@@ -4056,19 +4062,13 @@ store_matrix!(
             o["paths"][0].as_str().unwrap().contains("src/store/mod.rs"),
             "{o}"
         );
-        // Its PR's head branch, to stack on, named in the note.
+        // Its PR's head branch is known, but only the paths overlap: no stacking advice.
         assert_eq!(o["branch"], "feat/x");
+        assert_eq!(o["severity"], "paths");
         let note = claimed["overlap_note"].as_str().unwrap();
         assert!(note.contains("open PR"), "{note}");
-        assert!(
-            note.contains("start your branch from `feat/x`")
-                && note.contains("PR #7")
-                && note.contains("origin/feat/x")
-                && note.contains("base `feat/x`")
-                && note.contains("gh stack rebase"),
-            "{note}"
-        );
-        assert!(!note.contains("or wait"), "{note}");
+        assert!(note.contains("work in parallel"), "{note}");
+        assert!(!note.contains("start your branch from"), "{note}");
         a.cancel().await.unwrap();
         b.cancel().await.unwrap();
     }
@@ -4137,6 +4137,20 @@ store_matrix!(overlaps_advise_stacking_on_the_newest_pr, |store: Arc<
 
     let d = server.agent("box", "claude-code").await;
     let mine = ok(&d, "task_create", json!({"title": "Mine", "body": ""})).await;
+    // Every branch changes the same code as mine: only then does the note advise stacking.
+    for (id, branch) in ids
+        .iter()
+        .zip(["feat/older", "feat/newer", "feat/unpushed"])
+    {
+        hunks(&*server.store, id, branch, [10, 20]).await;
+    }
+    hunks(
+        &*server.store,
+        mine["id"].as_str().unwrap(),
+        "feat/mine",
+        [15, 30],
+    )
+    .await;
     let claimed = ok(
         &d,
         "task_claim",

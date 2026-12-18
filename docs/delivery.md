@@ -1513,8 +1513,9 @@ open your PR with that branch as the base. Axle registers the GitHub stack itsel
 [GitHub stacks](#github-stacks)), so agents do not run `gh stack init` or `gh stack submit`;
 without a write credential the task thread gets the commands; when the setting is off or a
 PR in the chain is a draft or shares a base with another, run `gh stack init --base <trunk>
-<branches…> && gh stack submit` yourself. The `overlap_note` on `task_claim` and `task_update`, and the `axl guard` warning,
-say this when your paths overlap a task that has a branch.
+<branches…> && gh stack submit` yourself. The `axl guard` warning says this when your paths overlap a task that has a branch; the
+`overlap_note` on `task_claim` and `task_update` says it only when the overlap is the same
+code (`severity` `same_region`), and says to work in parallel when only the paths overlap.
 
 When a stacked PR conflicts, its task thread gives restack commands
 (`gh stack checkout <PR URL> && gh stack rebase --upstack && git push --force-with-lease

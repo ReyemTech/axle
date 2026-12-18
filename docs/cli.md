@@ -203,8 +203,8 @@ axl guard: staged files overlap 1 other live task in this project (warning only;
 ```
 
 When an overlapping task's branch is known (its open PR's head, or its recorded workspace
-branch), the last line advises stacking on it instead, naming the branch, the same advice as
-`task_claim`'s [`overlap_note`](mcp-tools.md#file-reservations):
+branch), the last line advises stacking on it instead, naming the branch, the advice
+`task_claim`'s [`overlap_note`](mcp-tools.md#file-reservations) gives a same-code overlap:
 
 ```text
   Stack on it rather than wait: start your branch from `feat/axl-8a045c4c-store` (axl-8a045c4c, PR #41) and open your PR with base `feat/axl-8a045c4c-store`. Axle registers the GitHub stack when `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base with another; otherwise run `gh stack init --base main <branches…> && gh stack submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your branch and push only your branch with `git push --force-with-lease` (or `git rebase --onto origin/main origin/feat/axl-8a045c4c-store` before a fetch prunes `origin/feat/axl-8a045c4c-store`). Never merge their PR yourself; reservations warn, they never block. Tell its holder in that task's thread (task_post).
