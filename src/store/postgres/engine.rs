@@ -20,6 +20,9 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, parse_text, scope_lock};
 
+/// Serializes `mark_pr_gone` with `clear_found_prs` within a scope.
+const PR_GONE_LOCK: i32 = 0x6178_6c67; // "axlg"
+
 macro_rules! work_cols {
     () => {
         "id, forge, host, repo_path, number, reason, priority, origin, origin_detail, state, \
@@ -515,6 +518,84 @@ impl PostgresStore {
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter().map(snapshot_from).collect()
+    }
+
+    pub(super) async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        // Serialized with `clear_found_prs`: a snapshot committed while this mark checks for
+        // one is then either seen here or swept after this commits.
+        scope_lock(&mut tx, PR_GONE_LOCK).await?;
+        sqlx::query(
+            "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
+             SELECT $1, $2, $3, $4, $5
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM pr_snapshots s
+                   WHERE s.forge = $1 AND s.host = $2 AND s.repo_path = $3
+                     AND s.number = $4
+                     AND COALESCE((s.snapshot ->> 'read_started_at')::timestamptz, s.taken_at)
+                         >= $5)
+             ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                 gone_at = excluded.gone_at
+             WHERE excluded.gone_at > pr_gone.gone_at",
+        )
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn clear_found_prs(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<u64> {
+        let mut tx = begin(&self.db).await?;
+        scope_lock(&mut tx, PR_GONE_LOCK).await?;
+        let n = sqlx::query(
+            "DELETE FROM pr_gone g
+              WHERE g.forge = $1 AND g.host = $2 AND g.repo_path = $3
+                AND EXISTS (
+                    SELECT 1 FROM pr_snapshots s
+                     WHERE s.scope_id = g.scope_id AND s.forge = g.forge AND s.host = g.host
+                       AND s.repo_path = g.repo_path AND s.number = g.number
+                       AND COALESCE((s.snapshot ->> 'read_started_at')::timestamptz, s.taken_at)
+                           >= g.gone_at)",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    pub(super) async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, OffsetDateTime)>> {
+        let rows = sqlx::query(
+            "SELECT number, gone_at FROM pr_gone
+              WHERE forge = $1 AND host = $2 AND repo_path = $3
+              ORDER BY number",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("number")?, r.try_get("gone_at")?)))
+            .collect()
     }
 
     pub(super) async fn open_snapshots_by_branch(

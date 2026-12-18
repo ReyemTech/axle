@@ -2412,6 +2412,22 @@ pub trait Store: Send + Sync {
         host: &str,
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
+    /// Marks `key` gone (a read started at `at` found no such PR), replacing an older mark,
+    /// unless a stored snapshot of it was read at or after `at` (its `read_started_at`, else
+    /// `taken_at`: a read as new found it). One guarded statement.
+    async fn mark_pr_gone(&self, key: &PrKey, at: OffsetDateTime) -> StoreResult<()>;
+    /// Clears every gone mark in one repo that a stored snapshot of the PR is at least as
+    /// new as (its read start, `read_started_at` else `taken_at`, `>= gone_at`: a read
+    /// found it again), in one statement; how many.
+    /// Run after storing reads, it also clears a mark an older read wrote meanwhile.
+    async fn clear_found_prs(&self, forge: &str, host: &str, repo_path: &str) -> StoreResult<u64>;
+    /// The PRs of one repo marked gone, by number, with when a read last found each gone.
+    async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, OffsetDateTime)>>;
     /// The stored snapshots of the open PRs in one repo whose `side` branch (head or base)
     /// is `branch`, linked to a task or not, highest number first. By `Head`, only PRs
     /// whose head is in this repository (`change.cross_repository` is `false`: a fork's

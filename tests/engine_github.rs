@@ -605,6 +605,32 @@ async fn observe_repo_rotates_past_the_page_cap() {
 }
 
 #[tokio::test]
+async fn rewind_puts_the_rotation_cursor_back() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    assert!(f.observe_repo(&repo, &known).await.unwrap().truncated);
+    // The engine could not store that pass: the next one reads its pages again.
+    f.rewind(&repo);
+    stub.clear();
+    let again = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&again), (1..=100).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":null"));
+    // Rewinding that pass puts back its start (the top); a second rewind changes nothing.
+    stub.clear();
+    f.rewind(&repo);
+    f.rewind(&repo);
+    let top = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&top), (1..=100).collect::<Vec<_>>());
+    // Without a rewind the rotation goes on past the cap.
+    stub.clear();
+    let next = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&next), (101..=120).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":\"c5\""));
+}
+
+#[tokio::test]
 async fn observe_repo_drops_a_rejected_cursor() {
     let stub = GithubStub::start().await;
     let known = script_rotation(&stub);
@@ -911,6 +937,53 @@ async fn observe_one_absent_pr_is_none() {
         f.observe_one(&forge_repo(&stub), 9, None).await.unwrap(),
         None
     );
+}
+
+// GitHub answers a missing PR number with `NOT_FOUND` beside null data: that is no PR,
+// while a repository the credential cannot see stays `NotFound`.
+#[tokio::test]
+async fn observe_one_not_found_pr_is_none_but_a_missing_repo_is_an_error() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest"],
+                "message": "Could not resolve to a PullRequest with the number of 9."}]
+        }))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None).await.unwrap(),
+        None
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": null},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository"],
+                "message": "Could not resolve to a Repository with the name 'acme/web'."}]
+        }))],
+    );
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None)
+            .await
+            .unwrap_err(),
+        ObserveError::NotFound
+    );
+    // A NOT_FOUND on any other field is an error, never a missing PR.
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest", "author"],
+                "message": "Could not resolve to a User."}]
+        }))],
+    );
+    assert!(f.observe_one(&forge_repo(&stub), 9, None).await.is_err());
 }
 
 #[tokio::test]

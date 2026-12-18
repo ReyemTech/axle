@@ -499,7 +499,19 @@ impl Transport {
             None => lane.charge(Api::Graphql, 1),
         }
         drop(reservation);
-        if !envelope.errors.is_empty() {
+        // `repository.pullRequest(number:)` for a PR the repository does not have is
+        // `NOT_FOUND` beside `null` data: answered as that `null`, so the caller tells a
+        // missing PR from a missing repository. Any other error is an error.
+        let nested_missing = envelope.data.is_some()
+            && envelope.errors.iter().all(|e| {
+                e.kind.as_deref() == Some("NOT_FOUND")
+                    && e.path
+                        == [
+                            serde_json::json!("repository"),
+                            serde_json::json!("pullRequest"),
+                        ]
+            });
+        if !envelope.errors.is_empty() && !nested_missing {
             let err = classify_graphql(&envelope.errors, now);
             lane.note_limit(&err);
             let name = self.served_name(repo);
@@ -839,8 +851,9 @@ pub fn classify(
     }
 }
 
-/// A `FORBIDDEN` error is a missing permission (naming the field path), `RATE_LIMITED` a
-/// primary limit; anything else is a rejected query.
+/// A `FORBIDDEN` error is a missing permission (naming the field path), `NOT_FOUND` a
+/// repository the credential cannot see (`NotFound`), `RATE_LIMITED` a primary limit;
+/// anything else is a rejected query.
 pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveError {
     if let Some(e) = errors
         .iter()
@@ -858,6 +871,13 @@ pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveErro
             credential: String::new(),
             permission: Some(format!("graphql: {}", path.join("."))),
         };
+    }
+    // `Could not resolve to a Repository`: the same answer as a REST 404.
+    if errors
+        .iter()
+        .any(|e| e.kind.as_deref() == Some("NOT_FOUND"))
+    {
+        return ObserveError::NotFound;
     }
     if errors
         .iter()
@@ -1362,6 +1382,13 @@ mod tests {
             ObserveError::RateLimited {
                 until: T0 + Duration::seconds(60)
             }
+        );
+        assert_eq!(
+            classify_graphql(
+                &[err(Some("NOT_FOUND"), &["repository", "pullRequest"])],
+                T0
+            ),
+            ObserveError::NotFound
         );
         assert_eq!(
             classify_graphql(&[err(None, &[])], T0),

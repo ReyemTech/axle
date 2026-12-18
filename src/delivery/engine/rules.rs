@@ -1813,6 +1813,17 @@ impl RulePass {
         let Some(stored) = self.store.pr_snapshot(&key).await? else {
             return Ok(());
         };
+        // The forge answered "not found" for it (deleted, or no longer visible): terminal
+        // until a read finds it again, so its last snapshot is not acted on.
+        if self
+            .store
+            .repo_prs_gone(&key.forge, &key.host, &key.repo_path)
+            .await?
+            .iter()
+            .any(|(n, _)| *n == number)
+        {
+            return Ok(());
+        }
         let source = stored
             .snapshot
             .get("source")

@@ -577,6 +577,10 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("rebuilt from the forge by the next reconcile"),
     },
     TableSpec {
+        name: "pr_gone",
+        decision: Decision::Skipped("rebuilt from the forge by the next reads"),
+    },
+    TableSpec {
         name: "engine_actions",
         decision: Decision::Skipped("operational log, not task history (call 7)"),
     },

@@ -2507,6 +2507,23 @@ impl Store for PostgresStore {
         PostgresStore::repo_pr_snapshots(self, forge, host, repo_path).await
     }
 
+    async fn mark_pr_gone(&self, key: &super::PrKey, at: time::OffsetDateTime) -> StoreResult<()> {
+        PostgresStore::mark_pr_gone(self, key, at).await
+    }
+
+    async fn clear_found_prs(&self, forge: &str, host: &str, repo_path: &str) -> StoreResult<u64> {
+        PostgresStore::clear_found_prs(self, forge, host, repo_path).await
+    }
+
+    async fn repo_prs_gone(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<(i64, time::OffsetDateTime)>> {
+        PostgresStore::repo_prs_gone(self, forge, host, repo_path).await
+    }
+
     async fn open_snapshots_by_branch(
         &self,
         forge: &str,

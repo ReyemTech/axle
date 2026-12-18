@@ -2270,3 +2270,92 @@ store_matrix!(shadow_diff_cursor_pages_without_gaps, |store: Arc<
             .collect::<Vec<_>>()
     );
 });
+
+// A gone mark per PR: a later mark replaces an earlier one (never the reverse), a mark
+// from a read no newer than a stored snapshot is refused, a sweep clears only the marks a
+// stored snapshot is as new as, and a repo lists and sweeps only its own.
+store_matrix!(
+    pr_gone_marks_and_clears,
+    |store: Arc<dyn Store>| async move {
+        let gone = || store.repo_prs_gone("github", "github.com", "reyemtech/axle");
+        let sweep = || store.clear_found_prs("github", "github.com", "reyemtech/axle");
+        assert!(gone().await.unwrap().is_empty());
+        store.mark_pr_gone(&key(9), T0).await.unwrap();
+        store.mark_pr_gone(&key(3), T0).await.unwrap();
+        store.mark_pr_gone(&elsewhere_repo(), T0).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, T0)]);
+        let later = T0 + Duration::hours(1);
+        store.mark_pr_gone(&key(9), later).await.unwrap();
+        store.mark_pr_gone(&key(9), T0).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0), (9, later)]);
+        // A snapshot of 9 read before its newest mark clears nothing; one as new clears it.
+        let json = snapshot_json("aaa");
+        store
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &json, T0))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        store
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &json, later))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 1);
+        assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
+        // A "not found" read that started no later than the stored snapshot: no mark.
+        store.mark_pr_gone(&key(9), later).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(3, T0)]);
+        let e = elsewhere_repo();
+        assert_eq!(
+            store
+                .repo_prs_gone(&e.forge, &e.host, &e.repo_path)
+                .await
+                .unwrap(),
+            vec![(0, T0)]
+        );
+    }
+);
+
+// A snapshot is as new as its read's start, not as when it was stored: one read at T0 and
+// stored (taken) after a "not found" read at T1 neither clears T1's mark nor blocks it.
+store_matrix!(
+    pr_gone_orders_by_read_start,
+    |store: Arc<dyn Store>| async move {
+        let gone = || store.repo_prs_gone("github", "github.com", "reyemtech/axle");
+        let sweep = || store.clear_found_prs("github", "github.com", "reyemtech/axle");
+        let t1 = T0 + Duration::seconds(30);
+        let t2 = T0 + Duration::minutes(1);
+        store.mark_pr_gone(&key(9), t1).await.unwrap();
+        let read_at_t0 = serde_json::json!({ "read_started_at": "2026-12-09T09:00:00Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(9), "aaa", &read_at_t0, t2))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        assert_eq!(gone().await.unwrap(), vec![(9, t1)]);
+        // Nor does that snapshot refuse a later mark from a read after its start.
+        store
+            .upsert_pr_snapshot(&write(&key(4), "aaa", &read_at_t0, t2))
+            .await
+            .unwrap();
+        store.mark_pr_gone(&key(4), t1).await.unwrap();
+        assert_eq!(gone().await.unwrap(), vec![(4, t1), (9, t1)]);
+        // A read that started after the mark clears it, whenever it was stored.
+        let read_at_t2 = serde_json::json!({ "read_started_at": "2026-12-09T09:01:00.250Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(9), "bbb", &read_at_t2, t2))
+            .await
+            .unwrap();
+        assert_eq!(sweep().await.unwrap(), 1);
+        assert_eq!(gone().await.unwrap(), vec![(4, t1)]);
+        // Microseconds count: a read 500 µs before a mark neither refuses nor clears it.
+        let t3 = T0 + Duration::minutes(2) + Duration::microseconds(700);
+        let just_before = serde_json::json!({ "read_started_at": "2026-12-09T09:02:00.0002Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(6), "aaa", &just_before, t3))
+            .await
+            .unwrap();
+        store.mark_pr_gone(&key(6), t3).await.unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        assert_eq!(gone().await.unwrap(), vec![(4, t1), (6, t3)]);
+    }
+);
