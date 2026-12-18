@@ -728,6 +728,8 @@ split by who can act:
 - **Each installation**: its own card, "Installation on acme needs to accept new
   permissions", in the scope that bound that installation, listing only what it lacks.
   Dismissing one leaves the others.
+  Organization permissions apply only to organization installations: a personal
+  installation never shows them.
 
 Each card is a checklist in GitHub's words, grouped by where you act: **On the App's
 Permissions & events page** ("Repository permissions › Pull requests: Read-only → **Read and
