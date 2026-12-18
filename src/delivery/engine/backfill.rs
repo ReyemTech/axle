@@ -228,6 +228,7 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
         | ActionKind::MergeStack { .. }
         | ActionKind::NoteAutoMergeBlocked { .. }
         | ActionKind::DequeueBlocked { .. }
+        | ActionKind::DequeuePaused { .. }
         | ActionKind::RecordAutoMerge { .. } => None,
         // Marks, task events and stages only the poller's action writes: the comparator's
         // evidence.

@@ -36,6 +36,13 @@
 //! per head and set of threads. A clean round on a newer head does not settle an older
 //! thread. The dequeue is recorded as Axle's own (as a pause's), so once the threads are
 //! resolved the gates may queue it again at the same head.
+//!
+//! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
+//! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head,
+//! and a queue entry made within [`DEQUEUE_MATCH_SLACK`] of that request) that still sits in
+//! the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
+//! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
+//! so once the pause is lifted the gates may queue it again at the same head.
 
 use super::auto_complete::unclean;
 use super::main_red::held_on;
@@ -62,6 +69,9 @@ pub const PAUSED: &str = "paused";
 /// is recorded ([`AUDITED`]).
 pub const REQUEST_MARK_RULE: &str = "auto_merge_request";
 pub const AUDITED: &str = "audited";
+/// Set on the request mark once its request put the PR in the merge queue (not on a
+/// refusal or a merge): only such a request's entry is Axle's to take out under a pause.
+pub const QUEUED: &str = "queued";
 /// The request mark's identity, new each time a request opens the mark (a first request, or
 /// a later one at the same head after the earlier was audited: a pause took the PR out of
 /// the queue and a resume asked again). Every key derived from the request carries it, so
@@ -184,9 +194,19 @@ pub fn removal_is_own_dequeue(
         .then(|| rfc3339(d.get(PAUSED_AT)))
         .flatten()
         .filter(|r| *r >= sent);
+    // Queued again by Axle since the dequeue (a request at this head after it, as after
+    // the owner-wide pause is lifted, which writes no resume on the PR): a removal after
+    // that request is of the new entry, not the dequeue.
+    let requested_since = marks
+        .iter()
+        .filter(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(head))
+        .filter_map(|m| rfc3339(m.detail.get(REQUESTED_AT)))
+        .filter(|r| *r > sent)
+        .min();
     at_head
         && (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK
         && resumed_at.is_none_or(|r| removed.at <= r)
+        && requested_since.is_none_or(|r| removed.at <= r)
 }
 
 /// The most high-risk paths a gate reason names.
@@ -407,6 +427,53 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
         kind: ActionKind::DequeueBlocked {
             head,
             threads: blocking,
+        },
+    }))
+}
+
+/// The dequeue under the owner-wide pause (see the module comment): `None` when it does
+/// not apply.
+fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<Decision> {
+    let am = ctx.auto_merge;
+    if am.mode != Mode::On || !am.paused {
+        return None;
+    }
+    let enqueued = s.queued()?.enqueued_at?;
+    let head = s.change.head_sha.clone();
+    // Axle's own enqueue: its request mark sits on the queued (top) PR at the queued head,
+    // and the entry was made right after the request. An entry made later (someone queued
+    // the head again after a removal) is not Axle's, nor one whose times are unknown.
+    let request = marks.iter().rev().find(|m| {
+        m.rule == REQUEST_MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(&head)
+            && m.detail.get(QUEUED).and_then(|v| v.as_bool()) == Some(true)
+    })?;
+    let requested = rfc3339(request.detail.get(REQUESTED_AT))?;
+    if (enqueued - requested).abs() > DEQUEUE_MATCH_SLACK {
+        return None;
+    }
+    let n = s.change.number;
+    let why =
+        format!("auto-merge is paused everywhere and PR #{n} is in the merge queue Axle put it in");
+    if !ctx.can_write {
+        return Some(Decision::skip(
+            RuleId::AUTO_MERGE,
+            format!("{why}, but no write credential covers this repository to take it out"),
+        ));
+    }
+    let id = request
+        .detail
+        .get(REQUEST_ID)
+        .and_then(|v| v.as_str())
+        .map(|id| format!(":request:{id}"))
+        .unwrap_or_default();
+    Some(Decision::Act(Action {
+        rule: RuleId::AUTO_MERGE,
+        idempotency_key: format!("auto_merge:pause_dequeue:{}@{head}{id}", pr_label(s)),
+        reason: format!("{why}: take it out"),
+        kind: ActionKind::DequeuePaused {
+            head,
+            enqueued_at: enqueued,
         },
     }))
 }
@@ -653,6 +720,9 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     }
     if let Some(owed) = audit_owed(s, marks) {
         return owed;
+    }
+    if let Some(out) = dequeue_paused(s, marks, ctx) {
+        return out;
     }
     if let Some(out) = dequeue_blocked(s, marks, ctx) {
         return out;
@@ -2346,5 +2416,171 @@ mod tests {
             Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn paused_everywhere_takes_out_only_what_axle_queued() {
+        let s = queued(pr(7, "feat/a", "main"));
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::On, &s)
+        };
+        // Queued by someone else: it stays.
+        assert!(!matches!(decide_with(&s, &[], &paused), Decision::Act(_)));
+        // Queued by Axle (its request mark at the head, audited): taken out, once per request.
+        let req = mark(
+            &s,
+            REQUEST_MARK_RULE,
+            json!({"up_to": 7, "heads": [[7, head(7)]], REQUEST_ID: "r1", AUDITED: true,
+                   QUEUED: true, REQUESTED_AT: "2026-12-09T10:59:30Z"}),
+            AT,
+        );
+        let Decision::Act(a) = decide_with(&s, std::slice::from_ref(&req), &paused) else {
+            panic!("expected the dequeue");
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::DequeuePaused {
+                head: head(7),
+                enqueued_at: AT
+            }
+        );
+        assert_eq!(
+            a.idempotency_key,
+            format!(
+                "auto_merge:pause_dequeue:{}@{}:request:r1",
+                pr_label(&s),
+                head(7)
+            )
+        );
+        // Not a request that did not queue it (refused, say).
+        let mut refused = req.clone();
+        refused.detail.as_object_mut().unwrap().remove(QUEUED);
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&refused), &paused),
+            Decision::Act(_)
+        ));
+        // Not unpaused, not in shadow, not off the queue, not at an older head's request.
+        let marks = std::slice::from_ref(&req);
+        // Not an entry made long after the request (queued again by someone after a
+        // removal), nor one whose enqueue time is unknown.
+        let mut requeued = s.clone();
+        requeued
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = Some(AT + time::Duration::hours(2));
+        assert!(!matches!(
+            decide_with(&requeued, marks, &paused),
+            Decision::Act(_)
+        ));
+        let mut unknown = s.clone();
+        unknown
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = None;
+        assert!(!matches!(
+            decide_with(&unknown, marks, &paused),
+            Decision::Act(_)
+        ));
+        assert!(!matches!(
+            decide_with(&s, marks, &am(Mode::On, &s)),
+            Decision::Act(_)
+        ));
+        let shadow = AutoMergeContext {
+            mode: Mode::Shadow,
+            ..paused.clone()
+        };
+        assert!(!matches!(decide_with(&s, marks, &shadow), Decision::Act(_)));
+        let out = pr(7, "feat/a", "main");
+        assert!(!matches!(
+            decide_with(&out, marks, &paused),
+            Decision::Act(_)
+        ));
+        let mut older = req.clone();
+        older.head_sha = "0ld000000".into();
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&older), &paused),
+            Decision::Act(_)
+        ));
+        // No write credential: says why, sends nothing.
+        let c = RuleContext {
+            auto_merge: &paused,
+            can_write: false,
+            ..ctx(TaskStatus::Delivering)
+        };
+        match rule(&s, marks, &c) {
+            Decision::Skip { reason, .. } => assert!(reason.contains("no write credential")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The owner-wide pause took the PR out, the pause was lifted (no resume on the PR),
+    /// auto-merge queued it again, and GitHub removed it within the dequeue's slack: that
+    /// removal is GitHub's, so it holds the PR; the dequeue itself still re-arms it.
+    #[test]
+    fn a_removal_after_a_requeue_since_a_global_pause_dequeue_is_not_axles() {
+        let removal = |at| {
+            let mut s = pr(1, "feat/1", "main");
+            s.merge_queue = Some(MergeQueueView {
+                entry: None,
+                removed: Some(QueueRemoval {
+                    id: "R".into(),
+                    at,
+                    reason: None,
+                    head_sha: Some(head(1)),
+                    failed_jobs: vec![],
+                    failed_test: None,
+                }),
+            });
+            s
+        };
+        let s = removal(AT);
+        // The global pause's dequeue: only the dequeue's fields, no `paused`.
+        let dequeued = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({ DEQUEUED_HEAD: head(1), DEQUEUED_AT: "2026-12-09T11:00:00Z" }),
+            AT,
+        );
+        let requeued = mark(
+            &s,
+            REQUEST_MARK_RULE,
+            json!({ REQUEST_ID: "r2", REQUESTED_AT: "2026-12-09T11:00:30Z", QUEUED: true }),
+            AT + time::Duration::seconds(30),
+        );
+        let marks = [dequeued.clone(), requeued];
+        let task = Some(link(TaskStatus::Delivering));
+        // The dequeue's own removal: Axle's, so the PR is not held for it.
+        let own = removal(AT + time::Duration::seconds(1));
+        assert!(removal_is_own_dequeue(
+            own.dequeued().unwrap(),
+            &marks,
+            &head(1)
+        ));
+        // GitHub's removal of the new entry, a minute later: not Axle's, held.
+        let later = removal(AT + time::Duration::seconds(60));
+        assert!(!removal_is_own_dequeue(
+            later.dequeued().unwrap(),
+            &marks,
+            &head(1)
+        ));
+        fails(
+            gate_of(&later, &marks, task, &am(Mode::On, &later)),
+            "removed from the merge queue",
+        );
+        // Without the later request the same removal would read as Axle's.
+        assert!(removal_is_own_dequeue(
+            later.dequeued().unwrap(),
+            std::slice::from_ref(&dequeued),
+            &head(1)
+        ));
     }
 }

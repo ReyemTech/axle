@@ -145,7 +145,7 @@ pub struct CompareResult {
 /// The current merge-queue entry for the task page (null when the PR is not in a queue).
 pub const MERGE_QUEUE_ENTRY_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) { mergeQueueEntry { state } }
+    pullRequest(number: $number) { mergeQueueEntry { state enqueuedAt } }
   }
 }";
 
@@ -254,6 +254,9 @@ pub struct GqlMergeQueuePullRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GqlMergeQueueEntry {
     pub state: String,
+    /// When the entry was made (RFC 3339); `None` when GitHub did not say.
+    #[serde(default, rename = "enqueuedAt")]
+    pub enqueued_at: Option<String>,
 }
 
 /// `GET /repos/{o}/{r}/releases`.

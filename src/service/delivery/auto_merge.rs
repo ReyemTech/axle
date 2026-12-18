@@ -301,7 +301,7 @@ impl DeliveryService {
                     .await
                 {
                     Ok(()) => {
-                        self.mark_request(req, true).await;
+                        self.mark_audited(req, &outcome).await;
                         MergeEffect::Done(outcome.words(req))
                     }
                     Err(e) => MergeEffect::Done(format!(
@@ -622,7 +622,7 @@ impl DeliveryService {
             .record_auto_merge(client, repo, task, pr, req, method, &outcome)
             .await
         {
-            Ok(()) => self.mark_request(req, true).await,
+            Ok(()) => self.mark_audited(req, &outcome).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
                 return MergeEffect::Done(format!(
@@ -683,8 +683,20 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
+        self.mark_request_with(req, audited, false).await;
+    }
+
+    /// Closes the request mark once its audit is recorded, saying in the same write whether
+    /// the request queued the PR (`auto_merge::QUEUED`): a failed write leaves the audit owed,
+    /// so the retry writes both.
+    async fn mark_audited(&self, req: &AutoMergeRequest<'_>, outcome: &Outcome) {
+        let queued = matches!(outcome, Outcome::Queued { .. });
+        self.mark_request_with(req, true, queued).await;
+    }
+
+    async fn mark_request_with(&self, req: &AutoMergeRequest<'_>, audited: bool, queued: bool) {
         use crate::delivery::engine::decide::auto_merge::{
-            AUDITED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
+            AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
@@ -704,7 +716,7 @@ impl DeliveryService {
             .unwrap_or(now)
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        let detail = serde_json::json!({
+        let mut detail = serde_json::json!({
             "up_to": req.up_to,
             "heads": req.heads.iter().map(|(n, h)| serde_json::json!([n, h])).collect::<Vec<_>>(),
             "evidence": req.evidence,
@@ -714,6 +726,9 @@ impl DeliveryService {
             REQUESTED_AT: opened,
             AUDITED: audited,
         });
+        if queued {
+            detail[QUEUED] = serde_json::json!(true);
+        }
         let mark = EngineMarkWrite {
             key: &top,
             head_sha: head,
@@ -730,6 +745,9 @@ impl DeliveryService {
                 (Some(_), false) => {}
                 (Some(mut d), true) => {
                     d[AUDITED] = serde_json::json!(true);
+                    if queued {
+                        d[QUEUED] = serde_json::json!(true);
+                    }
                     let _ = self
                         .store
                         .update_engine_mark(&EngineMarkWrite { detail: &d, ..mark })
@@ -804,7 +822,7 @@ impl DeliveryService {
             },
             Outcome::Merged(_) => String::new(),
         };
-        self.mark_request(&req, true).await;
+        self.mark_audited(&req, &outcome).await;
         Ok(Ok(format!("{}{extra}", outcome.words(&req))))
     }
 
@@ -1142,6 +1160,23 @@ impl DeliveryService {
         Ok(())
     }
 
+    /// Drops the dequeue [`Self::record_own_dequeue`] recorded on PR `key`'s pause mark.
+    async fn forget_own_dequeue(&self, key: &PrKey) -> Result<(), DeliveryError> {
+        use crate::delivery::engine::decide::auto_merge::{
+            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE,
+        };
+        let detail = serde_json::json!({ DEQUEUED_HEAD: null, DEQUEUED_AT: null });
+        let mark = EngineMarkWrite {
+            key,
+            head_sha: PAUSE_MARK_HEAD,
+            rule: PAUSE_MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        self.store.merge_engine_mark(&mark).await?;
+        Ok(())
+    }
+
     /// A pause that raced an auto-merge request (written after the request's last pause
     /// check, read GitHub's queue before the enqueue landed): once the request's result says
     /// queued, a PR of the run paused now is taken back out of the queue. Returns the words
@@ -1343,6 +1378,123 @@ impl DeliveryService {
         self.notifier().message_created(&note).await;
         Ok(Effect::Done(format!(
             "took PR #{number} out of the merge queue"
+        )))
+    }
+
+    /// Auto-merge's dequeue under the owner-wide pause (`ActionKind::DequeuePaused`): takes
+    /// PR `pr`, which Axle queued, out of its merge queue with `client` (the merge
+    /// credential), records the dequeue as Axle's own on its pause mark (so the dequeue note
+    /// is not sent for it, and a resume may queue it again at this head), and tells the
+    /// task's thread quietly. A retry (`since`) whose note is already in the thread sends
+    /// nothing.
+    pub async fn engine_auto_merge_pause_dequeue(
+        &self,
+        client: &GithubClient,
+        key: &PrKey,
+        task: &Task,
+        pr: &TaskPr,
+        (decided_head, enqueued_at): (&str, OffsetDateTime),
+        since: Option<OffsetDateTime>,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or(key.number);
+        let subject = format!("Auto-merge paused: PR #{number} taken out of the merge queue");
+        if let Some(since) = since
+            && self
+                .store
+                .task_thread(task.id)
+                .await?
+                .iter()
+                .any(|m| m.subject.as_deref() == Some(subject.as_str()) && m.created_at >= since)
+        {
+            return Ok(Effect::Already(
+                "an earlier attempt took it out and posted the note".into(),
+            ));
+        }
+        let Some(repo) = RepoRef::parse(&pr.repo) else {
+            return Ok(Effect::Failed {
+                class: "bad_repo".into(),
+                message: format!("not a GitHub repository: {}", pr.repo),
+                retry: false,
+            });
+        };
+        let failed = |why: String| Effect::Failed {
+            class: "dequeue_failed".into(),
+            message: format!(
+                "PR #{number} could not be taken out of the merge queue ({}); Axle tries again \
+                 while auto-merge is paused and the PR is queued",
+                defuse(&why)
+            ),
+            retry: true,
+        };
+        let live: PullRequest = match client.get_fresh(&repo, &format!("/pulls/{number}")).await {
+            Ok(Fetched::Fresh { body, .. }) => body,
+            Ok(Fetched::NotModified) => return Ok(failed("GitHub did not answer the read".into())),
+            Err(e) => return Ok(failed(e.to_string())),
+        };
+        // Only the head the decision read: a newer head is decided again on its own.
+        if !live.head.sha.eq_ignore_ascii_case(decided_head) {
+            return Ok(Effect::Already(format!(
+                "PR #{number} moved from {} to {}; the next pass decides again",
+                short(decided_head),
+                short(&live.head.sha)
+            )));
+        }
+        // Only the queue entry the decision read: one made since (someone queued the head
+        // again after a removal) is not Axle's to take out.
+        let entry = match client.pr_merge_queue_entry_live(&repo, number).await {
+            Ok(entry) => entry,
+            Err(e) => return Ok(failed(e.to_string())),
+        };
+        let same = entry
+            .as_ref()
+            .and_then(|e| e.enqueued_at.as_deref())
+            .and_then(|t| {
+                OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            })
+            == Some(enqueued_at);
+        if !same {
+            return Ok(Effect::Moved(format!(
+                "PR #{number} is no longer in the merge queue entry auto-merge made; the next \
+                 pass decides again"
+            )));
+        }
+        // The pause may have been lifted since the decision: then the entry stays.
+        let user = self
+            .store
+            .list_settings(crate::settings::SettingScope::User)
+            .await?;
+        if !crate::settings::Effective::resolve(&user, None).auto_merge_paused() {
+            return Ok(Effect::Moved(
+                "auto-merge is no longer paused everywhere; the next pass decides again".into(),
+            ));
+        }
+        // Recorded before the dequeue: should the dequeue land and anything after it fail,
+        // the removal still reads as Axle's own once the observer sees it.
+        self.record_own_dequeue(key, decided_head).await?;
+        if let Err(e) = client
+            .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
+            .await
+        {
+            // Still queued, so it did not land: forget it, or a later removal by GitHub
+            // would read as Axle's own.
+            if let Ok(Some(_)) = client.pr_merge_queue_entry_live(&repo, number).await {
+                self.forget_own_dequeue(key).await?;
+            }
+            return Ok(failed(e.to_string()));
+        }
+        let body = format!(
+            "Auto-merge is paused everywhere (delivery.auto_merge_paused), so Axle took PR \
+             #{number} ({}), which it had queued, out of the merge queue at `{}`. Axle queues \
+             it again once auto-merge is resumed and every auto-merge gate passes, or you add \
+             it to the queue yourself.",
+            pr.url,
+            short(decided_head),
+        );
+        let note = self.system_note(task, subject, body, false);
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        Ok(Effect::Done(format!(
+            "took PR #{number} out of the merge queue (auto-merge paused)"
         )))
     }
 

@@ -303,6 +303,13 @@ pub enum ActionKind {
         head: String,
         threads: Vec<BlockingReviewThread>,
     },
+    /// Auto-merge (on) is paused everywhere (`delivery.auto_merge_paused`): take a PR Axle
+    /// queued itself back out of its merge queue. `head` is the head the decision read,
+    /// `enqueued_at` when that queue entry was made (a later entry is not Axle's).
+    DequeuePaused {
+        head: String,
+        enqueued_at: time::OffsetDateTime,
+    },
     /// Auto-merge's audit (comments, note, event) for a merge or enqueue it requested whose
     /// result arrived only through a later observation (the PR is merged or queued at the
     /// requested head). The fields are the request's, from its mark.
@@ -383,6 +390,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "note_auto_merge_blocked",
     "record_auto_merge",
     "dequeue_blocked",
+    "dequeue_paused",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -429,6 +437,7 @@ impl ActionKind {
             Self::NoteAutoMergeBlocked { .. } => "note_auto_merge_blocked",
             Self::RecordAutoMerge { .. } => "record_auto_merge",
             Self::DequeueBlocked { .. } => "dequeue_blocked",
+            Self::DequeuePaused { .. } => "dequeue_paused",
         }
     }
 
@@ -447,6 +456,7 @@ impl ActionKind {
                 | Self::MergeStack { .. }
                 | Self::RecordAutoMerge { .. }
                 | Self::DequeueBlocked { .. }
+                | Self::DequeuePaused { .. }
         )
     }
 
@@ -463,6 +473,7 @@ impl ActionKind {
                 | Self::MergeStack { .. }
                 | Self::RecordAutoMerge { .. }
                 | Self::DequeueBlocked { .. }
+                | Self::DequeuePaused { .. }
         )
     }
 
@@ -500,6 +511,7 @@ impl ActionKind {
                 | Self::MergeStack { .. }
                 | Self::NoteAutoMergeBlocked { .. }
                 | Self::DequeueBlocked { .. }
+                | Self::DequeuePaused { .. }
         )
     }
 
@@ -697,6 +709,12 @@ impl ActionKind {
             }),
             Self::NoteAutoMergeBlocked { reason } => json!({ "reason": reason }),
             Self::DequeueBlocked { head, threads } => json!({ "head": head, "threads": threads }),
+            Self::DequeuePaused { head, enqueued_at } => json!({
+                "head": head,
+                "enqueued_at": enqueued_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok(),
+            }),
             Self::RecordAutoMerge {
                 up_to,
                 heads,
