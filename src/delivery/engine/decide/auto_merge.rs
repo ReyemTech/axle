@@ -38,8 +38,9 @@
 //! resolved the gates may queue it again at the same head.
 //!
 //! **Paused everywhere.** With `on` and `delivery.auto_merge_paused` on (set by the owner or
-//! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head)
-//! that still sits in the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
+//! by the follow-up guard), a PR Axle queued itself (a request mark of this rule at its head,
+//! and a queue entry made within [`OWN_ENQUEUE_WINDOW`] of that request) that still sits in
+//! the merge queue is taken back out ([`ActionKind::DequeuePaused`]),
 //! once per request. A PR someone else queued stays. The dequeue is recorded as Axle's own,
 //! so once the pause is lifted the gates may queue it again at the same head.
 
@@ -98,6 +99,10 @@ pub const DEQUEUED_AT: &str = "dequeued_at";
 /// How far apart Axle's dequeue time and GitHub's removal time may be (clock skew, latency)
 /// for the removal to be that dequeue.
 pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
+
+/// How long after a merge request its queue entry may be made and still be read as Axle's
+/// own (the owner-wide pause takes only those back out).
+pub const OWN_ENQUEUE_WINDOW: time::Duration = time::Duration::minutes(15);
 
 fn rfc3339(v: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
     v.and_then(|v| v.as_str()).and_then(|t| {
@@ -424,13 +429,19 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
     if am.mode != Mode::On || !am.paused {
         return None;
     }
-    s.queued()?;
+    let enqueued = s.queued()?.enqueued_at?;
     let head = s.change.head_sha.clone();
-    // Axle's own enqueue: its request mark sits on the queued (top) PR at the queued head.
+    // Axle's own enqueue: its request mark sits on the queued (top) PR at the queued head,
+    // and the entry was made right after the request. An entry made later (someone queued
+    // the head again after a removal) is not Axle's, nor one whose times are unknown.
     let request = marks
         .iter()
         .rev()
         .find(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(&head))?;
+    let requested = rfc3339(request.detail.get(REQUESTED_AT))?;
+    if enqueued < requested - DEQUEUE_MATCH_SLACK || enqueued > requested + OWN_ENQUEUE_WINDOW {
+        return None;
+    }
     let n = s.change.number;
     let why =
         format!("auto-merge is paused everywhere and PR #{n} is in the merge queue Axle put it in");
@@ -2407,7 +2418,8 @@ mod tests {
         let req = mark(
             &s,
             REQUEST_MARK_RULE,
-            json!({"up_to": 7, "heads": [[7, head(7)]], REQUEST_ID: "r1", AUDITED: true}),
+            json!({"up_to": 7, "heads": [[7, head(7)]], REQUEST_ID: "r1", AUDITED: true,
+                   REQUESTED_AT: "2026-12-09T10:59:30Z"}),
             AT,
         );
         let Decision::Act(a) = decide_with(&s, std::slice::from_ref(&req), &paused) else {
@@ -2424,6 +2436,34 @@ mod tests {
         );
         // Not unpaused, not in shadow, not off the queue, not at an older head's request.
         let marks = std::slice::from_ref(&req);
+        // Not an entry made long after the request (queued again by someone after a
+        // removal), nor one whose enqueue time is unknown.
+        let mut requeued = s.clone();
+        requeued
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = Some(AT + time::Duration::hours(2));
+        assert!(!matches!(
+            decide_with(&requeued, marks, &paused),
+            Decision::Act(_)
+        ));
+        let mut unknown = s.clone();
+        unknown
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = None;
+        assert!(!matches!(
+            decide_with(&unknown, marks, &paused),
+            Decision::Act(_)
+        ));
         assert!(!matches!(
             decide_with(&s, marks, &am(Mode::On, &s)),
             Decision::Act(_)

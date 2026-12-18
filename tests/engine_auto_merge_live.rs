@@ -2557,7 +2557,7 @@ store_matrix!(
         let mut s = snap(9, "feat-a", "main", &head);
         s.merge_queue = Some(
             serde_json::from_value(json!({
-                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                "entry": { "state": "queued", "position": 1, "enqueued_at": "2026-12-13T09:00:10Z" }
             }))
             .unwrap(),
         );
@@ -2589,7 +2589,8 @@ store_matrix!(
             number: 9,
         };
         let detail = json!({"up_to": 9, "heads": [[9, head]], "evidence": [], "stack": false,
-                        "task": f.tasks[0].to_string(), "request": "r1", "audited": true});
+                        "task": f.tasks[0].to_string(), "request": "r1", "audited": true,
+                        "requested_at": "2026-12-13T09:00:00Z"});
         f.state
             .store
             .put_engine_mark(&axle::store::EngineMarkWrite {
