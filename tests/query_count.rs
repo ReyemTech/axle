@@ -752,8 +752,9 @@ async fn store_calls_per_route() {
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
-    budget("project page", &project_page, 44);
-    budget("project page, boosted", &project_boosted, 17);
+    // Findings: one list read, plus one history read per listed note (none here).
+    budget("project page", &project_page, 45);
+    budget("project page, boosted", &project_boosted, 18);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
@@ -768,7 +769,8 @@ async fn store_calls_per_route() {
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
     // Rebases 2/5: its Same code list reads the project's live hunks (one read).
-    budget("task page", &task, 55);
+    // Findings: one read of the notes naming the task.
+    budget("task page", &task, 56);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
