@@ -225,8 +225,8 @@ rebuild step. `tests/migrations.rs` pins this behaviour.
   PR's head branch is stacked: while its parent is open, restack it with `gh stack rebase` or
   `git rebase --onto origin/<parent> <old-parent-tip>` and never rebase it onto `main`. After
   the parent merges, follow Axle's retarget and rebase note; squash or rebase merges may need a
-  restack onto `main`, while a merge commit preserves the parent's commits. Stack, or follow
-  the recommended order, only on a same-code overlap (`severity: same_region`, or a "Same code
+  restack onto `main`, while a merge commit preserves the parent's commits. Follow the
+  recommended order (the second task stacks) only on a same-code overlap (`severity: same_region`, or a "Same code
   as task …" thread note); a `paths` overlap (same files only) is worked in parallel. When
   `delivery.auto_restack` is on, Axle restacks a clean child itself (`shadow`, the default,
   only records): pull before pushing again.

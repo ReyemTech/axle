@@ -354,9 +354,9 @@ each branch changes, from its [changed hunks](delivery.md#changed-hunks), each w
 enclosing Rust `fn` or `impl` (or by 5 lines). An overlap in a `task_claim` or `task_update`
 response, or a git guard warning, carries a `severity`:
 
-- `same_region`: both pushed branches change the same code, and `regions` says where. Stack on
-  the other task's branch or follow the recommended order; never edit that code in parallel
-  off main.
+- `same_region`: both pushed branches change the same code, and `regions` says where. Follow the
+  order the "Same code as task" note recommends (below): the second task stacks on the first;
+  never edit that code in parallel off main.
 - `paths`: only the paths are known to overlap, because a branch has not been pushed yet (or
   its lines cannot be compared). Work in parallel and push early, so Axle can compare the code.
 
