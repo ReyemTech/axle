@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-check 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-check \- Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff; exits 1 when a rule blocks with no \-\-reason
+.SH SYNOPSIS
+\fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-json\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff; exits 1 when a rule blocks with no \-\-reason
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-reason\fR \fI<RULE=WHY>\fR
+Override a blocking rule: <rule\-id>="why". Repeat for each rule
+.TP
+\fB\-\-json\fR
+Print the result as JSON instead of the table and the Guardrails block
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

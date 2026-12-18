@@ -9,6 +9,8 @@ mod common;
 
 #[path = "../brew_formula.rs"]
 mod brew_formula;
+#[path = "../check.rs"]
+mod check;
 #[path = "../cli.rs"]
 mod cli;
 #[path = "../cli_db.rs"]

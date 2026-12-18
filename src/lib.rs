@@ -6,6 +6,7 @@ pub(crate) mod test_fake_bin;
 
 pub mod archive;
 pub mod bridge;
+pub mod check;
 pub mod cli;
 pub mod client;
 pub mod clock;
