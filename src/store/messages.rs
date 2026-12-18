@@ -1,8 +1,23 @@
 //! Message, inbox and receipt types shared by both backends.
 
-use crate::domain::{Address, AgentId, Importance, MessageId, ProjectId, SessionId, TaskId};
+use crate::domain::{
+    Address, AgentId, Importance, Message, MessageId, ProjectId, SessionId, TaskId,
+};
+use time::OffsetDateTime;
 
 use super::{StoreError, StoreResult};
+
+/// A free pusher announcement whose eligibility must still hold when it is written.
+#[derive(Debug, Clone)]
+pub struct PusherNoteRequest {
+    pub message: Message,
+    pub followup_id: TaskId,
+    pub pr_task_id: TaskId,
+    pub repo: String,
+    pub number: i64,
+    pub terminal_tag: String,
+    pub now: OffsetDateTime,
+}
 
 /// How far a message has got, from its recipient rows (spec §9 receipts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
