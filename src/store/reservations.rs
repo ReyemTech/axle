@@ -482,6 +482,9 @@ pub struct Overlap {
     pub severity: Option<crate::delivery::regions::Severity>,
     /// Where both change the same code, with `severity` `SameRegion`.
     pub regions: Vec<crate::delivery::regions::SharedRegion>,
+    /// With `severity` `SameRegion`: the task the pair's "Same code as task" thread note puts
+    /// first (`service::region_overlap::order`, this task or the caller's) and why.
+    pub first: Option<(TaskId, &'static str)>,
 }
 
 impl Overlap {
@@ -654,6 +657,7 @@ impl<'a> PreparedReservations<'a> {
                     open_pr: None,
                     severity: None,
                     regions: Vec::new(),
+                    first: None,
                 }
             })
             .collect()
