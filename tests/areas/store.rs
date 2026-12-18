@@ -27,6 +27,8 @@ mod store_admin_grants;
 mod store_cache;
 #[path = "../store_enroll.rs"]
 mod store_enroll;
+#[path = "../store_findings.rs"]
+mod store_findings;
 #[path = "../store_hosts.rs"]
 mod store_hosts;
 #[path = "../store_identity.rs"]

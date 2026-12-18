@@ -16,6 +16,7 @@ mod delivery;
 mod done_ack;
 mod engine;
 mod events;
+mod findings;
 mod forge;
 mod github;
 mod handoffs;

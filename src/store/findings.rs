@@ -1,0 +1,334 @@
+//! The `findings` area (findings board, step 1): short typed notes agents post per project,
+//! with an append-only history. Both backends hold the same rules, each in one transaction:
+//! - `post_finding` inserts a note, or folds it into the open note of the same project, kind
+//!   and [`fold_key`] (updating it and recording a `folded` event with the replaced values);
+//!   a `failed` note also supersedes the open `patch_summary` with that fold key;
+//! - `set_finding_status` resolves, archives, pins or unpins, guarded on the current state;
+//! - `set_finding_embedding` stores a vector only while the note's text is the one embedded
+//!   (`updated_at` unchanged); a fold clears it, so `list_findings_needing_embedding` lists
+//!   the note again.
+//!
+//! `updated_at` moves only when the text does (post or fold); status changes are events.
+
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use crate::domain::{AgentId, FindingId, ProjectId, TaskId};
+
+use super::{StoreError, StoreResult};
+
+macro_rules! text_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+
+            pub fn parse(s: &str) -> StoreResult<Self> {
+                match s {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(StoreError::Corrupt(format!(
+                        concat!(stringify!($name), " {}"), other
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+text_enum!(
+    /// What a note records.
+    FindingKind {
+        Fact => "fact",
+        Failed => "failed",
+        PatchSummary => "patch_summary",
+        Suggestion => "suggestion",
+    }
+);
+
+text_enum!(
+    /// Where a note stands; only `open` notes fold.
+    FindingStatus {
+        Open => "open",
+        Superseded => "superseded",
+        Resolved => "resolved",
+        Archived => "archived",
+    }
+);
+
+text_enum!(
+    /// One history entry's kind.
+    FindingEventKind {
+        Posted => "posted",
+        Folded => "folded",
+        Superseded => "superseded",
+        Resolved => "resolved",
+        Pinned => "pinned",
+        Unpinned => "unpinned",
+        Archived => "archived",
+    }
+);
+
+/// A curation step on a note (`set_finding_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingAction {
+    /// `open` to `resolved`.
+    Resolve,
+    /// Any status but `archived` to `archived`.
+    Archive,
+    /// Unpinned to pinned.
+    Pin,
+    /// Pinned to unpinned.
+    Unpin,
+}
+
+/// A note to post. `paths` are normalised ([`normalise_path`]) before they are stored.
+#[derive(Debug, Clone)]
+pub struct NewProjectFinding<'a> {
+    /// The id a new row gets; a fold keeps the open row's.
+    pub id: FindingId,
+    /// A folded project resolves to its survivor.
+    pub project: ProjectId,
+    pub kind: FindingKind,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub evidence: Option<&'a str>,
+    pub paths: &'a [String],
+    pub symbol: Option<&'a str>,
+    pub task: Option<TaskId>,
+    pub tags: &'a [String],
+    /// `None`: the owner, through the UI.
+    pub author: Option<AgentId>,
+    pub now: OffsetDateTime,
+}
+
+/// What `post_finding` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostedFinding {
+    pub finding: Finding,
+    /// Folded into an open note rather than inserted.
+    pub folded: bool,
+    /// The open `patch_summary` notes a `failed` post superseded.
+    pub superseded: Vec<FindingId>,
+}
+
+/// A stored note's vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindingEmbedding {
+    pub model: String,
+    pub vector: Vec<f32>,
+}
+
+/// A stored note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finding {
+    pub id: FindingId,
+    pub project: ProjectId,
+    pub kind: FindingKind,
+    pub title: String,
+    pub body: String,
+    pub evidence: Option<String>,
+    pub paths: Vec<String>,
+    pub symbol: Option<String>,
+    pub fold_key: Option<String>,
+    pub task: Option<TaskId>,
+    pub tags: Vec<String>,
+    pub status: FindingStatus,
+    pub superseded_by: Option<FindingId>,
+    pub pinned: bool,
+    pub author: Option<AgentId>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub embedding: Option<FindingEmbedding>,
+}
+
+/// One history entry of a note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindingEvent {
+    pub seq: i64,
+    pub event: FindingEventKind,
+    /// The values the change replaced, as JSON.
+    pub previous: Option<Value>,
+    pub agent: Option<AgentId>,
+    pub at: OffsetDateTime,
+}
+
+/// `list_findings`' filters; every one given must hold.
+#[derive(Debug, Clone)]
+pub struct FindingFilter<'a> {
+    /// Also the notes of projects folded into it.
+    pub project: ProjectId,
+    pub kind: Option<FindingKind>,
+    /// Only this status; `None`: `open`, or every status with `include_closed`.
+    pub status: Option<FindingStatus>,
+    pub include_closed: bool,
+    pub task: Option<TaskId>,
+    /// Any of these tags (empty: no filter).
+    pub tags: &'a [String],
+    /// A note path starting with any of these (empty: no filter).
+    pub paths: &'a [String],
+    /// Every whitespace-separated term, case-insensitive, in title or body.
+    pub query: Option<&'a str>,
+    pub limit: u32,
+}
+
+/// A curation step (`set_finding_status`).
+#[derive(Debug, Clone, Copy)]
+pub struct FindingStatusChange {
+    pub id: FindingId,
+    pub action: FindingAction,
+    /// `None`: the owner.
+    pub agent: Option<AgentId>,
+    pub now: OffsetDateTime,
+}
+
+/// A computed vector for a note (`set_finding_embedding`).
+#[derive(Debug, Clone, Copy)]
+pub struct FindingEmbeddingWrite<'a> {
+    pub id: FindingId,
+    pub model: &'a str,
+    pub vector: &'a [f32],
+    /// The note's `updated_at` when its text was read: a newer text keeps the vector out.
+    pub seen_updated_at: OffsetDateTime,
+}
+
+/// A path as notes store it: trimmed, `\` as `/`, no leading `./` or `/`.
+pub fn normalise_path(p: &str) -> String {
+    let p = p.trim().replace('\\', "/");
+    let mut p = p.as_str();
+    loop {
+        if let Some(rest) = p.strip_prefix("./") {
+            p = rest;
+        } else if let Some(rest) = p.strip_prefix('/') {
+            p = rest;
+        } else {
+            return p.to_string();
+        }
+    }
+}
+
+/// The key notes fold on: the normalised first path, `#`, and the trimmed symbol; `None`
+/// when either is missing or empty.
+pub fn fold_key(paths: &[String], symbol: Option<&str>) -> Option<String> {
+    let path = normalise_path(paths.first()?);
+    let symbol = symbol?.trim();
+    (!path.is_empty() && !symbol.is_empty()).then(|| format!("{path}#{symbol}"))
+}
+
+/// The lower-cased search terms of a keyword query.
+pub(crate) fn query_terms(q: Option<&str>) -> Vec<String> {
+    q.map(|q| q.split_whitespace().map(str::to_lowercase).collect())
+        .unwrap_or_default()
+}
+
+/// A vector as stored: little-endian f32s.
+pub(crate) fn embedding_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// A stored vector back, checked against its recorded dimension.
+pub(crate) fn embedding_of(
+    bytes: Option<Vec<u8>>,
+    model: Option<String>,
+    dim: Option<i64>,
+) -> StoreResult<Option<FindingEmbedding>> {
+    let (Some(bytes), Some(model)) = (bytes, model) else {
+        return Ok(None);
+    };
+    if bytes.len() % 4 != 0 || dim != Some((bytes.len() / 4) as i64) {
+        return Err(StoreError::Corrupt(format!(
+            "finding embedding: {} bytes, dimension {dim:?}",
+            bytes.len()
+        )));
+    }
+    let vector = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    Ok(Some(FindingEmbedding { model, vector }))
+}
+
+/// A folded note's replaced values, for its `folded` event.
+pub(crate) fn fold_previous(f: &Finding) -> Value {
+    serde_json::json!({
+        "title": f.title,
+        "body": f.body,
+        "evidence": f.evidence,
+        "paths": f.paths,
+        "tags": f.tags,
+        "task_id": f.task,
+        "author_agent_id": f.author,
+        "updated_at": super::archive::ts_text(f.updated_at),
+    })
+}
+
+/// What a curation step needs and does: the guard on the current state, the new state, its
+/// event and the replaced value. `None`: the step does not apply.
+pub(crate) fn status_step(
+    action: FindingAction,
+    status: FindingStatus,
+    pinned: bool,
+) -> Option<(FindingStatus, bool, FindingEventKind, Value)> {
+    use FindingAction as A;
+    match action {
+        A::Resolve if status == FindingStatus::Open => Some((
+            FindingStatus::Resolved,
+            pinned,
+            FindingEventKind::Resolved,
+            serde_json::json!({ "status": status.as_str() }),
+        )),
+        A::Archive if status != FindingStatus::Archived => Some((
+            FindingStatus::Archived,
+            pinned,
+            FindingEventKind::Archived,
+            serde_json::json!({ "status": status.as_str() }),
+        )),
+        A::Pin if !pinned => Some((
+            status,
+            true,
+            FindingEventKind::Pinned,
+            serde_json::json!({ "pinned": false }),
+        )),
+        A::Unpin if pinned => Some((
+            status,
+            false,
+            FindingEventKind::Unpinned,
+            serde_json::json!({ "pinned": true }),
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_key_normalises_the_first_path() {
+        let p = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            fold_key(&p(&["./src\\store/mod.rs", "b"]), Some(" open_store ")),
+            Some("src/store/mod.rs#open_store".into())
+        );
+        assert_eq!(fold_key(&p(&["/a.rs"]), Some("x")), Some("a.rs#x".into()));
+        assert_eq!(fold_key(&p(&["a.rs"]), None), None);
+        assert_eq!(fold_key(&p(&["a.rs"]), Some(" ")), None);
+        assert_eq!(fold_key(&[], Some("x")), None);
+        assert_eq!(fold_key(&p(&["./"]), Some("x")), None);
+    }
+
+    #[test]
+    fn embeddings_round_trip_and_check_their_dimension() {
+        let v = [0.5f32, -1.25, 3.0];
+        let back = embedding_of(Some(embedding_bytes(&v)), Some("m".into()), Some(3)).unwrap();
+        assert_eq!(back.unwrap().vector, v);
+        assert!(embedding_of(Some(embedding_bytes(&v)), Some("m".into()), Some(2)).is_err());
+        assert_eq!(embedding_of(None, None, None).unwrap(), None);
+    }
+}

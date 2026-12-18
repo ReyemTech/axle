@@ -56,6 +56,7 @@ mod done_ack;
 mod engine;
 mod engine_sends;
 mod events;
+mod findings;
 mod forge;
 mod github;
 mod handoffs;
@@ -1731,6 +1732,46 @@ impl Store for PostgresStore {
 
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<super::BranchHunks>> {
         PostgresStore::task_branch_hunks(self, task).await
+    }
+
+    async fn post_finding(
+        &self,
+        f: &super::NewProjectFinding<'_>,
+    ) -> StoreResult<super::PostedFinding> {
+        PostgresStore::post_finding(self, f).await
+    }
+
+    async fn list_findings(
+        &self,
+        filter: &super::FindingFilter<'_>,
+    ) -> StoreResult<Vec<super::Finding>> {
+        PostgresStore::list_findings(self, filter).await
+    }
+
+    async fn get_finding(
+        &self,
+        id: crate::domain::FindingId,
+    ) -> StoreResult<Option<(super::Finding, Vec<super::FindingEvent>)>> {
+        PostgresStore::get_finding(self, id).await
+    }
+
+    async fn set_finding_status(&self, c: &super::FindingStatusChange) -> StoreResult<bool> {
+        PostgresStore::set_finding_status(self, c).await
+    }
+
+    async fn set_finding_embedding(
+        &self,
+        w: &super::FindingEmbeddingWrite<'_>,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_finding_embedding(self, w).await
+    }
+
+    async fn list_findings_needing_embedding(
+        &self,
+        model: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<super::Finding>> {
+        PostgresStore::list_findings_needing_embedding(self, model, limit).await
     }
 
     async fn live_branch_hunks(

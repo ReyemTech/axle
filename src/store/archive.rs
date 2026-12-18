@@ -595,6 +595,17 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("operational log, rebuilt by the next observes"),
     },
     TableSpec {
+        name: "project_findings",
+        decision: Decision::Skipped(
+            "findings board, step 1: not exported yet (an open note's fold key needs a merge \
+             rule first)",
+        ),
+    },
+    TableSpec {
+        name: "project_finding_events",
+        decision: Decision::Skipped("the history of project_findings, which does not travel yet"),
+    },
+    TableSpec {
         name: "task_branch_hunks",
         decision: Decision::Skipped("derived: the next push or PR read records each branch again"),
     },

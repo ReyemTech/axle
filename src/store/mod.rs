@@ -29,6 +29,7 @@ mod delivery_merges;
 mod delivery_waits;
 mod engine;
 mod events;
+mod findings;
 mod forge;
 mod github;
 mod handoffs;
@@ -72,6 +73,7 @@ pub use delivery_merges::*;
 pub use delivery_waits::*;
 pub use engine::*;
 pub use events::*;
+pub use findings::*;
 pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
@@ -115,9 +117,9 @@ use time::{Duration, OffsetDateTime};
 use crate::config::Backend;
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, Billing, DelegationId, DeliverySignal, DeliveryVersion,
-    DependUntil, Enrollment, EnrollmentId, GithubHealth, HealthState, Importance, InboxItem,
-    Message, MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId,
-    ScopeInfo, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
+    DependUntil, Enrollment, EnrollmentId, FindingId, GithubHealth, HealthState, Importance,
+    InboxItem, Message, MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings,
+    ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
     TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
     WakeChannel, Workspace,
 };
@@ -1685,6 +1687,28 @@ pub trait Store: Send + Sync {
     async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool>;
     /// The task's stored hunk sets, one per branch, ordered by branch.
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<BranchHunks>>;
+
+    // ---- findings board (`store::findings` holds the rules) ----
+
+    /// Posts a note, or folds it into the open note of its project, kind and fold key; a
+    /// `failed` note supersedes the open `patch_summary` with its fold key.
+    async fn post_finding(&self, f: &NewProjectFinding<'_>) -> StoreResult<PostedFinding>;
+    /// Notes matching `filter`, pinned first, then newest `updated_at`.
+    async fn list_findings(&self, filter: &FindingFilter<'_>) -> StoreResult<Vec<Finding>>;
+    /// A note with its history, oldest event first.
+    async fn get_finding(&self, id: FindingId)
+    -> StoreResult<Option<(Finding, Vec<FindingEvent>)>>;
+    /// Resolves, archives, pins or unpins a note; `false` when the step does not apply to
+    /// its current state or the note is missing.
+    async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool>;
+    /// Stores a note's vector; `false` when its text changed since `seen_updated_at`.
+    async fn set_finding_embedding(&self, w: &FindingEmbeddingWrite<'_>) -> StoreResult<bool>;
+    /// Notes not archived whose vector is missing or from another model, oldest first.
+    async fn list_findings_needing_embedding(
+        &self,
+        model: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<Finding>>;
     /// The hunk sets of every live task in `project` (a folded one reads as its survivor;
     /// `None`: every project), each with its task's project: tasks not `done` or
     /// `cancelled`, leaving out a branch whose PR of that task merged or closed, or is
