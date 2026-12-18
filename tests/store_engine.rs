@@ -2347,5 +2347,15 @@ store_matrix!(
             .unwrap();
         assert_eq!(sweep().await.unwrap(), 1);
         assert_eq!(gone().await.unwrap(), vec![(4, t1)]);
+        // Microseconds count: a read 500 µs before a mark neither refuses nor clears it.
+        let t3 = T0 + Duration::minutes(2) + Duration::microseconds(700);
+        let just_before = serde_json::json!({ "read_started_at": "2026-12-09T09:02:00.0002Z" });
+        store
+            .upsert_pr_snapshot(&write(&key(6), "aaa", &just_before, t3))
+            .await
+            .unwrap();
+        store.mark_pr_gone(&key(6), t3).await.unwrap();
+        assert_eq!(sweep().await.unwrap(), 0);
+        assert_eq!(gone().await.unwrap(), vec![(4, t1), (6, t3)]);
     }
 );
