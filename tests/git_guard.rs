@@ -496,7 +496,7 @@ async fn warns_on_another_sessions_reservation_and_is_silent_otherwise() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
+async fn warns_to_work_in_parallel_when_only_paths_overlap_a_branch() {
     let (state, token, server, mine, other, _db) = live().await;
     let t = Temp::new();
     let repo = repo(&t);
@@ -536,17 +536,13 @@ async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
     let err = String::from_utf8_lossy(&c.stderr).to_string();
     let lines: Vec<&str> = err.lines().collect();
     assert_eq!(lines.len(), 3, "{err}");
+    // A known branch but no pushed hunks to compare: only the paths overlap (`severity`
+    // `paths`), so work in parallel; the same-code and older-server stacking advice is
+    // covered by the guard's unit tests.
     let advice = lines[2];
-    assert!(
-        advice.contains(&format!(
-            "start your branch from `feat/store-refactor` ({}, no PR yet)",
-            axle::domain::short_id(their_task)
-        )),
-        "{err}"
-    );
-    assert!(advice.contains("base `feat/store-refactor`"), "{err}");
-    assert!(advice.contains("gh stack rebase"), "{err}");
-    assert!(!advice.contains("before pushing"), "{err}");
+    assert!(advice.contains("work in parallel"), "{err}");
+    assert!(!advice.contains("start your branch from"), "{err}");
+    assert!(!advice.contains("gh stack"), "{err}");
 
     // The check reply carries the branch.
     let check: Value = reqwest::Client::new()
@@ -564,6 +560,7 @@ async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
         "{check}"
     );
     assert_eq!(check["overlaps"][0]["open_pr"], Value::Null, "{check}");
+    assert_eq!(check["overlaps"][0]["severity"], "paths", "{check}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

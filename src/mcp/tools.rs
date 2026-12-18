@@ -2474,14 +2474,26 @@ async fn add_paths(
     Ok(())
 }
 
-/// What to do about `overlaps`: stack on the newest overlapping PR's branch (or a known
-/// workspace branch) when there is one, else coordinate or wait.
+/// What to do about `overlaps`: only a same-code overlap (`severity` `same_region`) gets
+/// stacking advice (the newest overlapping PR's branch, or a known workspace branch), else
+/// coordinate or wait; overlapping paths alone mean work in parallel.
 fn overlap_note(overlaps: &[Overlap]) -> String {
     const FOUND: &str = "Other live work in this project reserves overlapping paths: declared \
          by its holder (`sources` has `declared`) or changed in its open PR (`pr`, the PR \
          number).";
-    let ids: Vec<String> = overlaps.iter().map(|o| short_id(o.task.id)).collect();
-    let candidates: Vec<crate::store::StackCandidate<'_>> = overlaps
+    let same: Vec<&Overlap> = overlaps
+        .iter()
+        .filter(|o| o.severity_word() == "same_region")
+        .collect();
+    if same.is_empty() {
+        return format!(
+            "{FOUND} Only the paths overlap so far, not the same code (`severity` `paths`): \
+             work in parallel, no stacking or waiting, and push early so Axle can compare the \
+             code. Reservations warn, they never block."
+        );
+    }
+    let ids: Vec<String> = same.iter().map(|o| short_id(o.task.id)).collect();
+    let candidates: Vec<crate::store::StackCandidate<'_>> = same
         .iter()
         .zip(&ids)
         .map(|(o, id)| crate::store::StackCandidate {
@@ -2490,16 +2502,20 @@ fn overlap_note(overlaps: &[Overlap]) -> String {
             open_pr: o.open_pr,
         })
         .collect();
-    let found = format!("{FOUND}{}", same_code_note(overlaps));
+    let found = format!(
+        "{FOUND}{} Follow the order in the \"Same code as task\" thread note: if it names you \
+         first, carry on.",
+        same_code_note(overlaps)
+    );
     match crate::store::stack_advice(&candidates) {
         Some(advice) => format!(
-            "{found} {advice} Say so in that task's thread (task_post); do not start parallel \
-             edits to the same hot files off main."
+            "{found} Otherwise: {advice} Say so in that task's thread (task_post); do not edit \
+             the same code in parallel off main."
         ),
         None => format!(
-            "{found} Coordinate in that task's thread (task_post) or wait for it before editing \
-             those files (for a PR, until it merges, then rebase); do not start parallel edits \
-             to the same hot files. Reservations warn, they never block."
+            "{found} Otherwise coordinate in that task's thread (task_post) or wait for it \
+             before editing that code (for a PR, until it merges, then rebase); do not edit the \
+             same code in parallel. Reservations warn, they never block."
         ),
     }
 }
