@@ -89,7 +89,7 @@ pub(super) async fn summary(
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let me = session_for(&state, token, named_session(q.session, &headers)?).await?;
-    crate::mcp::findings::summary_for(&state, &me)
+    crate::mcp::findings::summary_for(&state, &me, None)
         .await
         .map(Json)
         .map_err(api_error)

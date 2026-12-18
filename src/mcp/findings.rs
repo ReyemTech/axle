@@ -205,12 +205,24 @@ const SUMMARY_TITLE_CHARS: usize = 80;
 
 /// The board's summary for `me` (`whoami`'s `findings`, `/v1/findings/summary`): `null`
 /// without a home project, else `matching`, `open` and the `top` notes (id, kind and the
-/// title cut to 80 characters, framed).
-pub(crate) async fn summary_for(state: &crate::http::AppState, me: &Resolved) -> ToolResult {
+/// title cut to 80 characters, framed). `held`: the tasks `me` holds, when already read.
+pub(crate) async fn summary_for(
+    state: &crate::http::AppState,
+    me: &Resolved,
+    held: Option<&[crate::domain::Task]>,
+) -> ToolResult {
     let Some(project) = me.project.as_ref().map(|p| p.id) else {
         return Ok(Value::Null);
     };
-    let s = findings::summary(&*state.store, project, me.session.id, state.clock.now()).await?;
+    let now = state.clock.now();
+    let held = held.map(|tasks| {
+        tasks
+            .iter()
+            .filter(|t| t.project_id == project && t.lease_expires_at.is_some_and(|e| e > now))
+            .map(|t| t.id)
+            .collect()
+    });
+    let s = findings::summary(&*state.store, project, me.session.id, held, now).await?;
     let mut labels = Labels::new(&*state.store);
     let mut top = Vec::with_capacity(s.top.len());
     for f in &s.top {
