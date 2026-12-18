@@ -142,13 +142,24 @@ async fn app_on(
     })
     .unwrap();
     configure(&mut config);
-    let state = AppState::new(store, clock.clone(), config);
+    let state = AppState::new(store, clock.clone(), config).with_timing(axle::http::Timing {
+        pulse_min_gap: PULSE_GAP,
+        ..Default::default()
+    });
     App {
         pool,
         router: router(state.clone()),
         state,
         clock,
     }
+}
+
+/// The pulse hub's gap between computations in these tests (production: 1 s).
+const PULSE_GAP: Duration = Duration::from_millis(200);
+
+/// Waits out the pulse gap, so the next event is computed at once.
+async fn past_the_pulse_gap() {
+    tokio::time::sleep(PULSE_GAP + Duration::from_millis(100)).await;
 }
 
 async fn app() -> App {

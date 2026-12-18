@@ -216,12 +216,14 @@ store_matrix!(
 );
 
 /// The leader lease sends one query per poll: an idle leader probes its session every
-/// `POLL_EVERY` (10 s), six queries a minute, down from thirty at the old 2 s poll.
+/// `POLL_EVERY` (10 s), six queries a minute, down from thirty at the old 2 s poll. Run on
+/// `common::FAST_LEASE`: one query per (shorter) poll is the same rule.
 #[cfg(feature = "pg-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_lease_queries_per_minute() {
     use axle::config::Backend;
-    use axle::service::leader::{POLL_EVERY, STARTUP_GRACE};
+    const POLL_EVERY: Duration = common::FAST_LEASE.poll_every;
+    const STARTUP_GRACE: Duration = common::FAST_LEASE.startup_grace;
 
     let (store, schema) = common::pg_store().await;
     let Backend::Postgres(urls) = schema.backend() else {
@@ -234,7 +236,8 @@ async fn leader_lease_queries_per_minute() {
             _ => None,
         })
         .unwrap();
-        let state = AppState::new(store, Arc::new(SystemClock), config);
+        let state =
+            AppState::new(store, Arc::new(SystemClock), config).with_timing(common::fast_lease());
         let leader = state.spawn_leader_tasks();
         tokio::time::timeout(STARTUP_GRACE + Duration::from_secs(5), async {
             while !state.leader.is_leader() {
@@ -243,7 +246,7 @@ async fn leader_lease_queries_per_minute() {
         })
         .await
         .expect("the replica took the lease");
-        // Leadership starts five seconds after the lock; the probes follow every poll
+        // Leadership starts the startup grace after the lock; the probes follow every poll
         // from the lock, so this window holds exactly two of them.
         let window = POLL_EVERY * 2 + Duration::from_secs(1);
         let before = state.leader.queries();

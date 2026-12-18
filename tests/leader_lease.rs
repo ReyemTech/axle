@@ -31,7 +31,7 @@ fn state_with_clock(
         _ => None,
     })
     .unwrap();
-    AppState::new(store, clock, config)
+    AppState::new(store, clock, config).with_timing(common::fast_lease())
 }
 
 async fn scrape(state: &AppState) -> String {
@@ -264,10 +264,15 @@ mod postgres {
 
     use axle::config::Backend;
     use axle::metrics::TickLoop;
-    use axle::service::leader::{
-        FAILOVER_MAX, LEADER_WINDOW, POLL_EVERY, STARTUP_GRACE, TAKEOVER_GRACE,
-    };
     use tokio::time::Instant;
+
+    // The replicas here run `common::FAST_LEASE`, so the waits are seconds, not tens of them.
+    const LEASE: axle::service::leader::LeaseTiming = common::FAST_LEASE;
+    const POLL_EVERY: Duration = LEASE.poll_every;
+    const STARTUP_GRACE: Duration = LEASE.startup_grace;
+    const LEADER_WINDOW: Duration = LEASE.leader_window();
+    const TAKEOVER_GRACE: Duration = LEASE.takeover_grace();
+    const FAILOVER_MAX: Duration = LEASE.failover_max();
 
     const LOCK_CLASS: i64 = 0x4158_4c4c;
     const WAKE_TICK: &str = "axl_tick_seconds_count{loop=\"wake\"} ";
@@ -345,15 +350,17 @@ mod postgres {
         let url = url_of(&schema);
         let outcome = common::catch_body(async move {
             let clock = Arc::new(TestClock::new(time::macros::datetime!(2026-12-14 4:00 UTC)));
-            // The old leader confirmed its session 3 s ago: it may run 9 s more.
+            // The old leader confirmed its session 1 s ago: it may run the rest of its
+            // window, longer than the startup grace.
             let (started, replica, task) = boot_after_heartbeat(
                 store.clone(),
                 &url,
                 clock.clone(),
-                Some(time::Duration::seconds(3)),
+                Some(time::Duration::seconds(1)),
             )
             .await;
-            let wait = LEADER_WINDOW - Duration::from_secs(3);
+            let wait = LEADER_WINDOW - Duration::from_secs(1);
+            assert!(wait > STARTUP_GRACE);
             assert!(
                 started >= wait && started < wait + Duration::from_secs(3),
                 "led after {started:?}"

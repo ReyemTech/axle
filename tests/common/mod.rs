@@ -429,6 +429,23 @@ where
     tokio::spawn(body).await
 }
 
+/// Short lease intervals for tests that wait on leadership, in production's order: the
+/// startup grace (0.5 s) < the poll (2 s) < the leader window (4 s) < the takeover grace
+/// (5 s) < the longest failover (7 s). An idle leader's two probes per `2 * poll + 1 s` hold
+/// too: it leads half a second after the lock and probes at 2 s and 4 s.
+pub const FAST_LEASE: axle::service::leader::LeaseTiming = axle::service::leader::LeaseTiming {
+    poll_every: std::time::Duration::from_secs(2),
+    startup_grace: std::time::Duration::from_millis(500),
+};
+
+/// `AppState::with_timing` with [`FAST_LEASE`].
+pub fn fast_lease() -> axle::http::Timing {
+    axle::http::Timing {
+        lease: FAST_LEASE,
+        ..Default::default()
+    }
+}
+
 /// Re-raises a panic captured by `catch_body` (after cleanup has run).
 pub fn resume(outcome: Result<(), JoinError>) {
     if let Err(e) = outcome {
