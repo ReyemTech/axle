@@ -38,7 +38,7 @@ use super::registry::ActionHandlers;
 use crate::domain::{PrState, ProjectId, Task, TaskPr};
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionFilter, EngineActionWrite,
-    EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
+    EngineSend, EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
 };
 
 /// How long a send claim holds before another attempt may take it over.
@@ -512,11 +512,30 @@ impl Executor {
                 .await;
             }
             SendClaim::GaveUp(row) => {
+                // Recorded once: a later pass leaves the row as it is (no new row, no bump).
+                let recorded = self
+                    .store
+                    .list_engine_actions(&EngineActionFilter {
+                        repo_path: Some(d.key.repo_path.clone()),
+                        number: Some(d.key.number),
+                        head_sha: Some(d.head_sha.to_string()),
+                        rule: Some(rule.to_string()),
+                        task_id: d.task_id,
+                        include_terminal_skips: true,
+                        limit: 1,
+                        ..Default::default()
+                    })
+                    .await?;
+                if let Some(previous) =
+                    latest_row(&recorded, d, rule).filter(|r| gave_up_recorded(&row, r))
+                {
+                    return Ok(previous.clone());
+                }
                 return write(
                     ActionMode::Live,
                     ActionOutcome::Failed,
-                    row.error_class,
-                    format!("gave up after {} attempts: {}", row.attempts, row.reason),
+                    row.error_class.clone(),
+                    gave_up_reason(&row),
                 )
                 .await;
             }
@@ -629,6 +648,33 @@ impl Executor {
     }
 }
 
+/// What a given-up send is recorded with.
+fn gave_up_reason(send: &EngineSend) -> String {
+    format!("gave up after {} attempts: {}", send.attempts, send.reason)
+}
+
+/// Whether `latest`, the newest recorded row of `send`'s rule, already records `send` as
+/// given up: then the send is not claimed or recorded again.
+pub fn gave_up_recorded(send: &EngineSend, latest: &EngineAction) -> bool {
+    latest.outcome == ActionOutcome::Failed
+        && latest.idempotency_key.as_deref() == Some(send.send_key.as_str())
+        && latest.reason == gave_up_reason(send)
+}
+
+/// The newest recorded row of (PR, head, rule, task) among `actions`.
+fn latest_row<'a>(
+    actions: &'a [EngineAction],
+    d: &PrDecisions<'_>,
+    rule: &str,
+) -> Option<&'a EngineAction> {
+    actions
+        .iter()
+        .filter(|row| row.key == *d.key)
+        .filter(|row| row.head_sha == d.head_sha)
+        .filter(|row| row.rule == rule && row.task_id == d.task_id)
+        .max_by_key(|row| (row.first_seen_at, row.id))
+}
+
 fn recent_identical_skip<'a>(
     actions: &'a [EngineAction],
     d: &PrDecisions<'_>,
@@ -636,12 +682,7 @@ fn recent_identical_skip<'a>(
     reason: &str,
     now: OffsetDateTime,
 ) -> Option<&'a EngineAction> {
-    let latest = actions
-        .iter()
-        .filter(|row| row.key == *d.key)
-        .filter(|row| row.head_sha == d.head_sha)
-        .filter(|row| row.rule == rule && row.task_id == d.task_id)
-        .max_by_key(|row| (row.first_seen_at, row.id))?;
+    let latest = latest_row(actions, d, rule)?;
     (latest.decision == DecisionKind::Skip
         && latest.action_kind.is_none()
         && latest.idempotency_key.is_none()
