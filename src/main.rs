@@ -92,6 +92,9 @@ enum Command {
     /// Wait for this session's next wake and print it: the receiver an agent (or an
     /// asyncRewake hook) runs in harnesses Axle cannot wake from outside
     Watch(axle::cli::watch::WatchArgs),
+    /// Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff; exits 1
+    /// when a rule blocks with no --reason
+    Check(axle::cli::check::CheckArgs),
     /// The git pre-commit and pre-push guards `axl install --git-guard` installs: warn when
     /// staged files are reserved by other live work in the project, or when another agent's
     /// follow-up is fixing this branch's PR. Always exits 0 (never blocks a commit or push)
@@ -788,6 +791,7 @@ async fn main() -> ExitCode {
             return axle::cli::gemini::run(args).await;
         }
         Command::Watch(args) => return axle::cli::watch::run(args).await,
+        Command::Check(args) => return axle::cli::check::run(args).await,
         Command::Hook { .. } | Command::Guard { .. } | Command::Statusline { .. } => {
             unreachable!("handled before argument parsing")
         }

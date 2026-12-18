@@ -5,7 +5,7 @@ set up a machine. This page covers the setup commands and the server and token c
 `bridge` and `hook` see the [harness guides](harnesses/claude-code.md).
 
 `axl --help` lists the commands in sections: **Get started** (install, login, status,
-upgrade, uninstall, logout), **Projects & work** (project, scope, report, usage, move),
+upgrade, uninstall, logout), **Projects & work** (project, scope, report, usage, move, check),
 **GitHub & delivery** (github, token, stats), **Run a server** (serve, service, server, host,
 migrate, db) and, on one line, the **agent plumbing** harnesses run (bridge, hook, watch,
 guard, statusline, codex, copilot, opencode, gemini). `axl help <command>` and
@@ -27,6 +27,7 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
+| [`axl check`](#axl-check) | Run the repository's guardrail rules on the branch's diff |
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
@@ -470,6 +471,28 @@ because the launcher owns session selection and prepares the session on the shar
 The optional project directory is resolved before session creation, and the launcher starts
 the TUI in that same directory. Other options are forwarded. See
 [OpenCode: start a wakeable chat](harnesses/opencode.md#start-a-wakeable-chat).
+
+## `axl check`
+
+```text
+axl check [--reason <rule-id>="why"]... [--json]
+```
+
+Runs the guardrail rules in the repository's `.axle/rules.toml` on the branch's diff against
+the merge-base with the default branch, and prints a table plus a "Guardrails" block for the
+pull request body. Each rule is a shell command, given the changed files in the file
+`AXL_CHANGED_FILES_FILE` names (and in `AXL_CHANGED_FILES` up to 64 KiB); a non-zero exit (or a timeout) blocks. See
+[Guardrails](guardrails.md) for the rules file and what a rule sees.
+
+| Flag | What it does |
+|---|---|
+| `--reason <rule-id>="why"` | Override that blocking rule with a reason, shown in the table and the block. Repeat for each rule. |
+| `--json` | Print the result as JSON instead of the table and the block. |
+
+- **Exit 1** when a rule blocks and has no reason; exit 0 otherwise. Ctrl-C or SIGTERM
+  stops the running rule (its whole process group) and exits 130 or 143.
+- **Fails open.** Outside a git repository, with no rules file, with an invalid one, or on
+  an error in `axl`, it prints one line on stderr, checks nothing and exits 0.
 
 ## `axl watch`
 
