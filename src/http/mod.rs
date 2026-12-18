@@ -138,6 +138,9 @@ pub struct AppState {
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
     /// The lease for background work and scrape-time stored-state gauges.
     pub leader: Arc<LeaderLease>,
+    /// The intervals the lease and the UI pulse wait on (`with_timing`; production values
+    /// by default).
+    pub timing: Timing,
     /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
     pub metrics: Arc<crate::metrics::Metrics>,
     /// When a request's session touch and lease renewal are due (shared with `tasks`).
@@ -148,6 +151,24 @@ pub struct AppState {
     /// The lifecycle policy every service decides through (`with_lifecycle_policy`; the
     /// built-in policy by default).
     pub lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
+}
+
+/// Intervals the server waits on. Production runs [`Timing::default`]; tests shorten them
+/// with [`AppState::with_timing`] to keep their waits short, with the same orderings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub lease: crate::service::leader::LeaseTiming,
+    /// See [`crate::ui::transport::PULSE_MIN_GAP`].
+    pub pulse_min_gap: std::time::Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            lease: crate::service::leader::LeaseTiming::PRODUCTION,
+            pulse_min_gap: crate::ui::transport::PULSE_MIN_GAP,
+        }
+    }
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -434,7 +455,13 @@ impl AppState {
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
-            leader: Arc::new(LeaderLease::new(&config, store.clone(), clock.clone())),
+            leader: Arc::new(LeaderLease::new(
+                &config,
+                store.clone(),
+                clock.clone(),
+                Timing::default().lease,
+            )),
+            timing: Timing::default(),
             throttle,
             app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
             lifecycle,
@@ -788,6 +815,19 @@ impl AppState {
     /// [`AppState::instance_admin`]): for an embedder whose UI users are tenants.
     pub fn without_instance_admin(mut self) -> Self {
         self.instance_admin = false;
+        self
+    }
+
+    /// Waits `timing` instead of the production intervals (tests). Call it before the leader
+    /// tasks or a `/ui/live` stream start: it replaces the lease.
+    pub fn with_timing(mut self, timing: Timing) -> Self {
+        self.timing = timing;
+        self.leader = Arc::new(LeaderLease::new(
+            &self.config,
+            self.store.clone(),
+            self.clock.clone(),
+            timing.lease,
+        ));
         self
     }
 

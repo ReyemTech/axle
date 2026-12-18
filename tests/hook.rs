@@ -2373,7 +2373,10 @@ async fn turn_file_written_0600() {
 
 #[tokio::test]
 async fn turn_report_is_fail_open() {
-    let budget = std::time::Duration::from_millis(2500);
+    // Fail-open means the hook ends before the harness's 5 s hook timeout gives up on it:
+    // the binary's own ceiling, plus a second for spawning it on a loaded machine. (A silent
+    // server costs each call its 2 s HTTP timeout.)
+    let budget = axle::hook::CEILING + std::time::Duration::from_secs(1);
 
     // A server that accepts connections and never answers anything.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2386,6 +2389,9 @@ async fn turn_report_is_fail_open() {
     });
     let home = TempDir::new();
     write_session(&home.0, SessionId::new(), &silent, "p");
+    // The first exec of the debug binary from a test process can take seconds (macOS loads
+    // it); do it before timing, so the budget measures the hook, not the loader.
+    raw(&home.0, &["--version"]);
     for (event, stdin) in [
         ("user-prompt-submit", "{}"),
         ("post-tool-use", EDIT),

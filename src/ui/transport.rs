@@ -344,7 +344,7 @@ async fn run(state: AppState) {
         // it immediately); a burst waits out the gap and is computed once.
         if let Some(t) = last {
             tokio::select! {
-                () = tokio::time::sleep_until(t + PULSE_MIN_GAP) => {}
+                () = tokio::time::sleep_until(t + state.timing.pulse_min_gap) => {}
                 () = shutdown.wait() => return,
             }
         }

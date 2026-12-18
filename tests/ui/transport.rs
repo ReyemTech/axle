@@ -344,7 +344,7 @@ async fn the_top_bar_is_pushed_once_for_every_tab() {
     let mut one = open_live(&app, &cookie).await;
     let mut two = open_live(&app, &other).await;
     // The first stream starts the hub; let it settle before the event.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     one_need(&app).await;
     // The first event's counts go out at once; the rest of the burst follows within the gap.
     let a = pulse_needing(&mut one, "1").await;
@@ -405,7 +405,7 @@ async fn open_tabs_share_one_computation_of_the_counts() {
     // Only the request's session read (UI sessions live in the database).
     assert_eq!(store_calls(&h), "1");
     // A change: the next request computes again, and the tab is told the cards changed.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     one_need(&app).await;
     let (h, p) = get("/ui/pulse").await;
     assert_ne!(store_calls(&h), "0");
@@ -471,7 +471,7 @@ async fn a_new_stream_starts_with_the_latest_counts() {
     let app = app().await;
     let cookie = app.login().await;
     let mut one = open_live(&app, &cookie).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     one_need(&app).await;
     pulse_needing(&mut one, "1").await;
     // A reconnecting tab receives the latest push at once, without a new event.
@@ -658,7 +658,7 @@ async fn a_hide_in_one_tab_pushes_the_counts_to_another() {
     let cookie = app.login().await;
     let other = app.login().await;
     let mut tab_b = open_live(&app, &other).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     one_need(&app).await;
     pulse_needing(&mut tab_b, "1").await;
     // Tab A dismisses the card; tab B is pushed a pulse with the new count, which its
@@ -822,7 +822,7 @@ async fn an_agent_event_pushes_a_pulse_and_the_counters_follow() {
     wait_for_event(&mut tab, "pulse", Duration::from_secs(4))
         .await
         .expect("first push");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     let a = app.agent(INFRA, "mac", "claude-code").await;
     let t = app.task(&a, "Rotate the key", None).await;
     app.claim(&a, t.id).await;
@@ -833,7 +833,7 @@ async fn an_agent_event_pushes_a_pulse_and_the_counters_follow() {
     let c = counters_from(&app, &cookie, "/ui/").await;
     assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("1"));
     // The agent cancels it: the card goes, and so do the counts.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     app.state
         .tasks
         .cancel(Caller::Agent(&a), t.id)
@@ -867,7 +867,7 @@ async fn a_group_emptied_elsewhere_gets_its_zero_from_the_sink() {
     );
     assert_eq!(page.attrs("#counters", "hx-include"), ["[data-counter]"]);
     // The agent resolves the last card of a kind: the next pulse's counters give it 0.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     app.state
         .tasks
         .cancel(Caller::Agent(&a), t.id)

@@ -3106,7 +3106,7 @@ async fn the_strip_count_goes_to_zero_while_its_push_waits_on_a_draft() {
     assert_eq!(board.attrs("#counters", "hx-include"), ["[data-counter]"]);
     // With a row's Reply open, app.js defers the strip's push. The agent resolves the last
     // card: the sink still gets the strip's 0.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    past_the_pulse_gap().await;
     app.state
         .tasks
         .cancel(axle::service::tasks::Caller::Agent(&a), t.id)
