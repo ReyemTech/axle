@@ -130,6 +130,33 @@ async fn banner_states() {
 }
 
 #[tokio::test]
+async fn project_page_names_the_credential_whose_expiry_it_shows() {
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, _) = linked(&app).await;
+    let store = &app.state.store;
+    store
+        .set_github_health("token", HealthState::Ok, None, app.clock.now())
+        .await
+        .unwrap();
+    store
+        .set_github_token_expiry(Some((
+            datetime!(2027-01-10 0:00 UTC),
+            "stored read token …abcd",
+        )))
+        .await
+        .unwrap();
+    let path = format!("/ui/projects/{}", agent.agent.project_id.unwrap());
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        page.text()
+            .contains("GitHub token (stored read token …abcd) expires 2027-01-10"),
+        "{}",
+        page.body
+    );
+}
+
+#[tokio::test]
 async fn task_page_review_status_and_chips() {
     let app = with_token().await;
     let cookie = app.login().await;

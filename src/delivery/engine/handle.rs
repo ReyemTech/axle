@@ -24,7 +24,7 @@ struct Inner {
     candidates: Mutex<HashMap<String, Candidates>>,
     /// The read token's expiry this engine last stored (`github_health.token_expires_at`;
     /// outer `None`: nothing stored yet by this process).
-    token_expires: Mutex<Option<Option<OffsetDateTime>>>,
+    token_expires: Mutex<Option<Option<(OffsetDateTime, String)>>>,
 }
 
 #[derive(Clone, Default)]
@@ -108,15 +108,15 @@ impl EngineHandle {
             .unwrap_or_default()
     }
 
-    /// Records the read token's expiry this engine just stored.
-    pub fn set_token_expires(&self, at: Option<OffsetDateTime>) {
+    /// Records the read token's expiry (and its credential) this engine just stored.
+    pub fn set_token_expires(&self, at: Option<(OffsetDateTime, String)>) {
         *self.0.token_expires.lock().expect("expiry lock") = Some(at);
     }
 
     /// The read token's expiry this engine last stored (`None`: none stored yet, so the
     /// next one GitHub reports is written even when it says the token does not expire).
-    pub fn token_expires(&self) -> Option<Option<OffsetDateTime>> {
-        *self.0.token_expires.lock().expect("expiry lock")
+    pub fn token_expires(&self) -> Option<Option<(OffsetDateTime, String)>> {
+        self.0.token_expires.lock().expect("expiry lock").clone()
     }
 }
 
@@ -159,8 +159,8 @@ mod tests {
         let h = EngineHandle::new();
         let at = time::macros::datetime!(2027-01-01 0:00 UTC);
         assert_eq!(h.token_expires(), None);
-        h.set_token_expires(Some(at));
-        assert_eq!(h.token_expires(), Some(Some(at)));
+        h.set_token_expires(Some((at, "App".into())));
+        assert_eq!(h.token_expires(), Some(Some((at, "App".into()))));
         h.set_token_expires(None);
         assert_eq!(h.token_expires(), Some(None));
     }

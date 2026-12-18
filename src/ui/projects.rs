@@ -548,9 +548,10 @@ pub async fn render_detail(
             value: super::settings::value_text(e, &all),
         })
         .collect();
-    let token_expiry = health.token_expires().map(|t| {
+    let token_expiry = health.token_expires().map(|(t, label)| {
+        let who = label.map_or_else(|| "GitHub token".to_string(), |l| format!("GitHub token ({l})"));
         (
-            format!("GitHub token expires {}", t.date()),
+            format!("{who} expires {}", t.date()),
             t - now < time::Duration::days(7),
         )
     });

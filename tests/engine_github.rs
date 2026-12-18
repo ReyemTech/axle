@@ -1968,10 +1968,43 @@ async fn token_expiry_follows_the_latest_answer() {
     query(&f, "web").await.unwrap();
     assert_eq!(
         f.transport().token_expires(),
-        Some(Some(datetime!(2026-12-31 0:00 UTC)))
+        Some(Some((
+            datetime!(2026-12-31 0:00 UTC),
+            "AXL_GITHUB_TOKEN".into()
+        )))
     );
     query(&f, "web").await.unwrap();
     assert_eq!(f.transport().token_expires(), Some(None));
+}
+
+#[tokio::test]
+async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
+    let stub = GithubStub::start().await;
+    let expiring = |at: &str| StubResponse::ok(json!({ "data": { "x": 1 } }))
+        .header("github-authentication-token-expiration", at);
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            expiring("2027-01-10 00:00:00 UTC"),
+            expiring("2027-01-31 00:00:00 UTC"),
+            // The env token does not expire.
+            StubResponse::ok(json!({ "data": { "x": 1 } })),
+        ],
+    );
+    let f = lane_forge(&stub, Arc::new(FakeCreds::default()), 4, None);
+    let t = |q: &GithubForge| q.transport().token_expires();
+    query(&f, "p2").await.unwrap();
+    query(&f, "p1").await.unwrap();
+    query(&f, "web").await.unwrap();
+    // Not the last answer's (no expiry): the soonest, named.
+    assert_eq!(
+        t(&f),
+        Some(Some((
+            datetime!(2027-01-10 0:00 UTC),
+            "stored read token …p2".into()
+        )))
+    );
 }
 
 /// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most

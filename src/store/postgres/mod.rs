@@ -2196,8 +2196,11 @@ impl Store for PostgresStore {
         PostgresStore::admin_grant_purpose(self, grant_hash, now).await
     }
 
-    async fn set_github_token_expiry(&self, at: Option<time::OffsetDateTime>) -> StoreResult<bool> {
-        PostgresStore::set_github_token_expiry(self, at).await
+    async fn set_github_token_expiry(
+        &self,
+        expiry: Option<(time::OffsetDateTime, &str)>,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_github_token_expiry(self, expiry).await
     }
 
     async fn session_billing(

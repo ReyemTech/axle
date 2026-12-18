@@ -678,8 +678,9 @@ What used to hold the server to one replica, and where it lives now:
 - **Device login `slow_down`** (`enrollments.last_polled_at`): a poll that answered
   `pending` stamps the row, so a poll sooner than the interval on any replica answers
   `slow_down`.
-- **The read token's expiry** (`github_health.token_expires_at`, on the `token` row): the
-  engine runs on the leader only, so it stores the expiry GitHub reports (on a change) and
+- **The read token's expiry** (`github_health.token_expires_at` and `token_expires_label`,
+  on the `token` row): the soonest expiry among the read credentials in use, and which one
+  it is. The engine runs on the leader only, so it stores the expiry GitHub reports (on a change) and
   every replica's project page reads it from there.
 - **Already shared through the outbox relay:** engine nudges (Recheck, webhooks) are queued
   in the store (`enqueue_nudge`, `enqueue_hints`) before their `EngineNudge` hint, and the

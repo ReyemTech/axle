@@ -368,9 +368,9 @@ pub struct Transport {
     served_by: Mutex<HashMap<String, String>>,
     /// The short name of that credential, for error words.
     served_names: Mutex<HashMap<String, String>>,
-    /// The credential's expiry, from the latest `github-authentication-token-expiration`
-    /// (outer `None`: no successful answer yet).
-    token_expires: Mutex<Option<Option<OffsetDateTime>>>,
+    /// Each credential's description and expiry, keyed like `lanes`, from its latest
+    /// `github-authentication-token-expiration` (`None`: it does not expire).
+    token_expires: Mutex<HashMap<String, (String, Option<OffsetDateTime>)>>,
     /// REST answers with an ETag, for conditional requests.
     etags: Mutex<EtagCache>,
     clock: Arc<dyn Clock>,
@@ -401,7 +401,7 @@ impl Transport {
             lanes: Mutex::new(HashMap::new()),
             served_by: Mutex::new(HashMap::new()),
             served_names: Mutex::new(HashMap::new()),
-            token_expires: Mutex::new(None),
+            token_expires: Mutex::new(HashMap::new()),
             etags: Mutex::new(EtagCache::new(ETAG_CACHE_BYTES)),
             clock,
         }
@@ -455,10 +455,25 @@ impl Transport {
             .for_repos(repos.iter().map(String::as_str))
     }
 
-    /// When the credential expires, as GitHub last said: `Some(None)` for no expiry, `None`
-    /// before any successful answer.
-    pub fn token_expires(&self) -> Option<Option<OffsetDateTime>> {
-        *self.token_expires.lock().unwrap_or_else(|e| e.into_inner())
+    /// The soonest expiry among the credentials serving a repository now, with that
+    /// credential's description, as GitHub last said: `Some(None)` when none of them
+    /// expires, `None` before any successful answer.
+    pub fn token_expires(&self) -> Option<Option<(OffsetDateTime, String)>> {
+        let serving: std::collections::HashSet<String> = self
+            .served_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let known = self.token_expires.lock().unwrap_or_else(|e| e.into_inner());
+        let mut answered = known.iter().filter(|(k, _)| serving.contains(*k)).peekable();
+        answered.peek()?;
+        Some(
+            answered
+                .filter_map(|(_, (name, at))| at.map(|at| (at, name.clone())))
+                .min(),
+        )
     }
 
     /// The key (`CredentialSource::key`) of the credential that served `repo`'s latest
@@ -583,6 +598,7 @@ impl Transport {
         let source = resolved.source;
         let cred_key = source.key();
         let name = source.short();
+        let described = source.describe();
         {
             let key = repo_key(repo);
             self.served_by
@@ -651,10 +667,17 @@ impl Transport {
         if status.is_success()
             || (not_modified && headers.contains_key("github-authentication-token-expiration"))
         {
-            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                header_str(&headers, "github-authentication-token-expiration")
-                    .and_then(crate::delivery::github::client::expiry_time),
-            );
+            self.token_expires
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    cred_key.clone(),
+                    (
+                        described.clone(),
+                        header_str(&headers, "github-authentication-token-expiration")
+                            .and_then(crate::delivery::github::client::expiry_time),
+                    ),
+                );
         }
         // GitHub charges quota for every answer, failed or not, except a 304 to a
         // conditional request: that one only says where the window stands.

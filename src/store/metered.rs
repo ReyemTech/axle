@@ -2282,10 +2282,13 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn set_github_token_expiry(&self, at: Option<OffsetDateTime>) -> StoreResult<bool> {
+    async fn set_github_token_expiry(
+        &self,
+        expiry: Option<(OffsetDateTime, &str)>,
+    ) -> StoreResult<bool> {
         self.timed(
             "set_github_token_expiry",
-            self.inner.set_github_token_expiry(at),
+            self.inner.set_github_token_expiry(expiry),
         )
         .await
     }

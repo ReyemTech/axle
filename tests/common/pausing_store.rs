@@ -1792,10 +1792,13 @@ impl Store for PausingStore {
         self.inner.admin_grant_purpose(grant_hash, now).await
     }
 
-    async fn set_github_token_expiry(&self, at: Option<OffsetDateTime>) -> StoreResult<bool> {
+    async fn set_github_token_expiry(
+        &self,
+        expiry: Option<(OffsetDateTime, &str)>,
+    ) -> StoreResult<bool> {
         self.before("set_github_token_expiry").await;
         self.maybe_fail("set_github_token_expiry")?;
-        self.inner.set_github_token_expiry(at).await
+        self.inner.set_github_token_expiry(expiry).await
     }
 
     async fn session_billing(

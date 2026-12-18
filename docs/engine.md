@@ -197,7 +197,8 @@ already landed. A stage move whose follow-up signal failed is finished on the ne
 **Retries and give-up.** A failed send is retried after 1, 2, 4, … minutes, at most an hour
 apart, and given up after 6 attempts (an auto-merge whose failure can clear without a push
 keeps retrying, an hour apart, while `auto_merge` still decides it). It stays on the Activity tab as **failed** with its
-error class. A later decision about something new (a new head, a new release) has its own key
+error class, recorded once: later passes neither record it again nor pick a done task up
+again to replay a given-up stage move. A later decision about something new (a new head, a new release) has its own key
 and is tried afresh.
 
 **Reads back off too.** A failed work item is retried at the forge's reset time for rate
@@ -409,6 +410,7 @@ work queue.
 | `key_mismatch`, `no_secret_key` | a stored credential was sealed under another `AXL_SECRET_KEY`, or the key is unset | restore the original key, or store the credential again |
 | `token_mint_failed`, `app_auth_failed`, `app_key_invalid` | the App's key or ID is wrong, or GitHub would not mint a token | check `AXL_GITHUB_APP_ID` and the private key |
 | `transient`, `query`, `decode` | GitHub unreachable, a GraphQL error, or an unreadable answer | retried with backoff; persistent ones are worth a bug report |
+| `panic` | the observer panicked on the item (logged); what it stored before is still projected | retried with backoff; worth a bug report |
 
 Axle never falls back to the next credential when the chosen one fails; it reports the
 failure by name, so fix that credential.
