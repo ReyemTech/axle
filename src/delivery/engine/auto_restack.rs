@@ -26,8 +26,8 @@ use crate::delivery::links::RepoRef;
 pub const MAX_COMMITS: usize = 20;
 /// The most paths a parent rewrite may change for an automatic restack.
 pub const MAX_OVERLAY: usize = 1000;
-/// A commit whose diff lists this many files may have more (GitHub caps the list).
-pub const FILES_CAP: usize = 300;
+/// The files one commit read asks for (`per_page`); a full page may have more after it.
+pub const FILES_CAP: usize = 100;
 /// The longest one restack may take from the start of its check: the check is cut off at
 /// it, and the branch is not moved once it has passed.
 pub const DEADLINE: Duration = Duration::from_secs(60);

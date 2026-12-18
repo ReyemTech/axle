@@ -57,7 +57,7 @@ fn script(stub: &GithubStub, child_path: &str) {
         }))],
     );
     stub.get(
-        &format!("/repos/acme/web/commits/{KID}"),
+        &format!("/repos/acme/web/commits/{KID}?per_page=100"),
         vec![StubResponse::ok(
             json!({"files": [{"filename": child_path}]}),
         )],

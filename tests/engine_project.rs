@@ -1520,6 +1520,8 @@ struct FakeRestacker {
     plans: std::sync::Mutex<usize>,
     /// `(branch, lease head, new parent)` of each apply.
     applied: std::sync::Mutex<Vec<(String, String, String)>>,
+    /// The push fails with this class (after it is recorded in `applied`).
+    push_err: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -1547,7 +1549,7 @@ impl Restacker for FakeRestacker {
             ask.child_head.into(),
             ask.new_parent.into(),
         ));
-        Ok(())
+        self.push_err.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 }
 
@@ -1892,6 +1894,41 @@ store_matrix!(
     auto_restack_never_writes_an_unknown_child,
     |store| async move {
         unconfirmed_child_gets_the_note(store, None).await;
+    }
+);
+
+store_matrix!(
+    auto_restack_waits_out_an_unanswered_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.auto_restack("on").await;
+        let (child, forge, mut parent, mut kid) = f.same_repo_stack(Some(false)).await;
+        let r = Arc::new(FakeRestacker::default());
+        *r.plan.lock().unwrap() = Some(clean_plan());
+        *r.push_err.lock().unwrap() = Some("unreachable".into());
+        let obs = f.restack_observer(forge.clone(), r.clone());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        // No answer: neither note nor claim while it may have landed.
+        assert_eq!(r.applied.lock().unwrap().len(), 1);
+        assert!(f.notes_titled(child, "Restack").await.is_empty());
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.restack_sha, None);
+        // It had landed: the next pass sees the child at the pushed head and says so.
+        kid.change.head_sha = "kkkk9999".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        f.next_drain(&obs).await;
+        assert_eq!(
+            f.notes_titled(child, "Restacked #12 onto #9's new head")
+                .await
+                .len(),
+            1
+        );
+        assert!(f.notes_titled(child, "Restack PR #12").await.is_empty());
+        assert_eq!(r.applied.lock().unwrap().len(), 1);
     }
 );
 

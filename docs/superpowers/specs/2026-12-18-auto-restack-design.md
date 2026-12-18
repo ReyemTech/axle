@@ -29,8 +29,8 @@ A child is restacked only when its own commits cannot conflict with the rewrite:
 1. `GET compare/{old_parent}...{child_head}` must be `ahead` with `behind_by = 0` (the
    child holds the old parent tip). It lists the child's own commits. There must be at most
    20, and none may be a merge commit.
-2. `GET commits/{sha}` for each commit gives the paths it changes (a rename's old path
-   too). A list of 300 files may be cut short by GitHub, so it falls back.
+2. `GET commits/{sha}?per_page=100` for each commit gives the paths it changes (a rename's
+   old path too). A full page of 100 files may have more after it, so it falls back.
 3. `GET git/trees/{old_parent}?recursive=1` and `GET git/trees/{new_parent}?recursive=1`
    give the paths that differ between the two parent tips (the *overlay*). Either read
    truncated, or more than 1000 differing paths, falls back.
@@ -85,6 +85,11 @@ the client's 20-second request timeout.
   fails, nothing is pushed.
 - After a successful push it records a `done` row, then posts **"Restacked #N onto #P's new
   head"** on the child's task (once per subject) and records the restack marker.
+- A push with no clear answer (unreachable, a 5xx, an unreadable reply) may still have
+  moved the branch. The child then gets no note and the restack is not claimed: the parent
+  row stays at its old head and the next pass looks again. That pass either recovers the
+  push from the intent row (the child is at the pushed head) or tries again. After 3 such
+  answers for one restack, Axle falls back to the note.
 - On a later pass, before the containment check, Axle looks up rows under the idempotency
   key `auto_restack:<child url>:<new parent tip>`. A `done` row, or a `pending` row whose
   `pushed` head the child now has, means Axle pushed it. Axle then posts the note if it was

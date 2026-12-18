@@ -182,7 +182,12 @@ impl Restacker for GithubClient {
                 return Err("decode".into());
             }
             let files: WireFiles = self
-                .rebuild_send(ask, Method::GET, &format!("commits/{}", c.sha), None)
+                .rebuild_send(
+                    ask,
+                    Method::GET,
+                    &format!("commits/{}?per_page={FILES_CAP}", c.sha),
+                    None,
+                )
                 .await?;
             if files.files.len() >= FILES_CAP {
                 return Ok(RestackPlan::Fallback(format!(
