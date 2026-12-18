@@ -400,46 +400,50 @@ pub async fn list(
         task: None,
         tags: &tags,
         paths: &[],
-        // A semantic search reads the candidates without the keyword filter, and filters
-        // below; it also reads the keyword matches apart, so an old one is not crowded out.
-        query: if semantic.is_some() { None } else { query },
+        query,
         limit: CANDIDATES,
     };
-    // The newest, and separately the ones under the asked paths, so an older note on them
-    // is not crowded out of the candidates. shortcut: past 200 of either, the oldest are
-    // not ranked; page in the store if projects outgrow that.
-    let mut found = store.list_findings(&base).await?;
-    if semantic.is_some() {
-        found.extend(
-            store
-                .list_findings(&FindingFilter { query, ..base })
-                .await?,
-        );
-    }
+    // The newest, and separately the ones under the asked paths and of the asked tasks, so
+    // an older note on them is not crowded out of the candidates. shortcut: past 200 of
+    // any read, the oldest are not ranked; page in the store if projects outgrow that.
     let prefixes: Vec<String> = asked
         .iter()
         .map(|(p, _)| literal_prefix(p).to_string())
         .collect();
+    let mut reads = vec![base.clone()];
     if !prefixes.is_empty() {
-        found.extend(
-            store
-                .list_findings(&FindingFilter {
-                    paths: &prefixes,
-                    ..base
-                })
-                .await?,
-        );
+        reads.push(FindingFilter {
+            paths: &prefixes,
+            ..base.clone()
+        });
     }
     // shortcut: the first 10 tasks only; a session rarely holds more.
     for task in tasks.iter().take(10) {
-        found.extend(
-            store
-                .list_findings(&FindingFilter {
-                    task: Some(*task),
-                    ..base
-                })
-                .await?,
-        );
+        reads.push(FindingFilter {
+            task: Some(*task),
+            ..base.clone()
+        });
+    }
+    // A semantic search runs each read twice: without the keyword filter for matches by
+    // meaning (filtered below), and with it, so newer notes that do not match never crowd
+    // a keyword match out of a read that keyword search alone would have found it in.
+    let queries: &[Option<&str>] = if semantic.is_some() {
+        &[None, query]
+    } else {
+        &[query]
+    };
+    let mut found = Vec::new();
+    for read in &reads {
+        for q in queries {
+            found.extend(
+                store
+                    .list_findings(&FindingFilter {
+                        query: *q,
+                        ..read.clone()
+                    })
+                    .await?,
+            );
+        }
     }
     let stale_before = now - Duration::days(STALE_AFTER_DAYS);
     let mut seen = HashSet::new();

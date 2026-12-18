@@ -151,6 +151,16 @@ async fn project(store: &Arc<dyn Store>) -> ProjectId {
 }
 
 async fn post(store: &dyn Store, project: ProjectId, title: &str, at: OffsetDateTime) -> FindingId {
+    post_on(store, project, title, &[], at).await
+}
+
+async fn post_on(
+    store: &dyn Store,
+    project: ProjectId,
+    title: &str,
+    paths: &[&str],
+    at: OffsetDateTime,
+) -> FindingId {
     findings::post(
         store,
         project,
@@ -160,7 +170,7 @@ async fn post(store: &dyn Store, project: ProjectId, title: &str, at: OffsetDate
             title: title.into(),
             body: None,
             evidence: None,
-            paths: vec![],
+            paths: paths.iter().map(|p| p.to_string()).collect(),
             symbol: None,
             task: None,
             tags: vec![],
@@ -586,3 +596,49 @@ store_matrix!(
         assert!(status_line(&*store).await.starts_with("rejected since"));
     }
 );
+
+store_matrix!(newer_notes_never_crowd_out_a_keyword_match, |store: Arc<
+    dyn Store,
+>| async move {
+    let p = project(&store).await;
+    // The oldest note is the only keyword match on the asked path. Newer notes fill every
+    // candidate read without the keyword filter (on the path) and with it (elsewhere).
+    let old = post_on(&*store, p, "flaky retry in the loop", &["src/a.rs"], T0).await;
+    for i in 0..200 {
+        let at = T0 + Duration::minutes(1) + Duration::seconds(i);
+        post_on(
+            &*store,
+            p,
+            &format!("unrelated note {i}"),
+            &["src/a.rs"],
+            at,
+        )
+        .await;
+        post_on(&*store, p, &format!("flaky elsewhere {i}"), &[], at).await;
+    }
+    for semantic in [
+        None,
+        Some(axle::store::FindingEmbedding {
+            model: "m".into(),
+            vector: vec![1.0],
+        }),
+    ] {
+        let blended = semantic.is_some();
+        let input = ListInput {
+            paths: vec!["src/a.rs".into()],
+            query: Some("flaky".into()),
+            semantic,
+            ..ListInput::default()
+        };
+        let now = T0 + Duration::hours(1);
+        let ranked = findings::list(&*store, p, &input, (vec![], vec![]), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            ranked.first().map(|r| r.finding.id),
+            Some(old),
+            "semantic: {blended}"
+        );
+        assert!(ranked[0].path_match);
+    }
+});
