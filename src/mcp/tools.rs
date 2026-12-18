@@ -1189,7 +1189,10 @@ impl AxleMcp {
             },
             "settings": effective.to_json(),
             "review_local": review_local,
-            "findings": super::findings::summary_for(&self.state, me).await?,
+            // Optional: a failing summary never fails `whoami`.
+            "findings": super::findings::summary_for(&self.state, me)
+                .await
+                .unwrap_or(Value::Null),
         }))
     }
 

@@ -456,7 +456,10 @@ pub async fn summary(
     session: SessionId,
     now: OffsetDateTime,
 ) -> Result<Summary, FindingError> {
-    let context = caller_context(store, project, session, now).await?;
+    let (mut paths, tasks) = caller_context(store, project, session, now).await?;
+    // `list` refuses more than 50 paths; a summary ranks by the first 50.
+    paths.truncate(50);
+    let context = (paths, tasks);
     // shortcut: both counts stop at LIST_MAX notes; count in the store if boards outgrow it.
     let input = ListInput {
         limit: Some(LIST_MAX),
@@ -464,9 +467,16 @@ pub async fn summary(
     };
     let ranked = list(store, project, &input, context, now).await?;
     Ok(Summary {
-        matching: ranked.iter().filter(|r| r.path_match || r.task_match).count(),
+        matching: ranked
+            .iter()
+            .filter(|r| r.path_match || r.task_match)
+            .count(),
         open: ranked.len(),
-        top: ranked.into_iter().take(SUMMARY_TOP).map(|r| r.finding).collect(),
+        top: ranked
+            .into_iter()
+            .take(SUMMARY_TOP)
+            .map(|r| r.finding)
+            .collect(),
     })
 }
 

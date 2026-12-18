@@ -665,14 +665,21 @@ store_matrix!(
 
         let who = ok(&a, "whoami", json!({})).await;
         let f = &who["findings"];
-        assert_eq!((f["matching"].clone(), f["open"].clone()), (json!(2), json!(4)));
+        assert_eq!(
+            (f["matching"].clone(), f["open"].clone()),
+            (json!(2), json!(4))
+        );
         let top: Vec<String> = f["top"]
             .as_array()
             .unwrap()
             .iter()
             .map(|n| n["title"].as_str().unwrap().to_string())
             .collect();
-        assert!(top.iter().all(|t| t.starts_with("[axl from ") && t.ends_with(WRAP_TAIL)), "{top:?}");
+        assert!(
+            top.iter()
+                .all(|t| t.starts_with("[axl from ") && t.ends_with(WRAP_TAIL)),
+            "{top:?}"
+        );
         let clipped: String = long.chars().take(79).collect();
         assert!(top[0].contains(&format!("] {clipped}… (")), "{}", top[0]);
         assert!(top[1].contains("] of the task ("), "{}", top[1]);

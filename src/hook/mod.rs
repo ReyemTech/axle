@@ -1835,10 +1835,8 @@ fn compose_start<'a>(
         None => None,
     };
     let mail = budget::fit_mail(&picked, MAX_LISTED, left + human);
-    let mut left = (left + human).saturating_sub(
-        mail.as_ref()
-            .map_or(0, |(t, _)| json_len(t) + PART_SEP),
-    );
+    let mut left =
+        (left + human).saturating_sub(mail.as_ref().map_or(0, |(t, _)| json_len(t) + PART_SEP));
     let findings = x
         .findings
         .as_ref()
@@ -1982,13 +1980,19 @@ async fn session_start_extra(
                 "project",
                 "session project",
             ),
-            get_or_missing::<Option<FindingsSummary>>(
-                &client,
-                &info,
-                &token,
-                "findings/summary",
-                "findings summary",
-            )
+            // Optional, so it gives up before the shared budget: a slow summary costs only
+            // the pointer, never the mail, tasks or handoff.
+            async {
+                let read = get_or_missing::<Option<FindingsSummary>>(
+                    &client,
+                    &info,
+                    &token,
+                    "findings/summary",
+                    "findings summary",
+                );
+                let by = deadline - network_budget() / 10;
+                tokio::time::timeout_at(by, read).await.ok()
+            }
         )
     })
     .await?;
@@ -2061,7 +2065,7 @@ async fn session_start_extra(
     }
     extra.mail = items;
     // An older server (404) or any failure: no pointer, nothing on stderr.
-    extra.findings = findings.ok().flatten().flatten();
+    extra.findings = findings.and_then(Result::ok).flatten().flatten();
     extra.seen_path = Some(session_file::seen_path(&session_file::path(home, pid)));
     Ok((extra, stderr))
 }
@@ -3727,7 +3731,10 @@ mod tests {
              Call finding_list for the rest."
         );
         let none_match = findings_pointer(&summary(0, 2, &["x"]), true).unwrap();
-        assert!(none_match.starts_with("Findings: 2 open in this project."), "{none_match}");
+        assert!(
+            none_match.starts_with("Findings: 2 open in this project."),
+            "{none_match}"
+        );
         assert_eq!(findings_pointer(&summary(0, 0, &[]), true), None);
     }
 
@@ -3748,8 +3755,16 @@ mod tests {
         let (ctx, _) = compose_start(false, &x, &[], room - 1);
         assert_eq!(ctx, RULES_POINTER);
         // On a fresh start it comes after the full rules, inside the real budget.
-        let (ctx, _) = compose_start(true, &x, &[], super::budget::room("SessionStart", &[("additionalContext", "")]));
-        assert!(ctx.ends_with(&findings_pointer(x.findings.as_ref().unwrap(), true).unwrap()), "{ctx}");
+        let (ctx, _) = compose_start(
+            true,
+            &x,
+            &[],
+            super::budget::room("SessionStart", &[("additionalContext", "")]),
+        );
+        assert!(
+            ctx.ends_with(&findings_pointer(x.findings.as_ref().unwrap(), true).unwrap()),
+            "{ctx}"
+        );
     }
 
     use super::{Harness, Item, SessionProject, adopt_line, clean, framed};
