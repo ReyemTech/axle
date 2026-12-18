@@ -8,8 +8,8 @@ use axle::store::BranchSide;
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, ENGINE_PRUNE_BATCH, EngineActionFilter,
     EngineActionWrite, EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey,
-    ShadowCounts, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, SnapshotWrite, Store,
-    StoredSnapshot, WorkEnd, WorkReason, WorkState,
+    ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, SnapshotWrite, Store, StoredSnapshot,
+    WorkEnd, WorkReason, WorkState,
 };
 use axle::store::{
     NewEngineObservation, OBSERVATION_ERROR_MAX, ObservationTally, ObserveOutcome,
@@ -1343,15 +1343,6 @@ store_matrix!(shadow_diff_mismatch_round_trips_both_kinds, |store: Arc<
     let changed = store.upsert_shadow_diff(&w).await.unwrap();
     assert_eq!((changed.id, changed.seen_count), (first.id, 1));
     assert_eq!(changed.old_kind.as_deref(), Some("note_review_cap"));
-    assert_eq!(
-        store.shadow_diff_counts().await.unwrap(),
-        ShadowCounts {
-            matches: 0,
-            engine_only: 0,
-            old_only: 0,
-            mismatch: 1
-        }
-    );
     let rows = store
         .list_shadow_diffs(&ShadowDiffFilter {
             verdict: Some(ShadowVerdict::Mismatch),
@@ -1363,72 +1354,60 @@ store_matrix!(shadow_diff_mismatch_round_trips_both_kinds, |store: Arc<
     assert_eq!(rows[0], changed);
 });
 
-store_matrix!(
-    shadow_diff_upsert_and_counts,
-    |store: Arc<dyn Store>| async move {
-        let k = key(7);
-        let first = store
-            .upsert_shadow_diff(&diff(&k, ShadowVerdict::EngineOnly, "failing", T0))
-            .await
-            .unwrap();
-        assert_eq!(first.seen_count, 1);
-        let again = store
-            .upsert_shadow_diff(&diff(
-                &k,
-                ShadowVerdict::EngineOnly,
-                "failing",
-                T0 + Duration::minutes(1),
-            ))
-            .await
-            .unwrap();
-        assert_eq!((again.id, again.seen_count), (first.id, 2));
-        let changed = store
-            .upsert_shadow_diff(&diff(
-                &k,
-                ShadowVerdict::Match,
-                "failing",
-                T0 + Duration::minutes(2),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(changed.id, first.id);
-        assert_eq!(changed.seen_count, 1);
-        assert_eq!(changed.verdict, ShadowVerdict::Match);
-        assert_eq!(changed.first_seen_at, T0);
-        assert_eq!(changed.last_seen_at, T0 + Duration::minutes(2));
-        let k2 = key(8);
+store_matrix!(shadow_diff_upsert, |store: Arc<dyn Store>| async move {
+    let k = key(7);
+    let first = store
+        .upsert_shadow_diff(&diff(&k, ShadowVerdict::EngineOnly, "failing", T0))
+        .await
+        .unwrap();
+    assert_eq!(first.seen_count, 1);
+    let again = store
+        .upsert_shadow_diff(&diff(
+            &k,
+            ShadowVerdict::EngineOnly,
+            "failing",
+            T0 + Duration::minutes(1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.seen_count), (first.id, 2));
+    let changed = store
+        .upsert_shadow_diff(&diff(
+            &k,
+            ShadowVerdict::Match,
+            "failing",
+            T0 + Duration::minutes(2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(changed.id, first.id);
+    assert_eq!(changed.seen_count, 1);
+    assert_eq!(changed.verdict, ShadowVerdict::Match);
+    assert_eq!(changed.first_seen_at, T0);
+    assert_eq!(changed.last_seen_at, T0 + Duration::minutes(2));
+    let k2 = key(8);
+    store
+        .upsert_shadow_diff(&diff(&k2, ShadowVerdict::OldOnly, "skip", T0))
+        .await
+        .unwrap();
+    let olds = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            verdict: Some(ShadowVerdict::OldOnly),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(olds.len(), 1);
+    assert_eq!(olds[0].key.number, 8);
+    assert_eq!(
         store
-            .upsert_shadow_diff(&diff(&k2, ShadowVerdict::OldOnly, "skip", T0))
+            .list_shadow_diffs(&ShadowDiffFilter::default())
             .await
-            .unwrap();
-        assert_eq!(
-            store.shadow_diff_counts().await.unwrap(),
-            ShadowCounts {
-                matches: 1,
-                engine_only: 0,
-                old_only: 1,
-                mismatch: 0
-            }
-        );
-        let olds = store
-            .list_shadow_diffs(&ShadowDiffFilter {
-                verdict: Some(ShadowVerdict::OldOnly),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(olds.len(), 1);
-        assert_eq!(olds[0].key.number, 8);
-        assert_eq!(
-            store
-                .list_shadow_diffs(&ShadowDiffFilter::default())
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-);
+            .unwrap()
+            .len(),
+        2
+    );
+});
 
 store_matrix!(prune_engine_log_prunes_shadow_diffs, |store: Arc<
     dyn Store,

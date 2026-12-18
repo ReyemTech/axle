@@ -33,8 +33,7 @@ use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::sqlite::SqliteStore;
 use axle::store::{
-    ActionOutcome, EngineActionFilter, EngineMark, ShadowDiffFilter, ShadowVerdict, SnapshotWrite,
-    Store,
+    ActionOutcome, EngineActionFilter, EngineMark, ShadowDiffFilter, SnapshotWrite, Store,
 };
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -255,7 +254,7 @@ async fn custom_rule_and_handler_through_public_api() {
     assert_eq!(rows[0].outcome, ActionOutcome::Pending);
     assert_eq!(rows[0].reason, "hi from acme to PR #9");
     assert_eq!(rows[0].detail, serde_json::json!({ "say": "hi" }));
-    // The old poller has no such rule: engine-only at once, saying so.
+    // The old poller has no such rule, so this is not a comparison to store in shadow.
     let diffs = state
         .store
         .list_shadow_diffs(&ShadowDiffFilter {
@@ -264,9 +263,7 @@ async fn custom_rule_and_handler_through_public_api() {
         })
         .await
         .unwrap();
-    assert_eq!(diffs.len(), 1);
-    assert_eq!(diffs[0].verdict, ShadowVerdict::EngineOnly);
-    assert_eq!(diffs[0].old_reason, "no legacy rule");
+    assert!(diffs.is_empty());
 
     // The Activity tab lists it under the rule's label, and filters by its id.
     let app = router(state.clone());

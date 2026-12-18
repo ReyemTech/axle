@@ -193,7 +193,6 @@ pg_scope_matrix!(
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(b.shadow_diff_counts().await.unwrap().matches, 0);
         let pruned = b
             .prune_engine_log(T0 + Duration::days(365), ENGINE_PRUNE_BATCH)
             .await
@@ -204,7 +203,6 @@ pg_scope_matrix!(
             a.latest_engine_actions_for_task(task).await.unwrap().len(),
             1
         );
-        assert_eq!(a.shadow_diff_counts().await.unwrap().matches, 1);
     }
 );
 

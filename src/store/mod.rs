@@ -2534,7 +2534,6 @@ pub trait Store: Send + Sync {
     async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff>;
     /// Diffs matching `f`, newest `last_seen_at` first, at most `f.row_limit()`.
     async fn list_shadow_diffs(&self, f: &ShadowDiffFilter) -> StoreResult<Vec<ShadowDiff>>;
-    async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts>;
     /// Logs one finished work item with id `o.id` (the claim's lease token); a second write
     /// of the same id keeps the first row. `error` is cut to `OBSERVATION_ERROR_MAX` chars.
     async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()>;

@@ -703,15 +703,6 @@ impl ShadowDiffFilter {
     }
 }
 
-/// Shadow diffs by verdict.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShadowCounts {
-    pub matches: i64,
-    pub engine_only: i64,
-    pub old_only: i64,
-    pub mismatch: i64,
-}
-
 stored_word!(
     /// Where a send is. `sending`: claimed and being performed (its lease bounds how long);
     /// `sent`: performed, or seeded by the backfill; `skipped`: nothing to send and nothing to

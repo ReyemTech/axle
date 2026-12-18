@@ -219,7 +219,6 @@ async fn reads_need_a_principal_and_serve_the_engine_page() {
     let (status, shadow) = get(&app, "/v1/engine/shadow", "viewer").await;
     assert_eq!(status, StatusCode::OK, "{shadow}");
     assert_eq!(shadow["rows"], json!([]));
-    assert_eq!(shadow["counts"]["match"], 0);
     assert_eq!(shadow["next_cursor"], Value::Null);
 
     let (status, rules) = get(&app, "/v1/engine/rules", "viewer").await;

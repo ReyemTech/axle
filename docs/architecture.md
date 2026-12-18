@@ -473,11 +473,11 @@ the engine owns (`owners.rs`: every built-in rule, and an embedder's rule set to
 `perform.rs` (`DeliveryService` effects, `GithubClient` writes); it writes each decision to
 `engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`).
 An embedder's rule in shadow is recorded only (the Engine page's Activity tab shows it as
-**not sent (shadow)**), with an engine-only row in `engine_shadow_diffs` that the UI no
-longer shows. Before acting, the backfill (`backfill.rs`) reads what a pre-0.2.0
-server's poller already did (its review marks, notes, completions and stages) so nothing is
-sent twice across the upgrade. Reviewer specifics (Codex's trigger, receipts and badges) sit
-behind the `ReviewService` trait (`review.rs`).
+**not sent (shadow)**); because the legacy poller has no counterpart, Axle writes no
+comparison row for it to `engine_shadow_diffs`. Before acting, the backfill (`backfill.rs`)
+reads what a pre-0.2.0 server's poller already did (its review marks, notes, completions and
+stages) so nothing is sent twice across the upgrade. Reviewer specifics (Codex's trigger,
+receipts and badges) sit behind the `ReviewService` trait (`review.rs`).
 
 Left from the poller for a future cleanup: the `github_etags` table (its conditional-GET
 cache, now used only by `GithubClient::get`) and the `task_prs.review_cursor` /
@@ -497,8 +497,8 @@ facts without forking, through `ServerBuilder` (`with_engine_rule`, `with_action
   and stored as the rule word, and the label shows on the Engine page and the task page.
   `RuleContext::extensions` carries embedder data to rules (`RulePass::with_extensions`).
   An embedder's rule is recorded only until `delivery.engine_rules` sets it to `engine`; its
-  actions show on the Engine page's Activity tab as **not sent (shadow)** (the stored
-  `engine_shadow_diffs` row says **engine only**, "no legacy rule").
+  actions show on the Engine page's Activity tab as **not sent (shadow)**. Since the legacy
+  poller has no counterpart for that rule, Axle writes no `engine_shadow_diffs` comparison row.
 - **Actions.** A rule returns `ActionKind::Custom { kind, payload }`, and
   `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind (a
   built-in kind word is refused). In shadow the executor only records the action

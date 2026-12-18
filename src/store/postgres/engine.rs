@@ -7,9 +7,8 @@ use uuid::Uuid;
 
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
-    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
-    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
-    WorkEnd,
+    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowDiff, ShadowDiffFilter,
+    ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot, WorkEnd,
 };
 use crate::store::{BranchSide, DeliveryMergeWrite};
 use crate::store::{
@@ -1418,24 +1417,6 @@ impl PostgresStore {
                 Ok(d)
             })
             .collect()
-    }
-
-    pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT verdict, COUNT(*) FROM engine_shadow_diffs GROUP BY verdict")
-                .fetch_all(&mut *self.db.read().await?)
-                .await?;
-        let mut c = ShadowCounts::default();
-        for (verdict, n) in rows {
-            match verdict.as_str() {
-                "match" => c.matches = n,
-                "engine_only" => c.engine_only = n,
-                "old_only" => c.old_only = n,
-                "mismatch" => c.mismatch = n,
-                _ => {}
-            }
-        }
-        Ok(c)
     }
 }
 

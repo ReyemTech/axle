@@ -7,9 +7,8 @@ use uuid::Uuid;
 
 use crate::store::{
     ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
-    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
-    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
-    WorkEnd,
+    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowDiff, ShadowDiffFilter,
+    ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot, WorkEnd,
 };
 use crate::store::{BranchSide, DeliveryMergeWrite};
 use crate::store::{
@@ -1511,32 +1510,6 @@ impl SqliteStore {
             })
             .collect()
     }
-
-    pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
-        let in_scope = self.db.scope();
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT verdict, COUNT(*) FROM engine_shadow_diffs WHERE scope_id = ?1
-              GROUP BY verdict",
-        )
-        .bind(in_scope)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
-        Ok(counts_of(&rows))
-    }
-}
-
-fn counts_of(rows: &[(String, i64)]) -> ShadowCounts {
-    let mut c = ShadowCounts::default();
-    for (verdict, n) in rows {
-        match verdict.as_str() {
-            "match" => c.matches = *n,
-            "engine_only" => c.engine_only = *n,
-            "old_only" => c.old_only = *n,
-            "mismatch" => c.mismatch = *n,
-            _ => {}
-        }
-    }
-    c
 }
 
 /// The insert of one observe-log row; a second insert of the same id does nothing.
