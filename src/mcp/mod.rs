@@ -10,6 +10,7 @@
 //! instructions)` (spec §7).
 
 mod delegations;
+pub(crate) mod findings;
 mod handoff;
 pub mod tools;
 

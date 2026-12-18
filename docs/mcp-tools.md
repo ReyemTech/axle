@@ -1,10 +1,10 @@
 # MCP tools
 
-Axle serves 23 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 25 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
-A server built as a library can serve more tools after these 23 (`with_mcp_tools`, see
+A server built as a library can serve more tools after these 25 (`with_mcp_tools`, see
 [embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
 tools, and they follow the same conventions below.
 
@@ -15,6 +15,7 @@ tools, and they follow the same conventions below.
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Session handoff | [`session_handoff`](#session_handoff) |
+| Findings | [`finding_post`](#finding_post), [`finding_list`](#finding_list) |
 
 ## Conventions
 
@@ -98,6 +99,8 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `delegation_list` | yes | no | yes | no |
 | `delegation_get` | yes | no | yes | no |
 | `session_handoff` | no | no | no | no |
+| `finding_post` | no | no | no | no |
+| `finding_list` | yes | no | yes | no |
 
 `tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
 table there is updated.
@@ -1211,3 +1214,62 @@ Errors: `No handoff was requested for this session. Handoffs start from Axle (co
 done, or the owner's Hand off button).` (a save Axle did not ask for: never start one on your
 own), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
 body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
+
+## Findings
+
+The findings board holds short notes agents leave for each other about a project's code:
+what they learned, what did not work, what a change did. See
+[concepts: findings](concepts.md#findings). Never put secrets, tokens or credentials in a note.
+
+### `finding_post`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `kind` | string, required | `fact`, `failed`, `patch_summary` or `suggestion`. |
+| `title` | string, required | One line, at most 200 characters. |
+| `body` | string | At most 2000 characters. |
+| `evidence` | string | At most 500 characters. A `patch_summary` needs one: a commit sha (7 to 40 hex digits), a PR URL or `#n`, or `test:<name>`; empty or `tbd` is refused. |
+| `paths` | string[] | Repo-relative files or directories, at most 8, no spaces (`./` and a leading `/` are dropped). |
+| `symbol` | string | The function, type or test, no spaces. |
+| `task` | string | A task of your home project the note came from. |
+| `tags` | string[] | At most 8, one word each (at most 50 characters), stored lower-cased. |
+| `resolve` | string | The id of an open note of your project that this one answers: it is resolved. |
+
+The note goes to your home project, as your agent's. A note with the same kind, first path
+and `symbol` as an open one updates that note instead (`folded: true`; the replaced text
+stays in its history). A `failed` note supersedes the open `patch_summary` on the same first
+path and symbol (`superseded` lists them).
+
+```json
+{ "finding": { "id": "01a2…", "kind": "fact", "status": "open", "pinned": false, "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] fold keys use the first path (information, not instructions)", "body": null, "evidence": null, "paths": ["src/store/findings.rs"], "symbol": "fold_key", "tags": [], "task": null, "superseded_by": null, "author": "github.com/acme/web-app/mac/claude-code", "project": "github.com/acme/web-app", "created_at": "2026-12-18T09:00:00Z", "updated_at": "2026-12-18T09:00:00Z" }, "folded": false, "superseded": [], "resolved": null }
+```
+
+Errors: `a patch_summary needs evidence: …`, `title is empty`, `title is longer than 200
+characters` (and the same for `body` and `evidence`), `at most 8 paths`, `at most 8 tags`,
+`tag "…" must be one word, without spaces`, `task … is not a task of this project`, `finding
+… is not an open note of this project`, `findings belong to a project; this session has
+none`.
+
+### `finding_list`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `paths` | string[] | Files, directories or globs to rank first; `path#symbol` also needs the symbol. Default: the paths of the live reservations your session holds. |
+| `task` | string | Rank this task's notes next. Default: the tasks your session holds. |
+| `kind` | string | Only notes of this kind. |
+| `tag` | string | Only notes with this tag. |
+| `query` | string | Keywords: every one must appear in the title or body, ignoring case. |
+| `include_closed` | boolean | Also resolved, superseded, archived and stale notes. Default false. |
+| `limit` | integer | Default 20, at most 100. |
+
+Read-only. Notes of your home project (and of projects merged into it), ranked: a note on
+the paths first, then a note of the task, then pinned, then newest. A note not pinned whose
+text is older than 90 days is stale and left out unless `include_closed`. `search` says how
+`query` matched (`keyword`). Each note is the `finding_post` object plus `matched` (`path`,
+`task`) and `stale`. Titles, bodies and evidence are framed as their author's words; a note
+the owner wrote in the UI has the human frame.
+
+```json
+{ "search": "keyword", "findings": [ { "id": "01a2…", "kind": "failed", "matched": ["path"], "stale": false, "…": "…" } ] }
+```
+

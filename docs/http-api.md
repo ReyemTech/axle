@@ -1008,6 +1008,17 @@ clear; no wake being delivered), the handoff moves to
 Otherwise `{}`. An unknown session is 404, another token's 403. The hook fails open: any
 error, a 404 from an older server or a bad answer is no block.
 
+## `GET /v1/findings` and `POST /v1/findings`
+
+The findings board for the session the token registered (named as in [naming the
+session](#naming-the-session)), with the same rules and objects as the
+[`finding_list`](mcp-tools.md#finding_list) and [`finding_post`](mcp-tools.md#finding_post)
+tools; texts come back framed. `GET` takes the list parameters as a query (`paths`
+comma-separated, `task`, `kind`, `tag`, `query`, `include_closed`, `limit`) and returns
+`{"search","findings"}`. `POST` takes the post parameters as a JSON body and returns
+`{"finding","folded","superseded","resolved"}`. 400 with `{"error"}` for a refused post or
+list, 401 without a valid token.
+
 ## `GET /v1/project`
 
 The session's home project, or `null` without one. The SessionStart hook uses it to tell the

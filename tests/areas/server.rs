@@ -9,6 +9,8 @@ mod common;
 
 #[path = "../events.rs"]
 mod events;
+#[path = "../findings_tools.rs"]
+mod findings_tools;
 #[path = "../handoff_service.rs"]
 mod handoff_service;
 #[path = "../heartbeat_calls.rs"]

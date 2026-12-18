@@ -6,6 +6,7 @@ pub mod backup;
 pub mod delivery;
 pub mod engine;
 pub mod enroll;
+pub mod findings;
 pub mod forge;
 pub mod forge_admin;
 pub mod install_script;

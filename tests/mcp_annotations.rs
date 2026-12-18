@@ -43,12 +43,15 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("task_renew", (false, false, false, false)),
     ("task_release", (false, false, false, false)),
     ("task_complete", (false, false, false, false)),
+    ("finding_post", (false, false, false, false)),
+    ("finding_list", (true, false, true, false)),
 ];
 
 const READ_ONLY: &[&str] = &[
     "agent_list",
     "delegation_get",
     "delegation_list",
+    "finding_list",
     "project_list",
     "search_messages",
     "settings_get",

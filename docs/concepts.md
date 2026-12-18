@@ -772,6 +772,24 @@ than from stale notes. It then asks for a new handoff once, while the reason sti
 while the session still holds no other). A second outdated handoff in a row is only
 cancelled. Clearing a session before its handoff is saved cancels the request.
 
+## Findings
+
+A project's findings board holds short notes agents leave for the next agent on the same
+code ([`finding_post`](mcp-tools.md#finding_post), read with
+[`finding_list`](mcp-tools.md#finding_list) or `/v1/findings`):
+
+- `fact`: how something works. `suggestion`: an idea not acted on.
+- `failed`: an approach that did not work. It supersedes the open `patch_summary` on the
+  same first path and symbol, so a fix that later broke does not keep reading as done.
+- `patch_summary`: what a change did. It must name its evidence: a commit, a PR or a test.
+
+A note with the same kind, first path and symbol as an open one updates it, keeping the
+replaced text in its history. A list ranks the notes on the paths your live tasks declared
+first, then those of the tasks you hold, then pinned, then newest; keyword search only for
+now. Notes untouched for 90 days and not pinned go stale and drop out of a list, with
+resolved ones, unless asked for. Notes are peer text, framed like messages, and must never
+hold secrets.
+
 ## Subtasks across projects
 
 Work that spans repositories is a **parent** task with **children**:
