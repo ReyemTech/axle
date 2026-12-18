@@ -1347,16 +1347,22 @@ async fn wait_readers(busy: &Busy, limit: Duration) -> bool {
     true
 }
 
-/// Has the wake adapter stop its children; the pids not reaped. Bounded by
-/// [`STOP_CHILDREN`], and empty on any failure: the switch goes ahead regardless.
+/// Has the wake adapter stop its children, then signals any proxy child still held; the
+/// pids not reaped. Bounded by [`STOP_CHILDREN`]: the switch goes ahead regardless.
 async fn stop_children(bridge: &Bridge) -> Vec<u32> {
     let adapter = lock(&bridge.inner.adapter).clone();
-    let Some(adapter) = adapter else {
-        return Vec::new();
+    let mut pids = match adapter {
+        Some(a) => tokio::time::timeout(STOP_CHILDREN, a.stop_children(STOP_CHILDREN / 3))
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
     };
-    tokio::time::timeout(STOP_CHILDREN, adapter.stop_children(STOP_CHILDREN / 3))
-        .await
-        .unwrap_or_default()
+    // A connection still being opened (its lock held past the bound) keeps its proxy: the
+    // exec closes the proxy's pipes, and the new process reaps it.
+    pids.extend(super::codex_rpc::signal_held_proxies());
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 /// Reaps, in the background, the children the process before the exec left unreaped

@@ -664,8 +664,9 @@ harness keeps its MCP session and needs no restart. Unix only (macOS and Linux).
 
 A wake channel the bridge holds open (a Codex app-server connection, say) is opened again by
 the new process. Just before the exec the bridge stops the `codex app-server proxy` it runs for
-that connection (SIGTERM, then SIGKILL, at most 3 seconds in all), so no orphaned proxy is
-left; one it could not reap in time is reaped by the new process. Neither step can hold up
+that connection (SIGTERM, then SIGKILL, at most 3 seconds in all), and sends SIGTERM to one a
+connection still being opened holds, so no stray proxy is left; one it could not reap in time
+is reaped by the new process. Neither step can hold up
 the switch.
 
 ### Version notices
