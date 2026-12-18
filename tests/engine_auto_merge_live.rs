@@ -2667,3 +2667,93 @@ store_matrix!(
         assert_eq!(dequeues(), 1);
     }
 );
+
+store_matrix!(
+    a_late_entry_under_a_held_request_that_queued_it_is_audited,
+    |store: Arc<dyn Store>| async move { late_entry_under_a_held_request(store, true).await }
+);
+
+store_matrix!(
+    a_late_entry_under_a_held_request_that_failed_is_not_claimed,
+    |store: Arc<dyn Store>| async move { late_entry_under_a_held_request(store, false).await }
+);
+
+/// GitHub holds auto-merge's async request (its UUID on the mark), and the observer reads
+/// the PR queued long after the request: the entry is auto-merge's only when that request's
+/// result says it queued the PR.
+async fn late_entry_under_a_held_request(store: Arc<dyn Store>, queued_by_request: bool) {
+    const SUBJECT: &str = "PR #9 added to the merge queue by auto-merge";
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.mode("on").await;
+    f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+    f.live(9, &head, "clean");
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            202,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+        )],
+    );
+    let result = if queued_by_request {
+        json!({ "status": "enqueued", "details": { "state": "QUEUED", "position": 1 } })
+    } else {
+        json!({ "status": "failed", "details": { "message": "Base branch was modified" } })
+    };
+    f.stub.get(
+        &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(result),
+        ],
+    );
+    f.pass().await;
+    assert_eq!(
+        f.newest(9).await.error_class.as_deref(),
+        Some("merge_pending")
+    );
+    // Two hours on, the observer reads the PR queued at the requested head.
+    f.clock.advance(time::Duration::hours(2));
+    let mut queued = snap(9, "feat-a", "main", &head);
+    queued.merge_queue = Some(
+        serde_json::from_value(json!({
+            "entry": { "state": "queued", "position": 1, "enqueued_at": f.queued_at() }
+        }))
+        .unwrap(),
+    );
+    f.store_snap(&queued).await;
+    f.pass().await;
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number: 9,
+    };
+    let request = f
+        .state
+        .store
+        .engine_marks(&key)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE)
+        .unwrap();
+    assert_eq!(request.detail["audited"], json!(true), "{}", request.detail);
+    let notes = f.notes(f.tasks[0], SUBJECT).await;
+    let events = f.events(f.tasks[0], TaskEventKind::AutoQueued).await;
+    if queued_by_request {
+        assert_eq!(notes.len(), 1, "{:?}", f.rows(9).await);
+        assert_eq!(events.len(), 1);
+        assert_eq!(request.detail["queued"], json!(true));
+        assert!(
+            request.detail["queued_at"].is_string(),
+            "{}",
+            request.detail
+        );
+    } else {
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(events.is_empty());
+        assert!(request.detail.get("queued").is_none(), "{}", request.detail);
+    }
+}

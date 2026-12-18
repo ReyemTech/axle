@@ -825,6 +825,52 @@ impl DeliveryService {
             Outcome::Merged(snapshot.change.merge_commit_sha.clone())
         } else {
             let entry = snapshot.queued();
+            // An entry made long after the request is the request's only when GitHub, still
+            // holding it, says it queued the PR: someone may have queued it meanwhile.
+            if let Some(d) = self.unfinished_request(req).await
+                && !crate::delivery::engine::decide::auto_merge::entry_of_request(
+                    &d,
+                    entry.and_then(|e| e.enqueued_at),
+                )
+                && let Some(uuid) = d.get(REQUEST_UUID).and_then(|v| v.as_str())
+            {
+                match client.async_merge_result(&repo, req.up_to, uuid).await {
+                    Ok(AsyncMergeResult::Enqueued { .. }) => {}
+                    Ok(AsyncMergeResult::Pending { .. }) => {
+                        return Ok(Err(format!(
+                            "PR #{} is queued while GitHub still processes auto-merge's request \
+                             {uuid}; whose entry it is waits on that request's result",
+                            req.up_to
+                        )));
+                    }
+                    // The request merged it: this read is older, and the merge's audit follows
+                    // once the observer reads it merged.
+                    Ok(AsyncMergeResult::Merged { .. }) => {
+                        return Ok(Err(format!(
+                            "auto-merge's request {uuid} merged PR #{}; its audit waits for the \
+                             observer to read the merge",
+                            req.up_to
+                        )));
+                    }
+                    Err(MergeRefused::Gh(e)) if !matches!(e, GhError::NotFound) => {
+                        return Ok(Err(format!(
+                            "PR #{} is queued, and auto-merge's request {uuid} could not be \
+                             read ({e}); tried again",
+                            req.up_to
+                        )));
+                    }
+                    // Failed, or no longer known: the entry is not shown to be auto-merge's,
+                    // so the request is closed without claiming it.
+                    _ => {
+                        self.mark_request(req, true).await;
+                        return Ok(Ok(format!(
+                            "PR #{} is queued, but not by auto-merge's request {uuid}; nothing \
+                             recorded",
+                            req.up_to
+                        )));
+                    }
+                }
+            }
             Outcome::Queued {
                 position: entry.map(|e| e.position).filter(|p| *p > 0),
                 state: entry.map(|e| e.state.as_str().to_ascii_uppercase()),

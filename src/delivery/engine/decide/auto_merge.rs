@@ -434,17 +434,20 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
     }))
 }
 
-/// Whether a queue entry made at `enqueued` is the one `request` (a request mark) put there:
+/// Whether a queue entry made at `enqueued` is the one a request (its mark's `detail`) put there:
 /// it was made within [`DEQUEUE_MATCH_SLACK`] of the request, or it is the entry the audit
 /// recorded ([`QUEUED_AT`]). An entry whose time is unknown, or a request without its time
 /// (older marks), is not matched: a human's enqueue is never read as Axle's.
-fn entry_of_request(request: &EngineMark, enqueued: Option<time::OffsetDateTime>) -> bool {
+pub fn entry_of_request(
+    detail: &serde_json::Value,
+    enqueued: Option<time::OffsetDateTime>,
+) -> bool {
     let Some(enqueued) = enqueued else {
         return false;
     };
-    rfc3339(request.detail.get(REQUESTED_AT))
+    rfc3339(detail.get(REQUESTED_AT))
         .is_some_and(|requested| (enqueued - requested).abs() <= DEQUEUE_MATCH_SLACK)
-        || rfc3339(request.detail.get(QUEUED_AT)) == Some(enqueued)
+        || rfc3339(detail.get(QUEUED_AT)) == Some(enqueued)
 }
 
 /// The dequeue under the owner-wide pause (see the module comment): `None` when it does
@@ -464,7 +467,7 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
             && m.head_sha.eq_ignore_ascii_case(&head)
             && m.detail.get(QUEUED).and_then(|v| v.as_bool()) == Some(true)
     })?;
-    if !entry_of_request(request, Some(enqueued)) {
+    if !entry_of_request(&request.detail, Some(enqueued)) {
         return None;
     }
     let n = s.change.number;
@@ -672,13 +675,14 @@ fn open_request<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a Engin
 /// request between two passes, so the observer saw the result before a retry could). A queue
 /// entry counts only when it is the request's own ([`entry_of_request`], as the pause's
 /// dequeue reads it), or GitHub holds the request still being processed ([`REQUEST_UUID`]):
-/// its result is that enqueue, however late. Someone else's enqueue at that head is not
-/// audited as Axle's, nor marked as one Axle queued.
+/// the audit then claims a late entry only once that request's result says it queued the
+/// PR. Someone else's enqueue at that head is not audited as Axle's, nor marked as one Axle
+/// queued.
 fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
     let m = open_request(s, marks)?;
     if s.change.state != CrState::Merged
         && m.detail.get(REQUEST_UUID).is_none()
-        && !entry_of_request(m, s.queued()?.enqueued_at)
+        && !entry_of_request(&m.detail, s.queued()?.enqueued_at)
     {
         return None;
     }
