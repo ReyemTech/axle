@@ -706,12 +706,22 @@ impl ServicePerformer {
                 )
                 .await?
             }
-            ActionKind::DequeuePaused { head: decided } => {
+            ActionKind::DequeuePaused {
+                head: decided,
+                enqueued_at,
+            } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_auto_merge_pause_dequeue(client, t.key, task, pr, decided, since)
-                    .await?
+                d.engine_auto_merge_pause_dequeue(
+                    client,
+                    t.key,
+                    task,
+                    pr,
+                    (decided, *enqueued_at),
+                    since,
+                )
+                .await?
             }
             ActionKind::MergePr { .. }
             | ActionKind::MergeStack { .. }

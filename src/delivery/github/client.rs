@@ -14,8 +14,8 @@ use time::OffsetDateTime;
 
 use super::api::{
     AsyncMergeResponse, CompareResult, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
-    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY,
-    MergeQueueEntry, MergeResult,
+    GqlMergeQueueEntry, GqlMergeQueueEntryResponse, GqlMergeQueueResponse, MERGE_QUEUE_ENTRY_QUERY,
+    MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
 };
 use super::credentials::{
     CredentialError, CredentialSource, GithubCredentials, Resolved, TokenPurpose,
@@ -1572,6 +1572,33 @@ impl GithubClient {
         self.merge_queue_state(repo, number, true).await
     }
 
+    /// PR `number`'s merge-queue entry read from GitHub now (`None`: not queued). Does not
+    /// touch the state cache.
+    pub async fn pr_merge_queue_entry_live(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<GqlMergeQueueEntry>, GhError> {
+        let body: GqlMergeQueueEntryResponse = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                MERGE_QUEUE_ENTRY_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+            )
+            .await?;
+        if !body.errors.is_empty() {
+            return Err(GhError::Graphql);
+        }
+        let Some(data) = body.data else {
+            return Err(GhError::Graphql);
+        };
+        Ok(data
+            .repository
+            .and_then(|r| r.pull_request)
+            .and_then(|p| p.merge_queue_entry))
+    }
+
     async fn merge_queue_state(
         &self,
         repo: &RepoRef,
@@ -1591,24 +1618,9 @@ impl GithubClient {
         if let Some(state) = cached {
             return Ok(state);
         }
-        let body: GqlMergeQueueEntryResponse = self
-            .graphql(
-                repo,
-                TokenPurpose::Read,
-                MERGE_QUEUE_ENTRY_QUERY,
-                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
-            )
-            .await?;
-        if !body.errors.is_empty() {
-            return Err(GhError::Graphql);
-        }
-        let Some(data) = body.data else {
-            return Err(GhError::Graphql);
-        };
-        let state = data
-            .repository
-            .and_then(|r| r.pull_request)
-            .and_then(|p| p.merge_queue_entry)
+        let state = self
+            .pr_merge_queue_entry_live(repo, number)
+            .await?
             .map(|e| e.state);
         if let Ok(mut cache) = self.merge_queue_cache.lock() {
             cache_merge_queue_state(

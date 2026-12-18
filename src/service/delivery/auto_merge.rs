@@ -1358,7 +1358,7 @@ impl DeliveryService {
         key: &PrKey,
         task: &Task,
         pr: &TaskPr,
-        decided_head: &str,
+        (decided_head, enqueued_at): (&str, OffsetDateTime),
         since: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or(key.number);
@@ -1402,6 +1402,25 @@ impl DeliveryService {
                 "PR #{number} moved from {} to {}; the next pass decides again",
                 short(decided_head),
                 short(&live.head.sha)
+            )));
+        }
+        // Only the queue entry the decision read: one made since (someone queued the head
+        // again after a removal) is not Axle's to take out.
+        let entry = match client.pr_merge_queue_entry_live(&repo, number).await {
+            Ok(entry) => entry,
+            Err(e) => return Ok(failed(e.to_string())),
+        };
+        let same = entry
+            .as_ref()
+            .and_then(|e| e.enqueued_at.as_deref())
+            .and_then(|t| {
+                OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            })
+            == Some(enqueued_at);
+        if !same {
+            return Ok(Effect::Moved(format!(
+                "PR #{number} is no longer in the merge queue entry auto-merge made; the next \
+                 pass decides again"
             )));
         }
         // Recorded before the dequeue: should the dequeue land and anything after it fail,

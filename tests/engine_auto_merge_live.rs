@@ -2566,6 +2566,16 @@ store_matrix!(
         f.stub.on_body(
             "POST",
             "/graphql",
+            "mergeQueueEntry { state enqueuedAt }",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": {
+                    "state": "QUEUED", "enqueuedAt": "2026-12-13T09:00:10Z"
+                }}}}
+            }))],
+        );
+        f.stub.on_body(
+            "POST",
+            "/graphql",
             "dequeuePullRequest",
             vec![StubResponse::ok(json!({
                 "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}

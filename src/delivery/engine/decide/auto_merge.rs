@@ -461,7 +461,10 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
         rule: RuleId::AUTO_MERGE,
         idempotency_key: format!("auto_merge:pause_dequeue:{}@{head}{id}", pr_label(s)),
         reason: format!("{why}: take it out"),
-        kind: ActionKind::DequeuePaused { head },
+        kind: ActionKind::DequeuePaused {
+            head,
+            enqueued_at: enqueued,
+        },
     }))
 }
 
@@ -2425,7 +2428,13 @@ mod tests {
         let Decision::Act(a) = decide_with(&s, std::slice::from_ref(&req), &paused) else {
             panic!("expected the dequeue");
         };
-        assert_eq!(a.kind, ActionKind::DequeuePaused { head: head(7) });
+        assert_eq!(
+            a.kind,
+            ActionKind::DequeuePaused {
+                head: head(7),
+                enqueued_at: AT
+            }
+        );
         assert_eq!(
             a.idempotency_key,
             format!(
