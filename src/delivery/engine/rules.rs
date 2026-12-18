@@ -2361,10 +2361,7 @@ impl RulePass {
                 // skips are not compared.
                 // Embedder rules have no legacy counterpart; their decisions are not useful
                 // shadow comparisons. Built-in rules can still produce engine-only rows.
-                None if RuleRegistry::builtin()
-                    .rules()
-                    .iter()
-                    .any(|builtin| builtin.id() == diff_rule)
+                None if owners::builtin(diff_rule)
                     && (e.decision == DecisionKind::Action || e.acted) =>
                 {
                     (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
