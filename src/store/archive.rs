@@ -412,6 +412,43 @@ pub const TABLES: &[TableSpec] = &[
         "item_count" => Int, "check_names" => Json,
     ]),
     // Delivery merges: facts the engine observed once (the follow-up rate's history).
+    // The findings board: owner-curated notes and their history.
+    TableSpec {
+        name: "project_findings",
+        decision: Decision::Export(&Exported {
+            columns: &[
+                ("id", Col::Uuid),
+                ("project_id", Col::Uuid),
+                ("kind", Col::Text),
+                ("title", Col::Text),
+                ("body", Col::Text),
+                ("evidence", Col::Text),
+                ("paths", Col::Json),
+                ("symbol", Col::Text),
+                ("fold_key", Col::Text),
+                ("task_id", Col::Uuid),
+                ("tags", Col::Json),
+                ("status", Col::Text),
+                ("superseded_by", Col::Uuid),
+                ("pinned", Col::Bool),
+                ("author_agent_id", Col::Uuid),
+                ("created_at", Col::Ts),
+                ("updated_at", Col::Ts),
+                ("search", Col::Text),
+            ],
+            key: &["id"],
+            order_by: "created_at, id",
+            deferred: &["superseded_by"],
+            identity: None,
+            // The vector is derived: the target lists the note as needing one and embeds it.
+            generated: &["embedding", "embedding_model", "embedding_dim"],
+        }),
+    },
+    export!("project_finding_events", key: ["finding_id", "seq"], order: "finding_id, seq",
+        deferred: [], identity: None, columns: [
+        "finding_id" => Uuid, "seq" => Int, "event" => Text, "previous" => Json,
+        "agent_id" => Uuid, "at" => Ts,
+    ]),
     export!("delivery_merges", key: ["repo", "number"], order: "repo, number", deferred: [],
         identity: None, columns: [
         "project_id" => Uuid, "repo" => Text, "number" => Int, "title" => Text,

@@ -2664,3 +2664,59 @@ store_matrix_raw!(
         opposite_histories(dst, raw, "B", "A").await;
     }
 );
+
+// ---------------------------------------------------------------- findings
+
+fn finding(id: &str, project: &str, title: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO project_findings (id, project_id, kind, title, paths, symbol, fold_key, \
+         status, created_at, updated_at, search) VALUES ('{id}', '{project}', 'fact', '{title}', \
+         '[\"src/a.rs\"]', 'run', 'src/a.rs#run', 'open', {t}, {t}, '{title}')",
+        t = at(min)
+    )
+}
+
+// The same project on both sides with an open note on one fold key: the target's stays open,
+// the imported one (and its history) arrives superseded.
+store_matrix_raw!(
+    an_open_finding_twin_arrives_superseded,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        const TF: &str = "01900000-0000-7000-8000-000000002f01";
+        const SF: &str = "01900000-0000-7000-8000-000000001f01";
+        seed(
+            &raw,
+            &[
+                project(TP, "github.com/acme/web", 0),
+                finding(TF, TP, "target note", 1),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            project(SP, "github.com/acme/web", 5),
+            finding(SF, SP, "source note", 6),
+            format!(
+                "INSERT INTO project_finding_events (finding_id, seq, event, at) VALUES \
+                 ('{SF}', 1, 'posted', {})",
+                at(6)
+            ),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.imported["project_findings"], 1);
+        assert_eq!(
+            s(&row(&*dst, "project_findings", "id", TF).await, "status"),
+            Some("open")
+        );
+        let src = row(&*dst, "project_findings", "id", SF).await;
+        assert_eq!(s(&src, "status"), Some("superseded"));
+        assert_eq!(s(&src, "project_id"), Some(TP));
+        assert_eq!(rows(&*dst, "project_finding_events").await.len(), 1);
+        assert!(
+            note(&report, "project_findings")
+                .iter()
+                .any(|n| n.action == MergeAction::KeptTarget),
+            "{:?}",
+            report.notes
+        );
+    }
+);

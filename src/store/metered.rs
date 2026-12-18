@@ -2589,6 +2589,44 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn post_finding(&self, f: &NewProjectFinding<'_>) -> StoreResult<PostedFinding> {
+        self.timed("post_finding", self.inner.post_finding(f)).await
+    }
+
+    async fn list_findings(&self, filter: &FindingFilter<'_>) -> StoreResult<Vec<Finding>> {
+        self.timed("list_findings", self.inner.list_findings(filter))
+            .await
+    }
+
+    async fn get_finding(
+        &self,
+        id: FindingId,
+    ) -> StoreResult<Option<(Finding, Vec<FindingEvent>)>> {
+        self.timed("get_finding", self.inner.get_finding(id)).await
+    }
+
+    async fn set_finding_status(&self, c: &FindingStatusChange) -> StoreResult<bool> {
+        self.timed("set_finding_status", self.inner.set_finding_status(c))
+            .await
+    }
+
+    async fn set_finding_embedding(&self, w: &FindingEmbeddingWrite<'_>) -> StoreResult<bool> {
+        self.timed("set_finding_embedding", self.inner.set_finding_embedding(w))
+            .await
+    }
+
+    async fn list_findings_needing_embedding(
+        &self,
+        model: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<Finding>> {
+        self.timed(
+            "list_findings_needing_embedding",
+            self.inner.list_findings_needing_embedding(model, limit),
+        )
+        .await
+    }
+
     async fn live_branch_hunks(
         &self,
         project: Option<crate::domain::ProjectId>,

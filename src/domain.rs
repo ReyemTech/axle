@@ -63,6 +63,8 @@ id_type!(
     EnrollmentId,
     UsageId,
     DelegationId,
+    /// A note on the findings board (`store::findings`).
+    FindingId,
     /// A tenant boundary: every stored row belongs to one scope, and every store handle
     /// runs in one (see `store::Storage`).
     ScopeId

@@ -54,10 +54,10 @@ pub struct PurgeProgress {
     pub done: bool,
 }
 
-/// The order a purge empties the 73 scoped tables in: every table comes before the tables
+/// The order a purge empties the 80 scoped tables in: every table comes before the tables
 /// it references (read from the foreign-key graph; `tests/pg_rls.rs` pins it), so no
 /// delete waits on a child row or fires an `ON DELETE` action.
-pub const PURGE_ORDER: [&str; 78] = [
+pub const PURGE_ORDER: [&str; 80] = [
     // Derived rollups and snapshots: they reference nothing and nothing references them.
     "autonomy_snapshots",
     "rollup_state",
@@ -102,6 +102,7 @@ pub const PURGE_ORDER: [&str; 78] = [
     "pr_gone",
     "pr_snapshots",
     "process_observations",
+    "project_finding_events",
     "rate_buckets",
     "project_aliases",
     "project_delivery",
@@ -131,6 +132,7 @@ pub const PURGE_ORDER: [&str; 78] = [
     "wake_attempts",
     // Referenced only by the tables above.
     "messages",
+    "project_findings",
     "review_jobs",
     "runners",
     "task_prs",
@@ -144,8 +146,9 @@ pub const PURGE_ORDER: [&str; 78] = [
 
 /// Self-references a purge nulls (in batches, counted in `deleted`) before deleting the
 /// table's rows, so a row never waits on another row of the same table.
-pub const PURGE_SELF_REFS: [(&str, &[&str]); 4] = [
+pub const PURGE_SELF_REFS: [(&str, &[&str]); 5] = [
     ("messages", &["reply_to"]),
+    ("project_findings", &["superseded_by"]),
     ("tasks", &["parent_id", "origin_task_id", "waiting_task_id"]),
     ("agents", &["merged_into"]),
     ("projects", &["merged_into"]),

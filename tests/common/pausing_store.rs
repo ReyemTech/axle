@@ -2047,6 +2047,54 @@ impl Store for PausingStore {
         self.inner.task_branch_hunks(task).await
     }
 
+    async fn post_finding(
+        &self,
+        f: &axle::store::NewProjectFinding<'_>,
+    ) -> StoreResult<axle::store::PostedFinding> {
+        self.before("post_finding").await;
+        self.inner.post_finding(f).await
+    }
+
+    async fn list_findings(
+        &self,
+        filter: &axle::store::FindingFilter<'_>,
+    ) -> StoreResult<Vec<axle::store::Finding>> {
+        self.before("list_findings").await;
+        self.inner.list_findings(filter).await
+    }
+
+    async fn get_finding(
+        &self,
+        id: axle::domain::FindingId,
+    ) -> StoreResult<Option<(axle::store::Finding, Vec<axle::store::FindingEvent>)>> {
+        self.before("get_finding").await;
+        self.inner.get_finding(id).await
+    }
+
+    async fn set_finding_status(&self, c: &axle::store::FindingStatusChange) -> StoreResult<bool> {
+        self.before("set_finding_status").await;
+        self.inner.set_finding_status(c).await
+    }
+
+    async fn set_finding_embedding(
+        &self,
+        w: &axle::store::FindingEmbeddingWrite<'_>,
+    ) -> StoreResult<bool> {
+        self.before("set_finding_embedding").await;
+        self.inner.set_finding_embedding(w).await
+    }
+
+    async fn list_findings_needing_embedding(
+        &self,
+        model: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<axle::store::Finding>> {
+        self.before("list_findings_needing_embedding").await;
+        self.inner
+            .list_findings_needing_embedding(model, limit)
+            .await
+    }
+
     async fn live_branch_hunks(
         &self,
         project: Option<ProjectId>,
