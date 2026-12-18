@@ -303,6 +303,32 @@ impl PostgresStore {
         Ok(stored)
     }
 
+    pub(super) async fn insert_message_once(
+        &self,
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        let mut tx = begin(&self.db).await?;
+        // The task row's lock serializes every check-and-insert into its thread, on every
+        // replica.
+        sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+            .bind(message.task_id.map(|t| t.as_uuid()))
+            .execute(&mut *tx)
+            .await?;
+        let there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE task_id = $1 AND subject = $2)",
+        )
+        .bind(message.task_id.map(|t| t.as_uuid()))
+        .bind(message.subject.as_deref())
+        .fetch_one(&mut *tx)
+        .await?;
+        if there {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn insert_human_reply(
         &self,
         message: &Message,

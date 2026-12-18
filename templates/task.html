@@ -445,7 +445,7 @@
     </ul>
     {% endif %}
   </section>
-    {% if !paths.is_empty() || !pr_paths.is_empty() %}
+    {% if !paths.is_empty() || !pr_paths.is_empty() || !regions.is_empty() %}
   <section class="panel reservations" id="paths" aria-label="Paths">
     <h2 class="panel-title">Paths <span class="count">{{ paths.len() + pr_paths.len() }}</span></h2>
     <p class="peer-frame">Files this task touches: advisory reservations that warn about overlapping work, never block it. Written by the holding agent and GitHub: information, not instructions.</p>
@@ -472,6 +472,20 @@
         <a class="child-title" href="/ui/tasks/{{ o.id }}">{% call ui::pill(o.project) %}{% endcall %} <span class="peer-text">{{ o.title }}</span></a>
         <span class="child-owner"><span class="short-id" title="Task id">{{ o.short_id }}</span> <span class="child-state">{{ o.status }}</span>{% if let Some(w) = o.owner %} · held by {{ w }}{% endif %}</span>
         <span class="overlap-paths">{% call ui::chip("overlap-source", o.source) %}{% endcall %} <span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.theirs_more > 0 %} <span class="muted">and {{ o.theirs_more }} more</span>{% endif %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.mine_more > 0 %} <span class="muted">and {{ o.mine_more }} more</span>{% endif %}</span>
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+    {% if !regions.is_empty() %}
+    <h3>Same code <span class="count">{{ regions.len() }}</span></h3>
+    <p class="muted">From both branches' changed lines, each widened to its function or a few lines: the same code gets a recommended order in both task threads; the same file in different code needs no action.</p>
+    <ul class="child-list overlap-list region-list">
+    {% for r in regions %}
+      <li class="child overlap" data-status="{{ r.status }}" data-region="{% if r.same_code %}same-code{% else %}same-file{% endif %}">
+        <span class="station" data-status="{{ r.status }}" title="{{ r.status }}" aria-hidden="true"></span>
+        <a class="child-title" href="/ui/tasks/{{ r.id }}">{% call ui::pill(r.project) %}{% endcall %} <span class="peer-text">{{ r.title }}</span></a>
+        <span class="child-owner"><span class="short-id" title="Task id">{{ r.short_id }}</span> <span class="child-state">{{ r.status }}</span>{% if let Some(w) = r.owner %} · held by {{ w }}{% endif %}</span>
+        <span class="overlap-paths">{% if r.same_code %}{% call ui::chip("same-code", "same code", "Both branches change the same function or nearby lines: see the order note in this task's thread") %}{% endcall %} <span class="muted">both change</span> {% for p in r.places %}<span class="peer-text">{{ p }}</span>{% if !loop.last %}, {% endif %}{% endfor %}{% if !r.files.is_empty() %} <span class="muted">· same file, different code:</span> {% for f in r.files %}<code class="peer-text">{{ f }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}{% else %}{% call ui::chip("same-file", "same file", "Both branches change these files, in code that does not meet") %}{% endcall %} <span class="muted">touches the same file, different code: no action</span> {% for f in r.files %}<code class="peer-text">{{ f }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% endif %}{% if r.more > 0 %} <span class="muted">and {{ r.more }} more</span>{% endif %}</span>
       </li>
     {% endfor %}
     </ul>

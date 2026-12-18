@@ -1681,6 +1681,15 @@ pub trait Store: Send + Sync {
     async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool>;
     /// The task's stored hunk sets, one per branch, ordered by branch.
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<BranchHunks>>;
+    /// The hunk sets of every live task in `project` (a folded one reads as its survivor;
+    /// `None`: every project), each with its task's project: tasks not `done` or
+    /// `cancelled`, leaving out a branch whose PR of that task merged or closed, or is
+    /// stacked on another task's open PR in its repository (its lines are against that
+    /// branch, not the default one). Ordered by task, then branch.
+    async fn live_branch_hunks(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(ProjectId, BranchHunks)>>;
 
     // ---- file reservations ----
 
@@ -1810,6 +1819,11 @@ pub trait Store: Send + Sync {
         message: &Message,
         token: Option<TokenId>,
     ) -> StoreResult<Message>;
+    /// Inserts `message` (addressed to a task thread, with a subject) unless that thread
+    /// already holds a message with the same subject: the check and the insert are one
+    /// transaction that locks the task (on Postgres the task row, across replicas; SQLite's
+    /// write lock), so concurrent calls insert it once. `None` when it was already there.
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>>;
     /// Inserts the human's reply `message` and, in the same transaction, archives (acks) the
     /// human's copy of the message it answers (`message.reply_to`). Returns the message as
     /// stored, as `insert_message` does.

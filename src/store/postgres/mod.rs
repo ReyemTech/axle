@@ -1733,6 +1733,13 @@ impl Store for PostgresStore {
         PostgresStore::task_branch_hunks(self, task).await
     }
 
+    async fn live_branch_hunks(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, super::BranchHunks)>> {
+        PostgresStore::live_branch_hunks(self, project).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         PostgresStore::declare_paths(self, d).await
     }
@@ -1821,6 +1828,10 @@ impl Store for PostgresStore {
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
         PostgresStore::insert_message(self, message, token).await
+    }
+
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        PostgresStore::insert_message_once(self, message).await
     }
 
     async fn insert_human_reply(

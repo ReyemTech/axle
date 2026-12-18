@@ -1357,6 +1357,12 @@ impl Store for PausingStore {
         self.inner.insert_message(message, token).await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        self.before("insert_message_once").await;
+        self.maybe_fail("insert_message_once")?;
+        self.inner.insert_message_once(message).await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,
@@ -2036,6 +2042,14 @@ impl Store for PausingStore {
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<axle::store::BranchHunks>> {
         self.before("task_branch_hunks").await;
         self.inner.task_branch_hunks(task).await
+    }
+
+    async fn live_branch_hunks(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<(ProjectId, axle::store::BranchHunks)>> {
+        self.before("live_branch_hunks").await;
+        self.inner.live_branch_hunks(project).await
     }
 
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {

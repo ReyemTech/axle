@@ -208,3 +208,86 @@ async fn pr_paths_show_labelled_as_from_the_pr() {
         ["overlaps 1"]
     );
 }
+
+/// Stores `task`'s branch hunks on `path` at `range`, as a push report would.
+async fn hunks(app: &App, task: TaskId, branch: &str, path: &str, range: [u32; 2]) {
+    let set = axle::delivery::hunks::HunkSet {
+        base: None,
+        files: vec![axle::delivery::hunks::FileHunks {
+            path: path.into(),
+            old_path: None,
+            status: "modified".into(),
+            ranges: vec![range],
+        }],
+        truncated: false,
+    };
+    app.state
+        .tasks
+        .record_push_hunks(&[task], branch, &"a".repeat(40), set, None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn same_code_shows_on_cards_and_the_task_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(INFRA, "linux", "codex").await;
+    let one = app.task(&a, "One", None).await;
+    let two = app.task(&b, "Two", None).await;
+    let three = app.task(&b, "Three", None).await;
+    for (by, t) in [(&a, &one), (&b, &two), (&b, &three)] {
+        app.claim(by, t.id).await;
+    }
+    hunks(&app, one.id, "feat/one", "src/http/mod.rs", [120, 180]).await;
+    hunks(&app, two.id, "feat/two", "src/http/mod.rs", [150, 200]).await;
+    hunks(&app, three.id, "feat/three", "src/http/mod.rs", [400, 420]).await;
+
+    let chip = |page: &Page, id: TaskId| {
+        select_texts(page, &format!("#task-{id} .chip[data-chip=\"same-code\"]"))
+    };
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let short = |t: &Task| axle::domain::short_id(t.id);
+    assert_eq!(
+        chip(&page, one.id),
+        [format!("overlaps {} (same code)", short(&two))]
+    );
+    assert_eq!(
+        chip(&page, two.id),
+        [format!("overlaps {} (same code)", short(&one))]
+    );
+    assert!(chip(&page, three.id).is_empty(), "same file, other code");
+    let tip = page.tips(&format!("#task-{} .chip[data-chip=\"same-code\"]", one.id))[0].clone();
+    assert!(tip.contains("changes the same code"), "{tip}");
+
+    // The task page lists both kinds, in words.
+    let page = app
+        .get(&format!("/ui/tasks/{}", one.id), Some(&cookie))
+        .await;
+    let rows = select_texts(&page, "#paths .region-list .overlap");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].contains("same code"), "{rows:?}");
+    assert!(
+        rows[0].contains("lines 150–180 of `src/http/mod.rs`"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].contains("touches the same file, different code: no action"),
+        "{rows:?}"
+    );
+    // Both threads got the order note.
+    for t in [&one, &two] {
+        let thread = app.state.store.task_thread(t.id).await.unwrap();
+        assert_eq!(
+            thread
+                .iter()
+                .filter(|m| m
+                    .subject
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("Same code")))
+                .count(),
+            1
+        );
+    }
+}

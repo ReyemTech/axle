@@ -270,6 +270,30 @@ impl SqliteStore {
         Ok(stored)
     }
 
+    pub(super) async fn insert_message_once(
+        &self,
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        let in_scope = self.db.scope();
+        // The write transaction holds the database's write lock from its start.
+        let mut tx = self.db.write().await?;
+        let there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages
+                             WHERE scope_id = ?1 AND task_id = ?2 AND subject = ?3)",
+        )
+        .bind(in_scope)
+        .bind(message.task_id.map(|t| t.to_string()))
+        .bind(message.subject.as_deref())
+        .fetch_one(&mut *tx)
+        .await?;
+        if there {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, in_scope, message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn insert_human_reply(
         &self,
         message: &Message,

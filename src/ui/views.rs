@@ -543,6 +543,9 @@ pub struct CardView {
     /// How many other live tasks in the project reserve paths overlapping this task's
     /// declared ones (advisory file reservations); shown as the "overlaps N" chip.
     pub overlaps: usize,
+    /// The live tasks whose branches change the same code as this one's (their open PR
+    /// "#390", else their short id): the "overlaps #390 (same code)" chip.
+    pub same_code: Vec<String>,
     /// Autonomy's resume nudges of the idle holder: `(nudge, of)`, the "nudge 2 of 3" chip.
     pub nudge: Option<(u32, u32)>,
     /// An open follow-up subtask on its PR: "fixing: codex@mini" when another agent holds
@@ -882,6 +885,25 @@ impl CardView {
         )
     }
 
+    /// "overlaps #390 (same code)", or "overlaps #390 +2 (same code)" for more partners.
+    pub fn same_code_text(&self) -> String {
+        let more = self.same_code.len().saturating_sub(1);
+        let first = self.same_code.first().map_or("", String::as_str);
+        if more == 0 {
+            format!("overlaps {first} (same code)")
+        } else {
+            format!("overlaps {first} +{more} (same code)")
+        }
+    }
+    pub fn same_code_tip(&self) -> String {
+        format!(
+            "Its branch changes the same code (the same function or nearby lines) as {}: \
+             Axle posted the recommended order in both task threads; open the task to see \
+             where",
+            self.same_code.join(", ")
+        )
+    }
+
     /// A compact parent's "2 review" chip.
     pub fn sub_review_text(&self) -> String {
         format!("{} review", self.sub_review())
@@ -1158,6 +1180,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         project_id: task.project_id,
         // Set by the caller from one `OverlapCounts` snapshot per render.
         overlaps: 0,
+        same_code: Vec::new(),
         nudge: None,
         followup,
         // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
@@ -1245,7 +1268,13 @@ async fn blocked_by_one(store: &dyn Store, task: &Task) -> StoreResult<Vec<(Stri
 /// How many other live tasks each task's reservations overlap (the cards' "overlaps N"
 /// chip), from one read of the live reservations per render rather than one per card; with
 /// autonomy's nudge counts (the "nudge 2 of 3" chip), read once per render too.
-pub(super) struct OverlapCounts(HashMap<TaskId, usize>, HashMap<TaskId, (u32, u32)>);
+/// With each task's same-code partners (`service::region_overlap`), from one read of the
+/// live hunks.
+pub(super) struct OverlapCounts(
+    HashMap<TaskId, usize>,
+    HashMap<TaskId, (u32, u32)>,
+    HashMap<TaskId, Vec<String>>,
+);
 
 impl OverlapCounts {
     /// The counts for every live task in `project` (or every project).
@@ -1257,7 +1286,28 @@ impl OverlapCounts {
         let live = store.live_reservations(project, now).await?;
         // Every glob compiled once, not once per comparison.
         let counts = crate::store::PreparedReservations::new(&live).overlap_counts();
-        Ok(Self(counts, HashMap::new()))
+        // A partner by its oldest open PR, else its short id.
+        let mut prs: HashMap<TaskId, i64> = HashMap::new();
+        for r in &live {
+            if let Some(n) = r.pr {
+                let e = prs.entry(r.task.id).or_insert(n);
+                *e = (*e).min(n);
+            }
+        }
+        let name = |t: TaskId| prs.get(&t).map_or_else(|| short_id(t), |n| format!("#{n}"));
+        let mut same: HashMap<TaskId, Vec<String>> = HashMap::new();
+        let hunks = store.live_branch_hunks(project).await?;
+        for p in crate::service::region_overlap::pairs(&hunks) {
+            if p.overlap.severity() == Some(crate::delivery::regions::Severity::SameRegion) {
+                same.entry(p.a).or_default().push(name(p.b));
+                same.entry(p.b).or_default().push(name(p.a));
+            }
+        }
+        Ok(Self(counts, HashMap::new(), same))
+    }
+
+    pub(super) fn same_code(&self, id: TaskId) -> Vec<String> {
+        self.2.get(&id).cloned().unwrap_or_default()
     }
 
     /// `load`, with every resuming task's nudge count (by its home project's settings).
@@ -1366,6 +1416,7 @@ pub async fn card_fragment(
     card.blocked_by = blocked_by_one(&*state.store, &task).await?;
     let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
     card.overlaps = marks.of(task.id);
+    card.same_code = marks.same_code(task.id);
     card.nudge = marks.nudge(task.id);
     card.compact = compact(&state, &headers).await;
     // The same delivery decoration as the board and the live frame: PR chips (a stuck
@@ -2094,6 +2145,7 @@ async fn columns(
             c.compact = compact;
             c.urgent = urgent.contains(&t.id);
             c.overlaps = overlaps.of(t.id);
+            c.same_code = overlaps.same_code(t.id);
             c.nudge = overlaps.nudge(t.id);
             c.show_project = project.is_none();
             cards.push(c);
@@ -2555,6 +2607,7 @@ impl StageBoard {
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
+            c.same_code = board.overlaps.same_code(t.id);
             c.nudge = board.overlaps.nudge(t.id);
             c.show_project = board.scope.project.is_none();
             let rank = (
@@ -2630,6 +2683,7 @@ impl StageBoard {
                 c.compact = compact;
                 c.urgent = urgent.contains(&t.id);
                 c.overlaps = overlaps.of(t.id);
+                c.same_code = overlaps.same_code(t.id);
                 c.nudge = overlaps.nudge(t.id);
                 c.show_project = show_project;
                 cards.push(c);
@@ -3217,6 +3271,7 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
     card.blocked_by = blocked_by_one(&*state.store, &root).await?;
     let marks = OverlapCounts::with_nudges(state, Some(root.project_id), ctx.now).await?;
     card.overlaps = marks.of(root.id);
+    card.same_code = marks.same_code(root.id);
     card.nudge = marks.nudge(root.id);
     decorate_one(state, &mut card, &root).await?;
     // SSE data must be one line per `data:` field; HTML does not care about the newlines.

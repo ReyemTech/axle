@@ -1792,6 +1792,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        self.timed(
+            "insert_message_once",
+            self.inner.insert_message_once(message),
+        )
+        .await
+    }
+
     async fn insert_human_reply(
         &self,
         message: &Message,
@@ -2575,6 +2583,14 @@ impl Store for MeteredStore {
 
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<super::BranchHunks>> {
         self.timed("task_branch_hunks", self.inner.task_branch_hunks(task))
+            .await
+    }
+
+    async fn live_branch_hunks(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, super::BranchHunks)>> {
+        self.timed("live_branch_hunks", self.inner.live_branch_hunks(project))
             .await
     }
 

@@ -1712,6 +1712,13 @@ impl Store for SqliteStore {
         SqliteStore::task_branch_hunks(self, task).await
     }
 
+    async fn live_branch_hunks(
+        &self,
+        project: Option<crate::domain::ProjectId>,
+    ) -> StoreResult<Vec<(crate::domain::ProjectId, super::BranchHunks)>> {
+        SqliteStore::live_branch_hunks(self, project).await
+    }
+
     async fn declare_paths(&self, d: &PathsDeclaration<'_>) -> StoreResult<Option<PathsDeclared>> {
         SqliteStore::declare_paths(self, d).await
     }
@@ -1800,6 +1807,10 @@ impl Store for SqliteStore {
         token: Option<TokenId>,
     ) -> StoreResult<Message> {
         SqliteStore::insert_message(self, message, token).await
+    }
+
+    async fn insert_message_once(&self, message: &Message) -> StoreResult<Option<Message>> {
+        SqliteStore::insert_message_once(self, message).await
     }
 
     async fn insert_human_reply(

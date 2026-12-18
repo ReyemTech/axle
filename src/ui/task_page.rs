@@ -756,6 +756,8 @@ struct TaskPage {
     pr_paths_cut: bool,
     /// Other live tasks in the project whose reservations overlap `paths`.
     overlaps: Vec<OverlapRow>,
+    /// Other live tasks whose branches change the same files as this one's (hunks).
+    regions: Vec<RegionRow>,
     delegations: Vec<DelegationRow>,
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
@@ -854,6 +856,27 @@ pub struct OverlapRow {
     /// Globs past `OVERLAP_SHOWN` left out of `theirs` and `mine`.
     pub theirs_more: usize,
     pub mine_more: usize,
+}
+
+/// Another live task whose branch changes the same files as this one's, from both
+/// branches' changed hunks (`service::region_overlap`). The title and the paths are
+/// agent-written: the template marks them as peer text.
+pub struct RegionRow {
+    pub id: String,
+    pub short_id: String,
+    pub status: &'static str,
+    pub project: ProjectLabel,
+    pub title: String,
+    pub owner: Option<String>,
+    /// The same region of some file: both threads got the order note.
+    pub same_code: bool,
+    /// Where they change the same code ("lines 12–40 of `src/x.rs`"), at most
+    /// `OVERLAP_SHOWN`.
+    pub places: Vec<String>,
+    /// Files both change in different code, at most `OVERLAP_SHOWN`.
+    pub files: Vec<String>,
+    /// Entries past `OVERLAP_SHOWN` left out of `places` and `files`.
+    pub more: usize,
 }
 
 /// One delegation (a subagent dispatched for this task) in the Delegations section.
@@ -1434,6 +1457,40 @@ pub(super) async fn render_task_page_with(
         });
     }
 
+    let mut regions = Vec::new();
+    for s in crate::service::region_overlap::of_task(&*state.store, &task).await? {
+        let o = s.overlap;
+        let Some(t) = state.store.get_task(s.other).await? else {
+            continue;
+        };
+        let owner = match t.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        let more = (o.same_region.len() + o.same_file.len()).saturating_sub(OVERLAP_SHOWN);
+        regions.push(RegionRow {
+            id: t.id.to_string(),
+            short_id: crate::domain::short_id(t.id),
+            status: t.status.as_str(),
+            project: labels.project(t.project_id),
+            title: t.title,
+            owner,
+            same_code: !o.same_region.is_empty(),
+            places: o
+                .same_region
+                .iter()
+                .take(OVERLAP_SHOWN)
+                .map(|r| r.describe())
+                .collect(),
+            files: o
+                .same_file
+                .into_iter()
+                .take(OVERLAP_SHOWN.saturating_sub(o.same_region.len()))
+                .collect(),
+            more,
+        });
+    }
+
     let mut delegations = Vec::new();
     let rows = state
         .store
@@ -1580,6 +1637,7 @@ pub(super) async fn render_task_page_with(
         pr_paths_pr: reserved.pr,
         pr_paths_cut,
         overlaps,
+        regions,
         delegations,
         evidence,
         child_picker: picker_over(

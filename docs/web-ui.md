@@ -245,7 +245,9 @@ newest first, one chip per version (a version the parent's own release chip alre
 is left out), at most two and then `and N more`. A held task
 whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
 (N other tasks; its [tip](#tips) says what it means; see
-[file reservations](mcp-tools.md#file-reservations)).
+[file reservations](mcp-tools.md#file-reservations)). A task whose branch changes the same
+code as another live task's shows **overlaps #390 (same code)** (the other task's open PR,
+else its short id; `+N` for more; see [region overlap](delivery.md#region-overlap)).
 
 A current main-red CI hold shows **held: main is red**. The engine applies the hold only when
 it has complete evidence that every current failing check also fails on the default branch.
@@ -1054,7 +1056,11 @@ conversation.
   shows in the history as *paths declared*, a PR's files as *pr paths*. When two open PRs in
   a project start or stop changing the same files (or one of the tasks is done or cancelled
   with its PR still open), the history shows *pr overlap*; an
-  overlap that lasts shows in Needs you as **PR overlap**.
+  overlap that lasts shows in Needs you as **PR overlap**. **Same code**: each other live
+  task whose branch changes the same files as this one's, from both branches' changed lines
+  ([region overlap](delivery.md#region-overlap)): *same code* with where both change it
+  (both threads got an order note), or *same file* with "touches the same file, different
+  code: no action".
 - **Dependencies** (in the right rail, when the task has any): **Blocked by**, the tasks it waits on, and
   **Blocks**, the tasks that wait on it (see
   [blocked-by dependencies](concepts.md#blocked-by-dependencies)). Each row shows the link's
