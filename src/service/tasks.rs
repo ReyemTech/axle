@@ -3999,7 +3999,7 @@ impl TaskService {
         // The order each pair's "Same code as task" thread note recommends, from the same
         // pairs and branches the note is written from.
         if overlaps.iter().any(|o| !o.regions.is_empty()) {
-            use crate::service::region_overlap::{Side, order, pairs};
+            use crate::service::region_overlap::{Side, order, pairs, recorded_order, subject};
             let pairs = pairs(&rows);
             for o in overlaps.iter_mut().filter(|o| !o.regions.is_empty()) {
                 let Some((me, mine_branch, theirs_branch)) = pairs.iter().find_map(|p| {
@@ -4014,6 +4014,22 @@ impl TaskService {
                 }) else {
                     continue;
                 };
+                // The note already in the caller's thread wins: it is written once, so a PR
+                // opened since then does not change the order the pair was told.
+                let subject = subject(o.task.id);
+                let thread = self.store.task_thread(me).await?;
+                let recorded = thread
+                    .iter()
+                    .filter(|m| m.kind == MessageKind::System)
+                    .find(|m| m.subject.as_deref() == Some(subject.as_str()))
+                    .and_then(|m| recorded_order(&m.body));
+                if let Some((first, why)) = recorded {
+                    o.first = [me, o.task.id]
+                        .into_iter()
+                        .find(|id| short_id(*id) == first)
+                        .map(|id| (id, why));
+                    continue;
+                }
                 let Some(me) = self.store.get_task(me).await? else {
                     continue;
                 };

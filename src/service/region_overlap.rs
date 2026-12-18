@@ -164,6 +164,22 @@ pub fn order<'a>(a: &'a Side, b: &'a Side) -> (&'a Side, &'a Side, &'static str)
     }
 }
 
+/// The reasons `order` gives.
+const WHYS: [&str; 3] = ["its PR is older", "it has an open PR", "it was created first"];
+
+/// The first task's short id and the reason in a note `note_body` wrote: the order the pair
+/// was told, which stays even when the PRs change later (the note is written once).
+pub fn recorded_order(body: &str) -> Option<(&str, &'static str)> {
+    let (first, rest) = body
+        .split_once("Recommended order: ")?
+        .1
+        .split_once(" first (")?;
+    let why = WHYS
+        .into_iter()
+        .find(|w| rest.starts_with(&format!("{w}), then ")))?;
+    Some((first, why))
+}
+
 /// The subject of the note in `task`'s thread about `other`: one per pair and thread.
 pub fn subject(other: TaskId) -> String {
     format!("Same code as task {}", short_id(other))
@@ -349,6 +365,30 @@ mod tests {
             pr: pr.map(|n| (n, Some(branch.to_string()))),
             branch: branch.into(),
         }
+    }
+
+    #[test]
+    fn recorded_order_reads_back_every_note() {
+        let shared = RegionOverlap {
+            same_region: vec![SharedRegion {
+                path: "src/x.rs".into(),
+                lines: Some([4, 8]),
+            }],
+            ..RegionOverlap::default()
+        };
+        for (a, b) in [
+            (side(1, Some(3), "a", 5), side(2, Some(7), "b", 1)),
+            (side(1, None, "a", 1), side(2, Some(7), "b", 5)),
+            (side(1, None, "a", 5), side(2, None, "b", 1)),
+        ] {
+            let (first, _, why) = order(&a, &b);
+            let first = short_id(first.id);
+            for (me, them) in [(&a, &b), (&b, &a)] {
+                let body = note_body(me, them, &shared);
+                assert_eq!(recorded_order(&body), Some((first.as_str(), why)), "{body}");
+            }
+        }
+        assert_eq!(recorded_order("Recommended order: x first (made up), then y."), None);
     }
 
     #[test]
