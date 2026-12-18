@@ -436,6 +436,40 @@ pub async fn list(
     Ok(ranked)
 }
 
+/// Notes the SessionStart pointer and `whoami` name.
+pub const SUMMARY_TOP: usize = 3;
+
+/// What SessionStart and `whoami` say about the board: how many open notes match the
+/// session's reservations or held tasks, how many are open, and the top ones, ranked as
+/// `finding_list` with no arguments ranks them.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub matching: usize,
+    pub open: usize,
+    pub top: Vec<Finding>,
+}
+
+/// The board's summary for `session` in `project`.
+pub async fn summary(
+    store: &dyn Store,
+    project: ProjectId,
+    session: SessionId,
+    now: OffsetDateTime,
+) -> Result<Summary, FindingError> {
+    let context = caller_context(store, project, session, now).await?;
+    // shortcut: both counts stop at LIST_MAX notes; count in the store if boards outgrow it.
+    let input = ListInput {
+        limit: Some(LIST_MAX),
+        ..ListInput::default()
+    };
+    let ranked = list(store, project, &input, context, now).await?;
+    Ok(Summary {
+        matching: ranked.iter().filter(|r| r.path_match || r.task_match).count(),
+        open: ranked.len(),
+        top: ranked.into_iter().take(SUMMARY_TOP).map(|r| r.finding).collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

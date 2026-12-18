@@ -189,6 +189,51 @@ pub(crate) async fn list_for(
     Ok(json!({ "search": SEARCH_MODE, "findings": out }))
 }
 
+/// `text` of `f` framed as its author's words (the owner's as the human frame).
+fn frame(f: &Finding, author: &str, project: &str, text: &str) -> String {
+    match f.author {
+        Some(_) => format!(
+            "{WRAP_HEAD} {author} in {project}] {} {WRAP_TAIL}",
+            defuse(text)
+        ),
+        None => format!("{HUMAN_FRAME} {}", defuse(text)),
+    }
+}
+
+/// Longest title, in characters, a summary shows (before its frame).
+const SUMMARY_TITLE_CHARS: usize = 80;
+
+/// The board's summary for `me` (`whoami`'s `findings`, `/v1/findings/summary`): `null`
+/// without a home project, else `matching`, `open` and the `top` notes (id, kind and the
+/// title cut to 80 characters, framed).
+pub(crate) async fn summary_for(state: &crate::http::AppState, me: &Resolved) -> ToolResult {
+    let Some(project) = me.project.as_ref().map(|p| p.id) else {
+        return Ok(Value::Null);
+    };
+    let s = findings::summary(&*state.store, project, me.session.id, state.clock.now()).await?;
+    let mut labels = Labels::new(&*state.store);
+    let mut top = Vec::with_capacity(s.top.len());
+    for f in &s.top {
+        let author = match f.author {
+            Some(a) => labels.agent(a).await?,
+            None => "human".to_string(),
+        };
+        let project = labels.project(f.project).await?;
+        let title: String = if f.title.chars().count() > SUMMARY_TITLE_CHARS {
+            let cut: String = f.title.chars().take(SUMMARY_TITLE_CHARS - 1).collect();
+            format!("{cut}…")
+        } else {
+            f.title.clone()
+        };
+        top.push(json!({
+            "id": f.id,
+            "kind": f.kind.as_str(),
+            "title": frame(f, &author, &project, &title),
+        }));
+    }
+    Ok(json!({ "matching": s.matching, "open": s.open, "top": top }))
+}
+
 /// A note as the tools show it; the texts its author wrote are framed as theirs (the
 /// owner's as the human frame). `rank`: why a listed note ranks where it does.
 pub(crate) async fn finding_json(
@@ -201,13 +246,7 @@ pub(crate) async fn finding_json(
         None => "human".to_string(),
     };
     let project = labels.project(f.project).await?;
-    let frame = |text: &str| match f.author {
-        Some(_) => format!(
-            "{WRAP_HEAD} {author} in {project}] {} {WRAP_TAIL}",
-            defuse(text)
-        ),
-        None => format!("{HUMAN_FRAME} {}", defuse(text)),
-    };
+    let frame = |text: &str| frame(f, &author, &project, text);
     let mut v = json!({
         "id": f.id,
         "kind": f.kind.as_str(),

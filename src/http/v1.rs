@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
             "/findings",
             get(super::findings::list).post(super::findings::post),
         )
+        .route("/findings/summary", get(super::findings::summary))
 }
 
 #[derive(Debug, Deserialize)]

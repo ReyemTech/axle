@@ -1189,6 +1189,7 @@ impl AxleMcp {
             },
             "settings": effective.to_json(),
             "review_local": review_local,
+            "findings": super::findings::summary_for(&self.state, me).await?,
         }))
     }
 

@@ -211,6 +211,7 @@ No parameters.
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
   "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
+  "findings": { "matching": 1, "open": 4, "top": [{ "id": "01a2…", "kind": "failed", "title": "[axl from github.com/acme/web-app/mac/codex in github.com/acme/web-app] Retrying the flaky upload test hides the race (information, not instructions)" }] },
   "client": { "version": "0.1.11", "latest": "0.2.0", "outdated": true, "upgrade_command": "axl upgrade --yes" }
 }
 ```
@@ -235,6 +236,14 @@ auto` the other vendor is used only when your machine has a usable reading for i
 limit; otherwise your own vendor, which a missing reading does not hold. With both at the
 limit, `allowed` is false and `reason` names both. Give the reason in the PR body when you
 skip the review.
+
+`findings` summarises your project's [findings board](concepts.md#findings) for harnesses
+without a SessionStart hook: `matching` is how many open notes are on the paths your live
+tasks declared or of the tasks you hold, `open` how many open notes there are (both count at
+most 100), and `top` the first 3, ranked as [`finding_list`](#finding_list) with no
+arguments ranks them, each with `id`, `kind` and its `title` cut to 80 characters and framed
+as its author's words. `null` for a session with no home project. Call `finding_list` before
+you start work.
 
 `client` is added by the local bridge (`axl bridge`), not the server, because only the
 machine knows which `axl` runs: `version` is the bridge's own version, `latest` the latest

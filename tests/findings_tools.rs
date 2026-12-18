@@ -619,3 +619,78 @@ store_matrix!(
         assert_eq!(titles(&ok(&a, "finding_list", json!({})).await), ["fixed"]);
     }
 );
+
+store_matrix!(
+    whoami_and_v1_summary_rank_like_finding_list,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let s = session();
+        let a = server.agent("claude-code", &s).await;
+        assert_eq!(
+            ok(&a, "whoami", json!({})).await["findings"],
+            json!({"matching": 0, "open": 0, "top": []})
+        );
+        let task = ok(&a, "task_create", json!({"title": "work", "body": "b"})).await;
+        let long = format!("on the path {}", "x".repeat(100));
+        let post = |title: String, extra: Value| {
+            let mut args = json!({"kind": "fact", "title": title});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ok(&a, "finding_post", args)
+        };
+        post(long.clone(), json!({"paths": ["src/hook/mod.rs"]})).await;
+        server.clock.advance(time::Duration::minutes(1));
+        post("of the task".into(), json!({"task": task["id"]})).await;
+        server.clock.advance(time::Duration::minutes(1));
+        let pinned = post("pinned".into(), json!({})).await;
+        server
+            .store
+            .set_finding_status(&FindingStatusChange {
+                id: pinned["finding"]["id"].as_str().unwrap().parse().unwrap(),
+                action: FindingAction::Pin,
+                agent: None,
+                now: axle::clock::Clock::now(&*server.clock),
+            })
+            .await
+            .unwrap();
+        server.clock.advance(time::Duration::minutes(1));
+        post("newest".into(), json!({})).await;
+        ok(
+            &a,
+            "task_claim",
+            json!({"id": task["id"], "paths": ["src/hook/**"]}),
+        )
+        .await;
+
+        let who = ok(&a, "whoami", json!({})).await;
+        let f = &who["findings"];
+        assert_eq!((f["matching"].clone(), f["open"].clone()), (json!(2), json!(4)));
+        let top: Vec<String> = f["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["title"].as_str().unwrap().to_string())
+            .collect();
+        assert!(top.iter().all(|t| t.starts_with("[axl from ") && t.ends_with(WRAP_TAIL)), "{top:?}");
+        let clipped: String = long.chars().take(79).collect();
+        assert!(top[0].contains(&format!("] {clipped}… (")), "{}", top[0]);
+        assert!(top[1].contains("] of the task ("), "{}", top[1]);
+        assert!(top[2].contains("] pinned ("), "{}", top[2]);
+        // The same order as `finding_list` with no arguments.
+        let listed = ok(&a, "finding_list", json!({})).await;
+        assert_eq!(titles(&listed)[1..3], ["of the task", "pinned"]);
+
+        let http = reqwest::Client::new();
+        let url = format!("{}/v1/findings/summary", server.base);
+        let get = server.http(http.get(&url), None, &s).send().await.unwrap();
+        assert_eq!(get.status(), 401);
+        let get = server
+            .http(http.get(&url), Some(&server.token), &s)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status(), 200);
+        assert_eq!(get.json::<Value>().await.unwrap(), who["findings"]);
+    }
+);

@@ -788,7 +788,8 @@ replaced text in its history. A list ranks the notes on the paths your live task
 first, then those of the tasks you hold, then pinned, then newest; keyword search only for
 now. Notes untouched for 90 days and not pinned go stale and drop out of a list, with
 resolved ones, unless asked for. Notes are peer text, framed like messages, and must never
-hold secrets.
+hold secrets. The SessionStart hook points at the board when it has open notes, and
+`whoami` carries the same summary (`findings`) for harnesses without hooks.
 
 ## Subtasks across projects
 
