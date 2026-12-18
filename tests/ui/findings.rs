@@ -332,6 +332,46 @@ async fn the_task_page_lists_its_notes() {
 }
 
 #[tokio::test]
+async fn the_task_page_lists_notes_from_every_project_it_spans() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "codex").await;
+    let (infra, web) = (a.agent.project_id.unwrap(), b.agent.project_id.unwrap());
+    let t = app.task(&a, "span", None).await;
+    app.state
+        .tasks
+        .add_projects(axle::service::tasks::Caller::Human, t.id, &[web])
+        .await
+        .unwrap();
+    let home = note(&app, &a, FindingKind::Fact, "from infra", None, Some(t.id)).await;
+    app.clock.advance(time::Duration::minutes(1));
+    let other = note(
+        &app,
+        &b,
+        FindingKind::Suggestion,
+        "from web",
+        None,
+        Some(t.id),
+    )
+    .await;
+
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".finding-list .finding-title"),
+        ["from web", "from infra"],
+        "newest first across projects"
+    );
+    assert_eq!(
+        page.attrs(".finding-list a.finding-title", "href"),
+        [
+            format!("/ui/projects/{web}?closed=on#finding-{other}"),
+            format!("/ui/projects/{infra}?closed=on#finding-{home}"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn peer_text_is_framed_escaped_and_unstyled() {
     let app = app().await;
     let cookie = app.login().await;

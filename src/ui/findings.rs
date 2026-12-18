@@ -283,27 +283,47 @@ pub struct TaskFindingRow {
     pub pinned: bool,
 }
 
-/// The notes linked to `task` (in its project), every status, pinned then newest.
+/// The notes linked to `task` in its home project and every project it spans (a note may
+/// name a task of any of them), every status, pinned then newest; each keeps its project for
+/// its link.
 pub async fn for_task(
     store: &dyn Store,
-    project: ProjectId,
+    home: ProjectId,
     task: TaskId,
 ) -> StoreResult<Vec<TaskFindingRow>> {
-    Ok(store
-        .list_findings(&FindingFilter {
-            project,
-            kind: None,
-            status: None,
-            include_closed: true,
-            task: Some(task),
-            tags: &[],
-            paths: &[],
-            query: None,
-            limit: TASK_LIMIT,
-        })
-        .await?
+    let mut projects = vec![home];
+    for p in store.task_projects(task).await? {
+        // A folded project reads as its survivor, whose board already holds its notes.
+        projects.push(store.get_project(p).await?.map_or(p, |p| p.id));
+    }
+    let mut found: Vec<(ProjectId, Finding)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for project in projects {
+        if !seen.insert(project) {
+            continue;
+        }
+        let notes = store
+            .list_findings(&FindingFilter {
+                project,
+                kind: None,
+                status: None,
+                include_closed: true,
+                task: Some(task),
+                tags: &[],
+                paths: &[],
+                query: None,
+                limit: TASK_LIMIT,
+            })
+            .await?;
+        found.extend(notes.into_iter().map(|f| (project, f)));
+    }
+    found.sort_by(|(_, a), (_, b)| {
+        (b.pinned, b.updated_at, b.id).cmp(&(a.pinned, a.updated_at, a.id))
+    });
+    found.truncate(TASK_LIMIT as usize);
+    Ok(found
         .into_iter()
-        .map(|f| TaskFindingRow {
+        .map(|(project, f)| TaskFindingRow {
             id: f.id.to_string(),
             project: project.to_string(),
             kind: f.kind.as_str(),

@@ -769,8 +769,9 @@ async fn store_calls_per_route() {
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
     // Rebases 2/5: its Same code list reads the project's live hunks (one read).
-    // Findings: one read of the notes naming the task.
-    budget("task page", &task, 56);
+    // Findings: the task's other projects and one read of the notes naming the task per
+    // project (one here).
+    budget("task page", &task, 57);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
