@@ -262,7 +262,7 @@ impl SqliteStore {
         &self,
         req: &PusherNoteRequest,
     ) -> StoreResult<Option<Message>> {
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let eligible: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -273,15 +273,17 @@ impl SqliteStore {
                   AND f.parent_id IS NOT NULL
                   AND substr(f.body, -length(?7)) = ?7
                   AND (pr.task_id = f.parent_id OR EXISTS
-                       (SELECT 1 FROM tasks sibling WHERE sibling.id = pr.task_id
+                       (SELECT 1 FROM tasks sibling WHERE sibling.scope_id = ?1
+                          AND sibling.id = pr.task_id
                           AND sibling.parent_id = f.parent_id))
                   AND NOT (f.status = 'claimed' AND COALESCE(f.lease_expires_at > ?6, 0)
                            AND f.owner_agent_id IS NOT NULL AND f.owner_session_id IS NOT NULL
                            AND f.owner_session_id IS NOT
-                               (SELECT owner_session_id FROM tasks p WHERE p.id = pr.task_id))
+                               (SELECT owner_session_id FROM tasks p WHERE p.scope_id = ?1
+                                  AND p.id = pr.task_id))
             )",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(req.followup_id.to_string())
         .bind(req.pr_task_id.to_string())
         .bind(&req.repo)
@@ -293,7 +295,7 @@ impl SqliteStore {
         if !eligible {
             return Ok(None);
         }
-        let stored = insert_message(&mut tx, scope, &req.message, None).await?;
+        let stored = insert_message(&mut tx, in_scope, &req.message, None).await?;
         tx.commit().await?;
         Ok(Some(stored))
     }
