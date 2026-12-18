@@ -1,0 +1,31 @@
+{% import "components/layout.html" as layout %}
+<section class="engine-guard" aria-labelledby="engine-guard-title">
+  <div class="section-head">
+    <h2 id="engine-guard-title" class="section-title">Auto-merge follow-up guard</h2>
+    <span class="muted">Merges reverted or fixed forward within seven days, per 1,000 merges over the last {{ guard_days }} days, for each project with auto-merge and the guard on (<a href="/ui/settings#setting-delivery.auto_merge_guard">delivery.auto_merge_guard</a>). Pause auto-merge is {% if guard_paused %}<strong>on</strong>{% else %}off{% endif %}.</span>
+  </div>
+  {% if guards.is_empty() %}<p class="muted">No project runs auto-merge with the guard on.</p>{% else %}
+  {% call layout::table("Auto-merge follow-up guard", "engine-table engine-guard-table") %}
+      <thead>
+        <tr>
+          <th scope="col">Project</th>
+          <th scope="col">Guard</th>
+          <th scope="col">Rate</th>
+          <th scope="col">Threshold</th>
+          <th scope="col">State</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in guards %}
+        <tr data-guard-project="{{ g.project }}">
+          <td>{{ g.project_name }}</td>
+          <td>{{ g.mode }}</td>
+          <td>{{ g.rate_words() }}</td>
+          <td>above {{ g.threshold }} per 1,000, at least {{ g.min_merges }} merges</td>
+          <td>{{ g.state_words(*guard_paused) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+</section>

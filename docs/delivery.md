@@ -1289,6 +1289,36 @@ it, and re-arms a PR that only Axle's own dequeue took out of the queue; a later
 GitHub at the same head (a merge-group CI failure, say) still holds it and is noted. Both
 leave a note in the task's thread. `delivery.auto_merge_paused` pauses every project at once.
 
+### The follow-up guard
+
+Auto-merge is only as good as what it merges, so Axle watches what happens after. The
+follow-up rate is the one on the [Metrics page](process-metrics.md#delivery-health): merges
+reverted or fixed forward within seven days, per 1,000 merges. For each project whose
+`delivery.auto_merge` is not `off`, the engine checks the rate over the last 30 days
+whenever it read new pull-request state, and at each reconcile. When it is above
+`delivery.auto_merge_guard_rate` (200 by default, one merge in five) on at least
+`delivery.auto_merge_guard_min_merges` merges (20 by default; fewer and it never acts),
+`delivery.auto_merge_guard` decides what happens:
+
+- `warn` (the default): a high-importance note in Needs you with the counts. Auto-merge goes
+  on merging. It is the default because it changes no merge, and it only speaks for
+  projects that already use auto-merge.
+- `pause`: the same note, and `delivery.auto_merge_paused` turns on (recorded as set by
+  `auto-merge guard`), which stops auto-merge in every project.
+- `off`: nothing.
+
+The guard acts once per rise. It remembers which merges in the window had been followed
+up when it acted, and acts again only when another one is (or when a project it only
+warned is switched to `pause`). So when you turn Pause
+auto-merge off in Settings, it does not pause again on the same data, nor because a plain
+merge arrived; a new revert or fix-forward while the rate is still too high does pause
+again. Once the rate drops to the threshold or under (or the sample below its minimum), it
+forgets, and the next rise acts afresh. It never resumes auto-merge on its own. The Engine
+page's Health tab shows each watched project's rate, threshold, sample and state, and
+whether Pause auto-merge is on. If the guard cannot read what it needs, the engine holds
+that whole rule pass rather than let auto-merge run unchecked, and tries again on its next
+tick.
+
 ### Merging from the task page
 
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both

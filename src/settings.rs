@@ -217,6 +217,8 @@ pub const REVIEW_REQUEST_AS_TIP: &str = "Some review bots, Codex among them, ign
      posted by an app or bot account. Posting with your own token makes them answer.";
 /// `delivery.auto_merge`: `shadow` records what auto-merge would do without merging.
 pub const AUTO_MERGE_MODES: &[&str] = &["off", "shadow", "on"];
+/// `delivery.auto_merge_guard`: what the follow-up guard does when the rate is too high.
+pub const AUTO_MERGE_GUARD_MODES: &[&str] = &["off", "warn", "pause"];
 /// The tiers `delivery.auto_merge_tiers` names.
 pub const RISK_TIERS: &[&str] = &["high", "low"];
 /// The most globs one `delivery.auto_merge_tiers` list may hold.
@@ -285,7 +287,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 54] = [
+pub static KEYS: [KeySpec; 57] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -622,6 +624,41 @@ pub static KEYS: [KeySpec; 54] = [
         per_project: false,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_guard",
+        label: "Auto-merge follow-up guard",
+        help: "What Axle does when the project's follow-up rate (merges reverted or fixed \
+               forward within seven days, per 1,000 merges over the last 30 days) goes above \
+               delivery.auto_merge_guard_rate with at least \
+               delivery.auto_merge_guard_min_merges merges: warn (the default) leaves you a \
+               note in Needs you; pause also turns on Pause auto-merge; off does nothing. It \
+               acts once per rise: after you resume it waits for another follow-up. Only \
+               projects whose auto-merge is not off are watched.",
+        kind: Kind::Choice(AUTO_MERGE_GUARD_MODES),
+        per_project: true,
+        enforced: true,
+        default: || json!("warn"),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_guard_rate",
+        label: "Follow-up guard threshold",
+        help: "Follow-ups per 1,000 merges above which the auto-merge follow-up guard acts; \
+               200 (one merge in five reverted or fixed forward) by default.",
+        kind: Kind::Int { min: 1, max: 1000 },
+        per_project: true,
+        enforced: true,
+        default: || json!(200),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_guard_min_merges",
+        label: "Follow-up guard minimum merges",
+        help: "The fewest merges in the guard's 30-day window before it judges the rate at \
+               all; fewer and it never acts. 20 by default.",
+        kind: Kind::Int { min: 5, max: 1000 },
+        per_project: true,
+        enforced: true,
+        default: || json!(20),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -1875,6 +1912,30 @@ impl Effective {
             .unwrap_or(false)
     }
 
+    /// `delivery.auto_merge_guard`: `off`, `warn` or `pause`.
+    pub fn auto_merge_guard(&self) -> &'static str {
+        let v = self.value("delivery.auto_merge_guard");
+        AUTO_MERGE_GUARD_MODES
+            .iter()
+            .copied()
+            .find(|m| v.as_str() == Some(*m))
+            .unwrap_or("warn")
+    }
+
+    /// `delivery.auto_merge_guard_rate`, follow-ups per 1,000 merges.
+    pub fn auto_merge_guard_rate(&self) -> i64 {
+        self.value("delivery.auto_merge_guard_rate")
+            .as_i64()
+            .unwrap_or(200)
+    }
+
+    /// `delivery.auto_merge_guard_min_merges`.
+    pub fn auto_merge_guard_min_merges(&self) -> i64 {
+        self.value("delivery.auto_merge_guard_min_merges")
+            .as_i64()
+            .unwrap_or(20)
+    }
+
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
@@ -2245,7 +2306,18 @@ mod tests {
         assert_eq!(d.auto_merge(), "off");
         assert!(!d.auto_merge_release_prs());
         assert!(!d.auto_merge_paused());
+        // The follow-up guard: warn on 200 per 1,000 over at least 20 merges by default.
+        assert_eq!(d.auto_merge_guard(), "warn");
+        assert_eq!(d.auto_merge_guard_rate(), 200);
+        assert_eq!(d.auto_merge_guard_min_merges(), 20);
         let project = SettingScope::Project(ProjectId::new());
+        for ok in AUTO_MERGE_GUARD_MODES {
+            assert!(check(project, "delivery.auto_merge_guard", &json!(ok)).is_ok());
+        }
+        assert!(check(project, "delivery.auto_merge_guard", &json!("on")).is_err());
+        assert!(check(project, "delivery.auto_merge_guard_rate", &json!(0)).is_err());
+        assert!(check(project, "delivery.auto_merge_guard_rate", &json!(1000)).is_ok());
+        assert!(check(project, "delivery.auto_merge_guard_min_merges", &json!(4)).is_err());
         // The mode: off, shadow or on.
         for ok in AUTO_MERGE_MODES {
             assert!(

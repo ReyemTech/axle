@@ -199,6 +199,9 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
 | `delivery.auto_restack` | per project | `off`, `shadow`, `on` | `shadow` | When a stacked parent PR is force-pushed: `on` rebases a child onto the new head with the write credential when its own commits touch none of the paths the rewrite changed, leased on the child head Axle last saw, and otherwise sends the restack note; `shadow` records what it would do on the Engine page; `off` only sends the note. See [Auto-restack](delivery.md#auto-restack). |
+| `delivery.auto_merge_guard` | per project | `off`, `warn`, `pause` | `warn` | The follow-up guard: when the project's follow-up rate over the last 30 days goes above `delivery.auto_merge_guard_rate` on at least `delivery.auto_merge_guard_min_merges` merges, `warn` leaves you a note in Needs you and `pause` also turns `delivery.auto_merge_paused` on. Only projects whose auto-merge is not off are watched. See [the guard](delivery.md#the-follow-up-guard). |
+| `delivery.auto_merge_guard_rate` | per project | 1–1000 | 200 | Follow-ups per 1,000 merges above which the guard acts. |
+| `delivery.auto_merge_guard_min_merges` | per project | 5–1000 | 20 | The fewest merges in the guard's window before it judges the rate at all. |
 
 `delivery.auto_merge_tiers` rules: a path matching a `high` glob is high even when a `low`
 glob matches it too; a path matching neither takes `default`; a renamed file is checked with

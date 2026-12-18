@@ -1,0 +1,225 @@
+//! The auto-merge follow-up guard (`service::delivery::merge_guard`): over the threshold it
+//! pauses auto-merge and notes it once, under it or on too few merges it does nothing, and
+//! after the owner resumes it waits for a new follow-up before pausing again.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::delivery::followups::{RevertMarks, revert_marks};
+use axle::domain::{Importance, ProjectDelivery, ProjectId, SessionId};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::settings::{Effective, SettingScope};
+use axle::store::{AttentionThresholds, DeliveryMergeWrite, Store};
+use serde_json::{Value, json};
+use time::{Duration, OffsetDateTime, macros::datetime};
+
+const T0: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
+const REPO: &str = "o/r";
+
+async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str, file: &str) {
+    let revert: RevertMarks = revert_marks(title, None, REPO);
+    let files = vec![file.to_string()];
+    let sha = format!("{number:0>8}deadbeef");
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: REPO,
+            number,
+            title,
+            merge_sha: Some(&sha),
+            merged_at: at,
+            merged_by: None,
+            is_release: false,
+            revert: &revert,
+            body_read: false,
+            files: &files,
+            observed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// A project on `o/r` with auto-merge on and `guard`, and 20 merges in the last 30 days of
+/// which 5 were fixed forward (250 per 1,000).
+async fn setup(store: &Arc<dyn Store>, guard: &[(&str, Value)]) -> (DeliveryService, ProjectId) {
+    let clock = Arc::new(TestClock::new(T0));
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some(format!("github.com/{REPO}")),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.unwrap();
+    let mut d = ProjectDelivery::defaults(&project, T0);
+    d.repo = Some(REPO.into());
+    store.set_project_delivery(&d, None, None).await.unwrap();
+    let scope = SettingScope::Project(project.id);
+    for (key, value) in [("delivery.auto_merge", json!("on"))].iter().chain(
+        guard
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect::<Vec<_>>()
+            .iter(),
+    ) {
+        store
+            .put_setting(scope, key, Some(value), "human", T0)
+            .await
+            .unwrap();
+    }
+    for n in 1..=15 {
+        let at = T0 - Duration::days(20) + Duration::hours(n);
+        record(&**store, n, at, &format!("feat: {n}"), &format!("f{n}.rs")).await;
+    }
+    for n in 1..=5 {
+        let at = T0 - Duration::days(18) + Duration::hours(n);
+        record(
+            &**store,
+            100 + n,
+            at,
+            &format!("fix: {n}"),
+            &format!("f{n}.rs"),
+        )
+        .await;
+    }
+    (DeliveryService::new(store.clone(), clock), project.id)
+}
+
+async fn paused(store: &dyn Store) -> bool {
+    let user = store.list_settings(SettingScope::User).await.unwrap();
+    Effective::resolve(&user, None).auto_merge_paused()
+}
+
+async fn notes(store: &dyn Store) -> Vec<String> {
+    store
+        .human_attention(100, &AttentionThresholds::all(Importance::High))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.subject)
+        .collect()
+}
+
+store_matrix!(over_threshold_pauses_and_notes_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let (delivery, project) = setup(&store, &[("delivery.auto_merge_guard", json!("pause"))]).await;
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    assert!(paused(&*store).await);
+    let n = notes(&*store).await;
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(
+        n[0].starts_with("Auto-merge paused: follow-up rate 250"),
+        "{n:?}"
+    );
+    // The next pass on the same data acts on nothing.
+    assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+    assert_eq!(notes(&*store).await.len(), 1);
+});
+
+store_matrix!(
+    warn_notes_without_pausing,
+    |store: Arc<dyn Store>| async move {
+        // The default mode.
+        let (delivery, project) = setup(&store, &[]).await;
+        assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+        assert!(!paused(&*store).await);
+        let n = notes(&*store).await;
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("Auto-merge guard: "), "{n:?}");
+    }
+);
+
+store_matrix!(
+    under_threshold_does_nothing,
+    |store: Arc<dyn Store>| async move {
+        let (delivery, _) = setup(
+            &store,
+            &[
+                ("delivery.auto_merge_guard", json!("pause")),
+                ("delivery.auto_merge_guard_rate", json!(250)),
+            ],
+        )
+        .await;
+        assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+        assert!(!paused(&*store).await);
+        assert!(notes(&*store).await.is_empty());
+    }
+);
+
+store_matrix!(
+    too_few_merges_does_nothing,
+    |store: Arc<dyn Store>| async move {
+        let (delivery, _) = setup(
+            &store,
+            &[
+                ("delivery.auto_merge_guard", json!("pause")),
+                ("delivery.auto_merge_guard_min_merges", json!(21)),
+            ],
+        )
+        .await;
+        assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+        assert!(!paused(&*store).await);
+        assert!(notes(&*store).await.is_empty());
+    }
+);
+
+store_matrix!(owner_resume_waits_for_a_new_followup, |store: Arc<
+    dyn Store,
+>| async move {
+    let (delivery, project) = setup(&store, &[("delivery.auto_merge_guard", json!("pause"))]).await;
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    // The owner resumes: the same window does not pause it again.
+    store
+        .put_setting(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            Some(&json!(false)),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+    assert!(!paused(&*store).await);
+    // A plain merge (rate down, still over) is no reason either.
+    record(&*store, 16, T0 - Duration::days(10), "feat: 16", "f16.rs").await;
+    assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+    assert!(!paused(&*store).await);
+    // A new follow-up is.
+    record(&*store, 116, T0 - Duration::days(9), "fix: 16", "f16.rs").await;
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    assert!(paused(&*store).await);
+    assert_eq!(notes(&*store).await.len(), 2);
+});
+
+store_matrix!(a_warned_project_pauses_once_set_to_pause, |store: Arc<
+    dyn Store,
+>| async move {
+    let (delivery, project) = setup(&store, &[]).await;
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    assert!(!paused(&*store).await);
+    store
+        .put_setting(
+            SettingScope::Project(project),
+            "delivery.auto_merge_guard",
+            Some(&json!("pause")),
+            "human",
+            T0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    assert!(paused(&*store).await);
+    assert_eq!(notes(&*store).await.len(), 2);
+    assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
+});

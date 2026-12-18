@@ -177,6 +177,11 @@ struct EnginePage {
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
     label_permission_notice: bool,
+    /// The auto-merge follow-up guard of each watched project (Health tab only).
+    guards: Vec<crate::service::delivery::merge_guard::GuardView>,
+    /// `delivery.auto_merge_paused` now.
+    guard_paused: bool,
+    guard_days: i64,
 }
 
 impl EnginePage {
@@ -286,6 +291,11 @@ async fn page(
     } else {
         (Vec::new(), Vec::new(), None, false)
     };
+    let (guards, guard_paused) = if health.is_some() {
+        crate::service::delivery::merge_guard::views(&*state.store, state.clock.now()).await?
+    } else {
+        (Vec::new(), false)
+    };
     html(&EnginePage {
         shell,
         now: state.clock.now(),
@@ -309,6 +319,9 @@ async fn page(
         overrides,
         stage_rules,
         label_permission_notice,
+        guards,
+        guard_paused,
+        guard_days: crate::service::delivery::merge_guard::GUARD_DAYS,
     })
 }
 
