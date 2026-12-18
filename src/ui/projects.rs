@@ -497,6 +497,7 @@ struct ProjectDetailPage {
     /// "GitHub token expires 2026-12-31" and whether that is within 7 days.
     token_expiry: Option<(String, bool)>,
     sources: super::task_sources::SourceView,
+    findings: super::findings::FindingsPanel,
 }
 
 pub(super) async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
@@ -515,9 +516,10 @@ pub async fn project_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
+    Query(q): Query<super::findings::FindingsQuery>,
 ) -> UiResult<Response> {
     let project = project_of(&state, &id).await?;
-    render_detail(&state, &session, &project, None).await
+    render_detail(&state, &session, &project, None, &q).await
 }
 
 /// The detail page; `fresh` is a webhook secret just created or rotated, shown here once.
@@ -526,6 +528,7 @@ pub async fn render_detail(
     session: &SessionCtx,
     p: &Project,
     fresh: Option<&FreshSecret>,
+    findings: &super::findings::FindingsQuery,
 ) -> UiResult<Response> {
     let now = state.clock.now();
     let all = state.store.list_projects().await?;
@@ -667,6 +670,14 @@ pub async fn render_detail(
         delete,
         token_expiry,
         sources: super::task_sources::view(state, p.id).await?,
+        findings: super::findings::panel(
+            &*state.store,
+            p.id,
+            repo_url(&p.key).as_deref(),
+            findings,
+            now,
+        )
+        .await?,
     })
 }
 

@@ -444,7 +444,14 @@ async fn with_secret(
         url,
         secret,
     };
-    let mut res = super::projects::render_detail(&state, &session, project, Some(&fresh)).await?;
+    let mut res = super::projects::render_detail(
+        &state,
+        &session,
+        project,
+        Some(&fresh),
+        &Default::default(),
+    )
+    .await?;
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
