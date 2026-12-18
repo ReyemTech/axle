@@ -520,39 +520,33 @@ impl PostgresStore {
     pub(super) async fn set_pr_gone(
         &self,
         key: &PrKey,
-        at: Option<OffsetDateTime>,
+        gone: bool,
+        at: OffsetDateTime,
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
-        match at {
-            Some(at) => {
-                sqlx::query(
-                    "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
-                         gone_at = excluded.gone_at
-                     WHERE excluded.gone_at > pr_gone.gone_at",
-                )
-                .bind(&key.forge)
-                .bind(&key.host)
-                .bind(&key.repo_path)
-                .bind(key.number)
-                .bind(at)
-                .execute(&mut *tx)
-                .await?;
-            }
-            None => {
-                sqlx::query(
-                    "DELETE FROM pr_gone
-                      WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4",
-                )
-                .bind(&key.forge)
-                .bind(&key.host)
-                .bind(&key.repo_path)
-                .bind(key.number)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+        let sql = if gone {
+            "INSERT INTO pr_gone (forge, host, repo_path, number, gone_at)
+             SELECT $1, $2, $3, $4, $5
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM pr_snapshots s
+                   WHERE s.forge = $1 AND s.host = $2 AND s.repo_path = $3
+                     AND s.number = $4 AND s.taken_at > $5)
+             ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                 gone_at = excluded.gone_at
+             WHERE excluded.gone_at > pr_gone.gone_at"
+        } else {
+            "DELETE FROM pr_gone
+              WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
+                AND gone_at <= $5"
+        };
+        sqlx::query(sql)
+            .bind(&key.forge)
+            .bind(&key.host)
+            .bind(&key.repo_path)
+            .bind(key.number)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }

@@ -204,11 +204,14 @@ and is tried afresh.
 limits, after `max(reconcile, 15 min)` for credential, permission and not-found errors, and
 otherwise after 60 s doubling to at most 30 minutes.
 
-**Gone PRs rest.** A PR GitHub answers "not found" for (deleted, or no longer visible to
-the engine's credential) is marked gone (`pr_gone`) instead of failing its item. The
-reconcile then skips it, and the rules do not act on its last snapshot, until the mark is
-24 hours old, when it is read once more. A webhook naming the PR, **Recheck now** or a task
-change reads it at once, and any read that finds it again clears the mark.
+**Gone PRs rest.** A linked PR its repository no longer has (GitHub answers "not found"
+for the number while the repository itself is readable, e.g. a deleted PR) is marked gone
+(`pr_gone`) instead of being read on every pass. The reconcile then skips it, and the rules
+do not act on its last snapshot, until the mark is 24 hours old, when it is read once more.
+A webhook naming the PR, **Recheck now** or a task change reads it at once, and a read that
+finds it again clears the mark. Marks and clears are ordered by when their read started, so
+an older read never undoes a newer one. A repository the credential cannot see is not a gone
+PR: it fails with `not_found` as before.
 
 **Failed file reads are retried.** A PR whose files could not be read keeps its patch hash
 unknown and records when the read failed (`patch_failed_at`); an open PR at the same head
@@ -399,7 +402,7 @@ work queue.
 | `no_write_credential` | an action that writes to GitHub found no write credential | install the App with write access, store a merge token (`axl github token --merge`) or set `AXL_GITHUB_MERGE_TOKEN` |
 | `invalid_credential` | GitHub rejected the token | store a new one; a rejected stored token stays invalid until you do |
 | `missing_permission` | the credential lacks a permission ("App missing Pull requests: write on acme/web") | grant it ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token)) |
-| `not_found` | the credential cannot see the repository (a single PR it cannot see is marked gone instead, see [Guarantees](#guarantees)) | add the repository to the token or the App installation |
+| `not_found` | the credential cannot see the repository (a PR the repository no longer has is marked gone instead, see [Guarantees](#guarantees)) | add the repository to the token or the App installation |
 | `installation_suspended`, `installation_missing` | the App installation is suspended or was removed | unsuspend or reinstall the App on GitHub |
 | `rate_limited`, `secondary_limit` | GitHub's limits | wait for the reset; set up webhooks so the reconcile runs every 10 minutes; use the App for its own limit |
 | `budget_capped` | the engine's share is spent (or, for reconcile and secondary reads, 75 % of it) | normally nothing; the lane resumes at the reset |

@@ -77,8 +77,9 @@ pub struct ItemReport {
     pub written: usize,
     /// PRs read one by one because they were linked but not open.
     pub observed_one: usize,
-    /// Linked PRs the forge no longer shows (`NotFound`, e.g. after a repository transfer),
-    /// marked gone (`Store::set_pr_gone`) without failing the item.
+    /// Linked PRs the forge no longer shows, skipped without failing the item: the PR is
+    /// gone (marked, `Store::set_pr_gone`) or its repository is (`NotFound`, e.g. after a
+    /// transfer).
     pub linked_missing: usize,
     /// PRs not read because they are marked gone and the mark is younger than
     /// `GONE_RECHECK`.
@@ -453,19 +454,21 @@ impl Observer {
         }
     }
 
-    /// Marks `number` of `repo` gone: the forge answered "not found" for it.
+    /// Marks `number` of `repo` gone: a read started at `started` found no such PR.
     async fn mark_gone(
         &self,
         repo: &super::model::ForgeRepo,
         number: i64,
+        started: OffsetDateTime,
     ) -> Result<(), ItemError> {
         self.store
-            .set_pr_gone(&repo.key(number), Some(self.clock.now()))
+            .set_pr_gone(&repo.key(number), true, started)
             .await
             .map_err(ItemError::Store)
     }
 
-    /// Clears the gone mark of each of `snaps` that has one (in `gone`): a read found it.
+    /// Clears the gone mark of each of `snaps` that has one (in `gone`) and is not newer
+    /// than the read: a read found it.
     async fn found_again(
         &self,
         gone: &[(i64, OffsetDateTime)],
@@ -474,7 +477,7 @@ impl Observer {
         for s in snaps {
             if gone.iter().any(|(n, _)| *n == s.change.number) {
                 self.store
-                    .set_pr_gone(&s.key(), None)
+                    .set_pr_gone(&s.key(), false, s.taken_at)
                     .await
                     .map_err(ItemError::Store)?;
             }
@@ -517,10 +520,12 @@ impl Observer {
     /// A repo item stores what it finished before a later read can fail it: a pass stopped
     /// part-way (`RepoObservation::stopped`) stores the PRs it finished, then fails; a full
     /// pass stores its open PRs before the linked reads start, and each linked PR is stored
-    /// as soon as it is read. A linked PR the forge no longer shows (`NotFound`) is marked
-    /// gone and skipped; any other linked read error fails the item after all that is
-    /// stored, so the retry does not lose it. A PR item the forge answers "not found" for
-    /// is marked gone and finishes. A PR marked gone less than `GONE_RECHECK` ago is not
+    /// as soon as it is read. A linked PR the repository no longer has (`observe_one`
+    /// answers `None`) is marked gone (`Store::set_pr_gone`); one whose repository the
+    /// forge no longer shows (`NotFound`, e.g. after a transfer) is logged and skipped; any
+    /// other linked read error fails the item after all that is stored, so the retry does
+    /// not lose it. A PR item whose PR the repository no longer has is marked gone and
+    /// finishes. A PR marked gone less than `GONE_RECHECK` ago is not
     /// read by the reconcile (a webhook naming it, a Recheck or a task change still reads
     /// it); a read that finds it clears the mark. If storing a pass's open PRs fails, the
     /// forge's rotation cursor is put back (`Forge::rewind`), so those pages are read again.
@@ -569,19 +574,24 @@ impl Observer {
                 }
                 let known = stored.iter().find(|s| s.key.number == number).map(known_of);
                 report.observed_one += 1;
-                match self.forge.observe_one(&repo, number, known.as_ref()).await {
-                    Ok(Some(s)) => {
+                let started = self.clock.now();
+                match self
+                    .forge
+                    .observe_one(&repo, number, known.as_ref())
+                    .await
+                    .map_err(ItemError::Observe)?
+                {
+                    Some(s) => {
                         report.read += 1;
                         snaps.push(s);
                     }
-                    Ok(None) | Err(ObserveError::NotFound) => {
+                    None => {
                         (self.log)(format!(
                             "engine: observe {}/{}: PR #{number} not found, marked gone",
                             repo.host, repo.path
                         ));
-                        return self.mark_gone(&repo, number).await;
+                        return self.mark_gone(&repo, number, started).await;
                     }
-                    Err(e) => return Err(ItemError::Observe(e)),
                 }
                 carry_repo_pass(&mut snaps, &stored);
             }
@@ -711,6 +721,7 @@ impl Observer {
                             }
                             _ => super::source::BudgetClass::Background,
                         };
+                        let started = self.clock.now();
                         let read = self.forge.observe_one(&repo, n, known.as_ref());
                         match super::source::with_class(class, read).await {
                             Ok(Some(mut s)) => {
@@ -728,13 +739,20 @@ impl Observer {
                                 self.found_again(&gone, std::slice::from_ref(&s)).await?;
                                 snaps.push(s);
                             }
-                            Ok(None) | Err(ObserveError::NotFound) => {
+                            Ok(None) => {
                                 report.linked_missing += 1;
                                 (self.log)(format!(
                                     "engine: observe {}/{}: linked PR #{n} not found, marked gone",
                                     repo.host, repo.path
                                 ));
-                                self.mark_gone(&repo, n).await?;
+                                self.mark_gone(&repo, n, started).await?;
+                            }
+                            Err(ObserveError::NotFound) => {
+                                report.linked_missing += 1;
+                                (self.log)(format!(
+                                    "engine: observe {}/{}: linked PR #{n} not found, skipped",
+                                    repo.host, repo.path
+                                ));
                             }
                             Err(e) => return Err(ItemError::Observe(e)),
                         }

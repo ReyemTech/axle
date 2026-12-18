@@ -939,6 +939,42 @@ async fn observe_one_absent_pr_is_none() {
     );
 }
 
+// GitHub answers a missing PR number with `NOT_FOUND` beside null data: that is no PR,
+// while a repository the credential cannot see stays `NotFound`.
+#[tokio::test]
+async fn observe_one_not_found_pr_is_none_but_a_missing_repo_is_an_error() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest"],
+                "message": "Could not resolve to a PullRequest with the number of 9."}]
+        }))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None).await.unwrap(),
+        None
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": null},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository"],
+                "message": "Could not resolve to a Repository with the name 'acme/web'."}]
+        }))],
+    );
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None)
+            .await
+            .unwrap_err(),
+        ObserveError::NotFound
+    );
+}
+
 #[tokio::test]
 async fn observe_merged_pr() {
     let stub = GithubStub::start().await;

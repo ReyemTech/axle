@@ -2869,9 +2869,14 @@ impl Store for PausingStore {
         self.inner.repo_pr_snapshots(forge, host, repo_path).await
     }
 
-    async fn set_pr_gone(&self, key: &PrKey, at: Option<time::OffsetDateTime>) -> StoreResult<()> {
+    async fn set_pr_gone(
+        &self,
+        key: &PrKey,
+        gone: bool,
+        at: time::OffsetDateTime,
+    ) -> StoreResult<()> {
         self.before("set_pr_gone").await;
-        self.inner.set_pr_gone(key, at).await
+        self.inner.set_pr_gone(key, gone, at).await
     }
 
     async fn repo_prs_gone(

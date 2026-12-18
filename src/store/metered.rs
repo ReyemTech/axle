@@ -3507,8 +3507,8 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn set_pr_gone(&self, key: &PrKey, at: Option<OffsetDateTime>) -> StoreResult<()> {
-        self.timed("set_pr_gone", self.inner.set_pr_gone(key, at))
+    async fn set_pr_gone(&self, key: &PrKey, gone: bool, at: OffsetDateTime) -> StoreResult<()> {
+        self.timed("set_pr_gone", self.inner.set_pr_gone(key, gone, at))
             .await
     }
 

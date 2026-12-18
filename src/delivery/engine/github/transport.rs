@@ -499,7 +499,15 @@ impl Transport {
             None => lane.charge(Api::Graphql, 1),
         }
         drop(reservation);
-        if !envelope.errors.is_empty() {
+        // An object looked up below the repository that does not exist (`pullRequest(number:)`
+        // for a deleted PR) is `NOT_FOUND` beside `null` data: answered as that `null`, so the
+        // caller tells a missing PR from a missing repository.
+        let nested_missing = envelope.data.is_some()
+            && envelope
+                .errors
+                .iter()
+                .all(|e| e.kind.as_deref() == Some("NOT_FOUND") && e.path.len() > 1);
+        if !envelope.errors.is_empty() && !nested_missing {
             let err = classify_graphql(&envelope.errors, now);
             lane.note_limit(&err);
             let name = self.served_name(repo);
@@ -840,8 +848,8 @@ pub fn classify(
 }
 
 /// A `FORBIDDEN` error is a missing permission (naming the field path), `NOT_FOUND` a
-/// missing PR or repository (`NotFound`), `RATE_LIMITED` a
-/// primary limit; anything else is a rejected query.
+/// repository the credential cannot see (`NotFound`), `RATE_LIMITED` a primary limit;
+/// anything else is a rejected query.
 pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveError {
     if let Some(e) = errors
         .iter()
@@ -860,7 +868,7 @@ pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveErro
             permission: Some(format!("graphql: {}", path.join("."))),
         };
     }
-    // `Could not resolve to a PullRequest` (or a Repository): the same answer as a REST 404.
+    // `Could not resolve to a Repository`: the same answer as a REST 404.
     if errors
         .iter()
         .any(|e| e.kind.as_deref() == Some("NOT_FOUND"))

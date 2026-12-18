@@ -1,10 +1,11 @@
--- PRs the forge answered "not found" for (deleted, or no longer visible to the engine's
--- credential), Postgres flavour. Kept in step with migrations/sqlite/202612180119_pr_gone.sql.
+-- PRs their repository no longer has (the forge answered "not found" for the number while
+-- the repository was readable), Postgres flavour. Kept in step with
+-- migrations/sqlite/202612180119_pr_gone.sql.
 --
--- One row per PR, keyed like `pr_snapshots`; `gone_at` is when a read last found it gone.
--- The observer does not read a gone PR again (nor do the rules act on it) until the mark is
--- `observe::GONE_RECHECK` old, a webhook or an owner asks, or a read finds it again, which
--- deletes the row. Additive only: a new table, no rows written. It references no table.
+-- One row per PR, keyed like `pr_snapshots`; `gone_at` is when the read that last found it
+-- gone started. The observer does not read a gone PR again (nor do the rules act on it)
+-- until the mark is `observe::GONE_RECHECK` old, a webhook or an owner asks, or a read
+-- finds it again, which deletes the row. Additive only: a new table, no rows written. It references no table.
 SET LOCAL lock_timeout = '5s';
 CREATE TABLE pr_gone (
     scope_id  uuid NOT NULL DEFAULT axl_current_scope(),

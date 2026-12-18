@@ -2489,9 +2489,10 @@ impl Store for SqliteStore {
     async fn set_pr_gone(
         &self,
         key: &super::PrKey,
-        at: Option<time::OffsetDateTime>,
+        gone: bool,
+        at: time::OffsetDateTime,
     ) -> StoreResult<()> {
-        SqliteStore::set_pr_gone(self, key, at).await
+        SqliteStore::set_pr_gone(self, key, gone, at).await
     }
 
     async fn repo_prs_gone(

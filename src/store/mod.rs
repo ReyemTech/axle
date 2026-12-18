@@ -2412,9 +2412,12 @@ pub trait Store: Send + Sync {
         host: &str,
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
-    /// Marks `key` gone (the forge answered "not found" for it) as of `at`, replacing an
-    /// older mark; `None` clears the mark (a read found the PR again).
-    async fn set_pr_gone(&self, key: &PrKey, at: Option<OffsetDateTime>) -> StoreResult<()>;
+    /// `gone`: marks `key` gone (a read started at `at` found no such PR), replacing an
+    /// older mark, unless a snapshot of it was taken after `at` (a later read found it).
+    /// Not `gone`: clears the mark unless it is newer than `at` (a read started at `at`
+    /// found the PR). Each is one guarded statement, so of two overlapping reads the later
+    /// one's answer stands.
+    async fn set_pr_gone(&self, key: &PrKey, gone: bool, at: OffsetDateTime) -> StoreResult<()>;
     /// The PRs of one repo marked gone, by number, with when a read last found each gone.
     async fn repo_prs_gone(
         &self,

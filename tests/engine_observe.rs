@@ -2438,7 +2438,7 @@ async fn gone(store: &Arc<dyn Store>) -> Vec<i64> {
         .collect()
 }
 
-// A linked PR GitHub answers "not found" for is marked gone: the reconcile stops reading it
+// A linked PR the repository no longer has is marked gone: the reconcile stops reading it
 // (repo and PR items alike) until GONE_RECHECK passes, a webhook naming it reads it at once,
 // and a read that finds it clears the mark.
 store_matrix!(a_gone_linked_pr_is_not_read_again, |store: Arc<
@@ -2448,11 +2448,6 @@ store_matrix!(a_gone_linked_pr_is_not_read_again, |store: Arc<
     use axle::delivery::engine::observe::GONE_RECHECK;
     link_prs(&store, &[9]).await;
     let f = fx(store.clone());
-    f.forge
-        .one_errors
-        .lock()
-        .unwrap()
-        .insert(9, ObserveError::NotFound);
     let web = repo("acme/web");
     let reconcile = |at| enqueue_nudge(&*store, &web, WorkOrigin::Reconcile, at);
     reconcile(T0).await.unwrap();
@@ -2479,13 +2474,10 @@ store_matrix!(a_gone_linked_pr_is_not_read_again, |store: Arc<
     assert_eq!(gone(&store).await, vec![9]);
 
     // Readable again: a webhook naming it reads it at once, stores it and clears the mark.
-    f.forge.one_errors.lock().unwrap().clear();
-    f.forge
-        .ones
-        .lock()
-        .unwrap()
-        .insert(9, snap("acme/web", 9, "z9", CrState::Open));
     f.clock.advance(Duration::minutes(1));
+    let mut back = snap("acme/web", 9, "z9", CrState::Open);
+    back.taken_at = f.clock.now();
+    f.forge.ones.lock().unwrap().insert(9, back);
     queue_pr(&store, 9, WorkOrigin::Webhook, f.clock.now()).await;
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9, 9, 9]);
@@ -2499,7 +2491,7 @@ store_matrix!(a_gone_linked_pr_is_not_read_again, |store: Arc<
     );
 });
 
-// A PR item GitHub answers "not found" for finishes (no retry) with the PR marked gone, and
+// A PR item whose PR the repository no longer has finishes (no retry) with the PR marked gone, and
 // a repository pass that lists the PR open again clears the mark.
 store_matrix!(a_gone_pr_item_finishes_and_recovers, |store: Arc<
     dyn Store,
