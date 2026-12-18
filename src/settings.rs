@@ -287,7 +287,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 57] = [
+pub static KEYS: [KeySpec; 61] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -922,6 +922,49 @@ pub static KEYS: [KeySpec; 57] = [
         per_project: true,
         enforced: true,
         default: || json!("herdr"),
+    },
+    KeySpec {
+        key: "findings.embeddings_provider",
+        label: "Findings search embeddings",
+        help: "Which embeddings service ranks finding_list searches by meaning as well as by \
+               keyword. Off: keyword search only. openai is any OpenAI-compatible \
+               /v1/embeddings endpoint (OpenAI, OpenRouter, TEI); bedrock is AWS Bedrock with \
+               access keys. Store the key with PUT /v1/admin/findings/embeddings/key.",
+        kind: Kind::Choice(crate::service::embeddings::PROVIDERS),
+        per_project: false,
+        enforced: true,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "findings.embeddings_endpoint",
+        label: "Embeddings endpoint",
+        help: "The service's base URL, such as https://openrouter.ai/api or \
+               http://tei:8080. auto: https://api.openai.com for openai, \
+               https://bedrock-runtime.<region>.amazonaws.com for bedrock.",
+        kind: Kind::Text { max: 500 },
+        per_project: false,
+        enforced: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "findings.embeddings_model",
+        label: "Embeddings model",
+        help: "The model id the service embeds with. auto: text-embedding-3-small for openai, \
+               amazon.titan-embed-text-v2:0 for bedrock. Changing it re-embeds every note in \
+               the background.",
+        kind: Kind::Text { max: 200 },
+        per_project: false,
+        enforced: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "findings.embeddings_region",
+        label: "Bedrock region",
+        help: "The AWS region Bedrock is called in (bedrock only).",
+        kind: Kind::Text { max: 50 },
+        per_project: false,
+        enforced: true,
+        default: || json!("us-east-1"),
     },
 ];
 

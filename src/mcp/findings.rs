@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{AxleMcp, HUMAN_FRAME, Labels, ToolError, WRAP_HEAD, WRAP_TAIL, defuse, timestamp};
 use crate::domain::{FindingId, ProjectId, TaskId};
 use crate::service::findings::{
-    self, FindingError, ListInput, PostInput, Posted, Ranked, SEARCH_MODE,
+    self, FindingError, ListInput, PostInput, Posted, Ranked, SEARCH_MODE, SEMANTIC_MODE,
 };
 use crate::service::identity::Resolved;
 use crate::store::{Finding, FindingKind};
@@ -141,6 +141,7 @@ impl ListInput {
             include_closed: p.include_closed.unwrap_or(false),
             query: p.query,
             limit: p.limit,
+            semantic: None,
         })
     }
 }
@@ -177,8 +178,22 @@ pub(crate) async fn list_for(
     p: FindingListParams,
 ) -> ToolResult {
     let project = home(me)?;
-    let input = ListInput::from_params(p)?;
+    let mut input = ListInput::from_params(p)?;
     let now = state.clock.now();
+    if let Some(q) = input
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        input.semantic = crate::service::embeddings::query_embedding(
+            &*state.store,
+            state.config.secret_key.as_ref(),
+            q,
+            now,
+        )
+        .await;
+    }
     let context = findings::caller_context(&*state.store, project, me.session.id, now).await?;
     let ranked = findings::list(&*state.store, project, &input, context, now).await?;
     let mut labels = Labels::new(&*state.store);
@@ -186,7 +201,12 @@ pub(crate) async fn list_for(
     for r in &ranked {
         out.push(finding_json(&mut labels, &r.finding, Some(r)).await?);
     }
-    Ok(json!({ "search": SEARCH_MODE, "findings": out }))
+    let mode = if input.semantic.is_some() {
+        SEMANTIC_MODE
+    } else {
+        SEARCH_MODE
+    };
+    Ok(json!({ "search": mode, "findings": out }))
 }
 
 /// `text` of `f` framed as its author's words (the owner's as the human frame).
@@ -284,6 +304,9 @@ pub(crate) async fn finding_json(
         }
         if r.task_match {
             matched.push("task");
+        }
+        if r.semantic_match {
+            matched.push("meaning");
         }
         v["matched"] = json!(matched);
         v["stale"] = json!(r.stale);

@@ -124,7 +124,7 @@ impl Field {
 
 /// The page's sections: `(anchor id, title)`, in order. A key's section comes from its
 /// prefix ([`section_of`]), with the autonomy keys split out of `work.*`.
-pub const SECTIONS: [(&str, &str); 8] = [
+pub const SECTIONS: [(&str, &str); 9] = [
     ("interface", "Interface"),
     ("work", "Work and wake-ups"),
     ("autonomy", "Autonomy"),
@@ -132,6 +132,7 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("delivery", "Delivery"),
     ("needs-you", "Needs you"),
     ("handoff", "Handoff"),
+    ("findings", "Findings"),
     ("done", "Done"),
 ];
 
@@ -145,6 +146,7 @@ pub fn section_of(key: &str) -> &'static str {
         "delivery" => "delivery",
         "needs_you" => "needs-you",
         "handoff" => "handoff",
+        "findings" => "findings",
         _ => "done",
     }
 }

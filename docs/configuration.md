@@ -256,6 +256,48 @@ group adds one, clearing a name removes it), and the risk-tiers row can test a p
 the merged tiers and list what each chosen preset covers; see
 [Lists of globs](web-ui.md#lists-of-globs).
 
+### Findings embeddings
+
+`finding_list` searches findings notes by keyword. Embeddings add search by meaning: a
+worker job embeds each note with a provider you choose, and a `query` is then matched by
+cosine similarity over the project's notes as well as by keyword. They are **off by
+default**; nothing is installed or downloaded. Keys are owner-only settings:
+
+| Key | Values | Default |
+|---|---|---|
+| `findings.embeddings_provider` | `off`, `openai` (any OpenAI-compatible `POST /v1/embeddings`: OpenAI, OpenRouter, Hugging Face TEI), `bedrock` (AWS Bedrock InvokeModel with access keys) | `off` |
+| `findings.embeddings_endpoint` | the base URL, or `auto`: `https://api.openai.com` for `openai`, `https://bedrock-runtime.<region>.amazonaws.com` for `bedrock` | `auto` |
+| `findings.embeddings_model` | the model id, or `auto`: `text-embedding-3-small` for `openai`, `amazon.titan-embed-text-v2:0` for `bedrock` (Titan and Cohere `cohere.embed-*` models work) | `auto` |
+| `findings.embeddings_region` | the AWS region (`bedrock` only) | `us-east-1` |
+
+The provider's key is stored sealed with `AXL_SECRET_KEY`, as GitHub credentials are, and is
+never shown back, logged or put in an event. Store or replace it as the owner (the admin
+secret, or an owner grant); the answer says only that it was stored:
+
+```sh
+# OpenAI, OpenRouter or TEI (TEI without auth still needs a placeholder key)
+curl -X PUT -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" -H 'content-type: application/json' \
+  --data @key.json "$AXL_URL/v1/admin/findings/embeddings/openai/key"    # {"api_key": "sk-…"}
+# AWS Bedrock (an IAM user with bedrock:InvokeModel on the model)
+curl -X PUT -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" -H 'content-type: application/json' \
+  --data @key.json "$AXL_URL/v1/admin/findings/embeddings/bedrock/key"   # {"access_key_id": "AKIA…", "secret_access_key": "…"}
+# Remove it
+curl -X DELETE -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" "$AXL_URL/v1/admin/findings/embeddings/openai/key"
+```
+
+Examples: OpenRouter is `openai` with endpoint `https://openrouter.ai/api` and a model such
+as `openai/text-embedding-3-small`; a TEI container is `openai` with endpoint
+`http://tei:8080` and its model id.
+
+Every 30 seconds the worker embeds new and changed notes in batches of 32, each vector
+tagged with its provider, model and dimension; `finding_post` never waits for it. Changing
+the provider or model re-embeds every note in the background; until a note has a vector of
+the current model it is matched by keyword only. When the provider fails, the job backs off
+(30 seconds, doubling to 30 minutes) and search uses keywords alone meanwhile; a query also
+falls back to keywords when the provider takes more than 3 seconds. The Engine's Health tab
+shows **Findings embeddings**: off, on (with the model), or unreachable (or rejected) since
+when. Settings take effect at the next run, without a restart.
+
 ### GitHub budget share
 
 `delivery.github_budget_percent` (per project, 1 to 100, default **60**) is the share of each

@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod backup;
 pub mod delivery;
+pub mod embeddings_admin;
 pub mod engine;
 pub mod enroll;
 pub mod findings;

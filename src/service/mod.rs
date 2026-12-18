@@ -5,6 +5,7 @@ pub mod auth;
 pub mod autonomy;
 pub mod delegations;
 pub mod delivery;
+pub mod embeddings;
 pub mod engine_api;
 pub mod engine_health;
 pub mod enroll;

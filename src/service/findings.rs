@@ -2,9 +2,13 @@
 //! ranks. The store folds and supersedes (`store::findings`); this module validates a post
 //! (limits, the evidence a `patch_summary` needs, the task and the note it resolves) and
 //! orders a read: a note on the asked paths (or the caller's live reservations) first, then
-//! one of the asked task (or the caller's held tasks), then pinned, then newest. Search is
-//! keyword only (`search: "keyword"`); a note not pinned and untouched for
-//! [`STALE_AFTER_DAYS`] is stale and left out, with closed ones, unless `include_closed`.
+//! one of the asked task (or the caller's held tasks), then the query's relevance, then
+//! pinned, then newest. Search is by keyword; with the query's vector (`ListInput::semantic`,
+//! `service::embeddings`) it blends in cosine similarity over the candidates' vectors of the
+//! same model: a note matches on its keywords or on [`MIN_SIMILARITY`], and its relevance is
+//! its similarity plus [`KEYWORD_WEIGHT`] for a keyword match (a note without a vector
+//! matches by keyword only). A note not pinned and untouched for [`STALE_AFTER_DAYS`] is
+//! stale and left out, with closed ones, unless `include_closed`.
 
 use std::collections::HashSet;
 
@@ -12,8 +16,9 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::{AgentId, FindingId, ProjectId, SessionId, TaskId, TaskStatus};
 use crate::store::{
-    Finding, FindingAction, FindingFilter, FindingKind, FindingStatus, FindingStatusChange,
-    NewProjectFinding, PostedFinding, Store, StoreError, TaskFilter, globs_overlap, normalise_path,
+    Finding, FindingAction, FindingEmbedding, FindingFilter, FindingKind, FindingStatus,
+    FindingStatusChange, NewProjectFinding, PostedFinding, Store, StoreError, TaskFilter,
+    globs_overlap, normalise_path,
 };
 
 pub const TITLE_MAX: usize = 200;
@@ -32,8 +37,14 @@ pub const LIST_LIMIT: u32 = 20;
 pub const LIST_MAX: u32 = 100;
 /// Candidates read per store query before ranking (newest and pinned first).
 const CANDIDATES: u32 = 200;
-/// What `finding_list` reports as its search mode until the semantic blend (step 5).
+/// What `finding_list` reports as its search mode without a query vector.
 pub const SEARCH_MODE: &str = "keyword";
+/// ... and with one.
+pub const SEMANTIC_MODE: &str = "semantic";
+/// The least cosine similarity that matches a note without its keywords.
+pub const MIN_SIMILARITY: f32 = 0.3;
+/// What a keyword match adds to a note's relevance in a semantic search.
+pub const KEYWORD_WEIGHT: f32 = 0.2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FindingError {
@@ -241,6 +252,8 @@ pub struct ListInput {
     pub include_closed: bool,
     pub query: Option<String>,
     pub limit: Option<u32>,
+    /// The query's vector: blends similarity into the ranking (`None`: keyword only).
+    pub semantic: Option<FindingEmbedding>,
 }
 
 /// One listed note and why it ranks where it does.
@@ -250,6 +263,10 @@ pub struct Ranked {
     pub path_match: bool,
     pub task_match: bool,
     pub stale: bool,
+    /// A semantic search matched it by meaning (not only by its keywords).
+    pub semantic_match: bool,
+    /// Its similarity, plus the keyword weight; 0 outside a semantic search.
+    pub relevance: f32,
 }
 
 /// The paths of the live reservations `session` holds in `project`, and their tasks: what a
@@ -374,6 +391,7 @@ pub async fn list(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
+    let semantic = input.semantic.as_ref().filter(|_| query.is_some());
     let base = FindingFilter {
         project,
         kind: input.kind,
@@ -382,13 +400,22 @@ pub async fn list(
         task: None,
         tags: &tags,
         paths: &[],
-        query,
+        // A semantic search reads the candidates without the keyword filter, and filters
+        // below; it also reads the keyword matches apart, so an old one is not crowded out.
+        query: if semantic.is_some() { None } else { query },
         limit: CANDIDATES,
     };
     // The newest, and separately the ones under the asked paths, so an older note on them
     // is not crowded out of the candidates. shortcut: past 200 of either, the oldest are
     // not ranked; page in the store if projects outgrow that.
     let mut found = store.list_findings(&base).await?;
+    if semantic.is_some() {
+        found.extend(
+            store
+                .list_findings(&FindingFilter { query, ..base })
+                .await?,
+        );
+    }
     let prefixes: Vec<String> = asked
         .iter()
         .map(|(p, _)| literal_prefix(p).to_string())
@@ -416,32 +443,49 @@ pub async fn list(
     }
     let stale_before = now - Duration::days(STALE_AFTER_DAYS);
     let mut seen = HashSet::new();
+    let terms = crate::store::query_terms(query);
     let mut ranked: Vec<Ranked> = found
         .into_iter()
         .filter(|f| seen.insert(f.id))
-        .map(|f| Ranked {
-            path_match: on_paths(&f, &asked),
-            task_match: f.task.is_some_and(|t| tasks.contains(&t)),
-            stale: !f.pinned && f.updated_at < stale_before,
-            finding: f,
+        .filter_map(|f| {
+            let (mut semantic_match, mut relevance) = (false, 0.0);
+            if let Some(q) = semantic {
+                let text = crate::store::search_text(&f.title, &f.body);
+                let keyword = terms.iter().all(|t| text.contains(t.as_str()));
+                let similarity = f
+                    .embedding
+                    .as_ref()
+                    .filter(|e| e.model == q.model)
+                    .and_then(|e| crate::service::embeddings::cosine(&e.vector, &q.vector))
+                    .unwrap_or(0.0);
+                semantic_match = similarity >= MIN_SIMILARITY;
+                if !keyword && !semantic_match {
+                    return None;
+                }
+                relevance = similarity.max(0.0) + if keyword { KEYWORD_WEIGHT } else { 0.0 };
+            }
+            Some(Ranked {
+                path_match: on_paths(&f, &asked),
+                task_match: f.task.is_some_and(|t| tasks.contains(&t)),
+                stale: !f.pinned && f.updated_at < stale_before,
+                semantic_match,
+                relevance,
+                finding: f,
+            })
         })
         .filter(|r| input.include_closed || !r.stale)
         .collect();
     ranked.sort_by(|a, b| {
-        (
-            b.path_match,
-            b.task_match,
-            b.finding.pinned,
-            b.finding.updated_at,
-            b.finding.id,
-        )
-            .cmp(&(
-                a.path_match,
-                a.task_match,
-                a.finding.pinned,
-                a.finding.updated_at,
-                a.finding.id,
-            ))
+        (b.path_match, b.task_match)
+            .cmp(&(a.path_match, a.task_match))
+            .then(b.relevance.total_cmp(&a.relevance))
+            .then(
+                (b.finding.pinned, b.finding.updated_at, b.finding.id).cmp(&(
+                    a.finding.pinned,
+                    a.finding.updated_at,
+                    a.finding.id,
+                )),
+            )
     });
     ranked.truncate(input.limit.unwrap_or(LIST_LIMIT).clamp(1, LIST_MAX) as usize);
     Ok(ranked)

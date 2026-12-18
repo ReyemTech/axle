@@ -12,6 +12,7 @@
   {% if let Some(a) = app_settings %}
   <div class="counter"><dt class="label">App settings</dt><dd class="value">{{ a }}</dd></div>
   {% endif %}
+  <div class="counter"><dt class="label">Findings embeddings</dt><dd class="value">{{ embeddings }}</dd></div>
   {% if !self.bare() %}
   <div class="counter"><dt class="label">Log kept</dt><dd class="value">{% if h.retention_days == 0 %}forever{% else %}{{ h.retention_days }} days{% endif %}</dd></div>
   {% endif %}

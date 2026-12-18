@@ -546,7 +546,9 @@ It has two tabs:
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
     `N missing`, with a **What the GitHub App is missing** disclosure holding the same
     checklist as its Needs you cards, see
-    [keeping the App in sync](delivery.md#keeping-the-app-in-sync)) and
+    [keeping the App in sync](delivery.md#keeping-the-app-in-sync)), **Findings embeddings**
+    (`off (keyword search)`, `on (<provider>:<model>)`, or `unreachable since …`; see
+    [findings embeddings](configuration.md#findings-embeddings)) and
     **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
     are this server's own figures, in memory: a restart resets them, and with several
     replicas each shows its own.
@@ -1602,8 +1604,8 @@ make sense as defaults (where `/ui` lands, the theme, the all-projects budget) r
 your defaults only" on a project, with **Change in your defaults**.
 
 The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups** (with `harness.*`), **Autonomy**
-(the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff** and
-**Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
+(the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff**,
+**Findings** and **Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
 counts its rows. **Search settings** narrows the rows by label, key or help as you type,
 hides sections with nothing left, and says "No setting matches …" when none does; without
 JavaScript press **Search** (`?q=` is the same search as a link). Each row shows the first
