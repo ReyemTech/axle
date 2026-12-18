@@ -480,8 +480,8 @@ axl check [--reason <rule-id>="why"]... [--json]
 
 Runs the guardrail rules in the repository's `.axle/rules.toml` on the branch's diff against
 the merge-base with the default branch, and prints a table plus a "Guardrails" block for the
-pull request body. Each rule is a shell command, given the changed files in
-`AXL_CHANGED_FILES`; a non-zero exit (or a timeout) blocks. See
+pull request body. Each rule is a shell command, given the changed files in the file
+`AXL_CHANGED_FILES_FILE` names (and in `AXL_CHANGED_FILES` up to 64 KiB); a non-zero exit (or a timeout) blocks. See
 [Guardrails](guardrails.md) for the rules file and what a rule sees.
 
 | Flag | What it does |

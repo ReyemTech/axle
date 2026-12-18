@@ -164,10 +164,14 @@ pub async fn check(
     reasons: &BTreeMap<String, String>,
 ) -> Report {
     let changed = diff.changed_files.join("\n");
-    let files = std::env::temp_dir().join(format!("axl-check-{}.txt", uuid::Uuid::now_v7()));
-    if let Err(e) = std::fs::write(&files, &changed) {
-        eprintln!("axl check: {}: {e}", files.display());
-    }
+    let path = std::env::temp_dir().join(format!("axl-check-{}.txt", uuid::Uuid::now_v7()));
+    let files = match write_private(&path, &changed) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            eprintln!("axl check: {}: {e}", path.display());
+            None
+        }
+    };
     let mut results = Vec::with_capacity(rules.len());
     for rule in rules {
         if !rule.applies(&diff.changed_files) {
@@ -182,7 +186,7 @@ pub async fn check(
             });
             continue;
         }
-        let ran = run::run(root, rule, &changed, &files).await;
+        let ran = run::run(root, rule, &changed, files.as_deref()).await;
         let reason = reasons.get(&rule.id).cloned();
         let status = match (ran.passed(), &reason) {
             (true, _) => Status::Pass,
@@ -207,7 +211,9 @@ pub async fn check(
             },
         });
     }
-    let _ = std::fs::remove_file(&files);
+    if let Some(files) = &files {
+        let _ = std::fs::remove_file(files);
+    }
     Report {
         head: diff.head,
         base: diff.base,
@@ -215,6 +221,23 @@ pub async fn check(
         changed_files: diff.changed_files,
         rules: results,
     }
+}
+
+/// Writes the file list readable by this user only, refusing an existing file, with a
+/// trailing newline so `while read` sees the last line.
+fn write_private(path: &Path, changed: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if !changed.is_empty() {
+        f.write_all(changed.as_bytes())?;
+        f.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

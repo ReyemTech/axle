@@ -35,9 +35,10 @@ impl Ran {
     }
 }
 
-/// Runs `rule` in `root`; `files` holds the changed files, one per line. A command that
+/// Runs `rule` in `root`; `files` holds the changed files, one per line (`None` when it
+/// could not be written: the list then always goes in the environment). A command that
 /// cannot start counts as failed, with the error as its output.
-pub async fn run(root: &Path, rule: &Rule, changed: &str, files: &Path) -> Ran {
+pub async fn run(root: &Path, rule: &Rule, changed: &str, files: Option<&Path>) -> Ran {
     let started = Instant::now();
     let failed = |output: String| Ran {
         exit_code: None,
@@ -51,9 +52,12 @@ pub async fn run(root: &Path, rule: &Rule, changed: &str, files: &Path) -> Ran {
         // stderr joins stdout, so the output keeps its order.
         .arg(format!("exec 2>&1\n{}", rule.run))
         .current_dir(root)
-        .env(CHANGED_FILES_FILE_ENV, files)
+        .env_remove(CHANGED_FILES_FILE_ENV)
         .env_remove(CHANGED_FILES_ENV);
-    if changed.len() <= ENV_MAX {
+    if let Some(files) = files {
+        cmd.env(CHANGED_FILES_FILE_ENV, files);
+    }
+    if files.is_none() || changed.len() <= ENV_MAX {
         cmd.env(CHANGED_FILES_ENV, changed);
     }
     let mut child = match cmd
@@ -85,14 +89,18 @@ pub async fn run(root: &Path, rule: &Rule, changed: &str, files: &Path) -> Ran {
     });
     let pid = child.id().and_then(|p| i32::try_from(p).ok());
     let (status, timed_out) = match tokio::time::timeout(rule.timeout, child.wait()).await {
-        Ok(status) => (status.ok(), false),
+        Ok(status) => {
+            // Background processes the command left behind would hold the pipe (and run
+            // on). shortcut: the leader is already reaped, so in theory its pid could be
+            // reused as another group's id; the window is microseconds after a pid wrap.
+            kill_group(pid);
+            (status.ok(), false)
+        }
         Err(_) => {
             kill_group(pid);
             (child.wait().await.ok(), true)
         }
     };
-    // Background processes the command left behind would hold the pipe (and run on).
-    kill_group(pid);
     let buf = tokio::time::timeout(DRAIN, reader)
         .await
         .ok()

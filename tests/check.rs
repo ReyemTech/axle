@@ -282,7 +282,7 @@ fn a_large_diff_passes_the_list_in_a_file() {
     let bin = rule_bin(
         &repo.0,
         "big",
-        "test -z \"$AXL_CHANGED_FILES\" && grep -q many/file-with-a-long-name-01999.txt \"$AXL_CHANGED_FILES_FILE\"",
+        "test -z \"$AXL_CHANGED_FILES\" && n=0 && while read -r f; do n=$((n+1)); last=$f; done < \"$AXL_CHANGED_FILES_FILE\" && test \"$n\" -gt 2000 && test \"$last\" = src/lib.rs",
     );
     rules(
         &repo.0,
