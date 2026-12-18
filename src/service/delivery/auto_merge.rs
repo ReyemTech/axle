@@ -820,6 +820,13 @@ impl DeliveryService {
         method: Option<MergeMethod>,
         outcome: &Outcome,
     ) -> Result<(), DeliveryError> {
+        if let Outcome::Queued { .. } = outcome {
+            use crate::delivery::engine::decide::auto_merge::QUEUED;
+            self.patch_request(req, |d| {
+                d.insert(QUEUED.into(), serde_json::json!(true));
+            })
+            .await;
+        }
         let subject = format!("{} by auto-merge", outcome.subject(req));
         let kind = match outcome {
             Outcome::Merged(_) => TaskEventKind::AutoMerged,
@@ -1142,6 +1149,23 @@ impl DeliveryService {
         Ok(())
     }
 
+    /// Drops the dequeue [`Self::record_own_dequeue`] recorded on PR `key`'s pause mark.
+    async fn forget_own_dequeue(&self, key: &PrKey) -> Result<(), DeliveryError> {
+        use crate::delivery::engine::decide::auto_merge::{
+            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE,
+        };
+        let detail = serde_json::json!({ DEQUEUED_HEAD: null, DEQUEUED_AT: null });
+        let mark = EngineMarkWrite {
+            key,
+            head_sha: PAUSE_MARK_HEAD,
+            rule: PAUSE_MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        self.store.merge_engine_mark(&mark).await?;
+        Ok(())
+    }
+
     /// A pause that raced an auto-merge request (written after the request's last pause
     /// check, read GitHub's queue before the enqueue landed): once the request's result says
     /// queued, a PR of the run paused now is taken back out of the queue. Returns the words
@@ -1433,15 +1457,20 @@ impl DeliveryService {
                 "auto-merge is no longer paused everywhere; the next pass decides again".into(),
             ));
         }
+        // Recorded before the dequeue: should the dequeue land and anything after it fail,
+        // the removal still reads as Axle's own once the observer sees it.
+        self.record_own_dequeue(key, decided_head).await?;
         if let Err(e) = client
             .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
             .await
         {
+            // Still queued, so it did not land: forget it, or a later removal by GitHub
+            // would read as Axle's own.
+            if let Ok(Some(_)) = client.pr_merge_queue_entry_live(&repo, number).await {
+                self.forget_own_dequeue(key).await?;
+            }
             return Ok(failed(e.to_string()));
         }
-        // Recorded only once the dequeue landed: a failed one must not make a later removal
-        // by GitHub read as Axle's own.
-        self.record_own_dequeue(key, decided_head).await?;
         let body = format!(
             "Auto-merge is paused everywhere (delivery.auto_merge_paused), so Axle took PR \
              #{number} ({}), which it had queued, out of the merge queue at `{}`. Axle queues \

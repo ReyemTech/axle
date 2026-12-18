@@ -548,6 +548,19 @@ store_matrix!(
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["method"], "queue");
         assert!(f.comments(9)[0].starts_with("Added to the merge queue by Axle's auto-merge"));
+        // The request mark says the request queued it (a pause may take it back out).
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        let marks = f.state.store.engine_marks(&key).await.unwrap();
+        let m = marks
+            .iter()
+            .find(|m| m.rule == "auto_merge_request")
+            .unwrap();
+        assert_eq!(m.detail["queued"], json!(true), "{:?}", m.detail);
     }
 );
 
@@ -2600,7 +2613,7 @@ store_matrix!(
         };
         let detail = json!({"up_to": 9, "heads": [[9, head]], "evidence": [], "stack": false,
                         "task": f.tasks[0].to_string(), "request": "r1", "audited": true,
-                        "requested_at": "2026-12-13T09:00:00Z"});
+                        "queued": true, "requested_at": "2026-12-13T09:00:00Z"});
         f.state
             .store
             .put_engine_mark(&axle::store::EngineMarkWrite {

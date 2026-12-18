@@ -69,6 +69,9 @@ pub const PAUSED: &str = "paused";
 /// is recorded ([`AUDITED`]).
 pub const REQUEST_MARK_RULE: &str = "auto_merge_request";
 pub const AUDITED: &str = "audited";
+/// Set on the request mark once its request put the PR in the merge queue (not on a
+/// refusal or a merge): only such a request's entry is Axle's to take out under a pause.
+pub const QUEUED: &str = "queued";
 /// The request mark's identity, new each time a request opens the mark (a first request, or
 /// a later one at the same head after the earlier was audited: a pause took the PR out of
 /// the queue and a resume asked again). Every key derived from the request carries it, so
@@ -430,10 +433,11 @@ fn dequeue_paused(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Op
     // Axle's own enqueue: its request mark sits on the queued (top) PR at the queued head,
     // and the entry was made right after the request. An entry made later (someone queued
     // the head again after a removal) is not Axle's, nor one whose times are unknown.
-    let request = marks
-        .iter()
-        .rev()
-        .find(|m| m.rule == REQUEST_MARK_RULE && m.head_sha.eq_ignore_ascii_case(&head))?;
+    let request = marks.iter().rev().find(|m| {
+        m.rule == REQUEST_MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(&head)
+            && m.detail.get(QUEUED).and_then(|v| v.as_bool()) == Some(true)
+    })?;
     let requested = rfc3339(request.detail.get(REQUESTED_AT))?;
     if (enqueued - requested).abs() > DEQUEUE_MATCH_SLACK {
         return None;
@@ -2418,7 +2422,7 @@ mod tests {
             &s,
             REQUEST_MARK_RULE,
             json!({"up_to": 7, "heads": [[7, head(7)]], REQUEST_ID: "r1", AUDITED: true,
-                   REQUESTED_AT: "2026-12-09T10:59:30Z"}),
+                   QUEUED: true, REQUESTED_AT: "2026-12-09T10:59:30Z"}),
             AT,
         );
         let Decision::Act(a) = decide_with(&s, std::slice::from_ref(&req), &paused) else {
@@ -2439,6 +2443,13 @@ mod tests {
                 head(7)
             )
         );
+        // Not a request that did not queue it (refused, say).
+        let mut refused = req.clone();
+        refused.detail.as_object_mut().unwrap().remove(QUEUED);
+        assert!(!matches!(
+            decide_with(&s, std::slice::from_ref(&refused), &paused),
+            Decision::Act(_)
+        ));
         // Not unpaused, not in shadow, not off the queue, not at an older head's request.
         let marks = std::slice::from_ref(&req);
         // Not an entry made long after the request (queued again by someone after a

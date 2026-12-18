@@ -1288,8 +1288,8 @@ afterwards, is taken back out once Axle reads it queued. **Auto-merge paused · 
 it, and re-arms a PR that only Axle's own dequeue took out of the queue; a later removal by
 GitHub at the same head (a merge-group CI failure, say) still holds it and is noted. Both
 leave a note in the task's thread. `delivery.auto_merge_paused` pauses every project at once.
-While it is on (and `delivery.auto_merge` is `on`), a PR that auto-merge itself put in the
-merge queue, and that is still there at the head it queued, is taken back out on the next
+While it is on (and `delivery.auto_merge` is `on`), a PR that auto-merge's own request put
+in the merge queue, and that is still there at the head it queued, is taken back out on the next
 pass, once per request, with a quiet note in the task's thread (`dequeue_paused`). A PR
 someone else queued stays queued, and so does one queued again at that head more than two
 minutes from auto-merge's request (after a removal, say), or whose queue time GitHub did
