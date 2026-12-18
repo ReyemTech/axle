@@ -377,7 +377,7 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
     if am.mode != Mode::On || am.paused || pause_marked(marks) {
         return None;
     }
-    s.queued()?;
+    let entry = s.queued()?;
     let live = super::review_round::live_marks(s, marks);
     let threads = blocking_threads(s, &live, am.blocking_severity);
     if threads.is_empty() {
@@ -421,10 +421,17 @@ fn dequeue_blocked(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> O
         .collect();
     Some(Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
+        // Keyed by the queue entry too, when GitHub gives its time: the PR queued again at
+        // this head (a held request GitHub finished late, someone re-queuing) is taken out
+        // again.
         idempotency_key: format!(
-            "auto_merge:dequeue:{}@{head}:{}",
+            "auto_merge:dequeue:{}@{head}:{}{}",
             pr_label(s),
-            fingerprint(ids)
+            fingerprint(ids),
+            entry
+                .enqueued_at
+                .map(|t| format!(":entry:{}", t.unix_timestamp()))
+                .unwrap_or_default()
         ),
         reason: format!("{why}: take it out"),
         kind: ActionKind::DequeueBlocked {
@@ -2513,6 +2520,20 @@ mod tests {
             other => panic!("expected the dequeue, got {other:?}"),
         }
         assert!(a.idempotency_key.starts_with("auto_merge:dequeue:"));
+        // Queued again at the same head (a later entry): a new dequeue, not the done one.
+        let mut again = s.clone();
+        again
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .enqueued_at = Some(AT + time::Duration::hours(1));
+        let Decision::Act(b) = decide_with(&again, &[], &am(Mode::On, &again)) else {
+            panic!("expected the dequeue");
+        };
+        assert_ne!(a.idempotency_key, b.idempotency_key);
         // Whatever the task's status (#453's task was blocked).
         let c = RuleContext {
             auto_merge: &am(Mode::On, &s),
