@@ -347,17 +347,36 @@ commit time too: a pre-commit hook warns when the staged files overlap another l
 reservations, leaving out the tasks the committing session holds, with the same stacking
 advice when a branch is known. It warns and the commit always goes through.
 
+### Overlaps and stacking
+
 Once a task's branch has commits, Axle also compares **regions**, not only files: the lines
 each branch changes, from its [changed hunks](delivery.md#changed-hunks), each widened to its
-enclosing Rust `fn` or `impl` (or by 5 lines). Two live tasks in a project whose branches
-change the **same region** of a file get one note in each task thread, naming where ("lines
-120–180 of `src/http/mod.rs`") and recommending an order: the older open PR first, a task with
-an open PR before one without, else the older task. The second task's note carries the exact
-command to stack on the first (rebase onto its branch, push, and set the PR's base), or, with
-no PR yet, to start its branch from the first. The board card shows **overlaps #390 (same
-code)**. Two branches that change the **same file in different code** get no note: the task
-page lists them as "touches the same file, different code: no action". See
-[region overlap](delivery.md#region-overlap).
+enclosing Rust `fn` or `impl` (or by 5 lines). An overlap in a `task_claim` or `task_update`
+response, or a git guard warning, carries a `severity`:
+
+- `same_region`: both pushed branches change the same code, and `regions` says where. Stack on
+  the other task's branch or follow the recommended order; never edit that code in parallel
+  off main.
+- `paths`: only the paths are known to overlap, because a branch has not been pushed yet (or
+  its lines cannot be compared). Work in parallel and push early, so Axle can compare the code.
+
+Two branches that change the same file in different code are left out of `overlaps`: the task
+page lists them as "touches the same file, different code: no action".
+
+When two live tasks change the **same region**, each task's thread gets one note, "Same code as
+task axl-…", naming where ("lines 120–180 of `src/http/mod.rs`") and recommending an order: the
+older open PR first, a task with an open PR before one without, else the older task. The first
+task carries on. The second task's note carries the exact command to stack on the first (rebase
+onto its branch, push, and set the PR's base), or, with no PR yet, to start its branch from the
+first. Either may disagree in the other's thread. The board card shows **overlaps #390 (same
+code)**. See [region overlap](delivery.md#region-overlap).
+
+When a stacked parent PR is force-pushed, its children need a restack. With
+`delivery.auto_restack` set to `on`, Axle restacks a child itself when its own commits touch
+none of the paths the parent's rewrite changed, and tells the child's owner to pull before
+pushing again; anything else gets the usual restack note. The default, `shadow`, only records
+on the Engine page what Axle would do. See [auto-restack](delivery.md#auto-restack) and
+[stacked pull requests](delivery.md#stacked-pull-requests).
 
 ## Wake-ups
 
