@@ -467,7 +467,10 @@ impl Transport {
             .cloned()
             .collect();
         let known = self.token_expires.lock().unwrap_or_else(|e| e.into_inner());
-        let mut answered = known.iter().filter(|(k, _)| serving.contains(*k)).peekable();
+        let mut answered = known
+            .iter()
+            .filter(|(k, _)| serving.contains(*k))
+            .peekable();
         answered.peek()?;
         Some(
             answered

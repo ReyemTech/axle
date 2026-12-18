@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use futures_util::{FutureExt, StreamExt};
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -849,7 +849,11 @@ impl Observer {
                 })))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|p| Err(ItemError::Panic(crate::embed::supervisor::panic_message(&*p))));
+                .unwrap_or_else(|p| {
+                    Err(ItemError::Panic(crate::embed::supervisor::panic_message(
+                        &*p,
+                    )))
+                });
                 self.project_all(&repo, &snaps, &cached, &stored).await;
                 return rest;
             }
@@ -1286,20 +1290,18 @@ impl Observer {
         let timer = std::time::Instant::now();
         let mut report = ItemReport::default();
         // The item's reads use its origin's budget class and are recorded as its source.
-        let (result, source) = super::source::run(
-            work.origin,
-            work.origin_detail.clone(),
-            async {
-                // Boxed: the leader loop's stack is tight.
-                match AssertUnwindSafe(Box::pin(self.run_into(&work, &mut report)))
-                    .catch_unwind()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(p) => Err(ItemError::Panic(crate::embed::supervisor::panic_message(&*p))),
-                }
-            },
-        )
+        let (result, source) = super::source::run(work.origin, work.origin_detail.clone(), async {
+            // Boxed: the leader loop's stack is tight.
+            match AssertUnwindSafe(Box::pin(self.run_into(&work, &mut report)))
+                .catch_unwind()
+                .await
+            {
+                Ok(r) => r,
+                Err(p) => Err(ItemError::Panic(crate::embed::supervisor::panic_message(
+                    &*p,
+                ))),
+            }
+        })
         .await;
         let duration_ms = i64::try_from(timer.elapsed().as_millis()).unwrap_or(i64::MAX);
         let now = self.clock.now();

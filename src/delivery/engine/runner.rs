@@ -327,11 +327,7 @@ impl Engine {
         if let Some(at) = self.forge.transport().token_expires()
             && self.handle.token_expires().as_ref() != Some(&at)
         {
-            // A `match`, not a closure: a closure here makes the tick future not `Send`.
-            let expiry = match &at {
-                Some((t, l)) => Some((*t, l.as_str())),
-                None => None,
-            };
+            let expiry = at.as_ref().map(|(t, l)| (*t, l.as_str()));
             match self.store.set_github_token_expiry(expiry).await {
                 Ok(true) => self.handle.set_token_expires(at),
                 Ok(false) => {}

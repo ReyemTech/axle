@@ -939,12 +939,22 @@ store_matrix!(
     token_expiry_on_the_token_row,
     |store: Arc<dyn Store>| async move {
         // No `token` row yet: nothing is written, and the caller tries again later.
-        assert!(!store.set_github_token_expiry(Some((T2, "App"))).await.unwrap());
+        assert!(
+            !store
+                .set_github_token_expiry(Some((T2, "App")))
+                .await
+                .unwrap()
+        );
         store
             .set_github_health("token", HealthState::Ok, None, T0)
             .await
             .unwrap();
-        assert!(store.set_github_token_expiry(Some((T2, "App"))).await.unwrap());
+        assert!(
+            store
+                .set_github_token_expiry(Some((T2, "App")))
+                .await
+                .unwrap()
+        );
         // A health change keeps the expiry.
         store
             .set_github_health("token", HealthState::Rejected, None, T1)
@@ -956,7 +966,10 @@ store_matrix!(
         // A token that does not expire clears it.
         assert!(store.set_github_token_expiry(None).await.unwrap());
         let h = store.github_health().await.unwrap();
-        assert_eq!((h[0].token_expires_at, h[0].token_expires_label.clone()), (None, None));
+        assert_eq!(
+            (h[0].token_expires_at, h[0].token_expires_label.clone()),
+            (None, None)
+        );
     }
 );
 

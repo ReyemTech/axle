@@ -1980,8 +1980,10 @@ async fn token_expiry_follows_the_latest_answer() {
 #[tokio::test]
 async fn token_expiry_is_the_soonest_of_the_credentials_in_use() {
     let stub = GithubStub::start().await;
-    let expiring = |at: &str| StubResponse::ok(json!({ "data": { "x": 1 } }))
-        .header("github-authentication-token-expiration", at);
+    let expiring = |at: &str| {
+        StubResponse::ok(json!({ "data": { "x": 1 } }))
+            .header("github-authentication-token-expiration", at)
+    };
     stub.on(
         "POST",
         "/graphql",

@@ -38,7 +38,8 @@ use super::registry::ActionHandlers;
 use crate::domain::{PrState, ProjectId, Task, TaskPr};
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionFilter, EngineActionWrite,
-    EngineSend, EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
+    EngineSend, EngineSendClaim, EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError,
+    StoreResult,
 };
 
 /// How long a send claim holds before another attempt may take it over.
