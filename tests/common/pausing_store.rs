@@ -2110,6 +2110,48 @@ impl Store for PausingStore {
         self.inner.list_findings(filter).await
     }
 
+    async fn create_standing_job(
+        &self,
+        d: &axle::store::StandingJobDraft<'_>,
+    ) -> StoreResult<axle::store::StandingJobWrite> {
+        self.before("create_standing_job").await;
+        self.inner.create_standing_job(d).await
+    }
+
+    async fn update_standing_job(
+        &self,
+        d: &axle::store::StandingJobDraft<'_>,
+    ) -> StoreResult<axle::store::StandingJobWrite> {
+        self.before("update_standing_job").await;
+        self.inner.update_standing_job(d).await
+    }
+
+    async fn list_standing_jobs(
+        &self,
+        project: axle::domain::ProjectId,
+    ) -> StoreResult<Vec<axle::store::StandingJob>> {
+        self.before("list_standing_jobs").await;
+        self.inner.list_standing_jobs(project).await
+    }
+
+    async fn get_standing_job(
+        &self,
+        id: axle::domain::StandingJobId,
+    ) -> StoreResult<Option<axle::store::StandingJob>> {
+        self.before("get_standing_job").await;
+        self.inner.get_standing_job(id).await
+    }
+
+    async fn set_standing_job_enabled(
+        &self,
+        id: axle::domain::StandingJobId,
+        enabled: bool,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("set_standing_job_enabled").await;
+        self.inner.set_standing_job_enabled(id, enabled, now).await
+    }
+
     async fn get_finding(
         &self,
         id: axle::domain::FindingId,

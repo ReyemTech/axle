@@ -128,11 +128,18 @@ pub const TABLES: &[TableSpec] = &[
         "visible" => Bool, "archived_upstream" => Bool, "first_seen_at" => Ts,
         "last_seen_at" => Ts, "gone_at" => Ts,
     ]),
+    // Standing jobs: a merge folds a job into the target's job of the same name.
+    export!("standing_jobs", key: ["id"], order: "created_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "project_id" => Uuid, "name" => Text, "instructions" => Text,
+        "pin_host" => Text, "pin_harness" => Text, "enabled" => Bool, "created_at" => Ts,
+        "updated_at" => Ts,
+    ]),
     export!("project_task_sources", key: ["project_id", "source", "host"],
         order: "project_id, source, host", deferred: [], identity: None, columns: [
         "project_id" => Uuid, "source" => Text, "host" => Text,
         "external_project_id" => Text, "enabled" => Bool, "trigger" => Text,
-        "config_json" => Json, "updated_at" => Ts,
+        "config_json" => Json, "updated_at" => Ts, "standing_job_id" => Uuid,
     ]),
     export!("tokens", key: ["id"], order: "created_at, id", deferred: ["replaced_by"],
         identity: None, columns: [
@@ -190,7 +197,7 @@ pub const TABLES: &[TableSpec] = &[
         "pushed_head" => Text, "pushed_unpushed" => Bool, "pushed_session" => Uuid,
         "pushed_at" => Ts, "pushed_moved_at" => Ts, "size" => Text,
         "requirements_json" => Json,
-        "rank" => Text,
+        "rank" => Text, "standing_job_id" => Uuid,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
         deferred: [], identity: None, columns: [

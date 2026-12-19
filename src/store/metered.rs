@@ -2658,6 +2658,42 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn create_standing_job(&self, d: &StandingJobDraft<'_>) -> StoreResult<StandingJobWrite> {
+        self.timed("create_standing_job", self.inner.create_standing_job(d))
+            .await
+    }
+
+    async fn update_standing_job(&self, d: &StandingJobDraft<'_>) -> StoreResult<StandingJobWrite> {
+        self.timed("update_standing_job", self.inner.update_standing_job(d))
+            .await
+    }
+
+    async fn list_standing_jobs(&self, project: ProjectId) -> StoreResult<Vec<StandingJob>> {
+        self.timed("list_standing_jobs", self.inner.list_standing_jobs(project))
+            .await
+    }
+
+    async fn get_standing_job(
+        &self,
+        id: crate::domain::StandingJobId,
+    ) -> StoreResult<Option<StandingJob>> {
+        self.timed("get_standing_job", self.inner.get_standing_job(id))
+            .await
+    }
+
+    async fn set_standing_job_enabled(
+        &self,
+        id: crate::domain::StandingJobId,
+        enabled: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_standing_job_enabled",
+            self.inner.set_standing_job_enabled(id, enabled, now),
+        )
+        .await
+    }
+
     async fn get_finding(
         &self,
         id: FindingId,

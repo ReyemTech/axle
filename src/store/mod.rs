@@ -52,6 +52,7 @@ mod review_jobs;
 mod scopes;
 mod sessions;
 mod signals;
+mod standing_jobs;
 mod task_sources;
 mod tasks;
 mod ui_sessions;
@@ -98,6 +99,7 @@ pub use scopes::{
 };
 pub use sessions::*;
 pub use signals::*;
+pub use standing_jobs::*;
 pub use task_sources::*;
 pub use tasks::*;
 pub use ui_sessions::*;
@@ -1711,6 +1713,28 @@ pub trait Store: Send + Sync {
     async fn record_branch_hunks(&self, w: &BranchHunksWrite<'_>) -> StoreResult<bool>;
     /// The task's stored hunk sets, one per branch, ordered by branch.
     async fn task_branch_hunks(&self, task: TaskId) -> StoreResult<Vec<BranchHunks>>;
+
+    // ---- standing jobs (`store::standing_jobs`) ----
+
+    /// Creates a job, enabled, in `d.project` (a folded project reads as its survivor);
+    /// `d.id` is ignored. `NameTaken` when the project already has a job of that name.
+    async fn create_standing_job(&self, d: &StandingJobDraft<'_>) -> StoreResult<StandingJobWrite>;
+    /// Replaces job `d.id`'s name, instructions and pin (`d.project` is ignored).
+    async fn update_standing_job(&self, d: &StandingJobDraft<'_>) -> StoreResult<StandingJobWrite>;
+    /// The jobs of `project` and of the projects folded into it (a folded project reads as
+    /// its survivor), by name.
+    async fn list_standing_jobs(&self, project: ProjectId) -> StoreResult<Vec<StandingJob>>;
+    async fn get_standing_job(
+        &self,
+        id: crate::domain::StandingJobId,
+    ) -> StoreResult<Option<StandingJob>>;
+    /// Enables or disables a job; `false` when it does not exist.
+    async fn set_standing_job_enabled(
+        &self,
+        id: crate::domain::StandingJobId,
+        enabled: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
 
     // ---- findings board (`store::findings` holds the rules) ----
 

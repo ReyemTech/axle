@@ -163,6 +163,7 @@ pub const REMAPPABLE: &[&str] = &[
     "agents",
     "usage_records",
     "delivery_signals",
+    "standing_jobs",
 ];
 
 /// How a reference is stored.
@@ -185,7 +186,14 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("projects", "merged_into", &["projects"], C),
         ("project_aliases", "project_id", &["projects"], C),
         ("project_forge_repos", "project_id", &["projects"], C),
+        ("standing_jobs", "project_id", &["projects"], C),
         ("project_task_sources", "project_id", &["projects"], C),
+        (
+            "project_task_sources",
+            "standing_job_id",
+            &["standing_jobs"],
+            C,
+        ),
         ("tokens", "replaced_by", &["tokens"], C),
         ("host_aliases", "token_id", &["tokens"], C),
         ("host_releases", "token_id", &["tokens"], C),
@@ -208,6 +216,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("tasks", "waiting_task_id", &["tasks"], C),
         ("tasks", "origin_task_id", &["tasks"], C),
         ("tasks", "request_chain", &["projects"], J),
+        ("tasks", "standing_job_id", &["standing_jobs"], C),
         ("task_projects", "task_id", &["tasks"], C),
         ("task_projects", "project_id", &["projects"], C),
         ("task_links", "task_id", &["tasks"], C),
@@ -374,6 +383,11 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         "project_wake_settings",
         &["project_id"],
         "the newer row wins",
+    ),
+    (
+        "standing_jobs",
+        &["project_id", "name"],
+        "folds into the target's job of the same name",
     ),
     (
         "project_task_sources",
@@ -916,6 +930,13 @@ impl Merger {
                 let by: &[(&str, Col)] = &[("project_id", Col::Uuid)];
                 let key = self.project_text(s(row, "project_id"));
                 self.newer_wins(db, table, spec, by, row, key).await?
+            }
+            "standing_jobs" => {
+                let by: &[(&str, Col)] = &[("project_id", Col::Uuid), ("name", Col::Text)];
+                match self.fold(db, table, by, row, false).await? {
+                    None => Step::Insert,
+                    Some(_) => Step::Skip,
+                }
             }
             "project_task_sources" => {
                 let by: &[(&str, Col)] = &[

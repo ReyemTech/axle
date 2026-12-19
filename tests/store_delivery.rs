@@ -334,6 +334,8 @@ async fn migration_keeps_earlier_columns_sqlite() {
     // Project activity reads use indexed maxima for task creation and update times.
     before.push("project_activity_tasks_created".to_string());
     before.push("project_activity_tasks_updated".to_string());
+    // Standing jobs index the tasks that name a job.
+    before.push("tasks_standing_job".to_string());
     before.sort();
     assert_eq!(indexes, before, "the rebuild keeps every index on tasks");
     // Every index on `tasks` after 0011 (plus the primary key's), and the new one.
@@ -351,6 +353,7 @@ async fn migration_keeps_earlier_columns_sqlite() {
             "tasks_request_dedupe",
             "tasks_scope_id_id",
             "tasks_scope_status",
+            "tasks_standing_job",
             "tasks_waiting_task",
         ]
     );

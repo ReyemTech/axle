@@ -65,6 +65,8 @@ id_type!(
     DelegationId,
     /// A note on the findings board (`store::findings`).
     FindingId,
+    /// A standing job: a named, long-lived duty in a project (`store::standing_jobs`).
+    StandingJobId,
     /// A tenant boundary: every stored row belongs to one scope, and every store handle
     /// runs in one (see `store::Storage`).
     ScopeId
