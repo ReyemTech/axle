@@ -394,8 +394,8 @@ set-rule`; built-in rules cannot be changed. `POST /v1/engine/actions` performs 
 embedder's custom action by hand, once per `Idempotency-Key`.
 
 The rules response and `axl engine rules` include each rule's description and the settings
-that affect it. Custom rules without metadata use a neutral description and an empty settings
-list.
+that affect it. Project delivery stages are listed separately from settings. Custom rules
+without metadata use a neutral description and an empty settings list.
 
 ### Failure classes
 

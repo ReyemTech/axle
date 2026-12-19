@@ -131,7 +131,7 @@ pub(super) struct RegistryRow {
     label: &'static str,
     description: &'static str,
     settings: &'static [&'static str],
-    owner: &'static str,
+    configuration: &'static str,
     owner_label: &'static str,
 }
 
@@ -369,7 +369,7 @@ async fn page(
                     label: r.label,
                     description: r.description,
                     settings: r.settings,
-                    owner: r.owner,
+                    configuration: r.configuration,
                     owner_label: r.owner_label,
                 })
                 .collect()
