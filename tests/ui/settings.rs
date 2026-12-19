@@ -237,6 +237,89 @@ async fn agent_instructions_save_as_text_up_to_their_byte_cap() {
 }
 
 #[tokio::test]
+async fn a_project_edits_only_its_own_instructions_layer() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let key = "agent.instructions";
+    let save = |scope: &str, value: &str| {
+        let field = format!("{key}:value");
+        form(
+            &csrf,
+            &[
+                ("scope", scope),
+                ("section", "agent"),
+                ("key", key),
+                (field.as_str(), value),
+            ],
+        )
+    };
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("user", "Owner text."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The project's editor starts blank: the owner's text is added for it already.
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&tab, &format!("{} textarea", row(key))), [""]);
+    let scope = id.to_string();
+    // Without script, saving the untouched section stores nothing for the project.
+    let field = format!("{key}:value");
+    let r = app
+        .post_form(
+            "/ui/settings/section",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("scope", scope.as_str()),
+                    ("section", "agent"),
+                    (field.as_str(), ""),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(stored(&app, SettingScope::Project(id), key).await, None);
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(&scope, "Project text."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), key).await,
+        Some(json!("Project text."))
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, key).await,
+        Some(json!("Owner text."))
+    );
+    // Its editor shows its own text; the owner's tab still shows the owner's.
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&tab, &format!("{} textarea", row(key))),
+        ["Project text."]
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{} textarea", row(key))),
+        ["Owner text."]
+    );
+}
+
+#[tokio::test]
 async fn search_reaches_every_key_with_and_without_script() {
     let app = app().await;
     let cookie = app.login().await;

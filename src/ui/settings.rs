@@ -1488,6 +1488,15 @@ fn split_help(help: &'static str) -> (&'static str, &'static str) {
     }
 }
 
+/// The scope's own stored text of an instructions key; blank when it sets none.
+fn own_layer(e: &EffectiveSetting, scope: SettingScope) -> &str {
+    let own = match scope {
+        SettingScope::User => &e.user,
+        SettingScope::Project(_) => &e.project,
+    };
+    own.as_ref().and_then(Value::as_str).unwrap_or_default()
+}
+
 fn row(
     e: &EffectiveSetting,
     scope: SettingScope,
@@ -1542,7 +1551,15 @@ fn row(
         },
         editable,
         fields: if editable {
-            fields(e, all, custom)
+            let mut fields = fields(e, all, custom);
+            // Instructions add up across layers, so the editor holds this scope's own layer:
+            // an inherited owner text saved into a project would reach sessions twice.
+            if matches!(e.spec.kind, Kind::Instructions) {
+                for f in &mut fields {
+                    f.value = own_layer(e, scope).to_string();
+                }
+            }
+            fields
         } else {
             vec![]
         },
@@ -2158,7 +2175,12 @@ pub async fn save_section(
             }
             Err(e) => return Err(e),
         };
-        if value != e.value {
+        // The instructions editor holds the scope's own layer, not the effective value.
+        let current = match spec.kind {
+            Kind::Instructions => json!(own_layer(e, scope)),
+            _ => e.value.clone(),
+        };
+        if value != current {
             writes.push((spec.key, value));
         }
     }
