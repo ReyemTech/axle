@@ -876,8 +876,10 @@ is `400`. The rule output and changed files are not stored.
 ## `POST /v1/push`
 
 A `git push` the session's `post-tool-use` hook saw ([the last push](delivery.md#the-last-push)),
-recorded on the tasks the session holds in that worktree on that branch. `204` with no
-body; a `path` that is not absolute, a branch that is not a git branch name, or a head that
+recorded on the tasks the session holds in that worktree on that branch. `200` with
+`{"unchecked": ["axl-1a2b3c4d"]}`: on a fresh push (not `watched`), the short ids of those
+tasks with no passing or overridden [`axl check`](guardrails.md) result for `head`, so the
+hook can remind the agent (empty otherwise; older servers answer `204`). A `path` that is not absolute, a branch that is not a git branch name, or a head that
 is not a full hex commit id, is `400`.
 
 ```json

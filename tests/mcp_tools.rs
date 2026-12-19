@@ -3655,6 +3655,10 @@ store_matrix!(
         assert_eq!(asked["settings"]["review.max_rounds"]["value"], 3);
         let me = ok(&agent, "whoami", json!({})).await;
         assert_eq!(me["settings"]["review.max_rounds"]["value"], 3);
+        assert_eq!(
+            me["guardrails"],
+            json!({"enforce": "off", "command": "axl check"})
+        );
         // No usage reading on the host: local review fails open.
         assert_eq!(me["review_local"]["allowed"], true, "{me}");
         assert!(
@@ -5305,7 +5309,9 @@ store_matrix!(
                        "head": head, "unpushed": false}),
             )
             .await;
-            assert_eq!(status, 204, "{body}");
+            assert_eq!(status, 200, "{body}");
+            // The tasks the push went on whose head has no passing check (the hook's reminder).
+            serde_json::from_str::<Value>(&body).unwrap()["unchecked"].clone()
         };
         enforce("block").await;
 
@@ -5320,7 +5326,8 @@ store_matrix!(
 
         // Pushed, no check: refused, naming the head and the way out.
         let id = claimed().await;
-        push().await;
+        let short = json!([short_id(id.parse::<TaskId>().unwrap())]);
+        assert_eq!(push().await, short);
         let (is_error, text) =
             call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
         assert!(is_error, "{text}");
@@ -5371,6 +5378,7 @@ store_matrix!(
         )
         .await;
         assert_eq!(status, 200, "{body}");
+        assert_eq!(push().await, json!([]));
         ok(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
 
         // warn: completes unchecked, with a thread note.

@@ -689,20 +689,25 @@ pub async fn run(
     };
     let pushed = async {
         if event == Event::PostToolUse {
-            let _ = budget(report_push(harness, stdin, home, env_token)).await;
+            budget(report_push(harness, stdin, home, env_token))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
         }
     };
     let activity = async {
         report_activity(harness, stdin, home, env_token, "activity", report).await;
     };
-    let (mut out, (), binding, watch, ()) = tokio::join!(
+    let (mut out, (), binding, watch, pushed) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token),
         activity,
         codex,
         watch,
         pushed,
     );
-    if let Some(line) = watch {
+    for line in [watch, pushed].into_iter().flatten() {
         out.stdout = Some(match out.stdout.take() {
             Some(s) => add_context(&s, &line),
             None => json!({"hookSpecificOutput": {
@@ -1017,24 +1022,61 @@ async fn report_activity(
     path: &str,
     body: Option<Value>,
 ) -> bool {
+    report_reply(harness, stdin, home, env_token, path, body)
+        .await
+        .0
+}
+
+/// `report_activity`, with the server's JSON reply when it sent one (`None` for no body,
+/// a 404 or one that does not parse).
+async fn report_reply(
+    harness: Harness,
+    stdin: &str,
+    home: Option<&Path>,
+    env_token: Option<&str>,
+    path: &str,
+    body: Option<Value>,
+) -> (bool, Option<Value>) {
     let (Some(home), Some(mut body)) = (home, body) else {
-        return false;
+        return (false, None);
     };
     let Some((pid, info)) = find_session(home, harness) else {
-        return false;
+        return (false, None);
     };
     let Some(session) = report_session(harness, stdin, home, pid, &info) else {
-        return false;
+        return (false, None);
     };
     let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info)) else {
-        return false;
+        return (false, None);
     };
     body["session_id"] = json!(session);
     // A server without the path (404) counts as sent: it would never take it.
-    matches!(
-        budget(post_json(&client, &info, &token, path, &body)).await,
-        Ok(Ok(_))
-    )
+    match budget(post_json(&client, &info, &token, path, &body)).await {
+        Ok(Ok(Some(res))) => (
+            true,
+            budget(res.json::<Value>()).await.ok().and_then(Result::ok),
+        ),
+        Ok(Ok(None)) => (true, None),
+        _ => (false, None),
+    }
+}
+
+/// The push report's reminder: the pushed `head` of a worktree with a rules file has no
+/// passing `axl check` result on the tasks it went on (`POST /v1/push` `unchecked`).
+fn check_reminder(reply: Option<&Value>, head: &str) -> Option<String> {
+    let ids: Vec<&str> = reply?["unchecked"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!ids.is_empty()).then(|| {
+        format!(
+            "Axle: pushed head {} has no passing `axl check` result ({}). Run `axl check` \
+             before task_complete.",
+            crate::service::guardrails::short(head),
+            ids.join(", ")
+        )
+    })
 }
 
 /// How long a hook waits for the watch lock before parking its pushes for the next one.
@@ -1174,18 +1216,21 @@ fn save_watched(marker: &Path, watched: &[Watched]) {
 /// another branch or head, git unable to read it) reports the watched push as unpushed. A
 /// worktree stops being watched once the server took a report of unpushed work. So a clean push never outlives the work that
 /// follows it. The fresh push goes first, and the watch list is saved after each change.
-async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_token: Option<&str>) {
+/// Returns the reminder for a fresh push of a new head with no passing `axl check` result
+/// (`check_reminder`), when its worktree has a rules file.
+async fn report_push(
+    harness: Harness,
+    stdin: &str,
+    home: Option<&Path>,
+    env_token: Option<&str>,
+) -> Option<String> {
     // `report_push` runs under the network budget: hunks may use only what is left of it
     // past `PUSH_SEND_ALLOWANCE`, so reading them never costs the report itself.
     let deadline = tokio::time::Instant::now() + network_budget();
-    let Some(home_dir) = home else { return };
-    let Some((pid, info)) = find_session(home_dir, harness) else {
-        return;
-    };
+    let home_dir = home?;
+    let (pid, info) = find_session(home_dir, harness)?;
     // Per session: Codex threads under one daemon share the pid, not the session.
-    let Some(session) = report_session(harness, stdin, home_dir, pid, &info) else {
-        return;
-    };
+    let session = report_session(harness, stdin, home_dir, pid, &info)?;
     let marker = session_file::clean_push_path(&session_file::path(home_dir, pid), session);
     // The pushes this call ran, read before taking the lock (git only, no shared state).
     let mut reads: Vec<(Watched, Value)> = Vec::new();
@@ -1222,7 +1267,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             .tool_name
             .is_some_and(|t| WORK_TOOLS.contains(&t.as_str()))
         {
-            return;
+            return None;
         }
     }
     // Hooks of parallel tool calls run at once: one at a time reads, reports and saves.
@@ -1232,7 +1277,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         .write(true)
         .open(session_file::clean_push_lock_path(&marker))
     else {
-        return;
+        return None;
     };
     let deadline = tokio::time::Instant::now() + PUSH_LOCK_WAIT;
     loop {
@@ -1250,7 +1295,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
                     session_file::clean_push_pending_path(&marker, &uuid::Uuid::now_v7()),
                     parked,
                 );
-                return;
+                return None;
             }
         }
     }
@@ -1261,16 +1306,20 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
         .collect();
     // `sent_at` is the hook's clock at sending: with `observed_at`, the server places the
     // observation in its own clock for comparing with a workspace move.
-    let send = |mut body: Value| {
+    let send_reply = |mut body: Value| {
         body["sent_at"] = json!(push::observed_now());
-        report_activity(harness, stdin, home, env_token, "push", Some(body))
+        report_reply(harness, stdin, home, env_token, "push", Some(body))
     };
+    let send = |body: Value| async move { send_reply(body).await.0 };
+    let mut reminders: Vec<String> = Vec::new();
     let took = take_parked(&marker, &mut watched);
     let mut fresh: Vec<Watched> = Vec::new();
     for (mut w, body) in reads {
         // Keyed by worktree and branch: a watch on another branch of this worktree stays
         // for the loop below, which reports it no longer whole. Saved as unsent first, so a
         // report cut off by the budget is retried.
+        // A push of the head already watched here reminded the first time.
+        let repeat = watched.iter().any(|e| e.same(&w) && e.head == w.head);
         watched.retain(|e| !e.same(&w));
         fresh.push(w.clone());
         watched.push(w.clone());
@@ -1288,7 +1337,11 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             }
         }
         save_watched(&marker, &watched);
-        w.sent = send(body).await;
+        let reply;
+        (w.sent, reply) = send_reply(body).await;
+        if !repeat && Path::new(&w.path).join(crate::check::RULES_FILE).is_file() {
+            reminders.extend(check_reminder(reply.as_ref(), &w.head));
+        }
         watched.retain(|e| !e.same(&w));
         // Unpushed work that reached the server needs no watching.
         if w.clean || !w.sent {
@@ -1330,6 +1383,7 @@ async fn report_push(harness: Harness, stdin: &str, home: Option<&Path>, env_tok
             save_watched(&marker, &watched);
         }
     }
+    (!reminders.is_empty()).then(|| reminders.join("\n"))
 }
 
 /// Copies Claude Code's inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`, and the token when

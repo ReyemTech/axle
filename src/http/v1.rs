@@ -1726,13 +1726,14 @@ pub struct PushRequest {
 
 /// A `git push` the PostToolUse hook saw: recorded on the tasks the session holds on that
 /// worktree and branch (`TaskService::record_push`), with the branch's hunks when the
-/// report carries them (`TaskService::record_push_hunks`). `204`; a bad path, branch or
-/// head is a 400.
+/// report carries them (`TaskService::record_push_hunks`). On a fresh push, `unchecked`
+/// lists the short ids of those tasks with no passing `axl check` result for the head (the
+/// hook's reminder; empty on a watch's report). A bad path, branch or head is a 400.
 async fn push(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
     Json(req): Json<PushRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<PushReply>, ApiError> {
     let r = session_for(&state, token, req.session_id).await?;
     let tasks = state
         .tasks
@@ -1777,7 +1778,26 @@ async fn push(
             eprintln!("axl: storing a push's hunks failed: {e}");
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+    // Only a reminder: a failed read answers no task.
+    let unchecked = if req.watched {
+        Vec::new()
+    } else {
+        state
+            .tasks
+            .unchecked_tasks(&tasks, &req.head)
+            .await
+            .unwrap_or_default()
+    };
+    Ok(Json(PushReply {
+        unchecked: unchecked.into_iter().map(crate::domain::short_id).collect(),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct PushReply {
+    /// The short ids of the tasks the push went on whose head has no passing `axl check`
+    /// result; empty on a watch's report.
+    pub unchecked: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

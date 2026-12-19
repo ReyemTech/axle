@@ -1197,6 +1197,12 @@ impl AxleMcp {
             },
             "settings": effective.to_json(),
             "review_local": review_local,
+            // Guardrails (docs/guardrails.md): what to run before pushing, and what
+            // task_complete does without a passing result.
+            "guardrails": {
+                "enforce": effective.guardrails_enforce(),
+                "command": "axl check",
+            },
             // Optional: a failing summary never fails `whoami`.
             "findings": super::findings::summary_for(&self.state, me, Some(&mine))
                 .await
