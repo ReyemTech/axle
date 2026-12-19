@@ -397,6 +397,10 @@ pub struct FollowupCounts {
     pub followed_up: i64,
     pub reverted: i64,
     pub fixed_forward: i64,
+    /// File-only fix-forward candidates, not included in `followed_up`.
+    pub possible_followups: i64,
+    /// Merges with recorded changed-file data.
+    pub file_records: i64,
 }
 
 impl FollowupCounts {
@@ -691,7 +695,8 @@ mod tests {
                 merges: 3,
                 followed_up: 2,
                 reverted: 1,
-                fixed_forward: 2
+                fixed_forward: 2,
+                ..FollowupCounts::default()
             }
         );
         assert!((c.rate().unwrap() - 666.666).abs() < 0.01);

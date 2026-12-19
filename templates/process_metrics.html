@@ -57,7 +57,7 @@
       </thead>
       <tbody>
         <tr data-measure="followup-rate">
-          <th scope="row">Follow-ups per 1,000 merges</th>
+          <th scope="row">Linked follow-ups per 1,000 merges</th>
           <td class="num">{{ f.current.rate_words() }}</td>
           <td class="num">{{ f.previous.rate_words() }}</td>
           <td>{{ f.rate_change_words() }}</td>
@@ -74,6 +74,12 @@
           <td class="num">{{ f.previous.counts.fixed_forward }}</td>
           <td>{{ self.count_change(f.current.counts.fixed_forward, f.previous.counts.fixed_forward) }}</td>
         </tr>
+        <tr data-measure="possible-followups">
+          <th scope="row">Possible follow-ups</th>
+          <td class="num">{{ f.current.counts.possible_followups }}</td>
+          <td class="num">{{ f.previous.counts.possible_followups }}</td>
+          <td>file-only matches; not counted in the linked rate</td>
+        </tr>
         <tr data-measure="merges">
           <th scope="row">Merges</th>
           <td class="num">{{ f.current.counts.merges }}</td>
@@ -84,7 +90,7 @@
   {% endcall %}
   <details class="metric-weeks">
   <summary>Weekly numbers</summary>
-  {% call layout::table("Follow-ups per 1,000 merges, last 12 weeks", "followup-weeks", true) %}
+  {% call layout::table("Linked follow-ups per 1,000 merges, last 12 weeks", "followup-weeks", true) %}
       <thead>
         <tr>
           <th scope="col">Week of</th>
