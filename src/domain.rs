@@ -1725,7 +1725,7 @@ pub enum TaskEventKind {
     Checked,
     /// Axle would have released a quiet holder (`work.stall_release_hours`) but its work is
     /// not pushed, so it told the human instead (payload: `by: "stall"`, `quiet_hours`). Once
-    /// per quiet stretch of the holder's agent.
+    /// until something else happens on the task.
     StallEscalated,
 }
 

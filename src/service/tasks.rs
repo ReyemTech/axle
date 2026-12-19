@@ -3730,19 +3730,23 @@ impl TaskService {
 
     /// The stall policy's escalation (`StallDecision::Escalate`): a stale holder Axle will not
     /// release because its work is not pushed. Tells the human in a high-importance note,
-    /// written with a `stall_escalated` event by a transition that changes nothing but is
-    /// guarded on the version read in `task`, so of two workers only one writes. Once per
-    /// quiet stretch: `None` when an escalation since `quiet_since` exists or the guard missed.
+    /// written with a `stall_escalated` event by a transition that changes nothing, under the
+    /// stale release's guard (owner, version, waits, no tool call after `quiet_since`), so of
+    /// two workers only one writes and a holder back at work is not reported. Once until
+    /// something else happens on the task: `None` when its newest event is already an
+    /// escalation, or the guard missed.
     pub async fn escalate_stale_holder(
         &self,
         task: &Task,
         quiet_since: time::OffsetDateTime,
     ) -> Result<Option<Task>, TaskError> {
-        let told = self
-            .store
-            .task_events_of_kind(&[task.id], TaskEventKind::StallEscalated)
-            .await?;
-        if told.iter().any(|e| e.at >= quiet_since) {
+        // Not `at >= quiet_since`: without a tool call the quiet time falls back to the
+        // task's update time, which this escalation's own write moves.
+        let events = self.store.task_events(task.id).await?;
+        if events
+            .last()
+            .is_some_and(|e| e.kind == TaskEventKind::StallEscalated)
+        {
             return Ok(None);
         }
         let now = self.clock.now();
@@ -3797,7 +3801,17 @@ impl TaskService {
                 Some((note, message.clone())),
             )
         };
-        let Some(done) = self.store.transition_task(&req).await? else {
+        let Some(owner) = task.owner_session_id else {
+            return Ok(None);
+        };
+        let guard = crate::store::StaleRelease {
+            task: task.id,
+            owner,
+            version: task.version,
+            quiet_before: quiet_since,
+        };
+        // The release's guarded write runs any transition; this one keeps the status.
+        let Some(done) = self.store.release_stale_holder(&guard, &req).await? else {
             return Ok(None);
         };
         self.after_transition(&done, &req.event, None).await;

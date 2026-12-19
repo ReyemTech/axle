@@ -294,8 +294,8 @@ mod stalls {
         }
     }
 
-    /// Unpushed work is never released: the human gets one high-importance note per quiet
-    /// stretch, and two workers running together write it once.
+    /// Unpushed work is never released: the human gets one high-importance note, not again
+    /// while nothing happens on the task, and two workers running together write it once.
     #[tokio::test]
     async fn never_releases_unpushed_work_and_tells_the_human_once() {
         let env = Env::new(None).await;
@@ -318,7 +318,7 @@ mod stalls {
         env.clock.advance(hours(25));
         let (one, two) = tokio::join!(pass(&env), pass(&env));
         assert_eq!(one + two, 1, "one worker wrote");
-        assert_eq!(pass(&env).await, 0, "once per quiet stretch");
+        assert_eq!(pass(&env).await, 0, "told once");
         let now = task(&env, &t).await;
         assert_eq!(now.status, TaskStatus::Blocked);
         assert_eq!(now.owner_session_id, Some(a.session.id));

@@ -4506,12 +4506,25 @@ store_matrix!(
         let d = to_delivering(&env, &t, &a).await;
         assert_eq!(d.owner_session_id, Some(a.session.id));
         env.set_time(Duration::hours(25));
+        // A holder back at work since the read is not reported.
+        env.store
+            .touch_tool_call(a.session.id, env.clock.now())
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .escalate_stale_holder(&d, T0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let quiet = env.clock.now();
+        env.set_time(Duration::hours(50));
 
-        // An escalation changes nothing but the version, once: a second write at the same
-        // version (another worker) misses.
+        // An escalation changes nothing but the version, once.
         let escalated = env
             .svc
-            .escalate_stale_holder(&d, T0)
+            .escalate_stale_holder(&d, quiet)
             .await
             .unwrap()
             .expect("escalated");
@@ -4520,18 +4533,18 @@ store_matrix!(
         assert_eq!(escalated.version, d.version + 1);
         assert!(
             env.svc
-                .escalate_stale_holder(&d, T0)
+                .escalate_stale_holder(&d, quiet)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
             env.svc
-                .escalate_stale_holder(&escalated, T0)
+                .escalate_stale_holder(&escalated, quiet)
                 .await
                 .unwrap()
                 .is_none(),
-            "once per quiet stretch"
+            "told once"
         );
         let to_human: Vec<_> = env
             .store
@@ -4546,7 +4559,7 @@ store_matrix!(
 
         let released = env
             .svc
-            .release_stale_holder(&escalated, T0)
+            .release_stale_holder(&escalated, quiet)
             .await
             .unwrap()
             .expect("released");

@@ -151,8 +151,8 @@ The task goes back to `open` for any agent, an approved plan is kept, and Axle r
 `force_released` event (payload `{"by": "stall", "quiet_hours"}`) with a note in the thread,
 then routes the task as new work. Work that is only on the holder's host (a workspace is
 recorded, no clean push is, and no PR is open) is never released: Axle sends you one
-high-importance note naming the host and path instead (a `stall_escalated` event), once per
-quiet stretch. Every write is guarded on the task's version, so several workers do each
+high-importance note naming the host and path instead (a `stall_escalated` event), once until
+something else happens on the task. Every write is guarded on the task's version, so several workers do each
 change once. On upgrade, tasks that are already stale reopen within about 10 minutes.
 
 **Review requests** (per project, all enforced): how Axle asks for each
