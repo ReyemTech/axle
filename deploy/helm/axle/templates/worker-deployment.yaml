@@ -59,6 +59,14 @@ spec:
           env:
             - name: AXL_ROLE
               value: worker
+            {{- if .Values.embeddings.enabled }}
+            - name: AXL_FINDINGS_EMBEDDINGS_PROVIDER
+              value: openai
+            - name: AXL_FINDINGS_EMBEDDINGS_ENDPOINT
+              value: {{ include "axle.embeddingsEndpoint" . | quote }}
+            - name: AXL_FINDINGS_EMBEDDINGS_MODEL
+              value: {{ .Values.embeddings.model | quote }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
