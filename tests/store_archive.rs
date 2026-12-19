@@ -178,6 +178,7 @@ async fn seed_store(store: &dyn Store, raw: &RawDb) {
     seed_delivery_merges(raw).await;
     seed_forge(raw).await;
     seed_findings(raw).await;
+    seed_standing_jobs(raw).await;
     for kind in ["TaskChanged", "MessageCreated", "TaskChanged"] {
         store
             .insert_outbox(
@@ -1038,7 +1039,8 @@ async fn check_backfill(raw: &RawDb) {
          'autonomy_snapshots', 'delivery_merges', 'delivery_merge_files', 'delivery_merge_hunks', 'delivery_waits', \
          'ui_sessions', 'rate_buckets', 'admin_grants', 'engine_patch_drift', \
          'project_task_sources', 'external_refs', 'task_source_effects', \
-         'task_branch_hunks', 'pr_gone', 'project_findings', 'project_finding_events'";
+         'task_branch_hunks', 'pr_gone', 'project_findings', 'project_finding_events', \
+         'standing_jobs'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

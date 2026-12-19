@@ -632,8 +632,8 @@ pub async fn seed_later(raw: &RawDb) {
 }
 
 /// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
-/// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks` and `seed_findings`: a row
-/// in every scoped table.
+/// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks`, `seed_findings` and
+/// `seed_standing_jobs`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -645,6 +645,29 @@ pub async fn seed_all(raw: &RawDb) {
     seed_delivery_merges(raw).await;
     seed_branch_hunks(raw).await;
     seed_findings(raw).await;
+    seed_standing_jobs(raw).await;
+}
+
+/// A standing job on project `P1` that task `K1` and `P1`'s GitHub source route through
+/// (after `seed` and `seed_task_sources`).
+pub async fn seed_standing_jobs(raw: &RawDb) {
+    let id = "01900000-0000-7000-8000-000000001f01";
+    raw.execute(&format!(
+        "INSERT INTO standing_jobs (id, project_id, name, instructions, pin_host, pin_harness, \
+         enabled, created_at, updated_at) VALUES ('{id}', '{P1}', 'Issue intake', 'Triage.', \
+         'mac', 'claude-code', TRUE, {}, {})",
+        ts(32),
+        ts(32)
+    ))
+    .await;
+    raw.execute(&format!(
+        "UPDATE tasks SET standing_job_id = '{id}' WHERE id = '{K1}'"
+    ))
+    .await;
+    raw.execute(&format!(
+        "UPDATE project_task_sources SET standing_job_id = '{id}' WHERE project_id = '{P1}'"
+    ))
+    .await;
 }
 
 /// A finding on project `P1` by agent `A1` about task `K1`, with its `posted` event.

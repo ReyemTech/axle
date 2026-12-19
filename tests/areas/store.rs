@@ -51,6 +51,8 @@ mod store_scope;
 mod store_sessions_prune;
 #[path = "../store_settings.rs"]
 mod store_settings;
+#[path = "../store_standing_jobs.rs"]
+mod store_standing_jobs;
 #[path = "../store_tokens.rs"]
 mod store_tokens;
 #[path = "../store_ui_sessions.rs"]

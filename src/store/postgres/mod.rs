@@ -88,6 +88,7 @@ mod scoped_pool;
 mod scopes;
 mod settings;
 mod signals;
+mod standing_jobs;
 mod task_flow;
 mod task_sources;
 /// The every-project flakes read over the CI episodes, for the stats benches only.
@@ -1772,6 +1773,40 @@ impl Store for PostgresStore {
         filter: &super::FindingFilter<'_>,
     ) -> StoreResult<Vec<super::Finding>> {
         PostgresStore::list_findings(self, filter).await
+    }
+
+    async fn create_standing_job(
+        &self,
+        d: &super::StandingJobDraft<'_>,
+    ) -> StoreResult<super::StandingJobWrite> {
+        PostgresStore::create_standing_job(self, d).await
+    }
+
+    async fn update_standing_job(
+        &self,
+        d: &super::StandingJobDraft<'_>,
+    ) -> StoreResult<super::StandingJobWrite> {
+        PostgresStore::update_standing_job(self, d).await
+    }
+
+    async fn list_standing_jobs(&self, project: ProjectId) -> StoreResult<Vec<super::StandingJob>> {
+        PostgresStore::list_standing_jobs(self, project).await
+    }
+
+    async fn get_standing_job(
+        &self,
+        id: crate::domain::StandingJobId,
+    ) -> StoreResult<Option<super::StandingJob>> {
+        PostgresStore::get_standing_job(self, id).await
+    }
+
+    async fn set_standing_job_enabled(
+        &self,
+        id: crate::domain::StandingJobId,
+        enabled: bool,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_standing_job_enabled(self, id, enabled, now).await
     }
 
     async fn get_finding(
