@@ -130,6 +130,9 @@ pub enum Kind {
     /// `{"<name>": {"description", "high", "low", "default"}}`: the owner's own auto-merge
     /// presets.
     RiskPresets,
+    /// `{"<name>": {"title", "body", "when", "if_open", "start_now", "priority"}}`: recurring
+    /// tasks (`crate::schedule`).
+    Schedules,
     /// `{"mode": "shadow" | "live", "names": {label: name}}` for Axle PR labels.
     LabelPolicy,
     /// `{"<harness>": "<model>" | "best"}`: the model each harness plans on.
@@ -196,6 +199,7 @@ impl KeySpec {
             Kind::Login => login(v),
             Kind::RiskTiers => risk_tiers(v),
             Kind::RiskPresets => risk_presets(v),
+            Kind::Schedules => schedules(v),
             Kind::LabelPolicy => label_policy(v),
             Kind::PlanningModels => planning_models(v),
             Kind::Instructions => instructions(v),
@@ -246,6 +250,14 @@ pub const MAX_CUSTOM_PRESETS: usize = 50;
 const MAX_PRESET_NAME: usize = 40;
 /// The longest custom preset description.
 const MAX_PRESET_DESCRIPTION: usize = 300;
+/// The most schedules `work.schedules` may hold.
+pub const MAX_SCHEDULES: usize = 50;
+/// The longest schedule title and body.
+const MAX_SCHEDULE_TITLE: usize = 200;
+const MAX_SCHEDULE_BODY: usize = 10_000;
+/// `work.schedules`' `if_open`: what a slot does while the schedule's last task is still
+/// open.
+pub const SCHEDULE_IF_OPEN: &[&str] = &["skip", "stack"];
 /// The label keys `delivery.pr_labels` may rename: the labels Axle sets, each named as its
 /// key by default (`src/delivery/engine/labels.rs`); `agent` renames the prefix of
 /// `agent:<harness>`.
@@ -302,7 +314,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 66] = [
+pub static KEYS: [KeySpec; 67] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -727,6 +739,24 @@ pub static KEYS: [KeySpec; 66] = [
         per_project: true,
         enforced: true,
         default: || json!({"ranges": [], "human_mail_only": false}),
+    },
+    KeySpec {
+        key: "work.schedules",
+        label: "Recurring tasks",
+        help: "Tasks this project creates on a schedule, in the server's local time. The \
+               value is {\"name\": {\"title\", \"body\", \"when\", \"if_open\", \
+               \"start_now\", \"priority\"}}, at most 50; a name is lowercase letters, digits, \
+               - and _. when is a preset (daily 09:00, weekly mon 09:00, monthly 1 09:00, days \
+               1 to 28) or a cron expression of 5 fields (minute hour day-of-month month \
+               day-of-week, with *, lists, ranges a-b and steps /n). if_open: skip (the \
+               default) creates nothing while the last one is still open, stack creates \
+               another. start_now routes the task at once; priority is low, normal (the \
+               default), high or urgent. Slots missed while the server was down make one \
+               task, not one each. Across a daylight-saving change a run can be an hour off.",
+        kind: Kind::Schedules,
+        per_project: true,
+        enforced: false,
+        default: || json!({}),
     },
     KeySpec {
         key: "work.require_plan_default",
@@ -1398,6 +1428,92 @@ fn risk_presets(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// `work.schedules`: each schedule's `title` and `when` are required; `body`, `if_open`,
+/// `start_now` and `priority` take their defaults.
+fn schedules(v: &Value) -> Result<Value, String> {
+    const FIELDS: &[&str] = &["title", "body", "when", "if_open", "start_now", "priority"];
+    let o = v
+        .as_object()
+        .ok_or_else(|| "must be an object of schedule names to schedules".to_string())?;
+    if o.len() > MAX_SCHEDULES {
+        return Err(format!("may hold at most {MAX_SCHEDULES} schedules"));
+    }
+    let mut out = Map::new();
+    for (name, s) in o {
+        if !preset_name_ok(name) {
+            return Err(format!(
+                "has {name:?}, which is not a schedule name (lowercase letters, digits, - and _)"
+            ));
+        }
+        let f = s.as_object().ok_or_else(|| {
+            format!(
+                "schedule {name} must be an object with {}",
+                FIELDS.join(", ")
+            )
+        })?;
+        if let Some(extra) = f.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+            return Err(format!("schedule {name} has an unknown field {extra:?}"));
+        }
+        let title = f
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty()
+                    && t.chars().count() <= MAX_SCHEDULE_TITLE
+                    && !t.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "schedule {name} title must be one line of 1 to {MAX_SCHEDULE_TITLE} \
+                     characters"
+                )
+            })?;
+        let body = match f.get("body") {
+            None => json!(""),
+            Some(b) if b.as_str().is_some_and(|b| b.trim().is_empty()) => json!(""),
+            Some(b) => {
+                text(b, MAX_SCHEDULE_BODY).map_err(|why| format!("schedule {name} body {why}"))?
+            }
+        };
+        let when = f
+            .get("when")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("schedule {name} when must be a preset or a cron expression"))?;
+        crate::schedule::When::parse(when).map_err(|why| format!("schedule {name} when: {why}"))?;
+        let if_open = match f.get("if_open") {
+            None => json!("skip"),
+            Some(_) => field(f, "if_open", SCHEDULE_IF_OPEN)
+                .map_err(|why| format!("schedule {name} {why}"))?,
+        };
+        let start_now = match f.get("start_now") {
+            None => false,
+            Some(b) => b
+                .as_bool()
+                .ok_or_else(|| format!("schedule {name} start_now must be true or false"))?,
+        };
+        let priority = match f.get("priority") {
+            None => json!("normal"),
+            Some(_) => {
+                let all = crate::domain::Priority::ALL.map(|p| p.as_str());
+                field(f, "priority", &all).map_err(|why| format!("schedule {name} {why}"))?
+            }
+        };
+        out.insert(
+            name.clone(),
+            json!({
+                "title": title,
+                "body": body,
+                "when": when.split_whitespace().collect::<Vec<_>>().join(" "),
+                "if_open": if_open,
+                "start_now": start_now,
+                "priority": priority,
+            }),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
 /// A label mode and optional names keyed by the built-in label id.
 fn label_policy(v: &Value) -> Result<Value, String> {
     let o = object(v, &["mode", "names"])?;
@@ -1981,6 +2097,28 @@ impl Effective {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }
+    }
+
+    /// `work.schedules`, by name. A stored schedule that no longer parses is left out.
+    pub fn schedules(&self) -> Vec<crate::schedule::Schedule> {
+        let v = self.value("work.schedules");
+        let Some(o) = v.as_object() else {
+            return vec![];
+        };
+        o.iter()
+            .filter_map(|(name, s)| {
+                let str_at = |f: &str| s.get(f).and_then(Value::as_str).unwrap_or_default();
+                Some(crate::schedule::Schedule {
+                    name: name.clone(),
+                    title: str_at("title").to_string(),
+                    body: str_at("body").to_string(),
+                    when: crate::schedule::When::parse(str_at("when")).ok()?,
+                    stack: str_at("if_open") == "stack",
+                    start_now: s.get("start_now").and_then(Value::as_bool).unwrap_or(false),
+                    priority: str_at("priority").parse().unwrap_or_default(),
+                })
+            })
+            .collect()
     }
 
     /// `done.auto_ack_days`: `None` when it is 0 (never auto-ack).
@@ -2869,6 +3007,83 @@ mod tests {
         ] {
             assert!(check(SettingScope::User, key, &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn schedules_setting_fills_defaults_and_refuses_bad_schedules() {
+        let key = "work.schedules";
+        assert_eq!(spec(key).unwrap().default_value(), json!({}));
+        let project = SettingScope::Project(ProjectId::new());
+        let (_, v) = check(
+            project,
+            key,
+            &json!({"triage": {"title": " Triage issues ", "when": " daily  09:00 "},
+                    "bump": {"title": "Bump deps", "body": "Run cargo update", "when":
+                             "0 6 * * MON", "if_open": "stack", "start_now": true,
+                             "priority": "high"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"triage": {"title": "Triage issues", "body": "", "when": "daily 09:00",
+                              "if_open": "skip", "start_now": false, "priority": "normal"},
+                   "bump": {"title": "Bump deps", "body": "Run cargo update",
+                            "when": "0 6 * * MON", "if_open": "stack", "start_now": true,
+                            "priority": "high"}})
+        );
+        for (bad, why) in [
+            (json!([]), "must be an object"),
+            (
+                json!({"Triage": {"title": "t", "when": "daily 09:00"}}),
+                "not a schedule name",
+            ),
+            (
+                json!({"t": {"when": "daily 09:00"}}),
+                "title must be one line",
+            ),
+            (json!({"t": {"title": "t"}}), "when must be a preset"),
+            (
+                json!({"t": {"title": "t", "when": "61 * * * *"}}),
+                "minute field",
+            ),
+            (
+                json!({"t": {"title": "t", "when": "daily 09:00", "if_open": "queue"}}),
+                "if_open",
+            ),
+            (
+                json!({"t": {"title": "t", "when": "daily 09:00", "start_now": "yes"}}),
+                "start_now",
+            ),
+            (
+                json!({"t": {"title": "t", "when": "daily 09:00", "priority": "p1"}}),
+                "priority",
+            ),
+            (
+                json!({"t": {"title": "t", "when": "daily 09:00", "at": "x"}}),
+                "unknown field",
+            ),
+        ] {
+            let err = check(project, key, &bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let eff = Effective {
+            entries: vec![EffectiveSetting {
+                spec: spec(key).unwrap(),
+                value: v,
+                source: Source::Project,
+                user: None,
+                project: None,
+            }],
+        };
+        let read = eff.schedules();
+        assert_eq!(read.len(), 2);
+        let bump = read.iter().find(|s| s.name == "bump").unwrap();
+        assert!(bump.stack && bump.start_now);
+        assert_eq!(bump.priority, crate::domain::Priority::High);
+        assert_eq!(
+            bump.when,
+            crate::schedule::When::parse("0 6 * * 1").unwrap()
+        );
     }
 
     #[test]
