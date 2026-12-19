@@ -1968,3 +1968,53 @@ async fn checks_panel_compares_the_last_check_with_the_pushed_head() {
     );
     assert_eq!(outcomes(&page), vec!["passed migrations", "skipped fmt"]);
 }
+
+#[tokio::test]
+async fn task_page_shows_latest_report_for_approved_specs() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = submitted_plan(&app, &a, "Spec report").await;
+    propose_with_specs(&app, &a, t.id).await;
+    let history = app.state.store.task_events(t.id).await.unwrap();
+    let submitted = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == axle::domain::TaskEventKind::PlanSubmitted)
+        .unwrap();
+    let plan: axle::domain::MessageId = submitted.payload.as_ref().unwrap()["plan"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.state.tasks.approve_plan(t.id, plan).await.unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#specs .spec-results [data-chip]"),
+        ["unreported", "unreported"]
+    );
+    assert_eq!(
+        select_texts(&page, "#specs .spec-report-meta"),
+        ["Not reported yet", "Not reported yet"]
+    );
+    let event = axle::domain::TaskEvent {
+        id: uuid::Uuid::new_v4(),
+        task_id: t.id,
+        at: app.state.clock.now(),
+        actor: Actor::Agent(a.agent.id, a.session.id),
+        kind: axle::domain::TaskEventKind::Checked,
+        note: None,
+        payload: Some(serde_json::json!({
+            "head": "0123456789abcdef", "dirty": false,
+            "specs": [{"name":"reads-bucket", "run":"cargo test bucket", "expect":"pass", "passed":true}],
+        })),
+    };
+    app.state.store.append_task_event(&event).await.unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#specs .spec-results [data-chip]")[0],
+        "pass"
+    );
+    assert!(page.body.contains("0123456789abcdef"));
+    assert!(page.body.contains("<summary>Given / When / Then</summary>"));
+}

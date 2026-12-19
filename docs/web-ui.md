@@ -1043,6 +1043,9 @@ conversation.
   path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
   and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
   with a required note. Earlier plans stay in the thread.
+- **Specs** (after a plan with specs is approved): each approved spec's latest status, the
+  reported head and time, and a disclosure for its Given/When/Then description. Before the
+  first clean check, the panel says **Not reported yet** and each spec is **unreported**.
 - **Lease** (in the heading): who holds it and for how long, or why it does not expire.
 - **Context** (in the right rail): why a waiting task was not routed, once known (no live
   session in the project, sessions on the same host registered under a `local/…` project,
