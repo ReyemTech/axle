@@ -157,16 +157,7 @@ pub async fn panel(
             number: p.number.unwrap_or_default(),
         })
         .collect();
-    let mut marks = state
-        .store
-        .engine_marks_of_rule(PAUSE_MARK_RULE, &keys)
-        .await?;
-    marks.extend(
-        state
-            .store
-            .engine_marks_of_rule(crate::delivery::engine::approval::APPROVAL_MARK_RULE, &keys)
-            .await?,
-    );
+    let marks = state.store.engine_marks_of(&keys).await?;
     let mut rows: Vec<AutoMergeRow> = prs
         .iter()
         .zip(&keys)

@@ -1329,7 +1329,7 @@ mod shipping {
         let tip = page.tips(&format!("{SHIPPING} [data-chip=ship-ready]"));
         assert_eq!(tip.len(), 1);
         assert!(
-            tip[0].contains("High risk: auto-merge leaves this merge to you"),
+            tip[0].contains("High risk; the owner needs to approve the current changes"),
             "{tip:?}"
         );
 
