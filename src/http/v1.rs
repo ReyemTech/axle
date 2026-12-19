@@ -985,7 +985,10 @@ async fn usage_warnings(
     Extension(AuthToken(token)): Extension<AuthToken>,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Option<crate::service::autonomy::limits::UsageWarningSnapshot>>, ApiError> {
-    let caller = session_for(&state, token, q.session).await?;
+    let session = q
+        .session
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "session is required"))?;
+    let caller = session_for(&state, token, session).await?;
     let rows = state
         .store
         .account_limits(Some(&caller.agent.host))

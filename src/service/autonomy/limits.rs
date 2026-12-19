@@ -163,7 +163,10 @@ fn crossing_id(
         None => hash.update([0]),
     }
     hash.update(threshold.to_be_bytes());
-    format!("{:x}", hash.finalize())
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Whether an autonomous turn may start on the account.
@@ -413,7 +416,7 @@ mod tests {
     }
 
     fn gate(rows: &[AccountLimit]) -> GateVerdict {
-        subscription_gate(rows, 80, NOW, |_| UtcOffset::UTC)
+        subscription_gate(rows, 80, NOW, UtcOffset::UTC)
     }
 
     #[test]
@@ -520,12 +523,9 @@ mod tests {
         let mut other = row(10080, 90.0, 1, Some(12));
         other.key.account_ref = "other".into();
         assert!(
-            usage_warning_snapshot(
-                &[row(300, 90.0, 1, Some(2)), other],
-                80,
-                NOW,
+            usage_warning_snapshot(&[row(300, 90.0, 1, Some(2)), other], 80, NOW, |_| {
                 UtcOffset::UTC
-            )
+            })
             .is_none()
         );
     }
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(line, "Claude (mbp) 5h: 80% (resets Tue 14:00) — holding");
         // The limit is per project: at 90% the same account runs.
         assert_eq!(
-            subscription_gate(&[row(300, 80.0, 1, Some(2))], 90, NOW, |_| UtcOffset::UTC),
+            subscription_gate(&[row(300, 80.0, 1, Some(2))], 90, NOW, UtcOffset::UTC),
             GateVerdict::Ok
         );
     }

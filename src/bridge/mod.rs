@@ -1700,7 +1700,7 @@ impl Bridge {
     async fn with_usage_warning(
         &self,
         session: SessionId,
-        mut result: CallToolResult,
+        result: CallToolResult,
     ) -> CallToolResult {
         let (Some(home), Ok(token)) =
             (self.inner.config.home.as_deref(), self.inner.config.token())

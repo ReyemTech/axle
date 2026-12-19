@@ -940,7 +940,7 @@ pub async fn run(
     if usage_warning_event(harness, event)
         && !(event == Event::SessionStart && binding == CodexBinding::Ambiguous)
         && let Some(home) = home
-        && let Some((pid, info)) = find_session(home, harness)
+        && let Some((_pid, info)) = find_session(home, harness)
         && let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info))
     {
         out.stdout =
