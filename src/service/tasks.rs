@@ -3733,8 +3733,8 @@ impl TaskService {
     /// written with a `stall_escalated` event by a transition that changes nothing, under the
     /// stale release's guard (owner, version, waits, no tool call after `quiet_since`), so of
     /// two workers only one writes and a holder back at work is not reported. Once until
-    /// something else happens on the task: `None` when its newest event is already an
-    /// escalation, or the guard missed.
+    /// something else happens on the task: `None` when its newest event (bookkeeping aside)
+    /// is already an escalation, or the guard missed.
     pub async fn escalate_stale_holder(
         &self,
         task: &Task,
@@ -3742,11 +3742,23 @@ impl TaskService {
     ) -> Result<Option<Task>, TaskError> {
         // Not `at >= quiet_since`: without a tool call the quiet time falls back to the
         // task's update time, which this escalation's own write moves.
+        // Bookkeeping (a Needs you card hidden, Axle's wake notes) is not a change: hiding
+        // the card must not bring the note back.
         let events = self.store.task_events(task.id).await?;
-        if events
-            .last()
-            .is_some_and(|e| e.kind == TaskEventKind::StallEscalated)
-        {
+        let newest = events.iter().rev().find(|e| {
+            !e.kind.is_needs_you()
+                && !matches!(
+                    e.kind,
+                    TaskEventKind::Queued
+                        | TaskEventKind::NotRouted
+                        | TaskEventKind::Routed
+                        | TaskEventKind::WakeSent
+                        | TaskEventKind::WakeFailed
+                        | TaskEventKind::WakeDeferred
+                        | TaskEventKind::AutonomyNudged
+                )
+        });
+        if newest.is_some_and(|e| e.kind == TaskEventKind::StallEscalated) {
             return Ok(None);
         }
         let now = self.clock.now();

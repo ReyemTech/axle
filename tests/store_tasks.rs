@@ -4546,6 +4546,26 @@ store_matrix!(
                 .is_none(),
             "told once"
         );
+        // Hiding the Needs you card is not a change: still told once.
+        env.store
+            .append_task_event(&TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: d.id,
+                at: env.clock.now(),
+                actor: Actor::Human,
+                kind: TaskEventKind::NeedsYouHidden,
+                note: None,
+                payload: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            env.svc
+                .escalate_stale_holder(&escalated, quiet)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let to_human: Vec<_> = env
             .store
             .task_thread(d.id)
