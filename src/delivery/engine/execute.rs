@@ -752,6 +752,12 @@ fn recent_identical_skip<'a>(
     .then_some(latest)
 }
 
+/// `t` in RFC 3339.
+fn stamp(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| t.to_string())
+}
+
 #[cfg(test)]
 mod queue_pending_tests {
     use super::*;
@@ -769,10 +775,4 @@ mod queue_pending_tests {
         assert_eq!(human_send_reason(&unrelated), "PR is not ready");
         assert_eq!(queue_pending_count("ordinary reason"), 0);
     }
-}
-
-/// `t` in RFC 3339.
-fn stamp(t: OffsetDateTime) -> String {
-    t.format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| t.to_string())
 }
