@@ -1795,18 +1795,8 @@ pub async fn autonomy_notice(
             p.display_name
         ),
         None => {
-            // Only the unscoped view reads every project's overrides.
-            let on = state
-                .store
-                .all_settings()
-                .await?
-                .into_iter()
-                .filter(|(scope, row)| {
-                    matches!(scope, SettingScope::Project(_))
-                        && row.key == "work.autonomy"
-                        && row.value != json!("off")
-                })
-                .count();
+            // The board chip's source, so both count the same live projects.
+            let on = state.autonomy.current_snapshot().await?.projects.len();
             let mut text = format!("Autonomy is off in your defaults: {MEANS}");
             match on {
                 0 => {}

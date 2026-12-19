@@ -1248,6 +1248,7 @@ async fn the_shell_shows_autonomy_off_with_one_click_enable() {
 
     let a = app.agent(WEB, "mbp", "claude-code").await;
     set_mode(&app, &a, "resume").await;
+    app.state.autonomy.publish().await.unwrap();
     let page = app.get("/ui/autonomy/notice", Some(&cookie)).await;
     assert!(
         words(&page).contains("On in 1 project by override."),
