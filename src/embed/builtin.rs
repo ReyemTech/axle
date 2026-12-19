@@ -26,8 +26,13 @@ pub(crate) const GITHUB_REPOSITORIES: &str = "github-repositories";
 /// Embeds findings notes when a provider is configured (`service::embeddings`).
 pub(crate) const FINDINGS_EMBEDDINGS: &str = "findings-embeddings";
 
+/// Releases stale holders (`work.stall_release_hours`, `service::stalls::release_pass`).
+pub(crate) const LIFECYCLE_STALLS: &str = "lifecycle-stalls";
+/// How often `LIFECYCLE_STALLS` runs.
+const STALLS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 8] = [
+pub(crate) const RESERVED: [&str; 9] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -36,6 +41,7 @@ pub(crate) const RESERVED: [&str; 8] = [
     METRICS,
     GITHUB_REPOSITORIES,
     FINDINGS_EMBEDDINGS,
+    LIFECYCLE_STALLS,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -118,6 +124,22 @@ impl Job for WebhookPrune {
     }
 }
 
+/// Every 10 minutes per scope, on workers; the writes are guarded, so workers that run it
+/// together change each task once.
+struct Stalls;
+
+#[async_trait::async_trait]
+impl Job for Stalls {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        crate::service::stalls::release_pass(&*s.store, &s.tasks, s.clock.now()).await?;
+        Ok(())
+    }
+}
+
 /// What the startup steps found: the built-in jobs to run and the one-off work to start.
 pub(crate) struct Startup {
     pub(crate) jobs: Vec<JobSpec>,
@@ -154,6 +176,11 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
         )
         .on_workers()
         .per_scope(),
+    );
+    jobs.push(
+        JobSpec::every(LIFECYCLE_STALLS, STALLS_EVERY, Arc::new(Stalls))
+            .on_workers()
+            .per_scope(),
     );
     Startup { jobs, repositories }
 }

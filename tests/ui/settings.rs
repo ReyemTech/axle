@@ -55,7 +55,7 @@ async fn every_key_sits_in_one_of_nine_sections() {
         titles,
         [
             "Interface 5",
-            "Work and wake-ups 10",
+            "Work and wake-ups 11",
             "Autonomy 6",
             "Review 11",
             "Delivery 18",

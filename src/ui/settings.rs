@@ -833,7 +833,13 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             }
             ("needs_you.escalate_after_hours", Some(0)) => "At once".into(),
             ("needs_you.conflict_after_hours", Some(0)) => "Off (never shown)".into(),
-            ("needs_you.conflict_after_hours" | "needs_you.escalate_after_hours", Some(n)) => {
+            ("work.stall_release_hours", Some(0)) => "Off (never release)".into(),
+            (
+                "needs_you.conflict_after_hours"
+                | "needs_you.escalate_after_hours"
+                | "work.stall_release_hours",
+                Some(n),
+            ) => {
                 format!("{n} hour{}", if n == 1 { "" } else { "s" })
             }
             ("review.local_rounds", Some(n)) => {

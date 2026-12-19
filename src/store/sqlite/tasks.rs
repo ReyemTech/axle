@@ -1500,7 +1500,7 @@ impl SqliteStore {
         let stale: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM tasks t
               WHERE t.scope_id = ?1 AND t.id = ?2 AND t.owner_session_id = ?3 AND t.version = ?4
-                AND t.status IN ('blocked', 'review')
+                AND t.status IN ('blocked', 'review', 'delivering')
                 AND (t.waiting_kind IS NULL OR t.waiting_kind = 'external')
                 AND NOT EXISTS (SELECT 1 FROM sessions s
                                  WHERE s.scope_id = ?1 AND s.agent_id = t.owner_agent_id

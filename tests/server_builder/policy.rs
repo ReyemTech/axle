@@ -12,7 +12,7 @@ use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskError};
 use time::macros::datetime;
 
-const T0: time::OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
+pub(super) const T0: time::OffsetDateTime = datetime!(2026-12-01 9:00 UTC);
 
 /// A policy with a fixed lease, a forced plan gate and no releases by owners.
 struct Strict {
@@ -33,13 +33,13 @@ impl LifecyclePolicy for Strict {
     }
 }
 
-struct Env {
-    scope: ScopeContext,
-    clock: Arc<TestClock>,
+pub(super) struct Env {
+    pub(super) scope: ScopeContext,
+    pub(super) clock: Arc<TestClock>,
 }
 
 impl Env {
-    async fn new(policy: Option<Arc<dyn LifecyclePolicy>>) -> Self {
+    pub(super) async fn new(policy: Option<Arc<dyn LifecyclePolicy>>) -> Self {
         let clock = Arc::new(TestClock::new(T0));
         let mut b = builder().await.with_clock(clock.clone());
         if let Some(p) = policy {
@@ -50,11 +50,11 @@ impl Env {
         Self { scope, clock }
     }
 
-    async fn agent(&self) -> Resolved {
+    pub(super) async fn agent(&self) -> Resolved {
         self.agent_on("mbp").await
     }
 
-    async fn agent_on(&self, host: &str) -> Resolved {
+    pub(super) async fn agent_on(&self, host: &str) -> Resolved {
         let store = self.scope.store();
         let token = axle::domain::TokenId::new();
         store
@@ -93,7 +93,7 @@ impl Env {
             .unwrap()
     }
 
-    async fn claimed(&self, a: &Resolved) -> Task {
+    pub(super) async fn claimed(&self, a: &Resolved) -> Task {
         let task = self.create(a, Some(false)).await;
         match self.scope.tasks().claim(a, task.id).await.unwrap() {
             ClaimOutcome::Claimed(t) => t,

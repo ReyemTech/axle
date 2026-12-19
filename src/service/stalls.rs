@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Address, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskPr, TaskStatus,
-    WaitingOn,
+    Actor, Address, CiState, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskPr,
+    TaskStatus, WaitingOn,
 };
 use crate::service::lifecycle::{StallDecision, StallInput};
 use crate::service::messages::{MessageError, MessageService, NewMessage};
@@ -175,7 +175,7 @@ fn task_activity(t: &Task, read: Option<&TaskActivity>) -> OffsetDateTime {
         .fold(t.updated_at, OffsetDateTime::max)
 }
 
-/// A held `blocked` or `review` task, with what the stall policy decides on
+/// A held `blocked`, `review` or `delivering` task, with what the stall policy decides on
 /// (`LifecyclePolicy::stall`). A task blocked on the human or on another task is never one.
 #[derive(Debug, Clone)]
 pub struct StaleHolder {
@@ -199,14 +199,29 @@ impl StaleHolder {
             release_hours,
             self.unpushed,
         )
+        .with_pr_needs_work(self.pr_needs_work())
+    }
+
+    /// The current PR is open and conflicts with its base or fails CI.
+    pub fn pr_needs_work(&self) -> bool {
+        self.pr.as_ref().is_some_and(|p| {
+            p.state == PrState::Open
+                && (p.ci_state == CiState::Failing
+                    || crate::service::delivery::conflict::conflict_word(p.mergeable.as_deref())
+                        == Some(true))
+        })
     }
 }
 
-/// Every held `blocked` and `review` task that waits on nobody in Axle, the longest-quiet
+/// Every held `blocked`, `review` and `delivering` task that waits on nobody in Axle, the longest-quiet
 /// first. Quiet time is per agent, as `Store::release_stale_holder` guards it.
 pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
     let mut held = Vec::new();
-    for status in [TaskStatus::Blocked, TaskStatus::Review] {
+    for status in [
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+        TaskStatus::Delivering,
+    ] {
         held.extend(
             store
                 .list_tasks(&TaskFilter {
@@ -270,8 +285,40 @@ pub async fn apply(
                 .release_stale_holder(&holder.task, holder.quiet_since)
                 .await
         }
+        StallDecision::Escalate => {
+            tasks
+                .escalate_stale_holder(&holder.task, holder.quiet_since)
+                .await
+        }
         StallDecision::Nothing => Ok(None),
     }
+}
+
+/// One run of the `lifecycle-stalls` job: every stale holder, the policy's decision under its
+/// project's `work.stall_release_hours`, carried out by `apply` (whose writes are guarded,
+/// so workers running it together do each change once). A task that fails is logged and
+/// skipped. Returns how many tasks changed.
+pub async fn release_pass(
+    store: &dyn Store,
+    tasks: &TaskService,
+    now: OffsetDateTime,
+) -> Result<usize, TaskError> {
+    let holders = stale_holders(store).await?;
+    if holders.is_empty() {
+        return Ok(0);
+    }
+    let all = crate::service::settings::all_effective(store).await?;
+    let mut changed = 0;
+    for h in holders {
+        let hours = all.get(Some(h.task.project_id)).stall_release_hours();
+        let decision = tasks.stall_decision(h.task.project_id, &h.input(now, hours));
+        match apply(tasks, &h, decision).await {
+            Ok(Some(_)) => changed += 1,
+            Ok(None) => {}
+            Err(e) => eprintln!("axl: stale holder {}: {e}", h.task.id),
+        }
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -1102,6 +1102,8 @@ seconds, this call first recovers it through the normal guarded claim path, then
 This applies to `planning`, `claimed`, `blocked` and `review` tasks. A live sibling session
 or another agent cannot take over this way.
 
+Axle may also release a quiet holder's task for you, as a `force_released` event with payload `{"by": "stall"}` and a note in the thread (see [`work.stall_release_hours`](configuration.md#stale-holders)).
+
 | Parameter | Type | Notes |
 |---|---|---|
 | `id` | string, required | Task id. |
