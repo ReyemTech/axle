@@ -624,6 +624,10 @@ expect "$(echo "$d" | yq "$c.startupProbe.failureThreshold")" 60 "TEI startup fa
 expect "$(echo "$d" | yq "$c.securityContext.readOnlyRootFilesystem")" true "TEI readOnlyRootFilesystem"
 expect "$(echo "$d" | yq '.spec.template.spec.securityContext.runAsNonRoot')" true "TEI runAsNonRoot"
 expect "$(echo "$d" | yq "$c.resources.requests.memory")" 512Mi "TEI resources"
+expect "$(echo "$d" | yq '.spec.template.spec.nodeSelector | to_json(0)')" '{"kubernetes.io/arch":"amd64"}' \
+  "TEI runs on amd64 nodes, not Axle's nodeSelector"
+expect "$(tei Deployment --set nodeSelector.pool=arm | yq '.spec.template.spec.nodeSelector.pool')" null \
+  "Axle's nodeSelector does not apply to TEI"
 expect "$(echo "$d" | yq '.spec.template.spec.volumes[] | select(.name == "cache") | has("emptyDir")')" true "TEI cache is an emptyDir by default"
 expect "$(echo "$d" | yq '.spec.strategy')" null "TEI rolls without persistence"
 expect "$(tei Service | yq '.spec.ports[0].port')" 8080 "TEI Service port"

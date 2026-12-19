@@ -459,6 +459,9 @@
         "resources": {
           "type": "object"
         },
+        "nodeSelector": {
+          "type": "object"
+        },
         "persistence": {
           "type": "object",
           "additionalProperties": false,

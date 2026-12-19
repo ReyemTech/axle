@@ -151,13 +151,17 @@ embeddings:
   externalEndpoint: ""
   # The model TEI serves and Axle asks for. bge-small-en-v1.5: 33M parameters, 384-dim
   # vectors, about 130 MB, fast on CPU and strong for its size on English retrieval.
-  # Changing it re-downloads the model and re-embeds every note.
+  # Change it together with the findings.embeddings_model setting: that setting is what
+  # re-embeds every note; changing only this value mixes vectors from two models.
   model: BAAI/bge-small-en-v1.5
   image:
     repository: ghcr.io/huggingface/text-embeddings-inference
     # The CPU build (amd64 only).
     tag: cpu-1.10.1
     pullPolicy: IfNotPresent
+  # TEI's own node selector (not Axle's `nodeSelector`): the CPU image has no arm64 build.
+  nodeSelector:
+    kubernetes.io/arch: amd64
   resources:
     requests:
       cpu: 250m

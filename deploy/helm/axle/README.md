@@ -68,8 +68,9 @@ chart's non-root user with a read-only root filesystem, and its probes are `GET 
 |---|---|---|
 | `embeddings.enabled` | `true` | Off: no TEI objects, and findings search stays keyword only. |
 | `embeddings.externalEndpoint` | `""` | An OpenAI-compatible endpoint you run elsewhere. Set: no TEI is deployed; the install notes point at it. |
-| `embeddings.model` | `BAAI/bge-small-en-v1.5` | The model TEI downloads from the Hugging Face Hub and Axle asks for: 33M parameters, 384-dim vectors, about 130 MB, fast on CPU. |
+| `embeddings.model` | `BAAI/bge-small-en-v1.5` | The model TEI downloads from the Hugging Face Hub: 33M parameters, 384-dim vectors, about 130 MB, fast on CPU. Change it together with the `findings.embeddings_model` setting, which is what re-embeds the notes; changing only this value mixes vectors from two models. |
 | `embeddings.image.repository` / `.tag` | `ghcr.io/huggingface/text-embeddings-inference` / `cpu-1.10.1` | The TEI image. |
+| `embeddings.nodeSelector` | `kubernetes.io/arch: amd64` | TEI's own node selector (Axle's `nodeSelector` does not apply): the CPU image has no arm64 build. |
 | `embeddings.resources` | requests `250m` / `512Mi`, limit `2Gi` | TEI's container resources. |
 | `embeddings.persistence.enabled` / `.size` / `.storageClass` | `false` / `2Gi` / `""` | The model cache at `/data`. Off: an `emptyDir` (each new pod downloads the model again). On: a PVC `<fullname>-embeddings-cache` and the `Recreate` strategy. |
 | `embeddings.probes.{startup,liveness,readiness}` | `10`×`60`, `10`×`3`, `5`×`3` | `periodSeconds` × `failureThreshold`; the startup probe allows 10 min for the first download. |
