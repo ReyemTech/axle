@@ -262,6 +262,18 @@ pub struct PlanView {
     pub specs: Vec<crate::service::specs::Spec>,
 }
 
+/// Approved acceptance specs with their latest check report, when one exists.
+pub struct SpecsView {
+    pub rows: Vec<SpecResultView>,
+}
+
+pub struct SpecResultView {
+    pub spec: crate::service::specs::Spec,
+    pub status: &'static str,
+    pub head: Option<String>,
+    pub at: Option<Stamp>,
+}
+
 impl PlanView {
     /// The plan as safe HTML from its markdown (see [`super::markdown`]).
     pub fn body_html(&self) -> String {
@@ -772,6 +784,7 @@ struct TaskPage {
     findings: Vec<super::findings::TaskFindingRow>,
     evidence: Option<Evidence>,
     plan: Option<PlanView>,
+    specs: Option<SpecsView>,
     /// A decision was refused because the plan changed.
     plan_changed: bool,
     blocked: Option<BlockedView>,
@@ -1568,6 +1581,56 @@ pub(super) async fn render_task_page_with(
         }
         None => None,
     };
+    let specs = {
+        let history = store.task_events(id).await?;
+        let approved = crate::service::specs::approved(&history)
+            .map(crate::service::specs::of)
+            .unwrap_or_default();
+        let check = history.iter().rev().find(|e| {
+            e.kind == TaskEventKind::Checked
+                && e.payload.as_ref().is_some_and(|p| {
+                    p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true)
+                })
+        });
+        if approved.is_empty() {
+            None
+        } else {
+            let statuses = check
+                .map(|event| crate::service::specs::outcomes(&approved, &short_id(id), Some(event)))
+                .unwrap_or_default();
+            let head = check.and_then(|event| {
+                event
+                    .payload
+                    .as_ref()?
+                    .get("head")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            let at = check.map(|event| Stamp::new(now, event.at));
+            Some(SpecsView {
+                rows: approved
+                    .into_iter()
+                    .map(|spec| {
+                        let status = statuses
+                            .iter()
+                            .find(|(name, _)| name == &spec.name)
+                            .map(|(_, s)| s.as_str())
+                            .unwrap_or("unreported");
+                        SpecResultView {
+                            spec,
+                            status,
+                            head: head.clone(),
+                            at: at.as_ref().map(|stamp| Stamp {
+                                text: stamp.text.clone(),
+                                iso: stamp.iso.clone(),
+                                ago: stamp.ago.clone(),
+                            }),
+                        }
+                    })
+                    .collect(),
+            })
+        }
+    };
     let mut addable = project_options(&labels, None);
     addable.retain(|p| {
         p.id != task.project_id.to_string() && !extra.iter().any(|e| e.to_string() == p.id)
@@ -1689,6 +1752,7 @@ pub(super) async fn render_task_page_with(
         parent_targets,
         task_src: super::options::task_src(id),
         plan,
+        specs,
         plan_changed: q.plan_changed.is_some(),
         blocked,
         addable,
