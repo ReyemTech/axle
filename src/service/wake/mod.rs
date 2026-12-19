@@ -1229,8 +1229,13 @@ impl WakeService {
     /// is locked: sessions of different projects a task spans then decide its stagger
     /// ([`Self::staggered`]) one at a time, so only one sends the first wake.
     pub async fn fire_pending(&self, session: SessionId) -> StoreResult<Option<SessionId>> {
+        let rows = self.store.pending_wakes(Some(session)).await?;
+        if rows.is_empty() {
+            // Nothing to send (most turn ends and heartbeats): no lock, no second read.
+            return Ok(None);
+        }
         let mut projects = vec![self.project_for_session(session).await?];
-        for row in self.store.pending_wakes(Some(session)).await? {
+        for row in rows {
             if row.trigger == WakeTrigger::NewTask
                 && let Some(id) = row.task
                 && let Some(task) = self.store.get_task(id).await?
