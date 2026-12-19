@@ -1230,7 +1230,7 @@ pub(super) async fn wait_allowed(
     .await?)
 }
 
-/// `done` just became done or reached a stage (see `reached`): applies `rule` to every
+/// `done` just became done or cancelled, or reached a stage (see `reached`): applies `rule` to every
 /// blocked task waiting on it whose `waiting_until` it now satisfies (`link_satisfied!`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn unblock_waiting(
@@ -1251,7 +1251,7 @@ pub(super) async fn unblock_waiting(
          WHERE scope_id = ?1 AND status = 'blocked' AND waiting_kind = 'task'
            AND waiting_task_id = ?2
            AND EXISTS (SELECT 1 FROM tasks bt
-                        WHERE bt.scope_id = ?1 AND bt.id = ?2 AND bt.status <> 'cancelled'
+                        WHERE bt.scope_id = ?1 AND bt.id = ?2
                           AND ",
         link_satisfied!("tasks.waiting_until"),
         ")
@@ -1509,7 +1509,7 @@ async fn release_dependents(
 
 /// For each task in `tasks` (the tasks one write finished, cancelled or moved to a stage)
 /// that is now done, cancelled or at `merged` or later (`Reached::of`): applies `rule` (when
-/// given, and it is not cancelled) to the tasks waiting on it whose `until` it now meets, and
+/// given) to the tasks waiting on it whose `until` it now meets, and
 /// releases the open tasks it was the last unsatisfied blocker of (`release_dependents`).
 /// Each dependent's `until` is checked in SQL, so a stage move past `merged` frees exactly
 /// the dependencies waiting for that stage. Others are skipped.
@@ -1534,9 +1534,7 @@ pub(super) async fn unblock_done(
             continue;
         };
         let detail = reached_detail(&mut *conn, in_scope, t, own).await?;
-        if let Some(rule) = rule
-            && reached != Reached::Cancelled
-        {
+        if let Some(rule) = rule {
             out.extend(
                 unblock_waiting(
                     &mut *conn, in_scope, t, reached, &detail, now, actor, token, rule,

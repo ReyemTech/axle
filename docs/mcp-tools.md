@@ -854,8 +854,9 @@ done), every blocked task waiting on it for that stage leaves
 `blocked` with a system note in its thread (`unblocked: "<title>" (<id>) is done`, or `… is
 released as `v1.2.0` (`<url>`)`) and an `unblocked` event (payload `waiting_task_id`,
 `reached`, `reopened`, `until`, `stage`, `version`, `url`): back to `claimed` with a fresh lease when its owner's session is live,
-else back to `open` with no owner, as if released. A cancelled task unblocks nothing; its
-waiters stay blocked until their owner re-points or releases them.
+else back to `open` with no owner, as if released. A cancelled task (for example one marked a
+duplicate) frees its waiters the same way, whatever their `until`, with the note
+`unblocked: "<title>" (<id>) was cancelled`.
 
 ```json
 { "id": "01a21e49-5c1d-7a40-9f3e-2b8f0d6c1a77", "related": [ { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "kind": "follow-up" } ] }
