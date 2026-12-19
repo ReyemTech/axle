@@ -54,7 +54,7 @@ pub struct PurgeProgress {
     pub done: bool,
 }
 
-/// The order a purge empties the 80 scoped tables in: every table comes before the tables
+/// The order a purge empties the 81 scoped tables in: every table comes before the tables
 /// it references (read from the foreign-key graph; `tests/pg_rls.rs` pins it), so no
 /// delete waits on a child row or fires an `ON DELETE` action.
 pub const PURGE_ORDER: [&str; 81] = [
