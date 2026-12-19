@@ -63,6 +63,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::ParentChanged
         | TaskError::ReleaseRefused
         | TaskError::Unchecked(_)
+        | TaskError::PushChanged
         | TaskError::TaskChanged) => UiError::Conflict(capitalise(&e.to_string())),
         e @ (TaskError::SelfLink
         | TaskError::BlockCycle(_)

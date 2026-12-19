@@ -149,6 +149,7 @@ impl Fx {
                 sanctioned: None,
             },
             link: None,
+            push_head: None,
         }
     }
 

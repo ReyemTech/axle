@@ -1127,3 +1127,81 @@ store_matrix!(
         ));
     }
 );
+
+store_matrix!(
+    a_push_recorded_while_completing_under_block_refuses_the_completion,
+    |store: Arc<dyn Store>| async move {
+        use axle::check::Status;
+        let paused = common::pausing_store::PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let a = env.session("mac").await;
+        let t = env.claimed(&a, false).await;
+        env.svc
+            .capture_workspace(&a, &ws("/w/g", Some("feat/g")))
+            .await
+            .unwrap();
+        let (h1, h2) = ("a".repeat(40), "c".repeat(40));
+        let push = |head: String| {
+            let (svc, a) = (env.svc.clone(), a.clone());
+            async move {
+                svc.record_push(&a, "/w/g", "feat/g", &head, false, false, None, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let check = |head: String| {
+            let (svc, a) = (env.svc.clone(), a.clone());
+            async move {
+                svc.record_check(
+                    &a,
+                    "feat/g",
+                    &check_report(&head, Status::Pass, None),
+                    false,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(push(h1.clone()).await, vec![t.id]);
+        check(h1.clone()).await;
+        axle::service::settings::set(
+            &*env.store,
+            env.clock.now(),
+            axle::settings::SettingScope::Project(project_of(&a)),
+            "guardrails.enforce",
+            &json!("block"),
+        )
+        .await
+        .unwrap();
+        let complete = || {
+            let (svc, a, id) = (env.svc.clone(), a.clone(), t.id);
+            async move {
+                svc.complete(
+                    &a,
+                    id,
+                    Completion {
+                        summary: "done".into(),
+                        ..Completion::default()
+                    },
+                )
+                .await
+            }
+        };
+
+        // The gate approved h1; h2 is pushed before the completion's write: refused.
+        let mut hold = paused.pause_at("complete_task");
+        let racing = tokio::spawn(complete());
+        hold.reached().await;
+        env.clock.advance(Duration::seconds(1));
+        assert_eq!(push(h2.clone()).await, vec![t.id]);
+        hold.resume();
+        assert!(matches!(racing.await.unwrap(), Err(TaskError::PushChanged)));
+        let still = env.store.get_task(t.id).await.unwrap().unwrap();
+        assert_eq!(still.status, TaskStatus::Claimed);
+
+        // Once h2 is checked, it completes.
+        check(h2).await;
+        let done = complete().await.unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+    }
+);

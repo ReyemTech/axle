@@ -643,6 +643,13 @@ pub enum TaskError {
         crate::service::guardrails::short(.0)
     )]
     Unchecked(String),
+    /// `guardrails.enforce = block` and a push was recorded while the task was completed:
+    /// the approved head is no longer the pushed one.
+    #[error(
+        "the task's pushed head changed while it was completed: run `axl check` on the new \
+         head, then call task_complete again"
+    )]
+    PushChanged,
     #[error(transparent)]
     Guard(#[from] GuardError),
     /// The task body is over the message cap, or a promoted message does not exist.
@@ -2635,12 +2642,14 @@ impl TaskService {
         )
         .await?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let (enforce, unchecked) = self.unchecked_head(&task, caller).await?;
+        let (enforce, gated, unchecked) = self.unchecked_head(&task, caller).await?;
         if enforce == "block"
             && let Some(head) = unchecked
         {
             return Err(TaskError::Unchecked(head));
         }
+        // Under `block` the completion applies only while the push the gate approved stands.
+        let push_head = (enforce == "block").then_some(gated).flatten();
         let link = match self.store.get_project(task.project_id).await? {
             Some(project) => {
                 done.links
@@ -2694,6 +2703,7 @@ impl TaskService {
                     sanctioned: None,
                 },
                 link: link.clone(),
+                push_head: push_head.clone(),
             };
             if let Some(completed) = self.store.complete_task(&req).await? {
                 self.after_transition(
@@ -2708,35 +2718,45 @@ impl TaskService {
                 }
                 return Ok(completed.transitioned.task);
             }
+            if let Some(expected) = &push_head
+                && self.store.task_push(id).await?.map(|p| p.head) != *expected
+            {
+                return Err(TaskError::PushChanged);
+            }
             self.explain_miss(id, caller.session.id, &from, TaskStatus::Done, None)
                 .await?;
         }
         Err(TaskError::LeaseLost)
     }
 
-    /// `guardrails.enforce` for the task's project and, unless it is `off`, the head of the
-    /// task's recorded push when it has no passing or overridden `axl check` result. Only
-    /// the caller's own task is gated; any other completion fails on ownership anyway.
+    /// `guardrails.enforce` for the task's project; the push head it was read at
+    /// (`Some(None)`: no push), when the caller holds the task and it is not `off`; and,
+    /// then, that head when it has no passing or overridden `axl check` result. Only the
+    /// caller's own task is gated; any other completion fails on ownership anyway.
     async fn unchecked_head(
         &self,
         task: &Task,
         caller: &Resolved,
-    ) -> Result<(&'static str, Option<String>), TaskError> {
+    ) -> Result<(&'static str, Option<Option<String>>, Option<String>), TaskError> {
         let enforce = crate::service::settings::effective(&*self.store, Some(task.project_id))
             .await?
             .guardrails_enforce();
         if enforce == "off" || task.owner_session_id != Some(caller.session.id) {
-            return Ok((enforce, None));
+            return Ok((enforce, None, None));
         }
         let Some(push) = self.store.task_push(task.id).await? else {
-            return Ok((enforce, None));
+            return Ok((enforce, Some(None), None));
         };
         let passed = self
             .store
             .latest_check(task.id, &push.head)
             .await?
             .is_some_and(|e| crate::service::guardrails::event_passed(&e));
-        Ok((enforce, (!passed).then_some(push.head)))
+        Ok((
+            enforce,
+            Some(Some(push.head.clone())),
+            (!passed).then_some(push.head),
+        ))
     }
 
     /// `guardrails.enforce = warn`: the thread note that the task completed without a

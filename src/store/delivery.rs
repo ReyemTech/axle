@@ -90,6 +90,10 @@ pub struct CompleteRequest {
     pub transition: TransitionRequest,
     /// A PR from the completion's links, linked when the task has none.
     pub link: Option<NewTaskPr>,
+    /// The push the guardrail gate approved (`guardrails.enforce = block`): the completion
+    /// applies only while the task's recorded push head is still this (`Some(None)`: still
+    /// no push). Checked under the task's lock in the same transaction. `None`: no guard.
+    pub push_head: Option<Option<String>>,
 }
 
 /// A completion that applied, and where it sent the task.

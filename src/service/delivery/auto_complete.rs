@@ -385,6 +385,7 @@ impl DeliveryService {
                 sanctioned: None,
             },
             link: None,
+            push_head: None,
         };
         let Some(done) = self.store.complete_task(&req).await? else {
             return Ok(None);

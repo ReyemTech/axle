@@ -893,6 +893,18 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        if let Some(expected) = &req.push_head {
+            let head: Option<String> =
+                sqlx::query_scalar("SELECT pushed_head FROM tasks WHERE scope_id = ?1 AND id = ?2")
+                    .bind(in_scope)
+                    .bind(task.id.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if head != *expected {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
         let stages = project_stages(&mut tx, in_scope, task.project_id).await?;
         let mut has_pr = pr_of(&mut tx, in_scope, task.id).await?.is_some();
         let mut linked = None;

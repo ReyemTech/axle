@@ -955,6 +955,7 @@ impl Fx {
                 sanctioned: None,
             },
             link,
+            push_head: None,
         }
     }
 

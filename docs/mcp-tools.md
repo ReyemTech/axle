@@ -1142,7 +1142,9 @@ head counts: it passes when no rule blocks (an overridden rule does not block). 
 `block`, without one it refuses with `guardrails.enforce is block and the pushed head
 <sha> has no passing `axl check` result: …`; run `axl check` in the task's worktree (with
 `--reason <rule-id>="why"` for a rule you override) and call it again. Under `warn` it
-completes and adds a thread note saying so. Each recorded check is a `checked` event in
+completes and adds a thread note saying so. Under `block` the head is checked again inside the
+completion's write: a push recorded meanwhile refuses it with `the task's pushed head changed
+while it was completed: …`; check the new head and call it again. Each recorded check is a `checked` event in
 the task's history.
 
 ## Delegations
