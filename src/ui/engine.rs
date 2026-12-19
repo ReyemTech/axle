@@ -38,6 +38,7 @@ const NOTICES_MAX: u32 = 50;
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
     ("health", "Health", "/ui/engine"),
     ("activity", "Activity", "/ui/engine/activity"),
+    ("registry", "Registry", "/ui/engine/registry"),
 ];
 
 const OUTCOMES: [ActionOutcome; 4] = [
@@ -125,6 +126,15 @@ pub(super) struct OwnerOverride {
     rules: String,
 }
 
+pub(super) struct RegistryRow {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    settings: &'static [&'static str],
+    owner: &'static str,
+    owner_label: &'static str,
+}
+
 /// The listed projects whose stage rules cannot apply for the same reason: the stages
 /// missing (`Released, Deployed`) and why (`Stages end at Merged.`).
 pub(super) struct StageRuleGroup {
@@ -183,6 +193,7 @@ struct EnginePage {
     /// refresh URL.
     health: Option<(String, &'static str, String)>,
     owners: Vec<OwnerRow>,
+    registry_rules: Vec<RegistryRow>,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
     label_permission_notice: bool,
@@ -347,6 +358,24 @@ async fn page(
         activity,
         health,
         owners,
+        registry_rules: if tab == "registry" {
+            state
+                .engine_api()
+                .rule_views(&defaults)
+                .into_iter()
+                .filter(|r| r.builtin)
+                .map(|r| RegistryRow {
+                    id: r.id,
+                    label: r.label,
+                    description: r.description,
+                    settings: r.settings,
+                    owner: r.owner,
+                    owner_label: r.owner_label,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         overrides,
         stage_rules,
         label_permission_notice,
@@ -603,6 +632,14 @@ pub(super) async fn engine_page(
         q.stage_project,
     )
     .await
+}
+
+/// The read-only Registry tab: built-in delivery rules and their configuration metadata.
+pub(super) async fn registry_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
+    page(&state, session, "registry", None, None, None).await
 }
 
 /// `/ui/engine/health/panel`: the Health tab's panel alone, for the live refresh.

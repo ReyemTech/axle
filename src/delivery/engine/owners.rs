@@ -26,6 +26,77 @@ pub const BUILTIN_RULES: [&str; 14] = [
     "pr_labels",
 ];
 
+/// Describes a built-in rule for the engine API and Registry tab. Custom rules have a neutral
+/// fallback and no settings metadata.
+pub fn metadata(rule: &str) -> (&'static str, &'static [&'static str]) {
+    match rule {
+        "ci_note" => (
+            "Reports failed or pending CI checks on task pull requests.",
+            &[],
+        ),
+        "findings_note" => (
+            "Adds relevant Axle findings to the pull request context.",
+            &[
+                "findings.embeddings_provider",
+                "findings.embeddings_endpoint",
+                "findings.embeddings_model",
+                "findings.embeddings_region",
+            ],
+        ),
+        "review_round" => (
+            "Requests and tracks automated review rounds.",
+            &[
+                "review.max_rounds",
+                "review.request_as",
+                "review.request_message",
+            ],
+        ),
+        "stack_retarget" => (
+            "Retargets stacked pull requests when their base changes.",
+            &["delivery.retarget_stacked"],
+        ),
+        "conflict_note" => ("Explains merge conflicts and records conflict status.", &[]),
+        "auto_complete" => (
+            "Completes tasks when their pull requests meet completion conditions.",
+            &["delivery.auto_complete"],
+        ),
+        "stage_merged" => (
+            "Moves tasks to merged when their pull request merges.",
+            &["project.delivery.stages"],
+        ),
+        "release_stage" => (
+            "Tracks a task's release stage.",
+            &["project.delivery.stages"],
+        ),
+        "deploy_stage" => (
+            "Tracks a task's deployment stage.",
+            &["project.delivery.stages"],
+        ),
+        "dequeue_note" => ("Posts task context when work leaves the queue.", &[]),
+        "auto_merge" => (
+            "Merges eligible pull requests under the configured policy.",
+            &[
+                "delivery.auto_merge",
+                "delivery.auto_merge_tiers",
+                "delivery.auto_merge_guard",
+            ],
+        ),
+        "stack_register" => (
+            "Registers pull requests as part of a task stack.",
+            &["delivery.register_stacks"],
+        ),
+        "stack_order" => (
+            "Keeps stacked pull requests in dependency order.",
+            &["delivery.register_stacks"],
+        ),
+        "pr_labels" => (
+            "Applies configured labels to task pull requests.",
+            &["delivery.pr_labels"],
+        ),
+        _ => ("An embedder supplied rule.", &[]),
+    }
+}
+
 /// Whether `rule` is built in.
 pub fn builtin(rule: &str) -> bool {
     BUILTIN_RULES.contains(&rule)

@@ -1194,6 +1194,31 @@ async fn engine_page_lists_rule_owners() {
 }
 
 #[tokio::test]
+async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Registry"));
+    assert!(page.body.contains("class=\"chip\">built-in</span>"));
+    let ci = page
+        .body
+        .find("data-rule=\"ci_note\"")
+        .expect("CI note row");
+    let auto_merge = page
+        .body
+        .find("data-rule=\"auto_merge\"")
+        .expect("auto-merge row");
+    assert!(
+        ci < auto_merge,
+        "built-ins retain engine registration order"
+    );
+    assert!(page.body[ci..].contains("Reports failed or pending CI checks"));
+    assert!(page.body[ci..].contains("delivery.ci_note"));
+    assert!(page.body[ci..].contains("Engine acts"));
+}
+
+#[tokio::test]
 async fn health_says_the_engine_acts_for_every_applicable_rule() {
     let app = app().await;
     app.state.engine.attach(

@@ -138,6 +138,8 @@ pub struct ShadowPage {
 pub struct RuleView {
     pub id: &'static str,
     pub label: &'static str,
+    pub description: &'static str,
+    pub settings: &'static [&'static str],
     pub builtin: bool,
     /// `engine` or `shadow`.
     pub owner: &'static str,
@@ -384,6 +386,8 @@ impl EngineApi {
                 RuleView {
                     id: r.id(),
                     label: r.label(),
+                    description: owners::metadata(r.id()).0,
+                    settings: owners::metadata(r.id()).1,
                     builtin: owners::builtin(r.id()),
                     owner: o.as_str(),
                     owner_label: o.label(),

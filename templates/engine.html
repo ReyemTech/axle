@@ -26,4 +26,11 @@
 </section>
 {% endif %}{% if label_permission_notice %}<aside class="notice warning" role="status"><strong>Pull-request labels need GitHub permission.</strong> The GitHub App was denied label management. Grant <strong>Issues: write</strong> to the App and approve the updated installation permissions; the engine will retry on a new push.</aside>{% endif %}{% include "_engine_guard.html" %}{% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
+{% if tab == "registry" %}<section class="engine-registry" aria-labelledby="engine-registry-title">
+  <h2 id="engine-registry-title">Built-in rules</h2>
+  <p class="muted">Built-in rules are part of Axle. The state column shows which component currently acts for each rule.</p>
+  <table class="engine-table"><thead><tr><th>Rule</th><th>Description</th><th>Settings</th><th>State</th></tr></thead><tbody>
+  {% for rule in registry_rules %}<tr data-rule="{{ rule.id }}"><th scope="row">{{ rule.label }} <span class="chip">built-in</span><div class="mono muted">{{ rule.id }}</div></th><td>{{ rule.description }}</td><td>{% if rule.settings.is_empty() %}<span class="muted">None</span>{% else %}<ul>{% for setting in rule.settings %}<li><code>{{ setting }}</code></li>{% endfor %}</ul>{% endif %}</td><td>{{ rule.owner_label }}</td></tr>{% endfor %}
+  </tbody></table>
+</section>{% endif %}
 {% endblock %}
