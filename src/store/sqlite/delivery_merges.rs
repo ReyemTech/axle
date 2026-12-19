@@ -6,12 +6,13 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::delivery::followups::{
-    FOLLOWUP_WINDOW, FollowUp, FollowupKind, MergeFacts, MergedByKind, relink,
+    FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergeFacts, MergedByKind, relink,
 };
 use crate::domain::ProjectId;
 use crate::store::{
     DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
-    StoreError, StoreResult, axle_merged_by, merged_row, stale_write,
+    StoreError, StoreResult, add_task_pairs, axle_merged_by, merged_row, refs_of, refs_text,
+    stale_write,
 };
 
 use super::SqliteStore;
@@ -21,7 +22,8 @@ use super::common::{opt_uuid, ts, uuid_of};
 macro_rules! merge_cols {
     () => {
         "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
-         is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind"
+         is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
+         followup_link, refs_numbers"
     };
 }
 
@@ -29,6 +31,7 @@ fn merge_from(row: &SqliteRow) -> StoreResult<DeliveryMerge> {
     let kind: &str = row.try_get("merged_by_kind")?;
     let of: Option<i64> = row.try_get("followup_of_number")?;
     let fk: Option<&str> = row.try_get("followup_kind")?;
+    let link: Option<&str> = row.try_get("followup_link")?;
     Ok(DeliveryMerge {
         project_id: opt_uuid(row, "project_id")?,
         repo: row.try_get("repo")?,
@@ -43,9 +46,14 @@ fn merge_from(row: &SqliteRow) -> StoreResult<DeliveryMerge> {
         reverts_sha: row.try_get("reverts_sha")?,
         reverts_number: row.try_get("reverts_number")?,
         followup: match (of, fk.and_then(FollowupKind::parse)) {
-            (Some(of), Some(kind)) => Some(FollowUp { of, kind }),
+            (Some(of), Some(kind)) => Some(FollowUp {
+                of,
+                kind,
+                link: link.and_then(FollowupLink::parse),
+            }),
             _ => None,
         },
+        refs: refs_of(row.try_get("refs_numbers")?)?,
         files: Vec::new(),
     })
 }
@@ -201,6 +209,43 @@ async fn facts_between(
     Ok(out)
 }
 
+/// The task pairs among the repo's merges in `[from, to]`: `(fix, merge, fix task
+/// created)` where the fix's task is a child or a `follow-up` of the merge's task
+/// (`store::add_task_pairs`).
+async fn task_pairs(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> StoreResult<Vec<(i64, i64, OffsetDateTime)>> {
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "WITH w AS (
+             SELECT p.number, p.task_id FROM task_prs p
+              WHERE p.scope_id = ?1 AND p.repo = ?2
+                AND p.number IN (SELECT d.number FROM delivery_merges d
+                                  WHERE d.scope_id = ?1 AND d.repo = ?2
+                                    AND d.merged_at >= ?3 AND d.merged_at <= ?4))
+         SELECT f.number, m.number, t.created_at
+           FROM w f
+           JOIN tasks t ON t.scope_id = ?1 AND t.id = f.task_id
+           JOIN w m ON m.task_id <> f.task_id
+          WHERE t.parent_id = m.task_id
+             OR EXISTS (SELECT 1 FROM task_links l
+                         WHERE l.scope_id = ?1 AND l.kind = 'follow-up'
+                           AND l.task_id = f.task_id AND l.target_id = m.task_id)",
+    )
+    .bind(in_scope)
+    .bind(repo)
+    .bind(ts::enc(from))
+    .bind(ts::enc(to))
+    .fetch_all(&mut *c)
+    .await?;
+    rows.into_iter()
+        .map(|(f, m, at)| Ok((f, m, ts::dec(&at)?)))
+        .collect()
+}
+
 /// Records `w` inside the caller's write transaction `tx` (`Store::record_delivery_merge`).
 pub(super) async fn record_merge(
     tx: &mut SqliteConnection,
@@ -246,14 +291,14 @@ pub(super) async fn record_merge(
     sqlx::query(
         "INSERT INTO delivery_merges (scope_id, project_id, repo, number, title, merge_sha,
              merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
-             observed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             observed_at, refs_numbers)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT (scope_id, repo, number) DO UPDATE SET
              project_id = excluded.project_id, title = excluded.title,
              merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
              merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
              is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
-             reverts_number = excluded.reverts_number,
+             reverts_number = excluded.reverts_number, refs_numbers = excluded.refs_numbers,
              observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
     )
     .bind(in_scope)
@@ -269,6 +314,7 @@ pub(super) async fn record_merge(
     .bind(&row.reverts_sha)
     .bind(row.reverts_number)
     .bind(w.observed_at.map(ts::enc))
+    .bind(refs_text(&row.refs))
     .execute(&mut *tx)
     .await?;
     if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
@@ -312,7 +358,16 @@ pub(super) async fn record_merge(
         row.merged_at + FOLLOWUP_WINDOW,
     )
     .await?;
-    let facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
+    let pairs = task_pairs(
+        tx,
+        in_scope,
+        &row.repo,
+        row.merged_at - FOLLOWUP_WINDOW,
+        row.merged_at + FOLLOWUP_WINDOW,
+    )
+    .await?;
+    let mut facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
+    add_task_pairs(&mut facts, &pairs);
     for (number, link) in relink(&facts, row.merged_at) {
         let stored = near
             .iter()
@@ -322,7 +377,8 @@ pub(super) async fn record_merge(
             continue;
         }
         sqlx::query(
-            "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5
+            "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5,
+                    followup_link = ?6
               WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
         )
         .bind(in_scope)
@@ -330,6 +386,7 @@ pub(super) async fn record_merge(
         .bind(number)
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
+        .bind(link.and_then(|l| l.link).map(FollowupLink::as_str))
         .execute(&mut *tx)
         .await?;
     }
@@ -371,7 +428,8 @@ impl SqliteStore {
                     EXISTS (SELECT 1 FROM delivery_merges f
                              WHERE f.scope_id = ?1 AND f.repo = m.repo
                                AND f.followup_of_number = m.number
-                               AND f.followup_kind = 'fix_forward') AS fixed_forward
+                               AND f.followup_kind = 'fix_forward'
+                               AND f.followup_link IS NOT NULL) AS fixed_forward
                FROM delivery_merges m
               WHERE m.scope_id = ?1 AND m.is_release = 0
                 AND m.merged_at >= ?2 AND m.merged_at < ?3
@@ -417,9 +475,11 @@ impl SqliteStore {
             "WITH f AS (
                  SELECT repo, followup_of_number AS number,
                         MAX(followup_kind = 'revert') AS reverted,
-                        MAX(followup_kind = 'fix_forward') AS fixed_forward
+                        MAX(followup_kind = 'fix_forward' AND followup_link IS NOT NULL)
+                            AS fixed_forward
                    FROM delivery_merges
                   WHERE scope_id = ?1 AND followup_of_number IS NOT NULL AND merged_at >= ?2
+                    AND (followup_kind = 'revert' OR followup_link IS NOT NULL)
                   GROUP BY repo, followup_of_number),
              m AS (
                  SELECT m.repo, m.number,

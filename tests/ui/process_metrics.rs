@@ -138,13 +138,15 @@ async fn delivery_health_followup_rate() {
     let now = app.clock.now();
     // (number, days ago, title, body, files)
     type Merge<'a> = (i64, i64, &'a str, Option<&'a str>, &'a [&'a str]);
-    let merges: [Merge; 5] = [
+    let merges: [Merge; 6] = [
         // The previous 30 days: two merges, none followed up.
         (1, 40, "feat: old a", None, &["old.rs"]),
         (2, 39, "feat: old b", None, &["old2.rs"]),
-        // This period: four merges, one fixed forward, one reverted.
+        // This period: five merges, one fixed forward (linked), one reverted.
         (3, 20, "feat: a", None, &["a.rs"]),
-        (4, 19, "fix: a", None, &["a.rs"]),
+        (4, 19, "fix: a", Some("Fixes #3"), &["a.rs"]),
+        // A shared file alone is only a possible follow-up, not counted.
+        (7, 18, "fix: a again", None, &["a.rs"]),
         (5, 10, "feat: b", None, &["b.rs"]),
     ];
     let record = |number: i64,
@@ -166,7 +168,7 @@ async fn delivery_health_followup_rate() {
                     merged_by: None,
                     is_release: false,
                     revert: &revert,
-                    body_read: false,
+                    body_read: body.is_some(),
                     files: &files,
                     observed_at: None,
                 })
@@ -198,11 +200,11 @@ async fn delivery_health_followup_rate() {
     let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
     let f = &data["delivery"]["followups"];
     assert_eq!(f["window_days"], 7);
-    assert_eq!(f["current"]["merges"], 4);
+    assert_eq!(f["current"]["merges"], 5);
     assert_eq!(f["current"]["followed_up"], 2);
     assert_eq!(f["current"]["reverted"], 1);
     assert_eq!(f["current"]["fixed_forward"], 1);
-    assert_eq!(f["current"]["rate_per_1000"], 500.0);
+    assert_eq!(f["current"]["rate_per_1000"], 400.0);
     assert_eq!(f["previous"]["merges"], 2);
     assert_eq!(f["previous"]["rate_per_1000"], 0.0);
     assert_eq!(f["weeks"].as_array().unwrap().len(), 12);
@@ -215,9 +217,9 @@ async fn delivery_health_followup_rate() {
     assert!(ui.body.contains("Delivery health"), "{}", ui.body);
     let section = &ui.body[ui.body.find("Delivery health").unwrap()..];
     assert!(section.contains("Follow-ups per 1,000 merges"));
-    assert!(section.contains("500.0"));
+    assert!(section.contains("400.0"));
     assert!(section.contains("up from zero (worse)"));
-    assert!(section.contains("up 2"), "merges went from 2 to 4");
+    assert!(section.contains("up 3"), "merges went from 2 to 5");
     assert!(section.contains("(provisional)"));
     assert!(section.find("Delivery health") < section.find("Cycle time by stage"));
 }

@@ -17,12 +17,22 @@ after merges: how many were reverted or fixed forward within a week.
   characters) or `Reverts <owner>/<repo>#N` (the same repository). It follows up
   the merge whose merge commit is `<sha>`, or whose number is `N`.
 - A **fix-forward** is a merged pull request that is not a revert, whose title
-  starts with `fix` in any case (`fix:`, `fix(ui):`, `Fix the …`), and that
-  shares at least one changed file with an earlier merge in the same
-  repository. Lockfiles (`Cargo.lock`, `package-lock.json`, `yarn.lock`,
-  `pnpm-lock.yaml`, `go.sum`, `Gemfile.lock`, `poetry.lock`, `uv.lock` and
-  similar) and `CHANGELOG.md` are ignored. It follows up only the most recent
-  such merge.
+  starts with `fix` in any case (`fix:`, `fix(ui):`, `Fix the …`), and that is
+  linked to an earlier merge in the same repository. It follows up the most
+  recent merge it is linked to, checked in this order:
+  - its description names the merge: `Fixes #N`, `Closes #N`, `Resolves #N` or
+    `Follow-up to #N` (any case; `<owner>/<repo>#N` for the same repository);
+  - its task is a subtask of the task holding the merge, or has a `follow-up`
+    link to it.
+
+  A fix that only shares a changed file with an earlier merge is a *possible*
+  follow-up: it is recorded but not counted. Lockfiles (`Cargo.lock`,
+  `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `go.sum`,
+  `Gemfile.lock`, `poetry.lock`, `uv.lock` and similar) and `CHANGELOG.md` are
+  ignored for that match.
+- Planned work is not a follow-up: a fix whose task is a subtask or `follow-up`
+  of the merge's task, but was created at or before that merge, never follows
+  that merge up.
 - Either one counts when it merged within 7 days after the merge it follows up
   (exactly 7 days still counts). Merges are ordered by merge time, then number.
 - The **follow-up rate** is the number of distinct merges in the period that
@@ -50,6 +60,11 @@ holds it, else in the project whose repository it is; once a task links it, it
 counts in the task's project. Fix-forwards compare up
 to 300 changed file paths per pull request; a larger pull request is compared
 on its first 300.
+
+Merges recorded before fix-forward links existed carry no link, so their
+fix-forwards are only possible follow-ups and the rate for those weeks counts
+reverts alone. A task linked to a pull request after its merge was recorded is
+picked up the next time a merge within a week of it is recorded.
 
 ### Time waiting for you
 

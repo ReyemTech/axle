@@ -1135,7 +1135,8 @@ async fn merged_rename_lists_its_files_and_links_the_old_path() {
         row.followup,
         Some(FollowUp {
             of: 1,
-            kind: FollowupKind::FixForward
+            kind: FollowupKind::FixForward,
+            link: None,
         })
     );
 }

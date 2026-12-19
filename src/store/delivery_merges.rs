@@ -5,8 +5,9 @@
 //!
 //! - **Writer:** `record_delivery_merge`, called by the delivery engine for each merged PR
 //!   it observes, upserts the row and its files and, in the same transaction, links again
-//!   every merge of the repo that may credit it (`followups::relink`). A write that changes
-//!   nothing returns early.
+//!   every merge of the repo that may credit it (`followups::relink`), with the task pairs
+//!   of that window (a fix's task that is a child or a `follow-up` of a merge's task). A
+//!   write that changes nothing returns early.
 //! - **Readers:** `delivery_merge` (one row, with its files) and `delivery_merge_outcomes`
 //!   (the non-release merges in a window, with whether each was reverted or fixed forward;
 //!   a project filter matches the project of the task holding the PR now, else the stored
@@ -19,6 +20,7 @@ use time::OffsetDateTime;
 
 use crate::delivery::followups::{FollowUp, MergeFacts, MergedByKind, RevertMarks, counted_path};
 use crate::domain::ProjectId;
+use crate::store::StoreError;
 
 use crate::delivery::followups::FollowupCounts;
 pub use crate::delivery::followups::MergeOutcome;
@@ -100,6 +102,9 @@ pub struct DeliveryMerge {
     pub reverts_sha: Option<String>,
     pub reverts_number: Option<i64>,
     pub followup: Option<FollowUp>,
+    /// The PRs its description names as fixed or followed up (`followups::fix_refs`);
+    /// `None`: the description was never read.
+    pub refs: Option<Vec<i64>>,
     /// Counted changed files, sorted.
     pub files: Vec<String>,
 }
@@ -116,6 +121,9 @@ impl DeliveryMerge {
             reverts_sha: self.reverts_sha.clone(),
             reverts_number: self.reverts_number,
             files: self.files.clone(),
+            refs: self.refs.clone().unwrap_or_default(),
+            // The backend adds the task pairs of the window it relinks.
+            task_of: Vec::new(),
         }
     }
 }
@@ -129,6 +137,33 @@ pub struct DeliveryMergeFilter {
     pub until: OffsetDateTime,
 }
 
+/// The fix references stored as `refs_numbers` (a JSON array).
+pub fn refs_text(refs: &Option<Vec<i64>>) -> Option<String> {
+    refs.as_ref()
+        .map(|r| serde_json::to_string(r).expect("numbers serialise"))
+}
+
+/// The fix references `refs_numbers` holds.
+pub fn refs_of(text: Option<&str>) -> Result<Option<Vec<i64>>, StoreError> {
+    text.map(|t| {
+        serde_json::from_str(t).map_err(|e| StoreError::Corrupt(format!("refs_numbers {e}")))
+    })
+    .transpose()
+}
+
+/// The task pairs of a relink window: `(fix, merge, fix task created)` rows set the fix's
+/// `task_of`, planned when its task was created at or before the merge.
+pub fn add_task_pairs(facts: &mut [MergeFacts], pairs: &[(i64, i64, OffsetDateTime)]) {
+    for &(fix, of, created) in pairs {
+        let Some(merged_at) = facts.iter().find(|m| m.number == of).map(|m| m.merged_at) else {
+            continue;
+        };
+        if let Some(f) = facts.iter_mut().find(|m| m.number == fix) {
+            f.task_of.push((of, created <= merged_at));
+        }
+    }
+}
+
 /// The counted files of a write, sorted and without duplicates.
 pub fn counted_files(files: &[String]) -> Vec<String> {
     let mut out: Vec<String> = files.iter().filter(|p| counted_path(p)).cloned().collect();
@@ -138,8 +173,8 @@ pub fn counted_files(files: &[String]) -> Vec<String> {
 }
 
 /// The row a write leaves: `existing` updated with `w`. A known merger (`ui`, `auto`) is
-/// kept over `forge`; revert marks a later write does not carry are kept unless it read
-/// the description (`body_read`); an empty file list keeps the stored files. `project` is what the backend looked up now (the task
+/// kept over `forge`; revert marks and fix references a later write does not carry are
+/// kept unless it read the description (`body_read`); an empty file list keeps the stored files. `project` is what the backend looked up now (the task
 /// holding the PR, else the repo's project) and replaces the stored one, so a merge first
 /// attributed by its repo moves to the task's project once a task links it; `None` keeps
 /// the stored project. `axle_kind` is used only when the stored row says `forge`.
@@ -176,6 +211,11 @@ pub fn merged_row(
             .number
             .or_else(|| kept.and_then(|e| e.reverts_number)),
         followup: existing.and_then(|e| e.followup),
+        refs: if w.body_read {
+            Some(w.revert.refs.clone())
+        } else {
+            kept.and_then(|e| e.refs.clone())
+        },
         files: if files.is_empty() {
             existing.map(|e| e.files.clone()).unwrap_or_default()
         } else {

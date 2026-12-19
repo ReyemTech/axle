@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::delivery::followups::{
-    FOLLOWUP_WINDOW, FollowUp, FollowupKind, MergedByKind, RevertMarks, revert_marks,
+    FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergedByKind, RevertMarks, revert_marks,
 };
-use axle::domain::{ProjectId, SessionId, TaskId};
+use axle::domain::{LinkKind, ProjectId, SessionId, TaskId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
@@ -84,6 +84,7 @@ fn ff(of: i64) -> Option<FollowUp> {
     Some(FollowUp {
         of,
         kind: FollowupKind::FixForward,
+        link: None,
     })
 }
 
@@ -91,6 +92,7 @@ fn rv(of: i64) -> Option<FollowUp> {
     Some(FollowUp {
         of,
         kind: FollowupKind::Revert,
+        link: None,
     })
 }
 
@@ -254,7 +256,7 @@ store_matrix!(
             .filter(|o| o.fixed_forward)
             .map(|o| o.number)
             .collect();
-        assert_eq!(fixed, [2], "one credit per fix");
+        assert!(fixed.is_empty(), "a shared file alone is not counted");
     }
 );
 
@@ -330,7 +332,17 @@ store_matrix!(merger_kind_upgrades_from_forge_only, |store: Arc<
 
 /// One project with a task holding `REPO` PR `number`.
 async fn tracked(store: &Arc<dyn Store>, number: i64) -> (ProjectId, TaskId) {
-    let clock = Arc::new(TestClock::new(T0));
+    tracked_at(store, number, T0, None).await
+}
+
+/// A task created at `at` (under `parent` when set) holding `REPO` PR `number`.
+async fn tracked_at(
+    store: &Arc<dyn Store>,
+    number: i64,
+    at: OffsetDateTime,
+    parent: Option<TaskId>,
+) -> (ProjectId, TaskId) {
+    let clock = Arc::new(TestClock::new(at));
     let owner = IdentityService::resolve(
         &**store,
         &*clock,
@@ -359,6 +371,7 @@ async fn tracked(store: &Arc<dyn Store>, number: i64) -> (ProjectId, TaskId) {
             NewTask {
                 project_id: project,
                 title: "tracked".into(),
+                parent_id: parent,
                 ..NewTask::default()
             },
         )
@@ -374,6 +387,116 @@ async fn tracked(store: &Arc<dyn Store>, number: i64) -> (ProjectId, TaskId) {
         .unwrap();
     (project, task.id)
 }
+
+fn linked(of: i64, link: FollowupLink) -> Option<FollowUp> {
+    Some(FollowUp {
+        of,
+        kind: FollowupKind::FixForward,
+        link: Some(link),
+    })
+}
+
+/// Whether merge `number` counts as fixed forward in the outcomes.
+async fn counted(store: &dyn Store, number: i64) -> bool {
+    store
+        .delivery_merge_outcomes(&all(T0 - Duration::days(1), T0 + Duration::days(10)))
+        .await
+        .unwrap()
+        .iter()
+        .any(|o| o.number == number && o.fixed_forward)
+}
+
+store_matrix!(a_shared_hot_file_alone_is_not_counted, |store: Arc<
+    dyn Store,
+>| async move {
+    record(&*store, Pr::new(1, T0, "feat: a", &["src/lib.rs"])).await;
+    record(
+        &*store,
+        Pr::new(2, T0 + Duration::days(1), "fix: other", &["src/lib.rs"]),
+    )
+    .await;
+    assert_eq!(followup(&*store, 2).await, ff(1), "a possible follow-up");
+    assert!(!counted(&*store, 1).await);
+});
+
+store_matrix!(
+    a_linked_follow_up_task_counts,
+    |store: Arc<dyn Store>| async move {
+        let (_, parent) = tracked_at(&store, 1, T0 - Duration::days(1), None).await;
+        let (_, fix) = tracked_at(&store, 2, T0 + Duration::hours(1), None).await;
+        tracked_at(&store, 3, T0 + Duration::hours(2), Some(parent)).await;
+        TaskService::new(
+            store.clone(),
+            Arc::new(TestClock::new(T0 + Duration::hours(3))),
+            Duration::days(14),
+            Duration::days(14),
+            Duration::seconds(90),
+        )
+        .relate(Caller::Human, fix, &[(parent, LinkKind::FollowUp)], &[])
+        .await
+        .unwrap();
+        record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+        record(
+            &*store,
+            Pr::new(2, T0 + Duration::days(1), "fix: b", &["src/b.rs"]),
+        )
+        .await;
+        assert_eq!(followup(&*store, 2).await, linked(1, FollowupLink::Task));
+        assert!(counted(&*store, 1).await);
+        // A subtask opened after the merge is a follow-up too, without a shared file.
+        record(
+            &*store,
+            Pr::new(3, T0 + Duration::days(2), "fix: c", &["src/c.rs"]),
+        )
+        .await;
+        assert_eq!(followup(&*store, 3).await, linked(1, FollowupLink::Task));
+    }
+);
+
+store_matrix!(
+    fixes_n_in_the_body_counts,
+    |store: Arc<dyn Store>| async move {
+        record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+        record(
+            &*store,
+            Pr::new(2, T0 + Duration::hours(1), "feat: b", &["src/a.rs"]),
+        )
+        .await;
+        let mut fix = Pr::new(3, T0 + Duration::days(1), "fix: a", &["src/a.rs"]);
+        fix.body = Some("Fixes #1");
+        record(&*store, fix).await;
+        assert_eq!(
+            followup(&*store, 3).await,
+            linked(1, FollowupLink::Body),
+            "the named merge, not the most recent overlap"
+        );
+        assert!(counted(&*store, 1).await);
+        assert!(!counted(&*store, 2).await);
+        assert_eq!(
+            store.delivery_merge(REPO, 3).await.unwrap().unwrap().refs,
+            Some(vec![1])
+        );
+    }
+);
+
+store_matrix!(a_planned_subtask_is_not_a_follow_up, |store: Arc<
+    dyn Store,
+>| async move {
+    let (_, parent) = tracked_at(&store, 1, T0 - Duration::days(1), None).await;
+    tracked_at(&store, 2, T0 - Duration::hours(1), Some(parent)).await;
+    record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+    record(
+        &*store,
+        Pr::new(2, T0 + Duration::days(1), "fix: a", &["src/a.rs"]),
+    )
+    .await;
+    assert_eq!(
+        followup(&*store, 2).await,
+        None,
+        "planned work follows up nothing, not even by a shared file"
+    );
+    assert!(!counted(&*store, 1).await);
+});
 
 store_matrix!(project_and_axle_merger_from_task, |store: Arc<
     dyn Store,
@@ -801,7 +924,10 @@ mod backfill {
             "a rename keeps its old path"
         );
         assert_eq!(get(12).await.unwrap().followup, ff(11));
-        assert!(out[0].fixed_forward);
+        assert!(
+            !out[0].fixed_forward,
+            "a backfilled fix-forward shares a file only: possible, not counted"
+        );
         // The writer agrees with the backfill: recording #2 again changes nothing.
         record(
             &*store,
@@ -958,6 +1084,7 @@ store_matrix!(
         let files = [["src/a.rs"], ["src/b.rs"], ["src/c.rs"]];
         let titles: Vec<String> = (0..60).map(|n| format!("feat: {n}")).collect();
         let bodies: Vec<String> = (0..60).map(|n| format!("Reverts o/r#{}", n - 1)).collect();
+        let fixes: Vec<String> = (0..60).map(|n| format!("Fixes #{}", n - 3)).collect();
         let reverts: Vec<String> = (0..60)
             .map(|n| format!("Revert \"feat: {}\"", n - 1))
             .collect();
@@ -979,6 +1106,10 @@ store_matrix!(
             };
             if n % 7 == 3 {
                 pr.body = Some(&bodies[n as usize]);
+            }
+            // Every other fix names what it fixes; the rest share a file only.
+            if n % 7 == 5 && n % 2 == 1 {
+                pr.body = Some(&fixes[n as usize]);
             }
             pr.release = n % 11 == 0;
             record(&*store, pr).await;

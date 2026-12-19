@@ -10,9 +10,14 @@
 //!   `^revert(\(.+\))?!?:`, or whose body holds `This reverts commit <sha>` or
 //!   `Reverts <repo>#N`. It follows up the merge whose merge commit is `<sha>` or whose
 //!   number is `N`.
-//! - A **fix-forward** is a merged non-revert PR whose title starts with `fix` (any case),
-//!   that shares a changed file with an earlier merge in the same repo (lockfiles and
-//!   `CHANGELOG.md` ignored). It follows up the most recent such merge.
+//! - A **fix-forward** is a merged non-revert PR whose title starts with `fix` (any case).
+//!   It follows up, in this order, the most recent earlier merge of the same repo that its
+//!   description names (`Fixes #N`, `Closes #N`, `Resolves #N`, `Follow-up to #N`: a
+//!   `body` link), whose task its own task follows up (a child or a `follow-up` link: a
+//!   `task` link), or that shares a changed file with it (lockfiles and `CHANGELOG.md`
+//!   ignored; no link: a possible follow-up, which the metrics do not count). A merge whose
+//!   task its task follows up, when its task was created at or before that merge (planned
+//!   work), is never followed up by it.
 //! - Either one counts only when it merged within seven days after the merge it follows up
 //!   (inclusive). Merges are ordered by `(merged_at, number)`.
 
@@ -105,7 +110,7 @@ impl MergedByKind {
     }
 }
 
-/// What a merged PR's title and body say it reverts.
+/// What a merged PR's title and body say it reverts or fixes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevertMarks {
     pub is_revert: bool,
@@ -113,6 +118,76 @@ pub struct RevertMarks {
     pub sha: Option<String>,
     /// The PR a `Reverts <repo>#N` line names, in this repo.
     pub number: Option<i64>,
+    /// The PRs of this repo the body names as fixed or followed up ([`fix_refs`]), sorted.
+    pub refs: Vec<i64>,
+}
+
+/// How a fix-forward is linked to the merge it follows up (`None`: by a shared file only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupLink {
+    /// The fix's task is a child or a `follow-up` of the merge's task.
+    Task,
+    /// The fix's description names the merge (`Fixes #N`, `Follow-up to #N`).
+    Body,
+}
+
+impl FollowupLink {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowupLink::Task => "task",
+            FollowupLink::Body => "body",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "task" => Some(FollowupLink::Task),
+            "body" => Some(FollowupLink::Body),
+            _ => None,
+        }
+    }
+}
+
+/// The words before `#N` that make a description name a PR it fixes or follows up.
+const REF_MARKS: &[&str] = &["fixes", "closes", "resolves", "follow-up to"];
+
+/// Whether `line` may name a PR it fixes (a line a clipped description keeps).
+pub fn has_ref_mark(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains('#') && REF_MARKS.iter().any(|m| lower.contains(m))
+}
+
+/// The PR numbers `body` names with `Fixes #N`, `Closes #N`, `Resolves #N` or `Follow-up
+/// to #N` (any case; `<repo>#N` only for this `repo`), sorted and without duplicates.
+pub fn fix_refs(body: &str, repo: &str) -> Vec<i64> {
+    let lower = body.to_ascii_lowercase();
+    let repo = repo.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for mark in REF_MARKS {
+        for (i, _) in lower.match_indices(mark) {
+            if lower[..i].ends_with(|c: char| c.is_alphanumeric()) {
+                continue;
+            }
+            let word = lower[i + mark.len()..]
+                .trim_start_matches([' ', ':'])
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .next()
+                .unwrap_or("");
+            let Some((named, number)) = word.split_once('#') else {
+                continue;
+            };
+            let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+            if (named.is_empty() || named == repo)
+                && let Ok(n) = digits.parse()
+            {
+                out.push(n);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// A source branch that makes a PR a release PR.
@@ -194,6 +269,7 @@ pub fn revert_marks(title: &str, body: Option<&str>, repo: &str) -> RevertMarks 
         is_revert: is_revert_title(title) || sha.is_some() || number.is_some(),
         sha,
         number,
+        refs: body.map(|b| fix_refs(b, repo)).unwrap_or_default(),
     }
 }
 
@@ -210,6 +286,11 @@ pub struct MergeFacts {
     pub reverts_number: Option<i64>,
     /// The counted changed files (see [`counted_path`]).
     pub files: Vec<String>,
+    /// The merges its description names ([`fix_refs`]).
+    pub refs: Vec<i64>,
+    /// The merges whose task its own task follows up (a child or a `follow-up` link), each
+    /// with whether that was planned: its task was created at or before that merge.
+    pub task_of: Vec<(i64, bool)>,
 }
 
 /// The merge a follow-up credits, and how.
@@ -217,6 +298,8 @@ pub struct MergeFacts {
 pub struct FollowUp {
     pub of: i64,
     pub kind: FollowupKind,
+    /// A fix-forward's link; `None` for a revert and for a shared file only.
+    pub link: Option<FollowupLink>,
 }
 
 fn sha_matches(named: &str, merge_sha: &str) -> bool {
@@ -253,16 +336,31 @@ pub fn link(f: &MergeFacts, merges: &[MergeFacts]) -> Option<FollowUp> {
         return latest(&mut named).map(|of| FollowUp {
             of,
             kind: FollowupKind::Revert,
+            link: None,
         });
     }
-    if !is_fix_title(&f.title) || f.files.is_empty() {
+    if !is_fix_title(&f.title) {
         return None;
     }
-    let mut shared = before.filter(|m| m.files.iter().any(|p| f.files.contains(p)));
-    latest(&mut shared).map(|of| FollowUp {
-        of,
-        kind: FollowupKind::FixForward,
-    })
+    // Planned work (a follow-up task created by the merge) never follows that merge up.
+    let open: Vec<&MergeFacts> = before
+        .filter(|m| !f.task_of.contains(&(m.number, true)))
+        .collect();
+    let pick = |keep: &dyn Fn(&MergeFacts) -> bool, link: Option<FollowupLink>| {
+        latest(&mut open.iter().copied().filter(|m| keep(m))).map(|of| FollowUp {
+            of,
+            kind: FollowupKind::FixForward,
+            link,
+        })
+    };
+    pick(&|m| f.refs.contains(&m.number), Some(FollowupLink::Body))
+        .or_else(|| {
+            pick(
+                &|m| f.task_of.contains(&(m.number, false)),
+                Some(FollowupLink::Task),
+            )
+        })
+        .or_else(|| pick(&|m| m.files.iter().any(|p| f.files.contains(p)), None))
 }
 
 /// Links every merge of `merges` at or after `from` (by `merged_at`) again: what each one
@@ -285,6 +383,8 @@ pub struct MergeOutcome {
     pub number: i64,
     pub merged_at: OffsetDateTime,
     pub reverted: bool,
+    /// Fixed forward by a linked fix (a task or body link); a shared file alone does not
+    /// count.
     pub fixed_forward: bool,
 }
 
@@ -343,6 +443,8 @@ mod tests {
             reverts_sha: None,
             reverts_number: None,
             files: files.iter().map(|s| s.to_string()).collect(),
+            refs: Vec::new(),
+            task_of: Vec::new(),
         }
     }
 
@@ -421,7 +523,8 @@ mod tests {
             link(&by_sha, &all),
             Some(FollowUp {
                 of: 1,
-                kind: FollowupKind::Revert
+                kind: FollowupKind::Revert,
+                link: None
             })
         );
         let mut by_number = merge(3, T0 + FOLLOWUP_WINDOW, "Revert \"x\"", &[]);
@@ -450,7 +553,8 @@ mod tests {
             link(&fix, &all),
             Some(FollowUp {
                 of: 2,
-                kind: FollowupKind::FixForward
+                kind: FollowupKind::FixForward,
+                link: None
             })
         );
         let not_fix = merge(5, T0 + Duration::days(2), "feat: more b", &["b.rs"]);
@@ -484,6 +588,50 @@ mod tests {
     }
 
     #[test]
+    fn fix_refs_by_mark_and_repo() {
+        let body =
+            "Fixes #12, closes o/r#7.\nFollow-up to #3\nprefixes #9; Fixes other/x#5; resolves: #4";
+        assert_eq!(fix_refs(body, "O/R"), [3, 4, 7, 12]);
+        assert!(fix_refs("Fixes the bug", "o/r").is_empty());
+        assert_eq!(revert_marks("fix: x", Some("Fixes #2"), "o/r").refs, [2]);
+    }
+
+    #[test]
+    fn fix_forward_prefers_links_and_skips_planned_work() {
+        let a = merge(1, T0, "feat: a", &["a.rs"]);
+        let b = merge(2, T0 + Duration::hours(1), "feat: b", &["a.rs"]);
+        let mut fix = merge(3, T0 + Duration::days(1), "fix: a", &["a.rs"]);
+        let all = |f: &MergeFacts| vec![a.clone(), b.clone(), f.clone()];
+        let ff = |of, link| {
+            Some(FollowUp {
+                of,
+                kind: FollowupKind::FixForward,
+                link,
+            })
+        };
+        assert_eq!(link(&fix, &all(&fix)), ff(2, None), "file only: possible");
+        fix.task_of = vec![(1, false)];
+        assert_eq!(link(&fix, &all(&fix)), ff(1, Some(FollowupLink::Task)));
+        fix.refs = vec![2];
+        assert_eq!(link(&fix, &all(&fix)), ff(2, Some(FollowupLink::Body)));
+        fix.refs = vec![];
+        fix.task_of = vec![(1, true), (2, true)];
+        assert_eq!(
+            link(&fix, &all(&fix)),
+            None,
+            "planned work follows nothing up"
+        );
+        fix.files = vec![];
+        fix.task_of = vec![];
+        fix.refs = vec![1];
+        assert_eq!(
+            link(&fix, &all(&fix)),
+            ff(1, Some(FollowupLink::Body)),
+            "no shared file needed"
+        );
+    }
+
+    #[test]
     fn same_time_orders_by_number() {
         let m = merge(1, T0, "feat: a", &["a.rs"]);
         let fix = merge(2, T0, "fix: a", &["a.rs"]);
@@ -513,7 +661,8 @@ mod tests {
                     2,
                     Some(FollowUp {
                         of: 1,
-                        kind: FollowupKind::FixForward
+                        kind: FollowupKind::FixForward,
+                        link: None
                     })
                 )
             ]

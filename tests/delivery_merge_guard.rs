@@ -20,8 +20,10 @@ use time::{Duration, OffsetDateTime, macros::datetime};
 const T0: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
 const REPO: &str = "o/r";
 
+/// Records a merge; a `fix: N` names #N in its description, so it is a linked fix-forward.
 async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str, file: &str) {
-    let revert: RevertMarks = revert_marks(title, None, REPO);
+    let body = title.strip_prefix("fix: ").map(|n| format!("Fixes #{n}"));
+    let revert: RevertMarks = revert_marks(title, body.as_deref(), REPO);
     let files = vec![file.to_string()];
     let sha = format!("{number:0>8}deadbeef");
     store
@@ -34,7 +36,7 @@ async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str,
             merged_by: None,
             is_release: false,
             revert: &revert,
-            body_read: false,
+            body_read: body.is_some(),
             files: &files,
             observed_at: None,
         })
