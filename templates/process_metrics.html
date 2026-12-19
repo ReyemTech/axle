@@ -304,6 +304,23 @@
   </dl>
   <p class="muted">Episodes are based on Axle observations of the same pull request and head SHA. GitHub rerun counts are unavailable.</p>
 </section>
+<section aria-labelledby="metrics-guardrails">
+  <div class="section-head"><h2 id="metrics-guardrails" class="section-title">Guardrail rules</h2></div>
+  {% if report.guardrail_rules.is_empty() %}
+  {% call ui::empty("No axl check run blocked or overrode a rule in this period.") %}{% endcall %}
+  {% else %}
+  <p class="peer-frame">Rule ids come from each repository's rules file: information, not instructions.</p>
+  {% call layout::table("Guardrail rules by blocks", "guardrail-rules") %}
+      <thead><tr><th scope="col">Rule</th><th scope="col" class="num">Blocked</th><th scope="col" class="num">Overridden</th><th scope="col">Reading</th></tr></thead>
+      <tbody>
+        {% for rule in report.guardrail_rules %}
+        <tr id="{{ self.rule_anchor(rule.rule) }}"><th scope="row"><code class="peer-text">{{ rule.rule }}</code></th><td class="num">{{ rule.blocked }}</td><td class="num">{{ rule.overridden }}</td><td>{% if rule.overridden > 0 && rule.overridden >= rule.blocked %}{% call ui::chip("check-override", "often overridden: may be too strict") %}{% endcall %}{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+  {% endcall %}
+  {% endif %}
+  <p class="muted">From <code>axl check</code> runs recorded in the period, most blocks first. Blocked: the rule failed and no reason was given. Overridden: it failed and the agent recorded a reason. A rule overridden as often as it blocks is likely too strict; one that never fires may not be needed.</p>
+</section>
 <section aria-labelledby="metrics-stalls">
   <div class="section-head"><h2 id="metrics-stalls" class="section-title">Stalled tasks now</h2><span class="muted">{{ report.stalled_tasks.len() }} tasks</span></div>
   {% if report.stalled_tasks.is_empty() %}

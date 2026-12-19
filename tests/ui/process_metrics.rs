@@ -799,3 +799,81 @@ async fn process_metrics_charts_carry_data_and_text() {
     };
     assert_eq!(markup(&dark_html), markup(&html));
 }
+
+#[tokio::test]
+async fn guardrail_rules_table_sorts_by_blocks_and_flags_overrides() {
+    use axle::clock::Clock;
+    let app = app().await;
+    let cookie = app.login().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&alice, "Guarded", None).await;
+    let page = app.get("/ui/metrics", Some(&cookie)).await;
+    assert!(
+        page.text()
+            .contains("No axl check run blocked or overrode a rule in this period."),
+        "empty state"
+    );
+
+    let rule = |id: &str, status: &str| serde_json::json!({ "id": id, "status": status });
+    for rules in [
+        vec![rule("migrations", "block"), rule("docs", "override")],
+        vec![rule("migrations", "block"), rule("docs", "override")],
+        vec![
+            rule("migrations", "block"),
+            rule("fmt", "block"),
+            rule("lint", "pass"),
+        ],
+        vec![rule("docs", "block"), rule("fmt", "override")],
+    ] {
+        app.state
+            .store
+            .append_task_event(&axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task.id,
+                at: app.clock.now(),
+                actor: Actor::Human,
+                kind: axle::domain::TaskEventKind::Checked,
+                note: None,
+                payload: Some(serde_json::json!({
+                    "head": "a",
+                    "run_id": uuid::Uuid::now_v7().to_string(),
+                    "rules": rules,
+                })),
+            })
+            .await
+            .unwrap();
+    }
+    let page = app
+        .get(&format!("/ui/metrics?project={INFRA}"), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let sel = Selector::parse(".guardrail-rules tbody tr").unwrap();
+    let rows: Vec<String> = page
+        .html()
+        .select(&sel)
+        .map(|r| {
+            shown_text(r, " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            "migrations 3 0",
+            "docs 1 2 often overridden: may be too strict",
+            "fmt 1 1 often overridden: may be too strict",
+        ]
+    );
+    assert_eq!(
+        page.attrs(".guardrail-rules tbody tr", "id"),
+        vec!["rule-migrations", "rule-docs", "rule-fmt"]
+    );
+    for label in ["Blocked", "Overridden", "Reading"] {
+        assert!(
+            select_texts(&page, ".guardrail-rules th").contains(&label.to_string()),
+            "{label}"
+        );
+    }
+}

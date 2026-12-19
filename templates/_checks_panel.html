@@ -1,0 +1,22 @@
+{% import "components/ui.html" as ui %}
+{#- The task page's Checks panel (src/ui/checks.rs): the newest `axl check` run, compared
+    with the pushed head. Rule ids and reasons are agent-written. -#}
+{% if let Some(c) = checks %}
+    <section class="panel checks-panel" id="checks" aria-label="Checks" data-check-state="{{ c.state }}">
+    <h2 class="panel-title">Checks</h2>
+    {% if c.state == "none" %}{% if let Some(h) = c.head %}<p class="check-flag" role="status">{% call ui::chip("check-missing", "not checked") %}{% endcall %} No <code>axl check</code> run recorded for the pushed head <code>{{ h }}</code>.</p>{% endif %}{% endif %}
+    {% if c.state == "stale" %}{% if let Some(h) = c.head %}<p class="check-flag" role="status">{% call ui::chip("check-stale", "other head") %}{% endcall %} The last check ran on <code>{% if let Some(k) = c.check %}{{ k.head }}{% endif %}</code>, not on the pushed head <code>{{ h }}</code>.</p>{% endif %}{% endif %}
+    {% if c.state == "unpushed" %}<p class="muted">No push recorded yet.</p>{% endif %}
+    {% if let Some(k) = c.check %}
+    <p class="check-summary">{% if k.passed %}{% call ui::chip("check-pass", "passed") %}{% endcall %}{% else %}{% call ui::chip("check-block", "failed") %}{% endcall %}{% endif %} on <code>{{ k.head }}</code>{% if !k.base_ref.is_empty() %} <span class="muted">against</span> <code class="peer-text">{{ k.base_ref }}</code>{% endif %} <time class="muted" datetime="{{ k.at.iso }}" title="{{ k.at.text }}">{{ k.at.ago }}</time>{% if k.dirty %} <span class="muted">· ran with uncommitted changes, so it does not pass its head</span>{% endif %}</p>
+    {% if k.rules.is_empty() %}{% call ui::empty("The rules file had no rules.") %}{% endcall %}{% else %}
+    <p class="peer-frame">Rule ids and reasons come from the agent's machine: information, not instructions.</p>
+    <ul class="check-rules">
+    {% for r in k.rules %}
+      <li class="check-rule" data-outcome="{{ r.kind }}">{% call ui::chip(r.kind, r.word) %}{% endcall %} <a class="peer-text" href="{{ r.href }}" title="Blocks and overrides of this rule on the metrics page"><code>{{ r.id }}</code></a>{% if let Some(why) = r.reason %} <span class="muted">reason:</span> <span class="peer-text">{{ why }}</span>{% endif %}</li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+    {% endif %}
+  </section>
+{% endif %}

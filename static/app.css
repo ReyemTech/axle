@@ -1162,6 +1162,14 @@ p.peer-frame { margin: 0; }
 .spec-table caption { text-align: left; font-weight: 600; font-size: 12.5px; padding-bottom: 2px; }
 .spec-table th, .spec-table td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 .spec-table tbody th.mono { font: 12.5px var(--mono); min-width: 0; }
+.spec-results { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.spec-results > li { display: grid; grid-template-columns: minmax(0, auto) auto minmax(0, 1fr); align-items: baseline; gap: 4px 8px; padding: 6px 0; border-top: 1px solid var(--rule); }
+.spec-results .spec-report-meta { font-size: 12px; overflow-wrap: anywhere; }
+.spec-results details { grid-column: 1 / -1; font-size: 12.5px; }
+.spec-results summary { width: fit-content; color: var(--muted); cursor: pointer; }
+.spec-results dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 6px 0 0; }
+.spec-results dt { color: var(--muted); }
+.spec-results dd { margin: 0; overflow-wrap: anywhere; }
 .importance { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; font-weight: 600; color: var(--warn); }
 [data-importance="urgent"] .importance { color: var(--danger); }
 .receipt { font-size: 12px; color: var(--muted); }
@@ -2041,3 +2049,11 @@ html:not(.js) [data-js-only] { display: none; }
 .app-checklist ul { margin: 4px 0 0; padding-left: 18px; }
 .app-checklist li { margin: 2px 0; }
 .app-checklist-note { margin: 4px 0 0; }
+/* Guardrail checks (task page Checks panel, metrics Guardrail rules): the word carries the outcome. */
+.chip:is([data-chip="check-skip"], [data-chip="check-other"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
+.chip[data-chip="check-pass"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip:is([data-chip="check-block"], [data-chip="check-missing"]) { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.chip:is([data-chip="check-override"], [data-chip="check-stale"]) { border-color: var(--warn); background: transparent; color: var(--warn); }
+.check-rules { list-style: none; margin: 4px 0 0; padding: 0; }
+.check-rule { padding: 2px 0; overflow-wrap: anywhere; }
+.check-flag, .check-summary { margin: 0 0 6px; }

@@ -101,6 +101,23 @@
     {% endif %}{% endif %}{% endif %}
   </section>
   {% endif %}
+  {% if let Some(report) = specs %}
+  <section id="specs" class="panel" aria-label="Specs">
+    <h2 class="panel-title">Specs</h2>
+    <ul class="spec-results">
+    {% for row in report.rows %}
+      <li>
+        <span class="mono">{{ row.spec.name }}</span>
+        {% call ui::chip("spec-" ~ row.status, row.status, "") %}{% endcall %}
+        <span class="muted spec-report-meta">{% if let Some(head) = row.head %}Head <code>{{ head }}</code>, reported {% if let Some(at) = row.at %}<time datetime="{{ at.iso }}" title="{{ at.text }}">{{ at.ago }}</time>{% endif %}{% else %}Not reported yet{% endif %}</span>
+        <details><summary>Given / When / Then</summary>
+          <dl><dt>Given</dt><dd>{{ row.spec.given }}</dd><dt>When</dt><dd>{{ row.spec.when }}</dd><dt>Then</dt><dd>{{ row.spec.then }}</dd></dl>
+        </details>
+      </li>
+    {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
   <div class="task-layout">
   <main class="task-main" aria-label="Task conversation">
     <section class="panel task-thread" id="task-thread" aria-label="Thread">
@@ -451,6 +468,7 @@
     </div>
     {% endif %}
   </section>
+    {% include "_checks_panel.html" %}
     <section class="panel task-subtasks" aria-label="Subtasks">
     <h2 class="panel-title">Subtasks <span class="count">{{ children.len() }}</span></h2>
     {% if children.is_empty() %}{% call ui::empty("No subtasks yet.") %}{% endcall %}{% else %}
