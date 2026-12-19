@@ -46,6 +46,9 @@ use crate::store::{
 pub const SEND_LEASE: time::Duration = time::Duration::minutes(2);
 /// Attempts after which a failing send is given up.
 pub const MAX_SEND_ATTEMPTS: i64 = 6;
+/// A queue may briefly refuse an enqueue while GitHub is still processing it. Keep this
+/// refusal retry bounded even though other auto-merge readiness failures retry indefinitely.
+pub const MAX_QUEUE_PENDING_ATTEMPTS: i64 = 3;
 /// The wait after the first failure; it doubles per attempt up to `MAX_BACKOFF`.
 pub const FIRST_BACKOFF: time::Duration = time::Duration::minutes(1);
 pub const MAX_BACKOFF: time::Duration = time::Duration::hours(1);
@@ -579,6 +582,17 @@ impl Executor {
                 why.clone(),
                 None,
                 ActionOutcome::Skipped,
+            ),
+            Performed::Failed {
+                class,
+                message,
+                retry: true,
+            } if class == "queue_pending" && attempt >= MAX_QUEUE_PENDING_ATTEMPTS => (
+                SendState::Skipped,
+                Some(class.clone()),
+                format!("gave up after {attempt} queue attempts: {message}"),
+                None,
+                ActionOutcome::Failed,
             ),
             Performed::Failed {
                 class,

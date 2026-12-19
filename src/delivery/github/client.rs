@@ -263,6 +263,8 @@ pub enum MergeRefused {
     QueueRequired,
     #[error("GitHub did not add the pull request to its merge queue")]
     QueueRefused,
+    #[error("GitHub is still processing the pull request's merge queue request")]
+    QueuePending,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
     /// `Forbidden` for a credential other than the env merge token, named.
@@ -2212,6 +2214,21 @@ fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
     }) {
         MergeRefused::HeadMoved
     } else {
+        errors
+            .iter()
+            .find_map(|error| match enqueue_message_refusal(&error.message) {
+                MergeRefused::QueuePending => Some(MergeRefused::QueuePending),
+                _ => None,
+            })
+            .unwrap_or(MergeRefused::QueueRefused)
+    }
+}
+
+fn enqueue_message_refusal(message: &str) -> MergeRefused {
+    let message = message.to_ascii_lowercase();
+    if message.contains("still processing") || message.contains("not added to the merge queue") {
+        MergeRefused::QueuePending
+    } else {
         MergeRefused::QueueRefused
     }
 }
@@ -2392,6 +2409,22 @@ mod tests {
         assert!(!queue_rejects_merge_params(
             "The merge queue removed the pull request"
         ));
+    }
+
+    #[test]
+    fn enqueue_refusal_distinguishes_transient_queue_messages() {
+        assert_eq!(
+            enqueue_message_refusal("Pull request is still processing"),
+            MergeRefused::QueuePending
+        );
+        assert_eq!(
+            enqueue_message_refusal("Pull request was not added to the merge queue"),
+            MergeRefused::QueuePending
+        );
+        assert_eq!(
+            enqueue_message_refusal("Base branch rules require approval"),
+            MergeRefused::QueueRefused
+        );
     }
 
     #[test]

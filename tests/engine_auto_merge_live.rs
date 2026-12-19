@@ -574,6 +574,71 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    a_queue_pending_enqueue_retries_on_a_later_decide_for_same_head,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        f.queue(StubResponse::ok(json!({
+            "errors": [{"message": "Pull request was not added to the merge queue"}]
+        })));
+        f.pass().await;
+        assert_eq!(f.enqueues().len(), 1);
+        let row = f.newest(9).await;
+        assert_eq!(row.error_class.as_deref(), Some("queue_pending"), "{row:?}");
+
+        f.clock.advance(time::Duration::hours(2));
+        s.change.merge_state = serde_json::from_value(json!("clean")).unwrap();
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(422, json!({ "message": QUEUE_PARAMS }))],
+        );
+        f.queue(enqueued(1));
+        f.store_snap(&s).await;
+        f.pass().await;
+        assert_eq!(f.enqueues().len(), 2);
+        assert_eq!(f.newest(9).await.outcome, ActionOutcome::Done);
+    }
+);
+
+store_matrix!(
+    queue_pending_enqueue_stops_after_three_attempts_for_same_head,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        for _ in 0..3 {
+            f.queue(StubResponse::ok(json!({
+                "errors": [{"message": "Pull request is still processing"}]
+            })));
+            f.pass().await;
+            f.clock.advance(time::Duration::hours(2));
+            f.store_snap(&s).await;
+        }
+        assert_eq!(f.enqueues().len(), 3);
+        let row = f.newest(9).await;
+        assert_eq!(row.error_class.as_deref(), Some("queue_pending"), "{row:?}");
+        assert!(
+            row.reason.contains("gave up after 3 queue attempts"),
+            "{}",
+            row.reason
+        );
+        f.pass().await;
+        assert_eq!(f.enqueues().len(), 3, "terminal head is not retried");
+    }
+);
+
 store_matrix!(a_block_without_a_merge_queue_is_refused, |store: Arc<
     dyn Store,
 >| async move {
