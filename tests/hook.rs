@@ -3898,6 +3898,29 @@ fn within_budget(o: &Out, event_name: &str) -> String {
         .to_string()
 }
 
+#[test]
+fn longer_clear_rules_leave_the_handoff_reserve_available() {
+    use axle::hook::budget::{PART_SEP, json_len};
+
+    let rules = format!(
+        "{}{}",
+        axle::install::INSTRUCTIONS.trim_end(),
+        "x".repeat(200)
+    );
+    // The production minimum includes the full handoff header plus its continuation line.
+    let reserve = 400;
+    // Without reservation, these 200 extra rule bytes would still fit in the available room.
+    let mut left = json_len(&rules) + PART_SEP;
+
+    let selected = axle::hook::choose_start_rules(Some(&rules), &mut left, reserve);
+
+    assert_eq!(selected, Some(axle::hook::RULES_POINTER));
+    assert!(
+        left >= reserve,
+        "reserved handoff block lost {left} < {reserve}"
+    );
+}
+
 store_matrix!(
     session_start_fits_the_budget_with_200_long_messages,
     |store: Arc<dyn Store>| async move {
