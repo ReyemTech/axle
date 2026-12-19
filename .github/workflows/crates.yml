@@ -33,7 +33,7 @@ jobs:
           # for it to complete, with a 10-minute cushion before this job timeout.
           for attempt in {1..350}; do
             runs="$(gh run list --workflow release.yml --commit "$commit" --limit 50 \
-              --json status,conclusion,event,headBranch)"
+              --json status,conclusion,event,headBranch,attempt)"
             run="$(jq -c --arg tag "$TAG" \
               '[.[] | select(.event == "push" and .headBranch == $tag)] | first // empty' \
               <<<"$runs")"
@@ -41,6 +41,11 @@ jobs:
               status="$(jq -r '.status' <<<"$run")"
               if [[ "$status" == completed ]]; then
                 conclusion="$(jq -r '.conclusion' <<<"$run")"
+                # rerun-flaky.yml reruns a failed release up to its third attempt; wait for it.
+                if [[ "$conclusion" == failure && "$(jq -r '.attempt' <<<"$run")" -lt 3 ]]; then
+                  sleep 60
+                  continue
+                fi
                 [[ "$conclusion" == success ]] || {
                   echo "dist release for $TAG ended with $conclusion" >&2
                   exit 1

@@ -1,0 +1,25 @@
+name: rerun flaky release
+
+# Release jobs fail now and then on transient GitHub errors (artifact service, downloads).
+# Rerun the failed jobs of a tag release up to its third attempt; a third failure needs a
+# human. docker.yml and crates.yml wait for the release through those attempts.
+on:
+  # zizmor: ignore[dangerous-triggers] runs no code from the triggering run, only `gh run rerun`.
+  workflow_run:
+    workflows: [Release, docker, crates]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push' && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Rerun failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --failed --repo "$GITHUB_REPOSITORY"

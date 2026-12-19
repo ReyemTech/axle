@@ -142,7 +142,17 @@ jobs:
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest
+      # Hand edit: the artifact service fails now and then ("No artifacts found"); try once more.
       - name: Fetch local artifacts
+        id: fetch-artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: "Fetch local artifacts (retry)"
+        if: steps.fetch-artifacts.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
@@ -215,7 +225,17 @@ jobs:
         run: "curl --proto '=https' --tlsv1.2 -LsSf --retry 5 --retry-all-errors https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.5/cargo-cyclonedx-installer.sh | sh"
         shell: bash
       # Get all the local artifacts for the global tasks to use (for e.g. checksums)
+      # Hand edit: the artifact service fails now and then ("No artifacts found"); try once more.
       - name: Fetch local artifacts
+        id: fetch-artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: "Fetch local artifacts (retry)"
+        if: steps.fetch-artifacts.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
@@ -281,7 +301,17 @@ jobs:
           path: ~/.cargo/bin/
       - run: chmod +x ~/.cargo/bin/dist
       # Fetch artifacts from scratch-storage
+      # Hand edit: the artifact service fails now and then ("No artifacts found"); try once more.
       - name: Fetch artifacts
+        id: fetch-artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: target/distrib/
+          merge-multiple: true
+      - name: "Fetch artifacts (retry)"
+        if: steps.fetch-artifacts.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
@@ -301,7 +331,17 @@ jobs:
           name: artifacts-dist-manifest
           path: dist-manifest.json
       # Create a GitHub Release while uploading all files to it
+      # Hand edit: the artifact service fails now and then ("No artifacts found"); try once more.
       - name: "Download GitHub Artifacts"
+        id: download-artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: artifacts
+          merge-multiple: true
+      - name: "Download GitHub Artifacts (retry)"
+        if: steps.download-artifacts.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*
@@ -341,7 +381,17 @@ jobs:
           repository: "reyemtech/homebrew-tap"
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       # So we have access to the formula
+      # Hand edit: the artifact service fails now and then ("No artifacts found"); try once more.
       - name: Fetch homebrew formulae
+        id: fetch-artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: Formula/
+          merge-multiple: true
+      - name: "Fetch homebrew formulae (retry)"
+        if: steps.fetch-artifacts.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: artifacts-*

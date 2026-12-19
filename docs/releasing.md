@@ -128,6 +128,12 @@ Artifact Hub reads everything from the registry; the release job in `docker.yml`
 
 None of this runs on a manual test run of `docker.yml`.
 
+**Automatic reruns.** Release jobs fail now and then on transient GitHub errors (the
+artifact service answering "No artifacts found", downloads). `rerun-flaky.yml` reruns the
+failed jobs of a tag-push `Release`, `docker` or `crates` run, up to its third attempt, and
+`docker.yml` and `crates.yml` keep waiting for the release through those attempts. A run
+that fails a third time stays failed: look at it by hand before rerunning.
+
 `scorecard.yml` runs the OpenSSF Scorecard on every push to `main` and weekly, uploads its
 findings to code scanning and publishes the score behind the README badge.
 
@@ -159,6 +165,9 @@ file):
   The script is
   idempotent and leaves a formula that already defines either alone; `tests/brew_formula.rs`
   runs it on `tests/fixtures/homebrew/axle.rb` (and `ruby -c` when Ruby is installed).
+- every `actions/download-artifact` step with `pattern: artifacts-*`: an `id`,
+  `continue-on-error: true` and an identical "(retry)" step after it, gated on that step's
+  `outcome == 'failure'` (the artifact service fails now and then with "No artifacts found");
 - the `# vX.Y.Z` comment after each pinned `uses:` SHA (dist writes the bare SHA from
   `[dist.github-action-commits]`; see below).
 
