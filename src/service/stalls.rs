@@ -17,7 +17,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
     Actor, Address, CiState, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskPr,
-    TaskStatus, WaitingOn,
+    TaskStatus, WaitingOn, Workspace,
 };
 use crate::service::lifecycle::{StallDecision, StallInput};
 use crate::service::messages::{MessageError, MessageService, NewMessage};
@@ -239,6 +239,12 @@ pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
                 }),
         );
     }
+    holders_among(store, held).await
+}
+
+/// `stale_holders`' reading of `held` (chosen by the caller, whatever they wait on): each
+/// holder's quiet time, unpushed work and current PR, the longest-quiet first.
+pub async fn holders_among(store: &dyn Store, held: Vec<Task>) -> StoreResult<Vec<StaleHolder>> {
     if held.is_empty() {
         return Ok(Vec::new());
     }
@@ -254,9 +260,9 @@ pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
     for task in held {
         let pr = prs.remove(&task.id);
         let pr_open = pr.as_ref().is_some_and(|p| p.state == PrState::Open);
-        let unpushed = !pr_open
-            && store.task_workspace(task.id).await?.is_some()
-            && store.task_push(task.id).await?.is_none_or(|p| p.unpushed);
+        let unpushed = unpushed_workspace(store, task.id, Some(pr_open))
+            .await?
+            .is_some();
         let quiet_since = activity
             .get(&task.id)
             .and_then(|a| a.agent_tool_call_at)
@@ -270,6 +276,32 @@ pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
     }
     out.sort_by_key(|h| (h.quiet_since, h.task.id));
     Ok(out)
+}
+
+/// The task's recorded workspace when its work is on that host only: no clean push is
+/// recorded and its current PR is not open (`pr_open`, read here when `None`). Releasing such a
+/// task leaves the work behind on that host.
+pub async fn unpushed_workspace(
+    store: &dyn Store,
+    task: TaskId,
+    pr_open: Option<bool>,
+) -> StoreResult<Option<Workspace>> {
+    if pr_open == Some(true) {
+        return Ok(None);
+    }
+    let Some(ws) = store.task_workspace(task).await? else {
+        return Ok(None);
+    };
+    if store.task_push(task).await?.is_some_and(|p| !p.unpushed) {
+        return Ok(None);
+    }
+    let pr_open = match pr_open {
+        Some(open) => open,
+        None => crate::store::current_by_task(&store.task_prs(&[task]).await?)
+            .get(&task)
+            .is_some_and(|p| p.state == PrState::Open),
+    };
+    Ok((!pr_open).then_some(ws))
 }
 
 /// Applies the policy's `decision` on `holder`. A release is guarded on what `holder` read

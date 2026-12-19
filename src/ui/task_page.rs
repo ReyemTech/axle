@@ -389,6 +389,9 @@ pub struct WorkspaceView {
     /// How it was recorded, in words.
     pub source: &'static str,
     pub updated: Stamp,
+    /// No clean push is recorded and no PR is open: the work is only on this host
+    /// (`stalls::unpushed_workspace`).
+    pub unpushed: bool,
 }
 
 /// The task page's one-line usage summary and where it links.
@@ -798,9 +801,16 @@ impl TaskPage {
 
     /// What Force release does, for its confirm dialog.
     fn release_consequence(&self) -> String {
-        match &self.task.owner {
+        let base = match &self.task.owner {
             Some(o) => format!("{o} loses the claim; the task reopens for any agent to claim."),
             None => "Its owner loses the claim; the task reopens for any agent to claim.".into(),
+        };
+        match self.task.workspace.as_ref().filter(|w| w.unpushed) {
+            Some(w) => format!(
+                "{base} {}",
+                super::needs::lost_work_warning(&format!("{}:{}", w.host, w.path))
+            ),
+            None => base,
         }
     }
 }
@@ -1237,17 +1247,23 @@ pub(super) async fn render_task_page_with(
         estimate_rationale,
         can_set_priority: open,
         usage: usage_line(state, id, task.project_id, !kids.is_empty()).await?,
-        workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
-            host: w.host,
-            path: w.path,
-            branch: w.branch,
-            source: if w.explicit {
-                "set with task_update"
-            } else {
-                "reported by the session"
-            },
-            updated: Stamp::new(now, w.updated_at),
-        }),
+        workspace: match store.task_workspace(id).await? {
+            Some(w) => Some(WorkspaceView {
+                unpushed: crate::service::stalls::unpushed_workspace(store, id, None)
+                    .await?
+                    .is_some(),
+                host: w.host,
+                path: w.path,
+                branch: w.branch,
+                source: if w.explicit {
+                    "set with task_update"
+                } else {
+                    "reported by the session"
+                },
+                updated: Stamp::new(now, w.updated_at),
+            }),
+            None => None,
+        },
     };
 
     // The newest page of the thread (one extra tells whether an earlier page exists),

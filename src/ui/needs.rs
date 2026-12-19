@@ -24,13 +24,17 @@
 //!   a card already about the same PR, such as CI failing, PR conflict or review cap);
 //! - a stalled delegation or claimed task: no activity for its project's `work.stall_minutes`
 //!   ("Stalled", with Re-dispatch, Release and Dismiss);
+//! - a held task whose holder went quiet for its grace period ("Stale holder", with
+//!   Release): blocked and not waiting on the human, or in review or delivering with a PR
+//!   that conflicts or fails CI. Its line says whether `work.stall_release_hours` releases it
+//!   and when; a Release that would leave unpushed work behind says so in its dialog;
 //! - an unarchived human-due message at or above its project's `needs_you.min_importance`
 //!   (high by default; the owner's setting for mail with no project), or one asking a
 //!   question with quick replies whatever its importance (plans excluded: they have their own
 //!   card), read with a peek that marks nothing delivered.
 //!
 //! Each kind has a class (`Need::class`). A Decision shows at once. A Problem (CI failing,
-//! PR closed unmerged, merged elsewhere, PR conflict, PR overlap, stalled, review) is its
+//! PR closed unmerged, merged elsewhere, PR conflict, PR overlap, stalled, stale holder, review) is its
 //! agent's to fix first and shows only once it has lasted `escalate_after(kind)`, counted
 //! from when the problem started; "waiting" counts from that start too. A review of a task
 //! the human created is a Decision. Cards still inside their grace period are not built, so
@@ -87,13 +91,18 @@ pub enum Need {
     RepeatedDequeue,
     /// A review round is due on an open PR and Axle has no write token to request it.
     ReviewRound,
-    /// Autonomy nudged the holder K times without progress and blocked the task on the
-    /// human (replaces its "Blocked on you" card).
+    /// Autonomy nudged the holder `work.autonomy_max_nudges` times without progress. The
+    /// built-in policy keeps nudging (the task is only flagged); a task a custom policy or an
+    /// older release blocked on the human shows here instead of "Blocked on you".
     NoProgress,
     /// A follow-up subtask on a PR no agent has claimed for `work.followup_owner_grace`.
     PrFixer,
     /// A delegation or claimed task with no activity for `work.stall_minutes`.
     Stalled,
+    /// A blocked task not waiting on the human, or a review or delivering task whose PR
+    /// conflicts or fails CI, whose holder's agent made no tool call for its grace period
+    /// (`service::stalls::holders_among`), with what `work.stall_release_hours` will do.
+    StaleHolder,
     /// A session handoff is saved and the human types `/clear` (no pane driver).
     HandoffReady,
     /// A handoff was loaded into a fresh session no continue prompt reached.
@@ -129,6 +138,7 @@ impl Need {
             | Need::PrOverlap
             | Need::PrFixer
             | Need::Stalled
+            | Need::StaleHolder
             | Need::Review => Class::Problem,
         }
     }
@@ -151,6 +161,7 @@ impl Need {
             Need::NoProgress => "no-progress",
             Need::PrFixer => "pr-fixer",
             Need::Stalled => "stalled",
+            Need::StaleHolder => "stale-holder",
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
             Need::GithubApp => "github-app",
@@ -176,6 +187,7 @@ impl Need {
             Need::NoProgress => "No progress",
             Need::PrFixer => "PR needs a fixer",
             Need::Stalled => "Stalled",
+            Need::StaleHolder => "Stale holder",
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
             Need::GithubApp => "GitHub App settings",
@@ -203,6 +215,7 @@ impl Need {
             Need::NoProgress => ("no progress", "no progress"),
             Need::PrFixer => ("PR needs a fixer", "PRs need a fixer"),
             Need::Stalled => ("stalled", "stalled"),
+            Need::StaleHolder => ("stale holder", "stale holders"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
             Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
@@ -489,8 +502,14 @@ pub struct NeedCard {
     pub request_version: Option<i64>,
     /// For review-cap cards: the PR.
     pub pr_url: Option<String>,
-    /// For stalled cards: what the actions act on.
+    /// For stalled and stale-holder cards: what the actions act on.
     pub stall: Option<StallCard>,
+    /// For cards about a held task: whether Axle will release it on its own, in words
+    /// ("Auto-releases in 5 h", "Waits on you: never auto-released").
+    pub stall_line: Option<String>,
+    /// For cards with a Release action: where the task's unpushed work is (`host:path`), when
+    /// releasing it would leave that work behind (`stalls::unpushed_workspace`).
+    pub lost_work: Option<String>,
     /// For handoff-ready cards: the handoff Cancel acts on.
     pub handoff_id: Option<String>,
     /// For GitHub App cards: what to change, grouped by where (`ui::github_app`).
@@ -521,12 +540,29 @@ impl NeedCard {
         Some((p.as_str(), p.label()?))
     }
 
+    /// What Release does, for its confirm dialog, with a warning when the work is not pushed.
+    pub fn release_consequence(&self) -> String {
+        let base = "Its agent loses the claim and the task reopens, so another agent can claim it.";
+        match &self.lost_work {
+            Some(at) => format!("{base} {}", lost_work_warning(at)),
+            None => base.to_string(),
+        }
+    }
+
     /// The priority chip's `data-chip` (`priority-high`).
     pub fn priority_kind(&self) -> String {
         self.priority_chip()
             .map(|(k, _)| format!("priority-{k}"))
             .unwrap_or_default()
     }
+}
+
+/// The release warning when a task's work is only in `at` (`host:path`): no push, no PR.
+pub fn lost_work_warning(at: &str) -> String {
+    format!(
+        "Its work is not pushed and has no open PR: it stays only in {at}, and the next agent \
+         starts without it."
+    )
 }
 
 /// The target of a "Stalled" card's actions.
@@ -645,13 +681,14 @@ enum Source {
     RepeatedDequeue,
     Fixers,
     Stalled,
+    StaleHolders,
     Handoffs,
     GithubApp,
     WaitingOnAgents,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 16] = [
+const EVERY_SOURCE: [Source; 17] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -664,6 +701,7 @@ const EVERY_SOURCE: [Source; 16] = [
     Source::RepeatedDequeue,
     Source::Fixers,
     Source::Stalled,
+    Source::StaleHolders,
     Source::Handoffs,
     Source::GithubApp,
     Source::WaitingOnAgents,
@@ -715,6 +753,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
                 _ => Vec::new(),
             },
         ),
+        "stale-holder" => (&[Source::StaleHolders], ids(subject)),
         "handoff-ready" | "handoff-loaded" => (&[Source::Handoffs], Vec::new()),
         "github-app" => (&[Source::GithubApp], Vec::new()),
         "waiting-on-agents" => (&[Source::WaitingOnAgents], Vec::new()),
@@ -786,6 +825,8 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         fingerprint: fingerprint(&[&m.id.to_string()]),
         about: None,
         also_unblocks: Vec::new(),
+        stall_line: None,
+        lost_work: None,
         subject: None,
         priority: None,
     }))
@@ -855,6 +896,8 @@ async fn cards_from(
                 fingerprint: fingerprint(&[&t.version.to_string()]),
                 about: Some(t.id),
                 also_unblocks: Vec::new(),
+                stall_line: None,
+                lost_work: None,
                 subject: Some(t.id),
                 priority: Some(t.priority),
             });
@@ -948,6 +991,8 @@ async fn cards_from(
                 fingerprint: plan_fp,
                 about: Some(t.id),
                 also_unblocks: Vec::new(),
+                stall_line: None,
+                lost_work: None,
                 subject: Some(t.id),
                 priority: Some(t.priority),
             });
@@ -1019,6 +1064,8 @@ async fn cards_from(
                 fingerprint: fingerprint(&[&since(at)]),
                 about: Some(t.id),
                 also_unblocks: Vec::new(),
+                stall_line: None,
+                lost_work: None,
                 subject: human.then_some(t.id),
                 priority: Some(t.priority),
             });
@@ -1054,6 +1101,21 @@ async fn cards_from(
     }
     if want(Source::Stalled) {
         cards.extend(stalled_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::StaleHolders) {
+        for c in stale_holder_needs(state, labels, &all, now).await? {
+            // One card per task: a PR card already about it carries the line and Release.
+            match cards.iter_mut().find(|p| {
+                p.about == c.about && matches!(p.need, Need::CiFailing | Need::PrConflict)
+            }) {
+                Some(p) => {
+                    p.stall_line = c.stall_line;
+                    p.lost_work = c.lost_work;
+                    p.stall = c.stall;
+                }
+                None => cards.push(c),
+            }
+        }
     }
     if want(Source::Handoffs) {
         cards.extend(handoff_needs(state, labels, now).await?);
@@ -1130,6 +1192,8 @@ async fn cards_from(
                 fingerprint: fingerprint(&[&m.id.to_string()]),
                 about: None,
                 also_unblocks: Vec::new(),
+                stall_line: None,
+                lost_work: None,
                 subject: None,
                 priority: None,
             });
@@ -1340,6 +1404,8 @@ async fn repeated_dequeue_needs(
             app_checklist: None,
             priority: Some(task.priority),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             key,
             fingerprint,
@@ -1460,6 +1526,8 @@ async fn fixer_needs(
             fingerprint: fingerprint(&[&t.id.to_string()]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(t.priority),
         });
@@ -1633,6 +1701,8 @@ async fn delivery_needs(
             fingerprint: delivery_fp,
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(t.priority),
         });
@@ -1792,6 +1862,8 @@ async fn conflict_needs(
             fingerprint: pr_fp(&pr),
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(t.priority),
         });
@@ -2004,6 +2076,8 @@ async fn overlap_needs(
             fingerprint: overlap_fp,
             about: Some(a.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(if o.task.priority.rank() > a.priority.rank() {
                 o.task.priority
@@ -2067,6 +2141,8 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
         fingerprint: fingerprint(&[&sig]),
         about: None,
         also_unblocks: Vec::new(),
+        stall_line: None,
+        lost_work: None,
         subject: None,
         priority: None,
     };
@@ -2210,6 +2286,8 @@ async fn review_cap_needs(
             fingerprint: fingerprint(&[&number.to_string(), &pr.review_rounds.to_string()]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(t.priority),
         });
@@ -2258,6 +2336,8 @@ async fn review_cap_needs(
             fingerprint: fingerprint(&[&number.to_string(), &head]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: Some(t.priority),
         });
@@ -2359,6 +2439,11 @@ async fn stalled_needs(
             fingerprint: fingerprint(&[&st.since.format(&Rfc3339).unwrap_or_default()]),
             about: st.task.as_ref().map(|t| t.id),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: match (&st.delegation, &st.task) {
+                (None, Some(t)) => lost_work(state, t.id).await?,
+                _ => None,
+            },
             subject: None,
             priority: st
                 .task
@@ -2368,6 +2453,169 @@ async fn stalled_needs(
         });
     }
     Ok(cards)
+}
+
+/// "Stale holder" cards: a held task whose holder's agent made no tool call for its project's
+/// `work.stall_minutes` and `needs_you.escalate_after_hours`, read as the `lifecycle-stalls` job reads it
+/// (`stalls::holders_among`): a blocked task not waiting on the human (that one is "Blocked on
+/// you"), or a review or delivering task whose PR conflicts or fails CI. The longest-quiet
+/// first. Release is the human's force release; the line says what Axle will do on its own.
+async fn stale_holder_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    use crate::service::stalls::{holders_among, unpushed_workspace};
+    let mut held = Vec::new();
+    for status in [
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+        TaskStatus::Delivering,
+    ] {
+        held.extend(labels.tasks_in(status).await?.into_iter().filter(|t| {
+            t.owner_session_id.is_some()
+                && t.block.as_ref().and_then(|b| b.waiting_on.as_ref()) != Some(&WaitingOn::Human)
+        }));
+    }
+    let mut cards = Vec::new();
+    for h in holders_among(&*state.store, held).await? {
+        let settings = all.get(Some(h.task.project_id));
+        let quiet = now - h.quiet_since;
+        // Quiet for `work.stall_minutes`, and for the problem grace like every agent-side card.
+        if quiet < Duration::minutes(settings.stall_minutes())
+            || !escalated(
+                all,
+                h.task.project_id,
+                Need::StaleHolder,
+                h.quiet_since,
+                now,
+            )
+            || (h.task.status != TaskStatus::Blocked && !h.pr_needs_work())
+        {
+            continue;
+        }
+        let t = &h.task;
+        let ws = if h.unpushed {
+            unpushed_workspace(&*state.store, t.id, Some(false)).await?
+        } else {
+            None
+        };
+        let waits_on = t.block.as_ref().and_then(|b| b.waiting_on.as_ref());
+        let line = match (waits_on.and_then(WaitingOn::task), &ws) {
+            (Some(on), _) => format!(
+                "Waits on task {}: never auto-released.",
+                peer_line(
+                    &labels
+                        .task_title(on)
+                        .await?
+                        .unwrap_or_else(|| on.to_string()),
+                    TITLE_CUT
+                )
+            ),
+            (None, Some(w)) => format!(
+                "Held: unpushed work on {}. Axle does not release it; push it from there, or \
+                 release it yourself.",
+                w.host
+            ),
+            (None, None) => release_countdown(settings.stall_release_hours(), quiet),
+        };
+        let why = match t.status {
+            TaskStatus::Blocked => "Blocked task".to_string(),
+            s => format!(
+                "{} task, its PR {}",
+                if s == TaskStatus::Review {
+                    "Review"
+                } else {
+                    "Delivering"
+                },
+                if h.pr
+                    .as_ref()
+                    .is_some_and(|p| p.ci_state == crate::domain::CiState::Failing)
+                {
+                    "fails CI"
+                } else {
+                    "conflicts with its base"
+                }
+            ),
+        };
+        let since = h.quiet_since.format(&Rfc3339).unwrap_or_default();
+        cards.push(NeedCard {
+            need: Need::StaleHolder,
+            class: Need::StaleHolder.class(),
+            aspect: "stale",
+            title: t.title.clone(),
+            href: format!("/ui/tasks/{}", t.id),
+            project: Some(labels.project(t.project_id)),
+            agent: match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            },
+            task_title: None,
+            preview: Some(format!(
+                "{why} · no tool call from its holder for {}",
+                waited(now, h.quiet_since)
+            )),
+            plan_html: None,
+            plan_model: None,
+            plan_specs: Vec::new(),
+            waited: waited(now, h.quiet_since),
+            since: since.clone(),
+            task_id: None,
+            plan_id: None,
+            message_id: None,
+            importance: "high",
+            options: Vec::new(),
+            reply: None,
+            reply_task: None,
+            request_head: None,
+            request_version: None,
+            pr_url: h.pr.as_ref().map(|p| p.url.clone()),
+            autonomy_project: None,
+            stall: Some(StallCard {
+                kind: "task",
+                id: t.id.to_string(),
+                can_redispatch: false,
+            }),
+            handoff_id: None,
+            app_checklist: None,
+            key: format!("stale-holder:{}", t.id),
+            fingerprint: fingerprint(&[&since, t.status.as_str()]),
+            about: Some(t.id),
+            also_unblocks: Vec::new(),
+            stall_line: Some(line),
+            lost_work: ws.map(|w| format!("{}:{}", w.host, w.path)),
+            subject: None,
+            priority: Some(t.priority),
+        });
+    }
+    Ok(cards)
+}
+
+/// Where `task`'s work is (`host:path`) when releasing it would leave that work behind.
+async fn lost_work(state: &AppState, task: TaskId) -> StoreResult<Option<String>> {
+    Ok(
+        crate::service::stalls::unpushed_workspace(&*state.store, task, None)
+            .await?
+            .map(|w| format!("{}:{}", w.host, w.path)),
+    )
+}
+
+/// When Axle releases a quiet holder's task on its own, under `work.stall_release_hours =
+/// hours` after `quiet` without a tool call: "Auto-releases in 5 h", or that it is off.
+fn release_countdown(hours: u32, quiet: Duration) -> String {
+    if hours == 0 {
+        return "Auto-release is off (work.stall_release_hours is 0): release it yourself."
+            .to_string();
+    }
+    let left = Duration::hours(i64::from(hours)) - quiet;
+    if left <= Duration::ZERO {
+        return "Auto-release is due: Axle releases it at its next check (every 10 minutes)."
+            .to_string();
+    }
+    // Whole hours, rounded up: "in 1 h" until the last minute.
+    let h = (left.whole_seconds() + 3599) / 3600;
+    format!("Auto-releases in {h} h (work.stall_release_hours is {hours}).")
 }
 
 /// "Handoff ready" cards: a saved session handoff whose reset is the human's (no pane
@@ -2439,6 +2687,8 @@ async fn handoff_needs(
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: None,
             autonomy_project: None,
@@ -2496,6 +2746,8 @@ async fn handoff_needs(
             fingerprint: fingerprint(&[&h.id.to_string()]),
             about: None,
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: None,
         });
@@ -2590,6 +2842,13 @@ async fn blocked_on_you(
             fingerprint: fingerprint(&[&block.reason, &at.format(&Rfc3339).unwrap_or_default()]),
             about: Some(t.id),
             also_unblocks: Vec::new(),
+            stall_line: Some("Waits on you: never auto-released.".to_string()),
+            // Only No progress cards offer Release.
+            lost_work: if stopped.is_some() {
+                lost_work(state, t.id).await?
+            } else {
+                None
+            },
             subject: Some(t.id),
             priority: Some(t.priority),
         });
@@ -2649,6 +2908,8 @@ async fn waiting_needs(
             fingerprint: fingerprint(&[&w.count.to_string(), &w.reason]),
             about: None,
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: None,
             subject: None,
             priority: None,
         });
@@ -2715,6 +2976,8 @@ async fn planning_stops(
             ]),
             about: Some(n.task),
             also_unblocks: Vec::new(),
+            stall_line: None,
+            lost_work: lost_work(state, n.task).await?,
             subject: Some(n.task),
             priority: Some(n.priority),
         });
@@ -2986,13 +3249,14 @@ mod tests {
         Need::GithubApp,
         Need::WaitingOnAgents,
     ];
-    const PROBLEMS: [Need; 7] = [
+    const PROBLEMS: [Need; 8] = [
         Need::CiFailing,
         Need::PrClosedUnmerged,
         Need::MergedElsewhere,
         Need::PrConflict,
         Need::PrOverlap,
         Need::Stalled,
+        Need::StaleHolder,
         Need::Review,
     ];
 
