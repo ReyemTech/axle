@@ -1,0 +1,39 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Agent context{% endblock %}
+{% block content %}
+{% call layout::page_head("Agent context") %}
+  <p class="muted">{{ name }}. The workspace and project layers compose into the hook bundle. Edit either layer in <a href="/ui/settings?scope={{ scope }}#section-agent">Settings</a>.</p>
+{% endcall %}
+{% call layout::settings_section("context-layers", "Instruction layers", 3) %}
+  <h3>Workspace defaults</h3>
+  <pre class="context-preview">{{ owner }}</pre>
+  <h3>Project instructions</h3>
+  <pre class="context-preview">{{ project }}</pre>
+  <h3>Composed context bundle</h3>
+  <p data-count="{{ composed_chars }}">{{ composed_chars }} characters</p>
+  <pre class="context-preview">{{ composed }}</pre>
+{% endcall %}
+{% call layout::settings_section("context-hook", "What a fresh SessionStart receives", 2) %}
+  <p>The hook builder composes the compiled rules, instruction bundle, and configured opening prompt for both hook harnesses. This baseline leaves out session-specific handoffs, held tasks, notices, and mail, which may use more of the runtime budget. Runtime caps the serialized hook output at 8,000 bytes; the 10,000-character figure is a display reference.</p>
+  <h3>Claude Code · additionalContext</h3>
+  <p data-count="{{ claude_hook_chars }}">{{ claude_hook_chars }} characters in the fresh-session baseline.</p>
+  <pre class="context-preview">{{ claude_hook_preview }}</pre>
+  <h3>Codex · additionalContext</h3>
+  <p data-count="{{ codex_hook_chars }}">{{ codex_hook_chars }} characters across additionalContext and systemMessage in the fresh-session baseline, with space reserved for the possible unbound-thread notice.</p>
+  <pre class="context-preview">{{ codex_hook_preview }}</pre>
+  <h3>Codex · systemMessage</h3>
+  <pre class="context-preview">{{ codex_system_message }}</pre>
+{% endcall %}
+{% call layout::settings_section("context-harnesses", "Harnesses", 3) %}
+  {% call layout::list("Harness instruction sources") %}
+    <li class="row">Claude Code: the SessionStart text above, plus the fixed MCP server instructions below.</li>
+    <li class="row">Codex: its SessionStart text above, plus the fixed MCP server instructions below.</li>
+    <li class="row">OpenCode: fixed MCP server instructions below; it does not use this SessionStart hook block.</li>
+  {% endcall %}
+{% endcall %}
+{% call layout::settings_section("context-server", "Fixed MCP server instructions", 1) %}
+  <p data-count="{{ server_chars }}">This fixed server instruction string is separate from editable workspace and project text. It is supplied at MCP initialization to Claude Code, Codex and OpenCode. {{ server_chars }} characters of the 4,096-character display budget.</p>
+  <pre class="context-preview">{{ server_instructions }}</pre>
+{% endcall %}
+{% endblock %}

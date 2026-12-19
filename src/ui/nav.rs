@@ -134,11 +134,11 @@ fn with_project(target: &str, chosen: Option<ProjectId>) -> String {
         .split_once('?')
         .unwrap_or((without_fragment, ""));
 
-    // Settings uses an explicit `scope` query parameter to override the remembered
-    // top-bar scope. Keep that parameter aligned with the newly chosen scope so the
-    // page and its forms follow the switch. Preserve the current row anchor and any
-    // other query parameters (for example, the Settings search).
-    if path == "/ui/settings"
+    // Settings and Agent context use an explicit `scope` query parameter to override
+    // the remembered top-bar scope. Keep that parameter aligned with the newly chosen
+    // scope so the page and its forms follow the switch. Preserve the current row anchor
+    // and any other query parameters (for example, the Settings search).
+    if matches!(path, "/ui/settings" | "/ui/settings/context")
         && query
             .split('&')
             .any(|kv| kv.split('=').next() == Some("scope"))
@@ -394,6 +394,14 @@ mod tests {
     #[test]
     fn with_project_replaces_only_a_named_project() {
         let id: ProjectId = "0190b5a0-0000-7000-8000-000000000001".parse().unwrap();
+        assert_eq!(
+            with_project("/ui/settings/context?scope=user", Some(id)),
+            format!("/ui/settings/context?scope={id}")
+        );
+        assert_eq!(
+            with_project("/ui/settings/context?scope=old#context-hook", None),
+            "/ui/settings/context?scope=user#context-hook"
+        );
         assert_eq!(with_project("/ui/board", Some(id)), "/ui/board");
         assert_eq!(
             with_project("/ui/board?project=x&priority=high", Some(id)),

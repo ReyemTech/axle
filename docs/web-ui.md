@@ -1649,6 +1649,21 @@ to the same addresses as before (`/ui/settings/github/tokens`,
 
 ## Settings
 
+The **Agent context** link opens `/ui/settings/context`. It shows the workspace instruction
+layer, the selected project's layer, and the exact composed bundle produced by the same
+`service::context::compose` function used by `GET /v1/context` and `whoami`. The selected
+project follows the top-bar scope unless the page URL explicitly names a scope. Edit either
+layer from the linked Agent context setting in Settings. The SessionStart previews use the
+same composition path and serialized output budget as the hook, including compiled rules,
+the configured opening prompt and the Codex `systemMessage`. They assume no
+session-specific handoff, held tasks, notices, or mail; these may use more of the runtime
+budget. Runtime caps serialized hook output at 8,000 bytes; the page also shows the task's
+10,000-character display reference.
+OpenCode does not use the SessionStart hook; it receives the fixed MCP server instruction
+string, as do Claude Code and Codex at MCP initialization. The page shows that string and
+its 4,096-character display budget separately. It is independent of workspace and project
+instructions. The display budgets do not change runtime limits.
+
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
 in **All** scope it edits **Your defaults**, and in a project scope it edits that project's

@@ -237,6 +237,70 @@ async fn agent_instructions_save_as_text_up_to_their_byte_cap() {
 }
 
 #[tokio::test]
+async fn agent_context_page_shows_composed_hook_and_fixed_server_instructions() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    let text = page.text();
+    assert!(text.contains("Workspace defaults"));
+    assert!(text.contains("Composed context bundle"));
+    assert!(text.contains("What a fresh SessionStart receives"));
+    assert!(text.contains("Claude Code · additionalContext"));
+    assert!(text.contains("Codex · additionalContext"));
+    assert!(text.contains("Codex · systemMessage"));
+    assert!(text.contains("OpenCode: fixed MCP server instructions below"));
+    assert!(text.contains("10,000-character figure is a display reference"));
+    assert!(text.contains("8,000 bytes"));
+    assert!(text.contains("Fixed MCP server instructions"));
+    assert!(text.contains("4,096-character display budget"));
+    assert!(text.contains("Identity is automatic"));
+    assert_eq!(
+        page.attrs("#context-layers p[data-count]", "data-count"),
+        ["0"]
+    );
+    let hook_counts = page.attrs("#context-hook p[data-count]", "data-count");
+    assert_eq!(hook_counts.len(), 2);
+    assert!(
+        hook_counts
+            .iter()
+            .all(|n| n.parse::<usize>().is_ok_and(|n| n > 0 && n <= 10_000))
+    );
+    assert!(
+        page.attrs("#context-server p[data-count]", "data-count")[0]
+            .parse::<usize>()
+            .is_ok_and(|n| n > 0 && n <= 4_096)
+    );
+}
+
+#[tokio::test]
+async fn agent_context_follows_remembered_scope_but_explicit_user_scope_wins() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &id.to_string())]),
+        "http://localhost/ui/settings/context",
+    )
+    .await;
+    let scoped_cookie = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+
+    let remembered = app.get("/ui/settings/context", Some(&scoped_cookie)).await;
+    assert!(remembered.body.contains("acme/platform-infra"));
+    assert!(remembered.body.contains(&format!("scope={id}")));
+
+    let defaults = app
+        .get("/ui/settings/context?scope=user", Some(&scoped_cookie))
+        .await;
+    assert!(defaults.body.contains("Workspace defaults"));
+    assert!(!defaults.body.contains(&format!("scope={id}#section-agent")));
+}
+
+#[tokio::test]
 async fn a_project_edits_only_its_own_instructions_layer() {
     let app = app().await;
     let cookie = app.login().await;
