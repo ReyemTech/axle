@@ -2172,6 +2172,55 @@ async fn route_skips_held_sessions_and_takes_the_most_headroom_first() {
     assert_eq!(env.reserved_task(&held).await, None);
 }
 
+/// The note of `task`'s `routed` event.
+async fn routed_note(env: &Env, task: &axle::domain::Task) -> Option<String> {
+    env.store
+        .task_events(task.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == TaskEventKind::Routed)
+        .and_then(|e| e.note)
+}
+
+#[tokio::test]
+async fn route_notes_when_headroom_decided_the_pick() {
+    let env = Env::new().await;
+    let tight = env.session("tight").await;
+    let roomy = env.session("roomy").await;
+    let held = env.session("held").await;
+    for s in [&tight, &roomy, &held] {
+        env.idle(s).await;
+    }
+    limit_reading(&env, &tight, 60.0).await;
+    limit_reading(&env, &roomy, 34.0).await;
+    limit_reading(&env, &held, 90.0).await;
+
+    let first = env.task("first").await;
+    let out = env
+        .wake
+        .route(&first, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), roomy.session.id);
+    assert_eq!(
+        routed_note(&env, &first).await.as_deref(),
+        Some("Picked: most headroom (Claude 34% used)")
+    );
+    // `roomy` is reserved now; of `tight` and `held`, only `tight` is under the limit.
+    let second = env.task("second").await;
+    let out = env
+        .wake
+        .route(&second, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(routed_to(out), tight.session.id);
+    assert_eq!(
+        routed_note(&env, &second).await.as_deref(),
+        Some("Picked: only session under the limit")
+    );
+}
+
 #[tokio::test]
 async fn route_on_a_human_trigger_ranks_but_never_skips() {
     let env = Env::new().await;

@@ -2036,3 +2036,32 @@ async fn task_page_shows_latest_report_for_approved_specs() {
     );
     assert!(page.body.contains("0123456789abcdef"));
 }
+
+#[tokio::test]
+async fn task_history_shows_why_the_router_picked_a_session() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = app.task(&a, "Routed by headroom", None).await;
+    let routed = axle::domain::TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: t.id,
+        at: app.state.clock.now(),
+        actor: Actor::Human,
+        kind: axle::domain::TaskEventKind::Routed,
+        note: Some("Picked: most headroom (Claude 34% used)".into()),
+        payload: Some(serde_json::json!({
+            "session_id": a.session.id.to_string(),
+            "agent_id": a.agent.id.to_string(),
+        })),
+    };
+    app.state.store.append_task_event(&routed).await.unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let notes = select_texts(&page, ".event-note");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("Picked: most headroom (Claude 34% used)")),
+        "{notes:?}"
+    );
+}

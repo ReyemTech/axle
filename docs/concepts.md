@@ -396,7 +396,9 @@ first out as sessions go idle. A session whose account is at the project's
 `work.autonomy_limit_percent` is skipped; if every free session is, the task waits, with the
 note "held by the subscription limit". API-key sessions and sessions with no usable reading
 are never skipped; they go after those with a reading. A wake the human caused (**Start now**,
-an approved request) only ranks by headroom and skips nobody. A session whose wake failed, was held or was refused is not
+an approved request) only ranks by headroom and skips nobody. When headroom decided the
+pick, the `routed` event's note says so: "Picked: most headroom (Claude 34% used)" or
+"Picked: only session under the limit". A session whose wake failed, was held or was refused is not
 tried again for that task for an hour; after that it is tried again like any other.
 
 **Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold
