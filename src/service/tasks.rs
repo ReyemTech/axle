@@ -2866,13 +2866,25 @@ impl TaskService {
 
     /// Links `from` as a `follow-up` of `done`, recorded as `caller`'s change. Not held to
     /// `relate`'s creator-or-holder rule: the caller just completed `done`, and the open task
-    /// a follow-up matched may be another agent's. The link cap still holds.
+    /// a follow-up matched may be another agent's. The link cap still holds. A pair
+    /// already linked, of any kind, keeps its link.
     async fn link_follow_up(
         &self,
         caller: &Resolved,
         from: TaskId,
         done: TaskId,
     ) -> Result<(), TaskError> {
+        // One link per pair: relating would replace an existing one (a `blocked-by`, say)
+        // and drop what it means, so a pair already linked keeps its link.
+        if self
+            .store
+            .task_links(from)
+            .await?
+            .iter()
+            .any(|l| l.task_id == done || l.target_id == done)
+        {
+            return Ok(());
+        }
         let add = [(done, LinkKind::FollowUp)];
         let req = RelateRequest {
             task: from,

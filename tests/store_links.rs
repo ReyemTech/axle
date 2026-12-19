@@ -914,3 +914,41 @@ store_matrix!(
         assert_eq!(env.svc.related(work.id).await.unwrap().len(), 5);
     }
 );
+
+store_matrix!(
+    followup_keeps_an_existing_link_of_the_pair,
+    |store| async move {
+        let env = Env::new(store);
+        let creator = env.session("mac").await;
+        let worker = env.session("linux").await;
+        let work = env.task(Caller::Agent(&creator), "Ship login").await;
+        let waiter = env.task(Caller::Agent(&creator), "Roll out login").await;
+        env.relate(
+            Caller::Agent(&creator),
+            waiter.id,
+            &[(work.id, LinkKind::BlockedBy)],
+            &[],
+        )
+        .await
+        .unwrap();
+        env.svc.claim(&worker, work.id).await.unwrap();
+        let (_, filed) = env
+            .svc
+            .complete_with_followups(
+                &worker,
+                work.id,
+                done("shipped"),
+                followups(&["roll out login"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filed[0].1, FollowUpOutcome::Linked(waiter.id));
+        let links = env.svc.related(waiter.id).await.unwrap();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].link.kind,
+            LinkKind::BlockedBy,
+            "the dependency stands"
+        );
+    }
+);
