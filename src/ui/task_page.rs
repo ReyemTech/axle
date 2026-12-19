@@ -1599,16 +1599,26 @@ pub(super) async fn render_task_page_with(
             .as_ref()
             .map(crate::service::specs::of)
             .unwrap_or_default();
-        let check = store
-            .task_events_page(id, Some(TaskEventKind::Checked), None, 1)
-            .await?
-            .into_iter()
-            .next()
-            .filter(|event| {
+        let mut before = None;
+        let check = loop {
+            const CHECK_PAGE_SIZE: u32 = 32;
+            let page = store
+                .task_events_page(id, Some(TaskEventKind::Checked), before, CHECK_PAGE_SIZE)
+                .await?;
+            let next_before = page.last().map(|event| event.id);
+            let page_len = page.len();
+            if let Some(clean) = page.into_iter().find(|event| {
                 event.payload.as_ref().is_some_and(|p| {
                     p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true)
                 })
-            });
+            }) {
+                break Some(clean);
+            }
+            if page_len < CHECK_PAGE_SIZE as usize {
+                break None;
+            }
+            before = next_before;
+        };
         if approved.is_empty() {
             None
         } else {
