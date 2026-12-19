@@ -224,9 +224,10 @@ time, session, agent, trigger and context % itself.
 
 `session_handoff { action: "save", body }` (new MCP tool, below): the body (≤ 32 KiB,
 trimmed, not empty) is stored, state `composing`/`requested` → `saved`, guarded on the state.
-Without a live handoff for the calling session the call is refused: "No handoff was
-requested for this session. Handoffs start from Axle (context, task done, or the owner's
-Hand off button)." The answer tells the agent what happens next, and so what to say:
+Without a live handoff for the calling session the call is refused unless it names a
+`reason` (`user` or `context`, see the non-goals): "No handoff was requested for this
+session. If your user asked for one, save with `reason: "user"`; if your context is full,
+with `reason: "context"`." The answer tells the agent what happens next, and so what to say:
 
 - A planned (driver available): "Saved. Axle will clear this session and continue in a fresh
   one with this handoff. End your turn now."

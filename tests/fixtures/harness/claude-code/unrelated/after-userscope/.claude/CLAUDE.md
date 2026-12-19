@@ -31,6 +31,6 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - A follow-up you claim on another agent's PR: follow its body; never take over the parent task.
 - Give a task a priority (low or high) when it is not normal; no [P0]-[P3] in titles. Only the human sets urgent.
 - Link follow-ups and duplicates with task_update `related`.
-- Write a session handoff only when Axle asks or your user asks, and save it with `session_handoff`. When Axle did not ask, add `reason: "user"` if your user asked, or `reason: "context"` only when you start one yourself because your context is full (Axle refuses it unless the project allows it).
+- Write a session handoff only when Axle or your user asks; save it with `session_handoff` (unasked by Axle: `reason: "user"`, or `reason: "context"` if your context is full).
 - When Axle says axl is outdated, ask the user whether to upgrade; only after a yes, run `axl upgrade --yes` (nothing else), then ask them to restart the session.
 # <<< axle <<<

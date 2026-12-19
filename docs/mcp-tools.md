@@ -1237,8 +1237,8 @@ turn now."
 
 `origin` is `user` or `context` for a handoff the agent started itself, `null` otherwise.
 
-Errors: `No handoff was requested for this session. If your user asked for one, save with
-`reason: "user"`; if your context is full, with `reason: "context"`.` (a save Axle did not ask
+Errors: ``No handoff was requested for this session. If your user asked for one, save with
+`reason: "user"`; if your context is full, with `reason: "context"`.`` (a save Axle did not ask
 for, without a `reason`), `This session's handoff is already saved.`, `This project does not
 let agents start a handoff for a full context (handoff.enabled and handoff.on_context). Keep
 working.`, `Your context was 30% full at your last stop; keep working.`, `Unknown reason "…":

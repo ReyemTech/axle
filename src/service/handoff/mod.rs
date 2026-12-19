@@ -357,16 +357,11 @@ impl HandoffService {
         if body.len() > rules::BODY_MAX {
             return Ok(Err(SaveError::TooLong));
         }
-        // The tool call proves a turn is running: a store that missed its busy report is told
-        // now, so that report arriving late is no new turn after the save (`rules::outdated`).
-        // Before a start, so the busy session gets no compose wake for it.
-        if let Some(s) = self.store.get_session(session).await?
-            && s.turn_state != TurnState::Busy
-        {
-            self.wake.on_turn(session, TurnState::Busy).await?;
-        }
         let live = match self.store.live_handoff(session).await? {
-            Some(live) => live,
+            Some(live) => {
+                self.mark_busy(session).await?;
+                live
+            }
             None => match origin {
                 None => return Ok(Err(SaveError::NotRequested)),
                 Some(o) => match self.start(session, o).await? {
@@ -399,6 +394,17 @@ impl HandoffService {
         Ok(Ok((h, self.reset_mode(session).await?)))
     }
 
+    /// The save's tool call proves a turn is running: a store that missed its busy report is
+    /// told now, so that report arriving late is no new turn after the save (`rules::outdated`).
+    async fn mark_busy(&self, session: SessionId) -> StoreResult<()> {
+        if let Some(s) = self.store.get_session(session).await?
+            && s.turn_state != TurnState::Busy
+        {
+            self.wake.on_turn(session, TurnState::Busy).await?;
+        }
+        Ok(())
+    }
+
     /// A handoff the agent starts itself, with `origin` (see [`Self::save_as`]): a `requested`
     /// row (trigger and requested_by `human`) its save moves on at once.
     async fn start(
@@ -429,6 +435,8 @@ impl HandoffService {
                 return Ok(Err(SaveError::ContextLow(p)));
             }
         }
+        // Before the request, so the busy session gets no compose wake for it.
+        self.mark_busy(session).await?;
         let asked = self
             .ask(
                 session,
@@ -899,7 +907,9 @@ impl HandoffService {
             })
             .await?
             .into_iter()
-            .find(|h| h.trigger == HandoffTrigger::Context);
+            .find(|h| {
+                h.trigger == HandoffTrigger::Context || h.origin == Some(HandoffOrigin::Context)
+            });
         let low_at = self
             .store
             .session_runtime(&[session])
@@ -1170,7 +1180,7 @@ impl HandoffService {
                     cancelled.requested_by,
                     cancelled.task_id,
                     Some(text::REASKED),
-                    cancelled.origin,
+                    None,
                 )
                 .await?;
         }

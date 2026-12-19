@@ -617,6 +617,17 @@ store_matrix!(
         assert_eq!(h.state, HandoffState::Saved);
         assert_eq!(h.origin, Some(HandoffOrigin::Context));
         assert_eq!(h.context_percent, Some(85.0));
+        // The owner cancels it: it was this context episode's handoff, so the Stop that
+        // follows does not ask for another.
+        env.state.handoff.cancel(h.id, "no").await.unwrap();
+        assert_eq!(env.stop_at(&a, 86.0).await, None);
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         // No reading: allowed.
         let b = env.session().await;
         let (h, _) = save(b.session.id).await.unwrap();
