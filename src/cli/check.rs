@@ -72,6 +72,8 @@ pub async fn run(args: CheckArgs) -> ExitCode {
             eprintln!("axl check: no rule `{id}`; its reason is ignored");
         }
     }
+    // Read before the rules run: a rule that writes files must not make the tree it saw dirty.
+    let dirty = check::git::dirty(&root);
     let report = check::check(&root, diff, &rules, &reasons).await;
     // Write errors (a closed pipe) are ignored: the exit code still tells a block.
     let text = if args.json {
@@ -83,7 +85,7 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         format!("{}\n{}", report::human(&report), report::markdown(&report))
     };
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
-    eprintln!("{}", record(&root, &report).await);
+    eprintln!("{}", record(&root, &report, dirty).await);
     if report.blocked() {
         ExitCode::FAILURE
     } else {
@@ -95,8 +97,13 @@ pub async fn run(args: CheckArgs) -> ExitCode {
 const RECORD_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Posts `report` to the server and says what became of it, in one line.
-async fn record(root: &Path, report: &check::Report) -> String {
-    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report)).await {
+async fn record(root: &Path, report: &check::Report, dirty: bool) -> String {
+    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report, dirty)).await {
+        Ok(Ok(tasks)) if dirty && !tasks.is_empty() => format!(
+            "axl check: recorded on {} with uncommitted changes, so it does not pass this \
+             head; commit, then check again",
+            tasks.join(", ")
+        ),
         Ok(Ok(tasks)) if tasks.is_empty() => {
             "axl check: not recorded: this session holds no task on this branch".into()
         }
@@ -106,7 +113,7 @@ async fn record(root: &Path, report: &check::Report) -> String {
     }
 }
 
-async fn post(root: &Path, report: &check::Report) -> Result<Vec<String>, String> {
+async fn post(root: &Path, report: &check::Report, dirty: bool) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Reply {
         tasks: Vec<String>,
@@ -133,7 +140,7 @@ async fn post(root: &Path, report: &check::Report) -> Result<Vec<String>, String
     body["session_id"] = serde_json::json!(session.session_id);
     body["branch"] = serde_json::json!(branch);
     // A run on uncommitted changes checked a tree no push carries: it never passes `head`.
-    body["dirty"] = serde_json::json!(check::git::dirty(root));
+    body["dirty"] = serde_json::json!(dirty);
     let client = reqwest::Client::builder()
         .default_headers(session.client_headers())
         .timeout(RECORD_TIMEOUT)

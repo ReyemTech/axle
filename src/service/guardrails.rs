@@ -103,7 +103,11 @@ pub fn note(head: &str, report: &Report, dirty: bool) -> String {
     format!(
         "axl check on {}{}: {} pass, {} overridden, {} blocking, {} skipped",
         short(head),
-        if dirty { " with uncommitted changes" } else { "" },
+        if dirty {
+            " with uncommitted changes"
+        } else {
+            ""
+        },
         count(Status::Pass),
         count(Status::Override),
         count(Status::Block),

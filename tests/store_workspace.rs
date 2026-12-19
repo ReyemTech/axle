@@ -1044,7 +1044,10 @@ store_matrix!(
             vec![on_branch.id]
         );
         let first = env.store.latest_check(on_branch.id, &h1).await.unwrap();
-        assert_eq!(first.as_ref().unwrap().payload.as_ref().unwrap()["passed"], false);
+        assert_eq!(
+            first.as_ref().unwrap().payload.as_ref().unwrap()["passed"],
+            false
+        );
         env.clock.advance(Duration::seconds(1));
         for _ in 0..2 {
             env.svc
@@ -1085,18 +1088,40 @@ store_matrix!(
             .record_check(&a, "feat/x", &check_report(&h1, Status::Pass, None), true)
             .await
             .unwrap();
-        let dirty = env.store.latest_check(on_branch.id, &h1).await.unwrap().unwrap();
+        let dirty = env
+            .store
+            .latest_check(on_branch.id, &h1)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(dirty.payload.as_ref().unwrap()["passed"], false);
         assert_eq!(dirty.payload.as_ref().unwrap()["dirty"], true);
 
         // Another head has none; another session's task got nothing.
-        assert!(env.store.latest_check(on_branch.id, &h2).await.unwrap().is_none());
-        assert!(env.store.latest_check(elsewhere.id, &h1).await.unwrap().is_none());
+        assert!(
+            env.store
+                .latest_check(on_branch.id, &h2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.store
+                .latest_check(elsewhere.id, &h1)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // A bad head is refused.
         assert!(matches!(
             env.svc
-                .record_check(&a, "feat/x", &check_report("abc", Status::Pass, None), false)
+                .record_check(
+                    &a,
+                    "feat/x",
+                    &check_report("abc", Status::Pass, None),
+                    false
+                )
                 .await,
             Err(TaskError::InvalidField { .. })
         ));

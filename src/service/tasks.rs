@@ -2762,7 +2762,10 @@ impl TaskService {
         };
         match self.store.insert_message(&note, None).await {
             Ok(stored) => self.message_created(&stored).await,
-            Err(e) => eprintln!("axl: failed to note an unchecked completion of {}: {e}", task.id),
+            Err(e) => eprintln!(
+                "axl: failed to note an unchecked completion of {}: {e}",
+                task.id
+            ),
         }
     }
 
@@ -2836,10 +2839,7 @@ impl TaskService {
                     project_id: Some(task.project_id),
                     from: actor_of(caller),
                     to: Address::Task(task.id),
-                    subject: Some(format!(
-                        "guardrail override: {rule} at {}",
-                        g::short(&head)
-                    )),
+                    subject: Some(format!("guardrail override: {rule} at {}", g::short(&head))),
                     body: format!(
                         "Rule `{rule}` was overridden at {}: {reason}",
                         g::short(&head)

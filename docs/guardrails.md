@@ -117,7 +117,9 @@ what `task_complete` does when the task's pushed head has no passing or overridd
 | `block` | refuses, naming the head; run `axl check` (with `--reason` for a rule you override) and retry. |
 
 A result counts only for a clean tree: a run with uncommitted changes (or untracked files)
-is recorded but never passes, since no push carries that tree. Commit, then check.
+is recorded but never passes, since no push carries that tree. Commit, then check. The
+tree is read before the rules run, so a rule that writes files does not count. Keep
+scratch files out of the worktree or in `.gitignore`.
 
 A task with no recorded push is never held. The delivery engine's auto-complete is not
 gated: it already needs a clean review. `block` is a nudge, not a security boundary: the

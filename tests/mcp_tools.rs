@@ -5262,7 +5262,12 @@ store_matrix!(
 
         // No push yet: nothing to gate.
         let unpushed = claimed().await;
-        ok(&agent, "task_complete", json!({"id": unpushed, "summary": "x"})).await;
+        ok(
+            &agent,
+            "task_complete",
+            json!({"id": unpushed, "summary": "x"}),
+        )
+        .await;
 
         // Pushed, no check: refused, naming the head and the way out.
         let id = claimed().await;
@@ -5274,15 +5279,28 @@ store_matrix!(
         assert!(text.contains(&head[..12]), "{text}");
 
         // A blocking check keeps it refused; a bad report is a 400.
-        let (status, body) = v1_post(&server, "checks", check_body(&session, &head, "block", None)).await;
+        let (status, body) = v1_post(
+            &server,
+            "checks",
+            check_body(&session, &head, "block", None),
+        )
+        .await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["tasks"],
             json!([short_id(id.parse::<TaskId>().unwrap())])
         );
-        assert!(call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await.0);
-        let (status, _) =
-            v1_post(&server, "checks", check_body(&session, &head, "override", None)).await;
+        assert!(
+            call(&agent, "task_complete", json!({"id": id, "summary": "x"}))
+                .await
+                .0
+        );
+        let (status, _) = v1_post(
+            &server,
+            "checks",
+            check_body(&session, &head, "override", None),
+        )
+        .await;
         assert_eq!(status, 400);
 
         // A passing run on uncommitted changes does not count for the pushed head.
@@ -5290,7 +5308,11 @@ store_matrix!(
         dirty["dirty"] = json!(true);
         let (status, body) = v1_post(&server, "checks", dirty).await;
         assert_eq!(status, 200, "{body}");
-        assert!(call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await.0);
+        assert!(
+            call(&agent, "task_complete", json!({"id": id, "summary": "x"}))
+                .await
+                .0
+        );
 
         // An override with a reason lets it through.
         let (status, body) = v1_post(
@@ -5306,14 +5328,21 @@ store_matrix!(
         enforce("warn").await;
         let warned = claimed().await;
         push().await;
-        ok(&agent, "task_complete", json!({"id": warned, "summary": "x"})).await;
+        ok(
+            &agent,
+            "task_complete",
+            json!({"id": warned, "summary": "x"}),
+        )
+        .await;
         let thread = server
             .store
             .task_thread(warned.parse().unwrap())
             .await
             .unwrap();
         assert!(
-            thread.iter().any(|m| m.body.contains("guardrails.enforce = warn")),
+            thread
+                .iter()
+                .any(|m| m.body.contains("guardrails.enforce = warn")),
             "{thread:?}"
         );
     }
