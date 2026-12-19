@@ -193,6 +193,8 @@ one line on stderr, checks nothing and exits 0:
 
 A rule that times out is not a problem of `axl`'s: it blocks like any other failure.
 
-An interrupted check does not pass either. On Ctrl-C (SIGINT) or SIGTERM while a rule runs,
-`axl check` kills the rule's process group, waits for it, and exits 130 (SIGINT) or 143
-(SIGTERM).
+An interrupted check does not pass either. On Ctrl-C (SIGINT), SIGTERM, SIGHUP (a closed
+terminal) or SIGQUIT while a rule or a reviewer runs, `axl check` kills its process group
+(both reviewers' groups for a question), waits for it, and exits 128 plus the signal's
+number: 130 (SIGINT), 143 (SIGTERM), 129 (SIGHUP) or 131 (SIGQUIT). SIGKILL cannot be
+caught: a reviewer then runs on until it ends by itself.

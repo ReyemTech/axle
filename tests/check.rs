@@ -839,10 +839,11 @@ fn an_interrupted_check_stops_the_reviewers() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // SIGHUP (a closed terminal) stops it like SIGINT; the reviewers are in their own group.
     // SAFETY: plain kill(2) on the axl child this test spawned.
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(129), "{}", stderr(&out));
     assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
     for sleeper in sleepers() {
         let gone = (0..100).any(|_| {

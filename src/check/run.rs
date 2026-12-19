@@ -153,6 +153,10 @@ pub async fn run(
 pub struct Stop {
     int: Option<Signal>,
     term: Option<Signal>,
+    // A closed terminal (SIGHUP) or Ctrl-\ (SIGQUIT) must not leave a rule or reviewer group
+    // running either: it is no longer in axl's group.
+    hup: Option<Signal>,
+    quit: Option<Signal>,
 }
 
 impl Stop {
@@ -160,10 +164,13 @@ impl Stop {
         Stop {
             int: signal(SignalKind::interrupt()).ok(),
             term: signal(SignalKind::terminate()).ok(),
+            hup: signal(SignalKind::hangup()).ok(),
+            quit: signal(SignalKind::quit()).ok(),
         }
     }
 
-    /// The exit code for the first signal: 130 for SIGINT, 143 for SIGTERM.
+    /// The exit code for the first signal: 128 + its number (130 SIGINT, 143 SIGTERM, 129
+    /// SIGHUP, 131 SIGQUIT).
     pub(super) async fn recv(&mut self) -> i32 {
         async fn on(sig: &mut Option<Signal>) {
             match sig {
@@ -176,6 +183,8 @@ impl Stop {
         tokio::select! {
             () = on(&mut self.int) => 130,
             () = on(&mut self.term) => 143,
+            () = on(&mut self.hup) => 129,
+            () = on(&mut self.quit) => 131,
         }
     }
 }

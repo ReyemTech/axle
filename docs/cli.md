@@ -507,8 +507,8 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
 | `--json` | Print the result as JSON instead of the tables and the blocks; specs are under `specs`. |
 
 - **Exit 1** when a rule blocks and has no reason, or a spec is `xpass` or `fail`; exit 0
-  otherwise. Ctrl-C or SIGTERM
-  stops the running rule (its whole process group) and exits 130 or 143.
+  otherwise. Ctrl-C, SIGTERM, SIGHUP or SIGQUIT stops the running rule or reviewers (their
+  whole process groups) and exits 128 plus the signal's number (130, 143, 129 or 131).
 - **Fails open.** Outside a git repository, with no rules file and no spec file for the
   branch, with an invalid rules or spec file, or on an error in `axl`, it prints one line on
   stderr, skips what it could not check and exits 0.
