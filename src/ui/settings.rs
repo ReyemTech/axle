@@ -511,6 +511,12 @@ impl RowContext {
                 .collect();
             r.fields = preset_fields(&e.value, &order);
         }
+        if matches!(e.spec.kind, Kind::Schedules) && r.editable {
+            let order: Vec<&str> = (0..)
+                .map_while(|i| posted.and_then(|f| form_field(f, key, &format!("s{i}:name"))))
+                .collect();
+            r.fields = schedule_fields(&e.value, &order);
+        }
         if matches!(e.spec.kind, Kind::PlanningModels) {
             r.reported = reported_lines(&self.reported);
         }
@@ -695,6 +701,8 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("ui.theme", "system") => "Follow the system",
         ("ui.board_delivery_layout", "single") => "One Shipping column",
         ("ui.board_delivery_layout", "stages") => "A column per stage",
+        ("work.schedules.if_open", "skip") => "Skip this run",
+        ("work.schedules.if_open", "stack") => "Create another task",
         ("work.autonomy", "resume") => "Resume held tasks",
         ("work.autonomy", "pickup") => "Resume and pick up",
         ("work.autonomy", "chain") => "Resume, pick up and chain",
@@ -1277,16 +1285,8 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         // One group per preset, then an empty one: naming it adds a preset, clearing a
         // preset's name removes it.
         Kind::RiskPresets => preset_fields(v, &[]),
-        // Edited as JSON until it has a form of its own.
-        Kind::Schedules => vec![Field {
-            name: "value".into(),
-            label: "Schedules (JSON)",
-            control: "textarea",
-            value: serde_json::to_string_pretty(v).unwrap_or_default(),
-            placeholder: r#"{"triage": {"title": "Triage new issues", "when": "daily 09:00"}}"#,
-            rows: 8,
-            ..Field::default()
-        }],
+        // One group per schedule, then an empty one, as for presets.
+        Kind::Schedules => schedule_fields(v, &[]),
         Kind::LabelPolicy => {
             let names = v
                 .get("names")
@@ -1423,6 +1423,87 @@ fn preset_fields(v: &Value, order: &[&str]) -> Vec<Field> {
                 "New preset: name it to add it".into()
             } else {
                 format!("Preset {name}: clear its name to remove it")
+            };
+            if let Some(last) = group.last_mut() {
+                last.group_end = true;
+            }
+            group
+        })
+        .collect()
+}
+
+/// `work.schedules` as one group per schedule, posted ones first in `order`, then an empty
+/// group: naming it adds a schedule, clearing a name removes it.
+fn schedule_fields(v: &Value, order: &[&str]) -> Vec<Field> {
+    let empty = json!({});
+    let all = v.as_object();
+    let posted = order.iter().filter_map(|n| Some((*n, all?.get(*n)?)));
+    let rest = all
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| !order.contains(&n.as_str()))
+        .map(|(n, s)| (n.as_str(), s));
+    let priorities = crate::domain::Priority::ALL.map(|p| p.as_str());
+    posted
+        .chain(rest)
+        .chain([("", &empty)])
+        .enumerate()
+        .flat_map(|(i, (name, s))| {
+            let at = |field: &str| format!("s{i}:{field}");
+            let str_of = |f: &str| str_at(s, f).unwrap_or_default();
+            let mut group = vec![
+                text_field(&at("name"), "Name", name, "triage"),
+                text_field(
+                    &at("title"),
+                    "Task title",
+                    str_of("title"),
+                    "Triage new issues",
+                ),
+                text_field(
+                    &at("when"),
+                    "When (daily 09:00, weekly mon 09:00, monthly 1 09:00, or 5-field cron)",
+                    str_of("when"),
+                    "daily 09:00",
+                ),
+                Field {
+                    name: at("body"),
+                    label: "Task body",
+                    control: "textarea",
+                    value: str_of("body").to_string(),
+                    rows: 3,
+                    ..Field::default()
+                },
+                select(
+                    &at("if_open"),
+                    "While the last one is open",
+                    choices(
+                        "work.schedules.if_open",
+                        crate::settings::SCHEDULE_IF_OPEN,
+                        Some(str_at(s, "if_open").unwrap_or("skip")),
+                    ),
+                ),
+                select(
+                    &at("priority"),
+                    "Priority",
+                    choices(
+                        "work.schedules.priority",
+                        &priorities,
+                        Some(str_at(s, "priority").unwrap_or("normal")),
+                    ),
+                ),
+                Field {
+                    name: at("start_now"),
+                    label: "Start it at once (route it to an agent)",
+                    control: "check",
+                    value: "on".into(),
+                    checked: s.get("start_now").and_then(Value::as_bool) == Some(true),
+                    ..Field::default()
+                },
+            ];
+            group[0].group = if name.is_empty() {
+                "New schedule: name it to add it".into()
+            } else {
+                format!("Schedule {name}: clear its name to remove it")
             };
             if let Some(last) = group.last_mut() {
                 last.group_end = true;
@@ -1603,7 +1684,11 @@ fn row(
         ),
         json: if matches!(
             e.spec.kind,
-            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy | Kind::PlanningModels
+            Kind::RiskTiers
+                | Kind::RiskPresets
+                | Kind::LabelPolicy
+                | Kind::PlanningModels
+                | Kind::Schedules
         ) {
             serde_json::to_string_pretty(&e.value).unwrap_or_default()
         } else {
@@ -1685,8 +1770,9 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
-        | Kind::Instructions
-        | Kind::Schedules => "value",
+        | Kind::Instructions => "value",
+        // The empty group is always there, so `s0:name` is always posted.
+        Kind::Schedules => "s0:name",
         // The empty group is always there, so `p0:name` is always posted.
         Kind::RiskPresets => "p0:name",
         Kind::LabelPolicy => "mode",
@@ -1807,6 +1893,38 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
                 .collect();
             crate::settings::risk_presets_from_fields(&groups)
                 .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
+        }
+        // One group per schedule (`s<i>:name`, …), up to the first index not posted; a
+        // blank name drops its group. A client may still post the whole value as JSON.
+        Kind::Schedules if form_field(form, key, "s0:name").is_some() => {
+            let mut out = serde_json::Map::new();
+            for i in 0.. {
+                let at = |f: &str| format!("s{i}:{f}");
+                let Some(name) = form_field(form, key, &at("name")) else {
+                    break;
+                };
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if out.contains_key(name) {
+                    return Err(UiError::Invalid(format!(
+                        "Not saved: two schedules are named {name}."
+                    )));
+                }
+                out.insert(
+                    name.to_string(),
+                    json!({
+                        "title": get(&at("title")),
+                        "body": untrimmed(form, key, &at("body")).replace("\r\n", "\n"),
+                        "when": get(&at("when")),
+                        "if_open": get(&at("if_open")),
+                        "start_now": get(&at("start_now")) == "on",
+                        "priority": get(&at("priority")),
+                    }),
+                );
+            }
+            Value::Object(out)
         }
         Kind::Schedules => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!(
