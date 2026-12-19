@@ -828,6 +828,85 @@ async fn warns_on_a_branch_another_sessions_followup_is_fixing() {
     assert!(err.contains(&want), "{err}");
 }
 
+/// A push to a fork (another repository than the PR's) warns only when the PR's head is in a
+/// fork. git hands the hook an `insteadOf`-rewritten URL, so the guard is called directly with
+/// the GitHub-shaped one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warns_on_a_fork_push_when_the_prs_head_is_in_a_fork() {
+    use axle::bridge::project::Env;
+    use axle::store::{PrKey, SnapshotWrite};
+    let (state, token, server, mine, other, _db) = live().await;
+    let t = Temp::new();
+    let repo = repo(&t);
+    ok(&git(&repo, &t.home(), &["switch", "-qc", "fix-me"], &[]));
+    followup_held(&state, mine, other).await;
+    as_session(&t, &server, mine);
+    // In process, the guard looks for the session from this process's parent up.
+    let file = |pid| axle::bridge::session_file::path(&t.home(), pid);
+    std::fs::copy(
+        file(std::process::id()),
+        file(std::os::unix::process::parent_id()),
+    )
+    .unwrap();
+    let env = Env::from_pairs([("AXL_TOKEN", token.as_str()), ("AXL_HOST", "mac")]);
+    let fork_url = Some("https://github.com/someone/platform-infra.git");
+    let home = t.home();
+    let push = || axle::hook::guard::pre_push(&repo, Some(&home), &env, "", fork_url);
+
+    let check = || async {
+        let v: Value = reqwest::Client::new()
+            .post(format!("{server}/v1/reservations/check"))
+            .bearer_auth(&token)
+            .json(&json!({"host": "mac", "project_key": PROJECT, "paths": []}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v
+    };
+
+    // No snapshot says it is a fork: another repository is left out.
+    assert_eq!(check().await["fixing"][0]["fork"], false);
+    let lines = push().await;
+    assert!(lines.is_empty(), "{lines:?}");
+
+    let snapshot = json!({ "change": {
+        "source_branch": "fix-me", "cross_repository": true, "target_branch": "main"
+    } });
+    state
+        .store
+        .upsert_pr_snapshot(&SnapshotWrite {
+            key: &PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/platform-infra".into(),
+                number: 7,
+            },
+            head_sha: "aa1",
+            base_sha: "base0",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &snapshot,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: state.clock.now(),
+        })
+        .await
+        .unwrap();
+    let reply = check().await;
+    assert_eq!(reply["fixing"][0]["fork"], true, "{reply}");
+    let lines = push().await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("axl guard: PR #7's branch"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn a_chained_pre_push_hook_still_reads_the_refs() {
     let t = Temp::new();
