@@ -26,4 +26,9 @@
 </section>
 {% endif %}{% if label_permission_notice %}<aside class="notice warning" role="status"><strong>Pull-request labels need GitHub permission.</strong> The GitHub App was denied label management. Grant <strong>Issues: write</strong> to the App and approve the updated installation permissions; the engine will retry on a new push.</aside>{% endif %}{% include "_engine_guard.html" %}{% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
+{% if tab == "registry" %}<section class="engine-registry" aria-labelledby="engine-registry-title">
+  <h2 id="engine-registry-title">Built-in rules</h2>
+  <p class="muted">Built-in rules are part of Axle. The state column shows which component currently acts for each rule.</p>
+  {{ registry_table }}
+</section>{% endif %}
 {% endblock %}

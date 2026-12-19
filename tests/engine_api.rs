@@ -227,7 +227,40 @@ async fn reads_need_a_principal_and_serve_the_engine_page() {
     let rule = |id: &str| rules.iter().find(|r| r["id"] == id).unwrap().clone();
     assert_eq!(rule("ci_note")["owner"], "engine");
     assert_eq!(rule("ci_note")["builtin"], true);
+    assert!(
+        rule("ci_note")["description"]
+            .as_str()
+            .unwrap()
+            .contains("CI")
+    );
+    assert_eq!(rule("ci_note")["settings"], json!([]));
+    assert!(
+        rule("findings_note")["description"]
+            .as_str()
+            .unwrap()
+            .contains("review threads")
+    );
+    assert_eq!(rule("findings_note")["settings"], json!([]));
+    assert_eq!(rule("stage_merged")["settings"], json!([]));
+    assert_eq!(
+        rule("stage_merged")["configuration"],
+        "Project delivery stages"
+    );
+    for builtin in rules.iter().filter(|r| r["builtin"] == true) {
+        assert_ne!(
+            builtin["description"], "An embedder supplied rule.",
+            "{} needs built-in metadata",
+            builtin["id"]
+        );
+        assert!(builtin["settings"].is_array(), "{}", builtin["id"]);
+        assert!(builtin["configuration"].is_string(), "{}", builtin["id"]);
+    }
     assert_eq!(rule("acme.ping")["owner"], "shadow");
+    assert_eq!(
+        rule("acme.ping")["description"],
+        "An embedder supplied rule."
+    );
+    assert_eq!(rule("acme.ping")["settings"], json!([]));
     let (status, _) = get(&app, "/v1/engine/rules?project=nope", "viewer").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

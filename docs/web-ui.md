@@ -533,6 +533,10 @@ decided and did (it runs whenever a GitHub credential is configured, see
 a pull request. Engine status and history are server-wide, regardless of the selected project
 scope, because the engine runs and reconciles across the server.
 
+The **Registry** tab lists built-in rules, their descriptions, settings keys and project
+configuration. Each entry is marked **built-in** and shows whether the engine acts for it.
+`GET /v1/engine/rules` returns the same description and settings metadata with each rule.
+
 On the **Health** tab, under its panel, **Auto-merge follow-up guard** lists each project
 whose auto-merge and [follow-up guard](delivery.md#the-follow-up-guard) are on: the guard's
 mode, the follow-up rate over the last 30 days (follow-ups of merges), the threshold and

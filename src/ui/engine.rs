@@ -4,7 +4,7 @@
 //! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
 //! runtime for that scope. The old Shadow tab's URL redirects to Activity.
 
-use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
+use super::components::{Cell, Column, DataTable, Nav, PickerOptions, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -38,6 +38,7 @@ const NOTICES_MAX: u32 = 50;
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
     ("health", "Health", "/ui/engine"),
     ("activity", "Activity", "/ui/engine/activity"),
+    ("registry", "Registry", "/ui/engine/registry"),
 ];
 
 const OUTCOMES: [ActionOutcome; 4] = [
@@ -183,6 +184,7 @@ struct EnginePage {
     /// refresh URL.
     health: Option<(String, &'static str, String)>,
     owners: Vec<OwnerRow>,
+    registry_table: DataTable,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
     label_permission_notice: bool,
@@ -323,6 +325,51 @@ async fn page(
     } else {
         (Vec::new(), false)
     };
+    let registry_table = if tab == "registry" {
+        state
+            .engine_api()
+            .rule_views(&defaults)
+            .into_iter()
+            .filter(|r| r.builtin)
+            .fold(
+                DataTable::new(
+                    "Built-in engine rules",
+                    vec![
+                        Column::text("Rule"),
+                        Column::mono("ID"),
+                        Column::text("Description"),
+                        Column::text("Settings"),
+                        Column::text("Project configuration"),
+                        Column::text("State"),
+                    ],
+                    "No built-in rules registered.",
+                ),
+                |table, rule| {
+                    table.row(vec![
+                        Cell::new(format!("{} (built-in)", rule.label)),
+                        Cell::new(rule.id),
+                        Cell::new(rule.description),
+                        Cell::new(if rule.settings.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            rule.settings.join(", ")
+                        }),
+                        Cell::new(if rule.configuration.is_empty() {
+                            "None"
+                        } else {
+                            rule.configuration
+                        }),
+                        Cell::new(rule.owner_label),
+                    ])
+                },
+            )
+    } else {
+        DataTable::new(
+            "Built-in engine rules",
+            vec![Column::text("Rule")],
+            "No built-in rules registered.",
+        )
+    };
     html(&EnginePage {
         shell,
         now: state.clock.now(),
@@ -347,6 +394,7 @@ async fn page(
         activity,
         health,
         owners,
+        registry_table,
         overrides,
         stage_rules,
         label_permission_notice,
@@ -603,6 +651,14 @@ pub(super) async fn engine_page(
         q.stage_project,
     )
     .await
+}
+
+/// The read-only Registry tab: built-in delivery rules and their configuration metadata.
+pub(super) async fn registry_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
+    page(&state, session, "registry", None, None, None).await
 }
 
 /// `/ui/engine/health/panel`: the Health tab's panel alone, for the live refresh.

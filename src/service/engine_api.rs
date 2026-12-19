@@ -138,6 +138,9 @@ pub struct ShadowPage {
 pub struct RuleView {
     pub id: &'static str,
     pub label: &'static str,
+    pub description: &'static str,
+    pub settings: &'static [&'static str],
+    pub configuration: &'static str,
     pub builtin: bool,
     /// `engine` or `shadow`.
     pub owner: &'static str,
@@ -381,9 +384,13 @@ impl EngineApi {
             .iter()
             .map(|r| {
                 let o = owners::owner(e, r.id());
+                let (description, settings, configuration) = owners::metadata(r.id());
                 RuleView {
                     id: r.id(),
                     label: r.label(),
+                    description,
+                    settings,
+                    configuration,
                     builtin: owners::builtin(r.id()),
                     owner: o.as_str(),
                     owner_label: o.label(),

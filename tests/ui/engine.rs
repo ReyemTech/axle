@@ -221,12 +221,13 @@ async fn engine_tabs_mark_the_current_one() {
         ("/ui/engine", "Health"),
         ("/ui/engine/health", "Health"),
         ("/ui/engine/activity", "Activity"),
+        ("/ui/engine/registry", "Registry"),
     ] {
         let page = app.get(path, Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(
             select_texts(&page, "nav[aria-label='Engine views'] a"),
-            ["Health", "Activity"]
+            ["Health", "Activity", "Registry"]
         );
         assert_eq!(
             select_texts(
@@ -1191,6 +1192,28 @@ async fn engine_page_lists_rule_owners() {
     let text = page.text();
     assert!(text.contains("the setting `poller` is ignored"), "{text}");
     assert!(text.contains("review_round=engine"), "{text}");
+}
+
+#[tokio::test]
+async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/registry", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Registry"));
+    assert!(page.body.contains("CI note (built-in)"));
+    let ci = page.body.find("ci_note").expect("CI note row");
+    let auto_merge = page.body.find("auto_merge").expect("auto-merge row");
+    assert!(
+        ci < auto_merge,
+        "built-ins retain engine registration order"
+    );
+    assert!(page.body[ci..].contains("Reports failed or pending CI checks"));
+    assert!(page.body.contains("Project configuration"));
+    assert!(page.body.contains("review threads"));
+    assert!(page.body.contains("Project delivery stages"));
+    assert!(page.body.contains("delivery.auto_merge"));
+    assert!(page.body[ci..].contains("Engine acts"));
 }
 
 #[tokio::test]

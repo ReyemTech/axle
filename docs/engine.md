@@ -393,6 +393,10 @@ embedder's rule to `engine` or `shadow` with `PUT /v1/engine/rules/{rule}` or `a
 set-rule`; built-in rules cannot be changed. `POST /v1/engine/actions` performs an
 embedder's custom action by hand, once per `Idempotency-Key`.
 
+The rules response and `axl engine rules` include each rule's description and the settings
+that affect it. Project delivery stages are listed separately from settings. Custom rules
+without metadata use a neutral description and an empty settings list.
+
 ### Failure classes
 
 The class shows on the Health tab (failed observes), the Activity tab (failed sends) and the

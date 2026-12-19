@@ -207,7 +207,22 @@ fn print(args: &EngineArgs, body: &Value, out: &mut dyn Write) {
         }
         EngineArgs::Rules { .. } => {
             for r in body["rules"].as_array().into_iter().flatten() {
+                let settings = r["settings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let configuration = s(r, "configuration");
                 let _ = writeln!(out, "{}  {}  {}", s(r, "id"), s(r, "owner"), s(r, "why"));
+                let _ = writeln!(out, "  {}", s(r, "description"));
+                if !settings.is_empty() {
+                    let _ = writeln!(out, "  settings: {settings}");
+                }
+                if !configuration.is_empty() {
+                    let _ = writeln!(out, "  project configuration: {configuration}");
+                }
             }
         }
         EngineArgs::SetRule { rule, owner, .. } => {
