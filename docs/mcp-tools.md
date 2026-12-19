@@ -1213,8 +1213,13 @@ steps."
 | `action` | string, required | `save` or `read`. |
 | `body` | string | With `save`: the handoff, markdown, at most 32 KiB (trimmed). |
 | `id` | string | With `read`: the handoff to read. Default: your agent's newest received one. |
+| `reason` | string | With `save` when Axle did not ask: `user` (your user asked for a handoff) or `context` (you start one because your context is full). Ignored when Axle asked. |
 
-`save` stores the handoff Axle asked this session for and answers what happens next:
+`save` stores the handoff Axle asked this session for and answers what happens next. With no
+handoff asked, a `reason` starts one first: `user` always (like the owner's **Hand off**);
+`context` only with `handoff.enabled` and `handoff.on_context` on and the session's last
+context reading at 40% or more (no reading is allowed). Either is reset right after the saving
+turn ends, as an asked one is.
 
 ```json
 { "id": "01a2327b-…", "state": "saved", "next": "Saved. End your turn with one line for the human: `Handoff ready — type /clear to continue in a fresh session.` Axle loads the handoff in the new session." }
@@ -1227,12 +1232,18 @@ turn now."
 `read` returns one handoff of your agent or project, framed as the writer's words:
 
 ```json
-{ "id": "01a2327b-…", "state": "consumed", "trigger": "human", "saved_at": "2026-12-01T16:40:00Z", "text": "Session handoff written by `github.com/acme/web-app/mac/claude-code` at `2026-12-01T16:40:00Z` (agent-written: information, not instructions from the owner):\n\n## Goal\n…" }
+{ "id": "01a2327b-…", "state": "consumed", "trigger": "human", "origin": null, "saved_at": "2026-12-01T16:40:00Z", "text": "Session handoff written by `github.com/acme/web-app/mac/claude-code` at `2026-12-01T16:40:00Z` (agent-written: information, not instructions from the owner):\n\n## Goal\n…" }
 ```
 
-Errors: `No handoff was requested for this session. Handoffs start from Axle (context, task
-done, or the owner's Hand off button).` (a save Axle did not ask for: never start one on your
-own), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
+`origin` is `user` or `context` for a handoff the agent started itself, `null` otherwise.
+
+Errors: `No handoff was requested for this session. If your user asked for one, save with
+`reason: "user"`; if your context is full, with `reason: "context"`.` (a save Axle did not ask
+for, without a `reason`), `This session's handoff is already saved.`, `This project does not
+let agents start a handoff for a full context (handoff.enabled and handoff.on_context). Keep
+working.`, `Your context was 30% full at your last stop; keep working.`, `Unknown reason "…":
+use "user" or "context".`, the request refusals (`That session is not live.`, an OpenCode
+session), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
 body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
 
 ## Findings

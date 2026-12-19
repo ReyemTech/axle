@@ -60,10 +60,23 @@ pub const SAVED_HUMAN: &str = "Saved. End your turn with one line for the human:
                                ready — type /clear to continue in a fresh session.` Axle \
                                loads the handoff in the new session.";
 
-/// The refusal of a save Axle did not ask for.
-pub const NOT_REQUESTED: &str = "No handoff was requested for this session. Handoffs start \
-                                 from Axle (context, task done, or the owner's Hand off \
-                                 button).";
+/// The refusal of a save Axle did not ask for, given no `reason`.
+pub const NOT_REQUESTED: &str = "No handoff was requested for this session. If your user \
+                                 asked for one, save with `reason: \"user\"`; if your context \
+                                 is full, with `reason: \"context\"`.";
+
+/// The refusal of a `context` start the project's settings do not allow.
+pub const CONTEXT_DISABLED: &str = "This project does not let agents start a handoff for a \
+                                    full context (handoff.enabled and handoff.on_context). Keep \
+                                    working.";
+
+/// The refusal of a `context` start below the floor.
+pub fn context_low(percent: f64) -> String {
+    format!(
+        "Your context was {}% full at your last stop; keep working.",
+        percent.round()
+    )
+}
 
 /// Why a saved handoff was cancelled when its session kept working after the save.
 pub const OUTDATED: &str = "Outdated: the session kept working";
@@ -183,8 +196,12 @@ mod tests {
         );
         assert_eq!(
             NOT_REQUESTED,
-            "No handoff was requested for this session. Handoffs start from Axle (context, task \
-             done, or the owner's Hand off button)."
+            "No handoff was requested for this session. If your user asked for one, save with \
+             `reason: \"user\"`; if your context is full, with `reason: \"context\"`."
+        );
+        assert_eq!(
+            context_low(30.4),
+            "Your context was 30% full at your last stop; keep working."
         );
         assert_eq!(
             CONTINUE,

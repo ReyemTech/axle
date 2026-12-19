@@ -13,6 +13,7 @@ pg_scope_matrix!(
                 project: w.project(),
                 trigger: HandoffTrigger::Human,
                 by: HandoffBy::Human,
+                origin: None,
                 task: Some(w.task.id),
                 context_percent: None,
                 detail: None,

@@ -707,7 +707,8 @@ agent to write a **handoff** (goal, decisions, files, git state, what is done, n
 questions), clears the session, and the fresh session starts from the handoff. The human never
 types "continue". The flow, one record per handoff, visible in the UI:
 
-1. **Requested**, by one of three triggers. OpenCode sessions are refused for now.
+1. **Requested**, by one of three triggers, or started by the agent itself (below). OpenCode
+   sessions are refused for now.
    - **The owner** presses **Hand off** on a live agent's row on the Overview (always
      available).
    - **The context fills:** with `handoff.enabled` and `handoff.on_context`, the Stop hook
@@ -724,8 +725,13 @@ types "continue". The flow, one record per handoff, visible in the UI:
      every task).
 2. **Composing.** At the session's next turn end (its Stop hook) or, when it is idle and has a
    wake channel, right away, Axle asks the agent to write the handoff and save it with the
-   [`session_handoff`](mcp-tools.md#session_handoff) tool. A save Axle did not ask for is
-   refused. Unsaved after 20 minutes, it is asked once more, then the handoff expires.
+   [`session_handoff`](mcp-tools.md#session_handoff) tool. An agent may also start one itself,
+   by saving with a `reason`: `user` when its user asked for a handoff in the session (always
+   allowed, like **Hand off**), or `context` when its context is full (only with
+   `handoff.enabled` and `handoff.on_context`, and refused while the last reading is below 40%;
+   no reading is allowed). Such a handoff is saved at once and shows as "Handoff started by
+   <agent> at your request" or "Handoff started by <agent>: its context was full (83%)". A save
+   with no `reason` that Axle did not ask for is refused. Unsaved after 20 minutes, it is asked once more, then the handoff expires.
 3. **Saved.** As soon as the saving turn ends (its idle report; no subagent open, no wake
    being delivered) the session is reset. The 5-second idle settle applies only to the
    compose request's wake, not to the reset. A turn that starts before the clear is typed (a

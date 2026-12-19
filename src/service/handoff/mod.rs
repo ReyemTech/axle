@@ -17,9 +17,9 @@ use time::{Duration, OffsetDateTime};
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode, Session,
-    SessionId, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind, WakeOutcome,
-    WakeTrigger, short_id,
+    HandoffBy, HandoffId, HandoffOrigin, HandoffState, HandoffTrigger, PaneDriver, ProjectId,
+    ResetMode, Session, SessionId, TaskEventKind, TaskId, TaskStatus, TurnState, WakeChannel,
+    WakeKind, WakeOutcome, WakeTrigger, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
@@ -66,20 +66,32 @@ impl RequestError {
 }
 
 /// Why a save was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SaveError {
-    /// No live handoff asked for one (an agent-initiated handoff).
+    /// No live handoff asked for one, and the agent gave no `reason` to start one.
     NotRequested,
+    /// The session's handoff is already saved.
+    AlreadySaved,
+    /// A `context` start while `handoff.enabled` or `handoff.on_context` is off.
+    Disabled,
+    /// A `context` start with the last context reading below `CONTEXT_FLOOR` (the percent).
+    ContextLow(f64),
+    /// The session cannot start one (why, from the request's refusal).
+    Unavailable(String),
     Empty,
     TooLong,
 }
 
 impl SaveError {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> String {
         match self {
-            Self::NotRequested => text::NOT_REQUESTED,
-            Self::Empty => "The handoff is empty.",
-            Self::TooLong => "The handoff is over 32 KiB; shorten it.",
+            Self::NotRequested => text::NOT_REQUESTED.to_string(),
+            Self::AlreadySaved => "This session's handoff is already saved.".to_string(),
+            Self::Disabled => text::CONTEXT_DISABLED.to_string(),
+            Self::ContextLow(p) => text::context_low(*p),
+            Self::Unavailable(why) => why.clone(),
+            Self::Empty => "The handoff is empty.".to_string(),
+            Self::TooLong => "The handoff is over 32 KiB; shorten it.".to_string(),
         }
     }
 }
@@ -218,10 +230,11 @@ impl HandoffService {
         by: HandoffBy,
         task: Option<TaskId>,
     ) -> StoreResult<Result<Handoff, RequestError>> {
-        self.ask(session, trigger, by, task, None).await
+        self.ask(session, trigger, by, task, None, None).await
     }
 
-    /// [`Self::request`], with the new handoff's `detail`.
+    /// [`Self::request`], with the new handoff's `detail`, and its `origin` when the agent
+    /// started it itself.
     async fn ask(
         &self,
         session: SessionId,
@@ -229,6 +242,7 @@ impl HandoffService {
         by: HandoffBy,
         task: Option<TaskId>,
         detail: Option<&str>,
+        origin: Option<HandoffOrigin>,
     ) -> StoreResult<Result<Handoff, RequestError>> {
         let now = self.clock.now();
         let Some(s) = self.store.get_session(session).await? else {
@@ -276,6 +290,7 @@ impl HandoffService {
                 project,
                 trigger,
                 by,
+                origin,
                 task,
                 context_percent,
                 detail: detail.map(str::to_string),
@@ -323,6 +338,18 @@ impl HandoffService {
         session: SessionId,
         body: &str,
     ) -> StoreResult<Result<(Handoff, Mode), SaveError>> {
+        self.save_as(session, body, None).await
+    }
+
+    /// [`Self::save`]; with no handoff live, `origin` starts one first (the agent's
+    /// `reason`): `user` always, `context` only with `handoff.enabled` and
+    /// `handoff.on_context` on and the last reading (if any) at or over `CONTEXT_FLOOR`.
+    pub async fn save_as(
+        &self,
+        session: SessionId,
+        body: &str,
+        origin: Option<HandoffOrigin>,
+    ) -> StoreResult<Result<(Handoff, Mode), SaveError>> {
         let body = body.trim();
         if body.is_empty() {
             return Ok(Err(SaveError::Empty));
@@ -330,15 +357,29 @@ impl HandoffService {
         if body.len() > rules::BODY_MAX {
             return Ok(Err(SaveError::TooLong));
         }
-        let Some(live) = self.store.live_handoff(session).await? else {
-            return Ok(Err(SaveError::NotRequested));
-        };
         // The tool call proves a turn is running: a store that missed its busy report is told
         // now, so that report arriving late is no new turn after the save (`rules::outdated`).
+        // Before a start, so the busy session gets no compose wake for it.
         if let Some(s) = self.store.get_session(session).await?
             && s.turn_state != TurnState::Busy
         {
             self.wake.on_turn(session, TurnState::Busy).await?;
+        }
+        let live = match self.store.live_handoff(session).await? {
+            Some(live) => live,
+            None => match origin {
+                None => return Ok(Err(SaveError::NotRequested)),
+                Some(o) => match self.start(session, o).await? {
+                    Ok(h) => h,
+                    Err(e) => return Ok(Err(e)),
+                },
+            },
+        };
+        if !matches!(
+            live.state,
+            HandoffState::Requested | HandoffState::Composing
+        ) {
+            return Ok(Err(SaveError::AlreadySaved));
         }
         let from = [HandoffState::Requested, HandoffState::Composing];
         let saved = self
@@ -356,6 +397,54 @@ impl HandoffService {
         };
         self.emit(&h).await;
         Ok(Ok((h, self.reset_mode(session).await?)))
+    }
+
+    /// A handoff the agent starts itself, with `origin` (see [`Self::save_as`]): a `requested`
+    /// row (trigger and requested_by `human`) its save moves on at once.
+    async fn start(
+        &self,
+        session: SessionId,
+        origin: HandoffOrigin,
+    ) -> StoreResult<Result<Handoff, SaveError>> {
+        if origin == HandoffOrigin::Context {
+            let project = match self.store.get_session(session).await? {
+                Some(s) => self
+                    .store
+                    .get_agent(s.agent_id)
+                    .await?
+                    .and_then(|a| a.project_id),
+                None => None,
+            };
+            let hs = settings::effective(&*self.store, project).await?.handoff();
+            if !hs.enabled || !hs.on_context {
+                return Ok(Err(SaveError::Disabled));
+            }
+            if let Some(p) = self
+                .runtime(session)
+                .await?
+                .and_then(|r| r.context)
+                .map(|c| c.percent)
+                .filter(|p| *p < rules::CONTEXT_FLOOR)
+            {
+                return Ok(Err(SaveError::ContextLow(p)));
+            }
+        }
+        let asked = self
+            .ask(
+                session,
+                HandoffTrigger::Human,
+                HandoffBy::Human,
+                None,
+                None,
+                Some(origin),
+            )
+            .await?;
+        Ok(match asked {
+            Ok(h) => Ok(h),
+            // Raced by another request: the save goes into that one.
+            Err(RequestError::AlreadyLive(h)) => Ok(*h),
+            Err(e) => Err(SaveError::Unavailable(e.message())),
+        })
     }
 
     /// A handoff the caller may read: `id` within its projects (or its agent's), else the
@@ -1045,7 +1134,8 @@ impl HandoffService {
             .await?
             .handoff();
         let due = match cancelled.trigger {
-            HandoffTrigger::Human => true,
+            // The agent decided its context was full: it starts another itself if still so.
+            HandoffTrigger::Human => cancelled.origin != Some(HandoffOrigin::Context),
             HandoffTrigger::Context => {
                 // The same policy decision as the context trigger, so a policy's own
                 // threshold holds here too. Asked as of the reading (`now` its time), so its
@@ -1080,6 +1170,7 @@ impl HandoffService {
                     cancelled.requested_by,
                     cancelled.task_id,
                     Some(text::REASKED),
+                    cancelled.origin,
                 )
                 .await?;
         }

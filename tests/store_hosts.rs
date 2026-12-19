@@ -1052,6 +1052,7 @@ impl Env {
                 project: by.project.as_ref().unwrap().id,
                 trigger: axle::domain::HandoffTrigger::Human,
                 by: axle::domain::HandoffBy::Human,
+                origin: None,
                 task: None,
                 context_percent: None,
                 detail: None,

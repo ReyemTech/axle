@@ -62,8 +62,10 @@ Outside herdr the human types `/clear` and nothing else.
   still holds this exact harness session; anything else falls back to C.
 - **Killing work.** No reset with a turn running, a subagent open, a background shell or build
   the agent reported, a pending permission prompt or question, or a herdr pane not `idle`.
-- **Agent-initiated resets.** `session_handoff save` without an open request from Axle is
-  refused.
+- **Agent-initiated resets without a reason.** `session_handoff save` without an open request
+  from Axle is refused unless it names one: `reason: "user"` (the user asked in the session)
+  or `reason: "context"` (gated by `handoff.enabled`, `handoff.on_context` and a 40% floor).
+  Added by axl-c05b7e76; the row records it in `origin`.
 - **Loops.** One handoff per session per trigger episode; the context trigger re-arms only
   in the new session; a compose that is not saved expires after one retry.
 - **Losing the handoff.** Injection is at most once, but the body is kept and readable

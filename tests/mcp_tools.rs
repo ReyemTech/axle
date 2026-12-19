@@ -4556,6 +4556,53 @@ store_matrix!(
 );
 
 store_matrix!(
+    session_handoff_save_with_reason,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let a = server.agent("mac", "claude-code").await;
+        let (is_error, text) = call(
+            &a,
+            "session_handoff",
+            json!({"action": "save", "body": "## Goal", "reason": "bored"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(
+            text,
+            "Unknown reason \"bored\": use \"user\" or \"context\"."
+        );
+        // `context` needs `handoff.enabled` (off by default).
+        let (is_error, text) = call(
+            &a,
+            "session_handoff",
+            json!({"action": "save", "body": "## Goal", "reason": "context"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(text, axle::service::handoff::text::CONTEXT_DISABLED);
+        let saved = ok(
+            &a,
+            "session_handoff",
+            json!({"action": "save", "body": "## Goal", "reason": "user"}),
+        )
+        .await;
+        assert_eq!(saved["state"], "saved");
+        assert_eq!(saved["next"], axle::service::handoff::text::SAVED_HUMAN);
+        let id = saved["id"].as_str().unwrap();
+        let read = ok(&a, "session_handoff", json!({"action": "read", "id": id})).await;
+        assert_eq!(read["origin"], "user");
+        let (is_error, text) = call(
+            &a,
+            "session_handoff",
+            json!({"action": "save", "body": "## Goal", "reason": "user"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(text, "This session's handoff is already saved.");
+    }
+);
+
+store_matrix!(
     session_handoff_save_and_read,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
@@ -4641,10 +4688,14 @@ store_matrix!(
 
 #[test]
 fn instructions_line_present() {
-    let rule = "When Axle asks you to write a session handoff, write it and save it with \
-                `session_handoff`; never start one on your own.";
+    let rule = "Write a session handoff only when Axle asks or your user asks, and save it \
+                with `session_handoff`. When Axle did not ask, add `reason: \"user\"` if your \
+                user asked, or `reason: \"context\"` only when you start one yourself because \
+                your context is full (Axle refuses it unless the project allows it).";
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));
     assert!(axle::install::INSTRUCTIONS.contains(rule));
+    let docs = include_str!("../docs/harnesses/claude-code.md");
+    assert!(docs.contains(rule), "docs/harnesses/claude-code.md");
 }
 
 #[test]

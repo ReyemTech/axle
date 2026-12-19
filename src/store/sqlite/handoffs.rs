@@ -24,7 +24,7 @@ macro_rules! cols {
     () => {
         "id, project_id, agent_id, session_id, to_session_id, trigger, requested_by, task_id,
     state, context_percent, body, reset_mode, driver, compose_count, detail, created_at,
-    composed_at, saved_at, reset_at, consumed_at, updated_at"
+    composed_at, saved_at, reset_at, consumed_at, updated_at, origin"
     };
 }
 
@@ -54,6 +54,7 @@ fn handoff_from(r: &SqliteRow) -> StoreResult<Handoff> {
         to_session_id: opt_uuid(r, "to_session_id")?,
         trigger: parse_text(r.try_get("trigger")?)?,
         requested_by: parse_text(r.try_get("requested_by")?)?,
+        origin: opt_text(r, "origin")?,
         task_id: opt_uuid(r, "task_id")?,
         state: parse_text(r.try_get("state")?)?,
         context_percent: r.try_get("context_percent")?,
@@ -135,8 +136,8 @@ impl SqliteStore {
             "INSERT INTO session_handoffs
                  (scope_id, id, project_id, agent_id, session_id, trigger, requested_by,
                   task_id, state, context_percent, compose_count, detail, created_at,
-                  updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested', ?9, 0, ?10, ?11, ?12)
+                  updated_at, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested', ?9, 0, ?10, ?11, ?12, ?13)
              ON CONFLICT DO NOTHING
              RETURNING ",
             cols!()
@@ -153,6 +154,7 @@ impl SqliteStore {
         .bind(h.detail.as_deref())
         .bind(&now)
         .bind(&now)
+        .bind(h.origin.map(|o| o.as_str()))
         .fetch_optional(&mut *tx)
         .await?;
         let out = row.as_ref().map(handoff_from).transpose()?;

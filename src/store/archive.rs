@@ -252,7 +252,7 @@ pub const TABLES: &[TableSpec] = &[
         "state" => Text, "context_percent" => Float, "body" => Text, "reset_mode" => Text,
         "driver" => Text, "compose_count" => Int, "detail" => Text, "created_at" => Ts,
         "composed_at" => Ts, "saved_at" => Ts, "reset_at" => Ts, "consumed_at" => Ts,
-        "updated_at" => Ts,
+        "updated_at" => Ts, "origin" => Text,
     ]),
     // The human's snoozed and dismissed Needs you cards. `card_key` names its subject by id
     // in text (no foreign key); a key that no longer names a card is pruned on read.

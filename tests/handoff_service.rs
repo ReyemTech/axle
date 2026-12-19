@@ -8,8 +8,9 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
-    Eligibility, HandoffBy, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode,
-    SessionId, Task, TaskEventKind, TurnState, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+    Eligibility, HandoffBy, HandoffOrigin, HandoffState, HandoffTrigger, PaneDriver, ProjectId,
+    ResetMode, SessionId, Task, TaskEventKind, TurnState, WakeChannel, WakeKind, WakeOutcome,
+    WakeTrigger,
 };
 use axle::events::Event;
 use axle::http::AppState;
@@ -503,8 +504,161 @@ store_matrix!(
             .unwrap();
         assert_eq!(out.unwrap_err(), SaveError::NotRequested);
         assert_eq!(SaveError::NotRequested.message(), text::NOT_REQUESTED);
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 );
+
+store_matrix!(
+    save_started_by_the_user,
+    |store: Arc<dyn Store>| async move {
+        // `user` ignores `handoff.enabled` (off by default), like the Hand off button.
+        let mut env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        env.idle(&a).await;
+        env.changes();
+        let (h, mode) = env
+            .state
+            .handoff
+            .save_as(a.session.id, "## Goal", Some(HandoffOrigin::User))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.state, HandoffState::Saved);
+        assert_eq!(h.origin, Some(HandoffOrigin::User));
+        assert_eq!(h.trigger, HandoffTrigger::Human);
+        assert_eq!(h.requested_by, HandoffBy::Human);
+        assert_eq!(mode, Mode::Driver(PaneDriver::Herdr));
+        assert_eq!(env.get(&h).await.origin, Some(HandoffOrigin::User));
+        assert_eq!(
+            env.changes(),
+            vec![HandoffState::Requested, HandoffState::Saved]
+        );
+        // The agent is not asked to write what it just saved.
+        assert_eq!(env.sent(&a, WakeTrigger::HandoffCompose).await, 0);
+        // A second save is refused: it is saved already.
+        let again = env
+            .state
+            .handoff
+            .save_as(a.session.id, "## Goal 2", Some(HandoffOrigin::User))
+            .await
+            .unwrap();
+        assert_eq!(again.unwrap_err(), SaveError::AlreadySaved);
+        // The idle report that ends the saving turn resets at once.
+        env.resets();
+        env.turn_ends(&a).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        let resets = env.resets();
+        assert_eq!(resets.len(), 1, "{resets:?}");
+        assert_eq!(resets[0].1, h.id);
+    }
+);
+
+store_matrix!(
+    save_started_for_context,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let save = |s: SessionId| {
+            let env = &env;
+            async move {
+                env.state
+                    .handoff
+                    .save_as(s, "## Goal", Some(HandoffOrigin::Context))
+                    .await
+                    .unwrap()
+            }
+        };
+        let a = env.session().await;
+        // `handoff.enabled` is off by default.
+        assert_eq!(save(a.session.id).await.unwrap_err(), SaveError::Disabled);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        env.setting("handoff.on_context", serde_json::json!(false))
+            .await;
+        assert_eq!(save(a.session.id).await.unwrap_err(), SaveError::Disabled);
+        env.setting("handoff.on_context", serde_json::json!(true))
+            .await;
+        // Below the floor.
+        env.store()
+            .record_runtime(&RuntimeReport {
+                context: Some(env.reading(30.0, Duration::ZERO)),
+                ..RuntimeReport::empty(a.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        let low = save(a.session.id).await.unwrap_err();
+        assert_eq!(low, SaveError::ContextLow(30.0));
+        assert_eq!(
+            low.message(),
+            "Your context was 30% full at your last stop; keep working."
+        );
+        assert!(
+            env.store()
+                .live_handoff(a.session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // At 85%: saved, with the reading.
+        env.store()
+            .record_runtime(&RuntimeReport {
+                context: Some(env.reading(85.0, Duration::ZERO)),
+                ..RuntimeReport::empty(a.session.id, env.now())
+            })
+            .await
+            .unwrap();
+        let (h, _) = save(a.session.id).await.unwrap();
+        assert_eq!(h.state, HandoffState::Saved);
+        assert_eq!(h.origin, Some(HandoffOrigin::Context));
+        assert_eq!(h.context_percent, Some(85.0));
+        // No reading: allowed.
+        let b = env.session().await;
+        let (h, _) = save(b.session.id).await.unwrap();
+        assert_eq!(h.origin, Some(HandoffOrigin::Context));
+        assert_eq!(h.context_percent, None);
+    }
+);
+
+store_matrix!(save_with_reason_goes_into_a_requested_one, |store: Arc<
+    dyn Store,
+>| async move {
+    // Axle asked: the reason is ignored and the save goes into that row.
+    let env = Env::new(store);
+    let a = env.session().await;
+    let asked = env.human(&a).await.unwrap();
+    let (h, _) = env
+        .state
+        .handoff
+        .save_as(a.session.id, "## Goal", Some(HandoffOrigin::Context))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.id, asked.id);
+    assert_eq!(h.origin, None);
+});
+
+store_matrix!(save_start_refused_where_unsupported, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session_as("mac", "opencode").await;
+    let out = env
+        .state
+        .handoff
+        .save_as(a.session.id, "## Goal", Some(HandoffOrigin::User))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, Err(SaveError::Unavailable(ref why)) if why.contains("OpenCode")),
+        "{out:?}"
+    );
+});
 
 store_matrix!(save_from_composing_and_requested, |store: Arc<
     dyn Store,
@@ -536,14 +690,14 @@ store_matrix!(save_from_composing_and_requested, |store: Arc<
         .unwrap()
         .unwrap();
     assert_eq!(saved.state, HandoffState::Saved);
-    // Saved once: a second save is refused (nothing is live in requested/composing).
+    // Saved once: a second save is refused.
     let again = env
         .state
         .handoff
         .save(b.session.id, "## Goal 2")
         .await
         .unwrap();
-    assert_eq!(again.unwrap_err(), SaveError::NotRequested);
+    assert_eq!(again.unwrap_err(), SaveError::AlreadySaved);
 });
 
 store_matrix!(
@@ -1289,6 +1443,7 @@ store_matrix!(task_done_nothing_held_no_continue, |store: Arc<
             project: project_of(&a),
             trigger: HandoffTrigger::TaskDone,
             by: HandoffBy::Axle,
+            origin: None,
             task: None,
             context_percent: None,
             detail: None,

@@ -1230,7 +1230,7 @@ A live agent's row has **Hand off**: after a confirm dialog, Axle asks that sess
 [session handoff](concepts.md#session-handoff) and continue in a fresh one. While a handoff is
 under way the row says where it stands in words ("Handoff: asked", "writing", "saved", "saved
 — clearing", "ready — type /clear"), why it was asked ("context 72%", "task axl-… finished",
-"asked by you"), and offers **Cancel handoff** instead. For ten minutes after one ends the row
+"asked by you", "started by the agent at your request", "started by the agent: context 83%"), and offers **Cancel handoff** instead. For ten minutes after one ends the row
 still shows it: "Handoff: loaded" in the session that received it, or "cancelled" and
 "expired" with the reason ("Handoff cancelled: compacted before the clear"). **View handoff**
 opens it once written. A refusal (the session is not live, an OpenCode session, a handoff
@@ -1247,7 +1247,9 @@ A task page shows the same controls beside the owner while the owner's session i
 event (the task followed its session into a fresh one) links to **View handoff**.
 
 **The handoff page** (`/ui/handoffs/<id>`) lists what happened, oldest first, one line per
-step: "Handoff asked (context 72%)" or "Handoff asked by you", "Handoff saved by
+step: "Handoff asked (context 72%)" or "Handoff asked by you" (or, for one the agent
+started itself, "Handoff started by claude-code@mac at your request" or "Handoff started by
+claude-code@mac: its context was full (83%)"), "Handoff saved by
 claude-code@mac", "Cleared in place by herdr" or "Waiting for you to type /clear (the herdr
 pane did not hold this session)", "Handed off: continued in a fresh session", or why it ended
 ("Handoff cancelled: …", "Handoff expired: not saved"). A handoff the session worked past
@@ -1733,9 +1735,9 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |
 | `needs_you.escalate_after_hours` | 0 to 168, default 6 (0 is at once) | Hours an agent-side problem (CI failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, a review of an agent's task) lasts before Needs you shows it. Decisions always show at once. See [Decisions and problems](#decisions-and-problems). |
 | `needs_you.conflict_after_hours` | 0 to 168, default 6 (0 is never) | PR conflicts and overlaps: hours a claimed or delivering task's open PR may conflict with its base, or two open PRs may change the same files, before Needs you shows **PR conflict** or **PR overlap**. Only when set for the project or as your default; otherwise they follow `needs_you.escalate_after_hours`. |
-| `handoff.enabled` | off, on | [Session handoff](concepts.md#session-handoff): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button works either way. |
+| `handoff.enabled` | off, on | [Session handoff](concepts.md#session-handoff): Axle asks a session to write a handoff and continues in a fresh one when its context fills or it finishes a task. The **Hand off** button, and an agent that starts one because you asked it to, work either way. With `handoff.on_context` it also lets an agent start one itself when its context is full. |
 | `handoff.context_percent` | 40 to 90, default 70 | How full a session's context is, in percent, before Axle asks for a handoff; below the harness's own auto-compaction. |
-| `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`. |
+| `handoff.on_context` | on, off | Ask for a handoff when the context reaches `handoff.context_percent`; with `handoff.enabled`, also let an agent start one itself for a full context (`reason: "context"`, refused below 40%). |
 | `handoff.on_task_done` | off, on | Ask for a handoff when a session finishes a task and holds no other; only where herdr or tmux can clear the session in place. |
 | `handoff.driver` | herdr, tmux (unverified), Nothing: I type /clear | What clears a session in place after its handoff is saved: herdr; tmux as well (opt-in, unverified); or nothing, and Axle asks you to type `/clear`. Any doubt (the pane holds another session, is blocked, the driver fails) also falls back to you. |
 

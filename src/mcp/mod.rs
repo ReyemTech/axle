@@ -70,11 +70,13 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      with `severity: same_region` (the same code), follow the order in the `Same code as task` \
      thread note: the second task stacks on the first's `branch` (see `overlap_note`) rather \
      than wait; never edit that code in parallel off main. A `paths` overlap (the same files \
-     only) needs no stacking: work in parallel and push early. When Axle \
-     asks you to write a session handoff, write it and save it with `session_handoff`; never \
-     start one on your own. After you claim a task, do its work in a subagent, in its own git \
-     worktree on a branch named with the task's short id. Never edit on main in your main \
-     checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's \
+     only) needs no stacking: work in parallel and push early. Write a \
+     session handoff only when Axle asks or your user asks, and save it with \
+     `session_handoff`. When Axle did not ask, add `reason: \"user\"` if your user asked, or \
+     `reason: \"context\"` only when you start one yourself because your context is full (Axle \
+     refuses it unless the project allows it). After you claim a task, do its work in a \
+     subagent, in its own git worktree on a branch named with the task's short id. Never edit \
+     on main in your main checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's \
      `workspace` to the subagent's worktree. When Axle \
      wakes you because autonomy is on, follow the wake's Next line; if you are waiting on \
      something, block the task with `waiting_on` instead of ending your turn. When Axle says \
