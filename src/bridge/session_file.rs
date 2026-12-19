@@ -136,6 +136,13 @@ pub fn seen_path(session_file: &Path) -> PathBuf {
     session_file.with_extension("seen")
 }
 
+/// `<pid>.<session>.usage-warnings.json`: shared crossing state for hooks and bridge notices.
+pub fn usage_warning_path(home: &Path, session: SessionId) -> PathBuf {
+    home.join(".axl")
+        .join("sessions")
+        .join(format!("{session}.usage-warnings.json"))
+}
+
 /// `<pid>.<session>.nudged`: the hooks gave this session its one-time "no task" reminder.
 pub fn nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.nudged"))

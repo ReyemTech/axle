@@ -10,6 +10,26 @@ use super::rules::Hold;
 use crate::domain::Billing;
 use crate::store::AccountLimit;
 
+/// A fresh subscription window, including low readings for threshold rearming.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageWarningWindow {
+    pub kind: WindowKind,
+    pub used_percent: u32,
+    pub observed_at: OffsetDateTime,
+    pub resets_at: Option<OffsetDateTime>,
+    pub reset_local_time: Option<String>,
+    pub above_threshold: bool,
+    pub crossing_id: String,
+}
+
+/// Safe usage state for one unambiguous account. The account reference is never returned.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UsageWarningSnapshot {
+    pub label: String,
+    pub threshold_percent: u32,
+    pub windows: Vec<UsageWarningWindow>,
+}
+
 /// How long a window reading stays usable after the harness observed it.
 pub const LIMIT_FRESH: Duration = Duration::minutes(15);
 /// How long readings are kept before the daily sweep deletes them.
@@ -20,7 +40,8 @@ pub const FIVE_HOUR_MINUTES: i64 = 300;
 pub const WEEKLY_MINUTES: i64 = 10080;
 
 /// A window by its length (never by its position: Codex's `primary` can be the weekly one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WindowKind {
     FiveHour,
     Weekly,
@@ -69,6 +90,80 @@ pub fn headroom(limits: &[AccountLimit], now: OffsetDateTime) -> Option<f64> {
         .filter(|l| classify(l.window.minutes).gated() && usable(l, now))
         .map(|l| 100.0 - l.window.used_percent)
         .reduce(f64::min)
+}
+
+/// Build the caller-safe snapshot from one account's rows; reject ambiguous accounts.
+pub fn usage_warning_snapshot(
+    limits: &[AccountLimit],
+    threshold: u32,
+    now: OffsetDateTime,
+    local_offset_at: impl Fn(OffsetDateTime) -> UtcOffset,
+) -> Option<UsageWarningSnapshot> {
+    let first = limits.first()?;
+    if limits.iter().any(|l| l.key != first.key) {
+        return None;
+    }
+    let mut rows: Vec<_> = newest(limits)
+        .into_iter()
+        .filter(|l| classify(l.window.minutes).gated() && usable(l, now))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|l| l.window.minutes);
+    let windows = rows
+        .into_iter()
+        .map(|l| UsageWarningWindow {
+            kind: classify(l.window.minutes),
+            used_percent: l.window.used_percent.floor().max(0.0) as u32,
+            observed_at: l.observed_at,
+            resets_at: l.window.resets_at,
+            reset_local_time: l
+                .window
+                .resets_at
+                .map(|r| local_time(r, local_offset_at(r))),
+            above_threshold: l.window.used_percent >= f64::from(threshold),
+            crossing_id: crossing_id(
+                &l.key.host,
+                &l.key.harness,
+                &l.key.account_ref,
+                l.window.minutes,
+                l.window.resets_at,
+                threshold,
+            ),
+        })
+        .collect();
+    Some(UsageWarningSnapshot {
+        label: format!("{} ({})", harness_name(&first.key.harness), first.key.host),
+        threshold_percent: threshold,
+        windows,
+    })
+}
+
+fn crossing_id(
+    host: &str,
+    harness: &str,
+    account_ref: &str,
+    minutes: i64,
+    resets_at: Option<OffsetDateTime>,
+    threshold: u32,
+) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    for part in [host.as_bytes(), harness.as_bytes(), account_ref.as_bytes()] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    hash.update(minutes.to_be_bytes());
+    match resets_at {
+        Some(reset) => {
+            hash.update([1]);
+            hash.update(reset.unix_timestamp_nanos().to_be_bytes());
+        }
+        None => hash.update([0]),
+    }
+    hash.update(threshold.to_be_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 /// Whether an autonomous turn may start on the account.
@@ -318,7 +413,7 @@ mod tests {
     }
 
     fn gate(rows: &[AccountLimit]) -> GateVerdict {
-        subscription_gate(rows, 80, NOW, UtcOffset::UTC)
+        subscription_gate(rows, 80, NOW, |_| UtcOffset::UTC)
     }
 
     #[test]
@@ -366,6 +461,76 @@ mod tests {
     }
 
     #[test]
+    fn warning_snapshot_includes_low_windows_for_rearming_and_opaque_ids() {
+        let mut five = row(300, 80.9, 1, Some(2));
+        five.key.account_ref = "private-ref".into();
+        let mut week = row(10080, 62.0, 1, Some(72));
+        week.key.account_ref = "private-ref".into();
+        let snapshot = usage_warning_snapshot(&[week, five], 80, NOW, |_| UtcOffset::UTC).unwrap();
+        assert_eq!(snapshot.label, "Claude (mbp)");
+        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows[0].kind, WindowKind::FiveHour);
+        assert_eq!(snapshot.windows[0].used_percent, 80);
+        assert!(snapshot.windows[0].above_threshold);
+        assert!(!snapshot.windows[1].above_threshold);
+        assert_ne!(
+            snapshot.windows[0].crossing_id,
+            snapshot.windows[1].crossing_id
+        );
+        assert!(!format!("{snapshot:?}").contains("private-ref"));
+    }
+
+    #[test]
+    fn warning_reset_time_uses_the_offset_at_reset_not_observation() {
+        let snapshot = usage_warning_snapshot(&[row(300, 85.0, 1, Some(2))], 80, NOW, |at| {
+            if at > NOW {
+                time::macros::offset!(+02:00)
+            } else {
+                UtcOffset::UTC
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.windows[0].reset_local_time.as_deref(),
+            Some("Tue 16:00")
+        );
+    }
+
+    #[test]
+    fn warning_crossing_id_changes_when_reset_generation_changes() {
+        let first =
+            usage_warning_snapshot(&[row(300, 80.0, 1, Some(2))], 80, NOW, |_| UtcOffset::UTC)
+                .unwrap();
+        let next =
+            usage_warning_snapshot(&[row(300, 80.0, 1, Some(3))], 80, NOW, |_| UtcOffset::UTC)
+                .unwrap();
+        assert_ne!(first.windows[0].crossing_id, next.windows[0].crossing_id);
+    }
+
+    #[test]
+    fn warning_snapshot_ignores_stale_expired_and_ambiguous_rows() {
+        assert!(
+            usage_warning_snapshot(&[row(300, 90.0, 16, Some(2))], 80, NOW, |_| UtcOffset::UTC)
+                .is_none()
+        );
+        assert!(
+            usage_warning_snapshot(&[row(300, 90.0, 1, Some(0))], 80, NOW, |_| UtcOffset::UTC)
+                .is_none()
+        );
+        let mut other = row(10080, 90.0, 1, Some(12));
+        other.key.account_ref = "other".into();
+        assert!(
+            usage_warning_snapshot(
+                &[row(300, 90.0, 1, Some(2)), other],
+                80,
+                NOW,
+                UtcOffset::UTC
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn gate_holds_at_limit() {
         assert_eq!(gate(&[row(300, 79.9, 1, Some(2))]), GateVerdict::Ok);
         let held = gate(&[row(300, 80.0, 1, Some(2))]);
@@ -377,7 +542,7 @@ mod tests {
         assert_eq!(line, "Claude (mbp) 5h: 80% (resets Tue 14:00) — holding");
         // The limit is per project: at 90% the same account runs.
         assert_eq!(
-            subscription_gate(&[row(300, 80.0, 1, Some(2))], 90, NOW, UtcOffset::UTC),
+            subscription_gate(&[row(300, 80.0, 1, Some(2))], 90, NOW, |_| UtcOffset::UTC),
             GateVerdict::Ok
         );
     }

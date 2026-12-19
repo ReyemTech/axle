@@ -590,7 +590,10 @@ The gate a session passes depends on its billing (that of its newest usage recor
 A reading is usable for **15 minutes** after the harness took it, and only before its window's
 reset time: after the reset the old number says nothing about the new window, so the account
 holds until a fresh reading arrives. Stale, past-reset, missing and ambiguous readings
-(two accounts of one harness on a machine, and the session never said which) all hold. One
+(two accounts of one harness on a machine, and the session never said which) all hold. The
+same fresh readings also surface a short usage warning to the agent at the configured
+threshold, in hook context or bridge notices. It reports reset times in server-local time and
+warns once per crossing; a newer usable below-threshold reading rearms it. One
 account's windows hold every project whose sessions use it; each project applies its own
 percentage.
 

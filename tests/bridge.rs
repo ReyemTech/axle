@@ -19,11 +19,12 @@ use axle::clock::SystemClock;
 use axle::config::ServerConfig;
 use axle::http::{AppState, router};
 use axle::mcp::AxleMcp;
-use axle::store::Store;
+use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow, Store};
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
@@ -760,11 +761,13 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     )
     .unwrap();
 
-    let bridge = spawn_bridge(
+    let bridge = spawn_bridge_as(
+        "codex",
         &work.0,
         &[
             ("HOME", home.0.to_str().unwrap()),
             ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_HOST", "bridge-budget-e2e"),
         ],
     )
     .await;
@@ -800,13 +803,41 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     assert!(!is_error, "{text}");
     let me: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(me["project"]["key"], "github.com/reyemtech/bridge-e2e");
-    assert_eq!(me["harness"], "test-harness");
+    assert_eq!(me["harness"], "codex");
     assert_eq!(me["session"], session_id.as_str());
     let host = me["host"].as_str().unwrap();
     assert!(
         !host.is_empty() && !host.contains('.'),
         "short host: {host}"
     );
+
+    let now = OffsetDateTime::now_utc();
+    store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: "bridge-budget-e2e".into(),
+                harness: "codex".into(),
+                account_ref: "opaque-bridge-test-ref".into(),
+            },
+            source: LimitSource::CodexAppServer,
+            plan: Some("plus".into()),
+            session: sid,
+            observed_at: now,
+            received_at: now,
+            windows: vec![LimitWindow {
+                minutes: 300,
+                used_percent: 95.0,
+                resets_at: Some(now + TimeDuration::hours(2)),
+            }],
+        })
+        .await
+        .unwrap();
+    let (_, warned) = bridge.call("whoami").await;
+    assert!(warned.contains("Usage warning"), "{warned}");
+    assert!(warned.contains("5h"), "{warned}");
+    assert!(!warned.contains("opaque-bridge-test-ref"), "{warned}");
+    let (_, deduped) = bridge.call("whoami").await;
+    assert!(!deduped.contains("Usage warning"), "{deduped}");
 
     // Bad calls are the server's answer, not an outage, and keep the connection: bad
     // arguments, and an unknown tool (a JSON-RPC error from the server).

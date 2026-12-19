@@ -3064,6 +3064,64 @@ fn limits_body(session: SessionId) -> Value {
 }
 
 #[tokio::test]
+async fn usage_warnings_are_session_scoped_and_use_project_threshold() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let (status, body) = app.post(&token, "/v1/limits", limits_body(session)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Same host, different harness: the caller must not see these rows.
+    let claude = app
+        .register_as(&token, "github.com/acme/a", "claude-code")
+        .await;
+    let mut claude_body = limits_body(claude);
+    claude_body["harness"] = json!("claude-code");
+    claude_body["source"] = json!("claude_statusline");
+    claude_body["account_ref"] = json!("default");
+    let (status, body) = app.post(&token, "/v1/limits", claude_body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let project = app
+        .state
+        .store
+        .get_project_by_key("github.com/acme/a")
+        .await
+        .unwrap()
+        .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        axle::settings::SettingScope::Project(project.id),
+        "work.autonomy_limit_percent",
+        &json!(60),
+    )
+    .await
+    .unwrap();
+    let path = format!("/v1/session/usage-warnings?session={session}");
+    let (status, body) = app.get(&token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["threshold_percent"], 60);
+    assert_eq!(body["label"], "Codex (mac)");
+    assert_eq!(body["windows"].as_array().unwrap().len(), 2);
+    assert!(
+        body["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["crossing_id"].as_str().unwrap().len() == 64)
+    );
+    assert_eq!(body["windows"][1]["used_percent"], 34);
+    assert!(body["windows"][1]["above_threshold"].as_bool().unwrap());
+    assert!(body["windows"][1]["crossing_id"].as_str().unwrap().len() == 64);
+    assert!(body.to_string().find("3f9a3f9a3f9a3f9a").is_none());
+
+    let other_token = app.token().await;
+    let (status, _) = app.get(&other_token, &path).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn limits_post_stores_latest() {
     let app = app().await;
     let token = app.token().await;
