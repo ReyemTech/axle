@@ -39,7 +39,7 @@
           {% for o in f.options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
         </select>
         {% else if f.control == "number" %}
-        <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="1" required{% if r.disabled_reason.is_some() %} disabled{% endif %}>
+        <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="{% if f.step.is_empty() %}1{% else %}{{ f.step }}{% endif %}" required{% if r.disabled_reason.is_some() %} disabled{% endif %}>
         {% else if f.control == "lines" %}
         {#- The Settings list editor (DESIGN.md): one entry per line, never wrapped; the
             newline after the tag is the one HTML drops, so a typed leading blank line stays

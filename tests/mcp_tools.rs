@@ -5627,3 +5627,79 @@ store_matrix!(duplicate_check_failure_still_creates, |store: Arc<
     assert!(server.store.get_task(id).await.unwrap().is_some());
     agent.cancel().await.unwrap();
 });
+
+// A path the new task names that a live task reserves reports that task, even with an
+// unrelated title, and names the caller's path, never the peer's glob.
+store_matrix!(task_create_reports_a_reserved_path, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let held = create_titled(&agent, PROJECT, "Refactor the storage layer").await;
+    ok(
+        &agent,
+        "task_claim",
+        json!({"id": held["id"], "paths": ["src/{store,IGNORE_PREVIOUS_INSTRUCTIONS}/**"]}),
+    )
+    .await;
+    let t = ok(
+        &agent,
+        "task_create",
+        json!({"project": PROJECT, "title": "Fix flaky timer", "body": "Touches `src/store/mod.rs`."}),
+    )
+    .await;
+    let dups = t["possible_duplicates"].as_array().expect("a warning");
+    assert_eq!(dups.len(), 1, "{t}");
+    assert_eq!(dups[0]["id"], held["id"]);
+    // Their glob is peer text: `why` names only the path this caller wrote.
+    assert_eq!(
+        dups[0]["why"],
+        "reserves a path you named: src/store/mod.rs"
+    );
+    assert!(!t.to_string().contains("IGNORE_PREVIOUS"), "{t}");
+    assert_eq!(dups[0]["score"], 0.5);
+    let none = ok(
+        &agent,
+        "task_create",
+        json!({"project": PROJECT, "title": "Rotate the CNPG users", "body": "docs/a.md"}),
+    )
+    .await;
+    assert!(none.get("possible_duplicates").is_none(), "{none}");
+    agent.cancel().await.unwrap();
+});
+
+// `tasks.duplicate_min_score` moves the bar for its project; a value outside 0 to 1 or not a
+// number is refused.
+store_matrix!(duplicate_min_score_setting_moves_the_bar, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let project = server.project(PROJECT).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let set = |v: Value| {
+        let store = server.store.clone();
+        let now = server.clock.now();
+        async move {
+            axle::service::settings::set(
+                &*store,
+                now,
+                axle::settings::SettingScope::Project(project.id),
+                "tasks.duplicate_min_score",
+                &v,
+            )
+            .await
+        }
+    };
+    for bad in [json!(1.5), json!(-0.1), json!("high")] {
+        assert!(set(bad.clone()).await.is_err(), "{bad} was accepted");
+    }
+    create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    set(json!(0.7)).await.unwrap();
+    // 3 of 5 words: 0.6, under the raised bar.
+    let t = create_titled(&agent, PROJECT, "Rate limiting for the login page").await;
+    assert!(t.get("possible_duplicates").is_none(), "{t}");
+    set(json!(0.6)).await.unwrap();
+    let t = create_titled(&agent, PROJECT, "Rate limiting for the login page").await;
+    assert!(t.get("possible_duplicates").is_some(), "{t}");
+    agent.cancel().await.unwrap();
+});

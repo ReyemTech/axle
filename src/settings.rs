@@ -101,6 +101,11 @@ pub enum Kind {
         min: i64,
         max: i64,
     },
+    /// A finite number in `min..=max`.
+    Float {
+        min: f64,
+        max: f64,
+    },
     /// One of these strings.
     Choice(&'static [&'static str]),
     /// `{"page", "layout", "project"}`.
@@ -177,6 +182,10 @@ impl KeySpec {
             Kind::Int { min, max } => match v.as_i64() {
                 Some(n) if (min..=max).contains(&n) => Ok(json!(n)),
                 _ => Err(format!("must be a whole number from {min} to {max}")),
+            },
+            Kind::Float { min, max } => match v.as_f64() {
+                Some(n) if (min..=max).contains(&n) => Ok(json!(n)),
+                _ => Err(format!("must be a number from {min:.1} to {max:.1}")),
             },
             Kind::Choice(options) => choice(v, options),
             Kind::DefaultView => default_view(v),
@@ -293,7 +302,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 65] = [
+pub static KEYS: [KeySpec; 66] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -864,6 +873,16 @@ pub static KEYS: [KeySpec; 65] = [
         per_project: true,
         enforced: false,
         default: || json!(3),
+    },
+    KeySpec {
+        key: "tasks.duplicate_min_score",
+        label: "Duplicate warning bar",
+        help: "The lowest score, from 0 to 1, at which task_create and task_request warn of a \
+               possible duplicate. 0.5 by default; higher warns less often.",
+        kind: Kind::Float { min: 0.0, max: 1.0 },
+        per_project: true,
+        enforced: true,
+        default: || json!(crate::service::duplicates::MIN_SCORE),
     },
     KeySpec {
         key: "done.auto_ack_days",
@@ -2121,6 +2140,13 @@ impl Effective {
         self.value("delivery.auto_merge_guard_min_merges")
             .as_i64()
             .unwrap_or(20)
+    }
+
+    /// `tasks.duplicate_min_score`.
+    pub fn duplicate_min_score(&self) -> f64 {
+        self.value("tasks.duplicate_min_score")
+            .as_f64()
+            .unwrap_or(crate::service::duplicates::MIN_SCORE)
     }
 
     /// `work.stall_minutes`.
