@@ -42,7 +42,7 @@ pub(super) async fn stored(app: &App, scope: SettingScope, key: &str) -> Option<
 }
 
 #[tokio::test]
-async fn every_key_sits_in_one_of_nine_sections() {
+async fn every_key_sits_in_one_of_ten_sections() {
     let app = app().await;
     let cookie = app.login().await;
     let page = app.get("/ui/settings", Some(&cookie)).await;
@@ -63,6 +63,7 @@ async fn every_key_sits_in_one_of_nine_sections() {
             "Handoff 5",
             "Findings 4",
             "Done 1",
+            "Agent context 1",
         ]
     );
     let mut seen = 0;
@@ -186,6 +187,135 @@ async fn the_review_request_settings_render_with_the_tooltip_and_save() {
     assert_eq!(
         stored(&app, SettingScope::User, "review.reviewer_login").await,
         None
+    );
+}
+
+#[tokio::test]
+async fn agent_instructions_save_as_text_up_to_their_byte_cap() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    let key = "agent.instructions";
+    assert_eq!(
+        page.attrs(&format!("#section-agent {} textarea", row(key)), "rows"),
+        ["10"]
+    );
+    let save = |value: &str| {
+        let field = format!("{key}:value");
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("section", "agent"),
+                ("key", key),
+                (field.as_str(), value),
+            ],
+        )
+    };
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("Use conventional commits.\r\nNever merge."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::User, key).await,
+        Some(json!("Use conventional commits.\nNever merge."))
+    );
+    // 2,001 two-byte characters are within a character cap but over the byte cap.
+    let (_, headers, _) =
+        hx_post(&app, &cookie, "/ui/settings/set", save(&"é".repeat(2_001))).await;
+    let trigger = headers.get("hx-trigger").unwrap().to_str().unwrap();
+    assert!(trigger.contains("4000 bytes"), "{trigger}");
+    assert_eq!(
+        stored(&app, SettingScope::User, key).await,
+        Some(json!("Use conventional commits.\nNever merge."))
+    );
+}
+
+#[tokio::test]
+async fn a_project_edits_only_its_own_instructions_layer() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let key = "agent.instructions";
+    let save = |scope: &str, value: &str| {
+        let field = format!("{key}:value");
+        form(
+            &csrf,
+            &[
+                ("scope", scope),
+                ("section", "agent"),
+                ("key", key),
+                (field.as_str(), value),
+            ],
+        )
+    };
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("user", "Owner text."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The project's editor starts blank: the owner's text is added for it already.
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&tab, &format!("{} textarea", row(key))), [""]);
+    let scope = id.to_string();
+    // Without script, saving the untouched section stores nothing for the project.
+    let field = format!("{key}:value");
+    let r = app
+        .post_form(
+            "/ui/settings/section",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("scope", scope.as_str()),
+                    ("section", "agent"),
+                    (field.as_str(), ""),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(stored(&app, SettingScope::Project(id), key).await, None);
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save(&scope, "Project text."),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), key).await,
+        Some(json!("Project text."))
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, key).await,
+        Some(json!("Owner text."))
+    );
+    // Its editor shows its own text; the owner's tab still shows the owner's.
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&tab, &format!("{} textarea", row(key))),
+        ["Project text."]
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, &format!("{} textarea", row(key))),
+        ["Owner text."]
     );
 }
 
@@ -649,7 +779,7 @@ async fn without_script_a_section_saves_only_what_changed() {
         .await;
     // Each section is one form with one Save button (hidden while script saves in place).
     let forms = tab.attrs(".settings-section form.settings-form", "action");
-    assert_eq!(forms.len(), 9);
+    assert_eq!(forms.len(), 10);
     assert!(forms.iter().all(|a| a == "/ui/settings/section"));
     assert_eq!(
         select_texts(&tab, "#section-review [data-nojs-only] button"),

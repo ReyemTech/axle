@@ -800,6 +800,29 @@ resolved ones, unless asked for. Notes are peer text, framed like messages, and 
 hold secrets. The SessionStart hook points at the board when it has open notes, and
 `whoami` carries the same summary (`findings`) for harnesses without hooks.
 
+## Agent context
+
+The owner can give every agent session the same instructions, on top of Axle's own rules:
+the [`agent.instructions`](configuration.md#agent-instructions) setting, set in your defaults
+for all projects and per project on the Settings page (section **Agent context**). A
+session receives the owner's text, then its project's, each under its own heading; at most
+4,000 bytes a layer and 8,192 composed.
+
+- **SessionStart** fetches them from [`GET /v1/context`](http-api.md#get-v1context) and
+  injects them after the rules, within the hook's output budget: the session handoff and
+  the mail count come first, so long instructions are cut at a line and end with a pointer
+  to `whoami`. A compaction or resume gets only a one-line pointer.
+- **`whoami`** returns the whole text as `context` (`{instructions, bundle_rev}`), for
+  harnesses without hooks and for the rest of a cut text.
+- **`bundle_rev`** names the exact text: the first 16 hex characters of its SHA-256. It is
+  in `whoami`, in the hook's text, and on the session's row, which records the last one the
+  session received.
+- **Cache and outages.** The hook keeps the last text at
+  `~/.axl/cache/<project>/context.json` and sends its rev as `If-None-Match`, so an unchanged
+  text costs a `304`. When the server cannot be reached the hook uses the cache, but only
+  while its digest matches its text; without a good cache the session gets the compiled-in
+  rules alone. The hook never fails a start over it.
+
 ## Subtasks across projects
 
 Work that spans repositories is a **parent** task with **children**:

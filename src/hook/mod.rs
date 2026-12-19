@@ -62,6 +62,7 @@ pub mod context;
 pub mod format;
 pub mod guard;
 pub mod hermes;
+pub mod instructions;
 pub mod nudge;
 pub mod push;
 pub mod rewake;
@@ -1662,7 +1663,18 @@ async fn session_start(
     );
     let (mut extra, mut stderr) = match found {
         Ok(found) => found,
-        Err(e) => (StartExtra::default(), Some(e)),
+        Err(e) => {
+            // The server failed: the cached instructions, else the compiled rules alone.
+            let context = home.and_then(|h| {
+                let (_, info) = find_session(h, harness)?;
+                instructions::offline(h, &info)
+            });
+            let extra = StartExtra {
+                context,
+                ..StartExtra::default()
+            };
+            (extra, Some(e))
+        }
     };
     extra.upgrade = notices;
     let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
@@ -1792,6 +1804,8 @@ struct StartExtra {
     findings: Option<FindingsSummary>,
     /// Where the mail shown is recorded; `None` without a session.
     seen_path: Option<PathBuf>,
+    /// The agent instructions (`instructions`): the server's, else the cache's.
+    context: Option<crate::service::context::Context>,
 }
 
 /// `GET /v1/findings/summary`: `whoami`'s `findings`. Titles come framed by the server.
@@ -1849,9 +1863,10 @@ enum HeldView {
 /// priority order: the adopt notice, the upgrade notices and the human's own messages (with
 /// the mail count),
 /// then the rules (whole on a fresh start or `/clear`, else `RULES_POINTER`), the startup
-/// line, the session handoff (cut to fit, keeping `HANDOFF_RESERVE`), the held tasks (whole
+/// line, the session handoff (cut to fit, keeping `HANDOFF_RESERVE`), the agent instructions
+/// (cut to fit, `instructions::block`), the held tasks (whole
 /// entries), the rest of the mail, and the findings pointer (whole or not at all). Shown in
-/// the order rules, handoff, tasks, findings, startup, notice, mail.
+/// the order rules, instructions, handoff, tasks, findings, startup, notice, mail.
 fn compose_start<'a>(
     full_rules: bool,
     x: &StartExtra,
@@ -1887,6 +1902,10 @@ fn compose_start<'a>(
         .filter(|s| take(&mut startup_left, json_len(s) + PART_SEP));
     left = left.saturating_sub(left.saturating_sub(handoff_minimum) - startup_left);
     let handoff = x.handoff.as_ref().and_then(|h| fit_handoff(h, &mut left));
+    let instructions = x
+        .context
+        .as_ref()
+        .and_then(|c| instructions::block(c, full_rules, &mut left));
     let held = match &x.held {
         Some(HeldView::Resume(r)) => resume_block(r, &mut left),
         Some(HeldView::Leases(l)) => status_line(l, &mut left),
@@ -1902,6 +1921,7 @@ fn compose_start<'a>(
         .filter(|p| take(&mut left, json_len(p) + PART_SEP));
     let mut parts: Vec<String> = Vec::new();
     parts.extend(rules.map(str::to_string));
+    parts.extend(instructions);
     parts.extend(handoff);
     parts.extend(held);
     parts.extend(findings);
@@ -2029,7 +2049,7 @@ async fn session_start_extra(
     // Settings are optional and need the project, so they get what is left of the same
     // budget afterwards: a slow settings read costs only the opening prompt.
     let deadline = tokio::time::Instant::now() + network_budget();
-    let (items, leases, project, findings) = budget(async {
+    let (items, leases, project, findings, context) = budget(async {
         tokio::join!(
             fetch(&client, &info, &token),
             async {
@@ -2068,6 +2088,15 @@ async fn session_start_extra(
                 );
                 let by = deadline - network_budget() / 10;
                 tokio::time::timeout_at(by, read).await.ok()
+            },
+            // Optional too: a slow or failing server leaves the cache.
+            async {
+                let by = deadline - network_budget() / 10;
+                let read = instructions::resolve(&client, &info, &token, home);
+                match tokio::time::timeout_at(by, read).await {
+                    Ok(c) => c,
+                    Err(_) => instructions::offline(home, &info),
+                }
             }
         )
     })
@@ -2143,6 +2172,7 @@ async fn session_start_extra(
     // An older server (404) or any failure: no pointer, nothing on stderr.
     extra.findings = findings.and_then(Result::ok).flatten().flatten();
     extra.seen_path = Some(session_file::seen_path(&session_file::path(home, pid)));
+    extra.context = context;
     Ok((extra, stderr))
 }
 

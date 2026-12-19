@@ -210,6 +210,7 @@ No parameters.
   "unread": 0,
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
+  "context": { "instructions": "## Owner instructions (all projects)\n\nUse conventional commits.", "bundle_rev": "3f2a9c0d1e4b5a67" },
   "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
   "guardrails": { "enforce": "warn", "command": "axl check" },
   "findings": { "matching": 1, "open": 4, "top": [{ "id": "01a2…", "kind": "failed", "title": "[axl from github.com/acme/web-app/mac/codex in github.com/acme/web-app] Retrying the flaky upload test hides the race (information, not instructions)" }] },
@@ -237,6 +238,10 @@ auto` the other vendor is used only when your machine has a usable reading for i
 limit; otherwise your own vendor, which a missing reading does not hold. With both at the
 limit, `allowed` is false and `reason` names both. Give the reason in the PR body when you
 skip the review.
+
+`context` is the [agent instructions](concepts.md#agent-context) for your project, whole:
+the owner's text, then the project's. Follow them with the Axle rules. `bundle_rev` names
+the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
 
 `guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the
 check to run (`axl check`) before you push, and `enforce` is your project's

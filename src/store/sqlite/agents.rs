@@ -321,6 +321,22 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        let done =
+            sqlx::query("UPDATE sessions SET bundle_rev = ?2 WHERE scope_id = ?1 AND id = ?3")
+                .bind(self.db.scope())
+                .bind(rev)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("session"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         sqlx::query(concat!(
             "SELECT ",

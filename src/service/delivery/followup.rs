@@ -1118,6 +1118,7 @@ mod tests {
             wake_until: None,
             last_woken_at: None,
             run_id: None,
+            bundle_rev: None,
         }
     }
 
