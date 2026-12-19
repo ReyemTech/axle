@@ -367,8 +367,14 @@ async fn credential(
             CredentialPurpose::Read,
         )
         .await
-        .map_err(|e| EmbedError::Unreachable(format!("the store: {e}")))?
-        .ok_or_else(|| EmbedError::Missing("no key stored".into()))?;
+        .map_err(|e| EmbedError::Unreachable(format!("the store: {e}")))?;
+    let Some(row) = row else {
+        return if provider == ProviderKind::OpenAi {
+            Ok(Credential::Bearer(SecretString::from(String::new())))
+        } else {
+            Err(EmbedError::Missing("no key stored".into()))
+        };
+    };
     let key = secret_key.ok_or_else(|| {
         EmbedError::Missing("a key is stored but AXL_SECRET_KEY is not set".into())
     })?;
@@ -398,6 +404,7 @@ pub async fn provider(
     let cred = credential(store, secret_key, config.provider).await?;
     Ok(match (config.provider, cred) {
         (ProviderKind::OpenAi, Credential::Bearer(key)) => {
+            let key = (!key.expose_secret().is_empty()).then_some(key);
             Arc::new(openai::OpenAi::new(config, key))
         }
         (

@@ -67,7 +67,7 @@ chart's non-root user with a read-only root filesystem, and its probes are `GET 
 | Value | Default | Meaning |
 |---|---|---|
 | `embeddings.enabled` | `true` | Off: no TEI objects, and findings search stays keyword only. |
-| `embeddings.externalEndpoint` | `""` | An OpenAI-compatible endpoint you run elsewhere. Set: no TEI is deployed; the install notes point at it. |
+| `embeddings.externalEndpoint` | `""` | An OpenAI-compatible endpoint you run elsewhere. Set: no TEI is deployed; Axle uses it without deploying TEI. |
 | `embeddings.model` | `BAAI/bge-small-en-v1.5` | The model TEI downloads from the Hugging Face Hub: 33M parameters, 384-dim vectors, about 130 MB, fast on CPU. Change it together with the `findings.embeddings_model` setting, which is what re-embeds the notes; changing only this value mixes vectors from two models. |
 | `embeddings.image.repository` / `.tag` | `ghcr.io/huggingface/text-embeddings-inference` / `cpu-1.10.1` | The TEI image. |
 | `embeddings.nodeSelector` | `kubernetes.io/arch: amd64` | TEI's own node selector (Axle's `nodeSelector` does not apply): the CPU image has no arm64 build. |
@@ -75,21 +75,16 @@ chart's non-root user with a read-only root filesystem, and its probes are `GET 
 | `embeddings.persistence.enabled` / `.size` / `.storageClass` | `false` / `2Gi` / `""` | The model cache at `/data`. Off: an `emptyDir` (each new pod downloads the model again). On: a PVC `<fullname>-embeddings-cache` and the `Recreate` strategy. |
 | `embeddings.probes.{startup,liveness,readiness}` | `10`×`60`, `10`×`3`, `5`×`3` | `periodSeconds` × `failureThreshold`; the startup probe allows 10 min for the first download. |
 
-Axle's embeddings settings live in its database, not in environment variables, so the chart
-cannot switch them on. After install, as the owner, set them once on the web UI's Settings
-page (the install notes print the values) and store a placeholder key, which needs
-`secretKeySecret`:
+When enabled, the chart supplies provider, endpoint and model as built-in defaults. They show
+as source `default` in Settings and remain editable; saved owner settings override them.
+The in-chart TEI endpoint requires no API key. For an external endpoint, configure any required
+key through Axle's owner settings API.
 
 | Setting | Value |
 |---|---|
 | `findings.embeddings_provider` | `openai` |
 | `findings.embeddings_endpoint` | `http://<fullname>-embeddings.<namespace>.svc:8080` |
 | `findings.embeddings_model` | `BAAI/bge-small-en-v1.5` (`embeddings.model`) |
-
-```sh
-curl -X PUT -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" -H 'content-type: application/json' \
-  --data '{"api_key":"tei"}' "$AXL_URL/v1/admin/findings/embeddings/openai/key"
-```
 
 See [findings embeddings](../../../docs/configuration.md#findings-embeddings).
 
