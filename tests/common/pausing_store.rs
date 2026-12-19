@@ -978,7 +978,7 @@ impl Store for PausingStore {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<crate::store::TurnReportOutcome> {
+    ) -> StoreResult<axle::store::TurnReportOutcome> {
         self.before("report_turn_at").await;
         self.inner
             .report_turn_at(session, state, channel, reported_at, now)

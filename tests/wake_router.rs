@@ -1867,7 +1867,7 @@ async fn route_with_unsanctioned_needs_the_flag() {
 
 #[tokio::test]
 async fn autonomy_silent_completed_turn_posts_one_session_reminder() {
-    let mut env = Env::new().await;
+    let env = Env::new().await;
     let s = env.session("silent-turn").await;
     let project = env.project(PROJECT).await;
     env.idle(&s).await;
