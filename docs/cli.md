@@ -224,7 +224,7 @@ folder the harness started in.
 It also adds a pre-push hook. A commit on a branch, or a push that updates a branch (whatever
 the refspec), whose PR another session's [follow-up](delivery.md#one-pusher-at-a-time) is
 fixing gets one line; the follow-up's holder gets none, and so does a push to a remote that is
-plainly another repository. The hook hands git's ref lines on to the rest of a chained hook:
+plainly another repository, unless the PR's head is in a fork. The hook hands git's ref lines on to the rest of a chained hook:
 
 ```text
 axl guard: PR #41's branch is being fixed by github.com/acme/infra/build-02/codex under follow-up axl-0c9f2b11; pushing now can race their push (warning only; push continues)

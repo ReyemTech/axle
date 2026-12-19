@@ -63,6 +63,10 @@ struct Fixing {
     pr: i64,
     followup: String,
     agent: String,
+    /// The PR's head is in a fork, so the push goes to another repository than `repo`;
+    /// absent from older servers.
+    #[serde(default)]
+    fork: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,7 +220,8 @@ async fn check(
 
 /// One line per branch of `branches` another session's follow-up is fixing the PR of (one
 /// pusher per PR); the server leaves out a follow-up this session holds. With the push's
-/// `remote_url`, a remote that is plainly another repository than the PR's is left out.
+/// `remote_url`, a remote that is plainly another repository than the PR's is left out,
+/// unless the PR's head is in a fork.
 fn fixing_lines(
     branches: &[String],
     remote_url: Option<&str>,
@@ -227,7 +232,7 @@ fn fixing_lines(
         .iter()
         .filter(|f| branches.contains(&f.branch))
         .filter(|f| match (remote_url, &f.repo) {
-            (Some(url), Some(repo)) => same_repo(url, repo),
+            (Some(url), Some(repo)) if !f.fork => same_repo(url, repo),
             _ => true,
         })
         .map(|f| {
@@ -460,7 +465,28 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckOverlap, MAX_LISTED, TAIL, lines, main_lines, pushed_branches, same_repo};
+    use super::{
+        CheckOverlap, Fixing, MAX_LISTED, PUSH_TAIL, TAIL, fixing_lines, lines, main_lines,
+        pushed_branches, same_repo,
+    };
+
+    #[test]
+    fn a_fork_pr_warns_on_a_push_to_another_repository() {
+        let fixing = |fork| Fixing {
+            branch: "fix-me".into(),
+            repo: Some("acme/web".into()),
+            pr: 7,
+            followup: "axl-0000abcd".into(),
+            agent: "web/mac/codex".into(),
+            fork,
+        };
+        let branches = ["fix-me".to_string()];
+        let fork_url = Some("git@github.com:someone/web.git");
+        assert!(fixing_lines(&branches, fork_url, &[fixing(false)], PUSH_TAIL).is_empty());
+        let out = fixing_lines(&branches, fork_url, &[fixing(true)], PUSH_TAIL);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("PR #7"), "{}", out[0]);
+    }
 
     #[test]
     fn another_repository_is_not_the_prs() {

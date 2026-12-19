@@ -478,6 +478,9 @@ pub struct FixingBranch {
     pub followup: String,
     /// Its holder's label.
     pub agent: String,
+    /// Whether the PR's head is in a fork (the stored snapshot's `cross_repository`): the
+    /// guard then keeps a push to a remote other than `repo`.
+    pub fork: bool,
 }
 
 /// The git guard's read-only check: the other live tasks in the repository's project whose
@@ -576,20 +579,38 @@ async fn reservations_check(
         })
         .await
         .map_err(ApiError::internal)?;
-    let fixing =
+    let pushers =
         crate::service::delivery::followup::pushers(&*state.store, claimed, state.clock.now())
             .await
+            .map_err(ApiError::internal)?;
+    let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+    let mut fixing = Vec::new();
+    for p in pushers {
+        if p.followup.owner_session_id == session {
+            continue;
+        }
+        let key = crate::store::PrKey {
+            forge: "github".into(),
+            host: host.clone(),
+            repo_path: p.repo.to_ascii_lowercase(),
+            number: p.number,
+        };
+        let fork = state
+            .store
+            .pr_snapshot(&key)
+            .await
             .map_err(ApiError::internal)?
-            .into_iter()
-            .filter(|p| p.followup.owner_session_id != session)
-            .map(|p| FixingBranch {
-                followup: crate::domain::short_id(p.followup.id),
-                branch: p.branch,
-                repo: p.repo,
-                pr: p.number,
-                agent: p.agent,
-            })
-            .collect();
+            .and_then(|s| s.snapshot.pointer("/change/cross_repository")?.as_bool())
+            == Some(true);
+        fixing.push(FixingBranch {
+            followup: crate::domain::short_id(p.followup.id),
+            branch: p.branch,
+            repo: p.repo,
+            pr: p.number,
+            agent: p.agent,
+            fork,
+        });
+    }
     Ok(Json(ReservationsCheckResponse {
         project: Some(project.key),
         checked: check.checked,
