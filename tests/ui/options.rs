@@ -42,7 +42,7 @@ async fn fetch(app: &App, cookie: &str, path: &str) -> Page {
 }
 
 /// `cookie` with `project` remembered as the scope.
-async fn scoped(app: &App, cookie: &str, project: ProjectId) -> String {
+pub(super) async fn scoped(app: &App, cookie: &str, project: ProjectId) -> String {
     let csrf = csrf_for(app, cookie).await;
     let (_, cookies) = super::nav::post_cookies(
         app,

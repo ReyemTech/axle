@@ -1,0 +1,7 @@
+{#- The shell's "Autonomy off" banner (src/ui/settings.rs, AutonomyNotice), empty while
+    autonomy is on. Both buttons set `work.autonomy` to chain through the settings form, so
+    the setting toast (with Undo) follows. -#}
+{% import "components/ui.html" as ui %}
+{% if !text.is_empty() %}<div class="source-banner autonomy-notice" role="status"><span class="banner-label">Autonomy off:</span> {{ text }}{% if let Some(href) = override_href %} <a href="{{ href }}">Open the override</a>{% endif %}
+{% if let Some((id, _)) = project %}<form method="post" action="/ui/settings/set" hx-post="/ui/settings/set" hx-swap="none">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="scope" value="{{ id }}"><input type="hidden" name="key" value="work.autonomy"><input type="hidden" name="work.autonomy:value" value="chain"><button type="submit" class="secondary">Enable for this project</button></form>{% endif %}
+<form method="post" action="/ui/settings/set" hx-post="/ui/settings/set" hx-swap="none">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="scope" value="user"><input type="hidden" name="key" value="work.autonomy"><input type="hidden" name="work.autonomy:value" value="chain"><button type="submit" class="secondary">Enable for all projects</button></form></div>{% endif %}

@@ -39,6 +39,7 @@
 {% if !shell.partial %}<body hx-ext="sse, preload" sse-connect="/ui/live" hx-boost="true">
 {{ shell.topbar() }}
 <div id="delivery-banner" hx-get="/ui/delivery/banner" hx-trigger="load, sse:delivery-health, every 60s" hx-swap="innerHTML" aria-live="polite"></div>
+<div id="autonomy-notice" hx-get="/ui/autonomy/notice" hx-trigger="load, sse:overview delay:300ms, every 60s" hx-swap="innerHTML"></div>
 {% endif %}<main id="main" class="page" data-nav-current="{{ shell.nav_href() }}">
 {% if let Some(n) = shell.notice %}{% call ui::flash(n, "warn") %}{% endcall %}{% endif %}
 {% block content %}{% endblock %}
