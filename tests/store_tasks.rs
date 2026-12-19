@@ -4456,3 +4456,101 @@ store_matrix!(stale_release_keeps_an_approved_plan, |store: Arc<
     let again = claimed(env.svc.claim(&b, x.id).await.unwrap());
     assert_eq!(again.status, TaskStatus::Claimed);
 });
+
+/// Moves `t` (held by `by`) to `delivering` with its owner kept, as `task_complete` with a PR
+/// does.
+async fn to_delivering(env: &Env, t: &Task, by: &Resolved) -> Task {
+    let now = env.clock.now();
+    env.store
+        .transition_task(&axle::store::TransitionRequest {
+            task: t.id,
+            from: vec![t.status],
+            to: Some(TaskStatus::Delivering),
+            owner: Some(by.session.id),
+            lease: axle::store::LeaseUpdate::Clear,
+            clear_owner: false,
+            now,
+            token: None,
+            event: TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: t.id,
+                at: now,
+                actor: Actor::Agent(by.agent.id, by.session.id),
+                kind: TaskEventKind::Done,
+                note: None,
+                payload: None,
+            },
+            plan_from: None,
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: Some(t.version),
+            sanctioned: None,
+        })
+        .await
+        .unwrap()
+        .expect("delivering")
+        .task
+}
+
+store_matrix!(
+    stale_release_and_escalation_from_delivering,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mbp", "claude-code").await;
+        let t = env.task(&a, Eligibility::default()).await;
+        let t = claimed(env.svc.claim(&a, t.id).await.unwrap());
+        let d = to_delivering(&env, &t, &a).await;
+        assert_eq!(d.owner_session_id, Some(a.session.id));
+        env.set_time(Duration::hours(25));
+
+        // An escalation changes nothing but the version, once: a second write at the same
+        // version (another worker) misses.
+        let escalated = env
+            .svc
+            .escalate_stale_holder(&d, T0)
+            .await
+            .unwrap()
+            .expect("escalated");
+        assert_eq!(escalated.status, TaskStatus::Delivering);
+        assert_eq!(escalated.owner_session_id, Some(a.session.id));
+        assert_eq!(escalated.version, d.version + 1);
+        assert!(
+            env.svc
+                .escalate_stale_holder(&d, T0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.svc
+                .escalate_stale_holder(&escalated, T0)
+                .await
+                .unwrap()
+                .is_none(),
+            "once per quiet stretch"
+        );
+        let to_human: Vec<_> = env
+            .store
+            .task_thread(d.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.to == Address::Human && m.kind == MessageKind::System)
+            .collect();
+        assert_eq!(to_human.len(), 1);
+        assert_eq!(to_human[0].importance, Importance::High);
+
+        let released = env
+            .svc
+            .release_stale_holder(&escalated, T0)
+            .await
+            .unwrap()
+            .expect("released");
+        assert_eq!(released.status, TaskStatus::Open);
+        assert_eq!(released.owner_session_id, None);
+    }
+);

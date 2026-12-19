@@ -1612,7 +1612,7 @@ pub trait Store: Send + Sync {
     /// transaction.
     /// `None` when the guard did not match (callers re-read to explain why).
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>>;
-    /// Applies `req` (a stale holder's release, `blocked` / `review` → `open`) only while
+    /// Applies `req` (a stale holder's release, `blocked` / `review` / `delivering` → `open`) only while
     /// `guard` holds, read in the same transaction as the write: `guard.owner` still holds the
     /// task at `guard.version`, the task waits on nobody in Axle (`waiting_on` is not the human
     /// or a task), and no session of the owner's agent made a tool call after

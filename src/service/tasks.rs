@@ -3654,9 +3654,9 @@ impl TaskService {
         self.lifecycle.stall(project, input)
     }
 
-    /// The stall policy's release (`LifecyclePolicy::stall`): takes a `blocked` or `review`
-    /// task from a holder whose agent made no tool call in any session after `quiet_before`,
-    /// and reopens it (an approved plan is kept). Guarded in the store on the owner and
+    /// The stall policy's release (`LifecyclePolicy::stall`): takes a `blocked`, `review` or
+    /// `delivering` task from a holder whose agent made no tool call in any session after
+    /// `quiet_before`, and reopens it (an approved plan is kept). Guarded in the store on the owner and
     /// version read in `task`, on the quiet time, and on what it waits on (never a task
     /// waiting on the human or on another task); `None` when the guard missed. The event is
     /// Axle's `force_released` with the payload `{"by": "stall", "quiet_hours"}`, written
@@ -3703,7 +3703,11 @@ impl TaskService {
                 task.id,
                 Actor::Human,
                 None,
-                &[TaskStatus::Blocked, TaskStatus::Review],
+                &[
+                    TaskStatus::Blocked,
+                    TaskStatus::Review,
+                    TaskStatus::Delivering,
+                ],
                 TaskStatus::Open,
                 true,
                 TaskEventKind::ForceReleased,
@@ -3721,6 +3725,83 @@ impl TaskService {
         };
         self.after_transition(&done, &req.event, None).await;
         self.reroute(&done.task).await;
+        Ok(Some(done.task))
+    }
+
+    /// The stall policy's escalation (`StallDecision::Escalate`): a stale holder Axle will not
+    /// release because its work is not pushed. Tells the human in a high-importance note,
+    /// written with a `stall_escalated` event by a transition that changes nothing but is
+    /// guarded on the version read in `task`, so of two workers only one writes. Once per
+    /// quiet stretch: `None` when an escalation since `quiet_since` exists or the guard missed.
+    pub async fn escalate_stale_holder(
+        &self,
+        task: &Task,
+        quiet_since: time::OffsetDateTime,
+    ) -> Result<Option<Task>, TaskError> {
+        let told = self
+            .store
+            .task_events_of_kind(&[task.id], TaskEventKind::StallEscalated)
+            .await?;
+        if told.iter().any(|e| e.at >= quiet_since) {
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        let hours = (now - quiet_since).whole_hours();
+        let held = match self.store.task_workspace(task.id).await? {
+            Some(ws) => format!(" on {} at {}", ws.host, ws.path),
+            None => String::new(),
+        };
+        let note = format!(
+            "Not released: no session of its holder made a tool call for {hours} hour{}, but \
+             its work is not pushed{held}.",
+            if hours == 1 { "" } else { "s" }
+        );
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Human,
+            subject: Some(prefixed("Stale holder with unpushed work: ", &task.title)),
+            body: format!(
+                "{note} Push it from that host, or release the task yourself and recover the \
+                 work there."
+            ),
+            importance: Importance::High,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let req = TransitionRequest {
+            to: None,
+            lease: LeaseUpdate::Keep,
+            plan_to: None,
+            unblock: None,
+            version: Some(task.version),
+            event: self.event(
+                task.id,
+                Actor::Human,
+                TaskEventKind::StallEscalated,
+                Some(note.clone()),
+                Some(serde_json::json!({ "by": "stall", "quiet_hours": hours })),
+            ),
+            ..self.unowned_request(
+                task.id,
+                Actor::Human,
+                None,
+                &[task.status],
+                task.status,
+                false,
+                TaskEventKind::StallEscalated,
+                Some((note, message.clone())),
+            )
+        };
+        let Some(done) = self.store.transition_task(&req).await? else {
+            return Ok(None);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        self.message_created(&message).await;
         Ok(Some(done.task))
     }
 

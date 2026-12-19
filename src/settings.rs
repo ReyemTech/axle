@@ -289,7 +289,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 63] = [
+pub static KEYS: [KeySpec; 64] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -749,6 +749,18 @@ pub static KEYS: [KeySpec; 63] = [
         per_project: true,
         enforced: true,
         default: || json!(30),
+    },
+    KeySpec {
+        key: "work.stall_release_hours",
+        label: "Release quiet holders after",
+        help: "Hours a blocked task's holder may go without a tool call before Axle releases \
+               the task for another agent; a review or delivering task too, once its PR \
+               conflicts or fails CI. Never a task waiting on you or on another task, and \
+               never one with unpushed work (Axle tells you instead). 0 turns it off.",
+        kind: Kind::Int { min: 0, max: 720 },
+        per_project: true,
+        enforced: true,
+        default: || json!(24),
     },
     KeySpec {
         key: "work.share_followups",
@@ -2089,6 +2101,13 @@ impl Effective {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
     }
 
+    /// `work.stall_release_hours` (0: never release).
+    pub fn stall_release_hours(&self) -> u32 {
+        self.value("work.stall_release_hours")
+            .as_u64()
+            .map_or(24, |n| n.min(720) as u32)
+    }
+
     /// `work.share_followups`.
     pub fn share_followups(&self) -> bool {
         self.value("work.share_followups").as_bool().unwrap_or(true)
@@ -3099,6 +3118,7 @@ mod tests {
         assert_eq!(d.escalate_after_hours(), 6);
         assert_eq!(d.get("work.stall_minutes").unwrap().value, json!(30));
         assert!(d.get("work.stall_minutes").unwrap().spec.enforced);
+        assert_eq!(d.stall_release_hours(), 24);
         let user = [
             row("work.auto_start_peer_requests", json!(true)),
             row("work.require_plan_default", json!(true)),

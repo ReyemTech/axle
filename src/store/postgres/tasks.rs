@@ -1394,7 +1394,7 @@ impl PostgresStore {
         let stale: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM tasks t
               WHERE t.id = $1 AND t.owner_session_id = $2 AND t.version = $3
-                AND t.status IN ('blocked', 'review')
+                AND t.status IN ('blocked', 'review', 'delivering')
                 AND (t.waiting_kind IS NULL OR t.waiting_kind = 'external')
                 AND NOT EXISTS (SELECT 1 FROM sessions s
                                  WHERE s.agent_id = t.owner_agent_id

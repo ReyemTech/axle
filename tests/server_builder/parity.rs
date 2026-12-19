@@ -36,6 +36,7 @@ async fn axl_serve_starts_what_it_started_before() {
             "subscriber:handoff",
             "subscriber:settings-cache",
             "job:findings-embeddings",
+            "job:lifecycle-stalls",
             "task:leader"
         ]
     );
@@ -51,6 +52,7 @@ async fn with_a_secret_key_the_app_check_and_webhook_prune_run_too() {
             "job:github-app-checks",
             "job:forge-webhook-prune",
             "job:findings-embeddings",
+            "job:lifecycle-stalls",
             "task:metrics",
             "task:leader",
         ]

@@ -138,6 +138,23 @@ blocks or drops a task it holds; to stop it, reply in the task's thread, release
 `work.autonomy` off. `work.stall_minutes` also bounds a lost turn end: a live session busy
 twice that long with no tool call counts as idle again for wake-ups.
 
+<a id="stale-holders"></a>**Stale holders.** `work.stall_release_hours` (per project, 0 to
+720, default 24; 0 turns it off) releases a task whose holder has gone quiet: no session of
+the holding agent made a tool call for that many hours. A worker checks every 10 minutes and
+releases
+
+- a `blocked` task, unless it waits on you or on another task (those are never released);
+- a `review` or `delivering` task, only while its PR conflicts with its base or fails CI (a
+  clean PR may be waiting on a reviewer, not its owner).
+
+The task goes back to `open` for any agent, an approved plan is kept, and Axle records a
+`force_released` event (payload `{"by": "stall", "quiet_hours"}`) with a note in the thread,
+then routes the task as new work. Work that is only on the holder's host (a workspace is
+recorded, no clean push is, and no PR is open) is never released: Axle sends you one
+high-importance note naming the host and path instead (a `stall_escalated` event), once per
+quiet stretch. Every write is guarded on the task's version, so several workers do each
+change once. On upgrade, tasks that are already stale reopen within about 10 minutes.
+
 **Review requests** (per project, all enforced): how Axle asks for each
 [review round](delivery.md#review-rounds-and-findings) after the first, and whose review answers.
 

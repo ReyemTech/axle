@@ -1723,6 +1723,10 @@ pub enum TaskEventKind {
     /// `base`, `base_ref`, `dirty`, `passed`, `rules` (each `id`, `status`, `exit_code`,
     /// `timed_out`, `duration_ms`, `reason`) and `reasons` by rule id). Guardrails.
     Checked,
+    /// Axle would have released a quiet holder (`work.stall_release_hours`) but its work is
+    /// not pushed, so it told the human instead (payload: `by: "stall"`, `quiet_hours`). Once
+    /// per quiet stretch of the holder's agent.
+    StallEscalated,
 }
 
 impl TaskEventKind {
@@ -1796,6 +1800,7 @@ text_enum!(TaskEventKind {
     NeedsYouHidden => "needs_you_hidden",
     NeedsYouRestored => "needs_you_restored",
     Checked => "checked",
+    StallEscalated => "stall_escalated",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
