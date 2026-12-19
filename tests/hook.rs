@@ -5640,6 +5640,40 @@ store_matrix!(
     }
 );
 
+store_matrix!(a_push_with_rules_and_no_check_reminds_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let home = TempDir::new();
+    let l = live(store, &home.0).await;
+    let task = l.hold("ship it").await;
+    let work = hunk_repo(&l, &home.0, task, true).await;
+    std::fs::create_dir_all(work.join(".axle")).unwrap();
+    std::fs::write(
+        work.join(".axle/rules.toml"),
+        "[[rule]]\nid = \"ok\"\nrun = \"true\"\n",
+    )
+    .unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "rules"]);
+    // The hook reads the push the call ran; run it for real, so the push is clean.
+    git(&work, &["push", "-q", "origin", "feat/a"]);
+    let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
+        .await
+        .unwrap();
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let id = axle::domain::short_id(task);
+    assert!(
+        o.stdout.contains("no passing `axl check` result") && o.stdout.contains(&id),
+        "{}",
+        o.stdout
+    );
+    // The same head pushed again: no second reminder.
+    let o = push_call(&home.0, &l.token, "cd work && git push origin feat/a")
+        .await
+        .unwrap();
+    assert!(!o.stdout.contains("axl check"), "{}", o.stdout);
+});
+
 store_matrix!(a_push_whose_hunks_fail_is_still_reported, |store: Arc<
     dyn Store,
 >| async move {

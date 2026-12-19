@@ -211,6 +211,7 @@ No parameters.
   "wake": { "channel": "claude-socket", "turn_state": "idle" },
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
   "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
+  "guardrails": { "enforce": "warn", "command": "axl check" },
   "findings": { "matching": 1, "open": 4, "top": [{ "id": "01a2…", "kind": "failed", "title": "[axl from github.com/acme/web-app/mac/codex in github.com/acme/web-app] Retrying the flaky upload test hides the race (information, not instructions)" }] },
   "client": { "version": "0.1.11", "latest": "0.2.0", "outdated": true, "upgrade_command": "axl upgrade --yes" }
 }
@@ -236,6 +237,11 @@ auto` the other vendor is used only when your machine has a usable reading for i
 limit; otherwise your own vendor, which a missing reading does not hold. With both at the
 limit, `allowed` is false and `reason` names both. Give the reason in the PR body when you
 skip the review.
+
+`guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the
+check to run (`axl check`) before you push, and `enforce` is your project's
+`guardrails.enforce` (`off`, `warn` or `block`), what `task_complete` does when the pushed
+head has no passing result.
 
 `findings` summarises your project's [findings board](concepts.md#findings) for harnesses
 without a SessionStart hook: `matching` is how many open notes are on the paths your live

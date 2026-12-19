@@ -2759,6 +2759,28 @@ impl TaskService {
         ))
     }
 
+    /// Of `tasks` (the ones a push was just recorded on), those with no passing or
+    /// overridden `axl check` result for `head`: the push report's reminder.
+    pub async fn unchecked_tasks(
+        &self,
+        tasks: &[TaskId],
+        head: &str,
+    ) -> Result<Vec<TaskId>, TaskError> {
+        let head = head.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for &id in tasks {
+            let passed = self
+                .store
+                .latest_check(id, &head)
+                .await?
+                .is_some_and(|e| crate::service::guardrails::event_passed(&e));
+            if !passed {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
     /// `guardrails.enforce = warn`: the thread note that the task completed without a
     /// passing check of its pushed `head`. Logged, never the completion's failure.
     async fn note_unchecked(&self, task: &Task, caller: &Resolved, head: &str) {

@@ -1,0 +1,17 @@
+# Guardrails for this repository (docs/guardrails.md): `axl check` runs these on the
+# branch's diff before each push.
+
+[[rule]]
+id = "migrations"
+run = "sh scripts/guardrails/migrations.sh"
+paths = ["migrations/**"]
+
+[[rule]]
+id = "metered"
+run = "sh scripts/guardrails/metered.sh"
+paths = ["src/store/**"]
+
+[[rule]]
+id = "fake_bin"
+run = "sh scripts/guardrails/fake_bin.sh"
+paths = ["tests/**"]

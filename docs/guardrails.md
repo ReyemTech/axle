@@ -121,6 +121,12 @@ is recorded but never passes, since no push carries that tree. Commit, then chec
 tree is read before the rules run, so a rule that writes files does not count. Keep
 scratch files out of the worktree or in `.gitignore`.
 
+`whoami` returns `guardrails` (`enforce`, and `command`: `axl check`), and the Axle rules
+ask agents to run it before each push. After a `git push` from a worktree with a
+`.axle/rules.toml`, the `post-tool-use` hook reminds the agent once when the pushed head has
+no passing or overridden result on the tasks it went on. The reminder never blocks, and a
+hook that cannot ask the server says nothing.
+
 A task with no recorded push is never held. The delivery engine's auto-complete is not
 gated: it already needs a clean review. `block` is a nudge, not a security boundary: the
 result is reported by the agent's own machine.
