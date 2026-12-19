@@ -6,6 +6,7 @@ pub mod autonomy;
 pub mod context;
 pub mod delegations;
 pub mod delivery;
+pub mod duplicates;
 pub mod embeddings;
 pub mod engine_api;
 pub mod engine_health;

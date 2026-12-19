@@ -809,6 +809,16 @@ impl Store for PausingStore {
         self.inner.get_task(id).await
     }
 
+    async fn duplicate_candidates(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<DuplicateCandidate>> {
+        self.before("duplicate_candidates").await;
+        self.maybe_fail("duplicate_candidates")?;
+        self.inner.duplicate_candidates(project, now).await
+    }
+
     async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {
         self.before("wake_settings").await;
         self.inner.wake_settings(project).await

@@ -5528,3 +5528,102 @@ store_matrix!(
         );
     }
 );
+
+/// Creates `title` in `project` with `task_create` and returns its response.
+async fn create_titled(client: &Client, project: &str, title: &str) -> Value {
+    ok(
+        client,
+        "task_create",
+        json!({"project": project, "title": title, "body": "b"}),
+    )
+    .await
+}
+
+// `task_create` warns of look-alike tasks of the same project (live, or done in the last
+// 7 days), never of cancelled ones, old done ones or another project's; nothing alike, no field.
+store_matrix!(task_create_reports_possible_duplicates, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    server.project(OTHER).await;
+    let agent = server.agent("mac", "claude-code").await;
+    let old = create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    let old_id: TaskId = old["id"].as_str().unwrap().parse().unwrap();
+    server
+        .tasks
+        .mark_done_by_human(old_id, None, axle::service::tasks::DoneScope::Only)
+        .await
+        .unwrap();
+    server.clock.advance(time::Duration::days(8));
+    let cancelled = create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    let cancelled_id: TaskId = cancelled["id"].as_str().unwrap().parse().unwrap();
+    server
+        .tasks
+        .cancel(axle::service::tasks::Caller::Human, cancelled_id)
+        .await
+        .unwrap();
+    create_titled(&agent, OTHER, "Add rate limiting to login").await;
+    let first = create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    assert!(first.get("possible_duplicates").is_none(), "{first}");
+
+    let second = create_titled(&agent, PROJECT, "Rate limiting for the login page").await;
+    let dups = second["possible_duplicates"].as_array().expect("a warning");
+    assert_eq!(dups.len(), 1, "{second}");
+    let d = &dups[0];
+    assert_eq!(d["id"], first["id"]);
+    assert_eq!(d["short_id"], first["short_id"]);
+    assert_eq!(d["status"], "open");
+    assert!(d["score"].as_f64().unwrap() >= 0.5, "{d}");
+    assert_eq!(d["why"], "3 of 5 title words shared");
+    let title = d["title"].as_str().unwrap();
+    assert!(
+        title.contains("Add rate limiting to login") && title.contains(WRAP_TAIL),
+        "{title}"
+    );
+
+    let unrelated = create_titled(&agent, PROJECT, "Rotate the CNPG users").await;
+    assert!(
+        unrelated.get("possible_duplicates").is_none(),
+        "{unrelated}"
+    );
+    agent.cancel().await.unwrap();
+});
+
+// `task_request` checks the target project, not the caller's, and a repeated (folded)
+// request is not checked again.
+store_matrix!(task_request_checks_the_target_project, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    server.project(OTHER).await;
+    let agent = server.agent("mac", "claude-code").await;
+    create_titled(&agent, PROJECT, "Expose the orders endpoint").await;
+    let theirs = create_titled(&agent, OTHER, "Expose the v2 orders endpoint").await;
+    let args = json!({"project": OTHER, "title": "Expose orders endpoint v2", "body": "b"});
+    let t = ok(&agent, "task_request", args.clone()).await;
+    let dups = t["possible_duplicates"].as_array().expect("a warning");
+    assert_eq!(dups.len(), 1, "{t}");
+    assert_eq!(dups[0]["id"], theirs["id"]);
+    let again = ok(&agent, "task_request", args).await;
+    assert_eq!(again["id"], t["id"]);
+    assert!(again.get("possible_duplicates").is_none(), "{again}");
+    agent.cancel().await.unwrap();
+});
+
+// The check only warns: a store error leaves the field out and the task is still created.
+store_matrix!(duplicate_check_failure_still_creates, |store: Arc<
+    dyn Store,
+>| async move {
+    use common::pausing_store::PausingStore;
+    let paused = PausingStore::new(store);
+    let server = start(paused.clone()).await;
+    let agent = server.agent("mac", "claude-code").await;
+    create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    paused.fail_once("duplicate_candidates");
+    let t = create_titled(&agent, PROJECT, "Add rate limiting to login").await;
+    assert_eq!(t["status"], "open");
+    assert!(t.get("possible_duplicates").is_none(), "{t}");
+    let id: TaskId = t["id"].as_str().unwrap().parse().unwrap();
+    assert!(server.store.get_task(id).await.unwrap().is_some());
+    agent.cancel().await.unwrap();
+});

@@ -11,7 +11,8 @@ use crate::domain::{
 use crate::store::requirements_editable;
 use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
-    Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
+    Claimant, Cover, DUPLICATE_DONE_CAP, DUPLICATE_DONE_WINDOW, DUPLICATE_LIVE_PER_STATUS,
+    DuplicateCandidate, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
     RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
     SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
@@ -1033,6 +1034,43 @@ impl SqliteStore {
         .iter()
         .map(task_from)
         .collect()
+    }
+
+    pub(super) async fn duplicate_candidates(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<DuplicateCandidate>> {
+        let rows = sqlx::query(
+            "SELECT id, title, status, parent_id FROM (
+               SELECT id, title, status, parent_id, ROW_NUMBER() OVER (
+                   PARTITION BY status ORDER BY created_at DESC, id DESC) AS n
+                 FROM tasks
+                WHERE scope_id = ?1 AND project_id = ?2 AND status NOT IN ('done', 'cancelled'))
+              WHERE n <= ?3
+             UNION ALL
+             SELECT * FROM (
+               SELECT id, title, status, parent_id FROM tasks
+                WHERE scope_id = ?1 AND project_id = ?2 AND status = 'done' AND done_at >= ?4
+                ORDER BY done_at DESC, id DESC LIMIT ?5)",
+        )
+        .bind(self.db.scope())
+        .bind(project.to_string())
+        .bind(DUPLICATE_LIVE_PER_STATUS)
+        .bind(ts::enc(now - DUPLICATE_DONE_WINDOW))
+        .bind(DUPLICATE_DONE_CAP)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(DuplicateCandidate {
+                    id: uuid_of(row.try_get("id")?)?,
+                    title: row.try_get("title")?,
+                    status: parse_text(row.try_get("status")?)?,
+                    parent_id: opt_uuid(row, "parent_id")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {

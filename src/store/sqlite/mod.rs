@@ -1207,6 +1207,14 @@ impl Store for SqliteStore {
         SqliteStore::get_task(self, id).await
     }
 
+    async fn duplicate_candidates(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<crate::store::DuplicateCandidate>> {
+        SqliteStore::duplicate_candidates(self, project, now).await
+    }
+
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
         SqliteStore::list_settings(self, scope).await
     }

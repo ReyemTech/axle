@@ -48,6 +48,9 @@ macro_rules! described {
     };
 }
 
+/// How long `task_create` and `task_request` wait for the duplicate check before leaving it out.
+const DUPLICATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Resolves the caller or returns its error as the tool result.
 macro_rules! me {
     ($self:ident, $parts:ident) => {
@@ -759,7 +762,9 @@ impl AxleMcp {
              from being claimed until each is done, cancelled or at `blocked_until` (`merged`, \
              `released`, `deployed` or `done`; left out, `released` for a blocker in another \
              project that publishes releases, else `merged`; `blocked_until` in the response \
-             says what each waits for)."
+             says what each waits for). `possible_duplicates` lists look-alike tasks of the \
+             project; it only warns: if one really is the same work, link it with `related` kind \
+             `duplicate`."
         ),
         annotations(
             read_only_hint = false,
@@ -783,7 +788,9 @@ impl AxleMcp {
              first, unless the target project auto-starts requests, in which case it goes straight \
              to a free session or the queue. Your identity is the requester, automatically. \
              `request_state` is `awaiting_human`, `routed` or `queued` while the request is \
-             pending; a request you repeat within 10 minutes returns the existing one."
+             pending; a request you repeat within 10 minutes returns the existing one. \
+             `possible_duplicates` lists look-alike tasks of the target project; it only warns: \
+             if one really is the same work, link it with `related` kind `duplicate`."
         ),
         annotations(
             read_only_hint = false,
@@ -1525,6 +1532,47 @@ impl AxleMcp {
         Ok(())
     }
 
+    /// Adds `possible_duplicates` to `v`: tasks of `task`'s project whose titles look like its
+    /// own. Warn only: an error or a slow store drops the field, and so does an empty list.
+    async fn add_possible_duplicates(&self, v: &mut Value, task: &Task) {
+        let found = tokio::time::timeout(DUPLICATE_CHECK_BUDGET, async {
+            let hits = crate::service::duplicates::possible_duplicates(
+                &*self.state.store,
+                task.project_id,
+                &task.title,
+                task.parent_id,
+                task.id,
+                self.state.clock.now(),
+            )
+            .await?;
+            let ids: Vec<TaskId> = hits.iter().map(|h| h.id).collect();
+            let tasks = self.state.store.get_tasks(&ids).await?;
+            let mut labels = self.labels();
+            let mut out = Vec::with_capacity(hits.len());
+            for h in &hits {
+                let Some(t) = tasks.iter().find(|t| t.id == h.id) else {
+                    continue;
+                };
+                out.push(json!({
+                    "id": h.id,
+                    "short_id": short_id(h.id),
+                    "title": labels.task_title(t).await?,
+                    "status": h.status,
+                    "score": (h.score * 100.0).round() / 100.0,
+                    "why": h.why,
+                }));
+            }
+            Ok::<_, ToolError>(out)
+        })
+        .await;
+        match found {
+            Ok(Ok(out)) if !out.is_empty() => v["possible_duplicates"] = json!(out),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("axl: duplicate check for task {} failed: {e:?}", task.id),
+            Err(_) => eprintln!("axl: duplicate check for task {} timed out", task.id),
+        }
+    }
+
     async fn task_create_impl(&self, me: &Resolved, p: TaskCreateParams) -> ToolResult {
         let parent = p
             .parent
@@ -1561,6 +1609,8 @@ impl AxleMcp {
             blocked_by.push(parse_id::<TaskId>("blocked_by task", &id)?);
         }
         let eligibility = p.eligibility.unwrap_or_default();
+        // A task promoted from a message with no title of its own is not checked.
+        let check_duplicates = p.from_message.is_none() || !p.title.trim().is_empty();
         let new = NewTask {
             project_id,
             parent_id: parent,
@@ -1612,6 +1662,9 @@ impl AxleMcp {
             v["added_under"] = json!(parent.to_string());
             v["placement"] = json!(notice);
         }
+        if check_duplicates {
+            self.add_possible_duplicates(&mut v, &created.task).await;
+        }
         Ok(v)
     }
 
@@ -1655,6 +1708,11 @@ impl AxleMcp {
         // A hidden project still takes requests; say so, since `project_list` leaves it out.
         if let Some(note) = hidden_note(&target) {
             summary["project_note"] = json!(note);
+        }
+        // A repeated request returns the one it repeats; it was checked when filed.
+        if !outcome.folded {
+            self.add_possible_duplicates(&mut summary, &outcome.task)
+                .await;
         }
         Ok(summary)
     }

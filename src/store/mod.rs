@@ -1223,6 +1223,14 @@ pub trait Store: Send + Sync {
     /// `task_stages` of every task of `ids`, in one read.
     async fn task_stages_of(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskStageRow>>;
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>>;
+    /// What the duplicate check scores for a new task in `project`: its live tasks (at most
+    /// `DUPLICATE_LIVE_PER_STATUS` of each status, newest first) and those done within
+    /// `DUPLICATE_DONE_WINDOW` before `now` (at most `DUPLICATE_DONE_CAP`); never cancelled ones.
+    async fn duplicate_candidates(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<DuplicateCandidate>>;
 
     // ---- settings: the owner's defaults and per-project overrides ----
 
