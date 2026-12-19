@@ -592,14 +592,8 @@ store_matrix!(
         let row = f.newest(9).await;
         assert_eq!(row.error_class.as_deref(), Some("queue_pending"), "{row:?}");
 
+        // Still blocked only by the queue: the same head is enqueued again, not given up.
         f.clock.advance(time::Duration::hours(2));
-        s.change.merge_state = serde_json::from_value(json!("clean")).unwrap();
-        f.live(9, &head, "clean");
-        f.stub.on(
-            "PUT",
-            "/repos/acme/web/pulls/9/merge-async",
-            vec![StubResponse::json(422, json!({ "message": QUEUE_PARAMS }))],
-        );
         f.queue(enqueued(1));
         f.store_snap(&s).await;
         f.pass().await;
