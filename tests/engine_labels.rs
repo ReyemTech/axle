@@ -266,6 +266,7 @@ async fn successful_same_head_reconciliation_replaces_the_persisted_label_mark()
             stage: None,
             completed_at: None,
             live_children: 0,
+            specs_pending: None,
         }),
         review_max_rounds: 0,
         review_timeout: time::Duration::minutes(30),

@@ -5289,6 +5289,96 @@ fn check_body(session: &str, head: &str, status: &str, reason: Option<&str>) -> 
 }
 
 store_matrix!(
+    task_complete_waits_for_the_approved_specs_at_the_pushed_head,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let session = uuid::Uuid::now_v7().to_string();
+        let agent = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "mac"),
+                ("x-axl-harness", "claude-code"),
+                ("x-axl-session", &session),
+                ("x-axl-worktree", "/w/g"),
+                ("x-axl-branch", "feat/g"),
+            ])
+            .await;
+        ok(&agent, "whoami", json!({})).await;
+        let t = ok(
+            &agent,
+            "task_create",
+            json!({"title": "S", "body": "b", "requires_plan": true}),
+        )
+        .await;
+        let id = t["id"].as_str().unwrap().to_string();
+        let short = short_id(id.parse::<TaskId>().unwrap());
+        ok(&agent, "task_claim", json!({"id": id})).await;
+        let plan = ok(
+            &agent,
+            "task_propose_plan",
+            json!({"id": id, "plan": "p", "specs": [{"name": "login", "given": "a user",
+                   "when": "they log in", "then": "it works", "run": "cargo test login"}]}),
+        )
+        .await;
+        server
+            .tasks
+            .approve_plan(
+                id.parse().unwrap(),
+                plan["plan_message"].as_str().unwrap().parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let complete = || call(&agent, "task_complete", json!({"id": id, "summary": "x"}));
+
+        // Nothing pushed yet.
+        let (is_error, text) = complete().await;
+        assert!(is_error && text.contains("no recorded push"), "{text}");
+
+        let head = "a".repeat(40);
+        let (status, body) = v1_post(
+            &server,
+            "push",
+            json!({"session_id": session, "path": "/w/g", "branch": "feat/g",
+                   "head": head, "unpushed": false}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (is_error, text) = complete().await;
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains(&format!("spec `login` is unreported at {}", &head[..12])),
+            "{text}"
+        );
+
+        // `axl check` results: each refused state, then an honest xfail lets it through.
+        let check = |run: &str, expect: &str, passed: bool| {
+            let mut body = check_body(&session, &head, "pass", None);
+            body["specs"] = json!([{"file": short, "name": "login", "run": run,
+                                    "expect": expect, "passed": passed}]);
+            body
+        };
+        for (body, state) in [
+            (check("cargo test", "pass", true), "drift"),
+            (check("cargo test login", "pass", false), "fail"),
+            (check("cargo test login", "fail", true), "xpass"),
+        ] {
+            let (status, reply) = v1_post(&server, "checks", body).await;
+            assert_eq!(status, 200, "{reply}");
+            let (is_error, text) = complete().await;
+            assert!(is_error, "{state}: {text}");
+            assert!(text.contains(&format!("spec `login` is {state}")), "{text}");
+        }
+        let mut too_many = check("cargo test login", "pass", true);
+        too_many["specs"] = json!(vec![too_many["specs"][0].clone(); 201]);
+        assert_eq!(v1_post(&server, "checks", too_many).await.0, 400);
+        let (status, reply) =
+            v1_post(&server, "checks", check("cargo test login", "fail", false)).await;
+        assert_eq!(status, 200, "{reply}");
+        ok(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
+    }
+);
+
+store_matrix!(
     task_complete_is_gated_on_a_check_of_the_pushed_head,
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;

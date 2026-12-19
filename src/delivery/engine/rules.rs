@@ -1696,6 +1696,8 @@ impl RulePass {
                     stage: g.task.delivery_stage,
                     completed_at: None,
                     live_children,
+                    // Read for auto-complete only; auto-merge's gates do not look at it.
+                    specs_pending: None,
                 })
             }
             None => None,
@@ -2119,6 +2121,32 @@ impl RulePass {
                     .await?,
             )
         };
+        // Auto-complete's clean-stack branch waits on the approved specs at the PR's head:
+        // read only when it could complete this task (a merge is never gated).
+        let specs_pending = if settings.auto_complete()
+            && f.task.status == crate::domain::TaskStatus::Claimed
+            && snap.change.state == CrState::Open
+        {
+            let approved = crate::service::specs::approved(&events)
+                .map(crate::service::specs::of)
+                .unwrap_or_default();
+            if approved.is_empty() {
+                None
+            } else {
+                let head = snap.change.head_sha.to_ascii_lowercase();
+                let check = self.store.latest_check(f.task.id, &head).await?;
+                crate::service::specs::pending(
+                    &crate::service::specs::outcomes(
+                        &approved,
+                        &crate::domain::short_id(f.task.id),
+                        check.as_ref(),
+                    ),
+                    &head,
+                )
+            }
+        } else {
+            None
+        };
         let ctx = RuleContext {
             task: Some(TaskLink {
                 task_id,
@@ -2126,6 +2154,7 @@ impl RulePass {
                 stage,
                 completed_at,
                 live_children,
+                specs_pending,
             }),
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,

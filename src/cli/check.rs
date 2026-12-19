@@ -6,9 +6,9 @@
 //! else exits 0: no rules and no specs, no git, a bad rules or spec file or a fault in `axl`
 //! itself print one line on stderr and check nothing of that kind (fail open).
 //!
-//! The rules' result is then posted to the Axle server (`POST /v1/checks`) for the session that
-//! runs it, found like the git guard finds it; the server records it on the tasks that
-//! session holds on the branch. Recording is fail-open too: no session, no token or no
+//! The result (the rules', and the specs' from the branch's own spec file) is then posted to
+//! the Axle server (`POST /v1/checks`) for the session that runs it, found like the git guard
+//! finds it; the server records it on the tasks that session holds on the branch. Recording is fail-open too: no session, no token or no
 //! server prints one line on stderr and changes nothing else.
 
 use std::collections::BTreeMap;
@@ -78,11 +78,14 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         Ok(_) => Ok(None),
         Err(e) => Err(e),
     };
+    // A rules file that failed to load must not be recorded as "no rules" (that passes).
+    let mut rules_failed = false;
     let rules = match rules {
         Ok(rules) => rules,
         Err(e) if specs.is_empty() => return fail_open(&e),
         Err(e) => {
             eprintln!("axl check: {e}; rules not checked");
+            rules_failed = true;
             None
         }
     };
@@ -137,10 +140,42 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         text
     };
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
-    if let Some(report) = &report
+    // Only the specs of the branch's own task file are the server's business, and only those
+    // that could match an approved spec (its name and run limits): one that never could must
+    // not get the whole report refused.
+    use crate::service::specs::{MAX_REPORTED, NAME_MAX, TEXT_MAX};
+    let own: Vec<check::specs::SpecResult> = spec_results
+        .iter()
+        .filter(|r| branch.as_deref().is_some_and(|b| b.contains(&r.file)))
+        .filter(|r| {
+            r.name.chars().count() <= NAME_MAX
+                && r.file.chars().count() <= NAME_MAX
+                && r.run.trim().chars().count() <= TEXT_MAX
+        })
+        .take(MAX_REPORTED)
+        .map(|r| check::specs::SpecResult {
+            output: String::new(),
+            ..r.clone()
+        })
+        .collect();
+    // With specs but no rules configured, an empty rules report carries them and the head.
+    let posted = match &report {
+        Some(report) => Some(report.clone()),
+        None if !rules_failed && !own.is_empty() => {
+            check::git::diff(&root).ok().map(|d| check::Report {
+                head: d.head,
+                base: d.base,
+                base_ref: d.base_ref,
+                changed_files: Vec::new(),
+                rules: Vec::new(),
+            })
+        }
+        None => None,
+    };
+    if let Some(posted) = &posted
         && !args.no_report
     {
-        eprintln!("{}", record(&root, report, dirty).await);
+        eprintln!("{}", record(&root, posted, &own, dirty).await);
     }
     if report.as_ref().is_some_and(check::Report::blocked) || check::specs::failed(&spec_results) {
         ExitCode::FAILURE
@@ -252,8 +287,13 @@ fn server() -> Result<(reqwest::Client, String, String, crate::domain::SessionId
 const RECORD_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Posts `report` to the server and says what became of it, in one line.
-async fn record(root: &Path, report: &check::Report, dirty: bool) -> String {
-    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report, dirty)).await {
+async fn record(
+    root: &Path,
+    report: &check::Report,
+    specs: &[check::specs::SpecResult],
+    dirty: bool,
+) -> String {
+    match tokio::time::timeout(RECORD_TIMEOUT, post(root, report, specs, dirty)).await {
         Ok(Ok(tasks)) if dirty && !tasks.is_empty() => format!(
             "axl check: recorded on {} with uncommitted changes, so it does not pass this \
              head; commit, then check again",
@@ -268,7 +308,12 @@ async fn record(root: &Path, report: &check::Report, dirty: bool) -> String {
     }
 }
 
-async fn post(root: &Path, report: &check::Report, dirty: bool) -> Result<Vec<String>, String> {
+async fn post(
+    root: &Path,
+    report: &check::Report,
+    specs: &[check::specs::SpecResult],
+    dirty: bool,
+) -> Result<Vec<String>, String> {
     #[derive(serde::Deserialize)]
     struct Reply {
         tasks: Vec<String>,
@@ -288,6 +333,7 @@ async fn post(root: &Path, report: &check::Report, dirty: bool) -> Result<Vec<St
     body["branch"] = serde_json::json!(branch);
     // A run on uncommitted changes checked a tree no push carries: it never passes `head`.
     body["dirty"] = serde_json::json!(dirty);
+    body["specs"] = serde_json::json!(specs);
     let res = client
         .post(format!("{url}/v1/checks"))
         .bearer_auth(token)

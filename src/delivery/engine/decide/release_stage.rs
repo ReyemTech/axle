@@ -44,6 +44,7 @@ fn merged_commit(
     };
     if ctx
         .task
+        .as_ref()
         .and_then(|t| t.stage)
         .is_none_or(|st| st < DeliveryStage::Merged)
     {
@@ -80,7 +81,10 @@ fn other_repo_waiting(
 }
 
 fn reached(ctx: &RuleContext, stage: DeliveryStage) -> bool {
-    ctx.task.and_then(|t| t.stage).is_some_and(|st| st >= stage)
+    ctx.task
+        .as_ref()
+        .and_then(|t| t.stage)
+        .is_some_and(|st| st >= stage)
 }
 
 pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
@@ -120,7 +124,7 @@ pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         .filter(|r| tag_matches(ctx.delivery.tag_pattern.as_deref(), &r.tag))
         .collect();
     let found = eligible.iter().find(|r| r.contains == Some(true));
-    let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    let task = ctx.task.as_ref().map(|t| t.task_id).unwrap_or_default();
     let act = |r: &ReleaseSeen| Action {
         rule: id,
         idempotency_key: format!("release_stage:{task}@{}", r.id),
@@ -239,7 +243,7 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         .filter(|d| env_ok(&d.environment) && d.state == DeployState::Success)
         .collect();
     let found = candidates.iter().find(|d| d.contains == Some(true));
-    let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    let task = ctx.task.as_ref().map(|t| t.task_id).unwrap_or_default();
     // A deployment of the exact merge commit to another environment is noted on the task.
     let elsewhere = deployments.iter().rev().find(|d| {
         !env_ok(&d.environment)

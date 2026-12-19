@@ -1287,6 +1287,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
             stage: Some(DeliveryStage::Merged),
             completed_at: None,
             live_children: 0,
+            specs_pending: None,
         }),
         review_max_rounds: 3,
         review_timeout: Duration::minutes(30),

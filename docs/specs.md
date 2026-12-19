@@ -86,6 +86,30 @@ the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f
 removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads the test's
 output, only the exit code, so it works for any language.
 
+## Completion
+
+`axl check` posts the results of the branch's own spec file to the server with the commit it
+ran on (`POST /v1/checks`), and the server keeps them in the task's `checked` event. For a
+head, each approved spec has one status, from the newest result recorded for that head:
+
+| Status | Means |
+|---|---|
+| `pass` | Reported passing, no mark. |
+| `xfail` | Reported failing, marked `expect = "fail"`. |
+| `xpass` | Reported passing while marked: remove the mark. |
+| `fail` | Reported failing with no mark, or timed out. |
+| `drift` | The reported `run` is not the approved one (spaces at either end aside). |
+| `unreported` | No result for this head, the spec is not in it, or the run had uncommitted changes. |
+
+[`task_complete`](mcp-tools.md#task_complete) refuses until every approved spec is `pass` or
+`xfail` at the task's pushed head, with `spec <name> is <status> at <sha>: …`. So does
+[auto-complete](delivery.md#auto-complete)'s clean-PR branch, at the top PR's head. A merge
+is the owner's decision and completes the task whatever its specs show. A task without
+approved specs is not affected, and neither is one whose plan was approved before specs.
+
+The result is the agent's own report. The CI job below runs the same commands where nobody
+can skip them; until a repository has it, treat a status as the agent's claim.
+
 In CI, run `axl check --all --no-report` as a plain job: it needs no Axle server, and a stale
 mark or a failing spec turns it red. A spec file that does not parse prints one line on
 stderr and only its own specs do not run; the other files' specs still run.

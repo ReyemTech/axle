@@ -864,7 +864,10 @@ linked PR's head branch is `branch`; each overridden rule's reason also becomes 
 note, once per rule and head. `task_complete` reads it under `guardrails.enforce`
 ([`task_complete`](mcp-tools.md#task_complete)). The body is `axl check --json`'s report plus
 `session_id`, `branch` and `dirty` (optional, default `false`: the run included
-uncommitted changes, so it is recorded but never passes `head`). `axl check` leaves out
+uncommitted changes, so it is recorded but never passes `head`), and `specs` (optional):
+the [acceptance specs](specs.md#completion) of the branch's own spec file, each with `file`,
+`name`, `run`, `expect` (`pass` or `fail`), `passed` and `timed_out`. With specs and no
+rules file, `axl check` posts an empty `rules` list. `axl check` leaves out
 `changed_files` and each rule's `output`; the server stores neither:
 
 ```json
@@ -878,13 +881,18 @@ uncommitted changes, so it is recorded but never passes `head`). `axl check` lea
   "rules": [
     {"id": "docs", "status": "override", "exit_code": 1, "timed_out": false,
      "duration_ms": 40, "reason": "internal refactor", "output": "..."}
+  ],
+  "specs": [
+    {"file": "axl-1a2b3c4d", "name": "login-rate-limit", "run": "cargo test login_rate_limit",
+     "expect": "fail", "passed": false, "timed_out": false}
   ]
 }
 ```
 
 `200` with `{"tasks": ["axl-1a2b3c4d"]}`, the short ids it was recorded on (empty when the
 session holds no task on that branch). An empty branch, a `head` or `base` that is not a full hex
-commit id, a `base_ref` over 200 characters, more than 200 rules, an empty or over-long rule id, or an `override` without a reason
+commit id, a `base_ref` over 200 characters, more than 200 rules, an empty or over-long rule id, an `override` without a reason,
+more than 200 specs, or a spec with an empty or over-long `name` (60) or `file` (60) or a `run` over 2000 characters
 is `400`. The rule output and changed files are not stored.
 
 ## `POST /v1/push`

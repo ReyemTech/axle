@@ -123,7 +123,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: time::OffsetDateTime) -> Dec
     if let Some(reason) = open_skip(s, ctx) {
         return skip(reason);
     }
-    let status = ctx.task.map(|t| t.status);
+    let status = ctx.task.as_ref().map(|t| t.status);
     if !matches!(status, Some(TaskStatus::Claimed | TaskStatus::Delivering)) {
         return skip(format!(
             "task is {}; dequeues are noted only while it is claimed or delivering",

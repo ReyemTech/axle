@@ -1029,7 +1029,13 @@ store_matrix!(
         // Another branch: nothing recorded.
         let none = env
             .svc
-            .record_check(&a, "feat/y", &check_report(&h1, Status::Pass, None), false)
+            .record_check(
+                &a,
+                "feat/y",
+                &check_report(&h1, Status::Pass, None),
+                &[],
+                false,
+            )
             .await
             .unwrap();
         assert!(none.is_empty());
@@ -1037,7 +1043,13 @@ store_matrix!(
         // A blocking result, then an override at the same head: the newest one is read.
         let got = env
             .svc
-            .record_check(&a, "feat/x", &check_report(&h1, Status::Block, None), false)
+            .record_check(
+                &a,
+                "feat/x",
+                &check_report(&h1, Status::Block, None),
+                &[],
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1056,6 +1068,7 @@ store_matrix!(
                     &a,
                     "feat/x",
                     &check_report(&h1.to_uppercase(), Status::Override, Some("docs only")),
+                    &[],
                     false,
                 )
                 .await
@@ -1086,7 +1099,13 @@ store_matrix!(
         // A passing run on uncommitted changes is recorded, but does not pass the head.
         env.clock.advance(Duration::seconds(1));
         env.svc
-            .record_check(&a, "feat/x", &check_report(&h1, Status::Pass, None), true)
+            .record_check(
+                &a,
+                "feat/x",
+                &check_report(&h1, Status::Pass, None),
+                &[],
+                true,
+            )
             .await
             .unwrap();
         let dirty = env
@@ -1121,6 +1140,7 @@ store_matrix!(
                     &a,
                     "feat/x",
                     &check_report("abc", Status::Pass, None),
+                    &[],
                     false
                 )
                 .await,
@@ -1157,6 +1177,7 @@ store_matrix!(
                     &a,
                     "feat/g",
                     &check_report(&head, Status::Pass, None),
+                    &[],
                     false,
                 )
                 .await
