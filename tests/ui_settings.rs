@@ -768,6 +768,8 @@ async fn settings_page_labels_autonomy() {
         "work.autonomy",
         "work.autonomy_idle_minutes",
         "work.autonomy_max_nudges",
+        "work.autonomy_reminder_minutes",
+        "work.autonomy_busy_minutes",
         "work.autonomy_limit_percent",
         "work.autonomy_daily_budget",
         "work.autonomy_daily_budget_all",

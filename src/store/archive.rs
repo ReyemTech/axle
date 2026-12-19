@@ -693,6 +693,10 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("transient request-limit state, full again within a minute"),
     },
     TableSpec {
+        name: "turn_reminders",
+        decision: Decision::Skipped("ephemeral per-session reminder deduplication state"),
+    },
+    TableSpec {
         name: "forge_webhook_deliveries",
         decision: Decision::Skipped("operational log, not task history (call 7)"),
     },

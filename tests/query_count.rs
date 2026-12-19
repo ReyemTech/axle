@@ -714,8 +714,10 @@ async fn store_calls_per_route() {
     // Needs you's "Stale holder" cards read the held tasks' owner activity (`task_activity`,
     // one batched read; their PRs come with the delivery cards' read): one more call on each
     // page whose top bar computes the shared counts.
-    budget("top bar", &pulse, 27);
-    budget("top bar, computed", &pulse_cold, 27);
+    // Busy-silence cards add three constant reads when computing the top bar: held tasks,
+    // live sessions, and open delegations.
+    budget("top bar", &pulse, 30);
+    budget("top bar, computed", &pulse_cold, 30);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
