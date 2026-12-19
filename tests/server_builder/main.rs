@@ -18,6 +18,7 @@ use axle::store::sqlite::SqliteStore;
 
 mod build;
 mod events;
+mod github;
 mod http;
 mod jobs;
 mod mcp;

@@ -1292,9 +1292,10 @@ store_matrix!(engine_merged_records_the_landing_commit, |store: Arc<
 // ---------------------------------------------------------------- review request settings
 
 /// Test credentials: the GitHub App for writes (`app-tok`), and, when
-/// `pat` is set, the owner's own token (`pat-tok`, login `mario`).
+/// `pat` is set, the owner's own token (`pat-tok`, login `mario` when `login` is set).
 struct AppAndPat {
     pat: bool,
+    login: bool,
 }
 
 #[async_trait::async_trait]
@@ -1331,6 +1332,7 @@ impl axle::delivery::github::credentials::GithubCredentials for AppAndPat {
     async fn resolve_pat(
         &self,
         _repo: &axle::delivery::links::RepoRef,
+        _ctx: &axle::delivery::github::credentials::ReviewContext,
     ) -> Result<
         Option<axle::delivery::github::credentials::Resolved>,
         axle::delivery::github::credentials::CredentialError,
@@ -1344,8 +1346,11 @@ impl axle::delivery::github::credentials::GithubCredentials for AppAndPat {
         }))
     }
 
-    async fn pat_login(&self) -> Option<String> {
-        self.pat.then(|| "mario".to_string())
+    async fn pat_login(
+        &self,
+        _ctx: &axle::delivery::github::credentials::ReviewContext,
+    ) -> Option<String> {
+        (self.pat && self.login).then(|| "mario".to_string())
     }
 }
 
@@ -1368,7 +1373,7 @@ store_matrix!(engine_review_request_follows_the_settings, |store: Arc<
     let client = |pat| {
         GithubClient::new(
             stub.url.clone(),
-            Arc::new(AppAndPat { pat }),
+            Arc::new(AppAndPat { pat, login: pat }),
             f.store.clone(),
             f.clock.clone(),
         )
@@ -1538,6 +1543,51 @@ store_matrix!(engine_review_request_follows_the_settings, |store: Arc<
 });
 
 store_matrix!(
+    engine_review_request_names_a_token_of_unknown_login_without_the_repo_owner,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::github::client::GithubClient;
+        use common::github_stub::{GithubStub, StubResponse};
+        use serde_json::json;
+        let f = fx(store).await;
+        let stub = GithubStub::start().await;
+        stub.on(
+            "POST",
+            COMMENTS,
+            vec![StubResponse::json(201, json!({ "id": 1 }))],
+        );
+        // A token of the owner's whose login is unknown (`GET /user` failed for the env token).
+        let client = GithubClient::new(
+            stub.url.clone(),
+            Arc::new(AppAndPat {
+                pat: true,
+                login: false,
+            }),
+            f.store.clone(),
+            f.clock.clone(),
+        );
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        let t = f.task().await;
+        f.delivery
+            .engine_request_review(&client, &key, &[], &t, &f.pr().await, "aaaaaaaa1", 2, false)
+            .await
+            .unwrap();
+        let req = stub.requests().pop().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let body = body["body"].as_str().unwrap();
+        assert!(
+            body.contains("on behalf of the merge token's account,"),
+            "{body}"
+        );
+        assert!(!body.contains("on behalf of acme"), "{body}");
+    }
+);
+
+store_matrix!(
     engine_review_request_falls_back_when_github_refuses_the_pat,
     |store: Arc<dyn Store>| async move {
         use axle::delivery::github::client::GithubClient;
@@ -1560,7 +1610,10 @@ store_matrix!(
         );
         let client = GithubClient::new(
             stub.url.clone(),
-            Arc::new(AppAndPat { pat: true }),
+            Arc::new(AppAndPat {
+                pat: true,
+                login: true,
+            }),
             f.store.clone(),
             f.clock.clone(),
         );

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::delivery::github::app::AppSecrets;
 use axle::delivery::github::credentials::{
-    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, SecretToken, TokenPurpose,
+    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, ReviewContext,
+    SecretToken, TokenPurpose,
 };
 use axle::delivery::github::resolver::{CredentialResolver, FORGE, WriteCredential};
 use axle::delivery::links::RepoRef;
@@ -42,6 +43,14 @@ fn env(read: Option<&str>, merge: Option<&str>) -> PurposeTokens {
     PurposeTokens {
         read: read.map(tok),
         merge: merge.map(tok),
+    }
+}
+
+fn ctx() -> ReviewContext {
+    ReviewContext {
+        task: axle::domain::TaskId::new(),
+        project: axle::domain::ProjectId::new(),
+        task_owner: None,
     }
 }
 
@@ -536,8 +545,8 @@ async fn resolve_pat_skips_the_app_for_review_requests() {
         label(&r.resolve(&web(), TokenPurpose::Merge).await.unwrap()),
         "app:installation/7"
     );
-    assert!(r.resolve_pat(&web()).await.unwrap().is_none());
-    assert_eq!(r.pat_login().await, None);
+    assert!(r.resolve_pat(&web(), &ctx()).await.unwrap().is_none());
+    assert_eq!(r.pat_login(&ctx()).await, None);
     // The env merge token.
     let r = fx.resolver(
         env(Some("ghp_read"), Some("ghp_merge")),
@@ -545,21 +554,52 @@ async fn resolve_pat_skips_the_app_for_review_requests() {
         Some(k.clone()),
     );
     assert_eq!(
-        label(&r.resolve_pat(&web()).await.unwrap()),
+        label(&r.resolve_pat(&web(), &ctx()).await.unwrap()),
         "env:AXL_GITHUB_MERGE_TOKEN"
     );
     // A stored merge token wins over it, and names the owner.
     fx.put_pat(&k, CredentialPurpose::Merge, "ghp_storedMERGE")
         .await;
     r.invalidate();
-    let pat = r.resolve_pat(&web()).await.unwrap().unwrap();
+    let pat = r.resolve_pat(&web(), &ctx()).await.unwrap().unwrap();
     assert_eq!(pat.token, tok("ghp_storedMERGE"));
-    assert_eq!(r.pat_login().await.as_deref(), Some("mario"));
+    assert_eq!(r.pat_login(&ctx()).await.as_deref(), Some("mario"));
     // The App still writes everything else.
     assert_eq!(
         label(&r.resolve(&web(), TokenPurpose::Merge).await.unwrap()),
         "app:installation/7"
     );
+}
+
+#[tokio::test]
+async fn env_merge_token_login_comes_from_github_once() {
+    let fx = Fx::new().await;
+    fx.stub
+        .get("/user", vec![StubResponse::ok(json!({ "login": "mario" }))]);
+    let r = fx.resolver(env(None, Some("ghp_merge")), None, None);
+    assert_eq!(r.pat_login(&ctx()).await.as_deref(), Some("mario"));
+    // Asked once per process: the second request is answered from memory.
+    assert_eq!(r.pat_login(&ctx()).await.as_deref(), Some("mario"));
+    let asked = fx
+        .stub
+        .requests()
+        .iter()
+        .filter(|q| q.path_and_query == "/user")
+        .count();
+    assert_eq!(asked, 1);
+}
+
+#[tokio::test]
+async fn env_merge_token_login_unknown_when_github_fails() {
+    let fx = Fx::new().await;
+    fx.stub.get("/user", vec![StubResponse::status(500)]);
+    let r = fx.resolver(env(None, Some("ghp_merge")), None, None);
+    assert_eq!(r.pat_login(&ctx()).await, None);
+    // Without an env merge token nothing is asked.
+    let fx = Fx::new().await;
+    let r = fx.resolver(env(Some("ghp_read"), None), None, None);
+    assert_eq!(r.pat_login(&ctx()).await, None);
+    assert!(fx.stub.requests().is_empty());
 }
 
 #[tokio::test]

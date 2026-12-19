@@ -460,6 +460,7 @@ impl axle::delivery::github::credentials::GithubCredentials for ReplyCredentials
     async fn resolve_pat(
         &self,
         _repo: &axle::delivery::links::RepoRef,
+        _ctx: &axle::delivery::github::credentials::ReviewContext,
     ) -> Result<
         Option<axle::delivery::github::credentials::Resolved>,
         axle::delivery::github::credentials::CredentialError,

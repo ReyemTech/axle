@@ -13,6 +13,29 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::delivery::links::RepoRef;
+use crate::domain::{AgentId, ProjectId, TaskId};
+
+/// The task a review request or review-thread reply is posted for, passed to
+/// `GithubCredentials::resolve_pat` and `pat_login`. Axle's own providers ignore it (one
+/// owner per workspace); an embedder can map it to a user and answer with that user's token
+/// and login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewContext {
+    pub task: TaskId,
+    pub project: ProjectId,
+    /// The agent that owns the task, when one does.
+    pub task_owner: Option<AgentId>,
+}
+
+impl ReviewContext {
+    pub fn of(task: &crate::domain::Task) -> Self {
+        Self {
+            task: task.id,
+            project: task.project_id,
+            task_owner: task.owner_agent_id,
+        }
+    }
+}
 
 /// A GitHub token. It has no `Display`, its `Debug` is redacted, and only the client reads
 /// the text (to build the `Authorization` header).
@@ -248,17 +271,22 @@ pub trait GithubCredentials: Send + Sync {
 
     /// The owner's own write token for `repo`, never the GitHub App
     /// (`review.request_as = pat`): a review bot that ignores requests from app accounts
-    /// answers one posted with it. The default is the write credential unless it is the App.
-    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+    /// answers one posted with it. `ctx` names the task it is for; `None` makes the caller
+    /// post with the App. The default is the write credential unless it is the App.
+    async fn resolve_pat(
+        &self,
+        repo: &RepoRef,
+        _ctx: &ReviewContext,
+    ) -> Result<Option<Resolved>, CredentialError> {
         Ok(self
             .resolve(repo, TokenPurpose::Merge)
             .await?
             .filter(|r| !matches!(r.source, CredentialSource::App { .. })))
     }
 
-    /// The GitHub login of the owner's stored token, when Axle knows it. The default knows
-    /// none.
-    async fn pat_login(&self) -> Option<String> {
+    /// The GitHub login of the token `resolve_pat` gives for `ctx`, when known: review
+    /// requests name it. The default knows none.
+    async fn pat_login(&self, _ctx: &ReviewContext) -> Option<String> {
         None
     }
 }
@@ -383,16 +411,20 @@ impl GithubCredentials for ByPurpose {
         }
     }
 
-    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+    async fn resolve_pat(
+        &self,
+        repo: &RepoRef,
+        ctx: &ReviewContext,
+    ) -> Result<Option<Resolved>, CredentialError> {
         match &self.0.merge {
-            Some(p) => p.resolve_pat(repo).await,
+            Some(p) => p.resolve_pat(repo, ctx).await,
             None => Ok(None),
         }
     }
 
-    async fn pat_login(&self) -> Option<String> {
+    async fn pat_login(&self, ctx: &ReviewContext) -> Option<String> {
         match &self.0.merge {
-            Some(p) => p.pat_login().await,
+            Some(p) => p.pat_login(ctx).await,
             None => None,
         }
     }

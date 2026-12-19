@@ -1112,7 +1112,10 @@ effect while requests are off; its saved value is retained for when requests are
   or with the old `@codex review`, is a request too. It is posted with the write credential,
   or with `review.request_as = pat` with your own token (the stored merge token, else
   `AXL_GITHUB_MERGE_TOKEN`); with `pat` and no usable token the App posts it and the comment
-  says so. `review.request_as = none` disables this outbound request path and the fallback
+  says so. The attribution line names that token's login (for `AXL_GITHUB_MERGE_TOKEN`,
+  asked of GitHub once per process). In Axle itself there is one owner per workspace, so
+  tokens are per workspace; an embedder can attach tokens per user through
+  `GithubCredentials` (`ReviewContext`). `review.request_as = none` disables this outbound request path and the fallback
   prompt described below. A request Codex has not answered after 30 minutes lapses. A lapsed
   request from a person is asked again, and the engine says why. Codex answers
   `@codex review` only from people, not from a bot account such as Axle's GitHub App
