@@ -39,6 +39,7 @@ async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str,
             body_read: body.is_some(),
             files: &files,
             hunks: None,
+            base_hunks: None,
             observed_at: None,
         })
         .await
@@ -64,6 +65,7 @@ async fn record_file_only_fix(store: &dyn Store, number: i64, target: i64, at: O
             body_read: false,
             files: &files,
             hunks: None,
+            base_hunks: None,
             observed_at: None,
         })
         .await
@@ -89,6 +91,7 @@ async fn record_revert(store: &dyn Store, number: i64, target: i64, at: OffsetDa
             body_read: true,
             files: &files,
             hunks: None,
+            base_hunks: None,
             observed_at: None,
         })
         .await

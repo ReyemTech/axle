@@ -11,9 +11,9 @@ use crate::delivery::followups::{
 };
 use crate::domain::{ProjectId, TaskId};
 use crate::store::{
-    DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
-    StoreError, StoreResult, add_task_pairs, axle_merged_by, merged_row, refs_of, refs_text,
-    stale_write,
+    DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeHunkRange, DeliveryMergeWrite,
+    FollowupDay, MergeOutcome, StoreError, StoreResult, add_ranges, add_task_pairs, axle_merged_by,
+    base_hunks_text, hunk_of, link_text, merged_row, refs_of, refs_text, stale_write,
 };
 
 use super::PostgresStore;
@@ -27,7 +27,7 @@ macro_rules! merge_cols {
     () => {
         "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
          is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
-         followup_link, followup_link_of, refs_numbers"
+         followup_link, followup_link_of, followup_hunk_of, refs_numbers"
     };
 }
 
@@ -37,6 +37,7 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
     let fk: Option<&str> = row.try_get("followup_kind")?;
     let link: Option<&str> = row.try_get("followup_link")?;
     let link_of: Option<i64> = row.try_get("followup_link_of")?;
+    let hunk_of: Option<i64> = row.try_get("followup_hunk_of")?;
     Ok(DeliveryMerge {
         project_id: row
             .try_get::<Option<Uuid>, _>("project_id")?
@@ -59,7 +60,8 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
                 // A link an older axl's relink left behind names another merge.
                 link: link
                     .and_then(FollowupLink::parse)
-                    .filter(|_| link_of == Some(of)),
+                    .filter(|_| link_of == Some(of))
+                    .or((hunk_of == Some(of)).then_some(FollowupLink::Hunk)),
             }),
             _ => None,
         },
@@ -205,6 +207,54 @@ async fn facts_between(
     Ok(out)
 }
 
+/// The recorded changed ranges of the repo's merges in `[from, to]` (`store::add_ranges`):
+/// new-side rows and each merge's `base_hunks`.
+async fn ranges_between(
+    c: &mut PgConnection,
+    repo: &str,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> StoreResult<(Vec<(i64, DeliveryMergeHunkRange)>, Vec<(i64, String)>)> {
+    let new: Vec<(i64, String, i32, i32)> = sqlx::query_as(
+        "SELECT h.number, h.path, h.start_line, h.end_line FROM delivery_merge_hunks h
+          WHERE h.scope_id = axl_current_scope() AND h.repo = $1
+            AND h.number IN (SELECT d.number FROM delivery_merges d
+                              WHERE d.scope_id = axl_current_scope() AND d.repo = $1
+                                AND d.merged_at >= $2 AND d.merged_at <= $3)",
+    )
+    .bind(repo)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let base: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT number, base_hunks FROM delivery_merges
+          WHERE scope_id = axl_current_scope() AND repo = $1 AND merged_at >= $2
+            AND merged_at <= $3 AND base_hunks IS NOT NULL",
+    )
+    .bind(repo)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?;
+    let line =
+        |n: i32| u32::try_from(n).map_err(|_| StoreError::Corrupt("invalid hunk line".into()));
+    let new = new
+        .into_iter()
+        .map(|(number, path, start, end)| {
+            Ok((
+                number,
+                DeliveryMergeHunkRange {
+                    path,
+                    start_line: line(start)?,
+                    end_line: line(end)?,
+                },
+            ))
+        })
+        .collect::<StoreResult<Vec<_>>>()?;
+    Ok((new, base))
+}
+
 /// The task pairs among the repo's merges in `[from, to]`: `(fix, merge, fix task
 /// created)` where the fix's task is a child or a `follow-up` of the merge's task
 /// (`store::add_task_pairs`).
@@ -262,7 +312,7 @@ pub(super) async fn record_merge(
         _ => axle_kind(tx, w.repo, w.number).await?,
     };
     let row = merged_row(existing.as_ref(), w, project, kind);
-    if existing.as_ref() == Some(&row) && w.hunks.is_none() {
+    if existing.as_ref() == Some(&row) && w.hunks.is_none() && w.base_hunks.is_none() {
         if let Some(at) = w.observed_at {
             sqlx::query(
                 "UPDATE delivery_merges SET observed_at = $3
@@ -305,6 +355,15 @@ pub(super) async fn record_merge(
     .execute(&mut *tx)
     .await?;
     if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
+        // Ranges of the old file set go with it (a write with a patch sets them again).
+        sqlx::query(
+            "UPDATE delivery_merges SET base_hunks = NULL
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+        )
+        .bind(&row.repo)
+        .bind(row.number)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM delivery_merge_hunks WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2")
             .bind(&row.repo).bind(row.number).execute(&mut *tx).await?;
         sqlx::query(
@@ -347,6 +406,17 @@ pub(super) async fn record_merge(
                 .execute(&mut *tx).await?;
         }
     }
+    if let Some(base) = w.base_hunks {
+        sqlx::query(
+            "UPDATE delivery_merges SET base_hunks = $3
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+        )
+        .bind(&row.repo)
+        .bind(row.number)
+        .bind(base_hunks_text(base))
+        .execute(&mut *tx)
+        .await?;
+    }
     relink_window(tx, &row.repo, row.merged_at).await
 }
 
@@ -356,8 +426,11 @@ pub(super) async fn record_merge(
 async fn relink_window(tx: &mut PgConnection, repo: &str, from: OffsetDateTime) -> StoreResult<()> {
     let near = facts_between(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
     let pairs = task_pairs(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
+    let (new, base) =
+        ranges_between(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
     let mut facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
     add_task_pairs(&mut facts, &pairs);
+    add_ranges(&mut facts, new, base)?;
     for (number, link) in relink(&facts, from) {
         let stored = near
             .iter()
@@ -368,15 +441,16 @@ async fn relink_window(tx: &mut PgConnection, repo: &str, from: OffsetDateTime) 
         }
         sqlx::query(
             "UPDATE delivery_merges SET followup_of_number = $3, followup_kind = $4,
-                    followup_link = $5, followup_link_of = $6
+                    followup_link = $5, followup_link_of = $6, followup_hunk_of = $7
               WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
         )
         .bind(repo)
         .bind(number)
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
-        .bind(link.and_then(|l| l.link).map(FollowupLink::as_str))
-        .bind(link.filter(|l| l.link.is_some()).map(|l| l.of))
+        .bind(link_text(link))
+        .bind(link_text(link).and(link.map(|l| l.of)))
+        .bind(hunk_of(link))
         .execute(&mut *tx)
         .await?;
     }
@@ -488,7 +562,14 @@ impl PostgresStore {
                              WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
                                AND f.followup_of_number = m.number
                                AND f.followup_kind = 'fix_forward'
-                               AND f.followup_link_of = f.followup_of_number) AS fixed_forward
+                               AND (f.followup_link_of = f.followup_of_number
+                                    OR f.followup_hunk_of = f.followup_of_number))
+                        AS fixed_forward,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward'
+                               AND f.followup_hunk_of = f.followup_of_number) AS fixed_by_hunk
                FROM delivery_merges m
               WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
                 AND m.merged_at >= $1 AND m.merged_at < $2
@@ -517,6 +598,7 @@ impl PostgresStore {
                     merged_at: r.try_get("merged_at")?,
                     reverted: r.try_get("reverted")?,
                     fixed_forward: r.try_get("fixed_forward")?,
+                    fixed_by_hunk: r.try_get("fixed_by_hunk")?,
                 })
             })
             .collect()
@@ -528,22 +610,25 @@ impl PostgresStore {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<FollowupDay>> {
-        let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        let rows: Vec<crate::store::FollowupDayRow> = sqlx::query_as(
             "WITH f AS (
                  SELECT repo, followup_of_number AS number,
                         bool_or(followup_kind = 'revert') AS reverted,
-                        bool_or(followup_kind = 'fix_forward') AS fixed_forward
+                        bool_or(followup_kind = 'fix_forward') AS fixed_forward,
+                        bool_or(followup_kind = 'fix_forward'
+                                AND followup_hunk_of = followup_of_number) AS fixed_by_hunk
                    FROM delivery_merges
                   WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
                     AND merged_at >= $1
-                    AND merged_at >= $1
-                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number)
+                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number
+                         OR followup_hunk_of = followup_of_number)
                   GROUP BY repo, followup_of_number),
              p AS (
                  SELECT repo, followup_of_number AS number, count(*) AS possible
                    FROM delivery_merges
                   WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
                     AND followup_kind = 'fix_forward' AND followup_link_of IS NULL
+                    AND (followup_hunk_of IS NULL OR followup_hunk_of <> followup_of_number)
                   GROUP BY repo, followup_of_number),
              fr AS (
                  SELECT repo, number
@@ -569,6 +654,7 @@ impl PostgresStore {
                             m.project_id))))
              SELECT m.day, count(*), count(f.number),
                     count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward),
+                    count(*) FILTER (WHERE f.fixed_by_hunk),
                     COALESCE(SUM(p.possible), 0)::bigint,
                     count(*) FILTER (WHERE fr.number IS NOT NULL)
                FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
@@ -591,6 +677,7 @@ impl PostgresStore {
                     followed_up,
                     reverted,
                     fixed_forward,
+                    fixed_by_hunk,
                     possible_followups,
                     file_records,
                 )| FollowupDay {
@@ -600,6 +687,7 @@ impl PostgresStore {
                         followed_up,
                         reverted,
                         fixed_forward,
+                        fixed_by_hunk,
                         possible_followups,
                         file_records,
                     },

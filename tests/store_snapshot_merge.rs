@@ -68,6 +68,7 @@ async fn write_merge(
                 body_read: false,
                 files,
                 hunks: None,
+                base_hunks: None,
                 observed_at: Some(T0),
             }),
         )

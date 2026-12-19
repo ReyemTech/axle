@@ -171,6 +171,7 @@ async fn delivery_health_followup_rate() {
                     body_read: body.is_some(),
                     files: &files,
                     hunks: None,
+                    base_hunks: None,
                     observed_at: None,
                 })
                 .await
@@ -224,6 +225,7 @@ async fn delivery_health_followup_rate() {
     assert!(section.contains("400.0"));
     assert!(section.contains("not enough history"));
     assert!(section.contains("Possible follow-ups"));
+    assert!(section.contains("Fixed forward by changed lines"));
     assert!(section.contains("file-only matches; not counted in the linked rate"));
     assert!(section.contains("up 3"), "merges went from 2 to 5");
     assert!(section.contains("(provisional)"));
