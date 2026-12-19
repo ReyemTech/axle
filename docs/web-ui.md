@@ -1776,6 +1776,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `work.autonomy_daily_budget` | 1 to 10000 US dollars, default 20 | API-billed usage of the project today (from midnight, server time) above which autonomy stops waking its API-key sessions. |
 | `work.autonomy_daily_budget_all` | 0 to 100000 US dollars, default 0 (none) | The same across all projects. Your defaults only. |
 | `work.max_parallel_builds` | 1 to 16, default 3 | Builds an agent should run at once on one machine (advisory). |
+| `tasks.duplicate_min_score` | 0 to 1, default 0.5 | Lowest score at which a new task's `possible_duplicates` lists a look-alike task. |
 | `done.auto_ack_days` | 0 to 90, default 7 (0 is off) | Days before finished work leaves the Done column on its own, by each task's own project. Replaces `AXL_DONE_AUTO_ACK_DAYS`. |
 | `needs_you.min_importance` | high, normal, urgent | The least important mail that makes a Needs you card, by the sending project (your default for mail with no project). A question with quick replies shows whatever its importance. Axle's own notes to a task's agent (PR conflict, CI failing, back to claimed, review findings) never make a card: they stay in the thread and wake the agent. |
 | `needs_you.escalate_after_hours` | 0 to 168, default 6 (0 is at once) | Hours an agent-side problem (CI failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, a review of an agent's task) lasts before Needs you shows it. Decisions always show at once. See [Decisions and problems](#decisions-and-problems). |

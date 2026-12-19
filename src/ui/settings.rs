@@ -98,6 +98,8 @@ pub struct Field {
     pub value: String,
     pub min: i64,
     pub max: i64,
+    /// A `number` field's step; blank for whole numbers.
+    pub step: &'static str,
     pub checked: bool,
     pub placeholder: &'static str,
     /// A `lines` field's height in lines (it grows with what it holds).
@@ -142,7 +144,7 @@ pub fn section_of(key: &str) -> &'static str {
     match key.split_once('.').map_or(key, |(prefix, _)| prefix) {
         "ui" => "interface",
         "work" if key.starts_with("work.autonomy") => "autonomy",
-        "work" | "harness" => "work",
+        "work" | "harness" | "tasks" => "work",
         "review" | "guardrails" => "review",
         "delivery" => "delivery",
         "needs_you" => "needs-you",
@@ -865,6 +867,7 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             (_, Some(n)) => n.to_string(),
             _ => v.to_string(),
         },
+        Kind::Float { .. } => v.to_string(),
         Kind::Choice(_) => label_of(e.spec.key, v.as_str().unwrap_or_default()),
         Kind::DefaultView => {
             let project = match str_at(v, "project") {
@@ -1085,6 +1088,16 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             checked: false,
             placeholder: "",
             rows: 0,
+            ..Field::default()
+        }],
+        Kind::Float { min, max } => vec![Field {
+            name: "value".into(),
+            label: "Value",
+            control: "number",
+            value: v.as_f64().map(|n| n.to_string()).unwrap_or_default(),
+            min: min as i64,
+            max: max as i64,
+            step: "0.01",
             ..Field::default()
         }],
         Kind::Choice(options) => vec![select(
@@ -1649,6 +1662,7 @@ fn first_field(kind: Kind) -> &'static str {
     match kind {
         Kind::Bool
         | Kind::Int { .. }
+        | Kind::Float { .. }
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
@@ -1677,6 +1691,10 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         Kind::Int { .. } => match get("value").parse::<i64>() {
             Ok(n) => json!(n),
             Err(_) => return Err(UiError::Invalid("Not saved: enter a whole number.".into())),
+        },
+        Kind::Float { .. } => match get("value").trim().parse::<f64>() {
+            Ok(n) if n.is_finite() => json!(n),
+            _ => return Err(UiError::Invalid("Not saved: enter a number.".into())),
         },
         Kind::Choice(_) | Kind::Login => json!(get("value")),
         // A textarea posts its line breaks as CRLF; store them as LF.

@@ -1533,13 +1533,14 @@ impl AxleMcp {
     }
 
     /// Adds `possible_duplicates` to `v`: tasks of `task`'s project whose titles look like its
-    /// own. Warn only: an error or a slow store drops the field, and so does an empty list.
+    /// own, or that reserve paths it names. Warn only: an error or a slow store drops the field, and so does an empty list.
     async fn add_possible_duplicates(&self, v: &mut Value, task: &Task) {
         let found = tokio::time::timeout(DUPLICATE_CHECK_BUDGET, async {
             let hits = crate::service::duplicates::possible_duplicates(
                 &*self.state.store,
                 task.project_id,
                 &task.title,
+                &task.body,
                 task.parent_id,
                 task.id,
                 self.state.clock.now(),

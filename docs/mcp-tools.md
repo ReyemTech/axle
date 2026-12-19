@@ -554,9 +554,14 @@ ends. The first `task_claim` wins; the others get `already claimed` and stop.
 same project whose titles look like the new one, best first. It is a warning only; the task
 is created either way. The check compares title words (3 or more characters, numbers and a
 few common words left out) with the project's live tasks and those done in the last 7 days,
-never cancelled ones; the same title scores 1, a shared parent adds 0.1, and only scores of
-0.5 or more are listed. A task promoted from a message without a title of its own is not
-checked, and the field is left out when nothing matches or the check fails or takes longer
+never cancelled ones; the same title scores 1 and a shared parent adds 0.1. Paths the
+title and body name (any word with a `/` or a file extension, globs included, at most 20)
+are matched against live tasks' reservations, declared `paths` and open PR files, with the
+same overlap rule as [`task_claim`](#task_claim): a task that reserves one gains 0.5 (it can
+be listed on that alone) and its `why` names the glob, e.g. `reserves src/store/**`. Only
+scores of at least the project's `tasks.duplicate_min_score` setting (default 0.5; see
+[configuration](configuration.md#settings-in-the-database)) are listed. A task promoted
+from a message without a title of its own is not checked, and the field is left out when nothing matches or the check fails or takes longer
 than 200 ms. If one really is the same work, link it with [`task_update`](#task_update)
 `related` kind `duplicate`.
 
@@ -564,8 +569,8 @@ than 200 ms. If one really is the same work, link it with [`task_update`](#task_
 |---|---|
 | `id`, `short_id`, `status` | The look-alike task. |
 | `title` | Its title, framed as peer text from its author. |
-| `score` | 0.5 to 1, two decimals. |
-| `why` | Written by the server, for example `3 of 5 title words shared; same parent` or `same title`. |
+| `score` | The project's bar to 1, two decimals. |
+| `why` | Written by the server, for example `3 of 5 title words shared; same parent`, `same title` or `reserves src/store/**`. |
 
 Errors: `a task needs a title`,
 ``you have no home project; pass `project` (key or display name)``,

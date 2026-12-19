@@ -123,6 +123,12 @@ that model (`turn/start`'s `model`), and the next other wake switches the thread
 its own model. The plan's card shows the model the agent reported (or "Model not
 reported"); a plan without one is still accepted.
 
+**Duplicate warnings.** `tasks.duplicate_min_score` (a number from 0 to 1, default 0.5, per
+project) is the lowest score at which [`task_create`](mcp-tools.md#task_create) and
+`task_request` list a task as one of the new task's `possible_duplicates`. Raise it to warn
+less often; a path match alone scores 0.5. A value outside 0 to 1, or not a number, is
+refused.
+
 **Autonomy** (`work.autonomy` and the `work.autonomy_*` keys, listed on the
 [Settings page](web-ui.md#settings)) is off by default; see [autonomy](concepts.md#autonomy).
 The daily API budgets count from midnight in the server's local time, like quiet hours.
