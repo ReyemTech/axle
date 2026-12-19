@@ -130,9 +130,10 @@ None of this runs on a manual test run of `docker.yml`.
 
 **Automatic reruns.** Release jobs fail now and then on transient GitHub errors (the
 artifact service answering "No artifacts found", downloads). `rerun-flaky.yml` reruns the
-failed jobs of a tag-push `Release`, `docker` or `crates` run, up to its third attempt, and
-`docker.yml` and `crates.yml` keep waiting for the release through those attempts. A run
-that fails a third time stays failed: look at it by hand before rerunning.
+failed jobs of a failed tag-push `Release`, `docker` or `crates` run once, and `docker.yml`
+and `crates.yml` keep waiting for the release through that rerun. The rerun runs with
+`GITHUB_TOKEN`, whose events start no new workflow runs, so there is only one automatic
+rerun: a run that fails on its second attempt stays failed and needs a person.
 
 `scorecard.yml` runs the OpenSSF Scorecard on every push to `main` and weekly, uploads its
 findings to code scanning and publishes the score behind the README badge.
