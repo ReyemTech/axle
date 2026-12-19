@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 62);
+    assert_eq!(page.texts("li.setting").len(), 63);
     // Scope navigation lives in the top bar, shared with every page.
     let scopes = page.texts(".scope-full select#scope-picker[name=project] option");
     assert_eq!(scopes, vec!["All projects", "acme › platform-infra"]);
@@ -289,9 +289,9 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.max_parallel_builds` is still later; the autonomy, handoff and auto-merge keys
-    // act now.
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // `work.max_parallel_builds` and `delivery.approval_max_growth` (until the approve-once
+    // gate ships) are still later; the autonomy, handoff and auto-merge keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 2);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

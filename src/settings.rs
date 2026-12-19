@@ -289,7 +289,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 62] = [
+pub static KEYS: [KeySpec; 63] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -628,6 +628,19 @@ pub static KEYS: [KeySpec; 62] = [
         per_project: true,
         enforced: true,
         default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.approval_max_growth",
+        label: "Approval growth allowance",
+        help: "How much a high-risk pull request you approved may grow, in percent of its \
+               changed lines at approval, before auto-merge asks you again; 25 by default. \
+               Growth of 20 lines or less never asks again, and a change outside the \
+               approved files and declared paths always does.",
+        kind: Kind::Int { min: 0, max: 1000 },
+        per_project: true,
+        // Stored now; auto-merge's gate 6 reads it once it honours approvals.
+        enforced: false,
+        default: || json!(25),
     },
     KeySpec {
         key: "delivery.auto_merge_paused",
@@ -2048,6 +2061,13 @@ impl Effective {
             .copied()
             .find(|m| v.as_str() == Some(*m))
             .unwrap_or("warn")
+    }
+
+    /// `delivery.approval_max_growth`: percent.
+    pub fn approval_max_growth(&self) -> i64 {
+        self.value("delivery.approval_max_growth")
+            .as_i64()
+            .unwrap_or(25)
     }
 
     /// `delivery.auto_merge_guard_rate`, follow-ups per 1,000 merges.

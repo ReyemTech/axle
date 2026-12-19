@@ -1209,6 +1209,128 @@ impl DeliveryService {
         Ok(done)
     }
 
+    /// Records (or, `approved` false, withdraws) the owner's approval of high-risk PR `pr`
+    /// (`key` its engine key): the approval mark (`approval::APPROVAL_MARK_RULE`, one per PR,
+    /// its detail replaced each time) holding the PR's scope now, its changed files from the
+    /// stored snapshot and the task's declared paths. Approving is refused unless the PR's
+    /// newest auto-merge decision, on its current head, is gate 6 asking the owner. A quiet
+    /// note in the task's thread records it. Returns what happened, in words.
+    pub async fn set_merge_approval(
+        &self,
+        task: &Task,
+        key: &PrKey,
+        approved: bool,
+    ) -> Result<String, DeliveryError> {
+        use crate::delivery::engine::approval::{
+            APPROVAL_MARK_HEAD, APPROVAL_MARK_RULE, APPROVED, APPROVED_AT, SCOPE, Scope,
+            asks_approval,
+        };
+        use crate::delivery::engine::decide::RuleId;
+        use crate::delivery::engine::model::PrSnapshot;
+        let number = key.number;
+        let now = self.clock.now();
+        let at = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let (detail, done, body) = if approved {
+            let snap = self
+                .store
+                .pr_snapshot(key)
+                .await?
+                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+                .ok_or_else(|| {
+                    DeliveryError::NotNow(format!("Axle has not read PR #{number} yet"))
+                })?;
+            // judge() lapses an approval of a cut-short list at once: refuse it up front.
+            if !snap.change.files_complete {
+                return Err(DeliveryError::NotNow(format!(
+                    "PR #{number}'s changed-file list is incomplete, so it cannot be approved; \
+                     merge it yourself"
+                )));
+            }
+            let head = snap.change.head_sha.as_str();
+            let asks = self
+                .store
+                .latest_engine_actions_of_rule(RuleId::AUTO_MERGE.0, std::slice::from_ref(key))
+                .await?
+                .into_iter()
+                .filter(|a| a.head_sha.eq_ignore_ascii_case(head))
+                .max_by_key(|a| a.last_seen_at)
+                .is_some_and(|a| {
+                    // A blocked note keeps the gate's words in its detail.
+                    let reason = a
+                        .detail
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&a.reason);
+                    asks_approval(reason, number)
+                });
+            if !asks {
+                return Err(DeliveryError::NotNow(format!(
+                    "auto-merge is not waiting on your approval of PR #{number} at its current \
+                     head, so there is nothing to approve"
+                )));
+            }
+            // The declared paths now: later `paths` edits do not widen the approval. Read from
+            // the newest `paths_declared` event, not live reservations: a delivering task's
+            // declared rows are no longer live. The note names them for the owner.
+            let paths = self
+                .store
+                .task_events_of_kind(&[task.id], TaskEventKind::PathsDeclared)
+                .await?
+                .last()
+                .and_then(|e| e.payload.as_ref()?.get("paths")?.as_array().cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            let scope = Scope::new(head, &snap.change.files, snap.change.files_complete, paths);
+            let done = format!("You approved the merge of PR #{number}");
+            let body = format!(
+                "{done} at `{}`: {} changed files, {} changed lines{}. Auto-merge keeps the \
+                 approval while later pushes change only those files and the task's declared \
+                 paths and grow within delivery.approval_max_growth; otherwise it asks you \
+                 again. Every other auto-merge gate still applies.",
+                short(head),
+                scope.files.len(),
+                scope.lines,
+                if scope.paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(", declared paths {}", defuse(&scope.paths.join(", ")))
+                },
+            );
+            (
+                serde_json::json!({ APPROVED: true, APPROVED_AT: at, SCOPE: scope }),
+                done,
+                body,
+            )
+        } else {
+            let done = format!("You withdrew your approval of PR #{number}");
+            let body = format!("{done}. Auto-merge leaves its merge to you again.");
+            (
+                serde_json::json!({ APPROVED: false, APPROVED_AT: at }),
+                done,
+                body,
+            )
+        };
+        let mark = EngineMarkWrite {
+            key,
+            head_sha: APPROVAL_MARK_HEAD,
+            rule: APPROVAL_MARK_RULE,
+            detail: &detail,
+            now,
+        };
+        // The whole detail is replaced: a withdrawal leaves no scope behind.
+        if !self.store.put_engine_mark(&mark).await? {
+            self.store.update_engine_mark(&mark).await?;
+        }
+        let note = self.system_note(task, done.clone(), body, false);
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        Ok(done)
+    }
+
     /// The open PRs above PR `number` in its GitHub stack, nearest first, read live from
     /// GitHub (a snapshot may be older than the stack); empty when it is in no open stack or
     /// stacks are not available for the repository. `Err`: the stack could not be read.
