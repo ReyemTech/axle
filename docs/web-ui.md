@@ -111,6 +111,16 @@ When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit
 **autonomy held**, linking to the Projects page that says why (each held project's row, and
 its page's Autonomy section).
 
+When autonomy is off for the scope you are viewing, a warn banner under the top bar says so on
+every page, and why: "Autonomy is off in your defaults: agents are not woken to keep
+working." (with "On in N projects by override." when some projects turned it on), or, with a
+project scoped, "Autonomy is off for web (from your defaults)" or "… by this project's
+override" (with **Open the override**, its Settings row). Two buttons turn it on in one
+click: **Enable for this project** (with a project scoped) sets that project's
+`work.autonomy` to chain, and **Enable for all projects** sets your default to chain. Both
+save like the Settings row, so the toast offers **Undo**, and the banner leaves at once in
+every open tab.
+
 ### Keyboard shortcuts
 
 Press `?` (or **Keyboard shortcuts** at the foot of any page) for the list. Shortcuts wait

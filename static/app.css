@@ -1762,6 +1762,8 @@ a.chip:hover { text-decoration: underline; }
   font-size: 13px;
 }
 .source-banner .banner-label { font-weight: 600; }
+.autonomy-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.autonomy-notice form { margin: 0; }
 .review-status { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
 .review-status .review-line { font-size: 13px; }
 .merge-pr { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-top: 6px; }

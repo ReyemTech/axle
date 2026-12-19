@@ -11,7 +11,7 @@ fn row(key: &str) -> String {
 }
 
 /// A one-key write as htmx sends it (save on change, Reset, Undo): status, headers, body.
-async fn hx_post(
+pub(super) async fn hx_post(
     app: &App,
     cookie: &str,
     path: &str,
@@ -30,7 +30,7 @@ async fn hx_post(
     (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn stored(app: &App, scope: SettingScope, key: &str) -> Option<serde_json::Value> {
+pub(super) async fn stored(app: &App, scope: SettingScope, key: &str) -> Option<serde_json::Value> {
     app.state
         .store
         .list_settings(scope)

@@ -1744,6 +1744,82 @@ enum Write {
     Reset,
 }
 
+/// The shell's "Autonomy off" banner (`_autonomy_notice.html`); see [`autonomy_notice`].
+#[derive(Template)]
+#[template(path = "_autonomy_notice.html")]
+struct AutonomyNotice {
+    /// Empty: autonomy is on for the scope, and the banner is not shown.
+    text: String,
+    /// The project in scope, `(id, name)`, for "Enable for this project".
+    project: Option<(String, String)>,
+    /// The override link, when the project's own override turned it off.
+    override_href: Option<String>,
+    token: String,
+}
+
+/// `GET /ui/autonomy/notice`: the banner under the top bar while `work.autonomy` is `off`
+/// for the scope in view (empty otherwise). Its buttons post to `/ui/settings/set`.
+pub async fn autonomy_notice(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
+    let project = match session.scope {
+        Some(id) => state.store.get_project(id).await?,
+        None => None,
+    };
+    let effective = settings::effective(&*state.store, project.as_ref().map(|p| p.id)).await?;
+    let off = |e: Option<&EffectiveSetting>| e.is_none_or(|e| e.value == json!("off"));
+    let entry = effective.get("work.autonomy");
+    const MEANS: &str = "agents are not woken to keep working.";
+    let mut notice = AutonomyNotice {
+        text: String::new(),
+        project: None,
+        override_href: None,
+        token: session.csrf.clone(),
+    };
+    if !off(entry) {
+        return html(&notice);
+    }
+    let by_override = entry.is_some_and(|e| e.source == Source::Project);
+    notice.text = match &project {
+        Some(p) if by_override => {
+            notice.override_href =
+                Some(format!("/ui/settings?scope={}#setting-work.autonomy", p.id));
+            format!(
+                "Autonomy is off for {} by this project's override: {MEANS}",
+                p.display_name
+            )
+        }
+        Some(p) => format!(
+            "Autonomy is off for {} (from your defaults): {MEANS}",
+            p.display_name
+        ),
+        None => {
+            // Only the unscoped view reads every project's overrides.
+            let on = state
+                .store
+                .all_settings()
+                .await?
+                .into_iter()
+                .filter(|(scope, row)| {
+                    matches!(scope, SettingScope::Project(_))
+                        && row.key == "work.autonomy"
+                        && row.value != json!("off")
+                })
+                .count();
+            let mut text = format!("Autonomy is off in your defaults: {MEANS}");
+            match on {
+                0 => {}
+                1 => text.push_str(" On in 1 project by override."),
+                n => text.push_str(&format!(" On in {n} projects by override.")),
+            }
+            text
+        }
+    };
+    notice.project = project.map(|p| (p.id.to_string(), p.display_name));
+    html(&notice)
+}
+
 /// The toast after an in-place write: what happened, and Undo (the scope's value before).
 #[derive(Template)]
 #[template(path = "_setting_toast.html")]

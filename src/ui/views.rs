@@ -3256,7 +3256,11 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
             return Ok(Vec::new());
         }
         // A setting changed: the settings page redirects after its own write, and the
-        // pages that read a setting pick it up on their next render.
+        // pages that read a setting pick it up on their next render. Autonomy's mode also
+        // shows on every page (the shell's "Autonomy off" banner), so it re-reads at once.
+        Event::SettingsChanged { ref key, .. } if key == "work.autonomy" => {
+            return Ok(vec![("overview".to_string(), PING.to_string())]);
+        }
         Event::SettingsChanged { .. } => return Ok(Vec::new()),
         // The Engine page's Health tab re-reads.
         Event::EngineActivity { .. } => {

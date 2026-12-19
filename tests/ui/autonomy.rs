@@ -1194,3 +1194,159 @@ async fn waiting_on_agents_entry_and_wake_now() {
         .and_then(|e| e.note);
     assert_eq!(routed.as_deref(), Some("Picked: Wake now, oldest open"));
 }
+
+/// The hidden fields of the `n`th form in the "Autonomy off" banner, as `(name, value)`.
+fn notice_form(page: &Page, n: usize) -> Vec<(String, String)> {
+    let forms = Selector::parse(".autonomy-notice form").unwrap();
+    let inputs = Selector::parse("input").unwrap();
+    let html = page.html();
+    let form = html.select(&forms).nth(n).expect("notice form");
+    assert_eq!(form.value().attr("hx-post"), Some("/ui/settings/set"));
+    form.select(&inputs)
+        .map(|i| {
+            let v = i.value();
+            (
+                v.attr("name").unwrap().to_string(),
+                v.attr("value").unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
+    &fields.iter().find(|(n, _)| n == name).unwrap().1
+}
+
+async fn project_named(app: &App, a: &Resolved) -> (axle::domain::ProjectId, String) {
+    let id = a.agent.project_id.unwrap();
+    let p = app.state.store.get_project(id).await.unwrap().unwrap();
+    (id, p.display_name)
+}
+
+#[tokio::test]
+async fn the_shell_shows_autonomy_off_with_one_click_enable() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let home = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(
+        home.attrs("#autonomy-notice", "hx-get"),
+        ["/ui/autonomy/notice"]
+    );
+
+    // All projects, defaults off: one button, for your defaults.
+    let page = app.get("/ui/autonomy/notice", Some(&cookie)).await;
+    assert_eq!(
+        words(&page),
+        "Autonomy off: Autonomy is off in your defaults: agents are not woken to keep working. \
+         Enable for all projects"
+    );
+    let all = notice_form(&page, 0);
+    assert_eq!(field(&all, "scope"), "user");
+    assert_eq!(field(&all, "key"), "work.autonomy");
+    assert_eq!(field(&all, "work.autonomy:value"), "chain");
+    assert!(!field(&all, "csrf").is_empty());
+
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    set_mode(&app, &a, "resume").await;
+    let page = app.get("/ui/autonomy/notice", Some(&cookie)).await;
+    assert!(
+        words(&page).contains("On in 1 project by override."),
+        "{}",
+        page.body
+    );
+
+    // A project that inherits off: both buttons; this project's sets its own override.
+    let other = app.agent("github.com/acme/api", "mbp", "claude-code").await;
+    let (id, name) = project_named(&app, &other).await;
+    let scoped = super::options::scoped(&app, &cookie, id).await;
+    let page = app.get("/ui/autonomy/notice", Some(&scoped)).await;
+    assert_eq!(
+        words(&page),
+        format!(
+            "Autonomy off: Autonomy is off for {name} (from your defaults): agents are not woken \
+             to keep working. Enable for this project Enable for all projects"
+        )
+    );
+    let this = notice_form(&page, 0);
+    assert_eq!(field(&this, "scope"), id.to_string());
+    assert_eq!(field(&this, "work.autonomy:value"), "chain");
+    assert_eq!(field(&notice_form(&page, 1), "scope"), "user");
+
+    // The click saves through the settings form: the toast with Undo, then no banner.
+    let body = serde_urlencoded::to_string(&this).unwrap();
+    let (status, _, answer) =
+        super::settings::hx_post(&app, &scoped, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(
+        answer.contains("data-setting-toast") && answer.contains("Undo"),
+        "{answer}"
+    );
+    assert_eq!(
+        super::settings::stored(&app, SettingScope::Project(id), "work.autonomy").await,
+        Some(json!("chain"))
+    );
+    let page = app.get("/ui/autonomy/notice", Some(&scoped)).await;
+    assert!(page.text().trim().is_empty(), "{}", page.body);
+
+    // Without the CSRF token nothing is saved.
+    let bare: Vec<_> = all.iter().filter(|(n, _)| n != "csrf").cloned().collect();
+    let (status, _, _) = super::settings::hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        serde_urlencoded::to_string(&bare).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        super::settings::stored(&app, SettingScope::User, "work.autonomy").await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_project_override_that_turns_autonomy_off_is_named() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let (id, name) = project_named(&app, &a).await;
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::User,
+        "work.autonomy",
+        &json!("chain"),
+    )
+    .await
+    .unwrap();
+    // Defaults on: nothing to say across projects.
+    let page = app.get("/ui/autonomy/notice", Some(&cookie)).await;
+    assert!(page.text().trim().is_empty(), "{}", page.body);
+
+    set_mode(&app, &a, "off").await;
+    let scoped = super::options::scoped(&app, &cookie, id).await;
+    let page = app.get("/ui/autonomy/notice", Some(&scoped)).await;
+    assert_eq!(
+        words(&page),
+        format!(
+            "Autonomy off: Autonomy is off for {name} by this project's override: agents are not \
+             woken to keep working. Open the override Enable for this project Enable for all \
+             projects"
+        )
+    );
+    assert_eq!(
+        page.attrs(".autonomy-notice a", "href"),
+        [format!("/ui/settings?scope={id}#setting-work.autonomy")]
+    );
+    assert_eq!(field(&notice_form(&page, 0), "scope"), id.to_string());
+}
+
+#[tokio::test]
+async fn an_autonomy_change_refreshes_every_page() {
+    let app = app().await;
+    let frames = |key: &str| axle::events::Event::settings_changed(SettingScope::User, key);
+    let on = axle::ui::views::live_frames(&app.state, &frames("work.autonomy")).await;
+    assert!(on.iter().any(|(name, _)| name == "overview"), "{on:?}");
+    let other = axle::ui::views::live_frames(&app.state, &frames("ui.theme")).await;
+    assert!(other.is_empty(), "{other:?}");
+}

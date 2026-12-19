@@ -1030,6 +1030,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(capabilities::page).post(capabilities::save),
         )
         .route("/ui/offers", get(offers::page))
+        .route("/ui/autonomy/notice", get(settings::autonomy_notice))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))
         .route("/ui/settings/undo", post(settings::undo_setting))
