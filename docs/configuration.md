@@ -136,7 +136,9 @@ The daily API budgets count from midnight in the server's local time, like quiet
 account's 5-hour or weekly window at which autonomy will stop waking its sessions until that
 window resets; a reading older than 15 minutes, or past its reset, counts as no reading (see
 [harness limits](concepts.md#harness-limits-and-autonomys-gate)). Once the harness reports
-the new window under the limit, autonomy resumes by itself.
+the new window under the limit, autonomy resumes by itself. The same limit applies outside
+autonomy: the router skips a session at it when it places queued, requested, given-back and
+child tasks, and new-task wakes skip it too (see [waking](concepts.md#harness-limits-and-autonomys-gate)).
 `work.autonomy_max_nudges` (1 to 10, default 3) is how many nudges without progress flag a
 task to you: after that many it shows in Needs you as **No progress**, and autonomy keeps
 nudging it (every 60 minutes past the backoff of 5, 15 and 30 minutes). Autonomy never

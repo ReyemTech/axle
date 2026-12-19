@@ -1138,9 +1138,10 @@ async fn wake_routing_calls() {
     println!("WAKE task_create: {create_calls} calls, {create_acq} checkouts: {create_by:?}");
     // Before batching: 53 calls for the turn (6 cap counts per route) and 56 for the
     // create (a billing, an account and a wake-log row per session, a pending wake per
-    // deferred one).
+    // deferred one). The router's subscription gate adds a billing, an account and a limit
+    // read per route (3 routes here): 38 before it.
     assert!(
-        turn_calls <= 38,
+        turn_calls <= 47,
         "idle turn: {turn_calls} calls: {turn_by:?}"
     );
     assert!(
