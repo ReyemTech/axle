@@ -454,6 +454,69 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_task_link_changed_after_both_merges_relinks,
+    |store: Arc<dyn Store>| async move {
+        let (_, parent) = tracked_at(&store, 1, T0 - Duration::days(1), None).await;
+        let (_, fix) = tracked_at(&store, 2, T0 + Duration::hours(1), None).await;
+        record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;
+        record(
+            &*store,
+            Pr::new(2, T0 + Duration::days(1), "fix: b", &["src/b.rs"]),
+        )
+        .await;
+        assert_eq!(followup(&*store, 2).await, None);
+        let later = T0 + Duration::days(2);
+        let tasks = TaskService::new(
+            store.clone(),
+            Arc::new(TestClock::new(later)),
+            Duration::days(14),
+            Duration::days(14),
+            Duration::seconds(90),
+        );
+        tasks
+            .relate(Caller::Human, fix, &[(parent, LinkKind::FollowUp)], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            followup(&*store, 2).await,
+            linked(1, FollowupLink::Task),
+            "a link added after both merges counts"
+        );
+        assert!(counted(&*store, 1).await);
+        tasks
+            .relate(Caller::Human, fix, &[], &[parent])
+            .await
+            .unwrap();
+        assert_eq!(
+            followup(&*store, 2).await,
+            None,
+            "a removed link stops counting"
+        );
+        assert!(!counted(&*store, 1).await);
+        // A subtask whose PR is linked after both merges counts; unlinking the PR un-counts it.
+        let (_, child) = tracked_at(&store, 4, T0 + Duration::hours(2), Some(parent)).await;
+        record(
+            &*store,
+            Pr::new(3, T0 + Duration::days(1), "fix: c", &["src/c.rs"]),
+        )
+        .await;
+        assert_eq!(followup(&*store, 3).await, None);
+        let url = format!("https://github.com/{REPO}/pull/3");
+        DeliveryService::new(store.clone(), Arc::new(TestClock::new(later)))
+            .link_pr(Caller::Human, child, &url)
+            .await
+            .unwrap();
+        assert_eq!(followup(&*store, 3).await, linked(1, FollowupLink::Task));
+        store
+            .unlink_pr(child, &url, axle::domain::Actor::Human, None, later)
+            .await
+            .unwrap()
+            .expect("unlinked");
+        assert_eq!(followup(&*store, 3).await, None);
+    }
+);
+
+store_matrix!(
     fixes_n_in_the_body_counts,
     |store: Arc<dyn Store>| async move {
         record(&*store, Pr::new(1, T0, "feat: a", &["src/a.rs"])).await;

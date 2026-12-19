@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use crate::delivery::followups::{
     FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergeFacts, MergedByKind, relink,
 };
-use crate::domain::ProjectId;
+use crate::domain::{ProjectId, TaskId};
 use crate::store::{
     DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
     StoreError, StoreResult, add_task_pairs, axle_merged_by, merged_row, refs_of, refs_text,
@@ -354,25 +354,36 @@ pub(super) async fn record_merge(
     .bind(ts::enc(row.merged_at))
     .execute(&mut *tx)
     .await?;
+    relink_window(tx, in_scope, &row.repo, row.merged_at).await
+}
+
+/// Links again every merge of `repo` in `[from, from + FOLLOWUP_WINDOW]`: what each one
+/// follows up now (`followups::relink`), with the window's task pairs.
+async fn relink_window(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    repo: &str,
+    from: OffsetDateTime,
+) -> StoreResult<()> {
     let near = facts_between(
         tx,
         in_scope,
-        &row.repo,
-        row.merged_at - FOLLOWUP_WINDOW,
-        row.merged_at + FOLLOWUP_WINDOW,
+        repo,
+        from - FOLLOWUP_WINDOW,
+        from + FOLLOWUP_WINDOW,
     )
     .await?;
     let pairs = task_pairs(
         tx,
         in_scope,
-        &row.repo,
-        row.merged_at - FOLLOWUP_WINDOW,
-        row.merged_at + FOLLOWUP_WINDOW,
+        repo,
+        from - FOLLOWUP_WINDOW,
+        from + FOLLOWUP_WINDOW,
     )
     .await?;
     let mut facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
     add_task_pairs(&mut facts, &pairs);
-    for (number, link) in relink(&facts, row.merged_at) {
+    for (number, link) in relink(&facts, from) {
         let stored = near
             .iter()
             .find(|m| m.number == number)
@@ -386,7 +397,7 @@ pub(super) async fn record_merge(
               WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
         )
         .bind(in_scope)
-        .bind(&row.repo)
+        .bind(repo)
         .bind(number)
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
@@ -396,6 +407,57 @@ pub(super) async fn record_merge(
         .await?;
     }
     Ok(())
+}
+
+/// Relinks the window of each recorded merge of `merges` (`(repo, number)`), from its own
+/// merge time: what it follows up, and what follows it up.
+pub(super) async fn relink_merges(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    merges: &[(String, i64)],
+) -> StoreResult<()> {
+    let mut at: Vec<(String, OffsetDateTime)> = Vec::new();
+    for (repo, number) in merges {
+        let m: Option<String> = sqlx::query_scalar(
+            "SELECT merged_at FROM delivery_merges
+              WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(repo)
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(m) = m {
+            at.push((repo.clone(), ts::dec(&m)?));
+        }
+    }
+    at.sort();
+    at.dedup();
+    for (repo, from) in at {
+        relink_window(tx, in_scope, &repo, from).await?;
+    }
+    Ok(())
+}
+
+/// Relinks the merged PRs `tasks` hold (`relink_merges`), after a change to their parent,
+/// their `follow-up` links or their PRs, which decide a fix-forward's task link.
+pub(super) async fn relink_tasks(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    tasks: &[TaskId],
+) -> StoreResult<()> {
+    let listed = serde_json::to_string(&tasks.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+        .expect("strings serialize");
+    let prs: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.repo, p.number FROM task_prs p
+          WHERE p.scope_id = ?1 AND p.number IS NOT NULL
+            AND p.task_id IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(in_scope)
+    .bind(listed)
+    .fetch_all(&mut *tx)
+    .await?;
+    relink_merges(tx, in_scope, &prs).await
 }
 
 impl SqliteStore {

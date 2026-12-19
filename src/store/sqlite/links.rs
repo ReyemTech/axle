@@ -243,6 +243,12 @@ impl SqliteStore {
             let mut event = req.event.clone();
             event.payload = Some(related_payload(req.task, &added, &removed, &previous_until));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
+            // A changed `follow-up` link moves the fix-forwards these tasks' merges link.
+            let tasks: Vec<TaskId> = std::iter::once(req.task)
+                .chain(added.iter().map(|l| l.other(req.task)))
+                .chain(removed.iter().copied())
+                .collect();
+            super::delivery_merges::relink_tasks(&mut tx, in_scope, &tasks).await?;
         }
         let cancelled = match &req.cancel {
             Some(cancel) if task.status != TaskStatus::Cancelled => {

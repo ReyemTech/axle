@@ -811,6 +811,8 @@ impl SqliteStore {
         insert_message(&mut tx, in_scope, req.parent_first, req.token).await?;
         insert_event(&mut tx, in_scope, &claimed, req.token).await?;
         insert_event(&mut tx, in_scope, req.moved_event, req.token).await?;
+        // The running task's old parent is now its grandparent: relink its merges.
+        super::delivery_merges::relink_tasks(&mut tx, in_scope, &[req.task]).await?;
         insert_event(&mut tx, in_scope, req.child_event, req.token).await?;
         insert_message(&mut tx, in_scope, req.child_first, req.token).await?;
         let note = insert_message(&mut tx, in_scope, req.note, req.token).await?;
@@ -1008,6 +1010,8 @@ impl SqliteStore {
         .map_err(StoreError::from)
         .and_then(|row| task_from(&row))?;
         insert_event(&mut tx, in_scope, &req.event, req.token).await?;
+        // A new parent moves the fix-forwards the task's merges link.
+        super::delivery_merges::relink_tasks(&mut tx, in_scope, &[req.task]).await?;
         tx.commit().await?;
         Ok(Moved::Moved(task))
     }

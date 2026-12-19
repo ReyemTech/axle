@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::delivery::followups::{
     FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergeFacts, MergedByKind, relink,
 };
-use crate::domain::ProjectId;
+use crate::domain::{ProjectId, TaskId};
 use crate::store::{
     DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
     StoreError, StoreResult, add_task_pairs, axle_merged_by, merged_row, refs_of, refs_text,
@@ -334,23 +334,18 @@ pub(super) async fn record_merge(
     .bind(row.merged_at)
     .execute(&mut *tx)
     .await?;
-    let near = facts_between(
-        tx,
-        &row.repo,
-        row.merged_at - FOLLOWUP_WINDOW,
-        row.merged_at + FOLLOWUP_WINDOW,
-    )
-    .await?;
-    let pairs = task_pairs(
-        tx,
-        &row.repo,
-        row.merged_at - FOLLOWUP_WINDOW,
-        row.merged_at + FOLLOWUP_WINDOW,
-    )
-    .await?;
+    relink_window(tx, &row.repo, row.merged_at).await
+}
+
+/// Links again every merge of `repo` in `[from, from + FOLLOWUP_WINDOW]`: what each one
+/// follows up now (`followups::relink`), with the window's task pairs. The caller holds
+/// `DELIVERY_MERGES_LOCK`.
+async fn relink_window(tx: &mut PgConnection, repo: &str, from: OffsetDateTime) -> StoreResult<()> {
+    let near = facts_between(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
+    let pairs = task_pairs(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
     let mut facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
     add_task_pairs(&mut facts, &pairs);
-    for (number, link) in relink(&facts, row.merged_at) {
+    for (number, link) in relink(&facts, from) {
         let stored = near
             .iter()
             .find(|m| m.number == number)
@@ -363,7 +358,7 @@ pub(super) async fn record_merge(
                     followup_link = $5, followup_link_of = $6
               WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
         )
-        .bind(&row.repo)
+        .bind(repo)
         .bind(number)
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
@@ -373,6 +368,56 @@ pub(super) async fn record_merge(
         .await?;
     }
     Ok(())
+}
+
+/// Relinks the window of each recorded merge of `merges` (`(repo, number)`), from its own
+/// merge time: what it follows up, and what follows it up. Takes `DELIVERY_MERGES_LOCK`
+/// unless `merges` is empty.
+pub(super) async fn relink_merges(
+    tx: &mut PgConnection,
+    merges: &[(String, i64)],
+) -> StoreResult<()> {
+    if merges.is_empty() {
+        return Ok(());
+    }
+    // Locked before the lookups: a merge recorded concurrently is either committed and
+    // seen here, or recorded after this commit and sees the task change itself.
+    scope_lock(tx, DELIVERY_MERGES_LOCK).await?;
+    let mut at: Vec<(String, OffsetDateTime)> = Vec::new();
+    for (repo, number) in merges {
+        let m: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT merged_at FROM delivery_merges
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+        )
+        .bind(repo)
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(m) = m {
+            at.push((repo.clone(), m));
+        }
+    }
+    at.sort();
+    at.dedup();
+    for (repo, from) in at {
+        relink_window(tx, &repo, from).await?;
+    }
+    Ok(())
+}
+
+/// Relinks the merged PRs `tasks` hold (`relink_merges`), after a change to their parent,
+/// their `follow-up` links or their PRs, which decide a fix-forward's task link.
+pub(super) async fn relink_tasks(tx: &mut PgConnection, tasks: &[TaskId]) -> StoreResult<()> {
+    let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
+    let prs: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.repo, p.number FROM task_prs p
+          WHERE p.scope_id = axl_current_scope() AND p.number IS NOT NULL
+            AND p.task_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    relink_merges(tx, &prs).await
 }
 
 impl PostgresStore {
