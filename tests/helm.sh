@@ -522,7 +522,7 @@ envof() { echo "$1" | yq ".spec.template.spec.containers[0].env[] | select(.name
 expect "$(envof "$web" AXL_ROLE)" web "web role"
 expect "$(envof "$wrk" AXL_ROLE)" worker "worker role"
 expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_PROVIDER)" openai "worker embeddings provider"
-expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_ENDPOINT)" http://t-axle-embeddings.axle.svc:8080 "worker embeddings endpoint"
+expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_ENDPOINT)" http://t-axle-embeddings.default.svc:8080 "worker embeddings endpoint"
 expect "$(envof "$wrk" AXL_FINDINGS_EMBEDDINGS_MODEL)" BAAI/bge-small-en-v1.5 "worker embeddings model"
 expect "$(echo "$wrk" | yq '.spec.template.spec.containers[0].args | join(" ")')" "serve --role worker --bind 0.0.0.0:7420" "worker args"
 expect "$(echo "$web" | yq '.spec.replicas')" 2 "web replicas"
