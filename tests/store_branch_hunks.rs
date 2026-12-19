@@ -159,9 +159,40 @@ store_matrix!(
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].head.as_str(), &rows[0].set), (SHA2, &second));
 
+        // A later PR observation at a new head replaces old hook ranges. PR patch bases
+        // are unknown, so this invalidates the stale set without making ranges comparable.
+        let mut pr_set = set("src/c.rs", &[[2, 5]]);
+        pr_set.base = None;
+        let newer = T0 + Duration::minutes(10);
+        assert!(
+            write(
+                &*store,
+                task,
+                "feat/a",
+                "3333333333333333333333333333333333333333",
+                HunkSource::Pr,
+                &pr_set,
+                newer,
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].head.as_str(), rows[0].source, &rows[0].set),
+            (
+                "3333333333333333333333333333333333333333",
+                HunkSource::Pr,
+                &pr_set,
+            )
+        );
+
         // A write observed before the stored one never moves the set back.
         assert!(!write(&*store, task, "feat/a", SHA1, HunkSource::Hook, &first, T0).await);
-        assert_eq!(store.task_branch_hunks(task).await.unwrap()[0].head, SHA2);
+        assert_eq!(
+            store.task_branch_hunks(task).await.unwrap()[0].head,
+            "3333333333333333333333333333333333333333"
+        );
     }
 );
 

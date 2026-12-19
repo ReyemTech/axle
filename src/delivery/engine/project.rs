@@ -1338,10 +1338,35 @@ impl Projector {
         }
         // Older snapshots may have a listed file set without hunks. Re-read those once;
         // the forge snapshot will then carry the hunks at this same head and target.
-        // Do not persist PR patch ranges as branch hunks. GitHub does not expose the
-        // patch's merge-base SHA, so even a PR targeting the default branch cannot be
-        // proven to share a base with hook ranges. Hook sets carry their merge-base SHA
-        // and are the only source safe for range comparisons.
+        // PR patch ranges have no known merge-base SHA, so they cannot participate in
+        // range comparisons. Still record them at a new PR head: this replaces a stale
+        // hook set from the previous head when the branch was pushed without the hook.
+        // The unknown base keeps the PR set out of comparisons, and a hook set at this
+        // same head remains preferred if it arrives later.
+        if fresh(SnapField::Files)
+            && let Some(set) = &snap.change.hunks
+            && (new_head || stale || previous.is_none_or(|p| p.change.hunks.is_none()))
+        {
+            let write = crate::store::BranchHunksWrite {
+                task: task.id,
+                branch: &snap.change.source_branch,
+                head,
+                source: crate::store::HunkSource::Pr,
+                set,
+                observed: snap.taken_at,
+                now: self.delivery.clock().now(),
+            };
+            let before = self.delivery.region_partners(task.id).await;
+            // Hunks are a hint: a failed write never fails the observation.
+            match self.delivery.store().record_branch_hunks(&write).await {
+                Ok(true) => self.delivery.region_overlap_notes(task.id, &before).await,
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "axl: engine: storing PR hunks of task {} failed: {e}",
+                    task.id
+                ),
+            }
+        }
         // The CI write may have moved the row; read it again for the review write.
         let pr = self.row(&task, &row.repo, row.number).await?.unwrap_or(pr);
         // The reviewer under the project's review settings (`review.reviewer_login`).
