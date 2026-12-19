@@ -1820,14 +1820,18 @@ fn compose_start<'a>(
     let human = budget::fit_mail(&picked, 0, left).map_or(0, |(t, _)| json_len(&t) + PART_SEP);
     left = left.saturating_sub(human);
     let full = crate::install::INSTRUCTIONS.trim_end();
-    let rules = [full_rules.then_some(full), Some(RULES_POINTER)]
-        .into_iter()
-        .flatten()
-        .find(|r| take(&mut left, json_len(r) + PART_SEP));
+    // On /clear, the rules can grow between releases. Keep enough room for the
+    // handoff's identifying header and continuation pointer before choosing them.
+    let handoff_minimum = x.handoff.as_ref().map_or(0, |h| {
+        json_len(&handoff_block(h, crate::service::handoff::text::CONTINUES)) + PART_SEP
+    });
+    let rules = choose_start_rules(full_rules.then_some(full), &mut left, handoff_minimum);
+    let mut startup_left = left.saturating_sub(handoff_minimum);
     let startup = x
         .startup
         .as_ref()
-        .filter(|s| take(&mut left, json_len(s) + PART_SEP));
+        .filter(|s| take(&mut startup_left, json_len(s) + PART_SEP));
+    left = left.saturating_sub(left.saturating_sub(handoff_minimum) - startup_left);
     let handoff = x.handoff.as_ref().and_then(|h| fit_handoff(h, &mut left));
     let held = match &x.held {
         Some(HeldView::Resume(r)) => resume_block(r, &mut left),
@@ -1858,6 +1862,24 @@ fn compose_start<'a>(
         None => Vec::new(),
     };
     (parts.join("\n\n"), shown)
+}
+
+/// Choose the full rules or their pointer while protecting room for a pending handoff.
+#[doc(hidden)]
+pub fn choose_start_rules<'a>(
+    full: Option<&'a str>,
+    left: &mut usize,
+    reserve: usize,
+) -> Option<&'a str> {
+    use budget::{PART_SEP, json_len, take};
+    let rules_room = left.saturating_sub(reserve);
+    let mut rules_left = rules_room;
+    let chosen = [full, Some(RULES_POINTER)]
+        .into_iter()
+        .flatten()
+        .find(|r| take(&mut rules_left, json_len(r) + PART_SEP));
+    *left = left.saturating_sub(rules_room.saturating_sub(rules_left));
+    chosen
 }
 
 /// The handoff block within what is `left`, keeping `HANDOFF_RESERVE` when it can: the body
