@@ -17,6 +17,7 @@ use axle::delivery::github::credentials::{
     CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, SecretToken,
     StaticToken, TokenPurpose,
 };
+use axle::delivery::hunks::HunkSet;
 use axle::delivery::links::RepoRef;
 use axle::delivery::patch::{FilePatch, file_digest, patch_hash};
 use common::github_stub::{GithubStub, StubResponse};
@@ -556,7 +557,7 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                     files: Some(ListedFiles {
                         files: vec![],
                         complete: true,
-                        hunks: None,
+                        hunks: Some(HunkSet::default()),
                     }),
                 },
             )
@@ -826,7 +827,7 @@ async fn patch_hash_only_when_head_moved() {
             files: Some(ListedFiles {
                 files: vec![],
                 complete: true,
-                hunks: None,
+                hunks: Some(HunkSet::default()),
             }),
         },
     );

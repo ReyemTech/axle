@@ -212,7 +212,7 @@ async fn pr_paths_show_labelled_as_from_the_pr() {
 /// Stores `task`'s branch hunks on `path` at `range`, as a push report would.
 async fn hunks(app: &App, task: TaskId, branch: &str, path: &str, range: [u32; 2]) {
     let set = axle::delivery::hunks::HunkSet {
-        base: None,
+        base: Some("b".repeat(40)),
         files: vec![axle::delivery::hunks::FileHunks {
             path: path.into(),
             old_path: None,
