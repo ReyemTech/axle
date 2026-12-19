@@ -1,11 +1,12 @@
-//! `axl check [--reason <rule-id>="why"]... [--json]`: runs the repository's guardrail rules
-//! (`.axle/rules.toml`, see [`crate::check`]) on the branch's diff.
+//! `axl check [--reason <rule-id>="why"]... [--all] [--no-report] [--json]`: runs the
+//! repository's guardrail rules (`.axle/rules.toml`, see [`crate::check`]) on the branch's
+//! diff, then its acceptance specs (`.axle/specs/`, see [`crate::check::specs`]).
 //!
-//! Exits 1 when a rule blocks and has no reason. Everything else exits 0: a missing rules
-//! file, no git, a bad rules file or a fault in `axl` itself print one line on stderr and
-//! check nothing (fail open).
+//! Exits 1 when a rule blocks and has no reason, or a spec is `xpass` or `fail`. Everything
+//! else exits 0: no rules and no specs, no git, a bad rules or spec file or a fault in `axl`
+//! itself print one line on stderr and check nothing of that kind (fail open).
 //!
-//! The result is then posted to the Axle server (`POST /v1/checks`) for the session that
+//! The rules' result is then posted to the Axle server (`POST /v1/checks`) for the session that
 //! runs it, found like the git guard finds it; the server records it on the tasks that
 //! session holds on the branch. Recording is fail-open too: no session, no token or no
 //! server prints one line on stderr and changes nothing else.
@@ -23,7 +24,14 @@ pub struct CheckArgs {
     /// Override a blocking rule: <rule-id>="why". Repeat for each rule
     #[arg(long = "reason", value_name = "RULE=WHY", value_parser = parse_reason)]
     pub reasons: Vec<(String, String)>,
-    /// Print the result as JSON instead of the table and the Guardrails block
+    /// Run every spec file in .axle/specs, not only the one whose task short id is in the
+    /// branch name
+    #[arg(long)]
+    pub all: bool,
+    /// Do not post the result to the Axle server (for CI)
+    #[arg(long)]
+    pub no_report: bool,
+    /// Print the result as JSON instead of the tables and the Markdown blocks
     #[arg(long)]
     pub json: bool,
 }
@@ -57,36 +65,83 @@ pub async fn run(args: CheckArgs) -> ExitCode {
     let Ok(root) = check::git::root(&cwd) else {
         return fail_open("not in a git repository");
     };
-    let rules = match check::load(&root) {
-        Ok(Some(rules)) if !rules.is_empty() => rules,
-        Ok(_) => return fail_open(&format!("no rules in {}", check::RULES_FILE)),
-        Err(e) => return fail_open(&e),
-    };
-    let diff = match check::git::diff(&root) {
-        Ok(d) => d,
-        Err(e) => return fail_open(&e),
-    };
-    let reasons: BTreeMap<String, String> = args.reasons.into_iter().collect();
-    for id in reasons.keys() {
-        if !rules.iter().any(|r| &r.id == id) {
-            eprintln!("axl check: no rule `{id}`; its reason is ignored");
+    let branch = check::git::branch(&root);
+    let specs = match check::specs::select(&root, args.all, branch.as_deref()) {
+        Ok(specs) => specs,
+        Err(e) => {
+            eprintln!("axl check: {e}; specs not run");
+            Vec::new()
         }
+    };
+    let rules = match check::load(&root) {
+        Ok(Some(rules)) if !rules.is_empty() => check::git::diff(&root).map(|d| Some((rules, d))),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let rules = match rules {
+        Ok(rules) => rules,
+        Err(e) if specs.is_empty() => return fail_open(&e),
+        Err(e) => {
+            eprintln!("axl check: {e}; rules not checked");
+            None
+        }
+    };
+    if rules.is_none() && specs.is_empty() {
+        return fail_open(&format!("no rules in {}", check::RULES_FILE));
     }
-    // Read before the rules run: a rule that writes files must not make the tree it saw dirty.
+    let reasons: BTreeMap<String, String> = args.reasons.into_iter().collect();
+    // Read before anything runs: a rule or spec that writes files must not make the tree it
+    // saw dirty.
     let dirty = check::git::dirty(&root);
-    let report = check::check(&root, diff, &rules, &reasons).await;
-    // Write errors (a closed pipe) are ignored: the exit code still tells a block.
+    let report = match rules {
+        Some((rules, diff)) => {
+            for id in reasons.keys() {
+                if !rules.iter().any(|r| &r.id == id) {
+                    eprintln!("axl check: no rule `{id}`; its reason is ignored");
+                }
+            }
+            Some(check::check(&root, diff, &rules, &reasons).await)
+        }
+        None => None,
+    };
+    let spec_results = check::specs::check(&root, &specs).await;
+    // Write errors (a closed pipe) are ignored: the exit code still tells a failure.
     let text = if args.json {
-        match serde_json::to_string_pretty(&report) {
+        let mut json = match report.as_ref().map(serde_json::to_value).transpose() {
+            Ok(v) => v.unwrap_or_else(|| serde_json::json!({})),
+            Err(e) => return fail_open(&format!("JSON: {e}")),
+        };
+        if !spec_results.is_empty() {
+            json["specs"] = serde_json::json!(spec_results);
+        }
+        match serde_json::to_string_pretty(&json) {
             Ok(json) => json + "\n",
             Err(e) => return fail_open(&format!("JSON: {e}")),
         }
     } else {
-        format!("{}\n{}", report::human(&report), report::markdown(&report))
+        let mut text = String::new();
+        if let Some(report) = &report {
+            text = format!("{}\n{}", report::human(report), report::markdown(report));
+        }
+        if !spec_results.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "{}\n{}",
+                check::specs::human(&spec_results),
+                check::specs::markdown(&spec_results)
+            ));
+        }
+        text
     };
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
-    eprintln!("{}", record(&root, &report, dirty).await);
-    if report.blocked() {
+    if let Some(report) = &report
+        && !args.no_report
+    {
+        eprintln!("{}", record(&root, report, dirty).await);
+    }
+    if report.as_ref().is_some_and(check::Report::blocked) || check::specs::failed(&spec_results) {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

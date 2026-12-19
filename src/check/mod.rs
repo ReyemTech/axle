@@ -8,6 +8,7 @@
 pub mod git;
 pub mod report;
 pub mod run;
+pub mod specs;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;

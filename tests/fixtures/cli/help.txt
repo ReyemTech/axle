@@ -16,7 +16,7 @@ Projects & work:
   report     Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine's agent token)
   usage      Token usage maintenance (needs DATABASE_URL)
   move       Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
-  check      Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff; exits 1 when a rule blocks with no --reason
+  check      Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
 
 GitHub & delivery:
   github     Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository

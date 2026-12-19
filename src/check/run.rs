@@ -117,7 +117,7 @@ pub async fn run(
                 let _ = std::fs::remove_file(files);
             }
             // An interrupted check is not a pass: exit as the signal's default action would.
-            eprintln!("axl check: interrupted; rule `{}` stopped", rule.id);
+            eprintln!("axl check: interrupted; `{}` stopped", rule.id);
             std::process::exit(code);
         }
     };
