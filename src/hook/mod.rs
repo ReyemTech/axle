@@ -466,22 +466,102 @@ struct ToolInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Item {
-    id: String,
-    from: String,
+pub struct Item {
+    pub id: String,
+    pub from: String,
     /// The human typed it in the UI (absent from older servers: framed as a peer then).
     #[serde(default)]
-    from_human: bool,
+    pub from_human: bool,
     /// Who wrote a human message's subject (the replied-to author); absent: `human`.
     #[serde(default)]
-    subject_from: Option<String>,
+    pub subject_from: Option<String>,
     #[serde(default)]
-    subject: Option<String>,
+    pub subject: Option<String>,
     /// The message's project key (absent from older servers).
     #[serde(default)]
-    project: Option<String>,
-    importance: String,
-    preview: String,
+    pub project: Option<String>,
+    pub importance: String,
+    pub preview: String,
+}
+
+/// A context notice that may be attached to a bridge tool result. `Usage` is reserved for
+/// the optional budget warning added by a follow-up task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    UrgentMail,
+    Usage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub id: String,
+    pub text: String,
+}
+
+/// Shared text framing for notices delivered by hooks and the bridge.
+pub fn format_notices(notices: &[Notice]) -> Option<String> {
+    (!notices.is_empty()).then(|| {
+        notices
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    })
+}
+
+/// The exact framed text used by urgent hook mail notices.
+pub fn urgent_mail_notice(item: &Item) -> String {
+    format!(
+        "Urgent axl message: {}. Read it with fetch_inbox.",
+        framed(item, None)
+    )
+}
+
+pub fn urgent_mail_notice_block(items: &[Item]) -> String {
+    let entries: Vec<String> = items.iter().map(|i| framed(i, None)).collect();
+    if entries.len() == 1 {
+        format!(
+            "Urgent axl message: {}. Read it with fetch_inbox.",
+            entries[0]
+        )
+    } else {
+        format!(
+            "Urgent axl messages: {}. Read them with fetch_inbox.",
+            entries.join("; ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn urgent_notice_is_the_hook_stop_frame_and_formatter_is_extensible() {
+        let item = Item {
+            id: "m1".into(),
+            from: "agent".into(),
+            from_human: false,
+            subject_from: None,
+            subject: None,
+            project: Some("project".into()),
+            importance: "urgent".into(),
+            preview: "please review".into(),
+        };
+        let text = urgent_mail_notice(&item);
+        assert!(text.starts_with("Urgent axl message: [axl from agent in project]"));
+        assert!(text.ends_with("Read it with fetch_inbox."));
+        assert_eq!(urgent_mail_notice_block(std::slice::from_ref(&item)), text);
+        assert_eq!(
+            format_notices(&[Notice {
+                kind: NoticeKind::UrgentMail,
+                id: "m1".into(),
+                text: text.clone()
+            }]),
+            Some(text)
+        );
+    }
 }
 
 /// One task the session holds, from `/v1/leases`.
@@ -2953,18 +3033,7 @@ async fn mail_inner(
             if urgent.is_empty() {
                 return Ok(None);
             }
-            let entries: Vec<String> = urgent.iter().map(|i| framed(i, None)).collect();
-            let reason = if urgent.len() == 1 {
-                format!(
-                    "Urgent axl message: {}. Read it with fetch_inbox.",
-                    entries[0]
-                )
-            } else {
-                format!(
-                    "Urgent axl messages: {}. Read them with fetch_inbox.",
-                    entries.join("; ")
-                )
-            };
+            let reason = urgent_mail_notice_block(&urgent.into_iter().cloned().collect::<Vec<_>>());
             (Some(json!({"decision": "block", "reason": reason})), urgent)
         }
     };

@@ -24,7 +24,7 @@ pub mod sse;
 pub mod wake;
 pub mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -366,6 +366,58 @@ type Slot = (Arc<Upstream>, Option<workspace::Detected>);
 /// with them (reconnecting when the workspace changed since the connection was made).
 const WORKSPACE_TOOLS: [&str; 3] = ["task_claim", "task_post", "task_complete"];
 
+fn hook_delivers_mail(harness: &str) -> bool {
+    matches!(harness, "claude-code" | "codex")
+}
+
+#[derive(Default)]
+struct UrgentNoticeState {
+    seen: VecDeque<String>,
+    after: Option<String>,
+}
+
+fn append_urgent_notice(
+    mut result: CallToolResult,
+    session: SessionId,
+    items: Vec<crate::hook::Item>,
+    start_after: Option<&str>,
+    next_after: Option<String>,
+    states: &mut HashMap<SessionId, UrgentNoticeState>,
+) -> CallToolResult {
+    let state = states.entry(session).or_default();
+    if state.after.as_deref() == start_after {
+        state.after = next_after;
+    }
+    let selected: Vec<_> = items
+        .into_iter()
+        .filter(|i| i.importance == "urgent" && !state.seen.contains(&i.id))
+        .collect();
+    if selected.is_empty() {
+        return result;
+    }
+    let text = crate::hook::urgent_mail_notice_block(&selected);
+    let notice = crate::hook::Notice {
+        kind: crate::hook::NoticeKind::UrgentMail,
+        id: selected
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        text,
+    };
+    let Some(text) = crate::hook::format_notices(&[notice]) else {
+        return result;
+    };
+    for item in selected {
+        if state.seen.len() == 500 {
+            state.seen.pop_front();
+        }
+        state.seen.push_back(item.id);
+    }
+    result.content.push(ContentBlock::text(text));
+    result
+}
+
 /// The stdio MCP server; cheap to clone.
 #[derive(Clone)]
 pub struct Bridge {
@@ -402,6 +454,8 @@ struct Inner {
     /// The limits file as last sent, and when: an unchanged file is not sent again, and a
     /// changed one at most once per `LIMITS_FILE_EVERY`.
     limits_sent: StdMutex<(Option<Vec<u8>>, Option<Instant>)>,
+    /// Urgent message IDs already shown, per Axle session.
+    urgent_notices_seen: StdMutex<HashMap<SessionId, UrgentNoticeState>>,
     /// `Enrol::OnFirstCall`: the presence loop the first tool call started.
     late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     /// Wakes and resets being delivered: an in-place switch waits for them.
@@ -528,6 +582,7 @@ impl Bridge {
                 too_old: StdMutex::new(None),
                 limits_file,
                 limits_sent: StdMutex::new((None, None)),
+                urgent_notices_seen: Default::default(),
                 late_presence: StdMutex::new(None),
                 busy: reexec::Busy::default(),
                 events_too_old: std::sync::atomic::AtomicBool::new(false),
@@ -744,6 +799,11 @@ impl Bridge {
         {
             let mut seen = self.inner.native_seen.lock().expect("seen lock");
             let mut chats = self.inner.chats.lock().expect("chats lock");
+            if let Ok(mut notices) = self.inner.urgent_notices_seen.try_lock() {
+                for session in sessions {
+                    notices.remove(session);
+                }
+            }
             for s in sessions {
                 seen.remove(s);
                 chats.remove(s);
@@ -1597,13 +1657,88 @@ impl Bridge {
         match self.forward(session, request).await {
             Ok(result) => {
                 self.recovered();
-                result
+                self.with_urgent_notice(session, result).await
             }
             Err(reason) => {
                 self.problem(&reason);
                 unavailable(&reason)
             }
         }
+    }
+
+    /// Appends urgent unread mail to one successful tool result for hookless harnesses.
+    /// Every failure leaves the tool result untouched.
+    async fn with_urgent_notice(
+        &self,
+        session: SessionId,
+        mut result: CallToolResult,
+    ) -> CallToolResult {
+        if hook_delivers_mail(&self.inner.config.harness) {
+            return result;
+        }
+        let Ok(token) = self.inner.config.token() else {
+            return result;
+        };
+        let Ok(http) = reqwest::Client::builder()
+            .default_headers(self.inner.config.client_headers())
+            .timeout(Duration::from_secs(3))
+            .build()
+        else {
+            return result;
+        };
+        let Ok(states) = self.inner.urgent_notices_seen.try_lock() else {
+            return result;
+        };
+        let start_after = states.get(&session).and_then(|state| state.after.clone());
+        drop(states);
+        let mut items = Vec::new();
+        let mut after = start_after.clone();
+        for _ in 0..5 {
+            let mut url = format!(
+                "{}/v1/inbox/summary?limit=100&min_importance=urgent",
+                self.inner.config.server_url
+            );
+            if let Some(id) = &after {
+                url.push_str("&after=");
+                url.push_str(id);
+            }
+            let Ok(response) = http
+                .get(url)
+                .headers(self.identity_headers(session).into_iter().collect())
+                .bearer_auth(&token)
+                .send()
+                .await
+            else {
+                return result;
+            };
+            if !response.status().is_success() {
+                return result;
+            }
+            let Ok(page) = response.json::<Vec<crate::hook::Item>>().await else {
+                return result;
+            };
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|item| item.id.clone());
+            let done = page.len() < 100;
+            items.extend(page);
+            if done {
+                break;
+            }
+        }
+        // Lock contention is fail-open; the next tool call can try again.
+        let Ok(mut seen) = self.inner.urgent_notices_seen.try_lock() else {
+            return result;
+        };
+        append_urgent_notice(
+            result,
+            session,
+            items,
+            start_after.as_deref(),
+            after,
+            &mut seen,
+        )
     }
 }
 
@@ -1785,6 +1920,90 @@ async fn serve_stdio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn urgent_item(id: &str) -> crate::hook::Item {
+        crate::hook::Item {
+            id: id.into(),
+            from: "peer".into(),
+            from_human: false,
+            subject_from: None,
+            subject: None,
+            project: Some("project".into()),
+            importance: "urgent".into(),
+            preview: "please review".into(),
+        }
+    }
+
+    #[test]
+    fn bridge_appends_urgent_notice_only_once_per_session() {
+        let session = SessionId::new();
+        let mut seen = HashMap::new();
+        let original = CallToolResult::success(vec![ContentBlock::text("tool output")]);
+        let first = append_urgent_notice(
+            original.clone(),
+            session,
+            vec![urgent_item("m1")],
+            None,
+            Some("m1".into()),
+            &mut seen,
+        );
+        assert_eq!(first.content.len(), 2);
+        assert!(
+            first.content[1]
+                .as_text()
+                .is_some_and(|c| c.text.contains("Urgent axl message"))
+        );
+
+        let second = append_urgent_notice(
+            original,
+            session,
+            vec![urgent_item("m1")],
+            Some("m1"),
+            Some("m1".into()),
+            &mut seen,
+        );
+        assert_eq!(second.content.len(), 1);
+        assert_eq!(second.content[0].as_text().unwrap().text, "tool output");
+    }
+
+    #[test]
+    fn urgent_notice_cursor_advances_after_a_parsed_page() {
+        let session = SessionId::new();
+        let mut states = HashMap::new();
+        let initial = CallToolResult::success(vec![]);
+        let first_page = (0..100).map(|n| urgent_item(&format!("m{n}"))).collect();
+        let _ = append_urgent_notice(
+            initial,
+            session,
+            first_page,
+            None,
+            Some("m99".into()),
+            &mut states,
+        );
+        assert_eq!(states[&session].after.as_deref(), Some("m99"));
+
+        let next_page = CallToolResult::success(vec![]);
+        let _ = append_urgent_notice(
+            next_page,
+            session,
+            vec![urgent_item("m100")],
+            Some("m99"),
+            Some("m100".into()),
+            &mut states,
+        );
+        assert_eq!(states[&session].after.as_deref(), Some("m100"));
+        assert_eq!(
+            states[&session].seen.back().map(String::as_str),
+            Some("m100")
+        );
+    }
+
+    #[test]
+    fn hook_harnesses_skip_bridge_mail_notices() {
+        assert!(hook_delivers_mail("claude-code"));
+        assert!(hook_delivers_mail("codex"));
+        assert!(!hook_delivers_mail("opencode"));
+    }
 
     struct TempHome(PathBuf);
 

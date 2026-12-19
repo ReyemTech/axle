@@ -31,6 +31,11 @@ Start OpenCode in a repository and ask it to call `whoami`. The agent shows up a
 | Wake | `opencode-api` on OpenCode 2.0.0 or newer, per chat; otherwise `none` (pull only) |
 
 - All MCP tools: messages, tasks, claims, leases, the plan gate.
+- Urgent unread mail is appended to the next successful MCP tool result, once per message
+  in each Axle session. Showing a notice does not acknowledge or archive the message; use
+  `fetch_inbox` to read it. The bridge skips this for Claude Code and Codex, whose hooks
+  already deliver urgent notices. If the server is unavailable, the original tool result is
+  returned without a notice and the message remains eligible for a later call.
 - Presence and lease renewal through the bridge's heartbeat, for every chat.
 - Project detection from `AXL_PROJECT`, a `.axl` file or the git origin.
 - Subagents for claimed work: the Axle rules in `AGENTS.md` ask the agent to hand a claimed

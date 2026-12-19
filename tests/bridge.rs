@@ -847,6 +847,51 @@ async fn live_server(store: Arc<dyn Store>, home: &Path) -> (String, String) {
     (server, token)
 }
 
+async fn send_urgent_mail(server: &str, token: &str, host: &str, harness: &str) {
+    let session = uuid::Uuid::now_v7().to_string();
+    let headers = [
+        ("x-axl-project", "github.com/reyemtech/bridge-notice-test"),
+        ("x-axl-host", "notice-sender"),
+        ("x-axl-harness", "test-harness"),
+        ("x-axl-session", session.as_str()),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            reqwest::header::HeaderValue::from_str(value).unwrap(),
+        )
+    })
+    .collect();
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_config(
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            format!("{server}/mcp"),
+        )
+        .auth_header(token.to_string())
+        .custom_headers(headers),
+    );
+    let client = rmcp::model::ClientConfig::new(
+        rmcp::model::ClientCapabilities::default(),
+        rmcp::model::Implementation::new("bridge-notice-test", "0"),
+    )
+    .serve(transport)
+    .await
+    .unwrap();
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("send_message").with_arguments(serde_json::json!({
+                "to": {"agent": format!("github.com/reyemtech/bridge-notice-test/{host}/{harness}")},
+                "subject": "urgent bridge notice",
+                "body": "please inspect this",
+                "importance": "urgent"
+            }).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
+
 const OPENCODE_META: &str = "ai.opencode/sessionID";
 
 fn process_session(home: &Path) -> String {
@@ -854,6 +899,49 @@ fn process_session(home: &Path) -> String {
         serde_json::from_str(&std::fs::read_to_string(session_file(home)).unwrap()).unwrap();
     saved["session_id"].as_str().unwrap().to_string()
 }
+
+store_matrix!(
+    bridge_delivers_urgent_mail_once_and_skips_hook_harnesses,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let work = TempDir::new();
+        let (server, token) = live_server(store, &home.0).await;
+        let project = "github.com/reyemtech/bridge-notice-test";
+
+        let opencode_host = "bridge-notice-opencode";
+        let opencode_env = [
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_HOST", opencode_host),
+            ("AXL_PROJECT", project),
+        ];
+        let opencode = spawn_bridge_as("opencode", &work.0, &opencode_env).await;
+        assert!(!opencode.call("whoami").await.0);
+        send_urgent_mail(&server, &token, opencode_host, "opencode").await;
+        let (_, first) = opencode.call("whoami").await;
+        assert!(first.contains("Urgent axl message"), "{first}");
+        let (_, second) = opencode.call("whoami").await;
+        assert!(!second.contains("Urgent axl message"), "{second}");
+        opencode.close().await;
+
+        let codex_host = "bridge-notice-codex";
+        let codex_env = [
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_HOST", codex_host),
+            ("AXL_PROJECT", project),
+        ];
+        let codex = spawn_bridge_as("codex", &work.0, &codex_env).await;
+        assert!(!codex.call("whoami").await.0);
+        send_urgent_mail(&server, &token, codex_host, "codex").await;
+        let (_, codex_result) = codex.call("whoami").await;
+        assert!(
+            !codex_result.contains("Urgent axl message"),
+            "{codex_result}"
+        );
+        codex.close().await;
+    }
+);
 
 // OpenCode's shared service runs one MCP server for every chat and tells them apart only by
 // `_meta["ai.opencode/sessionID"]` on each request: each chat is its own Axle session, the

@@ -1001,6 +1001,12 @@ Delivery is **at least once**. `fetch_inbox` returns unacknowledged messages, ol
 and marks them delivered; they keep coming back until `ack_messages` acknowledges them.
 Agents never receive their own messages, not even in their other sessions.
 
+Sessions whose harness has no mail hook also receive urgent unread-mail notices on their
+next successful bridge tool result. The notice is shown once per message and does not
+acknowledge it; the message remains in `fetch_inbox` until explicitly acknowledged. Hook
+harnesses such as Claude Code and Codex skip bridge delivery to avoid duplicates. A failed
+server request leaves the tool result unchanged and the notice eligible for a later call.
+
 Messages have an importance: `normal` (default), `high` or `urgent`. Subjects (and task
 titles) are capped at 200 characters and bodies at 64 KB. `search_messages` searches all
 history, including mail sent before the caller existed.
