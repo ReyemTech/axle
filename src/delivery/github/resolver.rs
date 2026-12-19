@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use super::app::{AppClient, AppSecrets, TokenCache};
 use super::credentials::{
-    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, SecretToken,
-    TokenPurpose,
+    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, ReviewContext,
+    SecretToken, TokenPurpose,
 };
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -91,6 +91,9 @@ pub struct CredentialResolver {
     binding: Mutex<Binding>,
     caches: Mutex<Caches>,
     touched: Mutex<HashMap<Uuid, OffsetDateTime>>,
+    /// `AXL_GITHUB_MERGE_TOKEN`'s login once `GET /user` answered (`None`: it refused the
+    /// token). The env token does not change while the process runs.
+    env_login: Mutex<Option<Option<String>>>,
 }
 
 impl CredentialResolver {
@@ -120,6 +123,7 @@ impl CredentialResolver {
             binding: Mutex::new(Binding::SignedState),
             caches: Mutex::new(Caches::default()),
             touched: Mutex::new(HashMap::new()),
+            env_login: Mutex::new(None),
         }
     }
 
@@ -533,6 +537,31 @@ impl CredentialResolver {
     }
 }
 
+impl CredentialResolver {
+    /// `AXL_GITHUB_MERGE_TOKEN`'s login from `GET /user`, kept once GitHub answered.
+    async fn env_merge_login(&self) -> Option<String> {
+        let token = self.env.merge.as_ref()?;
+        if let Some(known) = self
+            .env_login
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return known;
+        }
+        // A failed request is not kept: the next round asks again.
+        let login = match self.client.token_user(token).await {
+            Ok(user) => user.map(|u| u.login).filter(|l| !l.trim().is_empty()),
+            Err(e) => {
+                eprintln!("axl: github: AXL_GITHUB_MERGE_TOKEN's login is unknown: {e}");
+                return None;
+            }
+        };
+        *self.env_login.lock().unwrap_or_else(|e| e.into_inner()) = Some(login.clone());
+        login
+    }
+}
+
 fn store_purpose(purpose: TokenPurpose) -> CredentialPurpose {
     match purpose {
         TokenPurpose::Read => CredentialPurpose::Read,
@@ -612,23 +641,34 @@ impl GithubCredentials for CredentialResolver {
 
     /// The stored merge token, else `AXL_GITHUB_MERGE_TOKEN`: the write tiers below the App,
     /// whatever `delivery.write_credential` says.
-    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+    async fn resolve_pat(
+        &self,
+        repo: &RepoRef,
+        _ctx: &ReviewContext,
+    ) -> Result<Option<Resolved>, CredentialError> {
         if let Some(pat) = self.open_pat(TokenPurpose::Merge).await? {
             return Ok(Some(pat));
         }
         self.env.resolve(repo, TokenPurpose::Merge).await
     }
 
-    /// The stored merge token's login, else the stored read token's.
-    async fn pat_login(&self) -> Option<String> {
-        for purpose in [TokenPurpose::Merge, TokenPurpose::Read] {
-            if let Ok(Some(row)) = self.stored_pat(purpose).await
-                && let Some(login) = row.info.account_login.filter(|l| !l.trim().is_empty())
-            {
-                return Some(login);
+    /// The stored merge token's login, else `AXL_GITHUB_MERGE_TOKEN`'s (the token
+    /// `resolve_pat` falls back to; `GET /user`, asked once per process), else the stored
+    /// read token's.
+    async fn pat_login(&self, _ctx: &ReviewContext) -> Option<String> {
+        let stored = |purpose| async move {
+            match self.stored_pat(purpose).await {
+                Ok(Some(row)) => row.info.account_login.filter(|l| !l.trim().is_empty()),
+                _ => None,
             }
+        };
+        if let Some(login) = stored(TokenPurpose::Merge).await {
+            return Some(login);
         }
-        None
+        if let Some(login) = self.env_merge_login().await {
+            return Some(login);
+        }
+        stored(TokenPurpose::Read).await
     }
 
     async fn source_for(

@@ -31,6 +31,7 @@
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::client::{GithubClient, Poster};
+use crate::delivery::github::credentials::ReviewContext;
 use crate::delivery::links::RepoRef;
 use crate::delivery::patch;
 use crate::domain::{Task, TaskPr, WakeTrigger};
@@ -270,9 +271,10 @@ impl DeliveryService {
         if settings.review_request_as() == "none" {
             return Requested::Lost;
         }
+        let ctx = ReviewContext::of(task);
         let (poster, fallback) = if settings.review_request_as() == "pat" {
-            match client.pat_source(repo).await {
-                Ok(Some(_)) => (Poster::Pat, None),
+            match client.pat_source(repo, &ctx).await {
+                Ok(Some(_)) => (Poster::Pat(ctx), None),
                 Ok(None) => (
                     Poster::Write,
                     Some("no token of yours is stored (a merge token or AXL_GITHUB_MERGE_TOKEN)"),
@@ -296,10 +298,14 @@ impl DeliveryService {
         if let Some(note) = &note {
             eprintln!("axl: github: PR #{number} of {repo}: {note}");
         }
-        let owner = client
-            .pat_login()
-            .await
-            .unwrap_or_else(|| repo.owner.clone());
+        // A token whose login is unknown is not the repo owner's (an organisation, say).
+        let owner = match client.pat_login(&ctx).await {
+            Some(login) => login,
+            None if matches!(client.pat_source(repo, &ctx).await, Ok(Some(_))) => {
+                "the merge token's account".to_string()
+            }
+            None => repo.owner.clone(),
+        };
         let message = settings.review_request_message();
         let max = settings.review_max_rounds();
         let body = request_body(&message, &owner, rounds, max, head, note.as_deref());
@@ -310,7 +316,7 @@ impl DeliveryService {
             },
             // GitHub refused the owner's token on this repo (no access, or not accepted):
             // the App posts instead, as when there is no token, and the log says why.
-            Err(e) if poster == Poster::Pat && refuses_token(&e) => {
+            Err(e) if matches!(poster, Poster::Pat(_)) && refuses_token(&e) => {
                 eprintln!(
                     "axl: github: review.request_as is pat, but GitHub refused the token on \
                      PR #{number} of {repo}: {e}; posting with the GitHub App"

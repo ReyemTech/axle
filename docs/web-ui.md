@@ -1590,7 +1590,9 @@ environment token's login is not read), the token's **last 4 characters only**, 
 if GitHub gave one, when a stored token was last checked with the result per project
 repository ("Has every permission Axle needs", "Missing Deployments: read", "Cannot reach it"),
 and what it is used for: reading, writing and merging, and posting review requests when
-`review.request_as = pat`. An environment token that a stored token of the same role
+`review.request_as = pat`. In Axle itself there is one owner per workspace, so tokens are
+per workspace; an embedder can attach tokens per user through `GithubCredentials`
+(`ReviewContext`). An environment token that a stored token of the same role
 replaces says "Not used while a stored … token is set".
 
 **Create a token on GitHub.** Above the add form, **Create a read token on GitHub** and

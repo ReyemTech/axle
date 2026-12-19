@@ -18,7 +18,7 @@ use super::api::{
     MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
 };
 use super::credentials::{
-    CredentialError, CredentialSource, GithubCredentials, Resolved, TokenPurpose,
+    CredentialError, CredentialSource, GithubCredentials, Resolved, ReviewContext, TokenPurpose,
 };
 use super::stacks::{self, RemoteStack, Unstacked};
 use crate::clock::Clock;
@@ -408,8 +408,8 @@ struct LiveThreadComment {
 pub enum Poster {
     /// The write credential (`TokenPurpose::Merge`): the GitHub App where it covers the repo.
     Write,
-    /// The owner's own token, never the App (`GithubCredentials::resolve_pat`).
-    Pat,
+    /// The owner's own token for the task, never the App (`GithubCredentials::resolve_pat`).
+    Pat(ReviewContext),
 }
 
 pub struct GithubClient {
@@ -1424,13 +1424,14 @@ impl GithubClient {
     pub async fn pat_source(
         &self,
         repo: &RepoRef,
+        ctx: &ReviewContext,
     ) -> Result<Option<CredentialSource>, CredentialError> {
-        Ok(self.creds.resolve_pat(repo).await?.map(|r| r.source))
+        Ok(self.creds.resolve_pat(repo, ctx).await?.map(|r| r.source))
     }
 
-    /// The GitHub login of the owner's stored token, when known.
-    pub async fn pat_login(&self) -> Option<String> {
-        self.creds.pat_login().await
+    /// The GitHub login of the owner's token for `ctx`, when known.
+    pub async fn pat_login(&self, ctx: &ReviewContext) -> Option<String> {
+        self.creds.pat_login(ctx).await
     }
 
     /// `post_comment` with the credential `poster` names.
@@ -1446,7 +1447,7 @@ impl GithubClient {
         }
         let resolved = match poster {
             Poster::Write => self.creds.resolve(repo, TokenPurpose::Merge).await,
-            Poster::Pat => self.creds.resolve_pat(repo).await,
+            Poster::Pat(ctx) => self.creds.resolve_pat(repo, &ctx).await,
         };
         let Resolved { token, source } = resolved.map_err(cred_err)?.ok_or(GhError::NoToken)?;
         let path = format!(
@@ -1470,7 +1471,7 @@ impl GithubClient {
             return Ok(());
         }
         let status = resp.status();
-        if poster == Poster::Pat && status == StatusCode::FORBIDDEN {
+        if matches!(poster, Poster::Pat(_)) && status == StatusCode::FORBIDDEN {
             // A 403 with no rate-limit signal refuses the owner's token on this repo
             // (`NotFound`, so the caller falls back to the App); a rate limit stays one.
             let headers = resp.headers().clone();
@@ -1966,7 +1967,7 @@ impl GithubClient {
         }
         let resolved = match poster {
             Poster::Write => self.creds.resolve(repo, TokenPurpose::Merge).await,
-            Poster::Pat => self.creds.resolve_pat(repo).await,
+            Poster::Pat(ctx) => self.creds.resolve_pat(repo, &ctx).await,
         }
         .map_err(cred_err)?
         .ok_or(GhError::NoToken)?;

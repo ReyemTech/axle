@@ -111,7 +111,9 @@ impl ReviewThreadReplyService {
             crate::delivery::engine::review::AXLE_REVIEW_REPLY_MARKER
         );
         let poster = if reply_as == "pat" {
-            Poster::Pat
+            Poster::Pat(crate::delivery::github::credentials::ReviewContext::of(
+                &task,
+            ))
         } else {
             Poster::Write
         };
