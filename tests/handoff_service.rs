@@ -2707,6 +2707,59 @@ store_matrix!(new_turn_after_save_cancels_and_asks_again, |store: Arc<
     assert_eq!(again.detail.as_deref(), Some(text::REASKED));
 });
 
+// The re-ask of an outdated context handoff shows no reading from before the cancelled one
+// was saved or reset (after a Codex `/clear` it is the old thread's); a newer one is shown.
+store_matrix!(
+    reask_drops_a_context_reading_from_before_the_save,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        // `cleared`: the save turn's own Stop reading comes before the reset (the clear),
+        // so it is the cleared context's and is dropped.
+        for (fresh, cleared) in [(false, false), (true, false), (true, true)] {
+            let a = env.session().await;
+            env.busy(&a).await;
+            env.stop_at(&a, 92.0).await.expect("asked");
+            // Another reading of the same context before the save: still stale.
+            env.advance(Duration::seconds(1));
+            env.stop_at(&a, 93.0).await;
+            env.advance(Duration::seconds(1));
+            let (h, _) = env
+                .state
+                .handoff
+                .save(a.session.id, "## Goal")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.context_percent, Some(92.0));
+            if fresh {
+                env.advance(Duration::seconds(1));
+                env.stop_at(&a, 94.0).await;
+            }
+            if cleared {
+                env.advance(Duration::seconds(10));
+                env.turn_ends(&a).await;
+                let reset = env.get(&h).await;
+                assert_eq!(reset.state, HandoffState::AwaitingClear);
+                assert!(reset.reset_at.is_some());
+            } else {
+                env.idle(&a).await;
+            }
+            env.advance(Duration::seconds(1));
+            env.busy(&a).await;
+            assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+            let again = live(&env, &a).await.expect("asked again");
+            assert_eq!(again.detail.as_deref(), Some(text::REASKED));
+            assert_eq!(
+                again.context_percent,
+                (fresh && !cleared).then_some(94.0),
+                "fresh reading: {fresh}, cleared: {cleared}"
+            );
+        }
+    }
+);
+
 store_matrix!(the_save_turn_alone_is_not_outdated, |store: Arc<
     dyn Store,
 >| async move {

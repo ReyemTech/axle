@@ -105,11 +105,78 @@ impl Authorize for Cancelled {
     }
 }
 
+// A Codex pane starts no turn after `/clear` (its SessionStart fires with the next prompt):
+// the driver submits the fixed follow-up once the cleared pane is idle. Claude Code gets
+// `/clear` only (`verify_match_clears`).
+#[tokio::test]
+async fn codex_reset_clears_then_submits_the_follow_up() {
+    use axle::service::handoff::text::{CLEAR_FOLLOW_UP, clear_follow_up};
+    assert_eq!(clear_follow_up("claude-code"), None);
+    let dir = Dir::new();
+    let h = herdr(&dir, "idle");
+    let follow_up = clear_follow_up("codex");
+    assert_eq!(follow_up, Some(CLEAR_FOLLOW_UP));
+    let out = run_reset(
+        &h,
+        Some(&hash_native(CLAUDE_SESSION)),
+        WAIT,
+        &Yes,
+        follow_up,
+    )
+    .await;
+    assert_eq!(out, ResetOutcome::Sent);
+    let socket = " | socket=/tmp/herdr-test.sock";
+    assert_eq!(
+        argv(&dir),
+        [
+            format!("pane get w1:p1{socket}"),
+            format!("agent wait w1:p1 --until idle --timeout 2000{socket}"),
+            format!("pane get w1:p1{socket}"),
+            format!("agent prompt w1:p1 /clear{socket}"),
+            format!("agent wait w1:p1 --until idle --timeout 5000{socket}"),
+            format!("agent prompt w1:p1 {CLEAR_FOLLOW_UP}{socket}"),
+        ]
+    );
+}
+
+// A cleared pane that does not go idle gets no follow-up; the clear still counts.
+#[tokio::test]
+async fn codex_follow_up_skipped_when_the_pane_stays_busy() {
+    let dir = Dir::new();
+    let h = herdr(&dir, "idle");
+    let out = run_reset(
+        &h,
+        Some(&hash_native(CLAUDE_SESSION)),
+        WAIT,
+        &WaitOnce(dir.0.clone()),
+        Some("follow"),
+    )
+    .await;
+    assert_eq!(out, ResetOutcome::Sent);
+    let prompts: Vec<_> = argv(&dir)
+        .into_iter()
+        .filter(|l| l.starts_with("agent prompt"))
+        .collect();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].starts_with("agent prompt w1:p1 /clear"));
+}
+
+/// Wants the reset, and from then on makes the fake's idle wait in `.0` fail (`wait.rc`).
+struct WaitOnce(PathBuf);
+
+#[async_trait::async_trait]
+impl Authorize for WaitOnce {
+    async fn still_wanted(&self) -> bool {
+        std::fs::write(self.0.join("wait.rc"), "1").unwrap();
+        true
+    }
+}
+
 #[tokio::test]
 async fn verify_match_clears() {
     let dir = Dir::new();
     let h = herdr(&dir, "idle");
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await;
     assert_eq!(out, ResetOutcome::Sent);
     let socket = " | socket=/tmp/herdr-test.sock";
     assert_eq!(
@@ -132,10 +199,10 @@ async fn verify_mismatch_types_nothing() {
         h.verify(Some(&hash_native("another-session"))).await,
         Verify::Mismatch
     );
-    let out = run_reset(&h, Some(&hash_native("another-session")), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native("another-session")), WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // Without a session on record nothing can be verified, so nothing is typed either.
-    let out = run_reset(&h, None, WAIT, &Yes).await;
+    let out = run_reset(&h, None, WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir), "{:?}", argv(&dir));
 }
@@ -148,7 +215,7 @@ async fn blocked_pane_refused() {
         h.verify(Some(&hash_native(CLAUDE_SESSION))).await,
         Verify::Blocked
     );
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir));
     assert!(argv(&dir).iter().all(|l| !l.starts_with("agent wait")));
@@ -159,7 +226,7 @@ async fn waits_for_idle_before_clear() {
     let dir = Dir::new();
     let h = herdr(&dir, "working");
     std::fs::write(dir.0.join("wait.rc"), "1").unwrap();
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(!typed(&dir));
 }
@@ -178,7 +245,7 @@ async fn herdr_missing_unavailable() {
         h.verify(Some(&hash_native(CLAUDE_SESSION))).await,
         Verify::Unavailable(_)
     ));
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // An unreadable answer is not a match either.
     let h = herdr(&dir, "idle");
@@ -195,7 +262,7 @@ async fn command_failure_failed() {
     let h = herdr(&dir, "idle");
     assert!(h.usable().await);
     std::fs::write(dir.0.join("prompt.rc"), "3").unwrap();
-    match run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await {
+    match run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await {
         ResetOutcome::Failed(d) => assert!(d.contains("prompt failed"), "{d}"),
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -304,7 +371,14 @@ fn detect_prefers_the_hooks_pane_file() {
 async fn cancelled_before_clear_types_nothing() {
     let dir = Dir::new();
     let h = herdr(&dir, "idle");
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Cancelled).await;
+    let out = run_reset(
+        &h,
+        Some(&hash_native(CLAUDE_SESSION)),
+        WAIT,
+        &Cancelled,
+        None,
+    )
+    .await;
     match out {
         ResetOutcome::Refused(d) => assert!(d.contains("no longer wanted"), "{d}"),
         other => panic!("expected Refused, got {other:?}"),
@@ -343,7 +417,7 @@ async fn busy_again_after_the_wait_types_nothing() {
     let dir = Dir::new();
     let h = herdr(&dir, "working");
     std::fs::write(dir.0.join("pane.after.json"), fixture("working")).unwrap();
-    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes).await;
+    let out = run_reset(&h, Some(&hash_native(CLAUDE_SESSION)), WAIT, &Yes, None).await;
     match out {
         ResetOutcome::Refused(d) => assert!(d.contains("not idle"), "{d}"),
         other => panic!("expected Refused, got {other:?}"),

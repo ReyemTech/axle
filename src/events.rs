@@ -149,8 +149,8 @@ pub enum Event {
     },
     /// Clear one session in place through its pane driver (session handoff, "Reset").
     /// Reaches only that session's `/v1/events` stream. It carries no text: the bridge types
-    /// only the fixed `/clear`, after it verified that the pane holds the session whose
-    /// harness id hashes to `expect`.
+    /// only the fixed `/clear` (and for Codex the fixed `text::CLEAR_FOLLOW_UP`), after it
+    /// verified that the pane holds the session whose harness id hashes to `expect`.
     ResetRequested {
         session: SessionId,
         handoff: HandoffId,

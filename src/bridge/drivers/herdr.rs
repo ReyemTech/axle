@@ -1,6 +1,6 @@
 //! herdr (verified): `herdr pane get` names the Claude session the pane holds, `herdr agent
 //! wait` waits for idle, and `herdr agent prompt <pane> /clear` (never `--wait`: a clear
-//! never shows `working`) runs a real `/clear`.
+//! never shows `working`) runs a real `/clear`; the follow-up prompt goes the same way.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -112,9 +112,9 @@ impl Driver for Herdr {
         )
     }
 
-    async fn clear(&self) -> ResetOutcome {
+    async fn prompt(&self, text: &str) -> ResetOutcome {
         // Never `--wait`: a clear never shows `working`, so herdr would report it stalled.
-        match self.herdr(&["agent", "prompt", &self.pane, "/clear"]).await {
+        match self.herdr(&["agent", "prompt", &self.pane, text]).await {
             Ok((0, _, _)) => ResetOutcome::Sent,
             Ok((code, _, err)) => {
                 ResetOutcome::Failed(format!("herdr agent prompt failed ({code}): {err}"))
