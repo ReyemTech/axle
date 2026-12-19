@@ -116,7 +116,7 @@ pub async fn ask(
         Err(code) => {
             // Each call kills its reviewer's group and reaps it before it returns.
             let _ = cancel.send(true);
-            calls.await;
+            let _ = calls.await;
             eprintln!("axl check: interrupted; the reviewer stopped");
             std::process::exit(code);
         }
