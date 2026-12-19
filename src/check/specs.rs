@@ -187,11 +187,12 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
     for spec in specs {
         let rule = Rule {
             id: spec.name.clone(),
-            run: spec.run.clone(),
+            action: super::Action::Run(spec.run.clone()),
             paths: None,
+            unless_changed: None,
             timeout: spec.timeout,
         };
-        let ran = run::run(root, &rule, "", None, &mut stop).await;
+        let ran = run::run(root, &rule, &spec.run, "", None, &mut stop).await;
         let passed = ran.passed();
         // A timeout fails whatever the mark: a hung spec must not pass as `xfail`.
         let outcome = if ran.timed_out {

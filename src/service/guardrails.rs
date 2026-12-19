@@ -151,6 +151,7 @@ mod tests {
                     duration_ms: 5,
                     reason: reason.map(str::to_string),
                     output: "noise".into(),
+                    note: None,
                 })
                 .collect(),
         }

@@ -36,12 +36,13 @@ impl Ran {
     }
 }
 
-/// Runs `rule` in `root`; `files` holds the changed files, one per line (`None` when it
+/// Runs `cmd`, `rule`'s command, in `root`; `files` holds the changed files, one per line (`None` when it
 /// could not be written: the list then always goes in the environment). A command that
 /// cannot start counts as failed, with the error as its output.
 pub async fn run(
     root: &Path,
     rule: &Rule,
+    cmd_line: &str,
     changed: &str,
     files: Option<&Path>,
     stop: &mut Stop,
@@ -57,7 +58,7 @@ pub async fn run(
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         // stderr joins stdout, so the output keeps its order.
-        .arg(format!("exec 2>&1\n{}", rule.run))
+        .arg(format!("exec 2>&1\n{cmd_line}"))
         .current_dir(root)
         .env_remove(CHANGED_FILES_FILE_ENV)
         .env_remove(CHANGED_FILES_ENV);
@@ -163,7 +164,7 @@ impl Stop {
     }
 
     /// The exit code for the first signal: 130 for SIGINT, 143 for SIGTERM.
-    async fn recv(&mut self) -> i32 {
+    pub(super) async fn recv(&mut self) -> i32 {
         async fn on(sig: &mut Option<Signal>) {
             match sig {
                 Some(s) => {

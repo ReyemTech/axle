@@ -66,6 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/limits", post(limits))
         .route("/models", post(models))
         .route("/whoami", get(whoami))
+        .route("/review-local", get(review_local))
         .route("/scopes", get(super::scope::list))
         .route("/settings", get(settings_get))
         .route("/autonomy", get(autonomy_get))
@@ -1600,6 +1601,34 @@ pub struct SessionState {
     pub session_id: SessionId,
     pub wake_channel: WakeChannel,
     pub turn_state: TurnState,
+}
+
+/// The session's local review gate, as `whoami` returns it (`review_local`), for the `ask`
+/// rules of `axl check`.
+async fn review_local(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Result<Json<crate::service::review_local::ReviewLocal>, ApiError> {
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    let effective =
+        crate::service::settings::effective(&*state.store, r.project.as_ref().map(|p| p.id))
+            .await
+            .map_err(ApiError::internal)?;
+    let now = state.clock.now();
+    crate::service::review_local::review_local(
+        &*state.store,
+        &effective,
+        &r.agent.harness,
+        &r.agent.host,
+        r.session.id,
+        now,
+        state.clock.local_offset(now),
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::internal)
 }
 
 /// One session's wake channel and turn state, for `axl status`.

@@ -20,6 +20,7 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/receiver/pending` | bearer token | Whether mail missed in a stream gap would wake the session (`axl watch`) |
 | `POST /v1/wake/pending` | bearer token | The same answer for a bridge after an in-place switch, a reconnect or a `Lagged` event, without a receiver lease |
 | `GET /v1/session` | bearer token | One session's wake channel and turn state, for `axl status` |
+| `GET /v1/review-local` | bearer token | The session's local review gate, as `whoami`'s `review_local` (`allowed`, `reason`, `reviewer`), for `axl check`'s `ask` rules |
 | `GET /v1/events` | bearer token | Server-sent events for one session |
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
@@ -365,8 +366,9 @@ reads (below).
 
 ## Naming the session
 
-The session reads (`GET /v1/session`, `/v1/project`, `/v1/context`, `/v1/leases`, `/v1/inbox/summary`,
-`/v1/tasks` and `/v1/events`) take the session from the `X-Axl-Session` header:
+The session reads (`GET /v1/session`, `/v1/project`, `/v1/context`, `/v1/leases`,
+`/v1/inbox/summary`, `/v1/tasks`, `/v1/review-local` and `/v1/events`) take the session from
+the `X-Axl-Session` header:
 
 ```sh
 curl -s -H "Authorization: Bearer $AXL_TOKEN" \

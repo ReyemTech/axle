@@ -105,3 +105,19 @@ pub fn diff(root: &Path) -> Result<Diff, String> {
         changed_files,
     })
 }
+
+/// The patch from `base` to the working tree, for `ask` rules. shortcut: untracked files are
+/// not in it (only in the changed-file list); a check on a committed tree sees everything.
+pub fn patch(root: &Path, base: &str) -> Result<String, String> {
+    git(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+        ],
+    )
+}
