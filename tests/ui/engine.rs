@@ -1201,7 +1201,7 @@ async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
     let page = app.get("/ui/engine/registry", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("Registry"));
-    assert!(page.body.contains("ci_note (built-in)"));
+    assert!(page.body.contains("CI note (built-in)"));
     let ci = page.body.find("ci_note").expect("CI note row");
     let auto_merge = page.body.find("auto_merge").expect("auto-merge row");
     assert!(
