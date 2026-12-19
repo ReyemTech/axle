@@ -239,15 +239,23 @@ pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
                 }),
         );
     }
-    holders_among(store, held, |_| true).await
+    let ids: Vec<TaskId> = held.iter().map(|t| t.id).collect();
+    let prs = if ids.is_empty() {
+        Vec::new()
+    } else {
+        store.task_prs(&ids).await?
+    };
+    holders_among(store, held, &prs, |_| true).await
 }
 
 /// `stale_holders`' reading of `held` (chosen by the caller, whatever they wait on): each
-/// holder's quiet time, unpushed work and current PR, the longest-quiet first. Only holders
+/// holder's quiet time, unpushed work and current PR (from `prs`, their `task_prs` rows), the
+/// longest-quiet first. Only holders
 /// `keep` accepts (asked before `unpushed` is read, so it must not look at it) are returned.
 pub async fn holders_among(
     store: &dyn Store,
     held: Vec<Task>,
+    prs: &[TaskPr],
     keep: impl Fn(&StaleHolder) -> bool,
 ) -> StoreResult<Vec<StaleHolder>> {
     if held.is_empty() {
@@ -260,7 +268,7 @@ pub async fn holders_among(
         .into_iter()
         .map(|a| (a.task_id, a))
         .collect();
-    let mut prs = crate::store::current_by_task(&store.task_prs(&ids).await?);
+    let mut prs = crate::store::current_by_task(prs);
     let mut out = Vec::with_capacity(held.len());
     for task in held {
         let pr = prs.remove(&task.id);

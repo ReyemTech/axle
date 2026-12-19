@@ -734,9 +734,12 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "no-progress" => (&[Source::Blocked, Source::PlanningStops], ids(subject)),
         "review" => (&[Source::Reviews], ids(subject)),
         // With the stale holder a CI failing or conflict card may carry (its fingerprint).
-        "ci-failing" => (&[Source::Delivery, Source::StaleHolders], ids(subject)),
+        // Both PR kinds: the holder folds into the first of them, as in the full read.
+        "ci-failing" | "pr-conflict" => (
+            &[Source::Delivery, Source::Conflict, Source::StaleHolders],
+            ids(subject),
+        ),
         "pr-closed" | "merged-elsewhere" => (&[Source::Delivery], ids(subject)),
-        "pr-conflict" => (&[Source::Conflict, Source::StaleHolders], ids(subject)),
         "pr-overlap" => (&[Source::Overlap], ids(subject)),
         "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
         "repeated-dequeue" => (
@@ -1074,9 +1077,14 @@ async fn cards_from(
         }
     }
     if want(Source::Delivery) || want(Source::Conflict) {
-        // The delivery and conflict cards read the PRs of claimed and delivering tasks: one read.
+        // The delivery and conflict cards read the PRs of claimed and delivering tasks, the
+        // stale holder cards those of review ones too: one read.
         let mut active: Vec<TaskId> = Vec::new();
-        for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+        for status in [
+            TaskStatus::Claimed,
+            TaskStatus::Delivering,
+            TaskStatus::Review,
+        ] {
             active.extend(labels.tasks_in(status).await?.iter().map(|t| t.id));
         }
         if !active.is_empty() {
@@ -1098,15 +1106,10 @@ async fn cards_from(
     if want(Source::RepeatedDequeue) {
         cards.extend(repeated_dequeue_needs(state, labels, now).await?);
     }
-    if want(Source::Fixers) {
-        fixer_needs(labels, &all, now, &mut cards).await?;
-    }
-    if want(Source::Stalled) {
-        cards.extend(stalled_needs(state, labels, &all, now).await?);
-    }
     if want(Source::StaleHolders) {
         for c in stale_holder_needs(state, labels, &all, now).await? {
             // One card per task: a PR card already about it carries the line and Release.
+            // Before the fixer fold, as `card_by_key` folds, so fingerprints match.
             match cards.iter_mut().find(|p| {
                 p.about == c.about && matches!(p.need, Need::CiFailing | Need::PrConflict)
             }) {
@@ -1120,6 +1123,12 @@ async fn cards_from(
                 None => cards.push(c),
             }
         }
+    }
+    if want(Source::Fixers) {
+        fixer_needs(labels, &all, now, &mut cards).await?;
+    }
+    if want(Source::Stalled) {
+        cards.extend(stalled_needs(state, labels, &all, now).await?);
     }
     if want(Source::Handoffs) {
         cards.extend(handoff_needs(state, labels, now).await?);
@@ -2496,7 +2505,13 @@ async fn stale_holder_needs(
             )
             && (h.task.status == TaskStatus::Blocked || h.pr_needs_work())
     };
-    for h in holders_among(&*state.store, held, keep).await? {
+    let ids: Vec<TaskId> = held.iter().map(|t| t.id).collect();
+    let prs = if ids.is_empty() {
+        Vec::new()
+    } else {
+        labels.task_prs(&ids).await?
+    };
+    for h in holders_among(&*state.store, held, &prs, keep).await? {
         let settings = all.get(Some(h.task.project_id));
         let quiet = now - h.quiet_since;
         let t = &h.task;

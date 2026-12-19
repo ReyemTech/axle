@@ -711,8 +711,11 @@ async fn store_calls_per_route() {
     // shared counts (home, activity, board, projects, project page, settings, needs, task
     // page, engine), and on hiding a card in place. The settings page also reads the models
     // each machine reported (`reported_models`, one read) for the planning-model row.
-    budget("top bar", &pulse, 26);
-    budget("top bar, computed", &pulse_cold, 26);
+    // Needs you's "Stale holder" cards read the held tasks' owner activity (`task_activity`,
+    // one batched read; their PRs come with the delivery cards' read): one more call on each
+    // page whose top bar computes the shared counts.
+    budget("top bar", &pulse, 27);
+    budget("top bar, computed", &pulse_cold, 27);
     budget("top bar, shared", &pulse_shared, 1);
     budget("strip summary, shared", &strip_shared, 1);
     budget("scope controls, shared", &scope_shared, 1);
@@ -730,15 +733,15 @@ async fn store_calls_per_route() {
     // its agents' sessions and Recent (the shared counts include the unread count). The
     // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
     // waits, first push to deployed).
-    budget("home", &overview, 43);
+    budget("home", &overview, 44);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 18);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 31);
-    budget("activity, all messages", &activity_all, 31);
+    budget("activity", &activity, 32);
+    budget("activity, all messages", &activity_all, 32);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 28);
+    budget("activity, finished", &finished, 29);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
@@ -747,37 +750,37 @@ async fn store_calls_per_route() {
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 37);
+    budget("projects", &projects, 38);
     budget("projects, boosted", &projects_boosted, 13);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
-    budget("project page", &project_page, 45);
+    budget("project page", &project_page, 46);
     budget("project page, boosted", &project_boosted, 18);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 27);
-    budget("settings, a project", &settings_project, 27);
+    budget("settings", &settings, 28);
+    budget("settings, a project", &settings_project, 28);
     budget("settings, boosted", &settings_boosted, 4);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 5);
-    budget("needs", &needs, 25);
+    budget("needs", &needs, 26);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
     // Rebases 2/5: its Same code list reads the project's live hunks (one read).
     // Findings: the task's other projects and one read of the notes naming the task per
     // project (one here).
-    budget("task page", &task, 57);
+    budget("task page", &task, 58);
     // Engine: the top bar, one read per panel (queue, repos, failures, budget, removals),
     // and one delivery-settings read to list stage rules that do not apply to each project.
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice.
-    budget("engine", &engine, 37);
+    budget("engine", &engine, 38);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads.
