@@ -481,6 +481,13 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "task_id" => Uuid, "kind" => Text, "started_at" => Ts, "ended_at" => Ts,
         "seen_at" => Ts, "outcome" => Text, "repo" => Text, "number" => Int,
     ]),
+    // Task spans: the timeline's intervals and point events, written as each change happened
+    // (pushes, CI and review rounds are observed once and cannot be recomputed).
+    export!("task_spans", key: ["id"], order: "started_at, id", deferred: [], identity: None,
+        columns: [
+        "id" => Uuid, "task_id" => Uuid, "lane" => Text, "kind" => Text, "started_at" => Ts,
+        "ended_at" => Ts, "ref" => Text, "label" => Text,
+    ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [
         "task_id" => Uuid, "stage" => Text, "reached_at" => Ts, "implied" => Bool,

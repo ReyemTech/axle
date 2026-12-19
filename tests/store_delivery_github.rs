@@ -983,6 +983,7 @@ store_matrix!(
             .await
             .unwrap();
         let mark = |mark: ReviewMark, note: Option<Message>| ReviewMarkWrite {
+            at: time::OffsetDateTime::now_utc(),
             task: t.id,
             repo: "acme/web".into(),
             number: 12,
@@ -1168,6 +1169,7 @@ store_matrix!(
         assert!(
             !store
                 .mark_review(&ReviewMarkWrite {
+                    at: time::OffsetDateTime::now_utc(),
                     task: other.id,
                     repo: "acme/web".into(),
                     number: 12,

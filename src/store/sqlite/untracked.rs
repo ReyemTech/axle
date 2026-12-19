@@ -224,6 +224,12 @@ impl SqliteStore {
         .bind(ts::enc(req.now))
         .execute(&mut *tx)
         .await?;
+        let at = req.now;
+        super::task_spans::stage_reached(&mut tx, in_scope, task.id, "in_pr", at).await?;
+        if !pr.head_sha.is_empty() {
+            let head = (pr.repo.as_str(), pr.number, pr.head_sha.as_str());
+            super::task_spans::observe_push(&mut tx, in_scope, task.id, head, at).await?;
+        }
         let linked = pr_linked_event(task.id, &pr.url, req.event.actor, req.now);
         insert_event(&mut tx, in_scope, &linked, req.token).await?;
         sqlx::query(

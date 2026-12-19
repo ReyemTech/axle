@@ -1,0 +1,544 @@
+//! Task spans (`store::task_spans`): the timeline's intervals and points, written by the
+//! changes they record. Agent work and blocks follow task events, owner waits mirror
+//! `delivery_waits`, stages mark first arrivals, a PR's pushes, CI episodes and review
+//! rounds follow its snapshots, CI writes and review marks, and delegations follow their
+//! rows, on both backends.
+
+use crate::common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::domain::{
+    Actor, CiState, DeliveryStage, PrState, ReviewState, SessionId, TaskId, TaskStatus, WaitingOn,
+};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask, TaskService};
+use axle::store::{
+    CiWrite, DelegationActivity, DelegationDispatch, DelegationLaunch, PrSnapshot, ReviewMark,
+    ReviewMarkWrite, ReviewWrite, SpanLane, StageMove, Store, TaskHint, TaskSpan,
+};
+use time::{Duration, OffsetDateTime, macros::datetime};
+
+const T0: OffsetDateTime = datetime!(2026-11-01 12:00 UTC);
+
+fn min(m: i64) -> OffsetDateTime {
+    T0 + Duration::minutes(m)
+}
+
+struct Fixture {
+    store: Arc<dyn Store>,
+    clock: Arc<TestClock>,
+    service: TaskService,
+    delivery: DeliveryService,
+    owner: Resolved,
+}
+
+async fn fixture(store: &Arc<dyn Store>) -> Fixture {
+    let clock = Arc::new(TestClock::new(T0));
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/o/r".into()),
+            host: "spans".into(),
+            harness: "codex".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    delivery
+        .set_stages(
+            owner.project.as_ref().unwrap(),
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+        )
+        .await
+        .unwrap();
+    let service = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::days(14),
+        Duration::days(14),
+        Duration::seconds(90),
+    );
+    Fixture {
+        store: store.clone(),
+        clock,
+        service,
+        delivery,
+        owner,
+    }
+}
+
+type Shape = (
+    SpanLane,
+    String,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
+    String,
+);
+
+impl Fixture {
+    async fn task(&self, plan: bool) -> TaskId {
+        self.service
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: self.owner.project.as_ref().unwrap().id,
+                    title: "spans".into(),
+                    requires_plan: Some(plan),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn claim(&self, task: TaskId) {
+        match self.service.claim(&self.owner, task).await.unwrap() {
+            axle::service::tasks::ClaimOutcome::Claimed(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn block(&self, task: TaskId, waiting_on: WaitingOn) {
+        self.service
+            .block_with(
+                &self.owner,
+                task,
+                BlockInput {
+                    reason: Some("wait".into()),
+                    waiting_on: Some(waiting_on),
+                    ..BlockInput::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn spans(&self, task: TaskId) -> Vec<TaskSpan> {
+        self.store.task_spans(task).await.unwrap()
+    }
+
+    async fn lane(&self, task: TaskId, lane: SpanLane) -> Vec<Shape> {
+        self.spans(task)
+            .await
+            .into_iter()
+            .filter(|s| s.lane == lane)
+            .map(|s| (s.lane, s.kind, s.started_at, s.ended_at, s.label))
+            .collect()
+    }
+
+    fn snap(&self, sha: &str) -> PrSnapshot {
+        PrSnapshot {
+            repo: "o/r".into(),
+            number: 7,
+            state: PrState::Open,
+            title: "t".into(),
+            head_ref: "feat/a".into(),
+            head_sha: sha.into(),
+            base_ref: "main".into(),
+            default_branch: Some("main".into()),
+            merged_at: None,
+            merge_commit_sha: None,
+            mergeable: Some("clean".into()),
+            opened_at: None,
+        }
+    }
+
+    async fn ci(&self, task: TaskId, sha: &str, state: CiState, at: OffsetDateTime) {
+        self.store
+            .set_ci(&CiWrite {
+                task,
+                repo: "o/r".into(),
+                number: 7,
+                head_sha: sha.into(),
+                state,
+                failing: Vec::new(),
+                note: None,
+                now: at,
+            })
+            .await
+            .unwrap()
+            .expect("the PR is at this head");
+    }
+
+    async fn mark(&self, task: TaskId, mark: ReviewMark, at: OffsetDateTime) -> bool {
+        self.store
+            .mark_review(&ReviewMarkWrite {
+                task,
+                repo: "o/r".into(),
+                number: 7,
+                mark,
+                note: None,
+                at,
+            })
+            .await
+            .unwrap()
+    }
+}
+
+fn s(lane: SpanLane, kind: &str, start: i64, end: Option<i64>, label: &str) -> Shape {
+    (
+        lane,
+        kind.to_string(),
+        min(start),
+        end.map(min),
+        label.to_string(),
+    )
+}
+
+store_matrix!(work_and_blocks_follow_task_events, |store: Arc<
+    dyn Store,
+>| async move {
+    use SpanLane::*;
+    let f = fixture(&store).await;
+    let task = f.task(false).await;
+    f.claim(task).await;
+    f.clock.advance(Duration::minutes(10));
+    f.block(task, WaitingOn::Human).await;
+    f.clock.advance(Duration::minutes(20));
+    f.claim(task).await;
+    f.clock.advance(Duration::minutes(5));
+    f.block(task, WaitingOn::External("vendor".into())).await;
+    f.clock.advance(Duration::minutes(5));
+    // The wait moves to the owner: the agent's block ends, the owner's begins.
+    f.block(task, WaitingOn::Human).await;
+    f.clock.advance(Duration::minutes(5));
+    f.claim(task).await;
+    f.clock.advance(Duration::minutes(15));
+    f.service
+        .complete(
+            &f.owner,
+            task,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.lane(task, Agent).await,
+        [
+            s(Agent, "work", 0, Some(10), "Agent working"),
+            s(Agent, "work", 30, Some(35), "Agent working"),
+            s(Agent, "blocked", 35, Some(40), "Blocked on external"),
+            s(Agent, "block", 35, Some(35), "Blocked on external"),
+            s(Agent, "work", 45, Some(60), "Agent working"),
+        ]
+    );
+    // The blocks on the owner: a mark each, and the wait episodes Metrics reads.
+    assert_eq!(
+        f.lane(task, Owner).await,
+        [
+            s(Owner, "blocked_on_you", 10, Some(30), "Blocked on you"),
+            s(Owner, "block", 10, Some(10), "Blocked on the owner"),
+            s(Owner, "blocked_on_you", 40, Some(45), "Blocked on you"),
+        ]
+    );
+    let waits = store.task_delivery_waits(task).await.unwrap();
+    let owner = f.spans(task).await;
+    for w in &waits {
+        assert!(
+            owner.iter().any(|s| s.kind == w.kind.as_str()
+                && s.started_at == w.started_at
+                && s.ended_at == w.ended_at),
+            "{w:?} is mirrored"
+        );
+    }
+});
+
+store_matrix!(plan_waits_and_stages, |store: Arc<dyn Store>| async move {
+    use SpanLane::*;
+    let f = fixture(&store).await;
+    let task = f.task(true).await;
+    f.claim(task).await;
+    f.clock.advance(Duration::minutes(5));
+    let (_, plan) = f
+        .service
+        .propose_plan(&f.owner, task, "The plan".into(), None)
+        .await
+        .unwrap();
+    f.clock.advance(Duration::minutes(25));
+    f.service.approve_plan(task, plan.id).await.unwrap();
+    assert_eq!(
+        f.lane(task, Owner).await,
+        [s(Owner, "plan_approval", 5, Some(30), "Plan approval")]
+    );
+    // Planning and building are one stretch of work.
+    assert_eq!(
+        f.lane(task, Agent).await,
+        [s(Agent, "work", 0, None, "Agent working")]
+    );
+    f.delivery
+        .link_pr(Caller::Human, task, "https://github.com/o/r/pull/7")
+        .await
+        .unwrap();
+    f.clock.advance(Duration::minutes(10));
+    let done = f
+        .service
+        .complete(
+            &f.owner,
+            task,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, TaskStatus::Delivering);
+    // The link reached `in_pr`; reaching it again marks nothing.
+    for (stage, at) in [(DeliveryStage::InPr, 41), (DeliveryStage::Merged, 50)] {
+        store
+            .advance_stage(&StageMove {
+                task,
+                to: stage,
+                implied: vec![],
+                signal_id: None,
+                detail: None,
+                actor: Actor::Human,
+                token: None,
+                now: min(at),
+                unblock: None,
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        f.lane(task, Delivery).await,
+        [
+            s(Delivery, "in_pr", 30, Some(30), "Reached in pr"),
+            s(Delivery, "merged", 50, Some(50), "Reached merged"),
+        ]
+    );
+    assert_eq!(
+        f.lane(task, Agent).await,
+        [s(Agent, "work", 0, Some(40), "Agent working")]
+    );
+});
+
+store_matrix!(
+    pushes_ci_and_review_rounds,
+    |store: Arc<dyn Store>| async move {
+        use SpanLane::*;
+        let f = fixture(&store).await;
+        let task = f.task(false).await;
+        f.delivery
+            .link_pr(Caller::Human, task, "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        let a = "aaaaaaa1111";
+        let b = "bbbbbbb2222";
+        store.update_pr_snapshot(&f.snap(a), min(1)).await.unwrap();
+        // The same head read again is no new push.
+        store.update_pr_snapshot(&f.snap(a), min(2)).await.unwrap();
+        f.ci(task, a, CiState::Pending, min(2)).await;
+        f.ci(task, a, CiState::Failing, min(6)).await;
+        f.ci(task, a, CiState::Pending, min(8)).await;
+        assert!(
+            f.mark(
+                task,
+                ReviewMark::Request {
+                    head: a.into(),
+                    rounds: 1
+                },
+                min(9)
+            )
+            .await
+        );
+        // A new head ends the old head's running CI and its review round.
+        store.update_pr_snapshot(&f.snap(b), min(12)).await.unwrap();
+        f.ci(task, b, CiState::Pending, min(13)).await;
+        f.ci(task, b, CiState::Passing, min(17)).await;
+        assert!(
+            f.mark(
+                task,
+                ReviewMark::Request {
+                    head: b.into(),
+                    rounds: 2
+                },
+                min(18)
+            )
+            .await
+        );
+        assert!(
+            store
+                .record_review(&ReviewWrite {
+                    task,
+                    number: 7,
+                    review_state: ReviewState::Approved,
+                    comment_cursor: 1,
+                    review_cursor: 1,
+                    rounds: Some(2),
+                    repo: "o/r".into(),
+                    codex_commits: vec!["bbbbbbb".into()],
+                    codex_clean_commits: vec!["bbbbbbb".into()],
+                    findings: Vec::new(),
+                    settled: Vec::new(),
+                    note: None,
+                    now: min(25),
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            f.lane(task, Push).await,
+            [
+                s(Push, "push", 1, Some(1), "Pushed aaaaaaa to #7"),
+                s(Push, "push", 12, Some(12), "Pushed bbbbbbb to #7"),
+            ]
+        );
+        assert_eq!(
+            f.lane(task, Ci).await,
+            [
+                s(Ci, "ci_episode", 2, Some(6), "CI failed"),
+                s(Ci, "ci_episode", 8, Some(12), "Superseded by a push"),
+                s(Ci, "ci_episode", 13, Some(17), "CI passed"),
+            ]
+        );
+        assert_eq!(
+            f.lane(task, Review).await,
+            [
+                s(Review, "round", 9, Some(12), "Superseded by a push"),
+                s(
+                    Review,
+                    "round",
+                    18,
+                    Some(25),
+                    "Review round 2 on bbbbbbb: reviewed"
+                ),
+            ]
+        );
+        // A request that was never posted ends its round.
+        assert!(
+            f.mark(
+                task,
+                ReviewMark::Rerequest {
+                    head: b.into(),
+                    rounds: 3
+                },
+                min(30)
+            )
+            .await
+        );
+        assert!(
+            f.mark(
+                task,
+                ReviewMark::Unrequest {
+                    head: b.into(),
+                    rounds: 2
+                },
+                min(31)
+            )
+            .await
+        );
+        let review = f.lane(task, Review).await;
+        assert_eq!(
+            review.last(),
+            Some(&s(Review, "round", 30, Some(31), "Request not posted"))
+        );
+        // The retried post, then a replacement with the same count: each is its own round.
+        for (mark, at) in [
+            (
+                ReviewMark::Request {
+                    head: b.into(),
+                    rounds: 3,
+                },
+                40,
+            ),
+            (
+                ReviewMark::Rerequest {
+                    head: b.into(),
+                    rounds: 3,
+                },
+                50,
+            ),
+        ] {
+            assert!(f.mark(task, mark, min(at)).await);
+        }
+        let review = f.lane(task, Review).await;
+        assert_eq!(
+            review[review.len() - 2..],
+            [
+                s(Review, "round", 40, Some(50), "Replaced by a new request"),
+                s(Review, "round", 50, None, "Review round 3 on bbbbbbb"),
+            ]
+        );
+    }
+);
+
+store_matrix!(delegations_are_spans_of_their_task, |store: Arc<
+    dyn Store,
+>| async move {
+    use SpanLane::*;
+    let f = fixture(&store).await;
+    let task = f.task(false).await;
+    f.claim(task).await;
+    let hints = [TaskHint::Full(task)];
+    let dispatch = |call: &'static str, at: OffsetDateTime| DelegationDispatch {
+        session: f.owner.session.id,
+        agent: f.owner.agent.id,
+        project: None,
+        call_id: Some(call),
+        description: "Build the thing",
+        brief: "brief",
+        model: None,
+        subagent_type: None,
+        isolation: None,
+        task_hints: &hints,
+        launch: Some(DelegationLaunch {
+            harness_agent_id: Some(call),
+            output_path: None,
+            completed: false,
+        }),
+        now: at,
+    };
+    store
+        .record_delegation(&dispatch("c1", min(1)))
+        .await
+        .unwrap();
+    store
+        .record_delegation(&dispatch("c2", min(2)))
+        .await
+        .unwrap();
+    // Reported again: still one span.
+    store
+        .record_delegation(&dispatch("c1", min(3)))
+        .await
+        .unwrap();
+    store
+        .delegation_activity(&DelegationActivity {
+            session: f.owner.session.id,
+            harness_agent_id: "c1",
+            agent_type: None,
+            tool: None,
+            start: false,
+            reopen: false,
+            finish: true,
+            output_path: None,
+            now: min(4),
+        })
+        .await
+        .unwrap()
+        .expect("known");
+    assert_eq!(
+        f.lane(task, Delegation).await,
+        [
+            s(Delegation, "subagent", 1, Some(4), "Build the thing"),
+            s(Delegation, "subagent", 2, None, "Build the thing"),
+        ]
+    );
+    // The task's end finishes the rest.
+    f.clock.advance(Duration::minutes(9));
+    f.service.cancel(Caller::Human, task).await.unwrap();
+    let spans = f.lane(task, Delegation).await;
+    assert!(spans.iter().all(|d| d.3.is_some()), "{spans:?}");
+});

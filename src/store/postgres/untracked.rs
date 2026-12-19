@@ -208,6 +208,11 @@ impl PostgresStore {
             .bind(req.now)
             .execute(&mut *tx)
             .await?;
+        super::task_spans::stage_reached(&mut tx, task.id, "in_pr", req.now).await?;
+        if !pr.head_sha.is_empty() {
+            let head = (pr.repo.as_str(), pr.number, pr.head_sha.as_str());
+            super::task_spans::observe_push(&mut tx, task.id, head, req.now).await?;
+        }
         let linked = pr_linked_event(task.id, &pr.url, req.event.actor, req.now);
         insert_event(&mut tx, &linked, req.token).await?;
         sqlx::query("UPDATE untracked_prs SET adopted_task = $1 WHERE repo = $2 AND number = $3")

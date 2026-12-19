@@ -258,6 +258,8 @@ pub struct ReviewMarkWrite {
     pub number: i64,
     pub mark: ReviewMark,
     pub note: Option<Message>,
+    /// When the mark is written: a review round's start or end on the timeline.
+    pub at: OffsetDateTime,
 }
 
 /// A review comment with a severity badge, to record (see `ReviewWrite::findings`).

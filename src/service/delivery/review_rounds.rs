@@ -180,6 +180,7 @@ impl DeliveryService {
             return Ok(Requested::Lost);
         };
         let claim = ReviewMarkWrite {
+            at: self.clock.now(),
             task: task.id,
             repo: pr.repo.clone(),
             number,
@@ -198,6 +199,7 @@ impl DeliveryService {
         if let Requested::Failed(_) = &posted {
             self.store
                 .mark_review(&ReviewMarkWrite {
+                    at: self.clock.now(),
                     task: task.id,
                     repo: pr.repo.clone(),
                     number,
@@ -234,6 +236,7 @@ impl DeliveryService {
             return Ok(Requested::Lost);
         };
         let claim = ReviewMarkWrite {
+            at: self.clock.now(),
             task: task.id,
             repo: pr.repo.clone(),
             number,
@@ -346,6 +349,7 @@ impl DeliveryService {
         Ok(self
             .store
             .mark_review(&ReviewMarkWrite {
+                at: self.clock.now(),
                 task: task.id,
                 repo: pr.repo.clone(),
                 number,
@@ -395,6 +399,7 @@ impl DeliveryService {
         let marked = self
             .store
             .mark_review(&ReviewMarkWrite {
+                at: self.clock.now(),
                 task: task.id,
                 repo: pr.repo.clone(),
                 number,
@@ -413,6 +418,7 @@ impl DeliveryService {
             if let Err(e) = client.post_comment(&repo, number, &body).await {
                 self.store
                     .mark_review(&ReviewMarkWrite {
+                        at: self.clock.now(),
                         task: task.id,
                         repo: pr.repo.clone(),
                         number,
@@ -486,6 +492,7 @@ impl DeliveryService {
         let told = self
             .store
             .mark_review(&ReviewMarkWrite {
+                at: self.clock.now(),
                 task: task.id,
                 repo: pr.repo.clone(),
                 number,

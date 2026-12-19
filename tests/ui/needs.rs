@@ -243,6 +243,7 @@ async fn review_cap_and_round_cards_are_hidden_when_requests_are_off() {
         app.state
             .store
             .mark_review(&ReviewMarkWrite {
+                at: time::OffsetDateTime::now_utc(),
                 task: wanted.id,
                 repo: "acme/web-app".into(),
                 number: 13,

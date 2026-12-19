@@ -125,6 +125,7 @@ pub const PURGE_ORDER: [&str; 82] = [
     "task_events",
     "task_links",
     "task_projects",
+    "task_spans",
     "task_stages",
     "task_workspaces",
     "ui_sessions",

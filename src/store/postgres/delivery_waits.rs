@@ -57,7 +57,7 @@ async fn open(
     .bind(at)
     .execute(&mut *c)
     .await?;
-    Ok(())
+    super::task_spans::mirror_waits(c, task, kind).await
 }
 
 /// Ends `task`'s open `kind` episode at `at` (never before it started).
@@ -83,7 +83,7 @@ async fn close(
     .bind(pr.map(|p| p.1))
     .execute(&mut *c)
     .await?;
-    Ok(())
+    super::task_spans::mirror_waits(c, task, kind).await
 }
 
 /// Opens or closes `event`'s task's plan and blocked episodes from the task row as the

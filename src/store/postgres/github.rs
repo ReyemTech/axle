@@ -530,6 +530,11 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        // A new head is a push to the task holding the PR.
+        if !s.head_sha.is_empty() && previous.head_sha.as_deref() != Some(s.head_sha.as_str()) {
+            let pr = (s.repo.as_str(), s.number, s.head_sha.as_str());
+            super::task_spans::observe_push(&mut tx, previous.task_id, pr, now).await?;
+        }
         sqlx::query(
             "UPDATE task_prs
                 SET ci_state = CASE WHEN head_sha IS DISTINCT FROM $2 THEN 'none' ELSE ci_state END,
@@ -619,6 +624,10 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?;
         let changed = previous != w.state;
+        if changed {
+            let pr = (w.repo.as_str(), w.number, w.head_sha.as_str());
+            super::task_spans::observe_ci(&mut tx, w.task, pr, w.state.as_str(), w.now).await?;
+        }
         let mut noted = false;
         if changed {
             if w.state == CiState::Failing
@@ -758,6 +767,8 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(false);
         }
+        let pr = (w.repo.as_str(), w.number);
+        super::task_spans::reviews_seen(&mut tx, w.task, pr, &w.codex_commits, w.now).await?;
         if let Some(note) = &w.note {
             insert_message(&mut tx, note, None).await?;
         }
@@ -767,6 +778,20 @@ impl PostgresStore {
 
     pub(super) async fn mark_review(&self, w: &ReviewMarkWrite) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // A request writes a review-round span, whose foreign key locks the task row: take
+        // the task lock and row first, in the order the PR polls take them.
+        if matches!(
+            w.mark,
+            ReviewMark::Request { .. }
+                | ReviewMark::Rerequest { .. }
+                | ReviewMark::Unrequest { .. }
+        ) {
+            task_lock(&mut tx).await?;
+            if task_locked(&mut tx, w.task).await?.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         let task = w.task.as_uuid();
         let done = match &w.mark {
             ReviewMark::Request { head, rounds } => {
@@ -877,6 +902,17 @@ impl PostgresStore {
         if done != 1 {
             tx.rollback().await?;
             return Ok(false);
+        }
+        match &w.mark {
+            ReviewMark::Request { head, rounds } | ReviewMark::Rerequest { head, rounds } => {
+                let pr = (w.repo.as_str(), w.number, head.as_str());
+                super::task_spans::review_requested(&mut tx, w.task, pr, *rounds, w.at).await?;
+            }
+            ReviewMark::Unrequest { head, .. } => {
+                let pr = (w.repo.as_str(), w.number, head.as_str());
+                super::task_spans::review_unrequested(&mut tx, w.task, pr, w.at).await?;
+            }
+            _ => {}
         }
         if let Some(note) = &w.note {
             insert_message(&mut tx, note, None).await?;

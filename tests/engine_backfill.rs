@@ -295,6 +295,7 @@ store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
     assert!(
         f.store
             .mark_review(&ReviewMarkWrite {
+                at: time::OffsetDateTime::now_utc(),
                 task: f.task.id,
                 repo: "acme/web".into(),
                 number: 9,
@@ -530,6 +531,7 @@ store_matrix!(backfill_at_start_for_every_in_flight_pr, |store: Arc<
     let f = fx(store).await;
     f.store
         .mark_review(&ReviewMarkWrite {
+            at: time::OffsetDateTime::now_utc(),
             task: f.task.id,
             repo: "acme/web".into(),
             number: 9,
@@ -602,6 +604,7 @@ store_matrix!(
         assert!(
             f.store
                 .mark_review(&ReviewMarkWrite {
+                    at: time::OffsetDateTime::now_utc(),
                     task: f.task.id,
                     repo: "acme/web".into(),
                     number: 9,

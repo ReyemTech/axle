@@ -125,6 +125,7 @@ async fn insert_stage(
     .await?
     .rows_affected();
     if added > 0 {
+        super::task_spans::stage_reached(conn, task, stage.as_str(), at).await?;
         super::task_flow::refresh_task_flow(conn, task).await?;
     }
     Ok(())
@@ -326,6 +327,9 @@ async fn insert_moved_stage(
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    if added > 0 {
+        super::task_spans::stage_reached(conn, m.task, stage.as_str(), m.now).await?;
+    }
     if added > 0 && !implied {
         super::task_flow::refresh_task_flow(conn, m.task).await?;
     }
