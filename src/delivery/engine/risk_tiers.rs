@@ -32,13 +32,13 @@ impl Tier {
 /// One glob of a tier list, compiled. A glob without wildcards also covers everything
 /// beneath it, like a git pathspec (and like task paths): `deploy` reads as `deploy/**` too.
 #[derive(Debug, Clone)]
-struct TierGlob {
+pub(crate) struct TierGlob {
     glob: String,
     matcher: Option<GlobMatcher>,
 }
 
 impl TierGlob {
-    fn new(glob: &str) -> Self {
+    pub(crate) fn new(glob: &str) -> Self {
         let matcher = GlobBuilder::new(glob)
             .literal_separator(true)
             .build()
@@ -50,7 +50,7 @@ impl TierGlob {
         }
     }
 
-    fn is_match(&self, path: &str) -> bool {
+    pub(crate) fn is_match(&self, path: &str) -> bool {
         if !self.glob.contains(['*', '?', '[', '{']) {
             return path == self.glob
                 || path

@@ -2338,3 +2338,78 @@ store_matrix!(
         assert_eq!(gone().await.unwrap(), vec![(4, t1), (6, t3)]);
     }
 );
+
+store_matrix!(approval_and_pause_marks_live_side_by_side, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::engine::approval::{
+        APPROVAL_MARK_HEAD, APPROVAL_MARK_RULE, Scope, approval_of,
+    };
+    let k = key(7);
+    let scope = Scope::new("aaa", &[], true, vec!["src/store/**".into()]);
+    let approve = serde_json::json!({"approved": true, "at": "t1", "scope": scope});
+    let withdraw = serde_json::json!({"approved": false, "at": "t3"});
+    let pause = serde_json::json!({"paused": true, "at": "t2"});
+    let approval = |detail, at| EngineMarkWrite {
+        key: &k,
+        head_sha: APPROVAL_MARK_HEAD,
+        rule: APPROVAL_MARK_RULE,
+        detail,
+        now: at,
+    };
+    // As `set_merge_approval` writes it: put, else replace the whole detail.
+    let write = |m: EngineMarkWrite<'_>| {
+        let store = store.clone();
+        let detail = m.detail.clone();
+        let now = m.now;
+        let k = m.key.clone();
+        async move {
+            let m = EngineMarkWrite {
+                key: &k,
+                head_sha: APPROVAL_MARK_HEAD,
+                rule: APPROVAL_MARK_RULE,
+                detail: &detail,
+                now,
+            };
+            if !store.put_engine_mark(&m).await.unwrap() {
+                store.update_engine_mark(&m).await.unwrap();
+            }
+        }
+    };
+    write(approval(&approve, T0)).await;
+    store
+        .merge_engine_mark(&EngineMarkWrite {
+            key: &k,
+            head_sha: "any",
+            rule: "auto_merge",
+            detail: &pause,
+            now: T0 + Duration::minutes(1),
+        })
+        .await
+        .unwrap();
+    let marks = store.engine_marks(&k).await.unwrap();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    assert_eq!(approval_of(&marks), Some(scope.clone()));
+    let paused = marks.iter().find(|m| m.rule == "auto_merge").unwrap();
+    assert_eq!(paused.detail, pause, "the approval leaves the pause alone");
+    // Withdrawing replaces the detail: no scope is left behind.
+    write(approval(&withdraw, T0 + Duration::minutes(2))).await;
+    let marks = store.engine_marks(&k).await.unwrap();
+    assert_eq!(marks.len(), 2);
+    let m = marks
+        .iter()
+        .find(|m| m.rule == APPROVAL_MARK_RULE)
+        .unwrap();
+    assert_eq!(m.detail, withdraw);
+    assert_eq!(approval_of(&marks), None);
+    assert_eq!(
+        marks.iter().find(|m| m.rule == "auto_merge").unwrap().detail,
+        pause
+    );
+    // Approving again stores the new scope.
+    write(approval(&approve, T0 + Duration::minutes(3))).await;
+    assert_eq!(
+        approval_of(&store.engine_marks(&k).await.unwrap()),
+        Some(scope)
+    );
+});

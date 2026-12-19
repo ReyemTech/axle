@@ -630,6 +630,19 @@ pub static KEYS: [KeySpec; 62] = [
         default: || json!(false),
     },
     KeySpec {
+        key: "delivery.approval_max_growth",
+        label: "Approval growth allowance",
+        help: "How much a high-risk pull request you approved may grow, in percent of its \
+               changed lines at approval, before auto-merge asks you again; 25 by default. \
+               Growth of 20 lines or less never asks again, and a change outside the \
+               approved files and declared paths always does.",
+        kind: Kind::Int { min: 0, max: 1000 },
+        per_project: true,
+        // Stored now; auto-merge's gate 6 reads it once it honours approvals.
+        enforced: false,
+        default: || json!(25),
+    },
+    KeySpec {
         key: "delivery.auto_merge_paused",
         label: "Pause auto-merge",
         help: "Stop auto-merge in every project at once, whatever each project sets: it merges \
@@ -1980,6 +1993,13 @@ impl Effective {
     }
 
     /// `delivery.auto_merge_guard_rate`, follow-ups per 1,000 merges.
+    /// `delivery.approval_max_growth`: percent.
+    pub fn approval_max_growth(&self) -> i64 {
+        self.value("delivery.approval_max_growth")
+            .as_i64()
+            .unwrap_or(25)
+    }
+
     pub fn auto_merge_guard_rate(&self) -> i64 {
         self.value("delivery.auto_merge_guard_rate")
             .as_i64()

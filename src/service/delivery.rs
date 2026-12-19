@@ -84,6 +84,9 @@ pub enum DeliveryError {
     /// A signal or setting field broke its rule; the message names the field.
     #[error("{0}")]
     BadField(String),
+    /// The owner's act does not apply to the PR as it is now; the message says why.
+    #[error("{0}")]
+    NotNow(String),
     #[error("webhooks need AXL_SECRET_KEY")]
     NoSecretKey,
     /// Another report took over this report's claim on its delivery id; `apply_*` answers it
