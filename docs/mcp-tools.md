@@ -547,8 +547,9 @@ Returns the task object with `body`. When `parent` is a sanctioned task already 
 plan gate and your session holds it, the child is routed to a free session of its project at
 once (no approval card). Any other new task wakes every live session that may claim it (its
 project's agents, within its eligibility), except yours, when the project's
-`work.wake_on_new_task` setting is on (the default): idle ones now, busy ones when their turn
-ends. The first `task_claim` wins; the others get `already claimed` and stop.
+`work.wake_on_new_task` setting is on (the default): the idle one whose account has the most
+subscription headroom now, the others if it has not claimed the task within 2 minutes (busy
+ones when their turn ends; see [new tasks](concepts.md#new-tasks)). The first `task_claim` wins; the others get `already claimed` and stop.
 
 **Possible duplicates.** The response may carry `possible_duplicates`: up to 3 tasks of the
 same project whose titles look like the new one, best first. It is a warning only; the task
@@ -772,6 +773,22 @@ task already run on the model.
 
 When `next` finds nothing: `{ "task": null, "note": "no open task you are eligible for in github.com/acme/web-app" }`.
 
+**At the subscription limit.** When your harness account is at or over the project's
+`work.autonomy_limit_percent` (a usable 5-hour or weekly [limit reading](concepts.md#harness-limits-and-autonomys-gate)),
+the result carries a `capacity` warning; the claim itself goes ahead:
+
+```json
+"capacity": {
+  "used_percent": 85.0,
+  "limit_percent": 80,
+  "note": "your subscription account is at 85% of its 5-hour or weekly limit, at or over work.autonomy_limit_percent (80%): finish what you hold and leave new work to agents with headroom"
+}
+```
+
+With [`work.claim_over_limit`](configuration.md#settings-in-the-database) set to `refuse`,
+`next: true` claims nothing instead and returns the error below; claiming by `id` only ever
+warns. API-key sessions and sessions without a usable reading are never warned or refused.
+
 Errors:
 
 - `already owned by <agent>, lease until <time>`
@@ -784,6 +801,8 @@ Errors:
   read under the claim's lock. Taking back your own held task is not gated. The blockers are
   named by short id only; `task_get` shows their titles, framed.)
 - ``you have no home project, so there is no `next` task; claim one by id``
+- `your subscription account is at 85% of its 5-hour or weekly limit, … ; work.claim_over_limit is refuse, so nothing was claimed. …`
+  (`next: true` only, with `work.claim_over_limit = refuse`; nothing is claimed or released)
 - ``pass exactly one of `id` or `next: true` ``
 - the `paths` errors under [file reservations](#file-reservations)
 

@@ -19,6 +19,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
+use crate::service::capacity;
 use crate::service::identity::{IdentityError, NAME_MAX, Resolved, check_label};
 use crate::service::messages::{MessageError, SUBJECT_MAX, check_body, check_subject};
 use crate::service::throttle::SessionThrottle;
@@ -626,6 +627,14 @@ pub enum TaskError {
     /// text, and this message reaches agents unframed (`task_get` shows the titles, framed).
     #[error("{}", blocked_words(by))]
     Blocked { by: Vec<String> },
+    /// `task_claim next` by a caller at the subscription limit, with `work.claim_over_limit`
+    /// set to `refuse`: nothing was claimed.
+    #[error(
+        "{}; work.claim_over_limit is refuse, so nothing was claimed. Claim a task by id to \
+         take it anyway, or wait for the window to reset",
+        .0.note()
+    )]
+    OverLimit(OverLimit),
     #[error("linked task {0} not found")]
     UnknownLinkTarget(TaskId),
     #[error("task {0} already has the most links allowed ({MAX_LINKS})")]
@@ -711,6 +720,26 @@ pub struct TaskService {
     throttle: Arc<SessionThrottle>,
     /// The lifecycle policy (lease length, plan gate, release permission).
     lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
+}
+
+/// The caller's subscription account is at or over `work.autonomy_limit_percent` as it
+/// claims: a usable reading of its fullest 5-hour or weekly window ([`capacity::over_limit`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverLimit {
+    pub used_percent: f64,
+    pub limit_percent: u32,
+}
+
+impl OverLimit {
+    /// The warning, in words.
+    pub fn note(self) -> String {
+        format!(
+            "your subscription account is at {:.0}% of its 5-hour or weekly limit, at or over \
+             work.autonomy_limit_percent ({}%): finish what you hold and leave new work to \
+             agents with headroom",
+            self.used_percent, self.limit_percent
+        )
+    }
 }
 
 /// How far back a requester's requests count toward `REQUESTS_PER_HOUR`.
@@ -1926,6 +1955,59 @@ impl TaskService {
             self.end_wakes(task, caller).await;
         }
         Ok(task)
+    }
+
+    /// `task_claim next`: [`Self::claim_next`] with the subscription gate. A caller whose
+    /// account is at `project`'s `work.autonomy_limit_percent` ([`Self::over_limit`]) is
+    /// refused before anything is claimed when `work.claim_over_limit` is `refuse`, else
+    /// claims as before and gets the warning back.
+    pub async fn claim_next_within_limit(
+        &self,
+        caller: &Resolved,
+        project: ProjectId,
+    ) -> Result<(Option<Task>, Option<OverLimit>), TaskError> {
+        let settings = crate::service::settings::effective(&*self.store, Some(project)).await?;
+        let over = self
+            .over_limit_at(caller, settings.autonomy().limit_percent)
+            .await?;
+        if let Some(over) = over
+            && settings.claim_over_limit_refuses()
+        {
+            return Err(TaskError::OverLimit(over));
+        }
+        Ok((self.claim_next(caller, project).await?, over))
+    }
+
+    /// Whether the caller's subscription account is at `project`'s
+    /// `work.autonomy_limit_percent`. Fails open: an API-key session, an unknown account or
+    /// no usable reading is never over.
+    pub async fn over_limit(
+        &self,
+        caller: &Resolved,
+        project: ProjectId,
+    ) -> Result<Option<OverLimit>, TaskError> {
+        let settings = crate::service::settings::effective(&*self.store, Some(project)).await?;
+        self.over_limit_at(caller, settings.autonomy().limit_percent)
+            .await
+    }
+
+    async fn over_limit_at(
+        &self,
+        caller: &Resolved,
+        limit_percent: u32,
+    ) -> Result<Option<OverLimit>, TaskError> {
+        let Some(wake) = &self.wake else {
+            return Ok(None);
+        };
+        let headroom = wake
+            .session_headroom(&caller.agent, &caller.session)
+            .await?;
+        Ok(headroom
+            .filter(|h| capacity::over_limit(Some(*h), limit_percent))
+            .map(|h| OverLimit {
+                used_percent: h.used,
+                limit_percent,
+            }))
     }
 
     /// The tasks `claim_next` would choose from in `project`, highest priority first,

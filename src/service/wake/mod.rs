@@ -1287,6 +1287,7 @@ impl WakeService {
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?
                     || self.task_gap(session, task.id, row.trigger, now).await?
+                    || self.staggered(&row, now).await?
                 {
                     continue;
                 }

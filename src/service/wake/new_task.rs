@@ -7,17 +7,17 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Agent, AgentId, Session, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
+    Agent, AgentId, Session, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel, WakeKind,
     WakeOutcome, WakeTrigger,
 };
 use crate::service::capacity;
-use crate::store::{Claimant, PendingWake, StoreResult, eligible};
+use crate::store::{AttemptQuery, Claimant, PendingWake, StoreResult, eligible};
 
 use super::guards::{self, GuardError};
 use super::not_routed::{Exclusion, Judge};
 use super::{
-    Attempt, DEFERRED_BUSY, SteerResult, WakeService, cap_hold_of, held_origin, session_busy,
-    survivor,
+    Attempt, DEFERRED_BUSY, RESERVATION, SteerResult, WakeService, cap_hold_of, held_origin,
+    session_busy, survivor,
 };
 
 /// What [`WakeService::announce_new_task`] did: sessions woken now, and sessions given a
@@ -40,6 +40,10 @@ pub(super) fn claimable(t: &Task) -> bool {
     t.status == TaskStatus::Open && t.owner_session_id.is_none()
 }
 
+/// The wake-log detail of a new-task wake held while the session with the most headroom,
+/// woken first, has [`RESERVATION`] to claim the task (see [`WakeService::staggered`]).
+pub(super) const DEFERRED_STAGGER: &str = "waiting for the session with the most headroom";
+
 /// The `Next:` line of a new-task wake.
 pub(super) fn next_line(id: TaskId, project: &str) -> String {
     format!(
@@ -52,9 +56,12 @@ impl WakeService {
     /// Announces `task`, just created, to the agents that may claim it
     /// (`work.wake_on_new_task`, on by default): every live, wakeable session eligible for it
     /// (its project or one it spans, its host and harness filters), except `creator` (the
-    /// session that created it). An idle session within its caps is woken now (`NewTask`,
-    /// a task-less reservation); a busy one, or one over its caps, gets a pending wake sent
-    /// when its turn ends, dropped once the task is claimed. Whoever claims first wins: the
+    /// session that created it), staggered by subscription headroom: the first idle session
+    /// within its caps, most headroom first ([`capacity::rank`]), is woken now (`NewTask`, a
+    /// task-less reservation); every other one gets a pending wake, held for [`RESERVATION`]
+    /// ([`Self::staggered`]). With nobody woken now, a busy one, or one over its caps, gets a
+    /// pending wake sent when its turn ends. Pending wakes are dropped once the task is
+    /// claimed. Whoever claims first wins: the
     /// claim is the guarded truth, the others are told "already claimed".
     ///
     /// Nothing is announced for a task that is not open and unheld (a work request still
@@ -142,12 +149,20 @@ impl WakeService {
                 && session.wake_channel != WakeChannel::None
                 && eligible(task, &extra, &claimant(agent, session))
         });
-        let takes = self.take_new_work(task, &sessions, now).await?;
-        sessions = sessions
-            .into_iter()
-            .zip(takes)
-            .filter_map(|(s, takes)| takes.then_some(s))
-            .collect();
+        // The subscription gate, then the most headroom first: the first idle session in
+        // this order is woken now, the others wait for it (`DEFERRED_STAGGER`).
+        let headroom = self.headrooms(&sessions, now).await?;
+        if headroom.iter().any(Option::is_some) {
+            let limit = self.limit_percent(task).await?;
+            let all = sessions
+                .into_iter()
+                .zip(headroom)
+                .map(|(item, headroom)| capacity::Candidate { item, headroom })
+                .collect();
+            let mut kept = capacity::gate(all, limit, trigger);
+            capacity::rank(&mut kept);
+            sessions = kept.into_iter().map(|c| c.item).collect();
+        }
         let ids: Vec<SessionId> = sessions.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, None, now).await?;
         // The pending wakes and the log rows are written together after the loop, one store
@@ -164,6 +179,8 @@ impl WakeService {
                     continue;
                 } else if let Some(why) = cap_hold_of(caps.get(&session.id), false, trigger) {
                     why
+                } else if out.woken > 0 {
+                    DEFERRED_STAGGER
                 } else if !self
                     .store
                     .reserve_session(&self.reservation(session.id, None, now, false))
@@ -269,6 +286,43 @@ impl WakeService {
             .into_iter()
             .map(|h| !capacity::over_limit(h, limit))
             .collect())
+    }
+
+    /// Whether the pending new-task wake `row` still waits for the session woken first: a
+    /// new-task wake for its task was sent since the task was announced (`row.at`), and
+    /// [`RESERVATION`] has not passed since then. With nobody woken at once (every session
+    /// busy), whoever is free first is sent it and the rest wait out the same window, counted
+    /// from the announcement. A first wake that was logged sent but not delivered still holds
+    /// the others for that window: a bounded delay.
+    pub(super) async fn staggered(
+        &self,
+        row: &PendingWake,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        if row.trigger != WakeTrigger::NewTask || now >= row.at + RESERVATION {
+            return Ok(false);
+        }
+        let sent = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: None,
+            task: row.task,
+            from_agent: None,
+            triggers: Some(vec![WakeTrigger::NewTask]),
+            since: row.at,
+            per_prompt: false,
+        };
+        Ok(self.store.count_wake_attempts(&sent).await? > 0)
+    }
+
+    /// The subscription headroom of `session`'s harness account ([`Self::headrooms`]).
+    pub async fn session_headroom(
+        &self,
+        agent: &Agent,
+        session: &Session,
+    ) -> StoreResult<Option<capacity::Headroom>> {
+        let one = [(agent.clone(), session.clone())];
+        Ok(self.headrooms(&one, self.clock.now()).await?[0])
     }
 
     /// `work.autonomy_limit_percent` of `task`'s project.

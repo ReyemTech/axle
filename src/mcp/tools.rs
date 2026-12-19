@@ -1913,8 +1913,19 @@ impl AxleMcp {
                             model,
                             &me.agent.harness,
                         )?;
-                        self.with_paths(&mut labels, me, v, &task, paths.as_deref())
-                            .await
+                        let v = self
+                            .with_paths(&mut labels, me, v, &task, paths.as_deref())
+                            .await?;
+                        // By id only ever warns: the caller chose this task.
+                        // After the claim committed: a failed read only drops the warning.
+                        let over = match self.state.tasks.over_limit(me, task.project_id).await {
+                            Ok(over) => over,
+                            Err(e) => {
+                                eprintln!("axl: could not read the claimer's headroom: {e}");
+                                None
+                            }
+                        };
+                        Ok(with_capacity(v, over))
                     }
                     ClaimOutcome::AlreadyOwned { by, until } => {
                         let by = labels.agent(by).await?;
@@ -1946,7 +1957,12 @@ impl AxleMcp {
                         "you have no home project, so there is no `next` task; claim one by id",
                     ));
                 };
-                match self.state.tasks.claim_next(me, home.id).await? {
+                let (task, over) = self
+                    .state
+                    .tasks
+                    .claim_next_within_limit(me, home.id)
+                    .await?;
+                let v = match task {
                     Some(task) => {
                         let model = self.planning_model(me, &task).await?;
                         let v = with_claim_step(
@@ -1956,13 +1972,14 @@ impl AxleMcp {
                             &me.agent.harness,
                         )?;
                         self.with_paths(&mut labels, me, v, &task, paths.as_deref())
-                            .await
+                            .await?
                     }
-                    None => Ok(json!({
+                    None => json!({
                         "task": null,
                         "note": format!("no open task you are eligible for in {}", home.key),
-                    })),
-                }
+                    }),
+                };
+                Ok(with_capacity(v, over))
             }
             _ => Err(ToolError::invalid(
                 "pass exactly one of `id` or `next: true`",
@@ -2585,6 +2602,18 @@ impl AxleMcp {
             Address::Human
         })
     }
+}
+
+/// `v` with a `capacity` warning when the caller's subscription account is at the limit.
+fn with_capacity(mut v: Value, over: Option<crate::service::tasks::OverLimit>) -> Value {
+    if let Some(over) = over {
+        v["capacity"] = json!({
+            "used_percent": over.used_percent,
+            "limit_percent": over.limit_percent,
+            "note": over.note(),
+        });
+    }
+    v
 }
 
 /// A claimed task's summary with the branch hint (its short id) and, in `planning`, the plan

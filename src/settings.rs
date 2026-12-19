@@ -304,6 +304,8 @@ pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
+/// `work.claim_over_limit`: what `task_claim` with `next` does for a caller at the limit.
+pub const CLAIM_OVER_LIMIT: &[&str] = &["warn", "refuse"];
 /// `handoff.driver`: the pane drivers a project allows (`none`: always ask the human).
 pub const HANDOFF_DRIVERS: &[&str] = &["herdr", "tmux", "none"];
 /// The most quiet-hours ranges a scope may set.
@@ -314,7 +316,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 67] = [
+pub static KEYS: [KeySpec; 68] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -723,8 +725,10 @@ pub static KEYS: [KeySpec; 67] = [
     KeySpec {
         key: "work.wake_on_new_task",
         label: "Wake agents for new tasks",
-        help: "A new open task wakes every live session of the project's agents that may claim \
-               it (busy ones when their turn ends); the first to claim it wins.",
+        help: "A new open task wakes the live sessions of the project's agents that may claim \
+               it: the one with the most subscription headroom first, the others if it has \
+               not claimed it within 2 minutes (busy ones when their turn ends); the first to \
+               claim it wins.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
@@ -870,6 +874,17 @@ pub static KEYS: [KeySpec; 67] = [
         per_project: true,
         enforced: true,
         default: || json!(80),
+    },
+    KeySpec {
+        key: "work.claim_over_limit",
+        label: "Claiming the next task at the limit",
+        help: "What task_claim with next does when the caller's subscription account is at \
+               the limit above: warn (claim it and say so) or refuse (claim nothing). \
+               Claiming a task by id only ever warns.",
+        kind: Kind::Choice(CLAIM_OVER_LIMIT),
+        per_project: true,
+        enforced: true,
+        default: || json!("warn"),
     },
     KeySpec {
         key: "work.autonomy_daily_budget",
@@ -2062,6 +2077,11 @@ impl Effective {
         self.value("work.wake_on_new_task")
             .as_bool()
             .unwrap_or(true)
+    }
+
+    /// `work.claim_over_limit` is `refuse`.
+    pub fn claim_over_limit_refuses(&self) -> bool {
+        self.value("work.claim_over_limit").as_str() == Some("refuse")
     }
 
     /// `work.require_plan_default`.
