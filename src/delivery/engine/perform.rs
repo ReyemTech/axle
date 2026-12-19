@@ -481,20 +481,29 @@ impl ServicePerformer {
                 failed_jobs,
                 failed_test,
             } => {
-                d.engine_dequeue_note(
-                    task,
-                    pr,
-                    head,
-                    QueueRemovalNote {
-                        reason: reason.as_deref(),
-                        at: *at,
-                        failed_lower_pr: *failed_lower_pr,
-                        failed_jobs,
-                        failed_test: failed_test.as_deref(),
-                        since,
-                    },
-                )
-                .await?
+                let note = QueueRemovalNote {
+                    reason: reason.as_deref(),
+                    at: *at,
+                    failed_lower_pr: *failed_lower_pr,
+                    failed_jobs,
+                    failed_test: failed_test.as_deref(),
+                    since,
+                };
+                let effect = d.engine_dequeue_note(task, pr, head, note).await?;
+                // The PR comment follows a note posted now: an attempt that finds the note
+                // already there may have posted the comment too, so it posts none. A failed
+                // comment keeps the note (fail-soft) and is named in the activity.
+                match (effect, &self.write) {
+                    (Effect::Done(what), Some(client)) => Effect::Done(
+                        match d.engine_dequeue_comment(client, pr, head, &note).await {
+                            Ok(()) => format!("{what}; commented on the PR"),
+                            Err(e) => {
+                                format!("{what}; the PR comment failed ({})", gh_class(&e))
+                            }
+                        },
+                    ),
+                    (effect, _) => effect,
+                }
             }
             ActionKind::HoldCiMainRed {
                 branch,

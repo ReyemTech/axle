@@ -40,6 +40,7 @@ pub struct MainFixed<'a> {
 }
 
 /// The forge facts attached to a merge-queue removal note.
+#[derive(Clone, Copy)]
 pub struct QueueRemovalNote<'a> {
     pub reason: Option<&'a str>,
     pub at: OffsetDateTime,
@@ -573,6 +574,128 @@ impl DeliveryService {
         .await
     }
 
+    /// The dequeue comment on the PR itself (`dequeue_comment_body`), with the write
+    /// credential. The engine posts it only after the dequeue note was posted now, so a
+    /// retried attempt does not post it twice; a failure does not undo the note.
+    pub async fn engine_dequeue_comment(
+        &self,
+        client: &GithubClient,
+        pr: &TaskPr,
+        head: &str,
+        note: &QueueRemovalNote<'_>,
+    ) -> Result<(), GhError> {
+        let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
+            return Err(GhError::NotFound);
+        };
+        client
+            .post_comment(&repo, number, &dequeue_comment_body(head, note))
+            .await
+    }
+}
+
+/// Tags Axle's dequeue comment on a PR.
+pub const DEQUEUE_MARKER: &str = "<!-- axl:dequeued -->";
+
+/// GitHub's merge-queue removal reason in plain words. Unknown text is not echoed here; the
+/// comment shows it only inside a code span.
+pub fn dequeue_reason_phrase(reason: Option<&str>) -> &'static str {
+    let Some(code) = reason.map(str::trim).filter(|r| !r.is_empty()) else {
+        return "GitHub gave no reason";
+    };
+    match code.to_ascii_uppercase().replace([' ', '-'], "_").as_str() {
+        "MANUAL" | "MANUALLY_REMOVED" => "someone removed it from the queue by hand",
+        "MERGE_CONFLICT" => "it conflicts with its base branch",
+        "FAILED_CHECKS" | "CI_FAILURE" => "required checks failed on its merge group",
+        "CI_TIMEOUT" => "required checks on its merge group timed out",
+        "ALREADY_MERGED" => "it was already merged",
+        "QUEUE_CLEARED" => "the merge queue was cleared",
+        "ROLL_BACK" => "the queue was rolled back",
+        "BRANCH_PROTECTIONS" => "branch protection rules no longer allow it to merge",
+        "GIT_TREE_INVALID" | "INVALID_MERGE_COMMIT" => "GitHub could not build its merge commit",
+        "STACK_INVALIDATED" => "a PR ahead of it in the queue failed, which invalidated it",
+        "BASE_BRANCH_UPDATED" => "its base branch changed",
+        _ => "a reason Axle does not recognise",
+    }
+}
+
+/// The PR comment for a merge-queue removal at `head`. GitHub's raw reason appears only in a
+/// code span with backticks, line breaks and invisible characters removed, so it cannot
+/// format, link or mention anything.
+pub fn dequeue_comment_body(head: &str, note: &QueueRemovalNote<'_>) -> String {
+    let short = &head[..head.len().min(7)];
+    let when = note
+        .at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let phrase = dequeue_reason_phrase(note.reason);
+    let raw = note
+        .reason
+        .map(|r| {
+            let clean: String = cap_chars(r.trim(), 100)
+                .chars()
+                .filter(|c| *c != '`' && !c.is_control() && !crate::mcp::invisible(*c))
+                .collect();
+            format!(" (`{clean}`)")
+        })
+        .filter(|s| s != " (``)")
+        .unwrap_or_default();
+    let lower = note
+        .failed_lower_pr
+        .map(|n| format!(" PR #{n} below it failed its merge-group checks."))
+        .unwrap_or_default();
+    format!(
+        "This PR was removed from the merge queue at `{short}` ({when}): {phrase}{raw}.{lower}\n\n\
+         Next: fix what removed it (the failing checks, or a conflict with the base: rebase, \
+         never merge the base in), push, then add it to the merge queue again. Axle does not \
+         re-enqueue it.\n{DEQUEUE_MARKER}"
+    )
+}
+
+#[cfg(test)]
+mod dequeue_comment_tests {
+    use super::*;
+
+    fn body(reason: Option<&str>) -> String {
+        dequeue_comment_body(
+            "abcdef1234",
+            &QueueRemovalNote {
+                reason,
+                at: time::macros::datetime!(2026-12-09 9:30 UTC),
+                failed_lower_pr: None,
+                failed_jobs: &[],
+                failed_test: None,
+                since: None,
+            },
+        )
+    }
+
+    #[test]
+    fn names_the_reason_in_words_and_the_raw_code() {
+        let b = body(Some("MANUAL"));
+        assert!(b.contains("at `abcdef1` (2026-12-09T09:30:00Z)"), "{b}");
+        assert!(
+            b.contains("removed it from the queue by hand (`MANUAL`)"),
+            "{b}"
+        );
+        assert!(b.contains("rebase, never merge the base in"), "{b}");
+        assert!(b.contains("Axle does not re-enqueue it"), "{b}");
+        assert!(b.ends_with(DEQUEUE_MARKER));
+        assert!(body(Some("merge conflict")).contains("conflicts with its base branch"));
+        assert!(body(None).contains("GitHub gave no reason."));
+    }
+
+    #[test]
+    fn raw_text_cannot_escape_its_code_span() {
+        let b = body(Some("x` **@octo** [l](http://e)\n# h"));
+        assert!(
+            b.contains("does not recognise (`x **@octo** [l](http://e)# h`)"),
+            "{b}"
+        );
+        assert!(body(Some("``")).contains("does not recognise."));
+    }
+}
+
+impl DeliveryService {
     /// Asks for review round `round` on `head` with the write credential (the poller's
     /// `request_round`, guarded by the same review mark). `again`: the replacement for a
     /// request on this head that went unanswered (the engine's timeout re-request), which
