@@ -2242,9 +2242,15 @@ async fn a_dismissed_card_comes_back_when_its_situation_changes() {
         select_texts(&page, "#snoozed [data-hidden=dismissed] .card-title"),
         ["Red build"]
     );
-    // Time alone never brings a dismissed card back.
     app.clock.advance(time::Duration::weeks(2));
     let cookie = app.login().await;
+    // Time alone never brings a dismissed card back (with its holder at work: a quiet holder
+    // is a new situation, the card then carries its Release).
+    app.state
+        .store
+        .touch_tool_call(a.session.id, app.clock.now())
+        .await
+        .unwrap();
     assert!(delivery_cards(&app, &cookie).await.is_empty());
     // A new push that still fails does.
     app.state
