@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
 use axle::domain::{
-    Address, Eligibility, MessageKind, SessionId, Task, TaskEventKind, TaskStatus, TurnState,
-    WaitingOn, WakeChannel, WakeTrigger,
+    Address, Eligibility, LinkKind, MessageKind, SessionId, Task, TaskEventKind, TaskStatus,
+    TurnState, WaitingOn, WakeChannel, WakeTrigger,
 };
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
@@ -593,28 +593,79 @@ store_matrix!(
     }
 );
 
-store_matrix!(a_cancelled_dependency_does_not_unblock, |store: Arc<
+// A cancelled task frees its waiters as a cancelled `blocked-by` blocker frees its
+// dependents: a plain cancel and a cancel by marking it a duplicate.
+store_matrix!(a_cancelled_task_unblocks_its_waiters, |store: Arc<
     dyn Store,
 >| async move {
     let env = Env::new(store);
     let a = env.session("mac").await;
     let schema = env.claimed(&a, "schema", None).await;
     let api = env.claimed(&a, "api", None).await;
+    let original = env.task(&a, "original", None).await;
+    let dup = env.claimed(&a, "dup", None).await;
+    let ui = env.claimed(&a, "ui", None).await;
     env.wait(&a, &api, WaitingOn::Task(schema.id))
         .await
         .unwrap();
-    env.svc.cancel(Caller::Agent(&a), schema.id).await.unwrap();
+    env.wait(&a, &ui, WaitingOn::Task(dup.id)).await.unwrap();
 
-    let t = env.get(&api).await;
-    assert_eq!(t.status, TaskStatus::Blocked, "cancelled is not done");
-    assert_eq!(
-        t.block.unwrap().waiting_on,
-        Some(WaitingOn::Task(schema.id))
-    );
-    // The owner can still re-point it.
-    env.wait(&a, &api, WaitingOn::External("a new plan".into()))
+    env.svc.cancel(Caller::Agent(&a), schema.id).await.unwrap();
+    let cancelled = env
+        .svc
+        .relate(
+            Caller::Agent(&a),
+            dup.id,
+            &[(original.id, LinkKind::Duplicate)],
+            &[],
+        )
         .await
         .unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+    for (t, on) in [(&api, &schema), (&ui, &dup)] {
+        let t = env.get(t).await;
+        assert_eq!(t.status, TaskStatus::Claimed, "the owner's session is live");
+        assert_eq!(t.owner_session_id, Some(a.session.id));
+        assert_eq!(t.block, None);
+        let events = env.svc.get(t.id).await.unwrap().events;
+        let last = events.last().unwrap();
+        assert_eq!(last.kind, TaskEventKind::Unblocked);
+        assert_eq!(last.payload.as_ref().unwrap()["reached"], "cancelled");
+        let note = env
+            .store
+            .task_thread(t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .last()
+            .unwrap();
+        assert_eq!(note.kind, MessageKind::System);
+        assert!(
+            note.body.starts_with(&format!(
+                "unblocked: \"{}\" ({}) was cancelled",
+                on.title, on.id
+            )),
+            "{}",
+            note.body
+        );
+    }
+});
+
+// Waiting on a task that is already cancelled could never end: refused, as for a done one.
+store_matrix!(waiting_on_a_cancelled_task_is_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let gone = env.claimed(&a, "gone", None).await;
+    env.svc.cancel(Caller::Agent(&a), gone.id).await.unwrap();
+    let late = env.claimed(&a, "late", None).await;
+    assert!(matches!(
+        env.wait(&a, &late, WaitingOn::Task(gone.id)).await,
+        Err(TaskError::WaitOnClosed(TaskStatus::Cancelled))
+    ));
+    assert_eq!(env.get(&late).await.status, TaskStatus::Claimed);
 });
 
 // Completing the last child locks the parent row (it moves to review) and then takes the

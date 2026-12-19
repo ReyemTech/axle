@@ -58,7 +58,7 @@ async fn blocked_panel_says_why_and_what_unblocks_it() {
     let line = select_texts(&board, &format!("#task-{} .card-blocked", api.id));
     assert_eq!(line, ["Blocked: Needs the **new** column"]);
 
-    // A cancelled dependency does not unblock: the panel says so.
+    // A cancelled dependency unblocks it: the panel is gone.
     app.state
         .tasks
         .cancel(Caller::Human, schema.id)
@@ -67,13 +67,7 @@ async fn blocked_panel_says_why_and_what_unblocks_it() {
     let page = app
         .get(&format!("/ui/tasks/{}", api.id), Some(&cookie))
         .await;
-    assert!(
-        select_texts(&page, "#blocked .error")
-            .iter()
-            .any(|t| t.contains("Waiting on a cancelled task")),
-        "{}",
-        page.body
-    );
+    assert!(select_texts(&page, "#blocked").is_empty(), "{}", page.body);
 
     // Not blocked: no panel.
     let page = app

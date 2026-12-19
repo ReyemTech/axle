@@ -318,7 +318,7 @@ checks the tasks that depend on the task that moved. A
 | `deployed` | reaches Deployed, or is done |
 | `done` | is done |
 
-A cancelled blocker frees every blocked-by link, never a wait. Left out, `until` is
+A cancelled blocker frees every blocked-by link and every wait on it. Left out, `until` is
 `released` for a dependency on a task in another project whose Released stage is on and whose
 release source is not `none`, else `merged`. A project without a Released stage never
 releases, so a link waiting for `released` on one of its tasks is freed when that task is

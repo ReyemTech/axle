@@ -1028,8 +1028,8 @@ conversation.
   below), who blocked it and when, **Waiting on** (you, another task with its live status, or
   something outside Axle) and **What unblocks it**. When it waits on you the panel reads
   **Blocked on you** and has a reply box for the thread. A task waiting on another task is
-  unblocked when that task is done; one waiting on a cancelled task says so, since it will
-  never be unblocked that way.
+  unblocked when that task is done or cancelled; one still waiting on a cancelled task (blocked
+  before cancellations freed waiters) says so, since it will never be unblocked that way.
 - **Plan awaiting your approval** (when there is one): the latest plan as written, "Planned
   on &lt;model&gt;" or "Model not reported" under its heading line, its
   **Acceptance specs** table when it has [specs](specs.md) (marked as agent-written; you

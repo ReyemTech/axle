@@ -2252,7 +2252,7 @@ impl TaskService {
     ///
     /// Waiting on a task is refused when that task is done, cancelled, unknown, this task or
     /// one of its ancestors, or (through the tasks it waits on) waits on this task. When the
-    /// awaited task becomes `done`, this one is unblocked automatically (`complete`).
+    /// awaited task becomes `done` or `cancelled`, this one is unblocked automatically.
     pub async fn block_with(
         &self,
         caller: &Resolved,
@@ -2500,7 +2500,7 @@ impl TaskService {
             .iter()
             .map(|s| s.stage)
             .max();
-        if until.wait_satisfied(waited.status, own) {
+        if until.satisfied(waited.status, own) {
             return Err(TaskError::WaitAlreadySatisfied(target, until));
         }
         // Ancestors of `task`: a child waiting on its parent would never be unblocked.

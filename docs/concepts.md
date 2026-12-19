@@ -229,11 +229,11 @@ stateDiagram-v2
 A blocked task says what it **waits on**: the human (it shows in their *Needs you* strip as
 "Blocked on you"), another task, or something outside Axle in words, plus what would
 **unblock** it. The owner can update all three while it stays blocked. A task waiting on
-another task is unblocked automatically when that task is `done`: it goes back to `claimed`
+another task is unblocked automatically when that task is `done` or `cancelled`: it goes back to `claimed`
 with a fresh lease if its owner's session is live. If that session ended but the same agent
 (project, host and harness) has another live session, the task moves to that session,
 `claimed` with a fresh lease. Only when the agent has no live session does it go back to
-`open`. A note in its thread says which. A cancelled task unblocks nothing. Waits that could never end are refused:
+`open`. A note in its thread says which (and, for a cancelled task, that it was cancelled). Waits that could never end are refused:
 on itself, on its own parent or ancestor, on a closed task, or in a cycle.
 
 The owner can release a task from any status it holds (it goes back to `open`), and can

@@ -345,30 +345,36 @@ store_matrix!(
     }
 );
 
-store_matrix!(cancelled_frees_links_but_not_waits, |store: Arc<
-    dyn Store,
->| async move {
-    let env = Env::new(store).await;
-    let blocker = env.task(NIMBUS, "a").await;
-    let linked = env
-        .task_until(IAC, "linked", &[blocker.id], Some(DependUntil::Released))
-        .await;
-    let waiter = env.task(IAC, "waits").await;
-    let owner = env.session(IAC).await;
-    assert!(matches!(
-        env.tasks.claim(&owner, waiter.id).await.unwrap(),
-        ClaimOutcome::Claimed(_)
-    ));
-    env.wait_on(&owner, waiter.id, blocker.id, Some(DependUntil::Released))
-        .await
-        .unwrap();
-    env.clock.advance(Duration::seconds(1));
-    env.tasks.cancel(Caller::Human, blocker.id).await.unwrap();
-    assert!(env.unsatisfied(linked.id).await.is_empty());
-    assert_eq!(env.unblocked(linked.id).await[0].0["reached"], "cancelled");
-    let still = env.store.get_task(waiter.id).await.unwrap().unwrap();
-    assert_eq!(still.status, TaskStatus::Blocked, "a wait ignores a cancel");
-});
+store_matrix!(
+    cancelled_frees_links_and_waits,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let blocker = env.task(NIMBUS, "a").await;
+        let linked = env
+            .task_until(IAC, "linked", &[blocker.id], Some(DependUntil::Released))
+            .await;
+        let waiter = env.task(IAC, "waits").await;
+        let owner = env.session(IAC).await;
+        assert!(matches!(
+            env.tasks.claim(&owner, waiter.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        env.wait_on(&owner, waiter.id, blocker.id, Some(DependUntil::Released))
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(1));
+        env.tasks.cancel(Caller::Human, blocker.id).await.unwrap();
+        assert!(env.unsatisfied(linked.id).await.is_empty());
+        assert_eq!(env.unblocked(linked.id).await[0].0["reached"], "cancelled");
+        let freed = env.store.get_task(waiter.id).await.unwrap().unwrap();
+        assert_eq!(
+            freed.status,
+            TaskStatus::Claimed,
+            "a cancel frees a wait for any stage"
+        );
+        assert_eq!(freed.block, None);
+    }
+);
 
 store_matrix!(
     the_claim_gate_agrees_with_unsatisfied_blockers,

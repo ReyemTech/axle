@@ -990,16 +990,11 @@ impl DependUntil {
     /// Whether a blocker with `status` and own delivery stage `own_stage` satisfies a
     /// `blocked-by` link waiting for `self`: `done` and `cancelled` always do; otherwise its
     /// stage must rank at or above `self` (never for `Done`). The store's SQL rule
-    /// (`link_satisfied!`) is the same; a wait on a task (`waiting_on`) is not freed by a
-    /// cancellation, see [`DependUntil::wait_satisfied`].
+    /// (`link_satisfied!`) is the same, for `blocked-by` links and for waits on a task
+    /// (`waiting_on`) alike.
     pub fn satisfied(self, status: TaskStatus, own_stage: Option<DeliveryStage>) -> bool {
         matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
             || own_stage.is_some_and(|s| s.rank() >= self.rank())
-    }
-
-    /// `satisfied` for a block waiting on a task: a `cancelled` target does not free it.
-    pub fn wait_satisfied(self, status: TaskStatus, own_stage: Option<DeliveryStage>) -> bool {
-        status != TaskStatus::Cancelled && self.satisfied(status, own_stage)
     }
 }
 
