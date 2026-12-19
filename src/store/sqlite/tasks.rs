@@ -13,12 +13,12 @@ use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
-    RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult, SubtreeDone,
-    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TaskRequirements,
-    TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
-    incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source, priority_note,
-    priority_payload, projects_added_note, projects_added_payload, requirements_payload,
-    subtree_step,
+    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
+    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
+    priority_note, priority_payload, projects_added_note, projects_added_payload,
+    requirements_payload, subtree_step,
 };
 
 use super::SqliteStore;
@@ -1270,6 +1270,8 @@ impl SqliteStore {
             "SELECT t.id AS task_id,
                     (SELECT s.last_tool_call_at FROM sessions s
                       WHERE s.scope_id = ?1 AND s.id = t.owner_session_id) AS tool_at,
+                    (SELECT MAX(s.last_tool_call_at) FROM sessions s
+                      WHERE s.scope_id = ?1 AND s.agent_id = t.owner_agent_id) AS agent_tool_at,
                     (SELECT e.created_at FROM task_events e
                       WHERE e.scope_id = ?1 AND e.task_id = t.id
                         AND e.kind NOT IN ('needs_you_hidden', 'needs_you_restored')
@@ -1290,6 +1292,7 @@ impl SqliteStore {
                 Ok(TaskActivity {
                     task_id: uuid_of(row.try_get("task_id")?)?,
                     owner_tool_call_at: opt_ts(row, "tool_at")?,
+                    agent_tool_call_at: opt_ts(row, "agent_tool_at")?,
                     last_event_at: opt_ts(row, "event_at")?,
                     last_post_at: opt_ts(row, "post_at")?,
                 })
@@ -1451,6 +1454,42 @@ impl SqliteStore {
     ) -> StoreResult<Option<Transitioned>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
+        let done = transition_in(&mut tx, in_scope, req, None).await?;
+        if let Some(done) = &done {
+            enqueue_source_lifecycle_in(&mut tx, in_scope, &done.task, req.now).await?;
+        }
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    pub(super) async fn release_stale_holder(
+        &self,
+        guard: &StaleRelease,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        let in_scope = self.db.scope();
+        // One write transaction: SQLite runs no other write (a tool call's touch) until it
+        // ends, so the guard read here is the one the transition commits over.
+        let mut tx = self.db.write().await?;
+        let stale: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks t
+              WHERE t.scope_id = ?1 AND t.id = ?2 AND t.owner_session_id = ?3 AND t.version = ?4
+                AND t.status IN ('blocked', 'review')
+                AND (t.waiting_kind IS NULL OR t.waiting_kind = 'external')
+                AND NOT EXISTS (SELECT 1 FROM sessions s
+                                 WHERE s.scope_id = ?1 AND s.agent_id = t.owner_agent_id
+                                   AND s.last_tool_call_at > ?5)",
+        )
+        .bind(in_scope)
+        .bind(guard.task.to_string())
+        .bind(guard.owner.to_string())
+        .bind(guard.version)
+        .bind(ts::enc(guard.quiet_before))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stale.is_none() {
+            return Ok(None);
+        }
         let done = transition_in(&mut tx, in_scope, req, None).await?;
         if let Some(done) = &done {
             enqueue_source_lifecycle_in(&mut tx, in_scope, &done.task, req.now).await?;

@@ -14,12 +14,12 @@ use crate::store::{
     AddProjectsRequest, Blocker, CapabilityProfile, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, Cover, EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted,
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
-    RequirementsRequest, ReviseTaskEstimateRequest, StoreError, StoreResult, SubtreeDone,
-    SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder, TaskRequirements,
-    TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload, eligible,
-    incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source, priority_note,
-    priority_payload, projects_added_note, projects_added_payload, requirements_payload,
-    subtree_step,
+    RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
+    SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
+    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
+    priority_note, priority_payload, projects_added_note, projects_added_payload,
+    requirements_payload, subtree_step,
 };
 
 use super::PostgresStore;
@@ -1170,6 +1170,8 @@ impl PostgresStore {
             "SELECT t.id AS task_id,
                     (SELECT s.last_tool_call_at FROM sessions s
                       WHERE s.id = t.owner_session_id) AS tool_at,
+                    (SELECT MAX(s.last_tool_call_at) FROM sessions s
+                      WHERE s.agent_id = t.owner_agent_id) AS agent_tool_at,
                     (SELECT e.created_at FROM task_events e
                       WHERE e.task_id = t.id
                         AND e.kind NOT IN ('needs_you_hidden', 'needs_you_restored')
@@ -1187,6 +1189,7 @@ impl PostgresStore {
                 Ok(TaskActivity {
                     task_id: row.try_get::<Uuid, _>("task_id")?.into(),
                     owner_tool_call_at: row.try_get("tool_at")?,
+                    agent_tool_call_at: row.try_get("agent_tool_at")?,
                     last_event_at: row.try_get("event_at")?,
                     last_post_at: row.try_get("post_at")?,
                 })
@@ -1333,6 +1336,56 @@ impl PostgresStore {
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
         let mut tx = begin(&self.db).await?;
+        let done = transition_in(&mut tx, req, None).await?;
+        if let Some(done) = &done {
+            enqueue_source_lifecycle_in(&mut tx, &done.task, req.now).await?;
+        }
+        tx.commit().await?;
+        Ok(done)
+    }
+
+    pub(super) async fn release_stale_holder(
+        &self,
+        guard: &StaleRelease,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        let mut tx = begin(&self.db).await?;
+        // The lock order (see `TASK_LOCK`): a subtask's transition takes `TASK_LOCK` before
+        // any row lock.
+        if is_subtask(&mut tx, guard.task).await? {
+            task_lock(&mut tx).await?;
+        }
+        let Some(task) = task_locked(&mut tx, guard.task).await? else {
+            return Ok(None);
+        };
+        let Some(agent) = task.owner_agent_id else {
+            return Ok(None);
+        };
+        // `FOR SHARE` on every session of the owner's agent: a tool call (an UPDATE of one of
+        // them) in flight is waited for, so the guard's own snapshot below sees it, and one
+        // that starts later waits for this transaction.
+        sqlx::query("SELECT 1 FROM sessions WHERE agent_id = $1 FOR SHARE")
+            .bind(agent.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        let stale: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM tasks t
+              WHERE t.id = $1 AND t.owner_session_id = $2 AND t.version = $3
+                AND t.status IN ('blocked', 'review')
+                AND (t.waiting_kind IS NULL OR t.waiting_kind = 'external')
+                AND NOT EXISTS (SELECT 1 FROM sessions s
+                                 WHERE s.agent_id = t.owner_agent_id
+                                   AND s.last_tool_call_at > $4)",
+        )
+        .bind(guard.task.as_uuid())
+        .bind(guard.owner.as_uuid())
+        .bind(guard.version)
+        .bind(guard.quiet_before)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if stale.is_none() {
+            return Ok(None);
+        }
         let done = transition_in(&mut tx, req, None).await?;
         if let Some(done) = &done {
             enqueue_source_lifecycle_in(&mut tx, &done.task, req.now).await?;

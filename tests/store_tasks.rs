@@ -4299,3 +4299,160 @@ async fn status_and_parent_lists_use_an_index_sqlite() {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
 }
+
+/// `by` claims a new task and blocks it waiting on `waiting_on`.
+async fn blocked_on(env: &Env, by: &Resolved, waiting_on: Option<WaitingOn>) -> Task {
+    let t = env.task(by, Eligibility::default()).await;
+    claimed(env.svc.claim(by, t.id).await.unwrap());
+    env.svc
+        .block_with(
+            by,
+            t.id,
+            BlockInput {
+                reason: Some("waiting".into()),
+                waiting_on,
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+store_matrix!(stale_release_refused_when_owner_active, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mbp", "claude-code").await;
+    let task = blocked_on(&env, &a, None).await;
+    env.set_time(Duration::hours(25));
+    // A tool call after the caller read the task refuses the release.
+    env.store
+        .touch_tool_call(a.session.id, env.clock.now())
+        .await
+        .unwrap();
+    assert!(
+        env.svc
+            .release_stale_holder(&task, T0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let still = task_of(&env, task.id).await;
+    assert_eq!(still.status, TaskStatus::Blocked);
+    assert_eq!(still.owner_session_id, Some(a.session.id));
+
+    // Quiet since that call: released, with Axle's event and a note in the thread.
+    env.set_time(Duration::hours(50));
+    let released = env
+        .svc
+        .release_stale_holder(&still, T0 + Duration::hours(25))
+        .await
+        .unwrap()
+        .expect("released");
+    assert_eq!(released.status, TaskStatus::Open);
+    assert_eq!(released.owner_session_id, None);
+    assert_eq!(released.lease_expires_at, None);
+    let detail = env.svc.get(task.id).await.unwrap();
+    let ev = detail.events.last().unwrap();
+    assert_eq!(ev.kind, TaskEventKind::ForceReleased);
+    assert_eq!(ev.actor, Actor::Human);
+    assert_eq!(
+        ev.payload,
+        Some(serde_json::json!({"by": "stall", "quiet_hours": 25}))
+    );
+    let thread = env.store.task_thread(task.id).await.unwrap();
+    assert!(
+        thread
+            .iter()
+            .any(|m| m.kind == MessageKind::System && m.body.contains("25 hours")),
+        "{thread:?}"
+    );
+});
+
+store_matrix!(
+    stale_release_refused_when_another_session_is_active,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mbp", "claude-code").await;
+        let task = blocked_on(&env, &a, None).await;
+        env.set_time(Duration::hours(25));
+        // The same agent's fresh session (after /clear) keeps the agent's tasks.
+        let fresh = env.session("mbp", "claude-code").await;
+        assert_eq!(fresh.agent.id, a.agent.id);
+        assert_ne!(fresh.session.id, a.session.id);
+        assert!(
+            env.svc
+                .release_stale_holder(&task, T0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(task_of(&env, task.id).await.status, TaskStatus::Blocked);
+        // Another agent's activity does not count.
+        let other = env.session("other-host", "claude-code").await;
+        env.store
+            .touch_tool_call(other.session.id, env.clock.now())
+            .await
+            .unwrap();
+        let released = env
+            .svc
+            .release_stale_holder(&task, env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(released.map(|t| t.status), Some(TaskStatus::Open));
+    }
+);
+
+store_matrix!(
+    stale_release_refused_while_waiting_on_human_or_task,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mbp", "claude-code").await;
+        let other = env.task(&a, Eligibility::default()).await;
+        let on_human = blocked_on(&env, &a, Some(WaitingOn::Human)).await;
+        let on_task = blocked_on(&env, &a, Some(WaitingOn::Task(other.id))).await;
+        let external = blocked_on(&env, &a, Some(WaitingOn::External("the vendor".into()))).await;
+        env.set_time(Duration::hours(25));
+
+        let holders = axle::service::stalls::stale_holders(&*env.store)
+            .await
+            .unwrap();
+        let ids: Vec<TaskId> = holders.iter().map(|h| h.task.id).collect();
+        assert_eq!(
+            ids,
+            vec![external.id],
+            "only the external wait is a candidate"
+        );
+        assert_eq!(holders[0].quiet_since, T0);
+        assert!(!holders[0].unpushed, "no workspace recorded");
+
+        for t in [&on_human, &on_task] {
+            assert!(env.svc.release_stale_holder(t, T0).await.unwrap().is_none());
+            assert_eq!(task_of(&env, t.id).await.status, TaskStatus::Blocked);
+        }
+        let released = env.svc.release_stale_holder(&external, T0).await.unwrap();
+        assert_eq!(released.map(|t| t.status), Some(TaskStatus::Open));
+    }
+);
+
+store_matrix!(stale_release_keeps_an_approved_plan, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mbp", "claude-code").await;
+    let x = approved_and_running(&env, &a).await;
+    let blocked = env.svc.block(&a, x.id, "waiting").await.unwrap();
+    env.set_time(Duration::hours(25));
+    let released = env
+        .svc
+        .release_stale_holder(&blocked, T0)
+        .await
+        .unwrap()
+        .expect("released");
+    assert_eq!(released.status, TaskStatus::Open);
+    assert_eq!(released.plan_state, PlanState::Approved);
+    // The next claim goes straight to work.
+    let b = env.session("other-host", "claude-code").await;
+    let again = claimed(env.svc.claim(&b, x.id).await.unwrap());
+    assert_eq!(again.status, TaskStatus::Claimed);
+});

@@ -1289,6 +1289,15 @@ impl Store for PausingStore {
         self.inner.transition_task(req).await
     }
 
+    async fn release_stale_holder(
+        &self,
+        guard: &StaleRelease,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.before("release_stale_holder").await;
+        self.inner.release_stale_holder(guard, req).await
+    }
+
     async fn mark_done_subtree(
         &self,
         req: &SubtreeDoneRequest,

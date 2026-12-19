@@ -3458,6 +3458,86 @@ impl TaskService {
         Ok(task)
     }
 
+    /// The lifecycle policy's decision on a stale holder of a task in `project`
+    /// (`LifecyclePolicy::stall`); `service::stalls::apply` carries it out.
+    pub fn stall_decision(
+        &self,
+        project: ProjectId,
+        input: &crate::service::lifecycle::StallInput,
+    ) -> crate::service::lifecycle::StallDecision {
+        self.lifecycle.stall(project, input)
+    }
+
+    /// The stall policy's release (`LifecyclePolicy::stall`): takes a `blocked` or `review`
+    /// task from a holder whose agent made no tool call in any session after `quiet_before`,
+    /// and reopens it (an approved plan is kept). Guarded in the store on the owner and
+    /// version read in `task`, on the quiet time, and on what it waits on (never a task
+    /// waiting on the human or on another task); `None` when the guard missed. The event is
+    /// Axle's `force_released` with the payload `{"by": "stall", "quiet_hours"}`, written
+    /// with a note in the task's thread.
+    pub async fn release_stale_holder(
+        &self,
+        task: &Task,
+        quiet_before: time::OffsetDateTime,
+    ) -> Result<Option<Task>, TaskError> {
+        let Some(owner) = task.owner_session_id else {
+            return Ok(None);
+        };
+        let now = self.clock.now();
+        let hours = (now - quiet_before).whole_hours();
+        let note = format!(
+            "Released by Axle: no session of its holder made a tool call for {hours} hour{}.",
+            if hours == 1 { "" } else { "s" }
+        );
+        let message = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Task(task.id),
+            subject: Some("Released a stale holder".to_string()),
+            body: format!("{note} The task is open again for any agent to claim."),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let req = TransitionRequest {
+            owner: Some(owner),
+            version: Some(task.version),
+            event: self.event(
+                task.id,
+                Actor::Human,
+                TaskEventKind::ForceReleased,
+                Some(note.clone()),
+                Some(serde_json::json!({ "by": "stall", "quiet_hours": hours })),
+            ),
+            ..self.unowned_request(
+                task.id,
+                Actor::Human,
+                None,
+                &[TaskStatus::Blocked, TaskStatus::Review],
+                TaskStatus::Open,
+                true,
+                TaskEventKind::ForceReleased,
+                Some((note, message)),
+            )
+        };
+        let guard = crate::store::StaleRelease {
+            task: task.id,
+            owner,
+            version: task.version,
+            quiet_before,
+        };
+        let Some(done) = self.store.release_stale_holder(&guard, &req).await? else {
+            return Ok(None);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        self.reroute(&done.task).await;
+        Ok(Some(done.task))
+    }
+
     /// Autonomy's stop: blocks `id` on the human after `nudges` resume nudges without progress
     /// since `since` (the count's re-arm point). Only from `claimed`, only while `owner` still
     /// holds it at `version`, and only when no progress or re-arm was recorded since `since`

@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use time::Duration;
 
 use crate::delivery::engine::model::PrSnapshot;
-use crate::domain::{ProjectId, ScopeId, Task};
+use crate::domain::{ProjectId, ScopeId, Task, TaskStatus};
 use crate::service::autonomy::rules::{ResumeAction, ResumeInput, resume_decision};
 use crate::service::handoff::rules::{ContextInput, Mode as ResetMode, context_due, task_done_due};
 
@@ -103,6 +103,56 @@ pub enum HandoffInput<'a> {
     TaskDone(&'a TaskDoneInput),
 }
 
+/// What the stale-holder check looks at for one held `blocked` or `review` task
+/// (`service::stalls::stale_holders`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StallInput {
+    pub status: TaskStatus,
+    /// How long no session of the holder's agent made a tool call.
+    pub quiet: Duration,
+    /// `work.stall_release_hours` (0: never release).
+    pub release_hours: u32,
+    /// The holder's worktree has work no other host can reach: a workspace is recorded, no
+    /// clean push is, and no PR is open.
+    pub unpushed: bool,
+}
+
+impl StallInput {
+    pub fn new(status: TaskStatus, quiet: Duration, release_hours: u32, unpushed: bool) -> Self {
+        Self {
+            status,
+            quiet,
+            release_hours,
+            unpushed,
+        }
+    }
+}
+
+/// What to do about a stale holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StallDecision {
+    /// Leave the task with its holder.
+    Nothing,
+    /// Take the task from its holder and reopen it (`TaskService::release_stale_holder`).
+    Release,
+}
+
+/// The built-in stall decision: release a `blocked` task once its holder has been quiet for
+/// `release_hours` (never at 0, and never with unpushed work); a `review` task is left alone.
+pub fn stall_decision(input: &StallInput) -> StallDecision {
+    let due = input.release_hours > 0
+        && input.status == TaskStatus::Blocked
+        && !input.unpushed
+        && input.quiet >= Duration::hours(i64::from(input.release_hours));
+    if due {
+        StallDecision::Release
+    } else {
+        StallDecision::Nothing
+    }
+}
+
 /// The lifecycle decisions a deployment may change. Every method is synchronous and pure
 /// over its inputs; each default is the built-in behaviour, so a policy overrides only what
 /// it changes (or calls `BuiltinPolicy` to fall back).
@@ -147,6 +197,14 @@ pub trait LifecyclePolicy: Send + Sync {
     fn may_release(&self, ctx: &PolicyCtx, task: &Task, by: ReleaseBy) -> bool {
         let _ = (ctx, task, by);
         true
+    }
+
+    /// What to do about a `blocked` or `review` task whose holder's agent has been quiet
+    /// (`stall_decision`). The store still refuses a release while the task waits on the human
+    /// or another task, or once any session of the holder's agent made a tool call.
+    fn stall(&self, ctx: &PolicyCtx, input: &StallInput) -> StallDecision {
+        let _ = ctx;
+        stall_decision(input)
     }
 
     /// Whether a handoff trigger asks the session to save its context now
@@ -261,6 +319,10 @@ impl Lifecycle {
             .may_release(&self.ctx(Some(task.project_id)), task, by)
     }
 
+    pub fn stall(&self, project: ProjectId, input: &StallInput) -> StallDecision {
+        self.policy().stall(&self.ctx(Some(project)), input)
+    }
+
     pub fn handoff(&self, project: Option<ProjectId>, input: &HandoffInput<'_>) -> bool {
         self.policy().handoff(&self.ctx(project), input)
     }
@@ -299,6 +361,34 @@ mod tests {
         l.set_scope(Some(a));
         l.set_scope(Some(b));
         assert_eq!(l.ctx(None).scope, Some(a));
+    }
+
+    #[test]
+    fn builtin_stall_releases_only_quiet_blocked_tasks_when_enabled() {
+        let h = |n| Duration::hours(n);
+        let d = |status, quiet, hours, unpushed| {
+            stall_decision(&StallInput::new(status, quiet, hours, unpushed))
+        };
+        assert_eq!(
+            d(TaskStatus::Blocked, h(24), 24, false),
+            StallDecision::Release
+        );
+        assert_eq!(
+            d(TaskStatus::Blocked, h(23), 24, false),
+            StallDecision::Nothing
+        );
+        assert_eq!(
+            d(TaskStatus::Blocked, h(999), 0, false),
+            StallDecision::Nothing
+        );
+        assert_eq!(
+            d(TaskStatus::Blocked, h(48), 24, true),
+            StallDecision::Nothing
+        );
+        assert_eq!(
+            d(TaskStatus::Review, h(48), 24, false),
+            StallDecision::Nothing
+        );
     }
 
     #[test]

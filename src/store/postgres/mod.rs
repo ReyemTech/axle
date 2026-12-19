@@ -1663,6 +1663,14 @@ impl Store for PostgresStore {
         PostgresStore::transition_task(self, req).await
     }
 
+    async fn release_stale_holder(
+        &self,
+        guard: &crate::store::StaleRelease,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        PostgresStore::release_stale_holder(self, guard, req).await
+    }
+
     async fn mark_done_subtree(
         &self,
         req: &SubtreeDoneRequest,

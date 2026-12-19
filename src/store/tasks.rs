@@ -92,12 +92,27 @@ impl TaskRequirements {
     }
 }
 
+/// The guard of a stale holder's release (`Store::release_stale_holder`), checked in the
+/// same transaction as the transition. Quiet time is the owner's agent's, not its session's:
+/// a fresh session of the same agent (after `/clear`) keeps the agent's tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleRelease {
+    pub task: TaskId,
+    pub owner: SessionId,
+    pub version: i64,
+    /// A tool call by any session of the owner's agent after this refuses the release.
+    pub quiet_before: OffsetDateTime,
+}
+
 /// What `Store::task_activity` reads for one task: the inputs of its stall check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskActivity {
     pub task_id: TaskId,
     /// Its owner session's last tool call (`None`: no owner session, or no such session).
     pub owner_tool_call_at: Option<OffsetDateTime>,
+    /// The newest tool call of any session of its owner's agent (`None`: no owner agent, or
+    /// no session): the quiet time a stale holder's release is guarded on.
+    pub agent_tool_call_at: Option<OffsetDateTime>,
     /// Its newest event that is not a Needs you event (`TaskEventKind::is_needs_you`).
     pub last_event_at: Option<OffsetDateTime>,
     /// Its thread's newest message.

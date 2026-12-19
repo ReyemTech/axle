@@ -16,8 +16,10 @@ use std::collections::{HashMap, HashSet};
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Address, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskStatus,
+    Actor, Address, DelegationId, Importance, PrState, ProjectId, Task, TaskId, TaskPr, TaskStatus,
+    WaitingOn,
 };
+use crate::service::lifecycle::{StallDecision, StallInput};
 use crate::service::messages::{MessageError, MessageService, NewMessage};
 use crate::service::settings::AllEffective;
 use crate::service::tasks::{TaskError, TaskService};
@@ -171,6 +173,105 @@ fn task_activity(t: &Task, read: Option<&TaskActivity>) -> OffsetDateTime {
         .into_iter()
         .flatten()
         .fold(t.updated_at, OffsetDateTime::max)
+}
+
+/// A held `blocked` or `review` task, with what the stall policy decides on
+/// (`LifecyclePolicy::stall`). A task blocked on the human or on another task is never one.
+#[derive(Debug, Clone)]
+pub struct StaleHolder {
+    pub task: Task,
+    /// The newest tool call of any session of the holder's agent (the task's own update
+    /// time when there is none).
+    pub quiet_since: OffsetDateTime,
+    /// A workspace is recorded, no clean push is, and no PR is open: the work is only on the
+    /// holder's host.
+    pub unpushed: bool,
+    /// The task's current PR, if any.
+    pub pr: Option<TaskPr>,
+}
+
+impl StaleHolder {
+    /// The policy's input at `now`, under `work.stall_release_hours = release_hours`.
+    pub fn input(&self, now: OffsetDateTime, release_hours: u32) -> StallInput {
+        StallInput::new(
+            self.task.status,
+            now - self.quiet_since,
+            release_hours,
+            self.unpushed,
+        )
+    }
+}
+
+/// Every held `blocked` and `review` task that waits on nobody in Axle, the longest-quiet
+/// first. Quiet time is per agent, as `Store::release_stale_holder` guards it.
+pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
+    let mut held = Vec::new();
+    for status in [TaskStatus::Blocked, TaskStatus::Review] {
+        held.extend(
+            store
+                .list_tasks(&TaskFilter {
+                    status: Some(status),
+                    ..TaskFilter::default()
+                })
+                .await?
+                .into_iter()
+                .filter(|t| {
+                    t.owner_session_id.is_some()
+                        && !matches!(
+                            t.block.as_ref().and_then(|b| b.waiting_on.as_ref()),
+                            Some(WaitingOn::Human | WaitingOn::Task(_))
+                        )
+                }),
+        );
+    }
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<TaskId> = held.iter().map(|t| t.id).collect();
+    let activity: HashMap<TaskId, TaskActivity> = store
+        .task_activity(&ids)
+        .await?
+        .into_iter()
+        .map(|a| (a.task_id, a))
+        .collect();
+    let mut prs = crate::store::current_by_task(&store.task_prs(&ids).await?);
+    let mut out = Vec::with_capacity(held.len());
+    for task in held {
+        let pr = prs.remove(&task.id);
+        let pr_open = pr.as_ref().is_some_and(|p| p.state == PrState::Open);
+        let unpushed = !pr_open
+            && store.task_workspace(task.id).await?.is_some()
+            && store.task_push(task.id).await?.is_none_or(|p| p.unpushed);
+        let quiet_since = activity
+            .get(&task.id)
+            .and_then(|a| a.agent_tool_call_at)
+            .unwrap_or(task.updated_at);
+        out.push(StaleHolder {
+            task,
+            quiet_since,
+            unpushed,
+            pr,
+        });
+    }
+    out.sort_by_key(|h| (h.quiet_since, h.task.id));
+    Ok(out)
+}
+
+/// Applies the policy's `decision` on `holder`. A release is guarded on what `holder` read
+/// (owner, version, quiet time); `None` when nothing was done or the guard missed.
+pub async fn apply(
+    tasks: &TaskService,
+    holder: &StaleHolder,
+    decision: StallDecision,
+) -> Result<Option<Task>, TaskError> {
+    match decision {
+        StallDecision::Release => {
+            tasks
+                .release_stale_holder(&holder.task, holder.quiet_since)
+                .await
+        }
+        StallDecision::Nothing => Ok(None),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
