@@ -945,6 +945,14 @@ impl Store for MeteredStore {
         self.timed("get_session", self.inner.get_session(id)).await
     }
 
+    async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
+        self.timed(
+            "set_session_bundle_rev",
+            self.inner.set_session_bundle_rev(id, rev),
+        )
+        .await
+    }
+
     async fn list_sessions(
         &self,
         project: Option<ProjectId>,

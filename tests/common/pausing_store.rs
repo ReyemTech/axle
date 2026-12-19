@@ -631,6 +631,11 @@ impl Store for PausingStore {
         self.inner.get_session(id).await
     }
 
+    async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
+        self.before("set_session_bundle_rev").await;
+        self.inner.set_session_bundle_rev(id, rev).await
+    }
+
     async fn list_sessions(
         &self,
         project: Option<ProjectId>,

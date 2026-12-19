@@ -275,6 +275,14 @@ group adds one, clearing a name removes it), and the risk-tiers row can test a p
 the merged tiers and list what each chosen preset covers; see
 [Lists of globs](web-ui.md#lists-of-globs).
 
+### Agent instructions
+
+`agent.instructions` is text every agent session receives (see
+[Agent context](concepts.md#agent-context)). Set it on your defaults for every project, and
+on a project for that project; a project's text is added after yours, it does not replace
+it. Each layer holds at most 4,000 bytes (UTF-8); blank, the default, adds nothing. It works
+on SQLite and needs no repository.
+
 ### Findings embeddings
 
 `finding_list` searches findings notes by keyword. Embeddings add search by meaning: a

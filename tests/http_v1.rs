@@ -865,6 +865,96 @@ async fn session_project_reports_a_remote_waiting_for_adoption() {
 }
 
 #[tokio::test]
+async fn context_composes_both_layers_with_an_etag_and_answers_304() {
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app
+        .state
+        .store
+        .get_project_by_key("github.com/acme/platform-infra")
+        .await
+        .unwrap()
+        .unwrap();
+    let put = |scope: SettingScope, text: &'static str| {
+        let app = &app;
+        async move {
+            app.state
+                .store
+                .put_setting(
+                    scope,
+                    "agent.instructions",
+                    Some(&json!(text)),
+                    "human",
+                    app.now(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let get = |etag: Option<String>| {
+        let token = token.clone();
+        let app = &app;
+        async move {
+            let mut req = Request::get("/v1/context")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-axl-session", session.to_string());
+            if let Some(etag) = etag {
+                req = req.header(header::IF_NONE_MATCH, etag);
+            }
+            let res = app.call(req.body(Body::empty()).unwrap()).await;
+            let status = res.status();
+            let etag = res.headers()[header::ETAG].to_str().unwrap().to_string();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, etag, serde_json::from_slice::<Value>(&bytes).ok())
+        }
+    };
+    // Nothing set: blank instructions, still a rev.
+    let (status, etag, body) = get(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.unwrap();
+    assert_eq!(body["instructions"], "");
+    assert_eq!(
+        etag,
+        format!("\"{}\"", body["bundle_rev"].as_str().unwrap())
+    );
+
+    put(SettingScope::User, "Use conventional commits.").await;
+    put(
+        SettingScope::Project(project.id),
+        "Run just lint before a push.",
+    )
+    .await;
+    let (status, etag, body) = get(Some(etag)).await;
+    assert_eq!(status, StatusCode::OK, "a changed text is not a 304");
+    let body = body.unwrap();
+    let text = body["instructions"].as_str().unwrap();
+    let owner = text.find("Use conventional commits.").unwrap();
+    assert!(
+        owner < text.find("Run just lint before a push.").unwrap(),
+        "{text}"
+    );
+    let rev = body["bundle_rev"].as_str().unwrap().to_string();
+    assert_eq!(rev, axle::service::context::rev(text));
+    assert_eq!(
+        app.session(session).await.bundle_rev.as_deref(),
+        Some(rev.as_str())
+    );
+
+    // The same rev again: 304 with the same ETag, no body; a list and a weak tag match too.
+    let (status, again, body) = get(Some(etag.clone())).await;
+    assert_eq!(
+        (status, &again, body),
+        (StatusCode::NOT_MODIFIED, &etag, None)
+    );
+    let (status, ..) = get(Some(format!("\"other\", W/{etag}"))).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    let (status, ..) = get(Some("\"other\"".into())).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn register_then_heartbeat_reports_unread() {
     let app = app().await;
     let token = app.token().await;

@@ -124,7 +124,7 @@ impl Field {
 
 /// The page's sections: `(anchor id, title)`, in order. A key's section comes from its
 /// prefix ([`section_of`]), with the autonomy keys split out of `work.*`.
-pub const SECTIONS: [(&str, &str); 9] = [
+pub const SECTIONS: [(&str, &str); 10] = [
     ("interface", "Interface"),
     ("work", "Work and wake-ups"),
     ("autonomy", "Autonomy"),
@@ -134,6 +134,7 @@ pub const SECTIONS: [(&str, &str); 9] = [
     ("handoff", "Handoff"),
     ("findings", "Findings"),
     ("done", "Done"),
+    ("agent", "Agent context"),
 ];
 
 /// The section `key` is listed in.
@@ -147,6 +148,7 @@ pub fn section_of(key: &str) -> &'static str {
         "needs_you" => "needs-you",
         "handoff" => "handoff",
         "findings" => "findings",
+        "agent" => "agent",
         _ => "done",
     }
 }
@@ -895,6 +897,15 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             }
         }
         Kind::Text { .. } | Kind::Login => v.as_str().unwrap_or_default().to_string(),
+        Kind::Instructions => match v.as_str().map(str::trim).unwrap_or_default() {
+            "" => "None".into(),
+            t => format!(
+                "{} · {} of {} bytes",
+                t.lines().next().unwrap_or_default(),
+                t.len(),
+                crate::service::context::MAX_LAYER
+            ),
+        },
         Kind::EngineRules => {
             let pairs = engine_rules_text(v);
             if pairs.is_empty() {
@@ -1183,6 +1194,15 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
                 _ => "@codex review",
             },
             rows: 0,
+            ..Field::default()
+        }],
+        Kind::Instructions => vec![Field {
+            name: "value".into(),
+            label: "Value",
+            control: "textarea",
+            value: v.as_str().unwrap_or_default().to_string(),
+            placeholder: "Markdown every agent session should read",
+            rows: 10,
             ..Field::default()
         }],
         Kind::EngineRules => vec![Field {
@@ -1605,9 +1625,12 @@ fn untrimmed<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> &'
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
-            "value"
-        }
+        Kind::Bool
+        | Kind::Int { .. }
+        | Kind::Choice(_)
+        | Kind::Text { .. }
+        | Kind::Login
+        | Kind::Instructions => "value",
         // The empty group is always there, so `p0:name` is always posted.
         Kind::RiskPresets => "p0:name",
         Kind::LabelPolicy => "mode",
@@ -1635,7 +1658,7 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         },
         Kind::Choice(_) | Kind::Login => json!(get("value")),
         // A textarea posts its line breaks as CRLF; store them as LF.
-        Kind::Text { .. } => json!(get("value").replace("\r\n", "\n")),
+        Kind::Text { .. } | Kind::Instructions => json!(get("value").replace("\r\n", "\n")),
         Kind::DefaultView => json!({
             "page": get("page"),
             "layout": get("layout"),

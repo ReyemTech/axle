@@ -49,7 +49,7 @@
 {{ f.value }}</textarea>
         <span class="list-editor-check" id="{{ r.key }}-{{ f.name }}-check" data-list-editor-check aria-live="polite" hidden></span>
         {% else if f.control == "textarea" %}
-        <textarea id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}" rows="3" placeholder="{{ f.placeholder }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>{{ f.value }}</textarea>
+        <textarea id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}" rows="{% if f.rows > 0 %}{{ f.rows }}{% else %}3{% endif %}" placeholder="{{ f.placeholder }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>{{ f.value }}</textarea>
         {% else %}
         <input id="{{ r.key }}-{{ f.name }}" type="text" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" placeholder="{{ f.placeholder }}"{% if r.disabled_reason.is_some() %} disabled{% endif %}>
         {% endif %}

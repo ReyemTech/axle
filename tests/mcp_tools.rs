@@ -3653,8 +3653,38 @@ store_matrix!(
         assert_eq!(theirs["settings"]["review.max_rounds"]["source"], "user");
         let asked = ok(&other, "settings_get", json!({"project": PROJECT})).await;
         assert_eq!(asked["settings"]["review.max_rounds"]["value"], 3);
+        for (scope, text) in [
+            (SettingScope::User, "Owner text."),
+            (SettingScope::Project(project.id), "Project text."),
+        ] {
+            settings::set(
+                &*server.store,
+                now,
+                scope,
+                "agent.instructions",
+                &json!(text),
+            )
+            .await
+            .unwrap();
+        }
         let me = ok(&agent, "whoami", json!({})).await;
         assert_eq!(me["settings"]["review.max_rounds"]["value"], 3);
+        // The composed instructions, the owner's layer first, and their rev.
+        let text = me["context"]["instructions"].as_str().unwrap();
+        assert!(
+            text.find("Owner text.").unwrap() < text.find("Project text.").unwrap(),
+            "{me}"
+        );
+        assert_eq!(
+            me["context"]["bundle_rev"],
+            json!(axle::service::context::rev(text))
+        );
+        let theirs = ok(&other, "whoami", json!({})).await;
+        let text = theirs["context"]["instructions"].as_str().unwrap();
+        assert!(
+            text.contains("Owner text.") && !text.contains("Project text."),
+            "{theirs}"
+        );
         assert_eq!(
             me["guardrails"],
             json!({"enforce": "off", "command": "axl check"})

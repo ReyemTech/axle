@@ -3997,6 +3997,187 @@ store_matrix!(
     }
 );
 
+impl Live {
+    /// Sets the owner's and the project's `agent.instructions`.
+    async fn instruct(&self, owner: &str, project: &str) {
+        use axle::settings::SettingScope;
+        let id = self
+            .state
+            .store
+            .get_project_by_key("github.com/acme/platform-infra")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        for (scope, text) in [
+            (SettingScope::User, owner),
+            (SettingScope::Project(id), project),
+        ] {
+            self.state
+                .store
+                .put_setting(
+                    scope,
+                    "agent.instructions",
+                    Some(&json!(text)),
+                    "human",
+                    time::OffsetDateTime::now_utc(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+store_matrix!(
+    session_start_fits_the_budget_with_full_instructions_and_keeps_the_handoff,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        // Both layers at their cap, with quotes that grow when escaped.
+        let layer =
+            |who: &str| format!("{who} says \"do this\".\n").repeat(200)[..4_000].to_string();
+        l.instruct(&layer("owner"), &layer("project")).await;
+        for i in 0..10 {
+            l.hold(&format!("{i} {}", "a \"long\" task title ".repeat(9)))
+                .await;
+        }
+        l.send("from the owner", "keep this one", Importance::Normal)
+            .await;
+        l.flood(100, Importance::Urgent).await;
+        let run = |input: Value| {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    hook_envs(
+                        &h,
+                        &["session-start"],
+                        &input.to_string(),
+                        Some(&t),
+                        SLOW_OK,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let human = "[from the human owner, via the Axle UI] keep this one";
+
+        // A fresh start: the rules, then the instructions cut to fit with the pointer.
+        let ctx = within_budget(&run(json!({"source": "startup"})).await, "SessionStart");
+        assert!(
+            ctx.starts_with(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        assert!(
+            ctx.contains("Axle instructions from the owner (bundle_rev "),
+            "{ctx}"
+        );
+        assert!(ctx.contains("owner says \"do this\"."), "{ctx}");
+        assert!(ctx.contains(axle::hook::instructions::CUT), "{ctx}");
+        assert!(ctx.contains(human), "{ctx}");
+        assert!(ctx.contains("You hold: "), "{ctx}");
+        // The session row names the rev it received.
+        let rev = l
+            .state
+            .store
+            .get_session(l.session)
+            .await
+            .unwrap()
+            .unwrap()
+            .bundle_rev
+            .expect("recorded");
+        assert!(ctx.contains(&format!("(bundle_rev {rev})")), "{ctx}");
+
+        // A compaction: only the pointer.
+        let ctx = within_budget(&run(json!({"source": "compact"})).await, "SessionStart");
+        assert!(
+            ctx.contains(&format!("Axle instructions (bundle_rev {rev}):")),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("owner says"), "{ctx}");
+
+        // A 32 KiB handoff on /clear keeps its block and the room for future rules.
+        l.saved_handoff(&"## Notes\nmore \"detail\" here\n".repeat(1100))
+            .await;
+        let o = run(json!({"source": "clear", "session_id": "claude-new-1"})).await;
+        assert!(
+            o.stdout.len() <= HOOK_BUDGET - 400,
+            "{} bytes",
+            o.stdout.len()
+        );
+        let ctx = within_budget(&o, "SessionStart");
+        assert!(ctx.contains("Session handoff from Axle"), "{ctx}");
+        assert!(
+            ctx.contains(axle::service::handoff::text::CONTINUES),
+            "{ctx}"
+        );
+        assert!(ctx.contains(human), "{ctx}");
+    }
+);
+
+store_matrix!(
+    session_start_instructions_fall_back_to_the_cache_then_the_rules,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live(store, &home.0).await;
+        l.instruct("Owner rule one.", "Project rule two.").await;
+        let run = || {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    hook_envs(
+                        &h,
+                        &["session-start"],
+                        r#"{"source":"startup"}"#,
+                        Some(&t),
+                        SLOW_OK,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let ctx = within_budget(&run().await, "SessionStart");
+        assert!(
+            ctx.contains("Owner rule one.") && ctx.contains("Project rule two."),
+            "{ctx}"
+        );
+        let cache = home
+            .0
+            .join(".axl/cache/github.com/acme/platform-infra/context.json");
+        assert!(cache.exists());
+
+        // The server is gone: the cached text, after the rules.
+        write_session(
+            &home.0,
+            l.session,
+            "http://127.0.0.1:9",
+            "github.com/acme/platform-infra",
+        );
+        let ctx = within_budget(&run().await, "SessionStart");
+        assert!(
+            ctx.starts_with(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        assert!(
+            ctx.contains("Owner rule one.") && ctx.contains("Project rule two."),
+            "{ctx}"
+        );
+
+        // A cache whose digest no longer matches its text: the compiled rules alone.
+        let tampered = std::fs::read_to_string(&cache)
+            .unwrap()
+            .replace("Owner rule one.", "Owner rule ONE.");
+        std::fs::write(&cache, tampered).unwrap();
+        let ctx = within_budget(&run().await, "SessionStart");
+        assert!(
+            ctx.starts_with(axle::install::INSTRUCTIONS.trim_end()),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("Axle instructions"), "{ctx}");
+    }
+);
+
 store_matrix!(
     prompt_submit_fits_the_budget_and_keeps_the_human,
     |store: Arc<dyn Store>| async move {

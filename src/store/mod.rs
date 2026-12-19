@@ -1015,6 +1015,9 @@ pub trait Store: Send + Sync {
     /// life, which matters for clients without a heartbeating bridge).
     async fn touch_tool_call(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()>;
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>>;
+    /// Records the agent instructions' digest the session received (`service::context`);
+    /// `NotFound` for an unknown session.
+    async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()>;
     /// `get_session` of every listed id, in one read: the sessions that exist, in no order.
     async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>>;
     /// Sessions with their agents, oldest first. `Some(p)`: only agents whose home project

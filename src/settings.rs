@@ -129,6 +129,9 @@ pub enum Kind {
     LabelPolicy,
     /// `{"<harness>": "<model>" | "best"}`: the model each harness plans on.
     PlanningModels,
+    /// Agent instructions (`service::context`): free text like `Text`, capped at
+    /// `context::MAX_LAYER` UTF-8 bytes, since that is what the hook budget counts.
+    Instructions,
 }
 
 /// One registered key.
@@ -186,6 +189,7 @@ impl KeySpec {
             Kind::RiskPresets => risk_presets(v),
             Kind::LabelPolicy => label_policy(v),
             Kind::PlanningModels => planning_models(v),
+            Kind::Instructions => instructions(v),
         }
     }
 }
@@ -962,6 +966,17 @@ pub static KEYS: [KeySpec; 64] = [
         default: || json!("herdr"),
     },
     KeySpec {
+        key: "agent.instructions",
+        label: "Agent instructions",
+        help: "Text every agent session receives at start and in whoami, after Axle's own \
+               rules. A project's text is added after yours, under its own heading; it does \
+               not replace it. At most 4,000 bytes each.",
+        kind: Kind::Instructions,
+        per_project: true,
+        enforced: true,
+        default: || json!(""),
+    },
+    KeySpec {
         key: "findings.embeddings_provider",
         label: "Findings search embeddings",
         help: "Which embeddings service ranks finding_list searches by meaning as well as by \
@@ -1655,6 +1670,19 @@ fn text(v: &Value, max: usize) -> Result<Value, String> {
         return Err("must not hold control characters".to_string());
     }
     Ok(json!(s))
+}
+
+/// Like `text`, but blank is allowed (no instructions, the default) and the cap is in bytes.
+fn instructions(v: &Value) -> Result<Value, String> {
+    use crate::service::context::MAX_LAYER;
+    if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(json!(""));
+    }
+    let ok = text(v, MAX_LAYER)?;
+    if ok.as_str().map_or(0, str::len) > MAX_LAYER {
+        return Err(format!("must be at most {MAX_LAYER} bytes"));
+    }
+    Ok(ok)
 }
 
 /// The longest GitHub login.

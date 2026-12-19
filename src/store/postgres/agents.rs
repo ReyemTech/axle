@@ -234,6 +234,20 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub(super) async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query("UPDATE sessions SET bundle_rev = $1 WHERE id = $2")
+            .bind(rev)
+            .bind(id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("session"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn touch_tool_call(
         &self,
         id: SessionId,

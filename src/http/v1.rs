@@ -61,6 +61,7 @@ pub fn routes() -> Router<AppState> {
         .route("/checks", post(checks))
         .route("/resume", post(resume))
         .route("/project", get(session_project))
+        .route("/context", get(session_context))
         .route("/usage", post(usage))
         .route("/limits", post(limits))
         .route("/models", post(models))
@@ -872,6 +873,52 @@ async fn session_project(
         local_host: p.local_host,
         adopt_key: p.adopt_key,
     })))
+}
+
+// ---------------------------------------------------------------- context
+
+/// The agent instructions the session's project composes (`service::context`), for the
+/// SessionStart hook: `{instructions, bundle_rev}` with the rev as a strong ETag, or `304`
+/// when `If-None-Match` names it. Either way the session row records the rev.
+async fn session_context(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Result<Response, ApiError> {
+    use crate::service::context;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    let effective = settings::effective(&*state.store, r.project.as_ref().map(|p| p.id))
+        .await
+        .map_err(ApiError::internal)?;
+    let c = context::compose(&effective);
+    context::record(&*state.store, &r.session, &c)
+        .await
+        .map_err(ApiError::internal)?;
+    let etag = format!("\"{}\"", c.bundle_rev);
+    let matched = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .map(|t| t.trim().trim_start_matches("W/"))
+                .any(|t| t == etag || t == "*")
+        });
+    let mut res = if matched {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(c).into_response()
+    };
+    let h = res.headers_mut();
+    h.insert(
+        axum::http::header::ETAG,
+        axum::http::HeaderValue::from_str(&etag).map_err(ApiError::internal)?,
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    Ok(res)
 }
 
 // ---------------------------------------------------------------- usage

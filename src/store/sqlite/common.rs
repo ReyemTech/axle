@@ -169,6 +169,7 @@ pub(super) fn session_from(row: &SqliteRow) -> StoreResult<Session> {
         wake_until: opt_ts(row, "wake_until")?,
         last_woken_at: opt_ts(row, "last_woken_at")?,
         run_id: row.try_get("run_id")?,
+        bundle_rev: row.try_get("bundle_rev")?,
     })
 }
 
@@ -1686,7 +1687,7 @@ macro_rules! session_cols {
     () => {
         "s.id, s.agent_id, s.token_id, s.started_at, s.last_heartbeat_at, s.last_tool_call_at,
          s.turn_state, s.turn_state_at, s.wake_channel, s.wake_task_id, s.wake_until,
-         s.last_woken_at, s.run_id"
+         s.last_woken_at, s.run_id, s.bundle_rev"
     };
 }
 

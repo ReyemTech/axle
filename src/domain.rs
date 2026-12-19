@@ -255,6 +255,8 @@ pub struct Session {
     pub last_woken_at: Option<OffsetDateTime>,
     /// Set on sessions started by a headless run.
     pub run_id: Option<String>,
+    /// The digest of the agent instructions it last received (`service::context`).
+    pub bundle_rev: Option<String>,
 }
 
 /// A bearer token as listed to the admin (the plaintext is shown once, at creation, and

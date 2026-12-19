@@ -1068,6 +1068,10 @@ impl Store for PostgresStore {
         PostgresStore::get_session(self, id).await
     }
 
+    async fn set_session_bundle_rev(&self, id: SessionId, rev: &str) -> StoreResult<()> {
+        PostgresStore::set_session_bundle_rev(self, id, rev).await
+    }
+
     async fn list_sessions(
         &self,
         project: Option<ProjectId>,

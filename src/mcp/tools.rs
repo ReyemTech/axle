@@ -1172,6 +1172,8 @@ impl AxleMcp {
         }
         let effective =
             settings::effective(&*self.state.store, me.project.as_ref().map(|p| p.id)).await?;
+        let context = crate::service::context::compose(&effective);
+        crate::service::context::record(&*self.state.store, &me.session, &context).await?;
         let now = self.state.clock.now();
         let review_local = crate::service::review_local::review_local(
             &*self.state.store,
@@ -1196,6 +1198,9 @@ impl AxleMcp {
                 "turn_state": me.session.turn_state,
             },
             "settings": effective.to_json(),
+            // Agent instructions (docs/concepts.md, "Agent context"): what SessionStart
+            // injects, whole here; follow them after Axle's own rules.
+            "context": context,
             "review_local": review_local,
             // Guardrails (docs/guardrails.md): what to run before pushing, and what
             // task_complete does without a passing result.

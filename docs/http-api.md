@@ -26,6 +26,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/tasks` | bearer token | Filtered, paginated task list |
 | `GET /v1/metrics` | bearer token | Process metrics for the selected project and period |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
+| `GET /v1/context` | bearer token | The session's [agent instructions](concepts.md#agent-context) with an ETag, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
@@ -351,9 +352,20 @@ no install record gets the full `axl install`.
 It refuses to run as root unless `AXL_ALLOW_ROOT=1`, and asks before sending a token over
 plain `http://` to a non-loopback host.
 
+### `GET /v1/context`
+
+The [agent instructions](concepts.md#agent-context) the session's project composes:
+`{"instructions": "<text>", "bundle_rev": "<16 hex>"}`. `instructions` is the owner's
+`agent.instructions`, then the project's, each under its own heading, at most 8,192 bytes;
+blank when neither is set. `bundle_rev` is the first 16 hex characters of the text's
+SHA-256. The answer carries `ETag: "<bundle_rev>"` and `Cache-Control: no-cache`; a request
+whose `If-None-Match` names that tag (or `*`) gets `304 Not Modified` with no body. Either
+way the session row records the `bundle_rev`. The session is named like the other session
+reads (below).
+
 ## Naming the session
 
-The session reads (`GET /v1/session`, `/v1/project`, `/v1/leases`, `/v1/inbox/summary`,
+The session reads (`GET /v1/session`, `/v1/project`, `/v1/context`, `/v1/leases`, `/v1/inbox/summary`,
 `/v1/tasks` and `/v1/events`) take the session from the `X-Axl-Session` header:
 
 ```sh
