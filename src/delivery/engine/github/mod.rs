@@ -587,10 +587,40 @@ impl GithubForge {
                     }
                     snap.change.merge_hunks = Some(ranges);
                 }
+                snap.change.merge_base_hunks = merge_base_hunks(&patch);
             }
         }
         Ok(snap)
     }
+}
+
+/// The base-side changed ranges of a merge commit's patch, keyed by each file's path before
+/// the merge (`hunks::parse_diff`, unwidened); `None` past the same caps as the new side.
+fn merge_base_hunks(patch: &str) -> Option<Vec<crate::store::DeliveryMergeHunkRange>> {
+    let files = crate::delivery::hunks::parse_diff(patch);
+    let lines = files
+        .iter()
+        .flat_map(|f| &f.ranges)
+        .map(|(start, end)| end.saturating_sub(*start).saturating_add(1))
+        .fold(0u32, u32::saturating_add);
+    if files.len() > MAX_MERGE_HUNK_FILES || lines > MAX_MERGE_HUNK_LINES {
+        return None;
+    }
+    Some(
+        files
+            .into_iter()
+            .flat_map(|f| {
+                let path = f.old_path.unwrap_or(f.path);
+                f.ranges.into_iter().map(move |(start_line, end_line)| {
+                    crate::store::DeliveryMergeHunkRange {
+                        path: path.clone(),
+                        start_line,
+                        end_line,
+                    }
+                })
+            })
+            .collect(),
+    )
 }
 
 /// How long a repository whose merge-queue fields GitHub refused is read without them

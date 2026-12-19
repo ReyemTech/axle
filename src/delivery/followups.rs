@@ -14,7 +14,9 @@
 //!   It follows up, in this order, the most recent earlier merge of the same repo that its
 //!   description names (`Fixes #N`, `Closes #N`, `Resolves #N`, `Follow-up to #N`: a
 //!   `body` link), whose task its own task follows up (a child or a `follow-up` link: a
-//!   `task` link), or that shares a changed file with it (lockfiles and `CHANGELOG.md`
+//!   `task` link), whose changed lines it changes again (its base-side ranges overlap the
+//!   merge's new-side ranges in the same file: a `hunk` link; both sides must be recorded),
+//!   or that shares a changed file with it (lockfiles and `CHANGELOG.md`
 //!   ignored; no link: a possible follow-up, which the metrics do not count). A merge whose
 //!   task its task follows up, when its task was created at or before that merge (planned
 //!   work), is never followed up by it.
@@ -130,6 +132,9 @@ pub enum FollowupLink {
     Task,
     /// The fix's description names the merge (`Fixes #N`, `Follow-up to #N`).
     Body,
+    /// The fix changes lines the merge changed: its base-side ranges overlap the merge's
+    /// new-side ranges in the same file.
+    Hunk,
 }
 
 impl FollowupLink {
@@ -137,6 +142,7 @@ impl FollowupLink {
         match self {
             FollowupLink::Task => "task",
             FollowupLink::Body => "body",
+            FollowupLink::Hunk => "hunk",
         }
     }
 
@@ -144,6 +150,7 @@ impl FollowupLink {
         match s {
             "task" => Some(FollowupLink::Task),
             "body" => Some(FollowupLink::Body),
+            "hunk" => Some(FollowupLink::Hunk),
             _ => None,
         }
     }
@@ -291,6 +298,23 @@ pub struct MergeFacts {
     /// The merges whose task its own task follows up (a child or a `follow-up` link), each
     /// with whether that was planned: its task was created at or before that merge.
     pub task_of: Vec<(i64, bool)>,
+    /// The merge commit's new-side changed ranges, `(path, start, end)` (1-based, inclusive);
+    /// empty when not recorded.
+    pub new_ranges: Vec<(String, u32, u32)>,
+    /// The merge commit's base-side changed ranges, `(base path, start, end)`; empty when
+    /// not recorded.
+    pub base_ranges: Vec<(String, u32, u32)>,
+}
+
+/// Whether `fix` changes lines `m` changed: a base-side range of `fix` overlaps a new-side
+/// range of `m` in the same file (inclusive bounds; touching ends overlap, adjacent ranges
+/// do not).
+fn hunks_overlap(fix: &MergeFacts, m: &MergeFacts) -> bool {
+    fix.base_ranges.iter().any(|(p, s, e)| {
+        m.new_ranges
+            .iter()
+            .any(|(mp, ms, me)| mp == p && s <= me && ms <= e)
+    })
 }
 
 /// The merge a follow-up credits, and how.
@@ -360,6 +384,7 @@ pub fn link(f: &MergeFacts, merges: &[MergeFacts]) -> Option<FollowUp> {
                 Some(FollowupLink::Task),
             )
         })
+        .or_else(|| pick(&|m| hunks_overlap(f, m), Some(FollowupLink::Hunk)))
         .or_else(|| pick(&|m| m.files.iter().any(|p| f.files.contains(p)), None))
 }
 
@@ -383,9 +408,11 @@ pub struct MergeOutcome {
     pub number: i64,
     pub merged_at: OffsetDateTime,
     pub reverted: bool,
-    /// Fixed forward by a linked fix (a task or body link); a shared file alone does not
-    /// count.
+    /// Fixed forward by a linked fix (a task, body or hunk link); a shared file alone does
+    /// not count.
     pub fixed_forward: bool,
+    /// Fixed forward by a fix with a hunk link (also counted in `fixed_forward`).
+    pub fixed_by_hunk: bool,
 }
 
 /// The follow-up counts of the merges in one window.
@@ -397,6 +424,8 @@ pub struct FollowupCounts {
     pub followed_up: i64,
     pub reverted: i64,
     pub fixed_forward: i64,
+    /// Merges fixed forward by a fix with a hunk link (part of `fixed_forward`).
+    pub fixed_by_hunk: i64,
     /// File-only fix-forward candidates, not included in `followed_up`.
     pub possible_followups: i64,
     /// Merges with recorded changed-file data.
@@ -425,6 +454,7 @@ pub fn count(
         c.followed_up += i64::from(o.reverted || o.fixed_forward);
         c.reverted += i64::from(o.reverted);
         c.fixed_forward += i64::from(o.fixed_forward);
+        c.fixed_by_hunk += i64::from(o.fixed_by_hunk);
     }
     c
 }
@@ -449,6 +479,8 @@ mod tests {
             files: files.iter().map(|s| s.to_string()).collect(),
             refs: Vec::new(),
             task_of: Vec::new(),
+            new_ranges: Vec::new(),
+            base_ranges: Vec::new(),
         }
     }
 
@@ -636,6 +668,48 @@ mod tests {
     }
 
     #[test]
+    fn fix_forward_hunk_links_need_overlapping_ranges() {
+        let r = |p: &str, s, e| (p.to_string(), s, e);
+        let mut a = merge(1, T0, "feat: a", &["a.rs", "b.rs"]);
+        a.new_ranges = vec![r("a.rs", 10, 20), r("b.rs", 1, 3)];
+        let b = merge(2, T0 + Duration::hours(1), "feat: b", &["a.rs"]);
+        let mut fix = merge(3, T0 + Duration::days(1), "fix: a", &["a.rs"]);
+        let got = |a: &MergeFacts, f: &MergeFacts| {
+            link(f, &[a.clone(), b.clone(), f.clone()]).map(|l| (l.of, l.link))
+        };
+        assert_eq!(got(&a, &fix), Some((2, None)), "no ranges: file only");
+        fix.base_ranges = vec![r("a.rs", 20, 22)];
+        assert_eq!(
+            got(&a, &fix),
+            Some((1, Some(FollowupLink::Hunk))),
+            "overlap beats the later file-only merge"
+        );
+        fix.base_ranges = vec![r("a.rs", 21, 25), r("a.rs", 1, 9)];
+        assert_eq!(
+            got(&a, &fix),
+            Some((2, None)),
+            "adjacent ranges do not overlap"
+        );
+        fix.base_ranges = vec![r("c.rs", 2, 2)];
+        assert_eq!(got(&a, &fix), Some((2, None)), "another file's lines");
+        fix.base_ranges = vec![r("b.rs", 2, 2)];
+        fix.files = vec!["b.rs".into()];
+        assert_eq!(got(&a, &fix), Some((1, Some(FollowupLink::Hunk))));
+        a.new_ranges.clear();
+        assert_eq!(got(&a, &fix), Some((1, None)), "the merge's ranges missing");
+        let mut late = fix.clone();
+        late.merged_at = T0 + Duration::days(8);
+        a.new_ranges = vec![r("b.rs", 1, 3)];
+        assert_eq!(got(&a, &late), None, "past the window");
+        fix.task_of = vec![(1, false)];
+        assert_eq!(
+            got(&a, &fix),
+            Some((1, Some(FollowupLink::Task))),
+            "task first"
+        );
+    }
+
+    #[test]
     fn same_time_orders_by_number() {
         let m = merge(1, T0, "feat: a", &["a.rs"]);
         let fix = merge(2, T0, "fix: a", &["a.rs"]);
@@ -681,6 +755,7 @@ mod tests {
             merged_at: T0 + Duration::days(d),
             reverted,
             fixed_forward,
+            fixed_by_hunk: false,
         };
         let all = [
             o(1, 0, true, true),

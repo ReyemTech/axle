@@ -443,6 +443,7 @@ pub(crate) mod tests {
                 files_listed: false,
                 hunks: None,
                 merge_hunks: None,
+                merge_base_hunks: None,
                 patch_hash: Some("hash-1".into()),
                 patch_failed_at: None,
                 merge_commit_sha: None,

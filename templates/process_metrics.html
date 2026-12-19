@@ -74,6 +74,12 @@
           <td class="num">{{ f.previous.counts.fixed_forward }}</td>
           <td>{{ self.count_change(f.current.counts.fixed_forward, f.previous.counts.fixed_forward) }}</td>
         </tr>
+        <tr data-measure="hunk-fix-forwards">
+          <th scope="row">Fixed forward by changed lines</th>
+          <td class="num">{{ f.current.counts.fixed_by_hunk }}</td>
+          <td class="num">{{ f.previous.counts.fixed_by_hunk }}</td>
+          <td>of merges fixed forward: a fix changed lines the merge changed</td>
+        </tr>
         <tr data-measure="possible-followups">
           <th scope="row">Possible follow-ups</th>
           <td class="num">{{ f.current.counts.possible_followups }}</td>

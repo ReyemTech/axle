@@ -23,7 +23,17 @@ after merges: how many were reverted or fixed forward within a week.
   - its description names the merge: `Fixes #N`, `Closes #N`, `Resolves #N` or
     `Follow-up to #N` (any case; `<owner>/<repo>#N` for the same repository);
   - its task is a subtask of the task holding the merge, or has a `follow-up`
-    link to it.
+    link to it;
+  - it changes lines the merge changed: in the same file, a line range the fix
+    changed, as numbered before the fix, overlaps a range the merge changed, as
+    numbered after the merge (a *hunk* link). Ranges are inclusive, so a range
+    ending on line 12 overlaps one starting on line 12, but not one starting on
+    line 13. A pure insertion covers the lines on both sides of it. Both merges
+    need recorded ranges: Axle reads them from the merge commit's patch, and a
+    merge without them (recorded before ranges were read, or a patch over 300
+    files or 20,000 changed lines) gets no hunk link. Lines are compared as
+    numbered, so merges in between that shift lines can hide or create an
+    overlap.
 
   A fix that only shares a changed file with an earlier merge is a *possible*
   follow-up: it is recorded but not counted. Lockfiles (`Cargo.lock`,
@@ -46,7 +56,9 @@ after merges: how many were reverted or fixed forward within a week.
 The table compares the selected period with the one before it. Percent change
 is shown only when the previous period has at least 20 merges and recorded file
 history; otherwise it says **not enough history**. File-only matches appear
-separately as **Possible follow-ups** and do not affect the linked rate. Below
+separately as **Possible follow-ups** and do not affect the linked rate.
+**Fixed forward by changed lines** counts the merges fixed forward by a fix with
+a hunk link; they are also counted in **Merges fixed forward**. Below
 it, a strip shows the last 12 weeks (each ending at the snapshot), with each
 week's linked rate, follow-ups and merges.
 

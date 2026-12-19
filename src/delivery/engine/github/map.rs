@@ -322,6 +322,7 @@ pub(crate) fn to_snapshot(
         files_listed: false,
         hunks: None,
         merge_hunks: None,
+        merge_base_hunks: None,
         patch_hash,
         patch_failed_at: None,
         merge_commit_sha: pr.merge_commit.as_ref().map(|m| m.oid.clone()),

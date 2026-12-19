@@ -23,6 +23,7 @@ pub struct MergeRecord {
     revert: RevertMarks,
     files: Vec<String>,
     hunks: Option<Vec<crate::store::DeliveryMergeHunkRange>>,
+    base_hunks: Option<Vec<crate::store::DeliveryMergeHunkRange>>,
 }
 
 impl MergeRecord {
@@ -45,19 +46,22 @@ impl MergeRecord {
         // Match the path set the store will keep. `merged_row` applies counted_files after
         // this snapshot is written, so lockfiles and other uncounted paths have no FK row.
         let persisted_files = counted_files(&files);
-        let hunks = c.merge_hunks.as_ref().map(|hunks| {
+        let counted = |hunks: &Vec<crate::store::DeliveryMergeHunkRange>| {
             hunks
                 .iter()
                 .filter(|h| persisted_files.contains(&h.path))
                 .cloned()
                 .collect()
-        });
+        };
+        let hunks = c.merge_hunks.as_ref().map(counted);
+        let base_hunks = c.merge_base_hunks.as_ref().map(counted);
         Some(Self {
             repo,
             merged_at,
             revert,
             files,
             hunks,
+            base_hunks,
         })
     }
 
@@ -77,6 +81,7 @@ impl MergeRecord {
             body_read: c.body.is_some(),
             files: &self.files,
             hunks: self.hunks.as_deref(),
+            base_hunks: self.base_hunks.as_deref(),
             observed_at: Some(snap.taken_at),
         }
     }

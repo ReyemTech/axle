@@ -18,7 +18,9 @@
 
 use time::OffsetDateTime;
 
-use crate::delivery::followups::{FollowUp, MergeFacts, MergedByKind, RevertMarks, counted_path};
+use crate::delivery::followups::{
+    FollowUp, FollowupLink, MergeFacts, MergedByKind, RevertMarks, counted_path,
+};
 use crate::domain::ProjectId;
 use crate::store::StoreError;
 
@@ -40,6 +42,9 @@ pub struct FollowupDay {
     pub counts: FollowupCounts,
 }
 
+/// One day's row of `delivery_followup_days`: the day, then `FollowupCounts` in order.
+pub type FollowupDayRow = (i64, i64, i64, i64, i64, i64, i64, i64);
+
 /// The counts of the days in `newer..older` (whole days before `until`): the merges in
 /// `[until - older days, until - newer days)`.
 pub fn sum_days(days: &[FollowupDay], newer: i64, older: i64) -> FollowupCounts {
@@ -52,6 +57,7 @@ pub fn sum_days(days: &[FollowupDay], newer: i64, older: i64) -> FollowupCounts 
         c.followed_up += d.counts.followed_up;
         c.reverted += d.counts.reverted;
         c.fixed_forward += d.counts.fixed_forward;
+        c.fixed_by_hunk += d.counts.fixed_by_hunk;
         c.possible_followups += d.counts.possible_followups;
         c.file_records += d.counts.file_records;
     }
@@ -80,6 +86,9 @@ pub struct DeliveryMergeWrite<'a> {
     pub files: &'a [String],
     /// The merge commit's changed new-side lines; empty when the patch was not captured.
     pub hunks: Option<&'a [DeliveryMergeHunkRange]>,
+    /// The merge commit's changed base-side lines (`path` is the file's path before the
+    /// merge), read from the same patch; `None` when the patch was not captured.
+    pub base_hunks: Option<&'a [DeliveryMergeHunkRange]>,
     /// When the observation was taken (`PrSnapshot::taken_at`). A write older than the
     /// stored row's is ignored, as `upsert_pr_snapshot` ignores an older snapshot; `None`
     /// is never ignored and keeps the stored time.
@@ -136,8 +145,55 @@ impl DeliveryMerge {
             refs: self.refs.clone().unwrap_or_default(),
             // The backend adds the task pairs of the window it relinks.
             task_of: Vec::new(),
+            // The backend adds the window's recorded ranges (`add_ranges`).
+            new_ranges: Vec::new(),
+            base_ranges: Vec::new(),
         }
     }
+}
+
+/// The `followup_link` a follow-up stores: `task` or `body` (its CHECK allows no other); a
+/// hunk link goes in `followup_hunk_of` instead (`hunk_of`).
+pub fn link_text(link: Option<FollowUp>) -> Option<&'static str> {
+    link.and_then(|l| l.link)
+        .filter(|k| *k != FollowupLink::Hunk)
+        .map(FollowupLink::as_str)
+}
+
+/// The `followup_hunk_of` a follow-up stores: the merge it names when its link is `hunk`.
+pub fn hunk_of(link: Option<FollowUp>) -> Option<i64> {
+    link.filter(|l| l.link == Some(FollowupLink::Hunk))
+        .map(|l| l.of)
+}
+
+/// The base-side ranges stored as `base_hunks` (a JSON array).
+pub fn base_hunks_text(hunks: &[DeliveryMergeHunkRange]) -> String {
+    serde_json::to_string(hunks).expect("ranges serialise")
+}
+
+/// The recorded ranges of a relink window: `new` rows of `delivery_merge_hunks` and the
+/// `base_hunks` of each merge, `(number, …)`, added to the facts they belong to.
+pub fn add_ranges(
+    facts: &mut [MergeFacts],
+    new: Vec<(i64, DeliveryMergeHunkRange)>,
+    base: Vec<(i64, String)>,
+) -> Result<(), StoreError> {
+    for (number, h) in new {
+        if let Some(f) = facts.iter_mut().find(|m| m.number == number) {
+            f.new_ranges.push((h.path, h.start_line, h.end_line));
+        }
+    }
+    for (number, text) in base {
+        let hunks: Vec<DeliveryMergeHunkRange> = serde_json::from_str(&text)
+            .map_err(|e| StoreError::Corrupt(format!("base_hunks {e}")))?;
+        if let Some(f) = facts.iter_mut().find(|m| m.number == number) {
+            f.base_ranges = hunks
+                .into_iter()
+                .map(|h| (h.path, h.start_line, h.end_line))
+                .collect();
+        }
+    }
+    Ok(())
 }
 
 /// Which merges `delivery_merge_outcomes` reads: merged in `[since, until)`, of `project`

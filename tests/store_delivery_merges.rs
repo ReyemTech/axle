@@ -52,6 +52,7 @@ store_matrix!(
                 body_read: false,
                 files: &files,
                 hunks: None,
+                base_hunks: None,
                 observed_at: None,
             })
             .await
@@ -78,6 +79,7 @@ store_matrix!(
                 body_read: false,
                 files: &files,
                 hunks: Some(&hunks),
+                base_hunks: None,
                 observed_at: None,
             })
             .await
@@ -131,6 +133,7 @@ async fn record(store: &dyn Store, pr: Pr<'_>) {
             body_read: pr.body.is_some(),
             files: &files,
             hunks: None,
+            base_hunks: None,
             observed_at: None,
         })
         .await
@@ -691,6 +694,7 @@ store_matrix!(
                         body_read: false,
                         files: &files,
                         hunks: None,
+                        base_hunks: None,
                         observed_at: Some(at),
                     })
                     .await
@@ -1328,3 +1332,158 @@ store_matrix!(
         );
     }
 );
+
+/// Records a merge of one file with its new-side and base-side ranges (`None`: not read).
+async fn record_ranges(
+    store: &dyn Store,
+    number: i64,
+    at: OffsetDateTime,
+    title: &str,
+    path: &str,
+    new: Option<(u32, u32)>,
+    base: Option<(u32, u32)>,
+) {
+    let revert = revert_marks(title, None, REPO);
+    let files = vec![path.to_string()];
+    let range = |r: Option<(u32, u32)>| {
+        r.map(|(start_line, end_line)| {
+            vec![DeliveryMergeHunkRange {
+                path: path.into(),
+                start_line,
+                end_line,
+            }]
+        })
+    };
+    let (new, base) = (range(new), range(base));
+    let merge_sha = sha(number);
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: REPO,
+            number,
+            title,
+            merge_sha: Some(&merge_sha),
+            merged_at: at,
+            merged_by: Some(MergedByKind::Forge),
+            is_release: false,
+            revert: &revert,
+            body_read: false,
+            files: &files,
+            hunks: new.as_deref(),
+            base_hunks: base.as_deref(),
+            observed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+// A fix whose base-side ranges overlap an earlier merge's new-side ranges in the same file
+// is a hunk link, which counts; adjacent ranges and missing ranges leave a possible
+// follow-up only, and ranges recorded later relink it.
+store_matrix!(fix_forward_hunk_links, |store: Arc<dyn Store>| async move {
+    let s = &*store;
+    let day = Duration::days(1);
+    let hunk = |of| {
+        Some(FollowUp {
+            of,
+            kind: FollowupKind::FixForward,
+            link: Some(FollowupLink::Hunk),
+        })
+    };
+    record_ranges(
+        s,
+        1,
+        T0,
+        "feat: a",
+        "src/a.rs",
+        Some((10, 20)),
+        Some((10, 12)),
+    )
+    .await;
+    record_ranges(
+        s,
+        2,
+        T0 + day,
+        "fix: a",
+        "src/a.rs",
+        Some((20, 23)),
+        Some((20, 22)),
+    )
+    .await;
+    assert_eq!(followup(s, 2).await, hunk(1), "overlapping ranges");
+    record_ranges(
+        s,
+        3,
+        T0 + day * 2,
+        "feat: b",
+        "src/b.rs",
+        Some((10, 20)),
+        None,
+    )
+    .await;
+    record_ranges(
+        s,
+        4,
+        T0 + day * 3,
+        "fix: b",
+        "src/b.rs",
+        None,
+        Some((21, 25)),
+    )
+    .await;
+    assert_eq!(
+        followup(s, 4).await,
+        ff(3),
+        "adjacent ranges: possible only"
+    );
+    record_ranges(s, 5, T0 + day * 4, "feat: c", "src/c.rs", None, None).await;
+    record_ranges(
+        s,
+        6,
+        T0 + day * 5,
+        "fix: c",
+        "src/c.rs",
+        None,
+        Some((1, 100)),
+    )
+    .await;
+    assert_eq!(followup(s, 6).await, ff(5), "the merge's ranges missing");
+    record_ranges(
+        s,
+        7,
+        T0 + day * 6,
+        "feat: d",
+        "src/d.rs",
+        Some((1, 5)),
+        None,
+    )
+    .await;
+    record_ranges(s, 8, T0 + day * 6, "fix: d", "src/d.rs", None, None).await;
+    assert_eq!(followup(s, 8).await, ff(7), "the fix's ranges missing");
+    // The merge's patch read later relinks the fix.
+    record_ranges(
+        s,
+        5,
+        T0 + day * 4,
+        "feat: c",
+        "src/c.rs",
+        Some((50, 60)),
+        None,
+    )
+    .await;
+    assert_eq!(followup(s, 6).await, hunk(5), "ranges recorded later");
+
+    let filter = all(T0, T0 + day * 10);
+    let outcomes = s.delivery_merge_outcomes(&filter).await.unwrap();
+    let fixed: Vec<(i64, bool, bool)> = outcomes
+        .iter()
+        .filter(|o| o.fixed_forward || o.fixed_by_hunk)
+        .map(|o| (o.number, o.fixed_forward, o.fixed_by_hunk))
+        .collect();
+    assert_eq!(fixed, [(1, true, true), (5, true, true)]);
+    let days = s.delivery_followup_days(&filter).await.unwrap();
+    let c = axle::store::sum_days(&days, 0, 10);
+    assert_eq!(
+        (c.fixed_forward, c.fixed_by_hunk, c.possible_followups),
+        (2, 2, 2)
+    );
+});

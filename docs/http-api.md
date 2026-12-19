@@ -1420,7 +1420,8 @@ projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
   up), `current` and `previous` (the period before), `rate_change_percent`
   (`null` without a comparable previous rate) and `weeks` (the last 12, oldest
   first). Each period has `start`, `end`, `merges`, `followed_up`, `reverted`,
-  `fixed_forward`, `rate_per_1000` (`null` without merges) and `provisional`.
+  `fixed_forward`, `fixed_by_hunk` (merges fixed forward by a fix that changed their
+  changed lines), `rate_per_1000` (`null` without merges) and `provisional`.
 - `delivery.owner_waits`, time waiting for the owner
   ([definitions](process-metrics.md#time-waiting-for-you)): one entry per
   `kind` (`ready_to_merge`, `plan_approval`, `blocked_on_you`, in that order),
