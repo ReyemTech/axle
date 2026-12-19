@@ -537,7 +537,9 @@ fn a_bad_spec_file_skips_only_its_own_specs() {
 
 /// A fake reviewer (`codex` and `claude` link to it): keeps each prompt as `call.<pid>`, its
 /// arguments and `AXL_SESSION` in `argv`, then answers every id in `ids` as `mode` says:
-/// `yes`, `no`, `garbage`, or `steer` (no when the prompt has `STEER`, else yes).
+/// `yes`, `no`, `garbage`, `steer` (no when the prompt has `STEER`, else yes), `flip` (yes
+/// to the first call, no to the rest) or `sleep` (records a background sleeper's pid, then
+/// waits on it).
 const REVIEWER: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "$(basename "$0") $* AXL_SESSION=$AXL_SESSION" >> "$d/argv"
@@ -547,6 +549,8 @@ case $(cat "$d/mode") in
   no) a=no ;;
   garbage) echo "Looks fine to me."; exit 0 ;;
   steer) if grep -q STEER "$d/call.$$"; then a=no; else a=yes; fi ;;
+  flip) if mkdir "$d/first" 2>/dev/null; then a=yes; else a=no; fi ;;
+  sleep) sleep 60 & echo $! > "$d/sleeper.$$"; wait; exit 0 ;;
 esac
 for id in $(cat "$d/ids"); do
   printf '{"id": "%s", "answer": "%s", "why": "because %s"}\n' "$id" "$a" "$id"
@@ -778,4 +782,77 @@ fn paths_unless_changed_and_the_size_cap_gate_questions() {
         stdout(&out)
     );
     assert!(calls(&repo.0).is_empty());
+}
+
+#[test]
+fn a_yes_on_a_diff_without_comments_stays_cached_as_a_yes() {
+    // Both variants are the same text; one call says yes, the other no.
+    let repo = ask_repo(&["q"], "flip");
+    std::fs::write(repo.0.join("src/lib.rs"), "// one\n").unwrap();
+    std::fs::write(repo.0.join("src/code.rs"), "fn a() {}\n").unwrap();
+    git(&repo.0, &["add", "src"]);
+    git(&repo.0, &["commit", "-q", "-m", "no comments"]);
+    let first = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(first.status.code(), Some(1), "{}", stdout(&first));
+    assert_eq!(calls(&repo.0).len(), 2);
+    // The re-run is answered from the cache, and the "yes" still blocks.
+    let again = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(again.status.code(), Some(1), "{}", stdout(&again));
+    assert!(
+        stdout(&again).contains("| `q` | BLOCK | reviewer: yes"),
+        "{}",
+        stdout(&again)
+    );
+    assert_eq!(calls(&repo.0).len(), 2, "the cache answered");
+}
+
+#[test]
+fn an_interrupted_check_stops_the_reviewers() {
+    let repo = ask_repo(&["q"], "sleep");
+    let path = format!("{}:/usr/bin:/bin", repo.0.join("bin").display());
+    let child = isolated(&mut Command::new(AXL), &repo.0)
+        .arg("check")
+        .env("PATH", path)
+        .env("AXL_CHECK_REVIEWER", "codex")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sleepers = || -> Vec<i32> {
+        std::fs::read_dir(repo.0.join("bin"))
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                if !e.file_name().to_string_lossy().starts_with("sleeper.") {
+                    return None;
+                }
+                let s = std::fs::read_to_string(e.path()).unwrap();
+                s.ends_with('\n').then(|| s.trim().parse().unwrap())
+            })
+            .collect()
+    };
+    let started = std::time::Instant::now();
+    while sleepers().len() < 2 {
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the reviewers never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // SAFETY: plain kill(2) on the axl child this test spawned.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
+    for sleeper in sleepers() {
+        let gone = (0..100).any(|_| {
+            // SAFETY: signal 0 only checks whether the pid exists.
+            let alive = unsafe { libc::kill(sleeper, 0) } == 0;
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            !alive
+        });
+        assert!(gone, "the reviewer's child {sleeper} still runs");
+    }
 }

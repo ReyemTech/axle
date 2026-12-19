@@ -67,10 +67,19 @@ pub async fn ask(
     };
     let stripped = strip_comments(patch);
     let diffs = [patch, stripped.as_str()];
-    let key = |q: &(&str, &str), diff: &str| {
+    // The variant is in the key: with no comments to strip both diffs are the same text, and
+    // one call's "no" must not overwrite the other's "yes".
+    let key = |q: &(&str, &str), v: usize| {
         cache.map(|dir| {
             let mut h = Sha256::new();
-            for part in [PROMPT_VERSION, reviewer_name(reviewer), q.0, q.1, diff] {
+            for part in [
+                PROMPT_VERSION,
+                reviewer_name(reviewer),
+                VARIANTS[v],
+                q.0,
+                q.1,
+                diffs[v],
+            ] {
                 h.update(part.as_bytes());
                 h.update([0u8]);
             }
@@ -83,22 +92,31 @@ pub async fn ask(
     let mut pending: [Vec<(&str, &str)>; 2] = [vec![], vec![]];
     for q in questions {
         let slot = answers.entry(q.0.to_string()).or_default();
-        for (v, diff) in diffs.iter().enumerate() {
-            slot[v] = key(q, diff).and_then(|p| read_cached(&p));
+        for v in 0..diffs.len() {
+            slot[v] = key(q, v).and_then(|p| read_cached(&p));
             if slot[v].is_none() {
                 pending[v].push(*q);
             }
         }
     }
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
     let calls = async {
         tokio::join!(
-            call(root, reviewer, &pending[0], diffs[0]),
-            call(root, reviewer, &pending[1], diffs[1]),
+            call(root, reviewer, &pending[0], diffs[0], cancelled.clone()),
+            call(root, reviewer, &pending[1], diffs[1], cancelled.clone()),
         )
     };
-    let (a, b) = tokio::select! {
-        r = calls => r,
-        code = stop.recv() => {
+    tokio::pin!(calls);
+    let interrupted = tokio::select! {
+        r = &mut calls => Ok(r),
+        code = stop.recv() => Err(code),
+    };
+    let (a, b) = match interrupted {
+        Ok(r) => r,
+        Err(code) => {
+            // Each call kills its reviewer's group and reaps it before it returns.
+            let _ = cancel.send(true);
+            calls.await;
             eprintln!("axl check: interrupted; the reviewer stopped");
             std::process::exit(code);
         }
@@ -115,7 +133,7 @@ pub async fn ask(
                 Err(why) => Answer::Skipped(why.clone()),
             };
             if !matches!(answer, Answer::Skipped(_))
-                && let Some(path) = key(q, diffs[v])
+                && let Some(path) = key(q, v)
             {
                 write_cached(&path, &answer);
             }
@@ -241,6 +259,7 @@ async fn call(
     reviewer: Reviewer,
     questions: &[(&str, &str)],
     diff: &str,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
 ) -> Result<BTreeMap<String, Answer>, String> {
     if questions.is_empty() {
         return Ok(BTreeMap::new());
@@ -265,6 +284,8 @@ async fn call(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // Its own group, so a timeout or an interrupt stops what it started too.
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| match e.kind() {
@@ -274,6 +295,7 @@ async fn call(
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let text = prompt(questions, diff);
+    let pid = child.id().and_then(|p| i32::try_from(p).ok());
     let run = async {
         // A reviewer that exits without reading all of it closes the pipe: not an error here.
         let write = async {
@@ -297,9 +319,20 @@ async fn call(
         let ((), buf) = tokio::join!(write, read);
         (child.wait().await, buf)
     };
-    let (status, buf) = tokio::time::timeout(CALL_TIMEOUT, run)
-        .await
-        .map_err(|_| format!("{name} timed out after {} s", CALL_TIMEOUT.as_secs()))?;
+    let done = tokio::select! {
+        r = tokio::time::timeout(CALL_TIMEOUT, run) => r.map_err(|_| {
+            format!("{name} timed out after {} s", CALL_TIMEOUT.as_secs())
+        }),
+        _ = cancelled.wait_for(|c| *c) => Err(format!("{name} was interrupted")),
+    };
+    let (status, buf) = match done {
+        Ok(r) => r,
+        Err(why) => {
+            super::run::kill_group(pid);
+            let _ = child.wait().await;
+            return Err(why);
+        }
+    };
     match status {
         Ok(s) if s.success() => Ok(parse(&String::from_utf8_lossy(&buf))),
         Ok(s) => Err(match s.code() {

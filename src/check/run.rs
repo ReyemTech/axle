@@ -181,7 +181,7 @@ impl Stop {
 }
 
 /// SIGKILLs the command's process group (its own, from `process_group(0)`).
-fn kill_group(pid: Option<i32>) {
+pub(super) fn kill_group(pid: Option<i32>) {
     if let Some(pid) = pid {
         // SAFETY: kill(2) with a negative pid signals that process group and nothing else.
         unsafe {
