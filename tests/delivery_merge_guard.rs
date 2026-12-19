@@ -63,6 +63,7 @@ async fn record_file_only_fix(store: &dyn Store, number: i64, target: i64, at: O
             revert: &revert,
             body_read: false,
             files: &files,
+            hunks: None,
             observed_at: None,
         })
         .await
@@ -87,6 +88,7 @@ async fn record_revert(store: &dyn Store, number: i64, target: i64, at: OffsetDa
             revert: &revert,
             body_read: true,
             files: &files,
+            hunks: None,
             observed_at: None,
         })
         .await
