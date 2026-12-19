@@ -5,6 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::check::specs::Expect;
 use crate::domain::{MessageId, TaskEvent, TaskEventKind};
 
 /// At most this many specs on one plan.
@@ -113,6 +114,73 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
         .iter()
         .rev()
         .find(|e| e.kind == TaskEventKind::PlanSubmitted)
+}
+
+/// A result reported by `axl check` for one acceptance spec.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Reported {
+    #[serde(default)]
+    pub file: Option<String>,
+    pub name: String,
+    pub run: String,
+    pub expect: Expect,
+    pub passed: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+/// The result of an approved spec at one commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Pass,
+    Xfail,
+    Xpass,
+    Fail,
+    Drift,
+    Unreported,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Xfail => "xfail",
+            Self::Xpass => "xpass",
+            Self::Fail => "fail",
+            Self::Drift => "drift",
+            Self::Unreported => "unreported",
+        }
+    }
+}
+
+/// Join approved specs with their results from the latest clean check event.
+pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec<(String, Status)> {
+    let reported: Vec<Reported> = check
+        .and_then(|e| e.payload.as_ref())
+        .filter(|p| p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true))
+        .and_then(|p| p.get("specs"))
+        .and_then(|s| serde_json::from_value(s.clone()).ok())
+        .unwrap_or_default();
+    approved
+        .iter()
+        .map(|spec| {
+            let report = reported
+                .iter()
+                .find(|r| r.name == spec.name && r.file.as_deref().is_none_or(|f| f == file));
+            let status = match report {
+                None => Status::Unreported,
+                Some(r) if r.run.trim() != spec.run.trim() => Status::Drift,
+                Some(r) if r.timed_out => Status::Fail,
+                Some(r) => match (r.expect, r.passed) {
+                    (Expect::Pass, true) => Status::Pass,
+                    (Expect::Pass, false) => Status::Fail,
+                    (Expect::Fail, false) => Status::Xfail,
+                    (Expect::Fail, true) => Status::Xpass,
+                },
+            };
+            (spec.name.clone(), status)
+        })
+        .collect()
 }
 
 #[cfg(test)]
