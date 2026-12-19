@@ -151,6 +151,14 @@ pub(super) fn block(c: &Context, full: bool, left: &mut usize) -> Option<String>
     (json_len(&text) <= room && take(left, json_len(&text) + PART_SEP)).then_some(text)
 }
 
+/// The Axle instruction block a fresh SessionStart hook would emit when given `left`
+/// characters of room. This is the same builder used by the hook; the UI uses it to show
+/// the owner/project instruction bundle with the hook's normal wrapper and cut marker.
+pub fn preview_block(c: &Context, left: usize) -> Option<String> {
+    let mut left = left;
+    block(c, true, &mut left)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +206,17 @@ mod tests {
         assert!(block(&c, false, &mut left).unwrap().contains("bundle_rev"));
         assert_eq!(block(&ctx("  "), true, &mut 3_000), None);
         assert_eq!(block(&c, true, &mut 50), None);
+    }
+
+    #[test]
+    fn preview_uses_the_same_fresh_session_block_for_hook_harnesses() {
+        let c = ctx("## Owner instructions (all projects)\n\nUse the workspace rules.");
+        let expected = block(&c, true, &mut 10_000).unwrap();
+        assert_eq!(
+            preview_block(&c, 10_000).as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(expected.contains("Axle instructions from the owner"));
+        assert!(expected.ends_with(&c.instructions));
     }
 }

@@ -17,6 +17,7 @@ pub mod actions;
 pub mod activity;
 pub mod admin;
 pub mod admin_health;
+pub mod agent_context;
 pub mod assets;
 pub mod auto_merge;
 pub mod capabilities;
@@ -1028,6 +1029,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/options/{kind}", get(options::options))
         .route("/ui/admin/health", get(admin_health::health_page))
         .route("/ui/settings", get(settings::settings_page))
+        .route("/ui/settings/context", get(agent_context::page))
         .route(
             "/ui/capabilities",
             get(capabilities::page).post(capabilities::save),

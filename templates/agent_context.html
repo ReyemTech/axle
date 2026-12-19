@@ -1,0 +1,32 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Agent context{% endblock %}
+{% block content %}
+{% call layout::page_head("Agent context") %}
+  <p class="muted">{{ name }}. The workspace and project layers compose into the hook bundle. Edit either layer in <a href="/ui/settings?scope={{ scope }}#section-agent">Settings</a>.</p>
+{% endcall %}
+{% call layout::settings_section("context-layers", "Instruction layers", 3) %}
+  <h3>Workspace defaults</h3>
+  <pre class="context-preview">{{ owner }}</pre>
+  <h3>Project instructions</h3>
+  <pre class="context-preview">{{ project }}</pre>
+  <h3>Composed context bundle</h3>
+  <p data-count="{{ composed_chars }}">{{ composed_chars }} characters</p>
+  <pre class="context-preview">{{ composed }}</pre>
+{% endcall %}
+{% call layout::settings_section("context-hook", "What the SessionStart hook adds", 1) %}
+  <p data-count="{{ hook_chars }}">Fresh-session Axle instruction block, using the existing hook builder. Claude Code and Codex receive this same Axle block. {{ hook_chars }} characters of the 10,000-character display budget. The final hook output also includes compiled rules and dynamic session data.</p>
+  <pre class="context-preview">{% if has_hook %}{{ hook_preview }}{% else %}No workspace or project instructions are set.{% endif %}</pre>
+{% endcall %}
+{% call layout::settings_section("context-harnesses", "Harnesses", 3) %}
+  {% call layout::list("Harness instruction sources") %}
+    <li class="row">Claude Code: the SessionStart hook block above, plus the fixed MCP server instructions below.</li>
+    <li class="row">Codex: the same SessionStart hook block above, plus the fixed MCP server instructions below.</li>
+    <li class="row">OpenCode: fixed MCP server instructions below; it does not use this SessionStart hook block.</li>
+  {% endcall %}
+{% endcall %}
+{% call layout::settings_section("context-server", "Fixed MCP server instructions", 1) %}
+  <p data-count="{{ server_chars }}">This fixed server instruction string is separate from editable workspace and project text. It is supplied at MCP initialization to Claude Code, Codex and OpenCode. {{ server_chars }} characters of the 4,096-character display budget.</p>
+  <pre class="context-preview">{{ server_instructions }}</pre>
+{% endcall %}
+{% endblock %}

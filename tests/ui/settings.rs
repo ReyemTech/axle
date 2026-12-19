@@ -237,6 +237,36 @@ async fn agent_instructions_save_as_text_up_to_their_byte_cap() {
 }
 
 #[tokio::test]
+async fn agent_context_page_shows_composed_hook_and_fixed_server_instructions() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings/context", Some(&cookie)).await;
+    let text = page.text();
+    assert!(text.contains("Workspace defaults"));
+    assert!(text.contains("Composed context bundle"));
+    assert!(text.contains("SessionStart hook adds"));
+    assert!(text.contains("Claude Code and Codex receive this same Axle block"));
+    assert!(text.contains("OpenCode: fixed MCP server instructions below"));
+    assert!(text.contains("10,000-character display budget"));
+    assert!(text.contains("Fixed MCP server instructions"));
+    assert!(text.contains("4,096-character display budget"));
+    assert!(text.contains("Identity is automatic"));
+    assert_eq!(
+        page.attrs("#context-layers p[data-count]", "data-count"),
+        ["0"]
+    );
+    assert_eq!(
+        page.attrs("#context-hook p[data-count]", "data-count"),
+        ["0"]
+    );
+    assert!(
+        page.attrs("#context-server p[data-count]", "data-count")[0]
+            .parse::<usize>()
+            .is_ok_and(|n| n > 0 && n <= 4_096)
+    );
+}
+
+#[tokio::test]
 async fn a_project_edits_only_its_own_instructions_layer() {
     let app = app().await;
     let cookie = app.login().await;
