@@ -2242,9 +2242,15 @@ async fn a_dismissed_card_comes_back_when_its_situation_changes() {
         select_texts(&page, "#snoozed [data-hidden=dismissed] .card-title"),
         ["Red build"]
     );
-    // Time alone never brings a dismissed card back.
     app.clock.advance(time::Duration::weeks(2));
     let cookie = app.login().await;
+    // Time alone never brings a dismissed card back (with its holder at work: a quiet holder
+    // is a new situation, the card then carries its Release).
+    app.state
+        .store
+        .touch_tool_call(a.session.id, app.clock.now())
+        .await
+        .unwrap();
     assert!(delivery_cards(&app, &cookie).await.is_empty());
     // A new push that still fails does.
     app.state
@@ -3321,4 +3327,316 @@ async fn a_plan_card_shows_the_acceptance_specs() {
         ]
     );
     assert!(!page.body.contains("<script>alert(1)"));
+}
+
+/// A task `by` claimed and then blocked, waiting on `on`.
+async fn held_blocked(app: &App, by: &Resolved, title: &str, on: Option<WaitingOn>) -> Task {
+    let t = app.task(by, title, None).await;
+    app.claim(by, t.id).await;
+    app.state
+        .tasks
+        .block_with(
+            by,
+            t.id,
+            BlockInput {
+                reason: Some("stuck".into()),
+                waiting_on: on,
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Records `by`'s worktree `mbp:/work/axle` for `t`, with no push.
+async fn unpushed_workspace(app: &App, by: &Resolved, t: &Task) {
+    app.state
+        .store
+        .record_workspace(&axle::store::WorkspaceWrite {
+            session: by.session.id,
+            actor: Actor::Agent(by.agent.id, by.session.id),
+            host: "mbp",
+            path: "/work/axle",
+            branch: Some("feat/x"),
+            now: app.clock.now(),
+            token: None,
+            explicit: Some((t.id, by.agent.id)),
+        })
+        .await
+        .unwrap();
+}
+
+/// The Stale holder cards on the Needs you page: `(title, line)`.
+async fn stale_cards(app: &App, cookie: &str) -> Vec<(String, String)> {
+    let page = app.get("/ui/needs", Some(cookie)).await;
+    let titles = select_texts(&page, "[data-need=stale-holder] .card-title");
+    let lines = select_texts(&page, "[data-need=stale-holder] .need-stall-line");
+    assert_eq!(titles.len(), lines.len(), "every card has its line");
+    titles.into_iter().zip(lines).collect()
+}
+
+const LOST: &str = "Its work is not pushed and has no open PR: it stays only in mbp:/work/axle, \
+                    and the next agent starts without it.";
+
+/// A blocked task whose holder went quiet shows once the problem grace has passed, with when
+/// Axle releases it and a Release action, and goes as soon as the holder makes a tool call.
+#[tokio::test]
+async fn a_quiet_blocked_holder_shows_its_countdown_until_it_acts() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = held_blocked(&app, &a, "Stuck task", None).await;
+    app.clock.advance(time::Duration::hours(5));
+    assert!(
+        stale_cards(&app, &cookie).await.is_empty(),
+        "inside the grace"
+    );
+    app.clock.advance(time::Duration::hours(2));
+    assert_eq!(
+        stale_cards(&app, &cookie).await,
+        [(
+            "Stuck task".to_string(),
+            "Auto-releases in 17 h (work.stall_release_hours is 24).".to_string()
+        )]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-need=stale-holder] .need-what"),
+        ["Stale holder"]
+    );
+    let release = format!("form[action=\"/ui/stalls/task/{}/release\"]", t.id);
+    assert_eq!(
+        page.html()
+            .select(&Selector::parse(&release).unwrap())
+            .count(),
+        1,
+        "one Release form (its dialog)"
+    );
+    // Nothing recorded on its host: no lost-work warning.
+    let consequence = select_texts(&page, "[data-need=stale-holder] .dialog-consequence");
+    assert!(
+        consequence.iter().all(|c| !c.contains("not pushed")),
+        "{consequence:?}"
+    );
+
+    // The holder's agent makes a tool call: not stale any more.
+    app.state
+        .store
+        .touch_tool_call(a.session.id, app.clock.now())
+        .await
+        .unwrap();
+    assert!(stale_cards(&app, &cookie).await.is_empty());
+}
+
+/// Each line a held task's card can show: unpushed work, a wait on another task, and a wait
+/// on the human (its "Blocked on you" card; never a Stale holder card).
+#[tokio::test]
+async fn held_task_cards_say_why_they_are_not_auto_released() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let first = app.task(&a, "Land the base", None).await;
+    let unpushed = held_blocked(&app, &a, "Unpushed", None).await;
+    unpushed_workspace(&app, &a, &unpushed).await;
+    held_blocked(&app, &a, "Waits on a task", Some(WaitingOn::Task(first.id))).await;
+    held_blocked(&app, &a, "Waits on you", Some(WaitingOn::Human)).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(
+        stale_cards(&app, &cookie).await,
+        [
+            (
+                "Unpushed".to_string(),
+                "Held: unpushed work on mbp. Axle does not release it; push it from there, or \
+                 release it yourself."
+                    .to_string()
+            ),
+            (
+                "Waits on a task".to_string(),
+                "Waits on task Land the base: never auto-released.".to_string()
+            ),
+        ]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-need=blocked] .need-stall-line"),
+        ["Waits on you: never auto-released."]
+    );
+    // Releasing the unpushed one warns that the work stays behind.
+    let consequence = select_texts(&page, "[data-need=stale-holder] .dialog-consequence");
+    assert!(
+        consequence.iter().any(|c| c.ends_with(LOST)),
+        "{consequence:?}"
+    );
+}
+
+/// With `work.stall_release_hours` at 0 the card says auto-release is off, not a countdown.
+#[tokio::test]
+async fn a_stale_holder_card_says_when_auto_release_is_off() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    setting(
+        &app,
+        SettingScope::Project(a.agent.project_id.unwrap()),
+        "work.stall_release_hours",
+        serde_json::json!(0),
+    )
+    .await;
+    held_blocked(&app, &a, "Stuck task", None).await;
+    app.clock.advance(time::Duration::hours(7));
+    assert_eq!(
+        stale_cards(&app, &cookie).await,
+        [(
+            "Stuck task".to_string(),
+            "Auto-release is off (work.stall_release_hours is 0): release it yourself.".to_string()
+        )]
+    );
+}
+
+/// A review task shows only while its PR needs work; a delivering task's CI failing card
+/// carries the line and Release instead of a second card.
+#[tokio::test]
+async fn review_and_delivering_holders_show_only_while_their_pr_needs_work() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let review = claimed_with(&app, &a, "In review", 13).await;
+    pr_read(&app, 13, "feat/x13", "main", None).await;
+    app.state
+        .tasks
+        .to_review(&a, review.id, None)
+        .await
+        .unwrap();
+    let red = failing_ci(&app, &a, "Red build").await;
+    app.clock.advance(time::Duration::hours(7));
+    pr_read(&app, 12, "feat/x12", "main", None).await;
+    // CI passes on the review task's PR: nothing for its holder to fix.
+    assert!(stale_cards(&app, &cookie).await.is_empty());
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-need=ci-failing] .need-stall-line"),
+        ["Auto-releases in 17 h (work.stall_release_hours is 24)."]
+    );
+    let release = format!("form[action=\"/ui/stalls/task/{}/release\"]", red.id);
+    assert_eq!(
+        page.html()
+            .select(&Selector::parse(&release).unwrap())
+            .count(),
+        1
+    );
+
+    // The review task's CI goes red: its own card.
+    app.state
+        .store
+        .set_ci(&axle::store::CiWrite {
+            task: review.id,
+            repo: "acme/web-app".into(),
+            number: 13,
+            head_sha: "13aa".into(),
+            state: axle::domain::CiState::Failing,
+            failing: vec!["lint".into()],
+            note: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let cards = stale_cards(&app, &cookie).await;
+    assert_eq!(
+        cards.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+        ["In review"]
+    );
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-need=stale-holder] .need-preview"),
+        ["Review task, its PR fails CI · no tool call from its holder for 7h"]
+    );
+}
+
+/// The task page's Force release warns when the work is only on the holder's host, and not
+/// once a PR is open.
+#[tokio::test]
+async fn force_release_warns_when_the_work_is_not_pushed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = app.task(&a, "Local only", None).await;
+    app.claim(&a, t.id).await;
+    unpushed_workspace(&app, &a, &t).await;
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let consequence =
+        |page: &Page| select_texts(page, "dialog#task-force-release .dialog-consequence");
+    let before = consequence(&page);
+    assert!(before.iter().any(|c| c.ends_with(LOST)), "{before:?}");
+
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            t.id,
+            "https://github.com/acme/web-app/pull/14",
+        )
+        .await
+        .unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    let after = consequence(&page);
+    assert!(!after.is_empty());
+    assert!(after.iter().all(|c| !c.contains("not pushed")), "{after:?}");
+}
+
+/// A stale holder card whose PR has an unclaimed follow-up past its grace folds the
+/// follow-up in, and Snooze and Dismiss still match it (`card_by_key` folds it the same way).
+#[tokio::test]
+async fn a_stale_holder_card_with_a_waiting_followup_can_be_snoozed_and_dismissed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let review = claimed_with(&app, &a, "In review", 13).await;
+    pr_read(&app, 13, "feat/x13", "main", None).await;
+    app.state
+        .store
+        .set_ci(&axle::store::CiWrite {
+            task: review.id,
+            repo: "acme/web-app".into(),
+            number: 13,
+            head_sha: "13aa".into(),
+            state: axle::domain::CiState::Failing,
+            failing: vec!["lint".into()],
+            note: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .tasks
+        .to_review(&a, review.id, None)
+        .await
+        .unwrap();
+    followup(&app, &review, "ci", 13).await;
+    app.clock.advance(time::Duration::hours(7));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let preview = select_texts(&page, "[data-need=stale-holder] .need-preview");
+    assert!(
+        preview
+            .iter()
+            .any(|p| p.contains("no agent has claimed it")),
+        "the follow-up folds in: {preview:?}"
+    );
+
+    let card = hide_fields(&app, &cookie, "stale-holder").await;
+    assert_eq!(card.0, format!("stale-holder:{}", review.id));
+    let snoozed = hide(&app, &cookie, &card, "1h").await;
+    assert_eq!(snoozed.status, StatusCode::SEE_OTHER, "{}", snoozed.body);
+    assert!(stale_cards(&app, &cookie).await.is_empty(), "snoozed");
+    let back = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    let dismissed = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(
+        dismissed.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        dismissed.body
+    );
+    assert!(stale_cards(&app, &cookie).await.is_empty(), "dismissed");
 }

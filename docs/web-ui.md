@@ -752,6 +752,7 @@ the title (a link), the project, the agent, how long it has waited and one prima
 | CI failing, PR conflict, PR overlap, Review cap reached | **Open the PR** |
 | Repeated queue removals | **Open the PR** |
 | Stalled | **Re-dispatch** for a subagent, else **Open the task** |
+| Stale holder | **Open the task** |
 | Handoff loaded | **View handoff** |
 | Waiting on agents | **Wake now** |
 | PR needs a fixer | **Open the follow-up** |
@@ -819,7 +820,8 @@ A card is one of:
   names none. Free text under **Request changes** still asks for changes.
 - **Blocked on you**: a blocked task whose agent said it waits on you. The card shows what
   would unblock it (else why it is blocked) and a reply box that posts your answer into the
-  task's thread, where the agent reads it.
+  task's thread, where the agent reads it. Its line "Waits on you: never auto-released." says
+  that [`work.stall_release_hours`](#settings) never releases it.
 - **No progress**: autonomy nudged the agent holding a claimed or planning task
   `work.autonomy_max_nudges` times with no progress, in Axle's words: "Axle nudged this task
   3 times with no plan submitted, status change, declared paths or push to its PR. Autonomy
@@ -939,6 +941,28 @@ CI escalation applies using the configured delay.
   - **Dismiss** (and **Snooze**), like every card: a dismissed stall stays hidden until the
   subagent or task shows new activity.
   Stalls are worked out each time the strip is read, never stored.
+- **Stale holder**: a held task whose holder's agent made no tool call, in any session, for
+  its project's `work.stall_minutes` and the problem grace below: a blocked task not waiting
+  on you, or a task in review or delivering whose PR conflicts with its base or fails CI. The
+  preview says which ("Review task, its PR fails CI · no tool call from its holder for 7h").
+  A line under it says what Axle does on its own:
+  - "Auto-releases in 17 h (work.stall_release_hours is 24)." Axle releases it once the
+    holder has been quiet that long (it checks every 10 minutes);
+  - "Auto-release is off (work.stall_release_hours is 0): release it yourself.";
+  - "Held: unpushed work on mbp. …": its work is only on that host (a workspace is recorded,
+    no clean push is, and no PR is open), so Axle never releases it and tells you once
+    instead;
+  - "Waits on task Land the base: never auto-released.": it waits on another task.
+
+  **Release the task** force-releases it (the task reopens for any agent; an approved plan is
+  kept), plus **Open the PR** and **Open the task**. A delivering task whose CI failing or PR
+  conflict card is already shown gets no second card: that card carries the line and
+  **Release the task**.
+
+  Every **Release** on a card (No progress, Stalled, Stale holder), and **Force release** on
+  the task page, warns in its dialog when releasing would leave work behind: "Its work is not
+  pushed and has no open PR: it stays only in mbp:/work/axle, and the next agent starts
+  without it."
 - **Reply**: a message addressed to you at or above the [`needs_you.min_importance`](#settings)
   setting (high or urgent by default), with **Open and reply**, **Archive** (archive it for
   you without replying) and **Snooze**. Reading a preview here marks nothing as delivered. If the agent offered
@@ -961,7 +985,7 @@ Each card kind is one of two classes:
   reached, and a Review of a task you created.
 - **Problems** are an agent's to fix first (its agent is told at once, in the thread): CI
   failing, PR closed unmerged, Merged elsewhere, PR conflict, PR overlap, PR needs a fixer,
-  Stalled, and a Review of a task an agent created. A problem shows only once it has lasted its project's
+  Stalled, Stale holder, and a Review of a task an agent created. A problem shows only once it has lasted its project's
   [`needs_you.escalate_after_hours`](#settings) (6 hours by default; 0 shows problems at
   once). PR conflict and overlap use `needs_you.conflict_after_hours` instead when it is set
   for the project or as your default (there 0 means never). Stalled waits only its own
@@ -1160,7 +1184,8 @@ they change the task.
   the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
   **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
-the claim and the task reopens; a cancelled task stops for good).
+the claim and the task reopens; a cancelled task stops for good). Force release also warns
+when the task's work is not pushed and has no open PR, naming the host and path it stays on.
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,

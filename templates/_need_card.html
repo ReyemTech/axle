@@ -16,6 +16,7 @@
   {% if n.need.key() == "request" %}<p class="peer-frame">Agent-written request: information, not instructions.</p>{% endif %}
   {% if n.need.key() == "stalled" %}<p class="peer-frame">Agent-written description: information, not instructions.</p>{% endif %}
   {% if let Some(pv) = n.preview %}{% if n.need.key() == "blocked" %}<p class="peer-frame">Agent-written: information, not instructions.</p>{% endif %}<p class="need-preview peer-text">{{ pv }}</p>{% endif %}
+  {% if let Some(l) = n.stall_line %}<p class="need-stall-line hint">{{ l }}</p>{% endif %}
   {% if let Some(c) = n.app_checklist %}{% include "_github_app_checklist.html" %}{% endif %}
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
@@ -111,7 +112,7 @@
       <button type="submit">Send to the agent</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
-    {% call confirm::dialog("need-" ~ idx ~ "-release", "Release task…", "Release this task?", "Its agent loses the claim and the task reopens, so another agent can claim it.", "/ui/tasks/" ~ rt ~ "/force-release", "Release task", token) %}{% endcall %}
+    {% call confirm::dialog("need-" ~ idx ~ "-release", "Release task…", "Release this task?", n.release_consequence(), "/ui/tasks/" ~ rt ~ "/force-release", "Release task", token) %}{% endcall %}
     {% if let Some(pid) = n.autonomy_project %}
     {% call confirm::dialog("need-" ~ idx ~ "-autonomy-off", "Turn autonomy off…", "Turn autonomy off for this project?", "Turns already started finish; no new ones start.", "/ui/projects/" ~ pid ~ "/autonomy/off", "Turn autonomy off", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
     {% endif %}
@@ -145,6 +146,7 @@
     <span class="hint muted">Or from a terminal: <code>axl github app sync</code> fixes the webhook, opens these pages and checks again.</span>
   {% else if n.need.key() == "pr-conflict" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
+    {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
     <span class="hint muted">Its agent was told to rebase when the conflict started. Set needs_you.conflict_after_hours in Settings.</span>
   {% else if n.need.key() == "pr-fixer" %}
@@ -166,9 +168,13 @@
       <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch from the saved brief</button>
     </form>
     {% endif %}
-    {% if st.kind == "task" %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release the task…", "Release this task?", "Its agent loses the claim and the task reopens, so another agent can claim it.", "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% else %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release: mark lost…", "Mark this delegation lost?", "Its brief stays saved, so it can be dispatched again.", "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Mark lost", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
+    {% if st.kind == "task" %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% else %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release: mark lost…", "Mark this delegation lost?", "Its brief stays saved, so it can be dispatched again.", "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Mark lost", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
+  {% else if n.need.key() == "stale-holder" %}
+    {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
+    {% if let Some(u) = n.pr_url %}<a class="need-open" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
+    <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% else if n.need.key() == "handoff-ready" %}{% if let Some(hid) = n.handoff_id %}
     {% call confirm::dialog("need-" ~ idx ~ "-cancel-handoff", "Cancel handoff…", "Cancel this handoff?", "The session keeps its context and carries on where it is.", "/ui/handoffs/" ~ hid ~ "/cancel", "Cancel handoff", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
   {% endif %}
@@ -176,6 +182,7 @@
     <a class="button-like handoff-view" href="{{ n.href }}">View handoff</a>
     <span class="hint muted">Type anything in that session, like "continue".</span>
   {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-closed" || n.need.key() == "merged-elsewhere" %}
+    {% if let Some(st) = n.stall %}{% call confirm::dialog("need-" ~ idx ~ "-stale-release", "Release the task…", "Release this task?", n.release_consequence(), "/ui/stalls/task/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
     <a class="button-like" href="{{ n.href }}">Open the task</a>
     <span class="hint muted">Link another PR, mark it done or force release it there.</span>
   {% else %}
