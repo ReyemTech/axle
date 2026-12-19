@@ -1208,8 +1208,8 @@ impl AxleMcp {
                 "enforce": effective.guardrails_enforce(),
                 "command": "axl check",
                 "specs": "With approved specs, commit .axle/specs/<short id>.toml first, each \
-                          marked expect = \"fail\"; task_complete waits until each passes at \
-                          the pushed head.",
+                          marked expect = \"fail\"; task_complete waits until each is pass or \
+                          xfail at the pushed head.",
             },
             // Optional: a failing summary never fails `whoami`.
             "findings": super::findings::summary_for(&self.state, me, Some(&mine))

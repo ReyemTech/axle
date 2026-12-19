@@ -148,9 +148,10 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         .iter()
         .filter(|r| branch.as_deref().is_some_and(|b| b.contains(&r.file)))
         .filter(|r| {
-            r.name.chars().count() <= NAME_MAX
+            !r.name.trim().is_empty()
+                && r.name.chars().count() <= NAME_MAX
                 && r.file.chars().count() <= NAME_MAX
-                && r.run.trim().chars().count() <= TEXT_MAX
+                && r.run.chars().count() <= TEXT_MAX
         })
         .take(MAX_REPORTED)
         .map(|r| check::specs::SpecResult {

@@ -3685,9 +3685,13 @@ store_matrix!(
             text.contains("Owner text.") && !text.contains("Project text."),
             "{theirs}"
         );
-        assert_eq!(
-            me["guardrails"],
-            json!({"enforce": "off", "command": "axl check"})
+        assert_eq!(me["guardrails"]["enforce"], "off");
+        assert_eq!(me["guardrails"]["command"], "axl check");
+        assert!(
+            me["guardrails"]["specs"]
+                .as_str()
+                .is_some_and(|s| s.contains(".axle/specs/")),
+            "{me}"
         );
         // No usage reading on the host: local review fails open.
         assert_eq!(me["review_local"]["allowed"], true, "{me}");
