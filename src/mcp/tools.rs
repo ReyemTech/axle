@@ -25,8 +25,8 @@ use crate::service::identity::Resolved;
 use crate::service::messages::{InboxFilter, NewMessage, check_body, check_subject};
 use crate::service::settings;
 use crate::service::tasks::{
-    BlockInput, Caller, ClaimOutcome, Completion, MoveContext, NewRequest, NewTask, PrChange,
-    UNBLOCK_MAX, WorkspaceInput,
+    BlockInput, Caller, ClaimOutcome, Completion, FollowUp, FollowUpOutcome, MoveContext,
+    NewRequest, NewTask, PrChange, UNBLOCK_MAX, WorkspaceInput,
 };
 use crate::store::{DoneFilter, Overlap, TaskFilter, normalize_paths};
 
@@ -528,6 +528,20 @@ pub struct TaskCompleteParams {
     pub changed_files: Option<Vec<String>>,
     pub tests: Option<Vec<String>>,
     pub links: Option<Vec<String>>,
+    /// Work found while doing this task and left for later: at most 5. Each becomes a
+    /// top-level low-priority task in this task's project, linked `follow-up` to it; an open
+    /// task of the project with the same title (ignoring case, spacing and a trailing `.!?`) is linked instead.
+    /// A refused entry (no title, too long) refuses the whole call before anything is done.
+    pub followups: Option<Vec<FollowUpParam>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FollowUpParam {
+    /// One line, at most 200 characters.
+    pub title: String,
+    /// What is left to do and why (optional).
+    #[serde(default)]
+    pub body: String,
 }
 
 // ---------------------------------------------------------------- tools
@@ -1045,7 +1059,10 @@ impl AxleMcp {
 
     #[tool(
         description = described!(
-            "Mark a task you own done, with a summary and evidence (changed files, tests, links)."
+            "Mark a task you own done, with a summary and evidence (changed files, tests, links). \
+             `followups` (at most 5 `{title, body}`) files work left for later as low-priority \
+             tasks linked `follow-up` to this one; an open task with the same title is linked \
+             instead. The response lists each one's `id` and `outcome`."
         ),
         annotations(
             read_only_hint = false,
@@ -2365,10 +2382,19 @@ impl AxleMcp {
         if p.summary.trim().is_empty() {
             return Err(ToolError::invalid("a summary is required"));
         }
-        let task = self
+        let followups = p
+            .followups
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| FollowUp {
+                title: f.title,
+                body: f.body,
+            })
+            .collect();
+        let (task, filed) = self
             .state
             .tasks
-            .complete(
+            .complete_with_followups(
                 me,
                 parse_id("task", &p.id)?,
                 Completion {
@@ -2377,9 +2403,26 @@ impl AxleMcp {
                     tests: p.tests.unwrap_or_default(),
                     links: p.links.unwrap_or_default(),
                 },
+                followups,
             )
             .await?;
         let mut v = self.summary(&mut self.labels(), &task).await?;
+        if !filed.is_empty() {
+            v["followups"] = filed
+                .into_iter()
+                .map(|(title, outcome)| match outcome {
+                    FollowUpOutcome::Created(id) => {
+                        json!({ "title": title, "id": id.to_string(), "outcome": "created" })
+                    }
+                    FollowUpOutcome::Linked(id) => {
+                        json!({ "title": title, "id": id.to_string(), "outcome": "linked" })
+                    }
+                    FollowUpOutcome::Failed(error) => {
+                        json!({ "title": title, "outcome": "failed", "error": error })
+                    }
+                })
+                .collect();
+        }
         if task.status == TaskStatus::Delivering {
             let project = self
                 .state

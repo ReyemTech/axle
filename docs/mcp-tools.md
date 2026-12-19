@@ -1138,15 +1138,25 @@ agent cannot take over this way.
 | `changed_files` | string array | Paths. |
 | `tests` | string array | Commands or test names that passed. |
 | `links` | string array | Pull requests, builds, docs. In a project with delivery stages, a pull request of the project's repository is linked to the task if none is yet; without stages nothing is linked. |
+| `followups` | array of `{title, body}` | Work found while doing this task and left for later; at most 5. Each becomes a top-level, `low`-priority task in this task's project, linked `follow-up` to this task (the new task follows it up). When an open task of the project (`requested` through `review`) already has the same title, compared trimmed, with spacing collapsed, case and trailing `.`, `!` or `?` ignored, that task gets the link instead and nothing is created. `title` is one line of at most 200 characters; `body` is optional, at most 64 KB. |
 
 ```json
-{ "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "summary": "Added a token bucket on /login.", "changed_files": ["src/auth.rs"], "tests": ["cargo test login_rate_limit"] }
+{ "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "summary": "Added a token bucket on /login.", "changed_files": ["src/auth.rs"], "tests": ["cargo test login_rate_limit"], "followups": [ { "title": "Rate-limit /signup too", "body": "Same bucket; /signup has none yet." } ] }
 ```
 
 Returns the task object with `status: "done"`, or `"delivering"` when the project has
 [delivery stages](delivery.md) on and a PR is linked; the result then adds a `next_step`,
 `Delivery is tracked by Axle; this task moves to done when it reaches <Last stage label>. Nothing more to do.`
+With `followups`, the result adds `followups`: one `{title, id, outcome}` per entry, in order,
+where `outcome` is `created` or `linked` (an existing open task). An entry that could not be
+filed after the task was completed (say, a task already at the 20-link limit) shows
+`outcome: "failed"` and an `error`; the completion stands. A follow-up is a new open task, so
+with `work.wake_on_new_task` on it wakes the project's sessions like any other (see
+[new tasks](concepts.md#new-tasks)).
 `task_complete` never contacts GitHub. Errors: `a summary is required`,
+`invalid followups: at most 5 entries`, `invalid followups: each follow-up needs a title`, a
+follow-up title over 200 characters or a body over 64 KB (all refused before the task is
+completed, so nothing changes),
 `not the owner of this task`, `the task is done` / `the task is cancelled` (also when it closed while the call ran), and while `planning`:
 `the plan is not approved yet: write a spec or plan, submit it with task_propose_plan and wait for the human's approval`.
 
