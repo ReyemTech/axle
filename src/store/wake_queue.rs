@@ -4,6 +4,20 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 
+/// Result of accepting a harness turn report. `busy_since` is set only for an accepted
+/// Busy → Idle transition; repeated or stale reports leave it empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnReportOutcome {
+    pub cleared_reservation: bool,
+    pub busy_since: Option<OffsetDateTime>,
+}
+
+impl PartialEq<Option<SessionId>> for TurnReportOutcome {
+    fn eq(&self, other: &Option<SessionId>) -> bool {
+        self.cleared_reservation == other.is_some()
+    }
+}
+
 /// One guarded reservation of a session for a wake (`Store::reserve_session`). It applies
 /// only while the session is wakeable, `idle` since at or before `idle_before`, heartbeating
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own

@@ -25,8 +25,9 @@ use tokio::sync::Mutex;
 use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::domain::{
-    Actor, AgentId, Priority, ProjectId, Session, SessionId, Task, TaskEvent, TaskEventKind,
-    TaskId, TaskStatus, TurnState, WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
+    Actor, Address, AgentId, Importance, Message, MessageId, MessageKind, Priority, ProjectId,
+    Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TurnState, WakeAttempt,
+    WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
@@ -2125,6 +2126,162 @@ impl WakeService {
         Ok(())
     }
 
+    /// Whether the task got a holder status/PR event or task-thread post during the turn.
+    async fn turn_task_progressed(
+        &self,
+        task: TaskId,
+        agent: AgentId,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let events = self.store.task_events(task).await?;
+        let progress_event = events.iter().any(|e| {
+            e.at > busy_since
+                && ((e.actor == Actor::Agent(agent, session)
+                    && matches!(
+                        e.kind,
+                        TaskEventKind::Claimed
+                            | TaskEventKind::Blocked
+                            | TaskEventKind::Review
+                            | TaskEventKind::Done
+                            | TaskEventKind::Cancelled
+                            | TaskEventKind::Released
+                    ))
+                    || matches!(
+                        e.kind,
+                        TaskEventKind::PrLinked
+                            | TaskEventKind::PrRelinked
+                            | TaskEventKind::PrUnlinked
+                            | TaskEventKind::PrPaths
+                            | TaskEventKind::StageReached
+                    ))
+        });
+        if progress_event {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .task_thread(task)
+            .await?
+            .iter()
+            .any(|m| m.created_at > busy_since && m.from == Actor::Agent(agent, session)))
+    }
+
+    /// Reminds an autonomy-enabled session when the just-ended turn left its claimed tasks
+    /// without a task post, push or status event. The turn transition is accepted atomically
+    /// by the store, so duplicate/stale reports never reach this path.
+    async fn remind_silent_turn(
+        &self,
+        session_id: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let Some(session) = self.store.get_session(session_id).await? else {
+            return Ok(());
+        };
+        let Some(agent) = self.store.get_agent(session.agent_id).await? else {
+            return Ok(());
+        };
+        let settings =
+            crate::service::settings::effective(&*self.store, Some(agent.project_id)).await?;
+        let autonomy = settings.autonomy();
+        if autonomy.mode == "off" {
+            return Ok(());
+        }
+        let tasks = self
+            .store
+            .list_tasks(&TaskFilter {
+                project: Some(agent.project_id),
+                status: Some(TaskStatus::Claimed),
+                owner: Some(agent.id),
+                ..TaskFilter::default()
+            })
+            .await?;
+        let mut eligible = Vec::new();
+        for task in tasks
+            .into_iter()
+            .filter(|t| t.owner_session_id == Some(session_id) && t.created_at <= busy_since)
+        {
+            if !self
+                .turn_task_progressed(task.id, agent.id, session_id, busy_since)
+                .await?
+            {
+                eligible.push(task);
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let body = |tasks: &[Task]| {
+            let titles = tasks
+                .iter()
+                .map(|t| format!("- {} ({})", crate::mcp::defuse(&t.title), t.id))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "This turn ended without recorded progress on these claimed tasks:\n{titles}\nPost a milestone or block with `waiting_on` so the task thread has a clear next step."
+            )
+        };
+        let mut message = Message {
+            id: MessageId::new(),
+            project_id: Some(agent.project_id),
+            from: Actor::Human,
+            to: Address::Session(session_id),
+            subject: Some("Autonomy: record task progress".into()),
+            body: body(&eligible),
+            importance: Importance::Normal,
+            task_id: None,
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        // Narrow the candidate set, then let the Store make the final eligibility check,
+        // cooldown claim and message insert in one transaction.
+        let mut current = Vec::new();
+        for task in eligible {
+            let Some(task) = self.store.get_task(task.id).await? else {
+                continue;
+            };
+            if task.status == TaskStatus::Claimed
+                && task.owner_session_id == Some(session_id)
+                && task.owner_agent_id == Some(agent.id)
+                && task.created_at <= busy_since
+                && !self
+                    .turn_task_progressed(task.id, agent.id, session_id, busy_since)
+                    .await?
+            {
+                current.push(task);
+            }
+        }
+        if current.is_empty() {
+            return Ok(());
+        }
+        message.body = body(&current);
+        let candidate_ids: Vec<_> = current.iter().map(|task| task.id).collect();
+        let Some(message) = self
+            .store
+            .insert_autonomy_turn_reminder(
+                session_id,
+                busy_since,
+                now,
+                autonomy.reminder_minutes,
+                &candidate_ids,
+                &message,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        self.emit(Event::MessageCreated {
+            id: message.id,
+            to: message.to,
+            project_id: message.project_id,
+        })
+        .await;
+        Ok(())
+    }
+
     /// Records `session`'s turn state. Going busy clears a task-less reservation (the wake
     /// was delivered, recorded as such); going idle sends the session's deferred wakes and
     /// tries to place queued work.
@@ -2151,11 +2308,16 @@ impl WakeService {
             .store
             .report_turn_at(session, state, channel, reported_at, now)
             .await?;
+        if let Some(busy_since) = cleared.busy_since
+            && let Err(e) = self.remind_silent_turn(session, busy_since, now).await
+        {
+            eprintln!("axl: failed to send autonomy turn reminder: {e}");
+        }
         match state {
             None => {}
             Some(TurnState::Busy) => {
-                if let Some(s) = cleared {
-                    self.follow_up(s, None, WakeOutcome::Delivered, None, now)
+                if cleared.cleared_reservation {
+                    self.follow_up(session, None, WakeOutcome::Delivered, None, now)
                         .await?;
                 }
             }
@@ -2217,9 +2379,14 @@ impl WakeService {
             .store
             .report_turn_at(session, Some(state), None, Some(reported_at), now)
             .await?;
-        if let Some(s) = cleared {
-            self.follow_up(s, None, WakeOutcome::Delivered, None, now)
+        if cleared.cleared_reservation {
+            self.follow_up(session, None, WakeOutcome::Delivered, None, now)
                 .await?;
+        }
+        if let Some(busy_since) = cleared.busy_since
+            && let Err(e) = self.remind_silent_turn(session, busy_since, now).await
+        {
+            eprintln!("axl: failed to send autonomy turn reminder: {e}");
         }
         Ok(())
     }

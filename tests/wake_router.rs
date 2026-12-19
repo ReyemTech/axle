@@ -18,7 +18,7 @@ use axle::service::settings;
 use axle::service::wake::{RouteOutcome, WakeService, wake_text};
 use axle::settings::SettingScope;
 use axle::store::{
-    AttemptQuery, ClaimRequest, Claimant, LeaseUpdate, Reservation, Store, TaskInsert,
+    AttemptQuery, ClaimRequest, Claimant, LeaseUpdate, Recipient, Reservation, Store, TaskInsert,
     TransitionRequest,
 };
 use time::macros::datetime;
@@ -1862,6 +1862,77 @@ async fn route_with_unsanctioned_needs_the_flag() {
     assert_eq!(
         routed_to(env.route_with(&task, &pickup_opts(env.now())).await),
         s.session.id
+    );
+}
+
+#[tokio::test]
+async fn autonomy_silent_completed_turn_posts_one_session_reminder() {
+    let mut env = Env::new().await;
+    let s = env.session("silent-turn").await;
+    let project = env.project(PROJECT).await;
+    env.idle(&s).await;
+    settings::set(
+        &*env.store,
+        env.now(),
+        SettingScope::Project(project),
+        "work.autonomy",
+        &serde_json::json!("resume"),
+    )
+    .await
+    .unwrap();
+    let task = env.task("silent claimed task").await;
+    env.claim(&s, task.id).await;
+    env.busy(&s).await;
+    env.advance(Duration::minutes(1));
+    env.wake
+        .on_turn(s.session.id, TurnState::Idle)
+        .await
+        .unwrap();
+    let inbox = env
+        .store
+        .inbox(
+            Recipient::Agent {
+                agent: s.agent.id,
+                session: s.session.id,
+            },
+            &Default::default(),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    let reminders: Vec<_> = inbox
+        .iter()
+        .filter(|m| m.message.subject.as_deref() == Some("Autonomy: record task progress"))
+        .collect();
+    assert_eq!(reminders.len(), 1);
+    assert!(
+        reminders[0]
+            .message
+            .body
+            .contains("Post a milestone or block with `waiting_on`")
+    );
+    env.wake
+        .on_turn(s.session.id, TurnState::Idle)
+        .await
+        .unwrap();
+    let inbox = env
+        .store
+        .inbox(
+            Recipient::Agent {
+                agent: s.agent.id,
+                session: s.session.id,
+            },
+            &Default::default(),
+            env.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox
+            .iter()
+            .filter(|m| m.message.subject.as_deref() == Some("Autonomy: record task progress"))
+            .count(),
+        1
     );
 }
 

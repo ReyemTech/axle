@@ -216,6 +216,12 @@ pub(super) async fn insert_event(
     event: &TaskEvent,
     token: Option<TokenId>,
 ) -> StoreResult<()> {
+    // Serialize all task events with atomic reminder progress checks. Task status writes
+    // already hold this row; PR and other event-only writes need the shared lock here.
+    sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
+        .bind(event.task_id.as_uuid())
+        .fetch_optional(&mut *conn)
+        .await?;
     let (agent, session) = live_actor(&mut *conn, event.actor).await?.ids();
     sqlx::query(
         "INSERT INTO task_events
@@ -1509,12 +1515,9 @@ pub(super) async fn insert_message(
     let m = &live;
     let (from_agent, from_session) = m.from.ids();
     let (to_kind, to_id) = m.to.columns();
-    // A human post in a task's thread re-arms autonomy's count: it takes the task row in
-    // share mode, so it cannot commit between `block_for_autonomy`'s read of the marks and
-    // its transition (which holds the row for update).
-    if from_agent.is_none()
-        && let Some(task) = m.task_id
-    {
+    // Task-thread posts share-lock the task row. This serializes them with guarded autonomy
+    // transitions and the end-of-turn reminder's final progress check.
+    if let Some(task) = m.task_id {
         sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
             .bind(task.as_uuid())
             .fetch_optional(&mut *conn)

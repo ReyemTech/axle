@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::domain::{
     Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId,
+    SessionId,
     TaskId, TokenId,
 };
 use crate::store::{
@@ -355,6 +356,78 @@ impl PostgresStore {
             return Ok(None);
         }
         let stored = insert_message(&mut tx, &req.message, None).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
+    pub(super) async fn insert_autonomy_turn_reminder(
+        &self,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+        cooldown_minutes: u32,
+        candidates: &[TaskId],
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        if candidates.is_empty() || message.to != Address::Session(session) {
+            return Ok(None);
+        }
+        let mut tx = begin(&self.db).await?;
+        let session_exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(session.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if session_exists.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let locked = sqlx::query_scalar::<_, Uuid>(
+            "SELECT t.id FROM tasks t JOIN sessions s ON s.id = t.owner_session_id
+              WHERE s.id = $1 AND t.id = ANY($2) AND t.owner_agent_id = s.agent_id
+                AND t.status = 'claimed' AND t.created_at <= $3
+              FOR UPDATE OF t",
+        )
+        .bind(session.as_uuid())
+        .bind(candidates.iter().map(|t| t.as_uuid()).collect::<Vec<_>>())
+        .bind(busy_since)
+        .fetch_all(&mut *tx)
+        .await?;
+        if locked.len() != candidates.len() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let claimed = sqlx::query(
+            "INSERT INTO turn_reminders (scope_id, session_id, busy_since, sent_at)
+             SELECT $1, $2, $3, $4
+              WHERE NOT EXISTS (SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.owner_session_id
+                WHERE s.id = $2 AND t.id = ANY($5) AND (
+                  t.owner_agent_id <> s.agent_id OR t.status <> 'claimed' OR t.created_at > $3
+                  OR EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.created_at > $3
+                    AND ((e.actor_agent_id = s.agent_id AND e.actor_session_id = s.id
+                          AND e.kind IN ('claimed','blocked','review','done','cancelled','released'))
+                      OR e.kind IN ('pr_linked','pr_relinked','pr_unlinked','pr_paths','stage_reached')))
+                  OR EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id
+                    AND m.from_agent_id = s.agent_id AND m.from_session_id = s.id
+                    AND m.created_at > $3 AND m.kind = 'message')))
+             ON CONFLICT (scope_id, session_id) DO UPDATE
+                SET busy_since = EXCLUDED.busy_since, sent_at = EXCLUDED.sent_at
+              WHERE turn_reminders.busy_since <> EXCLUDED.busy_since
+                AND turn_reminders.sent_at <= $6",
+        )
+        .bind(self.db.scope())
+        .bind(session.as_uuid())
+        .bind(busy_since)
+        .bind(now)
+        .bind(candidates.iter().map(|t| t.as_uuid()).collect::<Vec<_>>())
+        .bind(now - time::Duration::minutes(cooldown_minutes.into()))
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, message, None).await?;
         tx.commit().await?;
         Ok(Some(stored))
     }

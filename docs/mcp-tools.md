@@ -52,6 +52,12 @@ tools, and they follow the same conventions below.
   Axle wakes you because autonomy is on, follow the wake's Next line; if you are waiting on
   something, block the task with `waiting_on` instead of ending your turn."
 
+When a turn ends without a task post, push or status change on a still-claimed task, autonomy
+may add a short reminder to that session's inbox, rate-limited by
+`work.autonomy_reminder_minutes`. A busy session with no tool activity past
+`work.autonomy_busy_minutes` gets an informational Needs you hint; it does not send a wake or
+escalate to the human. Only the existing resume nudges can lead to the **No progress** card.
+
 Through the bridge, if the server cannot be reached or there is no token, the tools are
 still listed and every call returns `isError: true` with
 `axle unavailable: <reason>`. See [troubleshooting](troubleshooting.md).

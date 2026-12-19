@@ -55,7 +55,7 @@ use super::views::{Labels, ProjectLabel, UiResult, html};
 use crate::domain::ProjectId;
 use crate::domain::{
     Actor, Message, MessageKind, PlanState, Priority, Task, TaskEvent, TaskEventKind, TaskId,
-    TaskStatus, WaitingOn,
+    TaskStatus, TurnState, WaitingOn,
 };
 use crate::http::AppState;
 use crate::service::settings;
@@ -97,6 +97,8 @@ pub enum Need {
     NoProgress,
     /// A follow-up subtask on a PR no agent has claimed for `work.followup_owner_grace`.
     PrFixer,
+    /// A session stayed busy without tool activity past its autonomy threshold.
+    BusySilence,
     /// A delegation or claimed task with no activity for `work.stall_minutes`.
     Stalled,
     /// A blocked task not waiting on the human, or a review or delivering task whose PR
@@ -137,6 +139,7 @@ impl Need {
             | Need::PrConflict
             | Need::PrOverlap
             | Need::PrFixer
+            | Need::BusySilence
             | Need::Stalled
             | Need::StaleHolder
             | Need::Review => Class::Problem,
@@ -160,6 +163,7 @@ impl Need {
             Need::ReviewRound => "review-round",
             Need::NoProgress => "no-progress",
             Need::PrFixer => "pr-fixer",
+            Need::BusySilence => "busy-silence",
             Need::Stalled => "stalled",
             Need::StaleHolder => "stale-holder",
             Need::HandoffReady => "handoff-ready",
@@ -186,6 +190,7 @@ impl Need {
             Need::ReviewRound => "Review round needed",
             Need::NoProgress => "No progress",
             Need::PrFixer => "PR needs a fixer",
+            Need::BusySilence => "Busy without activity",
             Need::Stalled => "Stalled",
             Need::StaleHolder => "Stale holder",
             Need::HandoffReady => "Handoff ready",
@@ -214,6 +219,7 @@ impl Need {
             Need::ReviewRound => ("review round needed", "review rounds needed"),
             Need::NoProgress => ("no progress", "no progress"),
             Need::PrFixer => ("PR needs a fixer", "PRs need a fixer"),
+            Need::BusySilence => ("busy without activity", "busy without activity"),
             Need::Stalled => ("stalled", "stalled"),
             Need::StaleHolder => ("stale holder", "stale holders"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
@@ -680,6 +686,7 @@ enum Source {
     ReviewCap,
     RepeatedDequeue,
     Fixers,
+    BusySilence,
     Stalled,
     StaleHolders,
     Handoffs,
@@ -688,7 +695,7 @@ enum Source {
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 17] = [
+const EVERY_SOURCE: [Source; 18] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -700,6 +707,7 @@ const EVERY_SOURCE: [Source; 17] = [
     Source::ReviewCap,
     Source::RepeatedDequeue,
     Source::Fixers,
+    Source::BusySilence,
     Source::Stalled,
     Source::StaleHolders,
     Source::Handoffs,
@@ -1128,6 +1136,9 @@ async fn cards_from(
     if want(Source::Fixers) {
         fixer_needs(labels, &all, now, &mut cards).await?;
     }
+    if want(Source::BusySilence) {
+        cards.extend(busy_silence_needs(state, labels, &all, now).await?);
+    }
     if want(Source::Stalled) {
         cards.extend(stalled_needs(state, labels, &all, now).await?);
     }
@@ -1213,6 +1224,14 @@ async fn cards_from(
             });
         }
     }
+    let escalated_tasks: std::collections::HashSet<TaskId> = cards
+        .iter()
+        .filter(|c| matches!(c.need, Need::Stalled | Need::NoProgress))
+        .filter_map(|c| c.about)
+        .collect();
+    cards.retain(|c| {
+        c.need != Need::BusySilence || !c.about.is_some_and(|id| escalated_tasks.contains(&id))
+    });
     fold_waiting(labels, &mut cards).await?;
     // Within each run of one kind, higher priority first; ties keep the kind's own order.
     for run in cards.chunk_by_mut(|a, b| a.need == b.need) {
@@ -2362,6 +2381,86 @@ async fn review_cap_needs(
 /// "Stalled" cards: open delegations and claimed tasks with no activity for their project's
 /// `work.stall_minutes`, not dismissed since, the longest-quiet first. Derived on each read,
 /// like the review-cap card; the preview says what went quiet and for how long.
+fn busy_silent_since(
+    state: TurnState,
+    last_tool: OffsetDateTime,
+    turn_state_at: Option<OffsetDateTime>,
+    autonomy: bool,
+    delegated: bool,
+    now: OffsetDateTime,
+    threshold_minutes: u32,
+) -> Option<OffsetDateTime> {
+    if !autonomy || delegated || state != TurnState::Busy {
+        return None;
+    }
+    let since = last_tool.max(turn_state_at.unwrap_or(last_tool));
+    (since + Duration::minutes(threshold_minutes.into()) <= now).then_some(since)
+}
+
+async fn busy_silence_needs(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    all: &settings::AllEffective,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<NeedCard>> {
+    let held = state
+        .store
+        .list_tasks(&TaskFilter {
+            status: Some(TaskStatus::Claimed),
+            ..TaskFilter::default()
+        })
+        .await?;
+    let live = state
+        .store
+        .list_live_sessions(now - time::Duration::minutes(30))
+        .await?;
+    let delegations = state.store.open_delegations(now).await?;
+    let delegated: std::collections::HashSet<_> =
+        delegations.into_iter().map(|d| d.session_id).collect();
+    let sessions: std::collections::HashMap<_, _> =
+        live.into_iter().map(|(_, s)| (s.id, s)).collect();
+    let mut cards = Vec::new();
+    for task in held {
+        let Some(session_id) = task.owner_session_id else {
+            continue;
+        };
+        let Some(session) = sessions.get(&session_id) else {
+            continue;
+        };
+        let threshold = all.get(Some(task.project_id)).autonomy();
+        let Some(silent_since) = busy_silent_since(
+            session.turn_state,
+            session.last_tool_call_at,
+            session.turn_state_at,
+            threshold.mode != "off",
+            delegated.contains(&session_id),
+            now,
+            threshold.busy_minutes,
+        ) else {
+            continue;
+        };
+        let agent = match task.owner_agent_id {
+            Some(a) => Some(labels.agent_label(a).await?),
+            None => None,
+        };
+        cards.push(NeedCard {
+            need: Need::BusySilence, class: Need::BusySilence.class(), aspect: "stale", title: task.title.clone(),
+            href: format!("/ui/tasks/{}", task.id), project: Some(labels.project(task.project_id)),
+            agent, task_title: None,
+            preview: Some(format!("Session remains busy but has made no tool call for {} minutes. This is informational; autonomy will continue its normal nudge policy.", threshold.busy_minutes)),
+            plan_html: None, plan_model: None, plan_specs: Vec::new(),
+            waited: waited(now, silent_since), since: silent_since.format(&Rfc3339).unwrap_or_default(),
+            task_id: Some(task.id.to_string()), plan_id: None, message_id: None, importance: "normal",
+            options: Vec::new(), reply: None, reply_task: None, request_head: None, request_version: None,
+            pr_url: None, autonomy_project: None, stall: None, stall_line: None, lost_work: None,
+            handoff_id: None, app_checklist: None, priority: Some(task.priority), also_unblocks: Vec::new(),
+            subject: None, key: format!("busy-silence:{}", task.id),
+            fingerprint: fingerprint(&[&silent_since.format(&Rfc3339).unwrap_or_default()]), about: Some(task.id),
+        });
+    }
+    Ok(cards)
+}
+
 async fn stalled_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -3391,6 +3490,41 @@ mod tests {
         assert_eq!(Need::WorkRequest.count_label(3), "3 work requests");
         assert_eq!(Need::CiFailing.count_label(2), "2 CI failing");
         assert_eq!(Need::Reply.count_label(2), "2 replies");
+    }
+
+    #[test]
+    fn busy_silence_hint_uses_later_activity_or_turn_start_and_clears() {
+        let now = datetime!(2026-12-19 12:15 UTC);
+        let tool = now - Duration::minutes(20);
+        let busy = now - Duration::minutes(14);
+        assert_eq!(
+            busy_silent_since(TurnState::Busy, tool, Some(busy), true, false, now, 15),
+            None
+        );
+        assert_eq!(
+            busy_silent_since(
+                TurnState::Busy,
+                tool,
+                Some(busy),
+                true,
+                false,
+                now + Duration::minutes(1),
+                15
+            ),
+            Some(busy)
+        );
+        assert_eq!(
+            busy_silent_since(TurnState::Idle, tool, Some(busy), true, false, now, 15),
+            None
+        );
+        assert_eq!(
+            busy_silent_since(TurnState::Busy, tool, Some(busy), false, false, now, 15),
+            None
+        );
+        assert_eq!(
+            busy_silent_since(TurnState::Busy, tool, Some(busy), true, true, now, 15),
+            None
+        );
     }
 
     #[test]

@@ -1392,8 +1392,29 @@ impl Store for SqliteStore {
         channel: Option<WakeChannel>,
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
-    ) -> StoreResult<Option<SessionId>> {
+    ) -> StoreResult<crate::store::TurnReportOutcome> {
         SqliteStore::report_turn_at(self, session, state, channel, reported_at, now).await
+    }
+
+    async fn insert_autonomy_turn_reminder(
+        &self,
+        session: SessionId,
+        busy_since: OffsetDateTime,
+        now: OffsetDateTime,
+        cooldown_minutes: u32,
+        candidates: &[TaskId],
+        message: &Message,
+    ) -> StoreResult<Option<Message>> {
+        SqliteStore::insert_autonomy_turn_reminder(
+            self,
+            session,
+            busy_since,
+            now,
+            cooldown_minutes,
+            candidates,
+            message,
+        )
+        .await
     }
 
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
