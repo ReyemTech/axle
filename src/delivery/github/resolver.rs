@@ -537,6 +537,31 @@ impl CredentialResolver {
     }
 }
 
+impl CredentialResolver {
+    /// `AXL_GITHUB_MERGE_TOKEN`'s login from `GET /user`, kept once GitHub answered.
+    async fn env_merge_login(&self) -> Option<String> {
+        let token = self.env.merge.as_ref()?;
+        if let Some(known) = self
+            .env_login
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return known;
+        }
+        // A failed request is not kept: the next round asks again.
+        let login = match self.client.token_user(token).await {
+            Ok(user) => user.map(|u| u.login).filter(|l| !l.trim().is_empty()),
+            Err(e) => {
+                eprintln!("axl: github: AXL_GITHUB_MERGE_TOKEN's login is unknown: {e}");
+                return None;
+            }
+        };
+        *self.env_login.lock().unwrap_or_else(|e| e.into_inner()) = Some(login.clone());
+        login
+    }
+}
+
 fn store_purpose(purpose: TokenPurpose) -> CredentialPurpose {
     match purpose {
         TokenPurpose::Read => CredentialPurpose::Read,
@@ -627,35 +652,23 @@ impl GithubCredentials for CredentialResolver {
         self.env.resolve(repo, TokenPurpose::Merge).await
     }
 
-    /// The stored merge token's login, else the stored read token's, else
-    /// `AXL_GITHUB_MERGE_TOKEN`'s (`GET /user`, asked once per process).
+    /// The stored merge token's login, else `AXL_GITHUB_MERGE_TOKEN`'s (the token
+    /// `resolve_pat` falls back to; `GET /user`, asked once per process), else the stored
+    /// read token's.
     async fn pat_login(&self, _ctx: &ReviewContext) -> Option<String> {
-        for purpose in [TokenPurpose::Merge, TokenPurpose::Read] {
-            if let Ok(Some(row)) = self.stored_pat(purpose).await
-                && let Some(login) = row.info.account_login.filter(|l| !l.trim().is_empty())
-            {
-                return Some(login);
-            }
-        }
-        let token = self.env.merge.as_ref()?;
-        if let Some(known) = self
-            .env_login
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            return known;
-        }
-        // A failed request is not kept: the next round asks again.
-        let login = match self.client.token_user(token).await {
-            Ok(user) => user.map(|u| u.login).filter(|l| !l.trim().is_empty()),
-            Err(e) => {
-                eprintln!("axl: github: AXL_GITHUB_MERGE_TOKEN's login is unknown: {e}");
-                return None;
+        let stored = |purpose| async move {
+            match self.stored_pat(purpose).await {
+                Ok(Some(row)) => row.info.account_login.filter(|l| !l.trim().is_empty()),
+                _ => None,
             }
         };
-        *self.env_login.lock().unwrap_or_else(|e| e.into_inner()) = Some(login.clone());
-        login
+        if let Some(login) = stored(TokenPurpose::Merge).await {
+            return Some(login);
+        }
+        if let Some(login) = self.env_merge_login().await {
+            return Some(login);
+        }
+        stored(TokenPurpose::Read).await
     }
 
     async fn source_for(

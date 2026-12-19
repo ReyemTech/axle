@@ -271,8 +271,8 @@ pub trait GithubCredentials: Send + Sync {
 
     /// The owner's own write token for `repo`, never the GitHub App
     /// (`review.request_as = pat`): a review bot that ignores requests from app accounts
-    /// answers one posted with it. `ctx` names the task it is for; `None` makes the caller
-    /// post with the App. The default is the write credential unless it is the App.
+    /// answers one posted with it. `ctx` names the task it is for; returning `None` makes the
+    /// caller post with the App. The default is the write credential unless it is the App.
     async fn resolve_pat(
         &self,
         repo: &RepoRef,

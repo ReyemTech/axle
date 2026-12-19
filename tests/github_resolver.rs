@@ -595,6 +595,15 @@ async fn env_merge_token_login_unknown_when_github_fails() {
     fx.stub.get("/user", vec![StubResponse::status(500)]);
     let r = fx.resolver(env(None, Some("ghp_merge")), None, None);
     assert_eq!(r.pat_login(&ctx()).await, None);
+    // A failure is not kept: the next request asks again.
+    assert_eq!(r.pat_login(&ctx()).await, None);
+    let asked = fx
+        .stub
+        .requests()
+        .iter()
+        .filter(|q| q.path_and_query == "/user")
+        .count();
+    assert_eq!(asked, 2);
     // Without an env merge token nothing is asked.
     let fx = Fx::new().await;
     let r = fx.resolver(env(Some("ghp_read"), None), None, None);
