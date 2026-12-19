@@ -1350,11 +1350,10 @@ impl PostgresStore {
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>> {
         let mut tx = begin(&self.db).await?;
-        // The lock order (see `TASK_LOCK`): a subtask's transition takes `TASK_LOCK` before
-        // any row lock.
-        if is_subtask(&mut tx, guard.task).await? {
-            task_lock(&mut tx).await?;
-        }
+        // `TASK_LOCK` first, always: this locks the task row and then the owner's sessions,
+        // the reverse of `adopt_orphaned` (session, then its tasks), which also takes
+        // `TASK_LOCK` first, so the two serialise instead of deadlocking.
+        task_lock(&mut tx).await?;
         let Some(task) = task_locked(&mut tx, guard.task).await? else {
             return Ok(None);
         };
@@ -1363,7 +1362,9 @@ impl PostgresStore {
         };
         // `FOR SHARE` on every session of the owner's agent: a tool call (an UPDATE of one of
         // them) in flight is waited for, so the guard's own snapshot below sees it, and one
-        // that starts later waits for this transaction.
+        // that starts later waits for this transaction. shortcut: a brand-new session of the
+        // agent inserted in this window is not locked and can still lose to the release; take a
+        // per-agent advisory lock here and in `register_session` if that ever bites.
         sqlx::query("SELECT 1 FROM sessions WHERE agent_id = $1 FOR SHARE")
             .bind(agent.as_uuid())
             .execute(&mut *tx)

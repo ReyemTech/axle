@@ -2,7 +2,7 @@
 //! and can refuse a release; the guard rails hold against a hostile one.
 
 use super::*;
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::domain::{SessionId, Task, TaskStatus};
 use axle::embed::policy::{
     LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput, PolicyCtx, ReleaseBy, StallDecision,
