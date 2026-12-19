@@ -202,6 +202,8 @@ pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
+/// `guardrails.enforce`: what `task_complete` does without a passing `axl check` result.
+pub const GUARDRAIL_MODES: &[&str] = &["off", "warn", "block"];
 /// `review.request_as`: who posts Axle's review request.
 pub const REVIEW_REQUEST_AS: &[&str] = &["app", "pat", "none"];
 /// `review.reply_as`: who posts Axle's replies to PR review threads.
@@ -287,7 +289,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 61] = [
+pub static KEYS: [KeySpec; 62] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -449,6 +451,18 @@ pub static KEYS: [KeySpec; 61] = [
         per_project: true,
         enforced: true,
         default: || json!("auto"),
+    },
+    KeySpec {
+        key: "guardrails.enforce",
+        label: "Guardrail checks",
+        help: "What task_complete does when the task's pushed head has no passing or \
+               overridden axl check result: off completes it, warn completes it and adds a \
+               thread note, block refuses it until axl check passes or a rule is overridden \
+               with a reason. Tasks with no recorded push are never held.",
+        kind: Kind::Choice(GUARDRAIL_MODES),
+        per_project: true,
+        enforced: true,
+        default: || json!("off"),
     },
     KeySpec {
         key: "delivery.allow_ui_merge",
@@ -2123,6 +2137,16 @@ impl Effective {
             .copied()
             .find(|r| v.as_str() == Some(*r))
             .unwrap_or("auto")
+    }
+
+    /// `guardrails.enforce`: `off`, `warn` or `block`.
+    pub fn guardrails_enforce(&self) -> &'static str {
+        let v = self.value("guardrails.enforce");
+        GUARDRAIL_MODES
+            .iter()
+            .copied()
+            .find(|m| v.as_str() == Some(*m))
+            .unwrap_or("off")
     }
 
     /// `review.blocking_severity`: findings at it or more severe block a merge.

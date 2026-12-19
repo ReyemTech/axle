@@ -309,7 +309,7 @@ fn staged(cwd: &Path) -> Result<Vec<String>, String> {
 
 /// The session file of the nearest ancestor that has one, whatever its harness: a commit an
 /// agent runs belongs to that agent's session.
-fn find_any_session(home: &Path) -> Option<SessionInfo> {
+pub(crate) fn find_any_session(home: &Path) -> Option<SessionInfo> {
     // SAFETY: getppid has no preconditions and cannot fail.
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..GUARD_DEPTH {

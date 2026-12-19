@@ -168,6 +168,7 @@ requests on GitHub become a final check. Local rounds do not count toward `revie
 | `review.local` | on / off | on | "Review locally before pushing". Off: agents skip it. |
 | `review.local_rounds` | 1 to 5 | 2 | Most rounds (a review run plus its fixes) before a push; agents stop early once a round finds nothing at `review.blocking_severity` or worse. |
 | `review.local_reviewer` | `auto`, `codex`, `claude` | `auto` | Who reviews. `auto` uses the other vendor (Codex for a Claude agent, Claude for a Codex agent) when it is available, else the agent's own; for other harnesses, whichever has headroom, Codex first. |
+| `guardrails.enforce` | `off`, `warn`, `block` | `off` | What `task_complete` does when the task has a recorded push and no passing or overridden [`axl check`](guardrails.md) result for the pushed head. `off`: completes it. `warn`: completes it and adds a thread note. `block`: refuses it until a check of that head passes or every blocking rule is overridden with a reason. A task with no recorded push is never held, and the delivery engine's auto-complete is not gated. |
 
 Agents learn whether to review, and with whom, from `review_local` in
 [`whoami`](mcp-tools.md#whoami). It is gated on subscription headroom at

@@ -57,7 +57,7 @@ async fn every_key_sits_in_one_of_nine_sections() {
             "Interface 5",
             "Work and wake-ups 10",
             "Autonomy 6",
-            "Review 10",
+            "Review 11",
             "Delivery 17",
             "Needs you 3",
             "Handoff 5",
@@ -2071,5 +2071,41 @@ fn settings_js_guards_only_the_rows_own_save() {
     assert!(
         js.contains("if (!t || !t.name || !t.closest) return;"),
         "only a named form field marks a row edited, never a picker's search text"
+    );
+}
+
+#[tokio::test]
+async fn guardrails_enforce_sits_under_review_and_saves_in_place() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    let r = format!("#section-review {}", row("guardrails.enforce"));
+    assert_eq!(
+        select_texts(&page, &format!("{r} .setting-value")),
+        vec!["Off: record results only"]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{r} option")),
+        [
+            "Off: record results only",
+            "Warn: complete and note it",
+            "Block: refuse task_complete"
+        ]
+    );
+    let body = form(
+        &csrf,
+        &[
+            ("scope", "user"),
+            ("section", "review"),
+            ("key", "guardrails.enforce"),
+            ("guardrails.enforce:value", "block"),
+        ],
+    );
+    let (status, _, body) = hx_post(&app, &cookie, "/ui/settings/set", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::User, "guardrails.enforce").await,
+        Some(json!("block"))
     );
 }

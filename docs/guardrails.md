@@ -5,7 +5,9 @@ runs `axl check` before it pushes: each rule is a shell command run on the branc
 a rule that fails blocks until it is fixed or the agent gives a reason. The rules file is
 versioned and reviewed like the code it guards.
 
-`axl check` runs on the machine only. It does not talk to the server yet.
+After a run, `axl check` posts the result to the Axle server for the session that runs it
+(see [Recording](#recording)); the project's `guardrails.enforce` decides whether
+`task_complete` needs a passing result.
 
 ## The rules file
 
@@ -91,6 +93,31 @@ overridden.
 `--json` prints only the result as JSON: `head`, `base` (the merge-base), `base_ref`,
 `changed_files`, and `rules`, each with `id`, `status` (`pass`, `block`, `override`,
 `skip`), `exit_code`, `timed_out`, `duration_ms`, `reason` and `output`.
+
+## Recording
+
+After it prints the result, `axl check` sends it to the Axle server
+([`POST /v1/checks`](http-api.md#post-v1checks)) for the agent session that runs it, found
+like the git guard finds it (the session file of the nearest ancestor process). The server
+records it as a `checked` event on each task that session holds on the checked-out branch,
+and posts each reason as a thread note. One line on stderr says what happened:
+
+- `axl check: recorded on axl-1a2b3c4d`;
+- `axl check: not recorded: this session holds no task on this branch`;
+- `axl check: not recorded (<why>)`: no session found, no token, a detached `HEAD`, or the
+  server unreachable, refusing or slow (3 seconds). Recording never changes the exit code.
+
+The project setting `guardrails.enforce` ([configuration](configuration.md)) then decides
+what `task_complete` does when the task's pushed head has no passing or overridden result:
+
+| `guardrails.enforce` | `task_complete` without a passing result for the pushed head |
+|---|---|
+| `off` (default) | completes. |
+| `warn` | completes and adds a thread note. |
+| `block` | refuses, naming the head; run `axl check` (with `--reason` for a rule you override) and retry. |
+
+A task with no recorded push is never held. The delivery engine's auto-complete is not
+gated: it already needs a clean review.
 
 ## Failing open
 

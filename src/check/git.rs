@@ -36,6 +36,13 @@ pub fn root(dir: &Path) -> Result<PathBuf, String> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
+/// The checked-out branch's short name; `None` on a detached `HEAD`.
+pub fn branch(root: &Path) -> Option<String> {
+    git(root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|b| !b.is_empty())
+}
+
 /// The default branch to diff against: `origin/HEAD`'s target, else the first of
 /// `origin/main`, `origin/master`, `main`, `master` that exists.
 pub fn default_branch(root: &Path) -> Result<String, String> {

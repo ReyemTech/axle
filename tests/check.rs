@@ -16,9 +16,12 @@ impl Drop for Repo {
     }
 }
 
-/// Git and axl without the user's or the system's git config (hooks, signing, templates).
+/// Git and axl without the user's or the system's git config (hooks, signing, templates),
+/// and with a HOME of no Axle sessions, so `axl check` never posts to a real server.
 fn isolated<'a>(cmd: &'a mut Command, dir: &Path) -> &'a mut Command {
     cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env_remove("AXL_TOKEN")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
@@ -112,6 +115,12 @@ fn a_passing_rule_gets_the_changed_files_and_exits_0() {
     assert!(text.contains("no rule blocks"), "{text}");
     assert!(text.contains("### Guardrails"), "{text}");
     assert!(text.contains("| `ok` | pass |"), "{text}");
+    // No Axle session runs it: the result is not recorded, and that changes nothing.
+    assert!(
+        stderr(&out).contains("axl check: not recorded (no Axle session found)"),
+        "{}",
+        stderr(&out)
+    );
     // Committed and untracked changes since the merge-base with main; README.md is unchanged.
     // `bin/` is the fake's own directory, untracked too.
     let files = std::fs::read_to_string(repo.0.join("bin/ok.files")).unwrap();

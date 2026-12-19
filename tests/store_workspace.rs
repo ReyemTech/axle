@@ -982,3 +982,112 @@ store_matrix!(
         assert_eq!((push.unpushed, push.at), (false, fresh));
     }
 );
+
+/// An `axl check` report at `head` whose one rule ends with `status` (and `reason`).
+fn check_report(
+    head: &str,
+    status: axle::check::Status,
+    reason: Option<&str>,
+) -> axle::check::Report {
+    axle::check::Report {
+        head: head.into(),
+        base: "b".repeat(40),
+        base_ref: "origin/main".into(),
+        changed_files: vec!["src/x.rs".into()],
+        rules: vec![axle::check::RuleResult {
+            id: "docs".into(),
+            status,
+            exit_code: Some(1),
+            timed_out: false,
+            duration_ms: 10,
+            reason: reason.map(str::to_string),
+            output: String::new(),
+        }],
+    }
+}
+
+store_matrix!(
+    a_check_goes_on_held_tasks_on_its_branch_and_latest_check_reads_by_head,
+    |store: Arc<dyn Store>| async move {
+        use axle::check::Status;
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let b = env.session("linux").await;
+        let on_branch = env.claimed(&a, false).await;
+        let elsewhere = env.claimed(&b, false).await;
+        env.svc
+            .capture_workspace(&a, &ws("/w/axle", Some("feat/x")))
+            .await
+            .unwrap();
+        env.svc
+            .capture_workspace(&b, &ws("/w/axle", Some("feat/x")))
+            .await
+            .unwrap();
+        let (h1, h2) = ("a".repeat(40), "c".repeat(40));
+
+        // Another branch: nothing recorded.
+        let none = env
+            .svc
+            .record_check(&a, "feat/y", &check_report(&h1, Status::Pass, None))
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+
+        // A blocking result, then an override at the same head: the newest one is read.
+        let got = env
+            .svc
+            .record_check(&a, "feat/x", &check_report(&h1, Status::Block, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            got.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![on_branch.id]
+        );
+        let first = env.store.latest_check(on_branch.id, &h1).await.unwrap();
+        assert_eq!(first.as_ref().unwrap().payload.as_ref().unwrap()["passed"], false);
+        env.clock.advance(Duration::seconds(1));
+        for _ in 0..2 {
+            env.svc
+                .record_check(
+                    &a,
+                    "feat/x",
+                    &check_report(&h1.to_uppercase(), Status::Override, Some("docs only")),
+                )
+                .await
+                .unwrap();
+        }
+        let last = env
+            .store
+            .latest_check(on_branch.id, &h1)
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(last.kind, TaskEventKind::Checked);
+        assert_eq!(last.actor, Actor::Agent(a.agent.id, a.session.id));
+        let p = last.payload.unwrap();
+        assert_eq!(p["passed"], true);
+        assert_eq!(p["reasons"], json!({"docs": "docs only"}));
+        // The reason became one thread note, however often it was posted.
+        let notes: Vec<_> = env
+            .store
+            .task_thread(on_branch.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.body.contains("docs only"))
+            .collect();
+        assert_eq!(notes.len(), 1);
+
+        // Another head has none; another session's task got nothing.
+        assert!(env.store.latest_check(on_branch.id, &h2).await.unwrap().is_none());
+        assert!(env.store.latest_check(elsewhere.id, &h1).await.unwrap().is_none());
+
+        // A bad head is refused.
+        assert!(matches!(
+            env.svc
+                .record_check(&a, "feat/x", &check_report("abc", Status::Pass, None))
+                .await,
+            Err(TaskError::InvalidField { .. })
+        ));
+    }
+);

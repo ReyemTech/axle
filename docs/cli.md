@@ -493,6 +493,9 @@ pull request body. Each rule is a shell command, given the changed files in the 
   stops the running rule (its whole process group) and exits 130 or 143.
 - **Fails open.** Outside a git repository, with no rules file, with an invalid one, or on
   an error in `axl`, it prints one line on stderr, checks nothing and exits 0.
+- **Records the result.** It then posts the result to the Axle server for the agent session
+  that runs it, and prints one line on stderr saying which tasks it was recorded on, or why
+  not. Recording never changes the exit code. See [Guardrails: Recording](guardrails.md#recording).
 
 ## `axl watch`
 

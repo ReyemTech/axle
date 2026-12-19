@@ -1719,6 +1719,10 @@ pub enum TaskEventKind {
     /// The human brought back a snoozed or dismissed Needs you card about this task
     /// (payload: `card`, `need`).
     NeedsYouRestored,
+    /// The holder recorded an `axl check` result (`POST /v1/checks`; payload: `head`,
+    /// `base`, `base_ref`, `passed`, `rules` (each `id`, `status`, `exit_code`,
+    /// `timed_out`, `duration_ms`, `reason`) and `reasons` by rule id). Guardrails.
+    Checked,
 }
 
 impl TaskEventKind {
@@ -1791,6 +1795,7 @@ text_enum!(TaskEventKind {
     HandedOff => "handed_off",
     NeedsYouHidden => "needs_you_hidden",
     NeedsYouRestored => "needs_you_restored",
+    Checked => "checked",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)

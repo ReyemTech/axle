@@ -634,6 +634,15 @@ pub enum TaskError {
     /// An agent tried to set `urgent` or to change an `urgent` task's priority.
     #[error("only the human can set or change an urgent priority; use high, or ask the human")]
     UrgentHumanOnly,
+    /// `guardrails.enforce = block` and the pushed head has no passing or overridden
+    /// `axl check` result.
+    #[error(
+        "guardrails.enforce is block and the pushed head {} has no passing `axl check` \
+         result: run `axl check` in the task's worktree (override a blocking rule with \
+         --reason <rule-id>=\"why\"), then call task_complete again",
+        crate::service::guardrails::short(.0)
+    )]
+    Unchecked(String),
     #[error(transparent)]
     Guard(#[from] GuardError),
     /// The task body is over the message cap, or a promoted message does not exist.
@@ -2626,6 +2635,12 @@ impl TaskService {
         )
         .await?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let (enforce, unchecked) = self.unchecked_head(&task, caller).await?;
+        if enforce == "block"
+            && let Some(head) = unchecked
+        {
+            return Err(TaskError::Unchecked(head));
+        }
         let link = match self.store.get_project(task.project_id).await? {
             Some(project) => {
                 done.links
@@ -2687,12 +2702,161 @@ impl TaskService {
                     req.transition.token,
                 )
                 .await;
+                if let Some(head) = &unchecked {
+                    self.note_unchecked(&completed.transitioned.task, caller, head)
+                        .await;
+                }
                 return Ok(completed.transitioned.task);
             }
             self.explain_miss(id, caller.session.id, &from, TaskStatus::Done, None)
                 .await?;
         }
         Err(TaskError::LeaseLost)
+    }
+
+    /// `guardrails.enforce` for the task's project and, unless it is `off`, the head of the
+    /// task's recorded push when it has no passing or overridden `axl check` result. Only
+    /// the caller's own task is gated; any other completion fails on ownership anyway.
+    async fn unchecked_head(
+        &self,
+        task: &Task,
+        caller: &Resolved,
+    ) -> Result<(&'static str, Option<String>), TaskError> {
+        let enforce = crate::service::settings::effective(&*self.store, Some(task.project_id))
+            .await?
+            .guardrails_enforce();
+        if enforce == "off" || task.owner_session_id != Some(caller.session.id) {
+            return Ok((enforce, None));
+        }
+        let Some(push) = self.store.task_push(task.id).await? else {
+            return Ok((enforce, None));
+        };
+        let passed = self
+            .store
+            .latest_check(task.id, &push.head)
+            .await?
+            .is_some_and(|e| crate::service::guardrails::event_passed(&e));
+        Ok((enforce, (!passed).then_some(push.head)))
+    }
+
+    /// `guardrails.enforce = warn`: the thread note that the task completed without a
+    /// passing check of its pushed `head`. Logged, never the completion's failure.
+    async fn note_unchecked(&self, task: &Task, caller: &Resolved, head: &str) {
+        let note = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: actor_of(caller),
+            to: Address::Task(task.id),
+            subject: Some("guardrails: completed unchecked".into()),
+            body: format!(
+                "Completed without a passing or overridden `axl check` result for the pushed \
+                 head {} (guardrails.enforce = warn).",
+                crate::service::guardrails::short(head)
+            ),
+            importance: Importance::Normal,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        match self.store.insert_message(&note, None).await {
+            Ok(stored) => self.message_created(&stored).await,
+            Err(e) => eprintln!("axl: failed to note an unchecked completion of {}: {e}", task.id),
+        }
+    }
+
+    /// Records an `axl check` run (`POST /v1/checks`): a `checked` event on every task the
+    /// caller's session holds (`planning`, `claimed`, `blocked`, `review` or `delivering`)
+    /// whose workspace is on `branch`, or whose linked PR's head branch is `branch`. Each
+    /// overridden rule's reason also becomes a thread note, once per rule and head. Returns
+    /// the tasks recorded on (none when the session holds no task on that branch).
+    pub async fn record_check(
+        &self,
+        caller: &Resolved,
+        branch: &str,
+        report: &crate::check::Report,
+    ) -> Result<Vec<Task>, TaskError> {
+        use crate::service::guardrails as g;
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err(TaskError::InvalidField {
+                field: "branch",
+                reason: "is required",
+            });
+        }
+        let head = g::validate(report).map_err(|reason| TaskError::InvalidField {
+            field: "report",
+            reason,
+        })?;
+        let held = self
+            .store
+            .list_tasks(&TaskFilter {
+                owner: Some(caller.agent.id),
+                ..TaskFilter::default()
+            })
+            .await?;
+        let mut recorded = Vec::new();
+        for task in held.into_iter().filter(|t| {
+            t.owner_session_id == Some(caller.session.id)
+                && matches!(
+                    t.status,
+                    TaskStatus::Planning
+                        | TaskStatus::Claimed
+                        | TaskStatus::Blocked
+                        | TaskStatus::Review
+                        | TaskStatus::Delivering
+                )
+        }) {
+            let on_branch = match self.store.task_workspace(task.id).await? {
+                Some(ws) if ws.branch.as_deref() == Some(branch) => true,
+                _ => self
+                    .store
+                    .task_pr(task.id)
+                    .await?
+                    .and_then(|p| p.head_ref)
+                    .is_some_and(|r| r == branch),
+            };
+            if !on_branch {
+                continue;
+            }
+            let event = self.event(
+                task.id,
+                actor_of(caller),
+                TaskEventKind::Checked,
+                Some(g::note(&head, report)),
+                Some(g::payload(&head, report)),
+            );
+            self.store.append_task_event(&event).await?;
+            for (rule, reason) in g::reasons(report) {
+                let note = Message {
+                    id: MessageId::new(),
+                    project_id: Some(task.project_id),
+                    from: actor_of(caller),
+                    to: Address::Task(task.id),
+                    subject: Some(format!(
+                        "guardrail override: {rule} at {}",
+                        g::short(&head)
+                    )),
+                    body: format!(
+                        "Rule `{rule}` was overridden at {}: {reason}",
+                        g::short(&head)
+                    ),
+                    importance: Importance::Normal,
+                    task_id: Some(task.id),
+                    reply_to: None,
+                    created_at: self.clock.now(),
+                    kind: MessageKind::System,
+                    options: Vec::new(),
+                };
+                if let Some(stored) = self.store.insert_message_once(&note).await? {
+                    self.message_created(&stored).await;
+                }
+            }
+            self.changed(&task, TaskEventKind::Checked).await;
+            recorded.push(task);
+        }
+        Ok(recorded)
     }
 
     /// Changes the title and/or body (`None` keeps each). Allowed for the creating agent and

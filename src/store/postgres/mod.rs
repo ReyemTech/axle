@@ -1602,6 +1602,10 @@ impl Store for PostgresStore {
         PostgresStore::latest_task_events(self, ids, kind).await
     }
 
+    async fn latest_check(&self, task: TaskId, head: &str) -> StoreResult<Option<TaskEvent>> {
+        PostgresStore::latest_check(self, task, head).await
+    }
+
     async fn task_events_of_kind(
         &self,
         ids: &[TaskId],

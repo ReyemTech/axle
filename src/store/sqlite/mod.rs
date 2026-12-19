@@ -1589,6 +1589,10 @@ impl Store for SqliteStore {
         SqliteStore::task_events_of_kind(self, ids, kind).await
     }
 
+    async fn latest_check(&self, task: TaskId, head: &str) -> StoreResult<Option<TaskEvent>> {
+        SqliteStore::latest_check(self, task, head).await
+    }
+
     async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
         SqliteStore::children_of(self, parents).await
     }

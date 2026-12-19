@@ -58,6 +58,7 @@ pub fn routes() -> Router<AppState> {
         .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
         .route("/push", post(push))
+        .route("/checks", post(checks))
         .route("/resume", post(resume))
         .route("/project", get(session_project))
         .route("/usage", post(usage))
@@ -1777,6 +1778,49 @@ async fn push(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChecksRequest {
+    pub session_id: SessionId,
+    /// The checked branch: the result goes on the tasks the session holds on it.
+    pub branch: String,
+    /// `axl check`'s report (`check::Report`), flattened.
+    #[serde(flatten)]
+    pub report: crate::check::Report,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChecksReply {
+    /// The short ids of the tasks the result was recorded on; empty when the session holds
+    /// no task on that branch.
+    pub tasks: Vec<String>,
+}
+
+/// An `axl check` result (guardrails): recorded on the tasks the session holds on that
+/// branch (`TaskService::record_check`). A bad branch or report is a 400.
+async fn checks(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<ChecksRequest>,
+) -> Result<Json<ChecksReply>, ApiError> {
+    let r = session_for(&state, token, req.session_id).await?;
+    let tasks = state
+        .tasks
+        .record_check(&r, &req.branch, &req.report)
+        .await
+        .map_err(|e| match e {
+            e @ crate::service::tasks::TaskError::InvalidField { .. } => {
+                ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
+            }
+            e => ApiError::internal(e),
+        })?;
+    Ok(Json(ChecksReply {
+        tasks: tasks
+            .iter()
+            .map(|t| crate::domain::short_id(t.id))
+            .collect(),
+    }))
 }
 
 #[derive(Debug, Deserialize)]

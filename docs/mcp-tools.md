@@ -1135,6 +1135,16 @@ Returns the task object with `status: "done"`, or `"delivering"` when the projec
 `not the owner of this task`, `the task is done` / `the task is cancelled` (also when it closed while the call ran), and while `planning`:
 `the plan is not approved yet: write a spec or plan, submit it with task_propose_plan and wait for the human's approval`.
 
+**Guardrails.** When the project's `guardrails.enforce` is not `off` and the task has a
+recorded push ([the last push](delivery.md#the-last-push)), `task_complete` looks for an
+[`axl check`](guardrails.md) result recorded for the pushed head. The newest one for that
+head counts: it passes when no rule blocks (an overridden rule does not block). Under
+`block`, without one it refuses with `guardrails.enforce is block and the pushed head
+<sha> has no passing `axl check` result: …`; run `axl check` in the task's worktree (with
+`--reason <rule-id>="why"` for a rule you override) and call it again. Under `warn` it
+completes and adds a thread note saying so. Each recorded check is a `checked` event in
+the task's history.
+
 ## Delegations
 
 Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`

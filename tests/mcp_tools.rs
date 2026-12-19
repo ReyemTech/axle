@@ -5173,3 +5173,141 @@ store_matrix!(agent_list_hides_dead_empty_sessions, |store: Arc<
         c.cancel().await.unwrap();
     }
 });
+
+// ---------------------------------------------------------------- guardrails
+
+/// `POST /v1/<path>` as the session's hook or `axl check` sends it: the status and the body.
+async fn v1_post(server: &Server, path: &str, body: Value) -> (u16, String) {
+    let base = server.url.trim_end_matches("/mcp");
+    let res = reqwest::Client::new()
+        .post(format!("{base}/v1/{path}"))
+        .bearer_auth(&server.token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (res.status().as_u16(), res.text().await.unwrap())
+}
+
+/// An `axl check` body for `session` on `feat/g` at `head`, one rule ending `status`.
+fn check_body(session: &str, head: &str, status: &str, reason: Option<&str>) -> Value {
+    json!({
+        "session_id": session,
+        "branch": "feat/g",
+        "head": head,
+        "base": "b".repeat(40),
+        "base_ref": "origin/main",
+        "changed_files": ["src/x.rs"],
+        "rules": [{
+            "id": "docs", "status": status, "exit_code": 1, "timed_out": false,
+            "duration_ms": 3, "reason": reason, "output": "",
+        }],
+    })
+}
+
+store_matrix!(
+    task_complete_is_gated_on_a_check_of_the_pushed_head,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let session = uuid::Uuid::now_v7().to_string();
+        let agent = server
+            .connect(&[
+                ("x-axl-project", PROJECT),
+                ("x-axl-host", "mac"),
+                ("x-axl-harness", "claude-code"),
+                ("x-axl-session", &session),
+                ("x-axl-worktree", "/w/g"),
+                ("x-axl-branch", "feat/g"),
+            ])
+            .await;
+        ok(&agent, "whoami", json!({})).await;
+        let project = server
+            .store
+            .get_project_by_key(PROJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        let enforce = |mode: &'static str| {
+            let server = &server;
+            async move {
+                axle::service::settings::set(
+                    &*server.store,
+                    server.clock.now(),
+                    axle::settings::SettingScope::Project(project.id),
+                    "guardrails.enforce",
+                    &json!(mode),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let claimed = || async {
+            let t = ok(&agent, "task_create", json!({"title": "G", "body": "b"})).await;
+            let id = t["id"].as_str().unwrap().to_string();
+            ok(&agent, "task_claim", json!({"id": id})).await;
+            id
+        };
+        let head = "a".repeat(40);
+        let push = || async {
+            let (status, body) = v1_post(
+                &server,
+                "push",
+                json!({"session_id": session, "path": "/w/g", "branch": "feat/g",
+                       "head": head, "unpushed": false}),
+            )
+            .await;
+            assert_eq!(status, 204, "{body}");
+        };
+        enforce("block").await;
+
+        // No push yet: nothing to gate.
+        let unpushed = claimed().await;
+        ok(&agent, "task_complete", json!({"id": unpushed, "summary": "x"})).await;
+
+        // Pushed, no check: refused, naming the head and the way out.
+        let id = claimed().await;
+        push().await;
+        let (is_error, text) =
+            call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
+        assert!(is_error, "{text}");
+        assert!(text.contains("guardrails.enforce is block"), "{text}");
+        assert!(text.contains(&head[..12]), "{text}");
+
+        // A blocking check keeps it refused; a bad report is a 400.
+        let (status, body) = v1_post(&server, "checks", check_body(&session, &head, "block", None)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["tasks"],
+            json!([short_id(id.parse::<TaskId>().unwrap())])
+        );
+        assert!(call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await.0);
+        let (status, _) =
+            v1_post(&server, "checks", check_body(&session, &head, "override", None)).await;
+        assert_eq!(status, 400);
+
+        // An override with a reason lets it through.
+        let (status, body) = v1_post(
+            &server,
+            "checks",
+            check_body(&session, &head, "override", Some("docs follow")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        ok(&agent, "task_complete", json!({"id": id, "summary": "x"})).await;
+
+        // warn: completes unchecked, with a thread note.
+        enforce("warn").await;
+        let warned = claimed().await;
+        push().await;
+        ok(&agent, "task_complete", json!({"id": warned, "summary": "x"})).await;
+        let thread = server
+            .store
+            .task_thread(warned.parse().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            thread.iter().any(|m| m.body.contains("guardrails.enforce = warn")),
+            "{thread:?}"
+        );
+    }
+);
