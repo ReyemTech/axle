@@ -5,3 +5,7 @@ CREATE TABLE turn_reminders (
     sent_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (scope_id, session_id)
 );
+ALTER TABLE turn_reminders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE turn_reminders FORCE ROW LEVEL SECURITY;
+CREATE POLICY axl_scope ON turn_reminders
+    USING (scope_id = axl_current_scope()) WITH CHECK (scope_id = axl_current_scope());

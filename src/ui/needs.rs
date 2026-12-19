@@ -759,6 +759,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
                 .collect(),
         ),
         "pr-fixer" => (&[Source::Fixers], ids(subject)),
+        "busy-silence" => (&[Source::BusySilence], ids(subject)),
         "stalled" => (
             &[Source::Stalled],
             match subject.split_once(':') {
