@@ -7,6 +7,12 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.16](https://github.com/ReyemTech/axle/compare/v0.2.15...v0.2.16) - 2026-12-19
+
+### Added
+
+- route plain wakes by subscription headroom through a shared capacity module
+
 ## [0.2.15](https://github.com/ReyemTech/axle/compare/v0.2.14...v0.2.15) - 2026-12-19
 
 ### Added
