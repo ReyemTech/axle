@@ -467,7 +467,7 @@ wake count covers the selected period. [Metric definitions](process-metrics.md)
 overridden in the period: how many runs it **Blocked** (failed with no reason) and how many
 it was **Overridden** (failed with a reason), most blocks first. A rule overridden at least
 as often as it blocks reads **often overridden: may be too strict** in the Reading column.
-Each row's anchor is `#rule-<id>`, which the task page's Checks panel links to.
+Each row's anchor is `#rule-<id>` (characters other than letters, digits, `-` and `_` become `-`), which the task page's Checks panel links to.
 
 ## Server health
 
@@ -1116,7 +1116,7 @@ conversation.
   **failed**, on which head (against which base), when it ran, and each rule's outcome in
   words (**passed**, **failed**, **overridden** with the agent's reason, **skipped**). A run
   with uncommitted changes says so: it never passes its head. **not checked** flags a
-  pushed head with no check, and **older head** a last check that ran on another head than
+  pushed head with no check, and **other head** a last check that ran on another head than
   the pushed one (the panel then shows that check). Each rule id links to its row in
   [Metrics](#metrics)' Guardrail rules for the task's project. Rule ids and reasons are
   agent-written.

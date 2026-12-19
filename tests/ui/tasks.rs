@@ -1944,7 +1944,7 @@ async fn checks_panel_compares_the_last_check_with_the_pushed_head() {
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(state_of(&page), vec!["stale"]);
     let flag = select_texts(&page, ".check-flag").join(" ");
-    assert!(flag.contains("older head"), "{flag}");
+    assert!(flag.contains("other head"), "{flag}");
     assert!(
         flag.contains("ran on 111111111111, not on the pushed head 222222222222"),
         "{flag}"
