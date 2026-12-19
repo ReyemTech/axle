@@ -89,6 +89,32 @@ pub fn rank<T>(candidates: &mut [Candidate<T>]) {
     });
 }
 
+/// Why headroom picked a candidate, for a `routed` note ("Picked: …"): "only session under
+/// the limit" when the gate dropped every other one, "most headroom (Claude 34% used)" when
+/// it has a reading and no other candidate has more headroom. `picked` is its headroom,
+/// `harness` its harness, `kept` the headroom of every candidate [`gate`] kept and `dropped`
+/// how many it dropped. `None` when headroom did not decide the pick: a lone candidate, or
+/// one picked past a candidate with more headroom (held by a wake cap, say).
+pub fn pick_reason(
+    picked: Option<Headroom>,
+    harness: &str,
+    kept: &[Option<Headroom>],
+    dropped: usize,
+) -> Option<String> {
+    if kept.len() == 1 && dropped > 0 {
+        return Some("only session under the limit".into());
+    }
+    let h = picked?;
+    let most = kept.len() > 1 && kept.iter().flatten().all(|o| h.used <= o.used);
+    most.then(|| {
+        format!(
+            "most headroom ({} {:.0}% used)",
+            limits::harness_name(harness),
+            h.used
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +160,23 @@ mod tests {
         ];
         rank(&mut cs);
         assert_eq!(items(&cs), vec![3, 2, 5, 1, 4]);
+    }
+
+    #[test]
+    fn pick_reason_names_what_headroom_decided() {
+        let h = |used| Some(Headroom { used });
+        assert_eq!(
+            pick_reason(h(34.0), "claude-code", &[h(34.0), h(60.0), None], 0).as_deref(),
+            Some("most headroom (Claude 34% used)")
+        );
+        assert_eq!(
+            pick_reason(h(50.0), "codex", &[h(50.0)], 2).as_deref(),
+            Some("only session under the limit")
+        );
+        // A lone candidate, one past more headroom, and one without a reading: not headroom.
+        assert_eq!(pick_reason(h(10.0), "codex", &[h(10.0)], 0), None);
+        assert_eq!(pick_reason(h(60.0), "codex", &[h(34.0), h(60.0)], 0), None);
+        assert_eq!(pick_reason(None, "codex", &[h(34.0), None], 0), None);
     }
 
     #[test]

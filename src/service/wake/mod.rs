@@ -536,6 +536,9 @@ impl WakeService {
                     && eligible(task, &extra, &new_task::claimant(agent, session))
             })
             .collect();
+        // Each ranked candidate's headroom and how many the gate dropped, for the note.
+        let mut ranked: Vec<(SessionId, Option<capacity::Headroom>)> = Vec::new();
+        let mut dropped = 0;
         if let Some(allow) = &opts.allow {
             candidates.sort_by_key(|(_, s)| allow.iter().position(|a| *a == s.id));
         } else if !candidates.is_empty() {
@@ -545,13 +548,16 @@ impl WakeService {
             let headroom = self.headrooms(&candidates, now).await?;
             if headroom.iter().any(Option::is_some) {
                 let limit = self.limit_percent(task).await?;
-                let all = candidates
+                let all: Vec<_> = candidates
                     .into_iter()
                     .zip(headroom)
                     .map(|(item, headroom)| capacity::Candidate { item, headroom })
                     .collect();
+                let before = all.len();
                 let mut kept = capacity::gate(all, limit, trigger);
                 capacity::rank(&mut kept);
+                ranked = kept.iter().map(|c| (c.item.1.id, c.headroom)).collect();
+                dropped = before - kept.len();
                 candidates = kept.into_iter().map(|c| c.item).collect();
             }
         }
@@ -590,7 +596,20 @@ impl WakeService {
             if let Some(reason) = &opts.reason {
                 payload["reason"] = json!(reason);
             }
-            let note = opts.reason.as_ref().map(|r| format!("Picked: {r}"));
+            let by_headroom = ranked
+                .iter()
+                .find(|(id, _)| *id == session.id)
+                .and_then(|p| {
+                    let readings: Vec<_> = ranked.iter().map(|(_, h)| *h).collect();
+                    capacity::pick_reason(p.1, &agent.harness, &readings, dropped)
+                });
+            let why: Vec<&str> = opts
+                .reason
+                .as_deref()
+                .into_iter()
+                .chain(by_headroom.as_deref())
+                .collect();
+            let note = (!why.is_empty()).then(|| format!("Picked: {}", why.join("; ")));
             self.note(task.id, TaskEventKind::Routed, note, Some(payload), now)
                 .await?;
             match &opts.text {

@@ -1181,7 +1181,9 @@ list. One-line previews stay plain text.
   Autonomy's own steps say why: *autonomy nudged* "Autonomy nudge 2 of 3: Axle started this
   turn because the agent was idle 15 minutes holding this task", *routed* "Routed to
   `project/host/harness` by autonomy (oldest open task)" or "(next after a finished task)",
-  and *blocked* "Axle blocked this task: no progress after 3 nudges".
+  and *blocked* "Axle blocked this task: no progress after 3 nudges". A *routed* event says
+  when subscription headroom decided the pick: "Picked: most headroom (Claude 34% used)", or
+  "Picked: only session under the limit" when every other free session was at the limit.
 
 The **Actions** panel sits at the top of the right rail. **Set priority**, **Link a task**,
 **Move under a parent**, **Add project** and **Add a subtask** have labelled forms there,
