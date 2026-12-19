@@ -198,11 +198,10 @@ store_matrix!(
         let full = |extra: &[(&str, u64)]| {
             let mut c = counts(&[
                 ("check_token_scopes", 20),
-                // Idle routing takes the routing lock (a no-op guard on SQLite).
-                ("cluster_lock", 20),
+                // Idle with nothing pending: deferred wakes are not fired, so no routing lock.
                 ("get_agent", 20),
                 ("get_project", 20),
-                ("get_session", 60),
+                ("get_session", 40),
                 ("list_queued", 20),
                 ("list_tasks", 20),
                 ("live_handoff", 20),
@@ -258,12 +257,11 @@ store_matrix!(
             let rewrite = |c: &mut BTreeMap<String, u64>| {
                 for (k, n) in [
                     ("report_turn_at", 2),
-                    ("cluster_lock", 2),
                     ("live_handoff", 2),
                     ("pending_wakes", 2),
                     ("list_queued", 2),
                     ("server_settings", 2),
-                    ("get_session", 4),
+                    ("get_session", 2),
                 ] {
                     *c.entry(k.to_string()).or_default() += n;
                 }
@@ -281,8 +279,6 @@ store_matrix!(
             report(&format!("postgres mode, lean, {label}"), &p);
             let mut want = counts(&[
                 ("check_token_scopes", 20),
-                // The rewrite's wake routing looks up the session's project.
-                ("get_agent", 2),
                 ("get_session", 20),
                 ("shortest_live_lease", 10),
                 ("stamp_token_used", 2),

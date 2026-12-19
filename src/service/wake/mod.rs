@@ -1224,15 +1224,35 @@ impl WakeService {
     /// the ticker calls this for every session with rows, so they go once the cap allows. Each
     /// task sent gets a `sent` attempt (a peer's counts against the peer budgets) and a
     /// `wake_sent` history event. Returns the session when it was woken.
+    ///
+    /// Besides the session's project, the home project of each pending new-task wake's task
+    /// is locked: sessions of different projects a task spans then decide its stagger
+    /// ([`Self::staggered`]) one at a time, so only one sends the first wake.
     pub async fn fire_pending(&self, session: SessionId) -> StoreResult<Option<SessionId>> {
-        let project = self.project_for_session(session).await?;
-        let _routing = self.lock_projects([project]).await?;
-        self.fire_pending_locked(session, self.clock.now()).await
+        let rows = self.store.pending_wakes(Some(session)).await?;
+        if rows.is_empty() {
+            // Nothing to send (most turn ends and heartbeats): no lock, no second read.
+            return Ok(None);
+        }
+        let mut projects = vec![self.project_for_session(session).await?];
+        for row in rows {
+            if row.trigger == WakeTrigger::NewTask
+                && let Some(id) = row.task
+                && let Some(task) = self.store.get_task(id).await?
+            {
+                projects.push(Some(task.project_id));
+            }
+        }
+        let _routing = self.lock_projects(projects.iter().copied()).await?;
+        self.fire_pending_locked(session, &projects, self.clock.now())
+            .await
     }
 
+    /// `locked`: the projects whose routing lock the caller holds.
     async fn fire_pending_locked(
         &self,
         session: SessionId,
+        locked: &[Option<ProjectId>],
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
         let rows = self.store.pending_wakes(Some(session)).await?;
@@ -1287,6 +1307,11 @@ impl WakeService {
                     .quiet_hours_hold(Some(task.project_id), row.trigger)
                     .await?
                     || self.task_gap(session, task.id, row.trigger, now).await?
+                    // A new-task row read after the lock was taken (or a moved task): its
+                    // stagger is decided only under its task's lock, on the next pass.
+                    || (row.trigger == WakeTrigger::NewTask
+                        && !locked.contains(&Some(task.project_id)))
+                    || self.staggered(&row, now).await?
                 {
                     continue;
                 }

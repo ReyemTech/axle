@@ -706,6 +706,8 @@ pub(crate) fn label_of(key: &str, value: &str) -> String {
         ("work.autonomy", "resume") => "Resume held tasks",
         ("work.autonomy", "pickup") => "Resume and pick up",
         ("work.autonomy", "chain") => "Resume, pick up and chain",
+        ("work.claim_over_limit", "warn") => "Warn: claim it and say so",
+        ("work.claim_over_limit", "refuse") => "Refuse: claim nothing",
         ("handoff.driver", "herdr") => "herdr",
         ("handoff.driver", "tmux") => "tmux (unverified)",
         ("handoff.driver", "none") => "Nothing: I type /clear",

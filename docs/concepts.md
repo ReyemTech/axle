@@ -531,8 +531,13 @@ unsanctioned parent are plain `open` tasks, claimed by pull.
 With `work.wake_on_new_task` on (the default, per project), a new open task that is not
 routed wakes every session that could claim it: live, with a wake channel, of an agent whose
 project is the task's (or one it spans), passing its host and harness filters, and not the
-session that created it. Idle sessions are woken at once; a busy one (or one over its caps)
-gets a pending wake, sent when its turn ends. The prompt says: "New task X in <project>:
+session that created it. **Staggered:** the idle session whose account has the most
+subscription headroom (sessions without a reading last) is woken at once; every other one
+gets a pending wake (logged `deferred`, "waiting for the session with the most headroom"),
+sent only if the task is still unclaimed 2 minutes (the wake reservation) after the
+announcement. When no session can be woken at once, a busy one (or one over its caps) gets a
+pending wake, sent when its turn ends; once one of them has been sent it, the rest wait out
+the same 2 minutes. The prompt says: "New task X in <project>:
 `task_claim` it if you can take it. If the claim fails, someone else has it, so stop."
 
 Whoever claims first wins: the claim is guarded, so the others are told the task is already

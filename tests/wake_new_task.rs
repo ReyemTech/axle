@@ -296,7 +296,14 @@ store_matrix!(
         assert_eq!(env.woken(&elsewhere, WakeTrigger::NewTask).await, 0);
         assert!(env.pending(&elsewhere).await.is_empty());
 
+        // Idle again, it still waits: `idle` was woken first and has the reservation's
+        // time to claim. Then it is woken too.
         env.go_idle_and_tick(&busy).await;
+        assert_eq!(env.woken(&busy, WakeTrigger::NewTask).await, 0);
+        assert_eq!(env.pending(&busy).await.len(), 1);
+        env.advance(axle::service::wake::RESERVATION);
+        env.beat(&busy).await;
+        env.wake.tick().await.unwrap();
         assert_eq!(env.woken(&busy, WakeTrigger::NewTask).await, 1);
         assert!(env.pending(&busy).await.is_empty());
         let text = env
@@ -413,6 +420,15 @@ store_matrix!(two_woken_sessions_race_and_one_wins, |store: Arc<
     env.idle(&s1).await;
     env.idle(&s2).await;
     let task = env.human_task(PA, "only one of you").await;
+    // Neither has a reading: one is woken first, the other once the first had its time.
+    assert_eq!(
+        env.woken(&s1, WakeTrigger::NewTask).await + env.woken(&s2, WakeTrigger::NewTask).await,
+        1
+    );
+    env.advance(axle::service::wake::RESERVATION);
+    env.beat(&s1).await;
+    env.beat(&s2).await;
+    env.wake.tick().await.unwrap();
     assert_eq!(env.woken(&s1, WakeTrigger::NewTask).await, 1);
     assert_eq!(env.woken(&s2, WakeTrigger::NewTask).await, 1);
 
@@ -1407,7 +1423,74 @@ store_matrix!(new_task_skips_sessions_held_by_their_limit, |store: Arc<
     assert_eq!(env.woken(&held, WakeTrigger::NewTask).await, 0);
     assert!(env.pending(&held).await.is_empty(), "not deferred either");
     assert_eq!(env.woken(&fine, WakeTrigger::NewTask).await, 1);
-    assert_eq!(env.woken(&unread, WakeTrigger::NewTask).await, 1);
+    // No reading ranks last: it waits for `fine`, the one with headroom.
+    assert_eq!(env.woken(&unread, WakeTrigger::NewTask).await, 0);
+    assert_eq!(env.pending(&unread).await.len(), 1);
+});
+
+store_matrix!(new_task_wakes_the_most_headroom_first, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let tight = env.session_of(PA, "t").await;
+    let roomy = env.session_of(PA, "r").await;
+    let middle = env.session_of(PA, "m").await;
+    for s in [&tight, &roomy, &middle] {
+        env.idle(s).await;
+    }
+    limit_reading(&env, &tight, 10.0, 70.0).await;
+    limit_reading(&env, &roomy, 10.0, 15.0).await;
+    limit_reading(&env, &middle, 40.0, 20.0).await;
+
+    let task = env.human_task(PA, "fix the flaky test").await;
+    assert_eq!(env.woken(&roomy, WakeTrigger::NewTask).await, 1);
+    for s in [&tight, &middle] {
+        assert_eq!(env.woken(s, WakeTrigger::NewTask).await, 0);
+        assert_eq!(env.pending(s).await.len(), 1);
+    }
+    let staggered = env
+        .count(Count {
+            outcome: Some(WakeOutcome::Deferred),
+            task: Some(task.id),
+            ..Count::default()
+        })
+        .await;
+    assert_eq!(staggered, 2);
+
+    // Not claimed within the reservation: the others are woken, on the next tick.
+    env.advance(axle::service::wake::RESERVATION - Duration::seconds(1));
+    for s in [&tight, &middle] {
+        env.beat(s).await;
+    }
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&tight, WakeTrigger::NewTask).await, 0);
+    env.advance(Duration::seconds(1));
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&tight, WakeTrigger::NewTask).await, 1);
+    assert_eq!(env.woken(&middle, WakeTrigger::NewTask).await, 1);
+});
+
+store_matrix!(a_claim_within_the_window_wakes_nobody_else, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let roomy = env.session_of(PA, "r").await;
+    let tight = env.session_of(PA, "t").await;
+    for s in [&roomy, &tight] {
+        env.idle(s).await;
+    }
+    limit_reading(&env, &roomy, 10.0, 15.0).await;
+    limit_reading(&env, &tight, 10.0, 70.0).await;
+    let task = env.human_task(PA, "fix the flaky test").await;
+    assert!(matches!(
+        env.tasks.claim(&roomy, task.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.advance(axle::service::wake::RESERVATION);
+    env.beat(&tight).await;
+    env.wake.tick().await.unwrap();
+    assert_eq!(env.woken(&tight, WakeTrigger::NewTask).await, 0);
+    assert!(env.pending(&tight).await.is_empty());
 });
 
 store_matrix!(
@@ -1793,3 +1876,136 @@ store_matrix!(cross_project_creator_agent_stays_excluded, |store: Arc<
     let ex = env.wake.exclusion(&task).await.unwrap();
     assert_eq!(ex.agent, Some(asker.agent.id));
 });
+
+// ---------------------------------------------------------------- claiming at the limit
+
+store_matrix!(claim_next_over_the_limit_warns_by_default, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let me = env.session_of(PA, "h").await;
+    let home = me.project.as_ref().unwrap().id;
+    limit_reading(&env, &me, 20.0, 85.0).await;
+    let task = env.human_task(PA, "fix the flaky test").await;
+    let (claimed, over) = env.tasks.claim_next_within_limit(&me, home).await.unwrap();
+    assert_eq!(claimed.map(|t| t.id), Some(task.id));
+    let over = over.expect("a capacity warning");
+    assert_eq!((over.used_percent, over.limit_percent), (85.0, 80));
+    assert!(over.note().contains("85%"), "{}", over.note());
+
+    // Under the limit (once the cached readings age out): no warning.
+    env.advance(Duration::seconds(61));
+    limit_reading(&env, &me, 20.0, 50.0).await;
+    env.human_task(PA, "another").await;
+    let (claimed, over) = env.tasks.claim_next_within_limit(&me, home).await.unwrap();
+    assert!(claimed.is_some());
+    assert_eq!(over, None);
+});
+
+store_matrix!(
+    claim_next_over_the_limit_refuses_by_setting,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let me = env.session_of(PA, "h").await;
+        let home = me.project.as_ref().unwrap().id;
+        env.setting(PA, "work.claim_over_limit", serde_json::json!("refuse"))
+            .await;
+        limit_reading(&env, &me, 90.0, 20.0).await;
+        let task = env.human_task(PA, "fix the flaky test").await;
+        let err = env
+            .tasks
+            .claim_next_within_limit(&me, home)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, axle::service::tasks::TaskError::OverLimit(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("nothing was claimed"), "{err}");
+        // Nothing was claimed: the task is still open for anyone.
+        let still = env.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(still.owner_session_id, None);
+
+        // By id it only warns: the caller chose this task.
+        assert!(matches!(
+            env.tasks.claim(&me, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let over = env.tasks.over_limit(&me, home).await.unwrap();
+        assert_eq!(over.map(|o| o.used_percent), Some(90.0));
+
+        // No reading fails open: claimed as before.
+        let fresh = env.session_of(PA, "n").await;
+        env.human_task(PA, "another").await;
+        let (claimed, over) = env
+            .tasks
+            .claim_next_within_limit(&fresh, home)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+        assert_eq!(over, None);
+    }
+);
+
+store_matrix!(
+    sessions_of_two_spanned_projects_send_one_first_wake,
+    |store: Arc<dyn Store>| async move {
+        // Both busy at the announcement, both free at once, in different projects the task
+        // spans: the stagger is decided under the task's lock, so one first wake goes out.
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let env = Env::new(pausing.clone());
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        env.busy(&a).await;
+        env.busy(&b).await;
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "spanning task".into(),
+                    extra_projects: vec![b.agent.project_id.unwrap()],
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert_eq!(env.pending(&a).await.len(), 1);
+        assert_eq!(env.pending(&b).await.len(), 1);
+
+        // Their turns end (straight in the store, so nothing fires yet), past the settle.
+        env.advance(Duration::seconds(10));
+        for s in [&a, &b] {
+            env.store
+                .report_turn(
+                    s.session.id,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::ClaudeSocket),
+                    env.now() - Duration::seconds(6),
+                )
+                .await
+                .unwrap();
+            env.beat(s).await;
+        }
+        // `a` has judged the stagger (nothing sent yet) and is about to reserve: `b` runs
+        // in that window.
+        let mut paused = pausing.pause_at("reserve_session");
+        let wake = env.wake.clone();
+        let (sa, sb) = (a.session.id, b.session.id);
+        let first = tokio::spawn(async move { wake.fire_pending(sa).await });
+        paused.reached().await;
+        let wake = env.wake.clone();
+        let second = tokio::spawn(async move { wake.fire_pending(sb).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        paused.resume();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let sent = env
+            .count(Count {
+                task: Some(task.id),
+                trigger: Some(WakeTrigger::NewTask),
+                ..Count::default()
+            })
+            .await;
+        assert_eq!(sent, 1, "one first wake inside the window");
+    }
+);

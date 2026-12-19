@@ -139,6 +139,12 @@ window resets; a reading older than 15 minutes, or past its reset, counts as no 
 the new window under the limit, autonomy resumes by itself. The same limit applies outside
 autonomy: the router skips a session at it when it places queued, requested, given-back and
 child tasks, and new-task wakes skip it too (see [waking](concepts.md#harness-limits-and-autonomys-gate)).
+New-task wakes go to the session with the most headroom first, and to the others only if it
+has not claimed the task within 2 minutes (see [new tasks](concepts.md#new-tasks)).
+`work.claim_over_limit` (per project, `warn` or `refuse`, default `warn`) decides what
+[`task_claim`](mcp-tools.md#task_claim) with `next: true` does for a caller whose account is
+at the limit: `warn` claims and adds a `capacity` warning to the result, `refuse` claims
+nothing and says why. Claiming a task by id only ever warns.
 `work.autonomy_max_nudges` (1 to 10, default 3) is how many nudges without progress flag a
 task to you: after that many it shows in Needs you as **No progress**, and autonomy keeps
 nudging it (every 60 minutes past the backoff of 5, 15 and 30 minutes). Autonomy never
