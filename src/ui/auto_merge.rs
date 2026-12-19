@@ -45,6 +45,7 @@ pub struct AutoMergeRow {
     pub approval: &'static str,
     pub approval_action: bool,
     pub approval_follow_up: Option<String>,
+    pub can_withdraw_approval: bool,
 }
 
 /// Strips the executor's "already done (…)" wrapper from a repeat of a finished action.
@@ -208,6 +209,7 @@ pub async fn panel(
                 },
                 approval_action: approval_needed,
                 approval_follow_up: None,
+                can_withdraw_approval: approval.is_some(),
             }
         })
         .collect();
@@ -801,45 +803,11 @@ pub async fn approve(
         repo_path: pr.repo.clone(),
         number: form.pr,
     };
-    let approved = form.approved == "true";
-    let detail = if approved {
-        use crate::delivery::engine::model::PrSnapshot;
-        let stored = state.store.pr_snapshot(&key).await?.ok_or_else(|| {
-            UiError::Invalid("Axle has no current PR snapshot to approve.".into())
-        })?;
-        let snapshot = PrSnapshot::from_stored(&stored)
-            .map_err(|_| UiError::Invalid("The PR snapshot cannot be read yet.".into()))?;
-        if !snapshot.change.files_complete || !snapshot.change.files_listed {
-            return Err(UiError::Invalid(
-                "The PR file list is incomplete; refresh the PR before approving.".into(),
-            ));
-        }
-        let paths = state
-            .tasks
-            .reservations(&task)
-            .await
-            .map_err(|e| UiError::Invalid(e.to_string()))?
-            .declared;
-        let scope = crate::delivery::engine::approval::Scope::new(
-            &pr.head_sha.clone().unwrap_or_default(),
-            &snapshot.change.files,
-            true,
-            paths,
-        );
-        serde_json::json!({"approved": true, "at": state.clock.now().format(&time::format_description::well_known::Rfc3339).unwrap_or_default(), "scope": scope})
-    } else {
-        serde_json::json!({"approved": false})
-    };
     state
-        .store
-        .merge_engine_mark(&crate::store::EngineMarkWrite {
-            key: &key,
-            head_sha: crate::delivery::engine::approval::APPROVAL_MARK_HEAD,
-            rule: crate::delivery::engine::approval::APPROVAL_MARK_RULE,
-            detail: &detail,
-            now: state.clock.now(),
-        })
-        .await?;
+        .delivery
+        .set_merge_approval(&task, &key, form.approved == "true")
+        .await
+        .map_err(|e| UiError::Invalid(e.to_string()))?;
     if state.engine_handle.is_some()
         && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
     {

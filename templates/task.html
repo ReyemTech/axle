@@ -396,8 +396,8 @@
           <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/approval">
             {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="pr" value="{{ r.number }}"><input type="hidden" name="repo" value="{{ r.repo }}"><input type="hidden" name="approved" value="true"><button type="submit" class="secondary">Approve merge</button>
           </form>
-          {% if r.approval == "Approved" || r.approval == "Approved, small follow-up push" %}<form class="inline" method="post" action="/ui/tasks/{{ task.id }}/approval">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="pr" value="{{ r.number }}"><input type="hidden" name="repo" value="{{ r.repo }}"><input type="hidden" name="approved" value="false"><button type="submit" class="secondary">Withdraw approval</button></form>{% endif %}
           {% endif %}
+          {% if r.can_withdraw_approval %}<form class="inline" method="post" action="/ui/tasks/{{ task.id }}/approval">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="pr" value="{{ r.number }}"><input type="hidden" name="repo" value="{{ r.repo }}"><input type="hidden" name="approved" value="false"><button type="submit" class="secondary">Withdraw approval</button></form>{% endif %}
           <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/auto-merge">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="pr" value="{{ r.number }}">

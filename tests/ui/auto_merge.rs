@@ -534,6 +534,62 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
     );
 }
 
+#[tokio::test]
+async fn withdrawal_stays_available_for_a_standing_approval() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    let key = key(&app, 12);
+    decide(
+        &app,
+        &task,
+        12,
+        DecisionKind::Action,
+        Some("note_auto_merge_blocked"),
+        "auto-merge waits: gate 6",
+        ActionOutcome::Done,
+        json!({"reason":"PR #12 is high risk: `src/store/a.rs` matches `src/store/**`"}),
+    )
+    .await;
+    let detail = json!({
+        "approved": true,
+        "at": "2026-12-18T12:00:00Z",
+        "scope": {"head":"aa1", "files":[{"path":"src/store/a.rs", "additions":2, "deletions":0}], "complete":true, "paths":[], "lines":2}
+    });
+    app.state
+        .store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key,
+            head_sha: axle::delivery::engine::approval::APPROVAL_MARK_HEAD,
+            rule: axle::delivery::engine::approval::APPROVAL_MARK_RULE,
+            detail: &detail,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.text().contains("Approval needed again"));
+    assert!(page.text().contains("Withdraw approval"));
+
+    // A newer decision no longer asks for approval, but the owner can still withdraw it.
+    decide(
+        &app,
+        &task,
+        12,
+        DecisionKind::Action,
+        Some("note_auto_merge_blocked"),
+        "auto-merge waits: CI failing",
+        ActionOutcome::Done,
+        json!({"reason":"PR #12 CI is failing"}),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.text().contains("Approved"));
+    assert!(page.text().contains("Withdraw approval"));
+    assert!(!page.text().contains("Approve merge"));
+}
+
 /// The store calls of one task page render.
 async fn page_calls(app: &App, cookie: &str, task: &Task) -> usize {
     let res = app
