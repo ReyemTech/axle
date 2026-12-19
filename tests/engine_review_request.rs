@@ -166,3 +166,55 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(failed_rerequest_keeps_the_unanswered_round, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{ReviewMark, ReviewMarkWrite, SpanLane};
+    let f = fx(store).await;
+    let task = f.task().await;
+    assert!(
+        f.store
+            .mark_review(&ReviewMarkWrite {
+                at: NOW,
+                task: f.task,
+                repo: "acme/web".into(),
+                number: 9,
+                mark: ReviewMark::Request {
+                    head: "aaaaaaaa1".into(),
+                    rounds: 1,
+                },
+                note: None,
+            })
+            .await
+            .unwrap()
+    );
+    f.clock.advance(Duration::minutes(30));
+    let pr = f.pr().await;
+    // Nothing listens here: the post fails.
+    let client = GithubClient::new(
+        "http://127.0.0.1:9".into(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_dummy".into())))),
+        f.store.clone(),
+        f.clock.clone(),
+    );
+    let rerequest = f
+        .delivery
+        .rerequest_round(&client, &task, &pr, "aaaaaaaa1", 2)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rerequest,
+        axle::service::delivery::review_rounds::Requested::Failed(_)
+    ));
+    let rounds: Vec<_> = f
+        .store
+        .task_spans(f.task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.lane == SpanLane::Review)
+        .map(|s| (s.started_at, s.ended_at))
+        .collect();
+    assert_eq!(rounds, [(NOW, None)]);
+});

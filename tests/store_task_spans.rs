@@ -417,59 +417,43 @@ store_matrix!(
                 ),
             ]
         );
+        let b_mark = |kind: &str, rounds: i64| {
+            let head: String = b.into();
+            match kind {
+                "request" => ReviewMark::Request { head, rounds },
+                "rerequest" => ReviewMark::Rerequest { head, rounds },
+                "rerequested" => ReviewMark::Rerequested { head, rounds },
+                _ => ReviewMark::Unrequest { head, rounds },
+            }
+        };
+        // A replacement claim alone writes no round: it opens one only once posted.
+        assert!(f.mark(task, b_mark("rerequest", 3), min(30)).await);
+        assert_eq!(f.lane(task, Review).await.len(), 2);
+        assert!(f.mark(task, b_mark("unrequest", 2), min(31)).await);
         // A request that was never posted ends its round.
-        assert!(
-            f.mark(
-                task,
-                ReviewMark::Rerequest {
-                    head: b.into(),
-                    rounds: 3
-                },
-                min(30)
-            )
-            .await
-        );
-        assert!(
-            f.mark(
-                task,
-                ReviewMark::Unrequest {
-                    head: b.into(),
-                    rounds: 2
-                },
-                min(31)
-            )
-            .await
-        );
+        assert!(f.mark(task, b_mark("request", 3), min(40)).await);
+        assert!(f.mark(task, b_mark("unrequest", 2), min(45)).await);
         let review = f.lane(task, Review).await;
         assert_eq!(
             review.last(),
-            Some(&s(Review, "round", 30, Some(31), "Request not posted"))
+            Some(&s(Review, "round", 40, Some(45), "Request not posted"))
         );
-        // The retried post, then a replacement with the same count: each is its own round.
-        for (mark, at) in [
-            (
-                ReviewMark::Request {
-                    head: b.into(),
-                    rounds: 3,
-                },
-                40,
-            ),
-            (
-                ReviewMark::Rerequest {
-                    head: b.into(),
-                    rounds: 3,
-                },
-                50,
-            ),
-        ] {
-            assert!(f.mark(task, mark, min(at)).await);
-        }
+        // A replacement whose post failed leaves the unanswered round open, with no new one.
+        assert!(f.mark(task, b_mark("request", 3), min(50)).await);
+        assert!(f.mark(task, b_mark("rerequest", 3), min(55)).await);
+        let review = f.lane(task, Review).await;
+        assert_eq!(
+            review.last(),
+            Some(&s(Review, "round", 50, None, "Review round 3 on bbbbbbb"))
+        );
+        // A posted replacement with the same count is its own round.
+        assert!(f.mark(task, b_mark("rerequested", 3), min(60)).await);
         let review = f.lane(task, Review).await;
         assert_eq!(
             review[review.len() - 2..],
             [
-                s(Review, "round", 40, Some(50), "Replaced by a new request"),
-                s(Review, "round", 50, None, "Review round 3 on bbbbbbb"),
+                s(Review, "round", 50, Some(60), "Replaced by a new request"),
+                s(Review, "round", 60, None, "Review round 3 on bbbbbbb"),
             ]
         );
     }

@@ -216,7 +216,8 @@ impl DeliveryService {
 
     /// `request_round` for the replacement of an unanswered request on `head`: claims
     /// `head` again (`ReviewMark::Rerequest`), then posts. A failed post leaves the earlier
-    /// request's mark as it was.
+    /// request's mark, and its open review round, as they were; a posted one opens its round
+    /// (`ReviewMark::Rerequested`).
     pub async fn rerequest_round(
         &self,
         client: &GithubClient,
@@ -249,9 +250,24 @@ impl DeliveryService {
         if !self.store.mark_review(&claim).await? {
             return Ok(Requested::Lost);
         }
-        Ok(self
+        let posted = self
             .post_request(client, task, &repo, number, head, rounds)
-            .await)
+            .await;
+        if matches!(posted, Requested::Posted | Requested::PostedWithApp(_)) {
+            // Only the timeline's round: a failed write must not turn the post into an error.
+            let opened = ReviewMarkWrite {
+                at: self.clock.now(),
+                mark: ReviewMark::Rerequested {
+                    head: head.to_string(),
+                    rounds,
+                },
+                ..claim
+            };
+            if let Err(e) = self.store.mark_review(&opened).await {
+                eprintln!("axl: review round span for PR #{number} of {repo}: {e}");
+            }
+        }
+        Ok(posted)
     }
 
     /// Posts the request for round `rounds` on `head` of PR `number`, as the project's

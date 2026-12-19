@@ -230,6 +230,10 @@ pub enum ReviewMark {
     /// `review_rounds` becomes at least `rounds`. The engine's send key (one per lapsed
     /// request) is what keeps it from being posted twice.
     Rerequest { head: String, rounds: i64 },
+    /// The replacement request `Rerequest` claimed on `head` was posted: opens its review
+    /// round on the timeline (only while `head` is still the requested head). Written after
+    /// the post, so a failed one leaves the unanswered round open.
+    Rerequested { head: String, rounds: i64 },
     /// Gives back the claim on `head` (the post failed): `review_rounds` goes back to
     /// `rounds`, the count before the claim.
     Unrequest { head: String, rounds: i64 },

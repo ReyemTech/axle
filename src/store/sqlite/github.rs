@@ -874,6 +874,19 @@ impl SqliteStore {
 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::Rerequested { head, .. } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = review_requested_head
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND repo = ?5 AND review_requested_head = ?4",
+                )
+                .bind(in_scope)
+                .bind(&task)
+                .bind(w.number)
+                .bind(head)
+                .bind(&w.repo)
+.execute(&mut *tx)
+                .await?
+            }
             ReviewMark::Unrequest { head, rounds } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = NULL, review_rounds = ?5
@@ -960,7 +973,7 @@ impl SqliteStore {
             return Ok(false);
         }
         match &w.mark {
-            ReviewMark::Request { head, rounds } | ReviewMark::Rerequest { head, rounds } => {
+            ReviewMark::Request { head, rounds } | ReviewMark::Rerequested { head, rounds } => {
                 let pr = (w.repo.as_str(), w.number, head.as_str());
                 super::task_spans::review_requested(&mut tx, in_scope, w.task, pr, *rounds, w.at)
                     .await?;

@@ -783,7 +783,7 @@ impl PostgresStore {
         if matches!(
             w.mark,
             ReviewMark::Request { .. }
-                | ReviewMark::Rerequest { .. }
+                | ReviewMark::Rerequested { .. }
                 | ReviewMark::Unrequest { .. }
         ) {
             task_lock(&mut tx).await?;
@@ -819,6 +819,18 @@ impl PostgresStore {
                 .bind(w.number)
                 .bind(head)
                 .bind(rounds)
+                .bind(&w.repo)
+.execute(&mut *tx)
+                .await?
+            }
+            ReviewMark::Rerequested { head, .. } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = review_requested_head
+                      WHERE task_id = $1 AND number = $2 AND repo = $4 AND review_requested_head = $3",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
                 .bind(&w.repo)
 .execute(&mut *tx)
                 .await?
@@ -904,7 +916,7 @@ impl PostgresStore {
             return Ok(false);
         }
         match &w.mark {
-            ReviewMark::Request { head, rounds } | ReviewMark::Rerequest { head, rounds } => {
+            ReviewMark::Request { head, rounds } | ReviewMark::Rerequested { head, rounds } => {
                 let pr = (w.repo.as_str(), w.number, head.as_str());
                 super::task_spans::review_requested(&mut tx, w.task, pr, *rounds, w.at).await?;
             }
