@@ -618,13 +618,40 @@ store_matrix!(
         s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
         f.store_snap(&s).await;
         f.live(9, &head, "blocked");
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"mergeQueue": null}}
+            }))],
+        );
+        for _ in 0..2 {
+            f.pass().await;
+            assert_eq!(f.newest(9).await.error_class.as_deref(), Some("not_ready"));
+            f.clock.advance(time::Duration::hours(2));
+            f.store_snap(&s).await;
+        }
         for _ in 0..3 {
             f.queue(StubResponse::ok(json!({
-                "errors": [{"message": "Pull request is still processing"}]
+                "errors": [{"message": "Pull request was not added to the merge queue"}]
             })));
             f.pass().await;
             f.clock.advance(time::Duration::hours(2));
             f.store_snap(&s).await;
+            if f.enqueues().len() == 1 {
+                // A non-queue retry between refusals must preserve the queue-only count.
+                f.stub.on(
+                    "POST",
+                    "/graphql",
+                    vec![StubResponse::ok(json!({
+                        "data": {"repository": {"mergeQueue": null}}
+                    }))],
+                );
+                f.pass().await;
+                assert_eq!(f.newest(9).await.error_class.as_deref(), Some("not_ready"));
+                f.clock.advance(time::Duration::hours(2));
+                f.store_snap(&s).await;
+            }
         }
         assert_eq!(f.enqueues().len(), 3);
         let row = f.newest(9).await;
