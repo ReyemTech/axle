@@ -2251,3 +2251,120 @@ store_matrix!(
         assert_eq!(wakes, 1, "the task owner receives the review wake");
     }
 );
+
+// ---------------------------------------------------------------- dequeue comment
+
+/// PR #9 removed from its merge queue at its head (`MANUAL`), ten minutes ago.
+fn dequeued_snapshot() -> PrSnapshot {
+    let mut s = snapshot();
+    s.merge_queue = serde_json::from_value(serde_json::json!({
+        "entry": null,
+        "removed": {
+            "id": "RFMQ_1", "at": "2026-12-09T08:50:00Z", "reason": "MANUAL",
+            "head_sha": "aaaaaaaa1"
+        }
+    }))
+    .unwrap();
+    s
+}
+
+/// A live pass whose performer holds a write client on `stub`.
+fn live_pass_writing(
+    f: &Fx,
+    stub: &common::github_stub::GithubStub,
+) -> axle::delivery::engine::rules::RulePass {
+    use axle::delivery::engine::review::Codex;
+    use axle::delivery::engine::rules::RulePass;
+    use axle::delivery::github::client::GithubClient;
+    let client = Arc::new(GithubClient::new(
+        stub.url.clone(),
+        Arc::new(AppAndPat {
+            pat: false,
+            login: false,
+        }),
+        f.store.clone(),
+        f.clock.clone(),
+    ));
+    let performer = Arc::new(ServicePerformer::new(
+        f.delivery.clone(),
+        Some(client),
+        Arc::new(ActionHandlers::new()),
+    ));
+    RulePass::new(
+        f.store.clone(),
+        f.clock.clone(),
+        "github.com".into(),
+        None,
+        Arc::new(Codex),
+        Arc::new(|_| {}),
+    )
+    .with_live(performer)
+}
+
+fn dequeue_comments(stub: &common::github_stub::GithubStub) -> Vec<String> {
+    use axle::service::delivery::engine_effects::DEQUEUE_MARKER;
+    stub.requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path_and_query == COMMENTS)
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            body["body"].as_str().unwrap_or_default().to_string()
+        })
+        .filter(|b| b.contains(DEQUEUE_MARKER))
+        .collect()
+}
+
+store_matrix!(engine_dequeue_comments_once_per_removal, |store: Arc<
+    dyn Store,
+>| async move {
+    use common::github_stub::{GithubStub, StubResponse};
+    let f = fx(store).await;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        COMMENTS,
+        vec![StubResponse::json(201, serde_json::json!({ "id": 1 }))],
+    );
+    let pass = live_pass_writing(&f, &stub);
+    store_snapshot(&f, &dequeued_snapshot()).await;
+    pass.run().await;
+    let posted = dequeue_comments(&stub);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert!(
+        posted[0].contains("removed it from the queue by hand (`MANUAL`)"),
+        "{}",
+        posted[0]
+    );
+    assert!(posted[0].contains("at `aaaaaaa`"), "{}", posted[0]);
+    assert_eq!(f.notes("PR #9 removed from the merge queue").await, 1);
+    // The same removal decided again: no second note, no second comment.
+    f.clock.advance(Duration::minutes(2));
+    store_snapshot(&f, &dequeued_snapshot()).await;
+    pass.run().await;
+    assert_eq!(dequeue_comments(&stub).len(), 1);
+    assert_eq!(f.notes("PR #9 removed from the merge queue").await, 1);
+});
+
+store_matrix!(
+    engine_dequeue_comment_failure_keeps_the_note,
+    |store: Arc<dyn Store>| async move {
+        use common::github_stub::{GithubStub, StubResponse};
+        let f = fx(store).await;
+        let stub = GithubStub::start().await;
+        stub.on("POST", COMMENTS, vec![StubResponse::status(500)]);
+        store_snapshot(&f, &dequeued_snapshot()).await;
+        live_pass_writing(&f, &stub).run().await;
+        assert_eq!(dequeue_comments(&stub).len(), 1, "the comment was tried");
+        assert_eq!(f.notes("PR #9 removed from the merge queue").await, 1);
+        let rows = f
+            .store
+            .list_engine_actions(&axle::store::EngineActionFilter {
+                rule: Some("dequeue_note".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let seen = format!("{rows:?}");
+        assert!(seen.contains("the PR comment failed (server)"), "{seen}");
+    }
+);

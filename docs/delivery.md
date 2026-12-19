@@ -1423,7 +1423,15 @@ While a PR is queued the engine sends no review requests (nor the note asking th
 request one, nor the cap comment) and no rebase or restack nudges (`conflict_note`, the
 retarget command note): the queue is already testing it, and a push would take it out. On a
 dequeue, `dequeue_note` tells the task's owner, with GitHub's reason, once per removal (see
-[the delivery engine](#the-delivery-engine)). For a failed-check removal, Axle also looks for
+[the delivery engine](#the-delivery-engine)). With a write credential, Axle also comments on
+the PR itself, once per removal: the head it was removed at (short sha) and when, GitHub's
+reason in plain words with its raw code in a code span (for example "someone removed it from
+the queue by hand (`MANUAL`)"), and the next step: fix what removed it (the checks, or a
+conflict: rebase, never merge the base in), push, and add it to the queue again; Axle does
+not re-enqueue it. GitHub's removal event does not say who removed a PR by hand, so the
+comment does not name them. The comment follows the note; when it fails, the note and wake
+still stand and Engine Activity names the failure (`the PR comment failed (<class>)`); a
+retried attempt that finds the note already posted posts no comment. For a failed-check removal, Axle also looks for
 the matching synthetic merge-group ref and names its failed check runs when GitHub exposes
 them. If a check's output summary includes a failed-test or panic line, Axle includes its
 first such line. When GitHub reports a stack invalidation and a lower PR in the same task or forge
