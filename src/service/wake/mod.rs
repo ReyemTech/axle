@@ -3116,6 +3116,7 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::AutonomyNudged
             | TaskEventKind::NeedsYouHidden
             | TaskEventKind::NeedsYouRestored
+            | TaskEventKind::Checked
     )
 }
 

@@ -1545,6 +1545,9 @@ pub trait Store: Send + Sync {
         ids: &[TaskId],
         kind: TaskEventKind,
     ) -> StoreResult<Vec<TaskEvent>>;
+    /// The task's newest `checked` event (an `axl check` result) whose payload `head` is
+    /// `head`, in `task_events_page` order.
+    async fn latest_check(&self, task: TaskId, head: &str) -> StoreResult<Option<TaskEvent>>;
     /// Every event of `kind` of the listed tasks, oldest first (each task's in
     /// `task_events` order), in one read.
     async fn task_events_of_kind(

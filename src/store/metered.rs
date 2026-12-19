@@ -1632,6 +1632,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn latest_check(&self, task: TaskId, head: &str) -> StoreResult<Option<TaskEvent>> {
+        self.timed("latest_check", self.inner.latest_check(task, head))
+            .await
+    }
+
     async fn task_events_of_kind(
         &self,
         ids: &[TaskId],

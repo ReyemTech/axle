@@ -1127,6 +1127,28 @@ impl PostgresStore {
         .collect()
     }
 
+    pub(super) async fn latest_check(
+        &self,
+        task: TaskId,
+        head: &str,
+    ) -> StoreResult<Option<TaskEvent>> {
+        sqlx::query(
+            "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note,
+                    payload::text AS payload, created_at
+               FROM task_events
+              WHERE scope_id = axl_current_scope() AND task_id = $1 AND kind = 'checked'
+                AND payload->>'head' = $2
+              ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(task.as_uuid())
+        .bind(head)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(event_from)
+        .transpose()
+    }
+
     pub(super) async fn task_events_of_kind(
         &self,
         ids: &[TaskId],

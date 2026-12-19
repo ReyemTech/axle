@@ -1215,6 +1215,11 @@ impl Store for PausingStore {
         self.inner.latest_task_events(ids, kind).await
     }
 
+    async fn latest_check(&self, task: TaskId, head: &str) -> StoreResult<Option<TaskEvent>> {
+        self.before("latest_check").await;
+        self.inner.latest_check(task, head).await
+    }
+
     async fn task_events_of_kind(
         &self,
         ids: &[TaskId],

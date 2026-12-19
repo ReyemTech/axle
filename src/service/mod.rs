@@ -15,6 +15,7 @@ pub mod forge_projects;
 pub mod forge_status;
 pub mod forge_webhooks;
 pub mod github_app_sync;
+pub mod guardrails;
 pub mod handoff;
 pub mod hosts;
 pub mod identity;

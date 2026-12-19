@@ -841,6 +841,38 @@ heartbeat. `204` with no body; a path that is not absolute is `400`.
 change appends a `workspace` event to the task's history. A workspace set explicitly with
 `task_update` is kept while the task's owner is the same and the reported path differs.
 
+## `POST /v1/checks`
+
+An [`axl check`](guardrails.md) result, posted by `axl check` itself for the session that
+runs it. It is recorded as a `checked` event on every task the session holds (`planning`,
+`claimed`, `blocked`, `review` or `delivering`) whose workspace is on `branch`, or whose
+linked PR's head branch is `branch`; each overridden rule's reason also becomes a thread
+note, once per rule and head. `task_complete` reads it under `guardrails.enforce`
+([`task_complete`](mcp-tools.md#task_complete)). The body is `axl check --json`'s report plus
+`session_id`, `branch` and `dirty` (optional, default `false`: the run included
+uncommitted changes, so it is recorded but never passes `head`). `axl check` leaves out
+`changed_files` and each rule's `output`; the server stores neither:
+
+```json
+{
+  "session_id": "0199a000-0000-7000-8000-000000000001",
+  "branch": "feat/rotate-keys",
+  "head": "3f2a1c0e9b8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+  "base": "9c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d",
+  "base_ref": "origin/main",
+  "changed_files": ["src/keys.rs"],
+  "rules": [
+    {"id": "docs", "status": "override", "exit_code": 1, "timed_out": false,
+     "duration_ms": 40, "reason": "internal refactor", "output": "..."}
+  ]
+}
+```
+
+`200` with `{"tasks": ["axl-1a2b3c4d"]}`, the short ids it was recorded on (empty when the
+session holds no task on that branch). An empty branch, a `head` or `base` that is not a full hex
+commit id, a `base_ref` over 200 characters, more than 200 rules, an empty or over-long rule id, or an `override` without a reason
+is `400`. The rule output and changed files are not stored.
+
 ## `POST /v1/push`
 
 A `git push` the session's `post-tool-use` hook saw ([the last push](delivery.md#the-last-push)),

@@ -894,6 +894,20 @@ impl PostgresStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        // The guardrail gate's push, read under the task's row lock (`record_push` updates
+        // that row, so it waits for this commit).
+        if let Some(expected) = &req.push_head {
+            let head: Option<String> = sqlx::query_scalar(
+                "SELECT pushed_head FROM tasks WHERE scope_id = axl_current_scope() AND id = $1",
+            )
+            .bind(task.id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+            if head != *expected {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
         if let Some(plan) = t.latest_plan
             && !is_latest_plan(&mut tx, task.id, plan).await?
         {

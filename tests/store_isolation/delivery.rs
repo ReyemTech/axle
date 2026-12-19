@@ -70,7 +70,8 @@ pg_scope_matrix!(
         assert!(
             w.b.complete_task(&CompleteRequest {
                 transition: w.finish(),
-                link: None
+                link: None,
+                push_head: None,
             })
             .await
             .unwrap()
