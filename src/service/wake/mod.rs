@@ -30,6 +30,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus};
 use crate::http::Shutdown;
+use crate::service::capacity;
 use crate::store::{
     AttemptQuery, ClusterGuard, ClusterLock, PendingWake, Reservation, Store, StoreResult,
     TaskFilter, WakeCapQuery, WakeCaps, eligible,
@@ -473,10 +474,11 @@ impl WakeService {
             agent: requester,
             sessions: opts.exclude_sessions.clone(),
         };
+        // Without an allow-list the router gates by subscription headroom (see below).
         let judge = not_routed::Judge {
             trigger,
             exclude: &exclude,
-            subscription: false,
+            subscription: opts.allow.is_none() && !human_trigger(trigger),
             router: true,
         };
         if self.store.server_settings().await?.wake_paused {
@@ -536,6 +538,22 @@ impl WakeService {
             .collect();
         if let Some(allow) = &opts.allow {
             candidates.sort_by_key(|(_, s)| allow.iter().position(|a| *a == s.id));
+        } else if !candidates.is_empty() {
+            // The caller's allow-list is already gated and ranked (autonomy). Otherwise drop
+            // sessions held at the subscription limit (never on a human trigger) and take
+            // the most headroom first; equal ones stay least recently woken first.
+            let headroom = self.headrooms(&candidates, now).await?;
+            if headroom.iter().any(Option::is_some) {
+                let limit = self.limit_percent(task).await?;
+                let all = candidates
+                    .into_iter()
+                    .zip(headroom)
+                    .map(|(item, headroom)| capacity::Candidate { item, headroom })
+                    .collect();
+                let mut kept = capacity::gate(all, limit, trigger);
+                capacity::rank(&mut kept);
+                candidates = kept.into_iter().map(|c| c.item).collect();
+            }
         }
         let ids: Vec<SessionId> = candidates.iter().map(|(_, s)| s.id).collect();
         let caps = self.caps_of(&ids, Some(task.id), now).await?;

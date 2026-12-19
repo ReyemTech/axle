@@ -3,6 +3,7 @@
 pub(crate) mod announce;
 pub mod auth;
 pub mod autonomy;
+pub mod capacity;
 pub mod context;
 pub mod delegations;
 pub mod delivery;

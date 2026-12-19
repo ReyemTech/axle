@@ -37,6 +37,7 @@ use crate::domain::{
     Agent, Billing, Priority, ProjectId, Session, SessionId, Task, TaskId, TaskStatus, TurnState,
     WakeKind, WakeOutcome, WakeTrigger,
 };
+use crate::service::capacity::{self, Candidate};
 use crate::service::settings::{self, AllEffective};
 use crate::settings::Effective;
 use crate::store::{
@@ -535,15 +536,18 @@ impl AutonomyService {
             .filter(|w| w.task.is_some() && own_fix(w.trigger))
             .map(|w| w.session)
             .collect();
-        let mut allow: Vec<(SessionId, Option<f64>)> = status
+        let mut allow: Vec<Candidate<SessionId>> = status
             .sessions
             .iter()
             .filter(|g| g.target == GateVerdict::Ok && !own_work.contains(&g.session))
             .filter(|g| load.get(&g.host).copied().unwrap_or(0) < limit)
-            .map(|g| (g.session, self.headroom(status, g, now)))
+            .map(|g| Candidate {
+                item: g.session,
+                headroom: self.headroom(status, g, now),
+            })
             .collect();
         // Only sessions idle now and not reserved: a pass never spends routes on busy ones.
-        let ids: Vec<SessionId> = allow.iter().map(|(s, _)| *s).collect();
+        let ids: Vec<SessionId> = allow.iter().map(|c| c.item).collect();
         let idle: HashSet<SessionId> = if ids.is_empty() {
             HashSet::new()
         } else {
@@ -557,7 +561,7 @@ impl AutonomyService {
                 .map(|s| s.id)
                 .collect()
         };
-        allow.retain(|(s, _)| idle.contains(s));
+        allow.retain(|c| idle.contains(&c.item));
         // A session with an unfinished task it still holds must finish that work before
         // pick up or chain. Blocked and review tasks stop holding for this purpose, and a
         // claim whose lease elapsed no longer reserves its owner.
@@ -568,10 +572,10 @@ impl AutonomyService {
             .filter(|task| task.lease_expires_at.is_some_and(|until| until > now))
             .filter_map(|task| task.owner_session_id)
             .collect();
-        allow.retain(|(session, _)| !held_sessions.contains(session));
+        allow.retain(|c| !held_sessions.contains(&c.item));
         // The most headroom first; a session with no reading (API key, say) last.
-        allow.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
-        let mut allow: Vec<SessionId> = allow.into_iter().map(|(s, _)| s).collect();
+        capacity::rank(&mut allow);
+        let mut allow: Vec<SessionId> = allow.into_iter().map(|c| c.item).collect();
         let who: HashMap<SessionId, (&str, &str)> = status
             .sessions
             .iter()
@@ -746,16 +750,17 @@ impl AutonomyService {
         Ok(routed)
     }
 
-    /// The subscription headroom of `gate`'s account ([`limits::headroom`]), when it has one.
+    /// The subscription headroom of `gate`'s account ([`capacity::headroom_of`]), when it has
+    /// one.
     fn headroom(
         &self,
         status: &ProjectStatus,
         gate: &SessionGate,
         now: OffsetDateTime,
-    ) -> Option<f64> {
+    ) -> Option<capacity::Headroom> {
         let key = gate.account.as_ref()?;
         let account = status.accounts.iter().find(|a| &a.key == key)?;
-        limits::headroom(&account.limits, now)
+        capacity::headroom_of(&account.limits, now)
     }
 
     /// The sessions in `allow` that finished a task of `project` (it entered `done` or

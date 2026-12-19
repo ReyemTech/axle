@@ -385,12 +385,18 @@ Axle can start a turn in an idle session instead of waiting for it to poll. A se
 can be woken (its harness reports a wake channel), is not already reserved, is eligible for
 the task and is not the agent that asked for it.
 
-When a sanctioned task needs a session, the router picks the free session woken least
-recently and **reserves** it for 2 minutes with one guarded write, so two sessions are never
+When a sanctioned task needs a session, the router picks the free session whose harness
+account has the most subscription headroom (by its usable
+[limit reading](#harness-limits-and-autonomys-gate)), then the one woken least recently, and
+**reserves** it for 2 minutes with one guarded write, so two sessions are never
 woken for one task. The woken session claims the task as usual; the claim clears the
 reservation. If it does not claim in time, the reservation expires and the router tries the
 next session. With nobody free the task is **queued** (history `queued`) and placed first in,
-first out as sessions go idle. A session whose wake failed, was held or was refused is not
+first out as sessions go idle. A session whose account is at the project's
+`work.autonomy_limit_percent` is skipped; if every free session is, the task waits, with the
+note "held by the subscription limit". API-key sessions and sessions with no usable reading
+are never skipped; they go after those with a reading. A wake the human caused (**Start now**,
+an approved request) only ranks by headroom and skips nobody. A session whose wake failed, was held or was refused is not
 tried again for that task for an hour; after that it is tried again like any other.
 
 **Quiet hours** (the `work.quiet_hours` setting, per project, in the server's local time) hold

@@ -10,6 +10,7 @@ use crate::domain::{
     Agent, AgentId, Session, SessionId, Task, TaskId, TaskStatus, TurnState, WakeChannel,
     WakeOutcome, WakeTrigger,
 };
+use crate::service::capacity;
 use crate::store::{Claimant, PendingWake, StoreResult, eligible};
 
 use super::guards::{self, GuardError};
@@ -251,17 +252,47 @@ impl WakeService {
         Ok(self.take_new_work(task, &one, now).await?[0])
     }
 
-    /// [`Self::takes_new_work`] for each of `sessions`, in order, with one read of their
-    /// billing and of their accounts, and one of the account limits per host.
+    /// [`Self::takes_new_work`] for each of `sessions`, in order: [`capacity::over_limit`]
+    /// on their [`Self::headrooms`].
     pub(super) async fn take_new_work(
         &self,
         task: &Task,
         sessions: &[(Agent, Session)],
         now: OffsetDateTime,
     ) -> StoreResult<Vec<bool>> {
+        let headroom = self.headrooms(sessions, now).await?;
+        if headroom.iter().all(Option::is_none) {
+            return Ok(vec![true; sessions.len()]);
+        }
+        let limit = self.limit_percent(task).await?;
+        Ok(headroom
+            .into_iter()
+            .map(|h| !capacity::over_limit(h, limit))
+            .collect())
+    }
+
+    /// `work.autonomy_limit_percent` of `task`'s project.
+    pub(super) async fn limit_percent(&self, task: &Task) -> StoreResult<u32> {
+        Ok(
+            crate::service::settings::effective(&*self.store, Some(task.project_id))
+                .await?
+                .autonomy()
+                .limit_percent,
+        )
+    }
+
+    /// The subscription headroom ([`capacity::headroom_of`]) of each of `sessions`' harness
+    /// accounts, in order, with one read of their billing and of their accounts, and one of
+    /// the account limits per host. `None` for an API-key session, one whose account is
+    /// unknown (no account of its own and not exactly one of its harness on its machine),
+    /// and one without a usable reading.
+    pub(super) async fn headrooms(
+        &self,
+        sessions: &[(Agent, Session)],
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<Option<capacity::Headroom>>> {
         use crate::domain::Billing;
-        use crate::service::autonomy::{Hold, limits};
-        let mut out = vec![true; sessions.len()];
+        let mut out = vec![None; sessions.len()];
         if sessions.is_empty() {
             return Ok(out);
         }
@@ -286,7 +317,6 @@ impl WakeService {
             .into_iter()
             .collect();
         let mut limits_by_host = HashMap::new();
-        let mut limit = None;
         for (i, (agent, session)) in sessions.iter().enumerate() {
             if !judged.contains(&session.id) {
                 continue;
@@ -314,20 +344,7 @@ impl WakeService {
                 }
             };
             let mine: Vec<_> = rows.iter().filter(|l| l.key == key).cloned().collect();
-            let limit = match limit {
-                Some(l) => l,
-                None => {
-                    let l =
-                        crate::service::settings::effective(&*self.store, Some(task.project_id))
-                            .await?
-                            .autonomy()
-                            .limit_percent;
-                    *limit.insert(l)
-                }
-            };
-            let verdict =
-                limits::subscription_gate(&mine, limit, now, self.clock.local_offset(now));
-            out[i] = !matches!(verdict, limits::GateVerdict::Hold(Hold::Limit { .. }));
+            out[i] = capacity::headroom_of(&mine, now);
         }
         Ok(out)
     }

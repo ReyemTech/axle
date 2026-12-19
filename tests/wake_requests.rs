@@ -755,3 +755,52 @@ async fn pending_request_can_be_cancelled() {
         .unwrap();
     assert_eq!(task.status, TaskStatus::Cancelled);
 }
+
+/// A Claude limit reading for `s`'s account with the weekly window at `week`%.
+async fn limit_reading(env: &Env, s: &Resolved, week: f64) {
+    use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow};
+    let now = env.now();
+    env.store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: s.agent.host.clone(),
+                harness: s.agent.harness.clone(),
+                account_ref: "acct".into(),
+            },
+            source: LimitSource::ClaudeStatusline,
+            plan: None,
+            session: s.session.id,
+            observed_at: now,
+            received_at: now,
+            windows: vec![LimitWindow {
+                minutes: 10080,
+                used_percent: week,
+                resets_at: Some(now + Duration::days(3)),
+            }],
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn auto_start_skips_held_sessions_and_waits_when_all_are_held() {
+    let env = Env::new().await;
+    env.auto_start(PROJECT).await;
+    let requester = env.session_of(OTHER, "r").await;
+    let held = env.session_of(PROJECT, "held").await;
+    let roomy = env.session_of(PROJECT, "roomy").await;
+    env.idle(&held).await;
+    env.idle(&roomy).await;
+    limit_reading(&env, &held, 90.0).await;
+    limit_reading(&env, &roomy, 30.0).await;
+
+    let out = env.request(&requester, PROJECT, "first").await.unwrap();
+    assert_eq!(out.state, RequestState::Routed);
+    assert_eq!(env.reserved_task(&roomy).await, Some(out.task.id));
+    assert_eq!(env.reserved_task(&held).await, None);
+
+    // `roomy` is taken now; `held` is all that is left, so the second request waits.
+    let out = env.request(&requester, PROJECT, "second").await.unwrap();
+    assert_eq!(out.state, RequestState::Queued);
+    assert_eq!(env.reserved_task(&held).await, None);
+}

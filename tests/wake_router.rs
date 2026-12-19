@@ -2105,3 +2105,123 @@ async fn prune_log_keeps_the_retention_window() {
     assert_eq!(week.prune_log().await.unwrap(), 2);
     assert_eq!(env.store.count_wake_attempts(&all).await.unwrap(), 0);
 }
+
+/// A Claude limit reading for `s`'s account: the five-hour window at 10% and the weekly at
+/// `week`%, both resetting later.
+async fn limit_reading(env: &Env, s: &Resolved, week: f64) {
+    use axle::store::{AccountKey, LimitReport, LimitSource, LimitWindow};
+    let now = env.now();
+    env.store
+        .record_account_limits(&LimitReport {
+            key: AccountKey {
+                host: s.agent.host.clone(),
+                harness: s.agent.harness.clone(),
+                account_ref: "acct".into(),
+            },
+            source: LimitSource::ClaudeStatusline,
+            plan: None,
+            session: s.session.id,
+            observed_at: now,
+            received_at: now,
+            windows: vec![
+                LimitWindow {
+                    minutes: 300,
+                    used_percent: 10.0,
+                    resets_at: Some(now + Duration::hours(3)),
+                },
+                LimitWindow {
+                    minutes: 10080,
+                    used_percent: week,
+                    resets_at: Some(now + Duration::days(3)),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn route_skips_held_sessions_and_takes_the_most_headroom_first() {
+    let env = Env::new().await;
+    let held = env.session("held").await;
+    let roomy = env.session("roomy").await;
+    let tight = env.session("tight").await;
+    let unread = env.session("unread").await;
+    for s in [&held, &roomy, &tight, &unread] {
+        env.idle(s).await;
+    }
+    // At the default 80% limit: skipped. No reading: ranked last, never skipped.
+    limit_reading(&env, &held, 80.0).await;
+    limit_reading(&env, &roomy, 20.0).await;
+    limit_reading(&env, &tight, 70.0).await;
+
+    let mut order = Vec::new();
+    for title in ["one", "two", "three", "four"] {
+        let task = env.task(title).await;
+        order.push(
+            env.wake
+                .route(&task, WakeTrigger::Queue, None)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(routed_to(order.remove(0)), roomy.session.id);
+    assert_eq!(routed_to(order.remove(0)), tight.session.id);
+    assert_eq!(routed_to(order.remove(0)), unread.session.id);
+    assert_eq!(order.remove(0), RouteOutcome::Queued);
+    assert_eq!(env.reserved_task(&held).await, None);
+}
+
+#[tokio::test]
+async fn route_on_a_human_trigger_ranks_but_never_skips() {
+    let env = Env::new().await;
+    // `unread` comes first by creation; only the ranking puts `held` ahead of it.
+    let unread = env.session("unread").await;
+    let held = env.session("held").await;
+    env.idle(&unread).await;
+    env.idle(&held).await;
+    limit_reading(&env, &held, 95.0).await;
+
+    let task = env.task("start it").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::StartNow, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        routed_to(out),
+        held.session.id,
+        "a reading ranks before none"
+    );
+}
+
+#[tokio::test]
+async fn route_waits_when_every_session_is_held() {
+    let env = Env::new().await;
+    let a = env.session("a").await;
+    let b = env.session("b").await;
+    env.idle(&a).await;
+    env.idle(&b).await;
+    limit_reading(&env, &a, 85.0).await;
+    limit_reading(&env, &b, 90.0).await;
+
+    let task = env.task("nobody has room").await;
+    let out = env
+        .wake
+        .route(&task, WakeTrigger::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(out, RouteOutcome::Queued);
+    assert_eq!(env.reserved_task(&a).await, None);
+    assert_eq!(env.reserved_task(&b).await, None);
+    let events = env.store.task_events(task.id).await.unwrap();
+    let note = events
+        .iter()
+        .find(|e| e.kind == TaskEventKind::NotRouted)
+        .and_then(|e| e.note.clone())
+        .expect("a not_routed note");
+    assert!(
+        note.contains("2 are held by the subscription limit"),
+        "{note}"
+    );
+}
