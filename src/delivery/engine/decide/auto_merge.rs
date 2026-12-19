@@ -50,6 +50,9 @@ use super::{
     Action, ActionKind, BlockingReviewThread, Decision, RuleContext, RuleId, TaskLink, fingerprint,
     pr_label, short,
 };
+use crate::delivery::engine::approval::{
+    Judgement, LAPSED_WORDS, approval_of, judge as judge_approval,
+};
 use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot, Thread};
 use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
 use crate::domain::{Severity, TaskStatus};
@@ -271,6 +274,8 @@ pub struct AutoMergeContext {
     pub tiers: RiskTiers,
     /// `delivery.auto_merge_release_prs`.
     pub release_prs: bool,
+    /// `delivery.approval_max_growth`.
+    pub approval_max_growth: i64,
     /// `delivery.auto_merge_paused` (owner-wide).
     pub paused: bool,
     /// The head Axle's PR row shows for the PR being decided.
@@ -296,6 +301,7 @@ impl AutoMergeContext {
             mode: Mode::Off,
             tiers: RiskTiers::new::<&str>(&[], &[], Tier::High),
             release_prs: false,
+            approval_max_growth: 25,
             paused: false,
             row_head: None,
             below: Vec::new(),
@@ -606,31 +612,95 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         return fail(format!("main (`{}`) is red", main.branch));
     }
     // 6. Risk.
+    let mut approval_evidence = None;
     let verdict = classify(&am.tiers, &s.change.files, s.change.files_complete);
     if verdict.tier == Tier::High {
-        // Every high path (at most `HIGH_SHOWN`), so the task page can list the globs.
-        let why = verdict.reason.unwrap_or_else(|| {
-            let high: Vec<String> = verdict
-                .matched
-                .iter()
-                .filter(|m| m.tier == Tier::High)
-                .map(|m| match &m.glob {
-                    Some(g) => format!("`{}` matches `{g}`", m.path),
-                    None => format!("`{}` matches no glob and the default is high", m.path),
-                })
-                .collect();
-            let more = high.len().saturating_sub(HIGH_SHOWN);
-            let mut words = high
-                .into_iter()
-                .take(HIGH_SHOWN)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if more > 0 {
-                words.push_str(&format!(", and {more} more"));
+        if let Some(scope) = approval_of(p.marks) {
+            match judge_approval(
+                &scope,
+                &s.change.files,
+                s.change.files_complete,
+                am.approval_max_growth,
+            ) {
+                Judgement::Kept { follow_up: false } => {
+                    approval_evidence = Some(format!(
+                        "high risk, approved by the owner at {}",
+                        short(&scope.head)
+                    ));
+                }
+                Judgement::Kept { follow_up: true } => {
+                    let lines: i64 = s
+                        .change
+                        .files
+                        .iter()
+                        .map(|f| f.additions + f.deletions)
+                        .sum();
+                    approval_evidence = Some(format!(
+                        "approved, small follow-up push (+{} lines)",
+                        lines - scope.lines
+                    ));
+                }
+                Judgement::Lapsed {
+                    outside,
+                    incomplete,
+                    lines_then,
+                    lines_now,
+                } => {
+                    let mut outside = outside;
+                    outside.dedup();
+                    let paths = outside
+                        .iter()
+                        .take(HIGH_SHOWN)
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let more = outside.len().saturating_sub(HIGH_SHOWN);
+                    let paths = if more > 0 {
+                        format!("{paths}, and {more} more")
+                    } else {
+                        paths
+                    };
+                    let why = if incomplete {
+                        format!("file list incomplete; {lines_then} → {lines_now} changed lines")
+                    } else if outside.is_empty() {
+                        format!(
+                            "changed lines exceeded the approved growth; {lines_then} → {lines_now} changed lines"
+                        )
+                    } else {
+                        let noun = if outside.len() == 1 { "file" } else { "files" };
+                        format!(
+                            "{} {noun} outside the approved scope ({paths}); {lines_then} → {lines_now} changed lines",
+                            outside.len(),
+                        )
+                    };
+                    return fail(format!("PR #{n} {LAPSED_WORDS}: {why}"));
+                }
             }
-            words
-        });
-        return fail(format!("PR #{n} is high risk: {why}"));
+        } else {
+            // Every high path (at most `HIGH_SHOWN`), so the task page can list the globs.
+            let why = verdict.reason.unwrap_or_else(|| {
+                let high: Vec<String> = verdict
+                    .matched
+                    .iter()
+                    .filter(|m| m.tier == Tier::High)
+                    .map(|m| match &m.glob {
+                        Some(g) => format!("`{}` matches `{g}`", m.path),
+                        None => format!("`{}` matches no glob and the default is high", m.path),
+                    })
+                    .collect();
+                let more = high.len().saturating_sub(HIGH_SHOWN);
+                let mut words = high
+                    .into_iter()
+                    .take(HIGH_SHOWN)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if more > 0 {
+                    words.push_str(&format!(", and {more} more"));
+                }
+                words
+            });
+            return fail(format!("PR #{n} is high risk: {why}"));
+        }
     }
     // 7. Release PRs.
     if s.change.source_branch.starts_with(RELEASE_BRANCH_PREFIX) && !am.release_prs {
@@ -640,11 +710,15 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     }
     // 8. GitHub's merge state.
     match s.change.merge_state {
-        MergeState::Clean => Gate::Ready { note: None },
+        MergeState::Clean => Gate::Ready {
+            note: approval_evidence,
+        },
         MergeState::Blocked => Gate::Ready {
-            note: Some(format!(
-                "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
-            )),
+            note: approval_evidence.or_else(|| {
+                Some(format!(
+                    "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
+                ))
+            }),
         },
         other => fail(format!("PR #{n} is {} on GitHub", other.as_str())),
     }
@@ -936,20 +1010,23 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
         );
     }
     // The run's PRs with the heads the gates read, bottom first.
-    let run: Vec<(&PrSnapshot, i64)> = std::iter::once((s, n))
+    let run: Vec<(&PrSnapshot, i64, &[EngineMark])> = std::iter::once((s, n, marks))
         .chain(
             ctx.auto_merge
                 .above
                 .iter()
                 .take(prefix.len() - 1)
-                .map(|c| (&c.snapshot, c.snapshot.change.number)),
+                .map(|c| (&c.snapshot, c.snapshot.change.number, c.marks.as_slice())),
         )
         .collect();
     let heads: Vec<(i64, String)> = run
         .iter()
-        .map(|(p, n)| (*n, p.change.head_sha.clone()))
+        .map(|(p, n, _)| (*n, p.change.head_sha.clone()))
         .collect();
-    let evidence: Vec<String> = run.iter().map(|(p, _)| evidence(p, ctx)).collect();
+    let evidence: Vec<String> = run
+        .iter()
+        .map(|(p, _, marks)| evidence(p, marks, ctx))
+        .collect();
     if prefix.len() > 1 && registered_run(s, &prefix, ctx) {
         // A resume after Axle's own dequeue of any PR of the run re-arms it with a fresh key.
         let resumed = resume_suffix(
@@ -1050,7 +1127,7 @@ fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
 
 /// What the gates read on PR `s`, for the audit: its head, CI, the reviewer's clean round on
 /// it, and the risk verdict with the globs that matched (at most five paths named).
-pub fn evidence(s: &PrSnapshot, ctx: &RuleContext) -> String {
+pub fn evidence(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> String {
     let head = s.change.head_sha.as_str();
     let head_lc = head.to_ascii_lowercase();
     let review = ctx
@@ -1077,14 +1154,40 @@ pub fn evidence(s: &PrSnapshot, ctx: &RuleContext) -> String {
     if verdict.matched.len() > 5 {
         matched.push(format!("{} more", verdict.matched.len() - 5));
     }
-    format!(
+    let mut evidence = format!(
         "#{} at {}: CI {}; {review}; {} risk ({})",
         s.change.number,
         short(head),
         s.checks.rollup.as_str(),
         verdict.tier.as_str(),
         matched.join(", ")
-    )
+    );
+    if verdict.tier == Tier::High
+        && let Some(scope) = approval_of(marks)
+        && let Judgement::Kept { follow_up } = judge_approval(
+            &scope,
+            &s.change.files,
+            s.change.files_complete,
+            ctx.auto_merge.approval_max_growth,
+        )
+    {
+        let approval = if follow_up {
+            let lines: i64 = s
+                .change
+                .files
+                .iter()
+                .map(|f| f.additions + f.deletions)
+                .sum();
+            format!(
+                "approved, small follow-up push (+{} lines)",
+                lines - scope.lines
+            )
+        } else {
+            format!("high risk, approved by the owner at {}", short(&scope.head))
+        };
+        evidence.push_str(&format!("; owner approval: {approval}"));
+    }
+    evidence
 }
 
 /// Whether the PR fails one of the early gates (off, paused, its task not delivering or
@@ -1260,6 +1363,7 @@ mod tests {
             mode,
             tiers: RiskTiers::new(&["src/store/**"], &["docs/**"], Tier::High),
             release_prs: false,
+            approval_max_growth: 25,
             paused: false,
             row_head: Some(s.change.head_sha.clone()),
             below: vec![],
@@ -1576,12 +1680,81 @@ mod tests {
     }
 
     #[test]
+    fn gate_six_owner_approval_kept_and_lapsed() {
+        let task = Some(link(TaskStatus::Delivering));
+        let mut approved = pr(7, "feat/a", "main");
+        approved.change.files = vec![ChangedFile {
+            additions: 10,
+            ..file("src/store/tasks.rs")
+        }];
+        let scope = serde_json::json!({
+            "head": approved.change.head_sha,
+            "files": [{"path":"src/store/tasks.rs", "additions":10, "deletions":0}],
+            "complete": true, "paths": [], "lines": 10
+        });
+        let approval = mark(
+            &approved,
+            "owner_approval",
+            serde_json::json!({"approved":true,"scope":scope}),
+            AT,
+        );
+        let context = am(Mode::Shadow, &approved);
+        assert!(
+            matches!(gate_of(&approved, std::slice::from_ref(&approval), task, &context), Gate::Ready { note: Some(n) } if n.contains("high risk, approved by the owner at"))
+        );
+
+        let mut follow_up = approved.clone();
+        follow_up.change.files[0].additions += 3;
+        let context = am(Mode::Shadow, &follow_up);
+        assert!(
+            matches!(gate_of(&follow_up, std::slice::from_ref(&approval), task, &context), Gate::Ready { note: Some(n) } if n.contains("small follow-up push (+3 lines)"))
+        );
+
+        let mut outside = approved.clone();
+        outside.change.files[0].path = "src/elsewhere.rs".into();
+        let context = am(Mode::Shadow, &outside);
+        fails(
+            gate_of(&outside, std::slice::from_ref(&approval), task, &context),
+            "changed since your approval",
+        );
+
+        let mut grown = approved.clone();
+        grown.change.files[0].additions = 31; // 21 beyond the 20-line floor.
+        let context = am(Mode::Shadow, &grown);
+        fails(
+            gate_of(&grown, std::slice::from_ref(&approval), task, &context),
+            "10 → 31 changed lines",
+        );
+
+        let mut incomplete = approved.clone();
+        incomplete.change.files_complete = false;
+        let context = am(Mode::Shadow, &incomplete);
+        fails(
+            gate_of(&incomplete, std::slice::from_ref(&approval), task, &context),
+            "changed since your approval",
+        );
+
+        let withdrawn = mark(
+            &approved,
+            "owner_approval",
+            serde_json::json!({"approved":false}),
+            AT + time::Duration::seconds(1),
+        );
+        let context = am(Mode::Shadow, &approved);
+        fails(
+            gate_of(&approved, &[approval, withdrawn], task, &context),
+            "high risk",
+        );
+    }
+
+    #[test]
     fn gate_seven_release_prs() {
         let task = Some(link(TaskStatus::Delivering));
         let s = pr(7, "release-plz-2026-12-09", "main");
         fails(gate_of(&s, &[], task, &am(Mode::Shadow, &s)), "release PR");
         let allowed = AutoMergeContext {
             release_prs: true,
+            approval_max_growth: 25,
             ..am(Mode::Shadow, &s)
         };
         assert!(matches!(
@@ -1664,6 +1837,58 @@ mod tests {
             three.starts_with("shadow: would merge #1, #2, #3 (up to #3)"),
             "{three}"
         );
+    }
+
+    #[test]
+    fn approved_high_risk_bottom_covers_its_stack() {
+        let mut prs = stack(2);
+        registered(&mut prs);
+        prs[0].change.files = vec![file("src/store/tasks.rs")];
+        prs[1].change.files = vec![file("src/store/other.rs")];
+        let scope = serde_json::json!({
+            "head": prs[0].change.head_sha,
+            "files": [{"path":"src/store/tasks.rs", "additions":1, "deletions":0}],
+            "complete": true, "paths": [], "lines": 1
+        });
+        let approval = mark(
+            &prs[0],
+            "owner_approval",
+            serde_json::json!({"approved":true,"scope":scope}),
+            AT,
+        );
+        let child_scope = serde_json::json!({
+            "head": prs[1].change.head_sha,
+            "files": [{"path":"src/store/other.rs", "additions":1, "deletions":0}],
+            "complete": true, "paths": [], "lines": 1
+        });
+        let child_approval = mark(
+            &prs[1],
+            "owner_approval",
+            serde_json::json!({"approved":true,"scope":child_scope}),
+            AT,
+        );
+        let context = AutoMergeContext {
+            above: vec![Candidate {
+                marks: vec![child_approval],
+                ..cand(prs[1].clone())
+            }],
+            ..am(Mode::Shadow, &prs[0])
+        };
+        let context = AutoMergeContext {
+            mode: Mode::On,
+            ..context
+        };
+        let action = act(decide_with(&prs[0], &[approval], &context));
+        let ActionKind::MergeStack { evidence, .. } = action.kind else {
+            panic!("{:?}", action.kind)
+        };
+        assert_eq!(evidence.len(), 2);
+        for per_pr in evidence {
+            assert!(
+                per_pr.contains("owner approval: high risk, approved by the owner at"),
+                "{per_pr}"
+            );
+        }
     }
 
     fn act(d: Decision) -> Action {

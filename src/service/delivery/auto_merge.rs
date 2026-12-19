@@ -1024,12 +1024,21 @@ impl DeliveryService {
             format!("PR #{}", req.up_to)
         };
         // One comment per PR of the run, tagged so Axle recognises its own.
-        for (n, head) in req.heads.iter().filter(|_| !noted) {
+        for (index, (n, head)) in req.heads.iter().enumerate().filter(|_| !noted) {
+            let risk = if req
+                .evidence
+                .get(index)
+                .is_some_and(|e| e.contains("owner approval:"))
+            {
+                "the change was high risk and passed its owner-approval scope check"
+            } else {
+                "the change is low risk"
+            };
             let body = format!(
                 "{} by Axle's auto-merge at `{}` ({range}). Every auto-merge gate passed: \
                  the task is delivering, the configured reviewer's clean round is on this \
-                 head, CI is green, main is not red, the change is low risk and it is not a \
-                 release PR.\n{AUTO_MERGE_MARKER}",
+                 head, CI is green, main is not red, {risk}, and it is not a release PR.\n\
+                 {AUTO_MERGE_MARKER}",
                 outcome.comment_words(),
                 short(head),
             );

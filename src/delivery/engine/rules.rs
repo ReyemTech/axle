@@ -1785,6 +1785,7 @@ impl RulePass {
             mode: Mode::from_word(settings.auto_merge()),
             tiers: settings.auto_merge_tiers(),
             release_prs: settings.auto_merge_release_prs(),
+            approval_max_growth: settings.approval_max_growth(),
             paused: settings.auto_merge_paused(),
             row_head: f.pr.head_sha.clone(),
             below,
