@@ -14,8 +14,10 @@ helm lint "$CHART" -f "$CHART/ci/postgres-ha-values.yaml"
 
 # kind of every document, and one document selected by kind
 render() { helm template t "$CHART" "$@"; }
-doc() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\")"; }
-count() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\") | .kind" | grep -c "^$kind\$" || true; }
+# doc and count leave out the TEI embeddings objects (asserted on their own, near the end)
+axle_only='(.metadata.labels."app.kubernetes.io/component" // "") != "embeddings"'
+doc() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\" and $axle_only)"; }
+count() { local kind="$1"; shift; render "$@" | yq "select(.kind == \"$kind\" and $axle_only) | .kind" | grep -c "^$kind\$" || true; }
 
 probes() {
   local f="$1"; shift
@@ -535,7 +537,7 @@ selects() { yq -n "($2) as \$l | ($1) | to_entries | map(.value == \$l[.key]) | 
 # Only the worker metrics Service selects worker pods; every other Service selects web pods.
 wl="$(echo "$wrk" | yq -o=json -I=0 '.spec.template.metadata.labels')"
 webl="$(echo "$web" | yq -o=json -I=0 '.spec.template.metadata.labels')"
-for svc in $(render "${W[@]}" | yq -N 'select(.kind == "Service") | .metadata.name'); do
+for svc in $(render "${W[@]}" | yq -N 'select(.kind == "Service" and '"$axle_only"') | .metadata.name'); do
   sel="$(render "${W[@]}" | yq -N -o=json -I=0 "select(.kind == \"Service\" and .metadata.name == \"$svc\") | .spec.selector")"
   if [ "$svc" = t-axle-worker-metrics ]; then
     expect "$(selects "$sel" "$wl")" true "$svc selects worker pods"
@@ -604,9 +606,58 @@ out="$(render -f "$P" --set worker.enabled=true --set 'extraEnv[0].name=AXL_ROLE
   && fail "AXL_ROLE in extraEnv rendered with the worker"
 has "$out" "extraEnv must not set AXL_ROLE" || fail "extraEnv role message: $out"
 
+# embeddings (on by default): TEI as <fullname>-embeddings, a Deployment and a Service on 8080
+# with its own labels, no Axle object selecting it; the install notes name the settings.
+tei() { render -f "$P" "${@:2}" | yq "select(.kind == \"$1\" and .metadata.name == \"t-axle-embeddings\")"; }
+emb() { render -f "$P" "$@" | yq -N 'select((.metadata.labels."app.kubernetes.io/component" // "") == "embeddings") | .kind' | paste -sd, -; }
+notes() { helm install t "$CHART" --dry-run=client -n axle -f "$P" "$@" | sed -n '/^NOTES:/,$p'; }
+expect "$(emb)" "Service,Deployment" "embeddings render a Deployment and a Service by default"
+d="$(tei Deployment)"; c='.spec.template.spec.containers[0]'
+expect "$(echo "$d" | yq "$c.image")" ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1 "TEI image is pinned"
+expect "$(echo "$d" | yq "$c.env[] | select(.name == \"MODEL_ID\") | .value")" BAAI/bge-small-en-v1.5 "TEI model"
+expect "$(echo "$d" | yq "$c.env[] | select(.name == \"PORT\") | .value")" 8080 "TEI port env"
+expect "$(echo "$d" | yq "$c.ports[0].containerPort")" 8080 "TEI container port"
+for p in startupProbe livenessProbe readinessProbe; do
+  expect "$(echo "$d" | yq "$c.$p.httpGet.path")" /health "TEI $p path"
+done
+expect "$(echo "$d" | yq "$c.startupProbe.failureThreshold")" 60 "TEI startup failureThreshold"
+expect "$(echo "$d" | yq "$c.securityContext.readOnlyRootFilesystem")" true "TEI readOnlyRootFilesystem"
+expect "$(echo "$d" | yq '.spec.template.spec.securityContext.runAsNonRoot')" true "TEI runAsNonRoot"
+expect "$(echo "$d" | yq "$c.resources.requests.memory")" 512Mi "TEI resources"
+expect "$(echo "$d" | yq '.spec.template.spec.volumes[] | select(.name == "cache") | has("emptyDir")')" true "TEI cache is an emptyDir by default"
+expect "$(echo "$d" | yq '.spec.strategy')" null "TEI rolls without persistence"
+expect "$(tei Service | yq '.spec.ports[0].port')" 8080 "TEI Service port"
+expect "$(tei Service | yq '.spec.selector | to_json(0)')" "$(echo "$d" | yq '.spec.selector.matchLabels | to_json(0)')" \
+  "TEI Service selects the TEI pods"
+teil="$(echo "$d" | yq -o=json -I=0 '.spec.template.metadata.labels')"
+axl="$(doc Deployment -f "$P" | yq -o=json -I=0 '.spec.template.metadata.labels')"
+expect "$(selects "$(doc Service -f "$P" | yq -o=json -I=0 '.spec.selector')" "$teil")" false "the Axle Service does not select TEI pods"
+expect "$(selects "$(tei Service | yq -o=json -I=0 '.spec.selector')" "$axl")" false "the TEI Service does not select Axle pods"
+n="$(notes)"
+has "$n" "findings.embeddings_endpoint) = http://t-axle-embeddings.axle.svc:8080" || fail "notes name the TEI endpoint: $n"
+has "$n" "findings.embeddings_model)    = BAAI/bge-small-en-v1.5" || fail "notes name the model"
+has "$n" "/v1/admin/findings/embeddings/openai/key" || fail "notes say how to store the key"
+# persistence: a PVC for the model cache, Recreate
+d="$(tei Deployment --set embeddings.persistence.enabled=true --set embeddings.persistence.storageClass=fast)"
+expect "$(echo "$d" | yq '.spec.strategy.type')" Recreate "TEI with a cache PVC recreates"
+expect "$(echo "$d" | yq '.spec.template.spec.volumes[] | select(.name == "cache") | .persistentVolumeClaim.claimName')" \
+  t-axle-embeddings-cache "TEI mounts its cache PVC"
+pvc="$(render -f "$P" --set embeddings.persistence.enabled=true --set embeddings.persistence.storageClass=fast \
+  | yq 'select(.kind == "PersistentVolumeClaim" and .metadata.name == "t-axle-embeddings-cache")')"
+expect "$(echo "$pvc" | yq '.spec.resources.requests.storage + "/" + .spec.storageClassName')" 2Gi/fast "TEI cache PVC"
+# disabled: nothing of TEI, the Axle objects unchanged, no notes
+expect "$(emb --set embeddings.enabled=false)" "" "embeddings.enabled=false renders no TEI objects"
+expect "$(render -f "$P" --set embeddings.enabled=false | yq "select($axle_only)")" "$(render -f "$P" | yq "select($axle_only)")" \
+  "embeddings.enabled=false leaves the Axle objects as they are"
+has "$(notes --set embeddings.enabled=false)" "findings.embeddings" && fail "notes mention embeddings while disabled"
+# externalEndpoint: no TEI, the notes point at it
+expect "$(emb --set embeddings.externalEndpoint=http://tei.ml:8080)" "" "an external endpoint renders no TEI objects"
+has "$(notes --set embeddings.externalEndpoint=http://tei.ml:8080)" "findings.embeddings_endpoint) = http://tei.ml:8080" \
+  || fail "notes name the external endpoint"
+
 # No rendered mapping sets a key twice (yq and Kubernetes would keep the last silently).
 for args in "-f $CHART/ci/sqlite-values.yaml" "-f $CHART/ci/postgres-values.yaml" "-f $CHART/ci/metrics-values.yaml" \
-  "-f $CHART/ci/postgres-ha-values.yaml" \
+  "-f $CHART/ci/postgres-ha-values.yaml" "-f $CHART/ci/postgres-values.yaml --set embeddings.persistence.enabled=true" \
   "-f $P --set worker.enabled=true --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true --set worker.replicaCount=2 --set autoscaling.enabled=true --set resources.requests.cpu=1"; do
   # shellcheck disable=SC2086
   render $args | python3 tests/helm/dupkeys.py || fail "duplicate keys rendering $args"

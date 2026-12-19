@@ -289,6 +289,15 @@ Examples: OpenRouter is `openai` with endpoint `https://openrouter.ai/api` and a
 as `openai/text-embedding-3-small`; a TEI container is `openai` with endpoint
 `http://tei:8080` and its model id.
 
+**Helm.** The chart deploys TEI by default (`embeddings.enabled`, CPU image, model
+`BAAI/bge-small-en-v1.5`) as `<fullname>-embeddings` on port 8080; set
+`embeddings.enabled=false` to leave it out, or `embeddings.externalEndpoint` to use your own.
+The settings above stay off until you set them: after install, set the provider to `openai`,
+the endpoint to `http://<fullname>-embeddings.<namespace>.svc:8080` and the model to the
+chart's `embeddings.model` on the Settings page, and store a placeholder key as shown above
+(the install notes print the exact values; see the
+[chart README](../deploy/helm/axle/README.md#findings-embeddings-embeddings)).
+
 Every 30 seconds the worker embeds new and changed notes in batches of 32, each vector
 tagged with its provider, model and dimension; `finding_post` never waits for it. Changing
 the provider or model re-embeds every note in the background; until a note has a vector of
