@@ -7,6 +7,115 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.15](https://github.com/ReyemTech/axle/compare/v0.2.14...v0.2.15) - 2026-12-19
+
+### Added
+
+- match named paths against reservations in the duplicate check
+- warn of possible duplicate tasks on task_create and task_request
+- *(ui)* add agent context previews
+- comment on the PR when it is removed from the merge queue
+- show check specs on task page
+- *(ui)* label a check of another head as other head
+- *(ui)* show guardrail checks on the task page and per-rule counts in metrics
+- *(metrics)* link fix-forwards by overlapping changed lines
+- file follow-up tasks from task_complete
+- *(engine)* document built-in rules in registry
+- *(specs)* record spec outcomes and hold completion until they pass
+- *(guardrails)* ask rules answered by the local reviewer
+- record merge commit hunk ranges
+- *(ui)* stale holder cards and a lost-work warning on release
+- *(settings)* owner and project agent instructions at session start
+- *(metrics)* distinguish linked fix-forwards
+- *(ui)* add approve-once controls
+- honor owner approval in auto-merge gate
+- *(stalls)* release quiet holders after work.stall_release_hours
+- *(guardrails)* advertise axl check and add this repo's first rule set
+- *(check)* run acceptance specs from .axle/specs with strict xfail
+- *(ui)* count live projects in the autonomy banner, announce it once
+- *(ui)* show a banner while autonomy is off, with one-click enable
+- *(delivery)* owner approval mark and the scope rule for high-risk PRs
+- *(handoff)* let an agent start a session handoff for its user or a full context
+- *(guardrails)* record axl check results and gate task_complete on them
+
+### Fixed
+
+- name only the caller's own path in a duplicate's why
+- *(hook)* include startup text in Claude preview
+- *(ui)* align context previews with session scope and budgets
+- keep spec results in the checked event alongside the run id
+- keep latest clean spec report
+- use bounded queries for task specs panel
+- *(metrics)* count a guardrail run once when recorded on several tasks
+- keep an existing link when a follow-up matches a linked task
+- place queue retry tests after helpers
+- count transient queue retries independently
+- *(delivery)* invalidate stale hunks on PR head change
+- require matching known hunk bases
+- *(engine)* keep PR hunk bases distinct
+- retry transient merge queue enqueue failures
+- *(store)* register delivery_merge_hunks for archive, purge and composite FKs
+- *(ui)* use DataTable for engine registry
+- prefer the env merge token's login over the stored read token's in review requests
+- *(guard)* warn on fork pushes a follow-up is fixing
+- *(engine)* correct rule metadata
+- name the merge token's login in review requests and pass the task to GithubCredentials
+- *(tasks)* a cancelled task frees the tasks waiting on it
+- *(specs)* say xfail lets completion through and match the client filter to the server
+- *(guardrails)* ignore the cancelled reviewer calls' results explicitly
+- *(guardrails)* stop rules and reviewers on SIGHUP and SIGQUIT too
+- *(guardrails)* key cached answers by variant and stop reviewers on interrupt
+- *(guardrails)* run the claude reviewer without tools and drain its output
+- *(handoff)* continue a Codex session after a pane-driver clear
+- persist merge hunks on metadata retry
+- *(ui)* fold a waiting follow-up into a stale holder card on hide
+- *(ui)* stale holder fingerprints match on hide; share the PR read
+- *(ui)* stale holder reads less and survives a hidden PR card
+- *(ui)* edit a scope's own instructions layer, never the inherited text
+- *(settings)* count agent.instructions in the key table after the rebase onto main
+- *(ui)* keep approval actions available
+- *(ui)* preserve approval withdrawal and declared paths
+- *(stalls)* hiding the card does not bring an escalation back
+- *(stalls)* guard the escalation on quiet time; tell the human once per change
+- record owner approval in auto-merge audit
+- *(metrics)* relink fix-forwards when task relations change
+- *(cli)* a timed-out spec fails even when marked expect = "fail"
+- *(check)* a bad spec file skips only its own specs; reject timeout 0
+- *(metrics)* count a link only while it names the stored follow-up
+- *(metrics)* count a fix-forward only when it is linked to the merge
+- *(settings)* count delivery.approval_max_growth in KEYS after the rebase onto guardrails.enforce
+- *(hook)* reserve room for session handoff
+- *(delivery)* keep an approved rename's old path in the approved scope
+- *(delivery)* both ends of a rename must be in the approved scope; refuse approving a cut-short file list
+- *(handoff)* keep the handoff rule within the cleared session's SessionStart budget
+- wire Helm findings embeddings defaults
+- *(guardrails)* check the approved push head inside the completion transaction
+- *(guardrails)* read the dirty tree before the rules run
+- *(handoff)* keep an owner's cancel of an agent-started context handoff, and shorten the rule
+- *(guardrails)* a check on uncommitted changes never passes the head; slimmer report, stricter validation
+
+### Other
+
+- Merge pull request #616 from ReyemTech/axl-6b7ec112
+- Merge pull request #610 from ReyemTech/feat/axl-fe7f046c-checks-ui
+- *(ui)* skip empty specs event reads
+- Merge pull request #623 from ReyemTech/axl-85e886c7
+- Merge pull request #611 from ReyemTech/feat/axl-297141aa-spec-outcomes
+- Merge pull request #608 from ReyemTech/feat/axl-23c6dd89-ask-rules
+- *(instructions)* ask the human before a risky action outside a PR
+- *(specs)* drop a needless borrow clippy flags
+- *(store)* session bundle_rev round trip on both backends; export it in archives
+- Merge pull request #602 from ReyemTech/feat/axl-16913ed8-stall-release
+- Merge pull request #598 from ReyemTech/feat/axl-1db6f3bf-spec-check
+- Merge pull request #597 from ReyemTech/fix/axl-7bbf3d49-fixforward-links
+- Merge pull request #592 from ReyemTech/feat/axl-6bfc027e-approval-scope
+- Merge pull request #596 from ReyemTech/feat/axl-bbbb1e93-autonomy-notice
+- Merge pull request #587 from ReyemTech/feat/axl-c05b7e76-agent-handoff
+- Merge pull request #590 from ReyemTech/fix/axl-5cfc36da-embeddings-env
+- Merge pull request #589 from ReyemTech/refactor/axl-93a9d3c6-stale-holder-store
+- *(store)* take TASK_LOCK first in the stale-holder release
+- *(store)* guarded stale-holder release, stale_holders read and stall policy seam
+
 ## [0.2.14](https://github.com/ReyemTech/axle/compare/v0.2.13...v0.2.14) - 2026-12-18
 
 ### Added
