@@ -13,8 +13,6 @@ use crate::domain::ProjectId;
 use crate::http::AppState;
 use crate::service::{context, settings};
 
-const HOOK_BUDGET: usize = 10_000;
-
 #[derive(Deserialize, Default)]
 pub struct ContextQuery {
     pub scope: Option<String>,
@@ -29,12 +27,14 @@ struct Page {
     owner: String,
     project: String,
     composed: String,
-    hook_preview: String,
+    claude_hook_preview: String,
+    codex_hook_preview: String,
+    codex_system_message: String,
     server_instructions: &'static str,
     composed_chars: usize,
-    hook_chars: usize,
+    claude_hook_chars: usize,
+    codex_hook_chars: usize,
     server_chars: usize,
-    has_hook: bool,
 }
 
 pub async fn page(
@@ -42,24 +42,29 @@ pub async fn page(
     Extension(session): Extension<SessionCtx>,
     Query(query): Query<ContextQuery>,
 ) -> UiResult<Response> {
-    let (scope, project) = match query
+    let requested = match query.scope.as_deref() {
+        Some(raw) if !raw.is_empty() && raw != "user" => Some(
+            raw.parse::<ProjectId>()
+                .map_err(|_| super::views::UiError::NotFound("No such project."))?,
+        ),
+        Some(_) => None,
+        None => session.scope,
+    };
+    let project = match requested {
+        Some(id) => state.store.get_project(id).await?,
+        None => None,
+    };
+    if query
         .scope
         .as_deref()
-        .filter(|s| !s.is_empty() && *s != "user")
+        .is_some_and(|raw| !raw.is_empty() && raw != "user")
+        && project.is_none()
     {
-        None => ("user".to_string(), None),
-        Some(raw) => {
-            let id: ProjectId = raw
-                .parse()
-                .map_err(|_| super::views::UiError::NotFound("No such project."))?;
-            let project = state
-                .store
-                .get_project(id)
-                .await?
-                .ok_or(super::views::UiError::NotFound("No such project."))?;
-            (project.id.to_string(), Some(project))
-        }
-    };
+        return Err(super::views::UiError::NotFound("No such project."));
+    }
+    let scope = project
+        .as_ref()
+        .map_or_else(|| "user".to_string(), |p| p.id.to_string());
     let effective = settings::effective(&*state.store, project.as_ref().map(|p| p.id)).await?;
     let layer = |project: bool| {
         effective
@@ -77,16 +82,21 @@ pub async fn page(
     let owner = layer(false);
     let project_text = layer(true);
     let composed = context::compose(&effective).instructions;
-    let hook_preview = crate::hook::instructions::preview_block(
-        &context::Context {
-            instructions: composed.clone(),
-            bundle_rev: context::rev(&composed),
-        },
-        HOOK_BUDGET,
-    )
-    .unwrap_or_default();
+    let context = context::Context {
+        instructions: composed.clone(),
+        bundle_rev: context::rev(&composed),
+    };
+    let codex_prompt = effective
+        .get("harness.codex.opening_prompt")
+        .and_then(|s| s.project.as_ref().or(s.user.as_ref()))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let (claude_hook_preview, _) =
+        crate::hook::preview_session_start(&context, crate::hook::Harness::ClaudeCode, None);
+    let (codex_hook_preview, codex_system_message) =
+        crate::hook::preview_session_start(&context, crate::hook::Harness::Codex, codex_prompt);
+    let codex_system_message = codex_system_message.unwrap_or_default();
     let server_instructions = crate::mcp::INSTRUCTIONS;
-    let has_hook = !composed.is_empty();
     let name = project
         .as_ref()
         .map(|p| p.display_name.clone())
@@ -98,12 +108,14 @@ pub async fn page(
         owner,
         project: project_text,
         composed_chars: composed.chars().count(),
-        hook_chars: hook_preview.chars().count(),
+        claude_hook_chars: claude_hook_preview.chars().count(),
+        codex_hook_chars: codex_hook_preview.chars().count() + codex_system_message.chars().count(),
         server_chars: server_instructions.chars().count(),
         composed,
-        hook_preview,
+        claude_hook_preview,
+        codex_hook_preview,
+        codex_system_message,
         server_instructions,
-        has_hook,
     };
     html(&page)
 }

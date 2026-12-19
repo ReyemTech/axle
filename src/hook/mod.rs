@@ -1950,6 +1950,42 @@ fn compose_start<'a>(
     (parts.join("\n\n"), shown)
 }
 
+/// The rules, configured Codex opening prompt (when applicable), and agent instructions a
+/// fresh SessionStart can fit before session-specific mail, handoff, notices, and held-task
+/// state are added. Shares `compose_start` and the real serialized hook budget with runtime.
+pub fn preview_session_start(
+    context: &crate::service::context::Context,
+    harness: Harness,
+    codex_startup: Option<&str>,
+) -> (String, Option<String>) {
+    let startup = (harness == Harness::Codex).then(|| {
+        codex_startup
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(CODEX_OPENING_PROMPT)
+            .to_string()
+    });
+    let extra = StartExtra {
+        context: Some(context.clone()),
+        startup,
+        ..StartExtra::default()
+    };
+    let system_message =
+        (harness == Harness::Codex).then(|| codex_system_message(extra.startup.as_deref()));
+    let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
+    if harness == Harness::Codex {
+        let system_message = system_message.as_deref().unwrap_or_default();
+        let system_message_field = serde_json::json!({"systemMessage": system_message})
+            .to_string()
+            .len()
+            .saturating_sub(1);
+        room = room.saturating_sub(system_message_field);
+        // The runtime adds this line when a Codex thread cannot be bound to one bridge.
+        // Reserve it in the preview so the displayed block stays within either case.
+        room = room.saturating_sub(budget::json_len(CODEX_WHOAMI_FIRST) + budget::PART_SEP);
+    }
+    (compose_start(true, &extra, &[], room).0, system_message)
+}
+
 /// Choose the full rules or their pointer while protecting room for a pending handoff.
 #[doc(hidden)]
 pub fn choose_start_rules<'a>(
@@ -3790,6 +3826,27 @@ fn write_seen(path: &PathBuf, seen: &[String]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fresh_session_preview_uses_runtime_budget_after_compiled_rules() {
+        use super::budget::BUDGET;
+        use super::{Event, Harness, instructions, preview_session_start};
+        use crate::service::context::{Context, rev};
+
+        let instructions_text = "## Workspace instructions\n\n".to_string() + &"x".repeat(8_000);
+        let context = Context {
+            bundle_rev: rev(&instructions_text),
+            instructions: instructions_text,
+        };
+        let (preview, _) = preview_session_start(&context, Harness::ClaudeCode, None);
+        assert!(preview.starts_with("## Axle"));
+        assert!(preview.contains(instructions::CUT));
+        let output = serde_json::json!({"hookSpecificOutput": {
+            "hookEventName": Event::SessionStart.name(),
+            "additionalContext": preview,
+        }});
+        assert!(output.to_string().len() <= BUDGET);
+    }
 
     #[test]
     fn upgrade_notices_take_priority_over_the_rules() {
