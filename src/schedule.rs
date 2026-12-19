@@ -9,8 +9,10 @@
 
 use time::{Date, Duration, PrimitiveDateTime, Time};
 
-/// How far back [`When`] looks for a matching minute: eight years, so a slot that only
-/// exists on 29 February is always found.
+/// How far back [`When`] looks for a matching minute: eight years, which finds every slot
+/// of a schedule that fires at least once in eight years (29 February does). A rarer one
+/// (`0 0 */31 3 tue`, 1 March on a Tuesday) still fires on its day; only a catch-up older
+/// than this is not made.
 const SEARCH_DAYS: u32 = 366 * 8;
 
 /// With no earlier run, a slot this recent is still due, so a schedule saved a minute before
@@ -114,12 +116,16 @@ impl When {
                 }
             },
         };
-        // `0 0 31 2 *` parses but never comes.
-        let end = PrimitiveDateTime::new(
-            Date::from_calendar_date(2031, time::Month::January, 1).expect("valid date"),
-            Time::MIDNIGHT,
-        );
-        if when.latest_at_or_before(end).is_none() {
+        // `0 0 31 2 *` parses but never comes. Every real date falls on every weekday in some
+        // year, so it fires once some allowed month has an allowed day (29 February counts).
+        // Two restricted day fields match either one, and a month has every weekday.
+        let fires = when.either_day
+            || (1..=12u32).any(|m| {
+                bit(when.months, m)
+                    && (1..=[31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m as usize - 1])
+                        .any(|d| bit(when.days, d))
+            });
+        if !fires {
             return Err(format!("{s:?} never fires: no date matches it"));
         }
         Ok(when)
@@ -388,8 +394,10 @@ mod tests {
             let err = When::parse(when).unwrap_err();
             assert!(err.contains(want), "{when:?}: {err}");
         }
-        // 29 February comes once in four years and is still accepted.
+        // 29 February comes once in four years and is still accepted, and so is 1 March on a
+        // Tuesday, which comes 11 years after 2022 (2033).
         assert!(When::parse("0 0 29 2 *").is_ok());
+        assert!(When::parse("0 0 */31 3 tue").is_ok());
     }
 
     #[test]
