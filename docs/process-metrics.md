@@ -201,7 +201,8 @@ project's own observations.
 **Guardrail rules** (`guardrail_rules` in `GET /v1/metrics`: `rule`, `blocked`,
 `overridden`) counts, per rule id, the [`axl check`](guardrails.md) runs recorded in the
 period where the rule blocked (failed, no reason) and where it was overridden (failed, with
-a reason). Every recorded run counts, so checking the same head twice counts twice. Passed
+a reason). Every run counts once, even when it was recorded on several tasks the session
+holds on the branch; checking the same head twice counts twice. Passed
 and skipped outcomes are not counted. Rows are sorted by blocks, then overrides. A rule
 overridden as often as it blocks is marked as likely too strict.
 

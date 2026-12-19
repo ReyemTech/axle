@@ -44,14 +44,15 @@ const IN_PROGRESS_PROJECT: &str = in_progress_query!(
 );
 
 /// Each guardrail rule's blocks and overrides in the period, from the `checked` events'
-/// rule results.
+/// rule results. A run recorded on several tasks counts once: by its `run_id`, or for an
+/// event written before `run_id`, by its head, base, session and second.
 const GUARDRAIL_RULES: &str = "WITH params AS (
         SELECT CAST(?1 AS TEXT) AS scope_id, CAST(?2 AS TEXT) AS project,
                CAST(?3 AS TEXT) AS since, CAST(?4 AS TEXT) AS snapshot
     )
     SELECT json_extract(r.value, '$.id') AS rule,
-           SUM(json_extract(r.value, '$.status') = 'block') AS blocked,
-           SUM(json_extract(r.value, '$.status') = 'override') AS overridden
+           COUNT(DISTINCT CASE WHEN json_extract(r.value, '$.status') = 'block' THEN COALESCE(json_extract(e.payload, '$.run_id'), COALESCE(json_extract(e.payload, '$.head'), '') || '|' || COALESCE(json_extract(e.payload, '$.base'), '') || '|' || COALESCE(e.actor_session_id, '') || '|' || substr(e.created_at, 1, 19)) END) AS blocked,
+           COUNT(DISTINCT CASE WHEN json_extract(r.value, '$.status') = 'override' THEN COALESCE(json_extract(e.payload, '$.run_id'), COALESCE(json_extract(e.payload, '$.head'), '') || '|' || COALESCE(json_extract(e.payload, '$.base'), '') || '|' || COALESCE(e.actor_session_id, '') || '|' || substr(e.created_at, 1, 19)) END) AS overridden
       FROM params p CROSS JOIN task_events e
       JOIN tasks t ON t.scope_id = ?1 AND t.id = e.task_id
       CROSS JOIN json_each(e.payload, '$.rules') AS r

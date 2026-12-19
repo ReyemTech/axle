@@ -1071,6 +1071,13 @@ store_matrix!(
         let p = last.payload.unwrap();
         assert_eq!(p["passed"], true);
         assert_eq!(p["reasons"], json!({"docs": "docs only"}));
+        // Each run carries its own id, shared by every task it is recorded on.
+        assert!(p["run_id"].is_string());
+        assert_ne!(
+            p["run_id"],
+            first.unwrap().payload.unwrap()["run_id"],
+            "a new run, a new id"
+        );
         // The reason became one thread note, however often it was posted.
         let notes: Vec<_> = env
             .store

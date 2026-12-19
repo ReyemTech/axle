@@ -598,3 +598,61 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    guardrail_rules_count_a_run_on_several_tasks_once,
+    |store: Arc<dyn Store>| async move {
+        let work = Work::new(&store, "github.com/acme/metrics").await;
+        let one = work.create("first on the branch").await;
+        let two = work.create("second on the branch").await;
+        let at = SINCE + Duration::hours(1);
+        let check = |task: &Task, at: OffsetDateTime, payload: serde_json::Value| {
+            let store = store.clone();
+            let task = task.id;
+            async move {
+                store
+                    .append_task_event(&axle::domain::TaskEvent {
+                        id: uuid::Uuid::now_v7(),
+                        task_id: task,
+                        at,
+                        actor: Actor::Human,
+                        kind: TaskEventKind::Checked,
+                        note: None,
+                        payload: Some(payload),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let blocked = serde_json::json!([{ "id": "migrations", "status": "block" }]);
+        // One run recorded on both tasks (the same run_id, written microseconds apart).
+        let run =
+            serde_json::json!({ "run_id": "r1", "head": "h1", "base": "b", "rules": blocked });
+        check(&one, at, run.clone()).await;
+        check(&two, at + Duration::microseconds(40), run).await;
+        // An older event without a run_id, on both tasks: its head, base, session and second.
+        let old = serde_json::json!({ "head": "h2", "base": "b", "rules": blocked });
+        check(&one, at + Duration::minutes(5), old.clone()).await;
+        check(
+            &two,
+            at + Duration::minutes(5) + Duration::microseconds(40),
+            old,
+        )
+        .await;
+        // Another run of the same head: counted.
+        let again =
+            serde_json::json!({ "run_id": "r2", "head": "h1", "base": "b", "rules": blocked });
+        check(&one, at + Duration::minutes(9), again).await;
+
+        let m = store
+            .process_metrics(&filter(Some(work.project)))
+            .await
+            .unwrap();
+        let rows: Vec<_> = m
+            .guardrail_rules
+            .into_iter()
+            .map(|g| (g.rule, g.blocked, g.overridden))
+            .collect();
+        assert_eq!(rows, vec![("migrations".to_string(), 3, 0)]);
+    }
+);

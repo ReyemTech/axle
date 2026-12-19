@@ -2844,6 +2844,10 @@ impl TaskService {
             })
             .await?;
         let mut recorded = Vec::new();
+        // One id per run, shared by every task it is recorded on, so per-rule counts
+        // (process metrics) count the run once.
+        let mut payload = g::payload(&head, report, dirty);
+        payload["run_id"] = serde_json::Value::String(Uuid::now_v7().to_string());
         for task in held.into_iter().filter(|t| {
             t.owner_session_id == Some(caller.session.id)
                 && matches!(
@@ -2872,7 +2876,7 @@ impl TaskService {
                 actor_of(caller),
                 TaskEventKind::Checked,
                 Some(g::note(&head, report, dirty)),
-                Some(g::payload(&head, report, dirty)),
+                Some(payload.clone()),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {

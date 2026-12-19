@@ -831,7 +831,11 @@ async fn guardrail_rules_table_sorts_by_blocks_and_flags_overrides() {
                 actor: Actor::Human,
                 kind: axle::domain::TaskEventKind::Checked,
                 note: None,
-                payload: Some(serde_json::json!({ "head": "a", "rules": rules })),
+                payload: Some(serde_json::json!({
+                    "head": "a",
+                    "run_id": uuid::Uuid::now_v7().to_string(),
+                    "rules": rules,
+                })),
             })
             .await
             .unwrap();
