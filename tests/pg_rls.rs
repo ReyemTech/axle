@@ -73,6 +73,8 @@ async fn rls_unset_scope_raises() {
     let outcome = common::catch_body(async move {
         let statements = [
             "SELECT * FROM projects",
+            "INSERT INTO delivery_merge_hunks (scope_id, repo, number, path, start_line, end_line)
+             VALUES ('01900000-0000-7000-8000-000000000001', 'o/r', 1, 'a.rs', 1, 1)",
             "SELECT count(*) FROM projects WHERE key = 'github.com/acme/one'",
             "INSERT INTO projects (id, key, display_name, created_at)
              VALUES ('01900000-0000-7000-8000-000000000001', 'k', 'k', now())",
@@ -262,7 +264,7 @@ async fn catalogue_rls_forced() {
             assert_eq!(using.as_deref(), Some(want), "{table}: USING");
             assert_eq!(check.as_deref(), Some(want), "{table}: WITH CHECK");
         }
-        assert_eq!(scoped, 80);
+        assert_eq!(scoped, 81);
         admin.close().await;
     })
     .await;

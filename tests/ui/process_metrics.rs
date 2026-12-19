@@ -170,6 +170,7 @@ async fn delivery_health_followup_rate() {
                     revert: &revert,
                     body_read: body.is_some(),
                     files: &files,
+                    hunks: None,
                     observed_at: None,
                 })
                 .await

@@ -38,6 +38,7 @@ async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str,
             revert: &revert,
             body_read: body.is_some(),
             files: &files,
+            hunks: None,
             observed_at: None,
         })
         .await

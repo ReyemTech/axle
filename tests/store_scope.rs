@@ -519,7 +519,7 @@ store_matrix_raw!(
                 assert_eq!(column, 1, "{t} has no scope_id defaulting to the scope");
             }
         }
-        assert_eq!(scoped, 80, "{tables:?}");
+        assert_eq!(scoped, 81, "{tables:?}");
     }
 );
 
@@ -586,6 +586,8 @@ async fn sqlite_insert_without_scope_aborts() {
          VALUES ('GET /x', 'W/1', '2026-12-04T09:00:00.000000Z')",
         "INSERT INTO outbox (kind, payload, created_at)
          VALUES ('TaskChanged', '{}', '2026-12-04T09:00:00.000000Z')",
+        "INSERT INTO delivery_merge_hunks (repo, number, path, start_line, end_line)
+         VALUES ('o/r', 1, 'a.rs', 1, 1)",
         "INSERT INTO projects (id, key, display_name, created_at)
          VALUES ('01900000-0000-7000-8000-000000000001', 'k', 'k',
                  '2026-12-04T09:00:00.000000Z')",

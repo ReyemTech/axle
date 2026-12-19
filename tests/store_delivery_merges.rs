@@ -15,11 +15,49 @@ use axle::domain::{LinkKind, ProjectId, SessionId, TaskId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{DeliveryMergeFilter, DeliveryMergeWrite, Store};
+use axle::store::{DeliveryMergeFilter, DeliveryMergeHunkRange, DeliveryMergeWrite, Store};
 use time::{Duration, OffsetDateTime, macros::datetime};
 
 const T0: OffsetDateTime = datetime!(2026-11-01 12:00 UTC);
 const REPO: &str = "o/r";
+
+store_matrix!(
+    merge_hunk_ranges_roundtrip,
+    |store: Arc<dyn Store>| async move {
+        let files = vec!["src/a.rs".to_string()];
+        let revert = revert_marks("change", None, REPO);
+        let hunks = vec![
+            DeliveryMergeHunkRange {
+                path: "src/a.rs".into(),
+                start_line: 4,
+                end_line: 6,
+            },
+            DeliveryMergeHunkRange {
+                path: "src/a.rs".into(),
+                start_line: 18,
+                end_line: 18,
+            },
+        ];
+        store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: REPO,
+                number: 9001,
+                title: "change",
+                merge_sha: Some("abcdef01"),
+                merged_at: T0,
+                merged_by: Some(MergedByKind::Forge),
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &files,
+                hunks: Some(&hunks),
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.delivery_merge_hunks(REPO, 9001).await.unwrap(), hunks);
+    }
+);
 
 struct Pr<'a> {
     number: i64,
@@ -65,6 +103,7 @@ async fn record(store: &dyn Store, pr: Pr<'_>) {
             revert: &revert,
             body_read: pr.body.is_some(),
             files: &files,
+            hunks: None,
             observed_at: None,
         })
         .await
@@ -624,6 +663,7 @@ store_matrix!(
                         revert: &revert,
                         body_read: false,
                         files: &files,
+                        hunks: None,
                         observed_at: Some(at),
                     })
                     .await

@@ -323,6 +323,14 @@ pub(super) async fn record_merge(
     .await?;
     if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
         sqlx::query(
+            "DELETE FROM delivery_merge_hunks WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(&row.repo)
+        .bind(row.number)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "DELETE FROM delivery_merge_files WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
         )
         .bind(in_scope)
@@ -354,6 +362,22 @@ pub(super) async fn record_merge(
     .bind(ts::enc(row.merged_at))
     .execute(&mut *tx)
     .await?;
+    if let Some(hunks) = w.hunks {
+        sqlx::query(
+            "DELETE FROM delivery_merge_hunks WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
+        )
+        .bind(in_scope)
+        .bind(&row.repo)
+        .bind(row.number)
+        .execute(&mut *tx)
+        .await?;
+        for h in hunks {
+            sqlx::query("INSERT INTO delivery_merge_hunks (scope_id, repo, number, path, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+                .bind(in_scope).bind(&row.repo).bind(row.number).bind(&h.path)
+                .bind(i64::from(h.start_line)).bind(i64::from(h.end_line))
+                .execute(&mut *tx).await?;
+        }
+    }
     relink_window(tx, in_scope, &row.repo, row.merged_at).await
 }
 
@@ -461,6 +485,27 @@ pub(super) async fn relink_tasks(
 }
 
 impl SqliteStore {
+    pub(super) async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<super::super::DeliveryMergeHunkRange>> {
+        let rows = sqlx::query("SELECT path, start_line, end_line FROM delivery_merge_hunks WHERE scope_id = ?1 AND repo = ?2 AND number = ?3 ORDER BY path, start_line")
+            .bind(self.db.scope()).bind(repo).bind(number)
+            .fetch_all(&mut *self.db.read().await?).await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::super::DeliveryMergeHunkRange {
+                    path: r.try_get("path")?,
+                    start_line: u32::try_from(r.try_get::<i64, _>("start_line")?)
+                        .map_err(|_| StoreError::Corrupt("invalid hunk start_line".into()))?,
+                    end_line: u32::try_from(r.try_get::<i64, _>("end_line")?)
+                        .map_err(|_| StoreError::Corrupt("invalid hunk end_line".into()))?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn record_delivery_merge(
         &self,
         w: &DeliveryMergeWrite<'_>,

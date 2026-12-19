@@ -25,7 +25,9 @@ use super::{
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
-use super::{DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, MergeOutcome};
+use super::{
+    DeliveryMerge, DeliveryMergeFilter, DeliveryMergeHunkRange, DeliveryMergeWrite, MergeOutcome,
+};
 use super::{DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, WaitSample};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
@@ -2302,6 +2304,14 @@ impl Store for PostgresStore {
 
     async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()> {
         PostgresStore::record_delivery_merge(self, w).await
+    }
+
+    async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<DeliveryMergeHunkRange>> {
+        PostgresStore::delivery_merge_hunks(self, repo, number).await
     }
 
     async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {

@@ -260,6 +260,73 @@ pub fn patch_ranges(patch: &str) -> Vec<(u32, u32)> {
     merge(ranges, 0)
 }
 
+/// The new-side line ranges changed by a file patch. Ranges are 1-based and inclusive;
+/// removed-only hunks have no new-side lines and therefore produce no range.
+pub fn patch_new_ranges(patch: &str) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    let mut new: Option<u32> = None;
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            new = hunk_new_start(line);
+            continue;
+        }
+        let Some(at) = new.as_mut() else { continue };
+        match line.as_bytes().first() {
+            Some(b' ') => *at = at.saturating_add(1),
+            Some(b'+') => {
+                ranges.push((*at, *at));
+                *at = at.saturating_add(1);
+            }
+            Some(b'-') | Some(b'\\') => {}
+            _ => {}
+        }
+    }
+    merge(ranges, 0)
+}
+
+/// Parse new-side line ranges from a whole unified patch, keyed by the path after merge.
+pub fn new_ranges_by_file(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
+    let mut out = Vec::new();
+    let mut path: Option<String> = None;
+    let mut patch = String::new();
+    let flush = |out: &mut Vec<(String, Vec<(u32, u32)>)>,
+                 path: &mut Option<String>,
+                 patch: &mut String| {
+        if let Some(path) = path.take() {
+            let ranges = patch_new_ranges(patch);
+            if path.len() <= MAX_PATH {
+                out.push((path, ranges));
+            }
+        }
+        patch.clear();
+    };
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            flush(&mut out, &mut path, &mut patch);
+            path = split_git_header(header).map(|(_, b)| b);
+        } else if let Some(p) = line.strip_prefix("+++ b/") {
+            if p.len() <= MAX_PATH {
+                path = Some(unquote(p));
+            }
+        } else if line.starts_with("+++ /dev/null") {
+            path = None;
+        }
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    flush(&mut out, &mut path, &mut patch);
+    out
+}
+
+fn hunk_new_start(h: &str) -> Option<u32> {
+    let new = h.split_once(" +")?.1.split_whitespace().next()?;
+    let (start, _) = match new.split_once(',') {
+        Some((s, l)) => (s.parse::<u32>().ok()?, l.parse::<u32>().ok()?),
+        None => (new.parse::<u32>().ok()?, 1),
+    };
+    Some(start)
+}
+
 /// The first base line a hunk header's body starts at (`@@ -a,b +c,d @@`): `a`, or `a + 1`
 /// when the hunk removes nothing (`b` is 0: `a` is the line it inserts after).
 fn hunk_old_start(h: &str) -> Option<u32> {
@@ -669,6 +736,21 @@ index 1111111..2222222 100644
         // A "\ No newline" marker is no line.
         let patch = "@@ -5 +5 @@\n-x\n\\ No newline at end of file\n+y\n";
         assert_eq!(patch_ranges(patch), vec![(5, 5)]);
+    }
+
+    #[test]
+    fn new_side_ranges_keep_added_lines_and_skip_removed_only_hunks() {
+        let patch = "@@ -3,2 +3,3 @@\n old\n+new\n stay\n@@ -10 +11,0 @@\n-gone\n@@ -20,0 +20,2 @@\n+a\n+b\n";
+        assert_eq!(patch_new_ranges(patch), vec![(4, 4), (20, 21)]);
+    }
+
+    #[test]
+    fn whole_merge_patch_keeps_new_paths_and_new_side_ranges() {
+        let patch = "diff --git a/old.rs b/new.rs\nrename from old.rs\nrename to new.rs\n@@ -2,2 +2,3 @@\n old\n+added\n stay\ndiff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        assert_eq!(
+            new_ranges_by_file(patch),
+            vec![("new.rs".into(), vec![(3, 3)])]
+        );
     }
 
     #[test]

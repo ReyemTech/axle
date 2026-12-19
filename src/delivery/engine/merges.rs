@@ -22,6 +22,7 @@ pub struct MergeRecord {
     merged_at: time::OffsetDateTime,
     revert: RevertMarks,
     files: Vec<String>,
+    hunks: Option<Vec<crate::store::DeliveryMergeHunkRange>>,
 }
 
 impl MergeRecord {
@@ -41,11 +42,19 @@ impl MergeRecord {
         let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
         // A renamed file names its old path too, so a fix to either path overlaps it.
         let (files, _) = files_of(snap);
+        let hunks = c.merge_hunks.as_ref().map(|hunks| {
+            hunks
+                .iter()
+                .filter(|h| files.contains(&h.path))
+                .cloned()
+                .collect()
+        });
         Some(Self {
             repo,
             merged_at,
             revert,
             files,
+            hunks,
         })
     }
 
@@ -64,6 +73,7 @@ impl MergeRecord {
             revert: &self.revert,
             body_read: c.body.is_some(),
             files: &self.files,
+            hunks: self.hunks.as_deref(),
             observed_at: Some(snap.taken_at),
         }
     }

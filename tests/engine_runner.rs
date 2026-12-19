@@ -902,6 +902,7 @@ async fn every_tick_runs_the_merge_guard() {
                 revert: &revert,
                 body_read: body.is_some(),
                 files: &[file],
+                hunks: None,
                 observed_at: None,
             })
             .await

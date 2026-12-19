@@ -2392,6 +2392,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<DeliveryMergeHunkRange>> {
+        self.timed(
+            "delivery_merge_hunks",
+            self.inner.delivery_merge_hunks(repo, number),
+        )
+        .await
+    }
+
     async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
         self.timed("delivery_merge", self.inner.delivery_merge(repo, number))
             .await

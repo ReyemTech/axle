@@ -515,7 +515,9 @@ impl Transport {
         let url = graphql_url(&self.api_url);
         // The reservation is held until the answer's cost is charged below.
         let (_, bytes, reservation) = self
-            .send(repo, Api::Graphql, None, |http| http.post(&url).json(&body))
+            .send(repo, Api::Graphql, None, None, |http| {
+                http.post(&url).json(&body)
+            })
             .await?;
         let lane = reservation.lane.clone();
         let envelope: GqlEnvelope<serde_json::Value> = match serde_json::from_slice(&bytes) {
@@ -562,7 +564,7 @@ impl Transport {
     ) -> Result<(T, Option<u32>), ObserveError> {
         let url = format!("{}{}", self.api_url, path_and_query);
         let (headers, bytes, _reservation) = self
-            .send(repo, Api::Rest, Some(&url), |http| {
+            .send(repo, Api::Rest, Some(&url), None, |http| {
                 http.get(&url)
                     .header("X-GitHub-Api-Version", REST_API_VERSION)
             })
@@ -573,6 +575,24 @@ impl Transport {
             .and_then(next_page);
         let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
         Ok((body, next))
+    }
+
+    /// One budget-accounted REST GET for a bounded text patch response.
+    pub async fn rest_text(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        max_bytes: usize,
+    ) -> Result<String, ObserveError> {
+        let url = format!("{}{}", self.api_url, path_and_query);
+        let (_, bytes, _reservation) = self
+            .send(repo, Api::Rest, Some(&url), Some(max_bytes), |http| {
+                http.get(&url)
+                    .header("X-GitHub-Api-Version", REST_API_VERSION)
+                    .header("Accept", "application/vnd.github.patch")
+            })
+            .await?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| ObserveError::Decode)
     }
 
     /// The short name (`App`, `AXL_GITHUB_TOKEN`) of the credential that served `repo` last.
@@ -597,6 +617,7 @@ impl Transport {
         repo: &RepoRef,
         api: Api,
         cache_url: Option<&str>,
+        max_body_bytes: Option<usize>,
         build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<(HeaderMap, Bytes, Reservation), ObserveError> {
         let resolved = match self.creds.resolve(repo, TokenPurpose::Read).await {
@@ -734,13 +755,34 @@ impl Transport {
             lane.charge(api, 1);
             lane.observe_headers(api, &headers);
         }
-        let bytes = resp.bytes().await.map_err(|_| {
-            // A GraphQL success is charged from its body, which is lost: charge one here.
-            if matches!(api, Api::Graphql) && status.is_success() {
-                lane.charge(api, 1);
+        if max_body_bytes
+            .is_some_and(|max| resp.content_length().is_some_and(|size| size > max as u64))
+        {
+            return Err(ObserveError::Decode);
+        }
+        let bytes = if let Some(max) = max_body_bytes {
+            let mut response = resp;
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| ObserveError::Transient("response body failed".into()))?
+            {
+                if body.len().saturating_add(chunk.len()) > max {
+                    return Err(ObserveError::Decode);
+                }
+                body.extend_from_slice(&chunk);
             }
-            ObserveError::Transient("response body failed".into())
-        })?;
+            Bytes::from(body)
+        } else {
+            resp.bytes().await.map_err(|_| {
+                // A GraphQL success is charged from its body, which is lost: charge one here.
+                if matches!(api, Api::Graphql) && status.is_success() {
+                    lane.charge(api, 1);
+                }
+                ObserveError::Transient("response body failed".into())
+            })?
+        };
         if !status.is_success() {
             let err = classify(status.as_u16(), &headers, &bytes, self.clock.now());
             lane.note_limit(&err);
