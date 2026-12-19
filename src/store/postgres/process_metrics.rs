@@ -42,14 +42,15 @@ const IN_PROGRESS_PROJECT: &str = in_progress_query!(
 );
 
 /// Each guardrail rule's blocks and overrides in the period, from the `checked` events'
-/// rule results.
+/// rule results. A run recorded on several tasks counts once: by its `run_id`, or for an
+/// event written before `run_id`, by its head, base, session and second.
 const GUARDRAIL_RULES: &str = "WITH params AS (
         SELECT CAST($1 AS UUID) AS scope_id, CAST($2 AS UUID) AS project,
                CAST($3 AS TIMESTAMPTZ) AS since, CAST($4 AS TIMESTAMPTZ) AS snapshot
     )
     SELECT r.value->>'id' AS rule,
-           COUNT(*) FILTER (WHERE r.value->>'status' = 'block') AS blocked,
-           COUNT(*) FILTER (WHERE r.value->>'status' = 'override') AS overridden
+           COUNT(DISTINCT CASE WHEN r.value->>'status' = 'block' THEN COALESCE(e.payload->>'run_id', concat_ws('|', e.payload->>'head', e.payload->>'base', e.actor_session_id::text, date_trunc('second', e.created_at)::text)) END) AS blocked,
+           COUNT(DISTINCT CASE WHEN r.value->>'status' = 'override' THEN COALESCE(e.payload->>'run_id', concat_ws('|', e.payload->>'head', e.payload->>'base', e.actor_session_id::text, date_trunc('second', e.created_at)::text)) END) AS overridden
       FROM params p CROSS JOIN task_events e
       JOIN tasks t ON t.scope_id = e.scope_id AND t.id = e.task_id
       CROSS JOIN LATERAL jsonb_array_elements(e.payload->'rules') AS r(value)
