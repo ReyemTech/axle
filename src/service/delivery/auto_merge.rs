@@ -1284,12 +1284,7 @@ impl DeliveryService {
                 .into_iter()
                 .filter_map(|p| p.as_str().map(str::to_string))
                 .collect::<Vec<_>>();
-            let scope = Scope::new(
-                head,
-                &snap.change.files,
-                snap.change.files_complete,
-                paths,
-            );
+            let scope = Scope::new(head, &snap.change.files, snap.change.files_complete, paths);
             let done = format!("You approved the merge of PR #{number}");
             let body = format!(
                 "{done} at `{}`: {} changed files, {} changed lines{}. Auto-merge keeps the \

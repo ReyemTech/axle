@@ -43,6 +43,9 @@ pub struct ScopeFile {
     pub path: String,
     pub additions: i64,
     pub deletions: i64,
+    /// The path a renamed file had before: approved too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
 }
 
 /// What the owner approved.
@@ -69,6 +72,7 @@ impl Scope {
                     path: f.path.clone(),
                     additions: f.additions,
                     deletions: f.deletions,
+                    previous_path: f.previous_path.clone(),
                 })
                 .collect(),
             complete,
@@ -108,7 +112,11 @@ pub fn judge(
     max_growth: i64,
 ) -> Judgement {
     let lines_now = lines(files);
-    let approved: HashSet<&str> = scope.files.iter().map(|f| f.path.as_str()).collect();
+    let approved: HashSet<&str> = scope
+        .files
+        .iter()
+        .flat_map(|f| std::iter::once(f.path.as_str()).chain(f.previous_path.as_deref()))
+        .collect();
     let globs: Vec<TierGlob> = scope.paths.iter().map(|g| TierGlob::new(g)).collect();
     let in_scope = |p: &str| approved.contains(p) || globs.iter().any(|g| g.is_match(p));
     let outside: Vec<String> = files
@@ -153,7 +161,10 @@ pub fn approval_of(marks: &[EngineMark]) -> Option<Scope> {
 /// asking the owner: high risk, or a lapsed approval. What a merge run says of a PR above
 /// it ("; stops below PR #9: …") is that PR's, not this one's.
 pub fn asks_approval(reason: &str, number: i64) -> bool {
-    let own = reason.split("; stops below PR #").next().unwrap_or_default();
+    let own = reason
+        .split("; stops below PR #")
+        .next()
+        .unwrap_or_default();
     own.contains(&format!("PR #{number} is high risk: "))
         || own.contains(&format!("PR #{number} {LAPSED_WORDS}"))
 }
@@ -277,6 +288,19 @@ mod tests {
         for (name, files, complete, want) in cases {
             assert_eq!(judge(&s, &files, complete, 25), want, "{name}");
         }
+    }
+
+    #[test]
+    fn an_approved_rename_stays_approved() {
+        let renamed = ChangedFile {
+            previous_path: Some("src/store/a.rs".into()),
+            ..file("src/store/b.rs", 1, 0)
+        };
+        let s = scope(std::slice::from_ref(&renamed), &[]);
+        assert_eq!(
+            judge(&s, &[renamed], true, 25),
+            Judgement::Kept { follow_up: false }
+        );
     }
 
     #[test]

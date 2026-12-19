@@ -2396,14 +2396,15 @@ store_matrix!(approval_and_pause_marks_live_side_by_side, |store: Arc<
     write(approval(&withdraw, T0 + Duration::minutes(2))).await;
     let marks = store.engine_marks(&k).await.unwrap();
     assert_eq!(marks.len(), 2);
-    let m = marks
-        .iter()
-        .find(|m| m.rule == APPROVAL_MARK_RULE)
-        .unwrap();
+    let m = marks.iter().find(|m| m.rule == APPROVAL_MARK_RULE).unwrap();
     assert_eq!(m.detail, withdraw);
     assert_eq!(approval_of(&marks), None);
     assert_eq!(
-        marks.iter().find(|m| m.rule == "auto_merge").unwrap().detail,
+        marks
+            .iter()
+            .find(|m| m.rule == "auto_merge")
+            .unwrap()
+            .detail,
         pause
     );
     // Approving again stores the new scope.
