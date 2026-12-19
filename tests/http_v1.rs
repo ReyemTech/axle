@@ -3122,6 +3122,87 @@ async fn usage_warnings_are_session_scoped_and_use_project_threshold() {
 }
 
 #[tokio::test]
+async fn usage_warnings_follow_explicit_account_binding_when_rows_are_ambiguous() {
+    let app = app().await;
+    let token = app.token().await;
+    let bound = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut bound_limits = limits_body(bound);
+    bound_limits["account_ref"] = json!("aaaaaaaaaaaaaaaa");
+    bound_limits["windows"][0]["used_percent"] = json!(95.0);
+    let (status, body) = app.post(&token, "/v1/limits", bound_limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let other = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut other_limits = limits_body(other);
+    other_limits["account_ref"] = json!("bbbbbbbbbbbbbbbb");
+    other_limits["windows"][0]["used_percent"] = json!(20.0);
+    let (status, body) = app.post(&token, "/v1/limits", other_limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = app
+        .get(
+            &token,
+            &format!("/v1/session/usage-warnings?session={bound}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(body["windows"][0]["used_percent"], 95);
+}
+
+#[tokio::test]
+async fn usage_warnings_suppress_api_billed_sessions() {
+    let app = app().await;
+    let token = app.token().await;
+    let session = app.register_as(&token, "github.com/acme/a", "codex").await;
+    let mut limits = limits_body(session);
+    limits["windows"][0]["used_percent"] = json!(95.0);
+    let (status, body) = app.post(&token, "/v1/limits", limits).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let at = app
+        .clock
+        .now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/usage",
+            json!({
+                "session_id": session,
+                "parser": "test/1",
+                "records": [{
+                    "key": "api-record-1",
+                    "at": at,
+                    "model": "test-model",
+                    "input": 1,
+                    "output": 1,
+                    "cache_write_5m": 0,
+                    "cache_write_1h": 0,
+                    "cache_read": 0,
+                    "reasoning": 0,
+                    "billing": "api"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = app
+        .get(
+            &token,
+            &format!("/v1/session/usage-warnings?session={session}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.is_null(),
+        "API-billed session has no subscription warning: {body}"
+    );
+}
+
+#[tokio::test]
 async fn limits_post_stores_latest() {
     let app = app().await;
     let token = app.token().await;

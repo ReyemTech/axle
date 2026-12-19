@@ -989,6 +989,23 @@ async fn usage_warnings(
         .session
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "session is required"))?;
     let caller = session_for(&state, token, session).await?;
+    let billing = state
+        .store
+        .session_billing(&[session])
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find_map(|(id, billing)| (id == session).then_some(billing));
+    if billing == Some(crate::domain::Billing::Api) {
+        return Ok(Json(None));
+    }
+    let binding = state
+        .store
+        .session_accounts(&[session])
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find_map(|(id, key)| (id == session).then_some(key));
     let rows = state
         .store
         .account_limits(Some(&caller.agent.host))
@@ -1000,6 +1017,7 @@ async fn usage_warnings(
         .into_iter()
         .filter(|row| {
             row.key.harness == caller.agent.harness
+                && binding.as_ref().is_none_or(|key| &row.key == key)
                 && crate::usage::limits::source_fits(row.source, &row.key.harness)
         })
         .collect();
