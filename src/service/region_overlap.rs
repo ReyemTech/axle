@@ -347,7 +347,7 @@ mod tests {
                 head: "abc".into(),
                 source: HunkSource::Hook,
                 set: HunkSet {
-                    base: None,
+                    base: Some("known-base".into()),
                     files: vec![FileHunks {
                         path: path.into(),
                         old_path: None,

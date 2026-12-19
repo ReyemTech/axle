@@ -110,6 +110,13 @@ fn meeting(a: &[[u32; 2]], b: &[[u32; 2]]) -> Option<[u32; 2]> {
 
 /// What `a` and `b` (two branches' hunks off the same default branch) share.
 pub fn compare(a: &HunkSet, b: &HunkSet) -> RegionOverlap {
+    // Ranges only line up when they are measured from the same known merge base.
+    let Some(base) = a.base.as_deref() else {
+        return RegionOverlap::default();
+    };
+    if b.base.as_deref() != Some(base) {
+        return RegionOverlap::default();
+    }
     let theirs: BTreeMap<&str, &FileHunks> = b.files.iter().map(|f| (base_path(f), f)).collect();
     let mut out = RegionOverlap::default();
     for mine in &a.files {
@@ -149,7 +156,7 @@ mod tests {
 
     fn set(files: Vec<FileHunks>) -> HunkSet {
         HunkSet {
-            base: None,
+            base: Some("base".into()),
             files,
             truncated: false,
         }
@@ -262,6 +269,19 @@ impl AppState {
             &set(vec![file("b.rs", &[[1, 2]])]),
         );
         assert_eq!(o.severity(), None);
+    }
+
+    #[test]
+    fn unknown_or_different_bases_do_not_compare() {
+        let known = set(vec![file("x.rs", &[[1, 5]])]);
+        let mut unknown = known.clone();
+        unknown.base = None;
+        let mut different = known.clone();
+        different.base = Some("another-base".into());
+
+        assert_eq!(compare(&unknown, &known).severity(), None);
+        assert_eq!(compare(&known, &unknown).severity(), None);
+        assert_eq!(compare(&known, &different).severity(), None);
     }
 
     #[test]

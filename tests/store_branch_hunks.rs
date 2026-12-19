@@ -595,16 +595,19 @@ store_matrix!(
         let project = me.project.as_ref().unwrap().id;
         let parent = env.claimed(&me).await.id;
         let child = env.claimed(&me).await.id;
+        let partner = env.claimed(&me).await.id;
         let s = set("src/a.rs", &[[1, 2]]);
         for (t, branch) in [
             (parent, "feat/parent"),
             (parent, "feat/old"),
             (child, "feat/child"),
+            (partner, "feat/partner"),
         ] {
             assert!(write(&*store, t, branch, SHA1, HunkSource::Hook, &s, T0).await);
         }
         pr(&*store, parent, 1, "feat/parent", "main", PrState::Open).await;
         pr(&*store, parent, 2, "feat/old", "main", PrState::Merged).await;
+        pr(&*store, partner, 5, "feat/partner", "main", PrState::Open).await;
         // Stacked on the parent's PR: its lines are against `feat/parent`.
         pr(
             &*store,
@@ -615,14 +618,24 @@ store_matrix!(
             PrState::Open,
         )
         .await;
-        let got: Vec<_> = store
-            .live_branch_hunks(Some(project))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, r)| (r.task, r.branch))
+        let got = store.live_branch_hunks(Some(project)).await.unwrap();
+        let live: Vec<_> = got
+            .iter()
+            .map(|(_, r)| (r.task, r.branch.clone()))
             .collect();
-        assert_eq!(got, vec![(parent, "feat/parent".to_string())]);
+        assert_eq!(
+            live,
+            vec![
+                (parent, "feat/parent".to_string()),
+                (partner, "feat/partner".to_string()),
+            ]
+        );
+        let pairs = axle::service::region_overlap::pairs(&got);
+        assert!(pairs.iter().any(|p| (p.a, p.b) == (parent, partner)));
+        assert!(
+            pairs.iter().all(|p| (p.a, p.b) != (child, partner)),
+            "the stacked child's inherited hunks must not create a child/partner pair"
+        );
         // A branch whose closed PR was followed by an open one from it stays.
         pr(&*store, parent, 4, "feat/old", "main", PrState::Open).await;
         let got: Vec<_> = store
@@ -632,7 +645,14 @@ store_matrix!(
             .into_iter()
             .map(|(_, r)| r.branch)
             .collect();
-        assert_eq!(got, vec!["feat/old".to_string(), "feat/parent".to_string()]);
+        assert_eq!(
+            got,
+            vec![
+                "feat/old".to_string(),
+                "feat/parent".to_string(),
+                "feat/partner".to_string()
+            ]
+        );
     }
 );
 
