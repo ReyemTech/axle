@@ -92,8 +92,8 @@ enum Command {
     /// Wait for this session's next wake and print it: the receiver an agent (or an
     /// asyncRewake hook) runs in harnesses Axle cannot wake from outside
     Watch(axle::cli::watch::WatchArgs),
-    /// Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff; exits 1
-    /// when a rule blocks with no --reason
+    /// Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its
+    /// acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
     Check(axle::cli::check::CheckArgs),
     /// The git pre-commit and pre-push guards `axl install --git-guard` installs: warn when
     /// staged files are reserved by other live work in the project, or when another agent's

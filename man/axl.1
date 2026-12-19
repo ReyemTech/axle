@@ -64,7 +64,7 @@ Token usage maintenance (needs DATABASE_URL)
 Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
 .TP
 \fBaxl\-check\fR(1)
-Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff; exits 1 when a rule blocks with no \-\-reason
+Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no \-\-reason or a spec fails
 .SS "GitHub & delivery"
 .TP
 \fBaxl\-github\fR(1)

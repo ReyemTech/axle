@@ -4,13 +4,13 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
-axl\-check \- Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff; exits 1 when a rule blocks with no \-\-reason
+axl\-check \- Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no \-\-reason or a spec fails
 .SH SYNOPSIS
-\fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-json\fR]
+\fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-all\fR] [\fB\-\-no\-report\fR] [\fB\-\-json\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
-Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff; exits 1 when a rule blocks with no \-\-reason
+Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no \-\-reason or a spec fails
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH OPTIONS
@@ -18,8 +18,14 @@ Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs
 \fB\-\-reason\fR \fI<RULE=WHY>\fR
 Override a blocking rule: <rule\-id>="why". Repeat for each rule
 .TP
+\fB\-\-all\fR
+Run every spec file in .axle/specs, not only the one whose task short id is in the branch name
+.TP
+\fB\-\-no\-report\fR
+Do not post the result to the Axle server (for CI)
+.TP
 \fB\-\-json\fR
-Print the result as JSON instead of the table and the Guardrails block
+Print the result as JSON instead of the tables and the Markdown blocks
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

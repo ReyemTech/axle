@@ -125,7 +125,7 @@ fn short(sha: &str) -> &str {
 }
 
 /// A table cell: one line, with `|` escaped.
-fn cell(s: &str) -> String {
+pub(super) fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 

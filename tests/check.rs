@@ -1,5 +1,5 @@
-//! `axl check` end to end: the binary in a temp git repository with `.axle/rules.toml`, rule
-//! commands as fake executables (`fake_bin`).
+//! `axl check` end to end: the binary in a temp git repository with `.axle/rules.toml` and
+//! `.axle/specs/`, rule and spec commands as fake executables (`fake_bin`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -346,4 +346,188 @@ fn an_interrupted_check_stops_the_rule_and_does_not_pass() {
         !alive
     });
     assert!(gone, "the rule's child {sleeper} still runs");
+}
+
+/// [`repo`] on a branch named for task `axl-1234abcd`, with `.axle/specs/<file>.toml`.
+fn spec_repo(files: &[(&str, &str)]) -> Repo {
+    let repo = repo();
+    git(
+        &repo.0,
+        &["checkout", "-q", "-b", "feat/axl-1234abcd-specs"],
+    );
+    std::fs::create_dir_all(repo.0.join(".axle/specs")).unwrap();
+    for (file, text) in files {
+        std::fs::write(repo.0.join(format!(".axle/specs/{file}.toml")), text).unwrap();
+    }
+    repo
+}
+
+fn spec(name: &str, bin: &Path, mark: &str) -> String {
+    format!(
+        "[[spec]]\nname = \"{name}\"\nrun = \"{}\"\n{mark}\n",
+        bin.display()
+    )
+}
+
+#[test]
+fn specs_have_four_outcomes_and_xpass_or_fail_exits_1() {
+    let dir = temp_dir();
+    let ok = rule_bin(&dir.0, "ok", "exit 0");
+    let bad = rule_bin(&dir.0, "bad", "echo 'expected 429, got 200'\nexit 2");
+    let text = [
+        spec("passes", &ok, ""),
+        spec("not-built", &bad, "expect = \"fail\""),
+        spec("stale-mark", &ok, "expect = \"fail\""),
+        spec("broken", &bad, ""),
+    ]
+    .join("\n");
+    let repo = spec_repo(&[("axl-1234abcd", &text)]);
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("### Acceptance specs"), "{text}");
+    assert!(
+        text.contains("| `passes` | `axl-1234abcd` | pass |  |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| `not-built` | `axl-1234abcd` | xfail | fails as marked (exit 2) |"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "| `stale-mark` | `axl-1234abcd` | XPASS | passes: remove its expect = \"fail\" mark |"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("| `broken` | `axl-1234abcd` | FAIL | exit 2 |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Specs: 1 pass, 1 xfail, 1 xpass, 1 fail."),
+        "{text}"
+    );
+    // Only the failing spec's output is shown.
+    assert_eq!(text.matches("expected 429, got 200").count(), 1, "{text}");
+
+    let out = axl(&repo.0, &["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let outcomes: Vec<&str> = json["specs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, ["pass", "xfail", "xpass", "fail"]);
+    assert_eq!(json["specs"][1]["expect"], "fail");
+    assert_eq!(json["specs"][1]["passed"], false);
+    assert!(json.get("rules").is_none(), "{json}");
+}
+
+#[test]
+fn pass_and_xfail_exit_0() {
+    let dir = temp_dir();
+    let ok = rule_bin(&dir.0, "ok", "exit 0");
+    let bad = rule_bin(&dir.0, "bad", "exit 1");
+    let text = format!(
+        "{}\n{}",
+        spec("a", &ok, ""),
+        spec("b", &bad, "expect = \"fail\"")
+    );
+    let repo = spec_repo(&[("axl-1234abcd", &text)]);
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("Specs: 1 pass, 1 xfail, 0 xpass, 0 fail."));
+    // No rules ran, so nothing is posted.
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+}
+
+#[test]
+fn a_spec_that_times_out_fails() {
+    let dir = temp_dir();
+    let slow = rule_bin(&dir.0, "slow", "sleep 30");
+    let text = format!("{}timeout = 1\n", spec("slow", &slow, ""));
+    let repo = spec_repo(&[("axl-1234abcd", &text)]);
+    let started = std::time::Instant::now();
+    let out = axl(&repo.0, &[]);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("| `slow` | `axl-1234abcd` | FAIL | timed out |"),
+        "{text}"
+    );
+    assert!(text.contains("timed out after 1 s"), "{text}");
+}
+
+#[test]
+fn by_default_only_the_branch_task_spec_file_runs() {
+    let dir = temp_dir();
+    let ok = rule_bin(&dir.0, "ok", "exit 0");
+    let bad = rule_bin(&dir.0, "bad", "exit 1");
+    let mine = spec("mine", &ok, "");
+    let other = spec("other", &bad, "");
+    let repo = spec_repo(&[("axl-1234abcd", &mine), ("axl-99999999", &other)]);
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("other"), "{}", stdout(&out));
+
+    let out = axl(&repo.0, &["--all"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("| `other` | `axl-99999999` | FAIL | exit 1 |"),
+        "{}",
+        stdout(&out)
+    );
+
+    // A branch with no spec file and no rules: nothing to check.
+    git(&repo.0, &["checkout", "-q", "-b", "elsewhere"]);
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rules_and_specs_run_together_and_no_report_posts_nothing() {
+    let dir = temp_dir();
+    let ok = rule_bin(&dir.0, "ok", "exit 0");
+    let bad = rule_bin(&dir.0, "bad", "exit 1");
+    let repo = spec_repo(&[("axl-1234abcd", &spec("broken", &bad, ""))]);
+    rules(
+        &repo.0,
+        &format!("[[rule]]\nid = \"ok\"\nrun = \"{}\"\n", ok.display()),
+    );
+    let out = axl(&repo.0, &["--no-report"]);
+    // The rule passes; the failing spec alone fails the check.
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(text.contains("| `ok` | pass |"), "{text}");
+    assert!(
+        text.contains("| `broken` | `axl-1234abcd` | FAIL |"),
+        "{text}"
+    );
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+}
+
+#[test]
+fn a_bad_spec_file_skips_only_its_own_specs() {
+    let dir = temp_dir();
+    let bad = rule_bin(&dir.0, "bad", "exit 1");
+    let repo = spec_repo(&[
+        ("axl-1234abcd", "[[spec]]\nname = \"x\"\n"),
+        ("axl-99999999", &spec("broken", &bad, "")),
+    ]);
+    let out = axl(&repo.0, &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stderr(&out).contains(".axle/specs/axl-1234abcd.toml"),
+        "{}",
+        stderr(&out)
+    );
+    // With --all the other file's failing spec still runs and fails the check.
+    let out = axl(&repo.0, &["--all"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stdout(&out).contains("| `broken` |"), "{}", stdout(&out));
 }

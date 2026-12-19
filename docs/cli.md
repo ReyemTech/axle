@@ -27,7 +27,7 @@ formula carry man pages: `man axl` for the overview in the same sections, `man a
 | [`axl server`](#axl-server) | List, add and switch between the servers this machine talks to |
 | [`axl scope`](#axl-scope) | List and choose the scopes a server grants this machine's token |
 | [`axl report`](#axl-report) | Tell Axle a version was released or deployed |
-| [`axl check`](#axl-check) | Run the repository's guardrail rules on the branch's diff |
+| [`axl check`](#axl-check) | Run the repository's guardrail rules on the branch's diff, and its acceptance specs |
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
@@ -475,7 +475,7 @@ the TUI in that same directory. Other options are forwarded. See
 ## `axl check`
 
 ```text
-axl check [--reason <rule-id>="why"]... [--json]
+axl check [--reason <rule-id>="why"]... [--all] [--no-report] [--json]
 ```
 
 Runs the guardrail rules in the repository's `.axle/rules.toml` on the branch's diff against
@@ -484,18 +484,29 @@ pull request body. Each rule is a shell command, given the changed files in the 
 `AXL_CHANGED_FILES_FILE` names (and in `AXL_CHANGED_FILES` up to 64 KiB); a non-zero exit (or a timeout) blocks. See
 [Guardrails](guardrails.md) for the rules file and what a rule sees.
 
+It then runs the acceptance specs in `.axle/specs/`: by default only the file named for the
+task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
+`feat/axl-1db6f3bf-x`), with `--all` every file. Each spec ends `pass`, `xfail`, `xpass` or
+`fail`, shown in a table and an "Acceptance specs" block. See
+[Acceptance specs: Running them](specs.md#running-them).
+
 | Flag | What it does |
 |---|---|
 | `--reason <rule-id>="why"` | Override that blocking rule with a reason, shown in the table and the block. Repeat for each rule. |
-| `--json` | Print the result as JSON instead of the table and the block. |
+| `--all` | Run every spec file in `.axle/specs/`, not only the branch's task's. |
+| `--no-report` | Do not post the result to the Axle server (for CI). |
+| `--json` | Print the result as JSON instead of the tables and the blocks; specs are under `specs`. |
 
-- **Exit 1** when a rule blocks and has no reason; exit 0 otherwise. Ctrl-C or SIGTERM
+- **Exit 1** when a rule blocks and has no reason, or a spec is `xpass` or `fail`; exit 0
+  otherwise. Ctrl-C or SIGTERM
   stops the running rule (its whole process group) and exits 130 or 143.
-- **Fails open.** Outside a git repository, with no rules file, with an invalid one, or on
-  an error in `axl`, it prints one line on stderr, checks nothing and exits 0.
+- **Fails open.** Outside a git repository, with no rules file and no spec file for the
+  branch, with an invalid rules or spec file, or on an error in `axl`, it prints one line on
+  stderr, skips what it could not check and exits 0.
 - **Records the result.** It then posts the result to the Axle server for the agent session
   that runs it, and prints one line on stderr saying which tasks it was recorded on, or why
-  not. Recording never changes the exit code. See [Guardrails: Recording](guardrails.md#recording).
+  not. Recording never changes the exit code, and `--no-report` skips it. Spec results are
+  not posted yet. See [Guardrails: Recording](guardrails.md#recording).
 
 ## `axl watch`
 

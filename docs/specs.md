@@ -48,3 +48,44 @@ rule refuses the whole plan with `invalid specs: <why>`.
   the *Needs you* card, marked as agent-written. Approving the plan approves its specs.
 - [`task_get`](mcp-tools.md#task_get) lists the latest plan's `specs` and the
   `approved_specs` of the plan the human approved last.
+
+## Running them
+
+The commands and their marks live in the repository, one file per task, named for the task's
+short id: `.axle/specs/<short id>.toml`. Write it with the approved specs before the work
+starts, each marked `expect = "fail"`, since the behaviour is not built yet:
+
+```toml
+# .axle/specs/axl-1db6f3bf.toml
+[[spec]]
+name = "login-rate-limit"
+run = "cargo test --test http login_rate_limit"
+expect = "fail"   # remove this line once the behaviour is built
+timeout = 120     # seconds; optional, default 600 (10 minutes)
+```
+
+| Field | Rule |
+|---|---|
+| `name` | Required, unique in the file. |
+| `run` | Required: a shell command, run as `sh -c` in the repository root. Exit 0 means it passes. |
+| `expect` | Optional: `"fail"` marks a spec not built yet. Without it the spec must pass. |
+| `timeout` | Optional, in seconds, at least 1; default 600. A spec that runs longer is killed and fails, even one marked `expect = "fail"`. |
+
+[`axl check`](cli.md#axl-check) runs the specs after the guardrail rules. By default it runs
+the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f3bf.toml`);
+`--all` runs every file. Each spec ends one of four ways:
+
+| Outcome | Mark | Command | Check |
+|---|---|---|---|
+| `pass` | none | passes | passes |
+| `xfail` | `expect = "fail"` | fails | passes |
+| `xpass` | `expect = "fail"` | passes | **fails**: the mark is stale, remove it |
+| `fail` | none, or any mark when it times out | fails or times out | **fails** |
+
+`xpass` failing the check is strict xfail: a spec can only stop being marked in a diff that
+removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads the test's
+output, only the exit code, so it works for any language.
+
+In CI, run `axl check --all --no-report` as a plain job: it needs no Axle server, and a stale
+mark or a failing spec turns it red. A spec file that does not parse prints one line on
+stderr and only its own specs do not run; the other files' specs still run.
