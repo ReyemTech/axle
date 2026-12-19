@@ -506,3 +506,95 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    guardrail_rules_count_blocks_and_overrides_in_the_period,
+    |store: Arc<dyn Store>| async move {
+        let work = Work::new(&store, "github.com/acme/metrics").await;
+        let other = Work::new(&store, "github.com/acme/other").await;
+        let task = work.create("checked").await;
+        let elsewhere = other.create("checked elsewhere").await;
+        let check = |task: &Task, at: OffsetDateTime, rules: serde_json::Value| {
+            let store = store.clone();
+            let task = task.id;
+            async move {
+                store
+                    .append_task_event(&axle::domain::TaskEvent {
+                        id: uuid::Uuid::now_v7(),
+                        task_id: task,
+                        at,
+                        actor: Actor::Human,
+                        kind: TaskEventKind::Checked,
+                        note: None,
+                        payload: Some(serde_json::json!({ "head": "a", "rules": rules })),
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+        let r = |id: &str, status: &str| serde_json::json!({ "id": id, "status": status });
+        let in_period = SINCE + Duration::hours(1);
+        check(
+            &task,
+            in_period,
+            serde_json::json!([
+                r("migrations", "block"),
+                r("docs", "override"),
+                r("fmt", "pass")
+            ]),
+        )
+        .await;
+        check(
+            &task,
+            in_period + Duration::hours(1),
+            serde_json::json!([
+                r("migrations", "block"),
+                r("docs", "override"),
+                r("ask", "skip")
+            ]),
+        )
+        .await;
+        check(&task, in_period, serde_json::json!([r("fmt", "block")])).await;
+        // Before the period, and in another project: counted only where they belong.
+        check(
+            &task,
+            SINCE - Duration::hours(1),
+            serde_json::json!([r("fmt", "block")]),
+        )
+        .await;
+        check(
+            &elsewhere,
+            in_period,
+            serde_json::json!([r("docs", "block")]),
+        )
+        .await;
+
+        let rows = |m: axle::store::ProcessMetrics| {
+            m.guardrail_rules
+                .into_iter()
+                .map(|g| (g.rule, g.blocked, g.overridden))
+                .collect::<Vec<_>>()
+        };
+        let one = store
+            .process_metrics(&filter(Some(work.project)))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(one),
+            vec![
+                ("migrations".to_string(), 2, 0),
+                ("fmt".to_string(), 1, 0),
+                ("docs".to_string(), 0, 2),
+            ]
+        );
+        let all = store.process_metrics(&filter(None)).await.unwrap();
+        assert_eq!(
+            rows(all),
+            vec![
+                ("migrations".to_string(), 2, 0),
+                ("docs".to_string(), 1, 2),
+                ("fmt".to_string(), 1, 0),
+            ]
+        );
+    }
+);

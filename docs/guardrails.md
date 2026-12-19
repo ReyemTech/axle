@@ -185,6 +185,16 @@ A task with no recorded push is never held. The delivery engine's auto-complete 
 gated: it already needs a clean review. `block` is a nudge, not a security boundary: the
 result is reported by the agent's own machine.
 
+## Seeing results
+
+The task page's **Checks** panel shows the newest check of the task's pushed head with each
+rule's outcome and reason, and flags a pushed head with no check or a last check of an older
+head. **Metrics** lists each rule's blocks and overrides in the period, most blocks first,
+and marks a rule overridden as often as it blocks: that rule is likely too strict. A rule
+that never appears never fired. `GET /v1/metrics` returns the same counts as
+`guardrail_rules`. See [the web UI](web-ui.md#task-page) and
+[process metrics](process-metrics.md#guardrail-rules).
+
 ## Failing open
 
 `axl check` never blocks because of a problem of its own. In each of these cases it prints

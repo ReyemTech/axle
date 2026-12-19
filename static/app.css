@@ -2041,3 +2041,11 @@ html:not(.js) [data-js-only] { display: none; }
 .app-checklist ul { margin: 4px 0 0; padding-left: 18px; }
 .app-checklist li { margin: 2px 0; }
 .app-checklist-note { margin: 4px 0 0; }
+/* Guardrail checks (task page Checks panel, metrics Guardrail rules): the word carries the outcome. */
+.chip:is([data-chip="check-skip"], [data-chip="check-other"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
+.chip[data-chip="check-pass"] { border-color: var(--ok); background: transparent; color: var(--ok); }
+.chip:is([data-chip="check-block"], [data-chip="check-missing"]) { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.chip:is([data-chip="check-override"], [data-chip="check-stale"]) { border-color: var(--warn); background: transparent; color: var(--warn); }
+.check-rules { list-style: none; margin: 4px 0 0; padding: 0; }
+.check-rule { padding: 2px 0; overflow-wrap: anywhere; }
+.check-flag, .check-summary { margin: 0 0 6px; }

@@ -26,6 +26,17 @@ pub struct ProcessMetrics {
     pub flakes: ProcessFlakes,
     pub claim_activity: Vec<ProcessClaimActivity>,
     pub refused_wakes: i64,
+    pub guardrail_rules: Vec<ProcessGuardrailRule>,
+}
+
+/// One guardrail rule's failures in the period, from the `checked` task events
+/// (docs/guardrails.md): the runs where it blocked, and the runs where it failed and was
+/// overridden with a reason. Most blocks first.
+#[derive(Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ProcessGuardrailRule {
+    pub rule: String,
+    pub blocked: i64,
+    pub overridden: i64,
 }
 
 #[derive(Debug, Serialize)]

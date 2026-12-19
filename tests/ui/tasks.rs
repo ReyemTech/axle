@@ -1818,3 +1818,154 @@ async fn the_plan_panel_shows_the_acceptance_specs() {
     );
     assert!(!page.body.contains("<script>alert(1)"));
 }
+
+/// A one-rule-per-entry `axl check` report of `head`.
+fn check_report(
+    head: &str,
+    rules: &[(&str, axle::check::Status, Option<&str>)],
+) -> axle::check::Report {
+    axle::check::Report {
+        head: head.into(),
+        base: "b".repeat(40),
+        base_ref: "origin/main".into(),
+        changed_files: vec!["src/x.rs".into()],
+        rules: rules
+            .iter()
+            .map(|(id, status, reason)| axle::check::RuleResult {
+                id: (*id).into(),
+                status: *status,
+                exit_code: Some(1),
+                timed_out: false,
+                duration_ms: 10,
+                reason: reason.map(str::to_string),
+                output: String::new(),
+                note: None,
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn checks_panel_compares_the_last_check_with_the_pushed_head() {
+    use axle::check::Status;
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Guarded", None).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let state_of = |page: &Page| page.attrs("#checks", "data-check-state");
+    let outcomes = |page: &Page| select_texts(page, ".check-rule");
+
+    // No push and no check: no panel.
+    assert!(state_of(&app.get(&path, Some(&cookie)).await).is_empty());
+
+    app.claim(&infra, task.id).await;
+    let ws = axle::service::tasks::WorkspaceInput::new("/w/a", Some("feat/x")).unwrap();
+    app.state
+        .tasks
+        .set_workspace(&infra, task.id, &ws)
+        .await
+        .unwrap();
+    let (h1, h2) = ("1".repeat(40), "2".repeat(40));
+    let push = |head: String| {
+        let tasks = app.state.tasks.clone();
+        let infra = infra.clone();
+        async move {
+            tasks
+                .record_push(&infra, "/w/a", "feat/x", &head, false, false, None, None)
+                .await
+                .unwrap()
+        }
+    };
+    let check = |report: axle::check::Report| {
+        let tasks = app.state.tasks.clone();
+        let infra = infra.clone();
+        async move {
+            let on = tasks
+                .record_check(&infra, "feat/x", &report, &[], false)
+                .await
+                .unwrap();
+            assert_eq!(on.len(), 1);
+        }
+    };
+
+    // Pushed, never checked.
+    assert_eq!(push(h1.clone()).await.len(), 1);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(state_of(&page), vec!["none"]);
+    let flag = select_texts(&page, ".check-flag").join(" ");
+    assert!(flag.contains("not checked"), "{flag}");
+    assert!(flag.contains("111111111111"), "{flag}");
+
+    // Failed on the pushed head: the rule's outcome in words and its metrics link.
+    check(check_report(
+        &h1,
+        &[
+            ("migrations", Status::Block, None),
+            ("fmt", Status::Pass, None),
+        ],
+    ))
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(state_of(&page), vec!["current"]);
+    assert!(
+        select_texts(&page, ".check-summary")
+            .join(" ")
+            .starts_with("failed on 111111111111")
+    );
+    assert_eq!(outcomes(&page), vec!["failed migrations", "passed fmt"]);
+    assert_eq!(
+        page.attrs(".check-rule a", "href")[0],
+        format!("/ui/metrics?project={}#rule-migrations", task.project_id)
+    );
+
+    // Overridden with a reason: the check passes.
+    check(check_report(
+        &h1,
+        &[
+            ("migrations", Status::Override, Some("docs only")),
+            ("fmt", Status::Pass, None),
+        ],
+    ))
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(
+        select_texts(&page, ".check-summary")
+            .join(" ")
+            .starts_with("passed on 111111111111")
+    );
+    assert_eq!(
+        outcomes(&page),
+        vec!["overridden migrations reason: docs only", "passed fmt"]
+    );
+
+    // A newer push: the last check is of an older head.
+    push(h2.clone()).await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(state_of(&page), vec!["stale"]);
+    let flag = select_texts(&page, ".check-flag").join(" ");
+    assert!(flag.contains("older head"), "{flag}");
+    assert!(
+        flag.contains("ran on 111111111111, not on the pushed head 222222222222"),
+        "{flag}"
+    );
+
+    // Passed on the new head (a skipped rule reads as skipped).
+    check(check_report(
+        &h2,
+        &[
+            ("migrations", Status::Pass, None),
+            ("fmt", Status::Skip, None),
+        ],
+    ))
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(state_of(&page), vec!["current"]);
+    assert!(select_texts(&page, ".check-flag").is_empty());
+    assert!(
+        select_texts(&page, ".check-summary")
+            .join(" ")
+            .starts_with("passed on 222222222222")
+    );
+    assert_eq!(outcomes(&page), vec!["passed migrations", "skipped fmt"]);
+}

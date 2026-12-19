@@ -451,6 +451,7 @@
     </div>
     {% endif %}
   </section>
+    {% include "_checks_panel.html" %}
     <section class="panel task-subtasks" aria-label="Subtasks">
     <h2 class="panel-title">Subtasks <span class="count">{{ children.len() }}</span></h2>
     {% if children.is_empty() %}{% call ui::empty("No subtasks yet.") %}{% endcall %}{% else %}

@@ -208,6 +208,15 @@ rate costs the same however much CI history the server holds; `axl stats rebuild
 ci_episodes` recomputes them if they ever drift. A single-project report reads that
 project's own observations.
 
+## Guardrail rules
+
+**Guardrail rules** (`guardrail_rules` in `GET /v1/metrics`: `rule`, `blocked`,
+`overridden`) counts, per rule id, the [`axl check`](guardrails.md) runs recorded in the
+period where the rule blocked (failed, no reason) and where it was overridden (failed, with
+a reason). Every recorded run counts, so checking the same head twice counts twice. Passed
+and skipped outcomes are not counted. Rows are sorted by blocks, then overrides. A rule
+overridden as often as it blocks is marked as likely too strict.
+
 ## Current stalls and refused wakes
 
 **Stalled tasks now** lists claimed tasks whose idle age reaches the project's
