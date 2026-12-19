@@ -7,12 +7,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::delivery::followups::{
-    FOLLOWUP_WINDOW, FollowUp, FollowupKind, MergeFacts, MergedByKind, relink,
+    FOLLOWUP_WINDOW, FollowUp, FollowupKind, FollowupLink, MergeFacts, MergedByKind, relink,
 };
-use crate::domain::ProjectId;
+use crate::domain::{ProjectId, TaskId};
 use crate::store::{
     DAY_US, DeliveryMerge, DeliveryMergeFilter, DeliveryMergeWrite, FollowupDay, MergeOutcome,
-    StoreError, StoreResult, axle_merged_by, merged_row, stale_write,
+    StoreError, StoreResult, add_task_pairs, axle_merged_by, merged_row, refs_of, refs_text,
+    stale_write,
 };
 
 use super::PostgresStore;
@@ -25,7 +26,8 @@ pub(super) const DELIVERY_MERGES_LOCK: i32 = 0x6178_6c64;
 macro_rules! merge_cols {
     () => {
         "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
-         is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind"
+         is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
+         followup_link, followup_link_of, refs_numbers"
     };
 }
 
@@ -33,6 +35,8 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
     let kind: &str = row.try_get("merged_by_kind")?;
     let of: Option<i64> = row.try_get("followup_of_number")?;
     let fk: Option<&str> = row.try_get("followup_kind")?;
+    let link: Option<&str> = row.try_get("followup_link")?;
+    let link_of: Option<i64> = row.try_get("followup_link_of")?;
     Ok(DeliveryMerge {
         project_id: row
             .try_get::<Option<Uuid>, _>("project_id")?
@@ -49,9 +53,17 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
         reverts_sha: row.try_get("reverts_sha")?,
         reverts_number: row.try_get("reverts_number")?,
         followup: match (of, fk.and_then(FollowupKind::parse)) {
-            (Some(of), Some(kind)) => Some(FollowUp { of, kind }),
+            (Some(of), Some(kind)) => Some(FollowUp {
+                of,
+                kind,
+                // A link an older axl's relink left behind names another merge.
+                link: link
+                    .and_then(FollowupLink::parse)
+                    .filter(|_| link_of == Some(of)),
+            }),
             _ => None,
         },
+        refs: refs_of(row.try_get("refs_numbers")?)?,
         files: Vec::new(),
     })
 }
@@ -193,6 +205,38 @@ async fn facts_between(
     Ok(out)
 }
 
+/// The task pairs among the repo's merges in `[from, to]`: `(fix, merge, fix task
+/// created)` where the fix's task is a child or a `follow-up` of the merge's task
+/// (`store::add_task_pairs`).
+async fn task_pairs(
+    c: &mut PgConnection,
+    repo: &str,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> StoreResult<Vec<(i64, i64, OffsetDateTime)>> {
+    Ok(sqlx::query_as(
+        "WITH w AS (
+             SELECT p.number, p.task_id FROM task_prs p
+              WHERE p.scope_id = axl_current_scope() AND p.repo = $1
+                AND p.number IN (SELECT d.number FROM delivery_merges d
+                                  WHERE d.scope_id = axl_current_scope() AND d.repo = $1
+                                    AND d.merged_at >= $2 AND d.merged_at <= $3))
+         SELECT f.number, m.number, t.created_at
+           FROM w f
+           JOIN tasks t ON t.scope_id = axl_current_scope() AND t.id = f.task_id
+           JOIN w m ON m.task_id <> f.task_id
+          WHERE t.parent_id = m.task_id
+             OR EXISTS (SELECT 1 FROM task_links l
+                         WHERE l.scope_id = axl_current_scope() AND l.kind = 'follow-up'
+                           AND l.task_id = f.task_id AND l.target_id = m.task_id)",
+    )
+    .bind(repo)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
 /// Records `w` inside the caller's transaction `tx`, which holds `DELIVERY_MERGES_LOCK`
 /// (`Store::record_delivery_merge`).
 pub(super) async fn record_merge(
@@ -235,14 +279,14 @@ pub(super) async fn record_merge(
     sqlx::query(
         "INSERT INTO delivery_merges (project_id, repo, number, title, merge_sha,
              merged_at, merged_by_kind, is_release, is_revert, reverts_sha, reverts_number,
-             observed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             observed_at, refs_numbers)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (scope_id, repo, number) DO UPDATE SET
              project_id = excluded.project_id, title = excluded.title,
              merge_sha = excluded.merge_sha, merged_at = excluded.merged_at,
              merged_by_kind = excluded.merged_by_kind, is_release = excluded.is_release,
              is_revert = excluded.is_revert, reverts_sha = excluded.reverts_sha,
-             reverts_number = excluded.reverts_number,
+             reverts_number = excluded.reverts_number, refs_numbers = excluded.refs_numbers,
              observed_at = COALESCE(excluded.observed_at, delivery_merges.observed_at)",
     )
     .bind(row.project_id.map(|p| p.as_uuid()))
@@ -257,6 +301,7 @@ pub(super) async fn record_merge(
     .bind(&row.reverts_sha)
     .bind(row.reverts_number)
     .bind(w.observed_at)
+    .bind(refs_text(&row.refs))
     .execute(&mut *tx)
     .await?;
     if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
@@ -289,15 +334,18 @@ pub(super) async fn record_merge(
     .bind(row.merged_at)
     .execute(&mut *tx)
     .await?;
-    let near = facts_between(
-        tx,
-        &row.repo,
-        row.merged_at - FOLLOWUP_WINDOW,
-        row.merged_at + FOLLOWUP_WINDOW,
-    )
-    .await?;
-    let facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
-    for (number, link) in relink(&facts, row.merged_at) {
+    relink_window(tx, &row.repo, row.merged_at).await
+}
+
+/// Links again every merge of `repo` in `[from, from + FOLLOWUP_WINDOW]`: what each one
+/// follows up now (`followups::relink`), with the window's task pairs. The caller holds
+/// `DELIVERY_MERGES_LOCK`.
+async fn relink_window(tx: &mut PgConnection, repo: &str, from: OffsetDateTime) -> StoreResult<()> {
+    let near = facts_between(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
+    let pairs = task_pairs(tx, repo, from - FOLLOWUP_WINDOW, from + FOLLOWUP_WINDOW).await?;
+    let mut facts: Vec<MergeFacts> = near.iter().map(DeliveryMerge::facts).collect();
+    add_task_pairs(&mut facts, &pairs);
+    for (number, link) in relink(&facts, from) {
         let stored = near
             .iter()
             .find(|m| m.number == number)
@@ -306,17 +354,70 @@ pub(super) async fn record_merge(
             continue;
         }
         sqlx::query(
-            "UPDATE delivery_merges SET followup_of_number = $3, followup_kind = $4
+            "UPDATE delivery_merges SET followup_of_number = $3, followup_kind = $4,
+                    followup_link = $5, followup_link_of = $6
               WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
         )
-        .bind(&row.repo)
+        .bind(repo)
         .bind(number)
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
+        .bind(link.and_then(|l| l.link).map(FollowupLink::as_str))
+        .bind(link.filter(|l| l.link.is_some()).map(|l| l.of))
         .execute(&mut *tx)
         .await?;
     }
     Ok(())
+}
+
+/// Relinks the window of each recorded merge of `merges` (`(repo, number)`), from its own
+/// merge time: what it follows up, and what follows it up. Takes `DELIVERY_MERGES_LOCK`
+/// unless `merges` is empty.
+pub(super) async fn relink_merges(
+    tx: &mut PgConnection,
+    merges: &[(String, i64)],
+) -> StoreResult<()> {
+    if merges.is_empty() {
+        return Ok(());
+    }
+    // Locked before the lookups: a merge recorded concurrently is either committed and
+    // seen here, or recorded after this commit and sees the task change itself.
+    scope_lock(tx, DELIVERY_MERGES_LOCK).await?;
+    let mut at: Vec<(String, OffsetDateTime)> = Vec::new();
+    for (repo, number) in merges {
+        let m: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT merged_at FROM delivery_merges
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
+        )
+        .bind(repo)
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(m) = m {
+            at.push((repo.clone(), m));
+        }
+    }
+    at.sort();
+    at.dedup();
+    for (repo, from) in at {
+        relink_window(tx, &repo, from).await?;
+    }
+    Ok(())
+}
+
+/// Relinks the merged PRs `tasks` hold (`relink_merges`), after a change to their parent,
+/// their `follow-up` links or their PRs, which decide a fix-forward's task link.
+pub(super) async fn relink_tasks(tx: &mut PgConnection, tasks: &[TaskId]) -> StoreResult<()> {
+    let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
+    let prs: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.repo, p.number FROM task_prs p
+          WHERE p.scope_id = axl_current_scope() AND p.number IS NOT NULL
+            AND p.task_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    relink_merges(tx, &prs).await
 }
 
 impl PostgresStore {
@@ -352,7 +453,8 @@ impl PostgresStore {
                     EXISTS (SELECT 1 FROM delivery_merges f
                              WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
                                AND f.followup_of_number = m.number
-                               AND f.followup_kind = 'fix_forward') AS fixed_forward
+                               AND f.followup_kind = 'fix_forward'
+                               AND f.followup_link_of = f.followup_of_number) AS fixed_forward
                FROM delivery_merges m
               WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
                 AND m.merged_at >= $1 AND m.merged_at < $2
@@ -400,6 +502,7 @@ impl PostgresStore {
                    FROM delivery_merges
                   WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
                     AND merged_at >= $1
+                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number)
                   GROUP BY repo, followup_of_number),
              m AS (
                  SELECT m.repo, m.number,

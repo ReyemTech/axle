@@ -18,8 +18,9 @@ const KEPT_MARK_LINES: usize = 8;
 const MARK_LINE_MAX: usize = 200;
 
 /// A description cut at `BODY_MAX` characters, followed by the lines after the cut that
-/// hold a revert mark (`This reverts commit`, `Reverts`), so a long description still links
-/// the merge it reverts (`delivery::followups::revert_marks`).
+/// hold a revert mark (`This reverts commit`, `Reverts`) or a fix reference (`Fixes #N`,
+/// `Follow-up to #N`), so a long description still links the merge it reverts or fixes
+/// (`delivery::followups::revert_marks`).
 pub(crate) fn clip_body(body: &str) -> String {
     let Some((cut, _)) = body.char_indices().nth(BODY_MAX) else {
         return body.to_string();
@@ -27,7 +28,11 @@ pub(crate) fn clip_body(body: &str) -> String {
     let mut out = body[..cut].to_string();
     for line in body[cut..]
         .lines()
-        .filter(|l| l.contains("This reverts commit ") || l.contains("Reverts "))
+        .filter(|l| {
+            l.contains("This reverts commit ")
+                || l.contains("Reverts ")
+                || crate::delivery::followups::has_ref_mark(l)
+        })
         .take(KEPT_MARK_LINES)
     {
         out.push('\n');

@@ -97,7 +97,14 @@ async fn insert_pr(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    // The PR's merge, if recorded, may now follow up another or be followed up by task.
+    if let Some(n) = pr.number {
+        super::delivery_merges::relink_merges(conn, &[(pr.repo.clone(), n)]).await?;
+    }
+    Ok(true)
 }
 
 /// Records that the task reached `stage` at `at`, once.
@@ -771,6 +778,10 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         drop_pr_reservations(&mut tx, task, &previous).await?;
+        if let Some(n) = previous.number {
+            // Its merge no longer has this task's relations.
+            super::delivery_merges::relink_merges(&mut tx, &[(previous.repo.clone(), n)]).await?;
+        }
         let event = pr_unlinked_event(task, &previous, actor, now);
         record_event(&mut tx, &updated, &event, token).await?;
         tx.commit().await?;

@@ -1311,7 +1311,8 @@ out on GitHub if needed. This clears as those PRs merge.
 
 Auto-merge is only as good as what it merges, so Axle watches what happens after. The
 follow-up rate is the one on the [Metrics page](process-metrics.md#delivery-health): merges
-reverted or fixed forward within seven days, per 1,000 merges. For each project whose
+reverted or fixed forward within seven days, per 1,000 merges. Only a fix linked to the merge
+by its task or its description counts; a shared file alone does not. For each project whose
 `delivery.auto_merge` is not `off`, the engine checks the rate over the last 30 days
 before each pass of its rules, so a pause it sets holds that pass's merges. When it is above
 `delivery.auto_merge_guard_rate` (200 by default, one merge in five) on at least

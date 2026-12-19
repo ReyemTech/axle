@@ -887,7 +887,9 @@ async fn every_tick_runs_the_merge_guard() {
                 Duration::days(18),
             ),
         };
-        let revert = revert_marks(&title, None, "acme/web");
+        // Each fix names the merge it fixes, so it is a linked fix-forward.
+        let body = (n > 15).then(|| format!("Fixes #{}", n - 15));
+        let revert = revert_marks(&title, body.as_deref(), "acme/web");
         f.store
             .record_delivery_merge(&DeliveryMergeWrite {
                 repo: "acme/web",
@@ -898,7 +900,7 @@ async fn every_tick_runs_the_merge_guard() {
                 merged_by: None,
                 is_release: false,
                 revert: &revert,
-                body_read: false,
+                body_read: body.is_some(),
                 files: &[file],
                 observed_at: None,
             })
