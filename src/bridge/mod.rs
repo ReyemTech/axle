@@ -367,7 +367,20 @@ type Slot = (Arc<Upstream>, Option<workspace::Detected>);
 const WORKSPACE_TOOLS: [&str; 3] = ["task_claim", "task_post", "task_complete"];
 
 fn hook_delivers_mail(harness: &str) -> bool {
-    matches!(harness, "claude-code" | "codex")
+    matches!(
+        harness,
+        "claude-code"
+            | "copilot"
+            | "gemini"
+            | "cursor"
+            | "grok"
+            | "kiro"
+            | "devin"
+            | "openhands"
+            | "antigravity"
+            | "hermes"
+            | "codex"
+    )
 }
 
 #[derive(Default)]
@@ -2004,9 +2017,24 @@ mod tests {
 
     #[test]
     fn hook_harnesses_skip_bridge_mail_notices() {
-        assert!(hook_delivers_mail("claude-code"));
-        assert!(hook_delivers_mail("codex"));
-        assert!(!hook_delivers_mail("opencode"));
+        for harness in [
+            "claude-code",
+            "copilot",
+            "gemini",
+            "cursor",
+            "grok",
+            "kiro",
+            "devin",
+            "openhands",
+            "antigravity",
+            "hermes",
+            "codex",
+        ] {
+            assert!(hook_delivers_mail(harness), "{harness}");
+        }
+        for harness in ["opencode", "test-harness", "continue"] {
+            assert!(!hook_delivers_mail(harness), "{harness}");
+        }
     }
 
     struct TempHome(PathBuf);
