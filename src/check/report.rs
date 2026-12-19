@@ -17,10 +17,15 @@ fn result_word(r: &RuleResult) -> &'static str {
 
 fn note(r: &RuleResult) -> String {
     match r.status {
-        Status::Pass => String::new(),
-        Status::Skip => "no changed file matches its paths".into(),
+        Status::Pass => r.note.clone().unwrap_or_default(),
+        Status::Skip => r
+            .note
+            .clone()
+            .unwrap_or_else(|| "no changed file matches its paths".into()),
         Status::Block | Status::Override => {
-            let why = if r.timed_out {
+            let why = if let Some(note) = &r.note {
+                note.clone()
+            } else if r.timed_out {
                 "timed out".to_string()
             } else {
                 match r.exit_code {
@@ -37,7 +42,7 @@ fn note(r: &RuleResult) -> String {
 }
 
 fn duration(r: &RuleResult) -> String {
-    if r.status == Status::Skip {
+    if r.status == Status::Skip && r.duration_ms == 0 {
         "-".into()
     } else {
         format!("{:.1}s", r.duration_ms as f64 / 1000.0)
@@ -142,6 +147,7 @@ mod tests {
             duration_ms: 1200,
             reason: reason.map(str::to_string),
             output: String::new(),
+            note: None,
         }
     }
 

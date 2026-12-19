@@ -100,7 +100,8 @@ pub async fn run(args: CheckArgs) -> ExitCode {
                     eprintln!("axl check: no rule `{id}`; its reason is ignored");
                 }
             }
-            Some(check::check(&root, diff, &rules, &reasons).await)
+            let questions = asks(&root, &diff, &rules).await;
+            Some(check::check(&root, diff, &rules, &reasons, questions).await)
         }
         None => None,
     };
@@ -148,6 +149,105 @@ pub async fn run(args: CheckArgs) -> ExitCode {
     }
 }
 
+/// What the `ask` rules that apply need: `None` when no such rule applies, so nothing is
+/// read and no server is asked.
+async fn asks(
+    root: &Path,
+    diff: &check::git::Diff,
+    rules: &[check::Rule],
+) -> Option<check::Questions> {
+    rules
+        .iter()
+        .any(|r| {
+            matches!(r.action, check::Action::Ask(_))
+                && r.skip_reason(&diff.changed_files).is_none()
+        })
+        .then_some(())?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    Some(check::Questions {
+        patch: check::git::patch(root, &diff.base),
+        reviewer: reviewer().await,
+        cache: home.as_deref().and_then(check::ask::cache_dir),
+    })
+}
+
+/// The reviewer for `ask` rules: `AXL_CHECK_REVIEWER` (`codex`, `claude` or `off`) when set,
+/// else the server's `review_local` for this session; `Err` says why there is none.
+async fn reviewer() -> Result<check::ask::Reviewer, String> {
+    use check::ask::Reviewer;
+    if let Ok(v) = std::env::var(check::ask::REVIEWER_ENV) {
+        return match v.trim() {
+            "codex" => Ok(Reviewer::Codex),
+            "claude" => Ok(Reviewer::Claude),
+            "off" => Err(format!("{} is off", check::ask::REVIEWER_ENV)),
+            other => Err(format!(
+                "{} is `{other}`, not codex, claude or off",
+                check::ask::REVIEWER_ENV
+            )),
+        };
+    }
+    #[derive(serde::Deserialize)]
+    struct ReviewLocal {
+        allowed: bool,
+        #[serde(default)]
+        reason: String,
+        reviewer: Option<Reviewer>,
+    }
+    let ask = async {
+        let (client, url, token, _) = server()?;
+        let res = client
+            .get(format!("{url}/v1/review-local"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("axle server unreachable: {}", e.without_url()))?;
+        if !res.status().is_success() {
+            return Err(format!("axle server answered {}", res.status()));
+        }
+        res.json::<ReviewLocal>()
+            .await
+            .map_err(|e| format!("bad reply: {}", e.without_url()))
+    };
+    let r = tokio::time::timeout(RECORD_TIMEOUT, ask)
+        .await
+        .map_err(|_| "no reviewer: axle server timed out".to_string())?
+        .map_err(|e| format!("no reviewer: {e}"))?;
+    match (r.allowed, r.reviewer) {
+        (true, Some(reviewer)) => Ok(reviewer),
+        _ => Err(format!("local review not allowed: {}", r.reason)),
+    }
+}
+
+/// An HTTP client for this session's server (its headers name the session), the server's
+/// URL, the token and the session.
+fn server() -> Result<(reqwest::Client, String, String, crate::domain::SessionId), String> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("no HOME")?;
+    let session = crate::hook::guard::find_any_session(&home).ok_or("no Axle session found")?;
+    let env = crate::bridge::project::Env::from_process();
+    let token = crate::client::read_token_for(
+        env.get("AXL_TOKEN"),
+        &crate::client::AxlDir::new(&home),
+        session.server_name(),
+    )?;
+    let mut headers = session.client_headers();
+    if let Ok(v) = session.session_id.to_string().parse() {
+        headers.insert(crate::mcp::SESSION_HEADER, v);
+    }
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .timeout(RECORD_TIMEOUT)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    Ok((
+        client,
+        session.server_url.trim_end_matches('/').to_string(),
+        token,
+        session.session_id,
+    ))
+}
+
 /// The whole exchange with the server gives up after this.
 const RECORD_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -173,16 +273,7 @@ async fn post(root: &Path, report: &check::Report, dirty: bool) -> Result<Vec<St
     struct Reply {
         tasks: Vec<String>,
     }
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .ok_or("no HOME")?;
-    let session = crate::hook::guard::find_any_session(&home).ok_or("no Axle session found")?;
-    let env = crate::bridge::project::Env::from_process();
-    let token = crate::client::read_token_for(
-        env.get("AXL_TOKEN"),
-        &crate::client::AxlDir::new(&home),
-        session.server_name(),
-    )?;
+    let (client, url, token, session_id) = server()?;
     let branch = check::git::branch(root).ok_or("not on a branch")?;
     // The server stores neither the changed files nor rule output: a large diff must not
     // push the body past its size limit.
@@ -190,22 +281,15 @@ async fn post(root: &Path, report: &check::Report, dirty: bool) -> Result<Vec<St
     slim.changed_files.clear();
     for r in &mut slim.rules {
         r.output.clear();
+        r.note = None;
     }
     let mut body = serde_json::to_value(&slim).map_err(|e| e.to_string())?;
-    body["session_id"] = serde_json::json!(session.session_id);
+    body["session_id"] = serde_json::json!(session_id);
     body["branch"] = serde_json::json!(branch);
     // A run on uncommitted changes checked a tree no push carries: it never passes `head`.
     body["dirty"] = serde_json::json!(dirty);
-    let client = reqwest::Client::builder()
-        .default_headers(session.client_headers())
-        .timeout(RECORD_TIMEOUT)
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
     let res = client
-        .post(format!(
-            "{}/v1/checks",
-            session.server_url.trim_end_matches('/')
-        ))
+        .post(format!("{url}/v1/checks"))
         .bearer_auth(token)
         .json(&body)
         .send()

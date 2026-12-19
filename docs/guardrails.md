@@ -1,8 +1,9 @@
 # Guardrails: `axl check`
 
 Guardrails are checks a repository keeps next to its code, in `.axle/rules.toml`. An agent
-runs `axl check` before it pushes: each rule is a shell command run on the branch's diff, and
-a rule that fails blocks until it is fixed or the agent gives a reason. The rules file is
+runs `axl check` before it pushes: each rule is a shell command run on the branch's diff, or
+a yes/no question a model reviewer answers about it ([Questions](#questions)), and a rule
+that fails blocks until it is fixed or the agent gives a reason. The rules file is
 versioned and reviewed like the code it guards.
 
 After a run, `axl check` posts the result to the Axle server for the session that runs it
@@ -24,16 +25,24 @@ id = "metered"
 run = "scripts/guardrails/metered.sh"
 paths = ["src/store/**"]
 timeout = 60
+
+[[rule]]
+id = "docs"
+ask = "Does this change alter something a user would notice without updating docs/?"
+unless_changed = ["docs/**"]
 ```
 
 | Key | Required | What it does |
 |---|---|---|
 | `id` | yes | The rule's name, unique in the file. `--reason` and the output use it. |
-| `run` | yes | A shell command (`sh -c`), run in the repository root. |
+| `run` | one of `run` and `ask` | A shell command (`sh -c`), run in the repository root. |
+| `ask` | one of `run` and `ask` | A yes/no question about the diff, phrased so that "yes" means the rule is broken ([Questions](#questions)). |
 | `paths` | no | Globs (`globset` syntax, relative to the root). The rule runs only when a changed file matches one; without `paths` it always runs. |
-| `timeout` | no | Seconds before the command is killed (default 30). |
+| `unless_changed` | no | Globs. The rule does not run when a changed file matches one, e.g. `["docs/**"]` for a rule that asks whether the docs were updated. |
+| `timeout` | no | Seconds before the command is killed (default 30). An `ask` rule ignores it (see [Questions](#questions)). |
 
-Unknown keys, an empty or repeated `id` and a bad glob make the file invalid (see
+Unknown keys, an empty or repeated `id`, a rule with both or neither of `run` and `ask`,
+and a bad glob make the file invalid (see
 [Failing open](#failing-open)).
 
 ## What a rule sees
@@ -59,7 +68,9 @@ Unknown keys, an empty or repeated `id` and a bad glob make the file invalid (se
 | `pass` | The command exited 0. |
 | `BLOCK` | It exited non-zero, was killed, or timed out, and has no reason. |
 | `overridden` | It failed, and `--reason <id>="why"` gave a reason. |
-| `skipped` | It has `paths` and no changed file matches them. |
+| `skipped` | It has `paths` and no changed file matches them, a changed file matches its `unless_changed`, or its question got no answer. The note says which. |
+
+For a question, `pass` is "no" in both calls and `BLOCK` is "yes" in either.
 
 `axl check` exits **1** when any rule blocks and **0** otherwise. A reason for a rule that
 passed is not shown; a reason for an id the file does not have is ignored with a line on
@@ -92,7 +103,45 @@ overridden.
 
 `--json` prints only the result as JSON: `head`, `base` (the merge-base), `base_ref`,
 `changed_files`, and `rules`, each with `id`, `status` (`pass`, `block`, `override`,
-`skip`), `exit_code`, `timed_out`, `duration_ms`, `reason` and `output`.
+`skip`), `exit_code`, `timed_out`, `duration_ms`, `reason`, `output` and, when there is
+one, `note` (why it was skipped, or what the reviewer said). A question's `output` has the
+reviewer's answer in each call.
+
+## Questions
+
+A rule with `ask` instead of `run` is a yes/no question for a model reviewer, for what a
+script cannot check ("does this add a store test that runs on SQLite only?"). Phrase it so
+that **"yes" means the rule is broken**.
+
+- **Two calls.** Every question that applies goes into one prompt, asked twice: on the diff
+  as it is, and on the diff with comment-only lines removed, so a comment cannot talk the
+  reviewer out of a "yes". The two calls run at the same time. **A "yes" in either one
+  blocks**; "no" in both passes. Anything else is `skipped`.
+- **The diff** is `git diff <merge-base>`: committed and uncommitted changes to tracked
+  files. Untracked files are not in it; commit them first.
+- **Comment-only lines** are added, removed or context lines that are only a comment, by the
+  file's extension: `//` and `/* … */` (Rust, C, Go, Java, JavaScript, TypeScript, CSS, …),
+  `#` (Python, shell, Ruby, TOML, YAML, `Makefile`, …), `--` (SQL, Lua), and one-line
+  `<!-- … -->` (Markdown, HTML, XML). A code line with a trailing comment stays, and a block
+  comment is followed within a hunk only. Other files keep every line. It is a line
+  heuristic: it only has to keep comments from steering the answer.
+- **The reviewer** is `whoami`'s `review_local.reviewer`, read from the server
+  (`GET /v1/review-local`) for the session that runs `axl check`. It runs one-shot in the
+  repository root with `AXL_SESSION=off`: `codex exec --sandbox read-only
+  --skip-git-repo-check -` or `claude -p --tools "" --strict-mcp-config` (no tools, no MCP
+  servers: the diff is untrusted text), the prompt on stdin, at most 5 minutes a call.
+  It answers one JSON line per question: `{"id": "…", "answer": "yes" or "no", "why": "…"}`.
+  `AXL_CHECK_REVIEWER` (`codex`, `claude` or `off`) overrides the server's choice, e.g. in
+  CI where there is no session.
+- **Skipped, not passed.** A question is `skipped` (neither passed nor blocking, with the
+  reason in the note) when `review_local.allowed` is false, no session or server answers,
+  the reviewer is not installed, exits non-zero or times out, its answer has no line for the
+  question, or the diff is over **200 KiB**.
+- **Cost.** `paths` and `unless_changed` keep a question from being asked on a diff it is
+  not about. Each answer is cached under `~/.axl/cache/check` (directory `0700`, files
+  `0600`), keyed on the reviewer, the question's id and text, and the diff it was asked on,
+  so an unchanged diff is never asked twice. Skips are not cached.
+- `--reason <id>="why"` overrides a question's block like a command's.
 
 ## Recording
 
@@ -144,6 +193,8 @@ one line on stderr, checks nothing and exits 0:
 
 A rule that times out is not a problem of `axl`'s: it blocks like any other failure.
 
-An interrupted check does not pass either. On Ctrl-C (SIGINT) or SIGTERM while a rule runs,
-`axl check` kills the rule's process group, waits for it, and exits 130 (SIGINT) or 143
-(SIGTERM).
+An interrupted check does not pass either. On Ctrl-C (SIGINT), SIGTERM, SIGHUP (a closed
+terminal) or SIGQUIT while a rule or a reviewer runs, `axl check` kills its process group
+(both reviewers' groups for a question), waits for it, and exits 128 plus the signal's
+number: 130 (SIGINT), 143 (SIGTERM), 129 (SIGHUP) or 131 (SIGQUIT). SIGKILL cannot be
+caught: a reviewer then runs on until it ends by itself.

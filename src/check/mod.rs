@@ -1,10 +1,12 @@
 //! `axl check`: the repository's guardrail rules (`.axle/rules.toml`), run on the diff
 //! against the merge-base with the default branch (docs/guardrails.md).
 //!
-//! Each `[[rule]]` is a shell command. Exit 0 passes; anything else (a timeout included)
-//! blocks, unless the caller gives that rule a reason. [`Report`] is serializable so the
-//! server can record it later.
+//! Each `[[rule]]` is a shell command (`run`) or a yes/no question for a model reviewer
+//! (`ask`, see [`ask`]). A command that exits 0 passes; anything else (a timeout included)
+//! blocks, unless the caller gives that rule a reason. A question answered "yes" blocks the
+//! same way. [`Report`] is serializable so the server can record it.
 
+pub mod ask;
 pub mod git;
 pub mod report;
 pub mod run;
@@ -38,33 +40,67 @@ struct RulesFile {
 #[serde(deny_unknown_fields)]
 struct RuleSpec {
     id: String,
-    run: String,
+    run: Option<String>,
+    ask: Option<String>,
     #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
+    unless_changed: Vec<String>,
     timeout: Option<u64>,
+}
+
+/// What a rule does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// A shell command; exit 0 passes.
+    Run(String),
+    /// A yes/no question for the reviewer; "yes" blocks.
+    Ask(String),
 }
 
 /// One parsed rule.
 #[derive(Debug)]
 pub struct Rule {
     pub id: String,
-    pub run: String,
+    pub action: Action,
     /// `None` when the rule runs on every diff.
     pub paths: Option<GlobSet>,
+    /// The rule does not run when a changed file matches one of these.
+    pub unless_changed: Option<GlobSet>,
     pub timeout: Duration,
 }
 
 impl Rule {
-    /// Whether the rule applies to this diff: always without `paths`, else when a changed
-    /// file matches one of them.
-    pub fn applies(&self, changed: &[String]) -> bool {
-        self.paths
-            .as_ref()
-            .is_none_or(|set| changed.iter().any(|f| set.is_match(f)))
+    /// Why the rule does not apply to this diff, or `None` when it does: it applies when it
+    /// has no `paths` or a changed file matches one, and no changed file matches
+    /// `unless_changed`.
+    pub fn skip_reason(&self, changed: &[String]) -> Option<&'static str> {
+        let any = |set: &GlobSet| changed.iter().any(|f| set.is_match(f));
+        if !self.paths.as_ref().is_none_or(any) {
+            return Some("no changed file matches its paths");
+        }
+        if self.unless_changed.as_ref().is_some_and(any) {
+            return Some("a changed file matches its unless_changed");
+        }
+        None
     }
 }
 
-/// Parses a rules file's text. Ids must be non-empty and unique, and every glob valid.
+fn globs(id: &str, list: &[String]) -> Result<Option<GlobSet>, String> {
+    if list.is_empty() {
+        return Ok(None);
+    }
+    let mut set = GlobSetBuilder::new();
+    for p in list {
+        set.add(Glob::new(p).map_err(|e| format!("rule `{id}`: {e}"))?);
+    }
+    set.build()
+        .map(Some)
+        .map_err(|e| format!("rule `{id}`: {e}"))
+}
+
+/// Parses a rules file's text. Ids must be non-empty and unique, every glob valid, and each
+/// rule must have exactly one of `run` and `ask`.
 pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
     let file: RulesFile = toml::from_str(text).map_err(|e| e.message().to_string())?;
     let mut seen = HashSet::new();
@@ -78,19 +114,17 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
             if !seen.insert(id.clone()) {
                 return Err(format!("rule id `{id}` appears twice"));
             }
-            let paths = if spec.paths.is_empty() {
-                None
-            } else {
-                let mut set = GlobSetBuilder::new();
-                for p in &spec.paths {
-                    set.add(Glob::new(p).map_err(|e| format!("rule `{id}`: {e}"))?);
-                }
-                Some(set.build().map_err(|e| format!("rule `{id}`: {e}"))?)
+            let action = match (spec.run, spec.ask) {
+                (Some(run), None) => Action::Run(run),
+                (None, Some(ask)) if !ask.trim().is_empty() => Action::Ask(ask.trim().into()),
+                (None, Some(_)) => return Err(format!("rule `{id}`: `ask` is empty")),
+                _ => return Err(format!("rule `{id}` needs exactly one of `run` and `ask`")),
             };
             Ok(Rule {
+                paths: globs(&id, &spec.paths)?,
+                unless_changed: globs(&id, &spec.unless_changed)?,
                 id,
-                run: spec.run,
-                paths,
+                action,
                 timeout: Duration::from_secs(spec.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS)),
             })
         })
@@ -114,11 +148,13 @@ pub fn load(root: &Path) -> Result<Option<Vec<Rule>>, String> {
 pub enum Status {
     /// The command exited 0.
     Pass,
-    /// The command failed or timed out, and no reason was given: the check fails.
+    /// The command failed or timed out (or the reviewer answered "yes"), and no reason was
+    /// given: the check fails.
     Block,
-    /// The command failed or timed out, and the caller gave a reason.
+    /// It would block, and the caller gave a reason.
     Override,
-    /// No changed file matches the rule's `paths`; it did not run.
+    /// It did not run (its `paths` or `unless_changed`), or its question got no answer: neither
+    /// passed nor blocking. `note` says why.
     Skip,
 }
 
@@ -133,8 +169,13 @@ pub struct RuleResult {
     pub duration_ms: u64,
     /// The reason given with `--reason`, for an overridden rule.
     pub reason: Option<String>,
-    /// The end of the command's stdout and stderr, for a rule that did not pass.
+    /// The end of the command's stdout and stderr, for a rule that did not pass; for a
+    /// question, the reviewer's answers.
     pub output: String,
+    /// Why it was skipped, or for a question what the reviewer said. Absent from older
+    /// reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A whole `axl check` run.
@@ -158,11 +199,14 @@ impl Report {
 }
 
 /// Runs `rules` in order on `diff` in `root`. `reasons` maps rule id to its reason.
+/// `questions` is what the `ask` rules need: the diff's patch, the reviewer (an `Err` says
+/// why there is none) and the answer cache. Without it every `ask` rule is skipped.
 pub async fn check(
     root: &Path,
     diff: git::Diff,
     rules: &[Rule],
     reasons: &BTreeMap<String, String>,
+    questions: Option<Questions>,
 ) -> Report {
     let changed = diff.changed_files.join("\n");
     let path = std::env::temp_dir().join(format!("axl-check-{}.txt", uuid::Uuid::now_v7()));
@@ -175,46 +219,98 @@ pub async fn check(
     };
     let mut stop = run::Stop::listen();
     let mut results = Vec::with_capacity(rules.len());
+    let mut asked = Vec::new();
     for rule in rules {
-        if !rule.applies(&diff.changed_files) {
-            results.push(RuleResult {
-                id: rule.id.clone(),
-                status: Status::Skip,
-                exit_code: None,
-                timed_out: false,
-                duration_ms: 0,
-                reason: None,
-                output: String::new(),
-            });
+        let mut result = RuleResult {
+            id: rule.id.clone(),
+            status: Status::Skip,
+            exit_code: None,
+            timed_out: false,
+            duration_ms: 0,
+            reason: None,
+            output: String::new(),
+            note: None,
+        };
+        if let Some(why) = rule.skip_reason(&diff.changed_files) {
+            result.note = Some(why.into());
+            results.push(result);
             continue;
         }
-        let ran = run::run(root, rule, &changed, files.as_deref(), &mut stop).await;
-        let reason = reasons.get(&rule.id).cloned();
-        let status = match (ran.passed(), &reason) {
-            (true, _) => Status::Pass,
-            (false, Some(_)) => Status::Override,
-            (false, None) => Status::Block,
+        let cmd_line = match &rule.action {
+            Action::Run(c) => c,
+            Action::Ask(q) => {
+                asked.push((results.len(), rule.id.as_str(), q.as_str()));
+                results.push(result);
+                continue;
+            }
         };
-        results.push(RuleResult {
-            id: rule.id.clone(),
-            status,
-            exit_code: ran.exit_code,
-            timed_out: ran.timed_out,
-            duration_ms: ran.duration.as_millis().try_into().unwrap_or(u64::MAX),
-            reason: if status == Status::Override {
-                reason
-            } else {
-                None
-            },
-            output: if status == Status::Pass {
-                String::new()
-            } else {
-                ran.output
-            },
-        });
+        let ran = run::run(root, rule, cmd_line, &changed, files.as_deref(), &mut stop).await;
+        result.status = if ran.passed() {
+            Status::Pass
+        } else {
+            Status::Block
+        };
+        result.exit_code = ran.exit_code;
+        result.timed_out = ran.timed_out;
+        result.duration_ms = ran.duration.as_millis().try_into().unwrap_or(u64::MAX);
+        if result.status == Status::Block {
+            result.output = ran.output;
+        }
+        results.push(result);
     }
     if let Some(files) = &files {
         let _ = std::fs::remove_file(files);
+    }
+    if !asked.is_empty() {
+        let started = std::time::Instant::now();
+        let pairs: Vec<(&str, &str)> = asked.iter().map(|(_, id, q)| (*id, *q)).collect();
+        let answers = match questions {
+            Some(q) => match q.patch {
+                Ok(patch) => {
+                    ask::ask(
+                        root,
+                        &patch,
+                        &pairs,
+                        q.reviewer,
+                        q.cache.as_deref(),
+                        &mut stop,
+                    )
+                    .await
+                }
+                Err(why) => ask::skip_all(&pairs, &why),
+            },
+            None => ask::skip_all(&pairs, "questions are not asked here"),
+        };
+        let ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        for (i, id, _) in &asked {
+            let Some(pair) = answers.get(*id) else {
+                continue;
+            };
+            let r = &mut results[*i];
+            r.duration_ms = ms;
+            let (status, note) = ask::verdict(pair);
+            r.status = status;
+            r.note = Some(note);
+            // Two skips with the same reason say nothing the note does not.
+            if pair.iter().all(|a| matches!(a, ask::Answer::Skipped(_))) {
+                continue;
+            }
+            r.output = ask::VARIANTS
+                .iter()
+                .zip(pair)
+                .map(|(v, a)| format!("{v}: {}", ask::describe(a)))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    // A reason turns a blocking rule, of either kind, into an overridden one.
+    for r in &mut results {
+        if r.status == Status::Block
+            && let Some(reason) = reasons.get(&r.id)
+        {
+            r.status = Status::Override;
+            r.reason = Some(reason.clone());
+        }
     }
     Report {
         head: diff.head,
@@ -223,6 +319,16 @@ pub async fn check(
         changed_files: diff.changed_files,
         rules: results,
     }
+}
+
+/// What `ask` rules need from the caller.
+pub struct Questions {
+    /// The diff's patch, or why it could not be read.
+    pub patch: Result<String, String>,
+    /// The reviewer, or why there is none.
+    pub reviewer: Result<ask::Reviewer, String>,
+    /// The answer cache's directory.
+    pub cache: Option<std::path::PathBuf>,
 }
 
 /// Writes the file list readable by this user only, refusing an existing file, with a
@@ -264,10 +370,39 @@ mod tests {
         .unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
-        assert!(rules[0].applies(&[]));
+        assert_eq!(rules[0].skip_reason(&[]), None);
         assert_eq!(rules[1].timeout, Duration::from_secs(5));
-        assert!(rules[1].applies(&["migrations/sqlite/x.sql".into()]));
-        assert!(!rules[1].applies(&["src/main.rs".into()]));
+        assert_eq!(
+            rules[1].skip_reason(&["migrations/sqlite/x.sql".into()]),
+            None
+        );
+        assert!(rules[1].skip_reason(&["src/main.rs".into()]).is_some());
+    }
+
+    #[test]
+    fn ask_rules_and_unless_changed() {
+        let rules = parse(
+            r#"
+            [[rule]]
+            id = "docs"
+            ask = " Is a user-visible change undocumented? "
+            unless_changed = ["docs/**"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            rules[0].action,
+            Action::Ask("Is a user-visible change undocumented?".into())
+        );
+        assert_eq!(rules[0].skip_reason(&["src/a.rs".into()]), None);
+        assert_eq!(
+            rules[0].skip_reason(&["src/a.rs".into(), "docs/cli.md".into()]),
+            Some("a changed file matches its unless_changed")
+        );
+        // Exactly one of `run` and `ask`, and a question that says something.
+        assert!(parse("[[rule]]\nid = \"a\"").is_err());
+        assert!(parse("[[rule]]\nid = \"a\"\nrun = \"x\"\nask = \"y\"").is_err());
+        assert!(parse("[[rule]]\nid = \"a\"\nask = \" \"").is_err());
     }
 
     #[test]

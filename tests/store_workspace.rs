@@ -1002,6 +1002,7 @@ fn check_report(
             duration_ms: 10,
             reason: reason.map(str::to_string),
             output: String::new(),
+            note: None,
         }],
     }
 }

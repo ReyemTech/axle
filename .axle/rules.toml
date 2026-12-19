@@ -15,3 +15,15 @@ paths = ["src/store/**"]
 id = "fake_bin"
 run = "sh scripts/guardrails/fake_bin.sh"
 paths = ["tests/**"]
+
+# Questions for the local reviewer ("yes" blocks; docs/guardrails.md#questions).
+
+[[rule]]
+id = "store_matrix"
+ask = "Does this change add a store test (a test function in a tests/store_*.rs file) that is not written with store_matrix!, so it runs on SQLite only?"
+paths = ["tests/store_*.rs"]
+
+[[rule]]
+id = "docs"
+ask = "Does this change alter something a user of axl would notice (a CLI command or flag, an MCP tool, an HTTP endpoint, a setting, the web UI, or its output) without updating the user docs under docs/?"
+unless_changed = ["docs/**"]

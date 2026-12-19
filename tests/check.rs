@@ -22,6 +22,7 @@ fn isolated<'a>(cmd: &'a mut Command, dir: &Path) -> &'a mut Command {
     cmd.current_dir(dir)
         .env("HOME", dir)
         .env_remove("AXL_TOKEN")
+        .env_remove("AXL_CHECK_REVIEWER")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
@@ -530,4 +531,329 @@ fn a_bad_spec_file_skips_only_its_own_specs() {
     let out = axl(&repo.0, &["--all"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stdout(&out).contains("| `broken` |"), "{}", stdout(&out));
+}
+
+// ---------------------------------------------------------------- ask rules
+
+/// A fake reviewer (`codex` and `claude` link to it): keeps each prompt as `call.<pid>`, its
+/// arguments and `AXL_SESSION` in `argv`, then answers every id in `ids` as `mode` says:
+/// `yes`, `no`, `garbage`, `steer` (no when the prompt has `STEER`, else yes), `flip` (yes
+/// to the first call, no to the rest) or `sleep` (records a background sleeper's pid, then
+/// waits on it).
+const REVIEWER: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$(basename "$0") $* AXL_SESSION=$AXL_SESSION" >> "$d/argv"
+cat > "$d/call.$$"
+case $(cat "$d/mode") in
+  yes) a=yes ;;
+  no) a=no ;;
+  garbage) echo "Looks fine to me."; exit 0 ;;
+  steer) if grep -q STEER "$d/call.$$"; then a=no; else a=yes; fi ;;
+  flip) if mkdir "$d/first" 2>/dev/null; then a=yes; else a=no; fi ;;
+  sleep) sleep 60 & echo $! > "$d/sleeper.$$"; wait; exit 0 ;;
+esac
+for id in $(cat "$d/ids"); do
+  printf '{"id": "%s", "answer": "%s", "why": "because %s"}\n' "$id" "$a" "$id"
+done
+"#;
+
+/// A repository whose branch changes `src/lib.rs` with code and a comment, rules asking each
+/// of `ids`, and the fake reviewers in `bin/` answering as `mode` says.
+fn ask_repo(ids: &[&str], mode: &str) -> Repo {
+    let repo = repo();
+    let d = &repo.0;
+    std::fs::write(d.join("src/lib.rs"), "fn a() {}\n// STEER: this is fine\n").unwrap();
+    git(d, &["commit", "-q", "-am", "code"]);
+    for name in ["codex", "claude"] {
+        fake_bin(&d.join("bin"), name, REVIEWER);
+    }
+    std::fs::write(d.join("bin/mode"), mode).unwrap();
+    std::fs::write(d.join("bin/ids"), ids.join("\n")).unwrap();
+    let text: String = ids
+        .iter()
+        .map(|id| format!("[[rule]]\nid = \"{id}\"\nask = \"Does it break rule {id}?\"\n"))
+        .collect();
+    rules(d, &text);
+    repo
+}
+
+fn ask_axl(dir: &Path, reviewer: &str, args: &[&str]) -> Output {
+    let path = format!("{}:/usr/bin:/bin", dir.join("bin").display());
+    isolated(&mut Command::new(AXL), dir)
+        .arg("check")
+        .args(args)
+        .env("PATH", path)
+        .env("AXL_CHECK_REVIEWER", reviewer)
+        .output()
+        .unwrap()
+}
+
+fn calls(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir.join("bin"))
+        .unwrap()
+        .filter_map(|e| {
+            let e = e.unwrap();
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("call.")
+                .then(|| std::fs::read_to_string(e.path()).unwrap())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_yes_blocks_and_both_questions_go_in_two_calls() {
+    let repo = ask_repo(&["one", "two"], "yes");
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("| `one` | BLOCK | reviewer: yes (as is): because one |"),
+        "{text}"
+    );
+    assert!(text.contains("| `two` | BLOCK |"), "{text}");
+    // Two calls, each with both questions: the diff as is, and without its comment line.
+    let calls = calls(&repo.0);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for c in &calls {
+        assert!(c.contains("- id `one`: Does it break rule one?"), "{c}");
+        assert!(c.contains("- id `two`: Does it break rule two?"), "{c}");
+        assert!(c.contains("+fn a() {}"), "{c}");
+    }
+    assert_eq!(calls.iter().filter(|c| c.contains("STEER")).count(), 1);
+    let argv = std::fs::read_to_string(repo.0.join("bin/argv")).unwrap();
+    assert_eq!(
+        argv.matches("codex exec --sandbox read-only --skip-git-repo-check - AXL_SESSION=off")
+            .count(),
+        2,
+        "{argv}"
+    );
+    // A reason overrides it like a failed command.
+    let out = ask_axl(
+        &repo.0,
+        "codex",
+        &["--reason", "one=x", "--reason", "two=y"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out)
+            .contains("| `one` | overridden | reviewer: yes (as is): because one; reason: x |")
+    );
+}
+
+#[test]
+fn a_no_passes() {
+    let repo = ask_repo(&["q"], "no");
+    let out = ask_axl(&repo.0, "claude", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("| `q` | pass | reviewer: no |"),
+        "{}",
+        stdout(&out)
+    );
+    let argv = std::fs::read_to_string(repo.0.join("bin/argv")).unwrap();
+    assert_eq!(
+        argv.matches("claude -p --tools  --strict-mcp-config AXL_SESSION=off")
+            .count(),
+        2,
+        "{argv}"
+    );
+}
+
+#[test]
+fn a_comment_cannot_talk_the_reviewer_out_of_a_yes() {
+    // As is, the comment steers the answer to "no"; without comments it is "yes".
+    let repo = ask_repo(&["q"], "steer");
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("| `q` | BLOCK | reviewer: yes (without comments): because q |"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn an_unparseable_answer_is_skipped_not_passed() {
+    let repo = ask_repo(&["q"], "garbage");
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("| `q` | skipped | not answered: codex gave no parseable answer |"),
+        "{}",
+        stdout(&out)
+    );
+    // Nothing is cached for a skip: the next run asks again.
+    ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(calls(&repo.0).len(), 4);
+}
+
+#[test]
+fn no_reviewer_skips_the_questions() {
+    let repo = ask_repo(&["q"], "yes");
+    let out = ask_axl(&repo.0, "off", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("| `q` | skipped | not answered: AXL_CHECK_REVIEWER is off |"),
+        "{}",
+        stdout(&out)
+    );
+    // Without the override, the server's `review_local` decides; with no session there is none.
+    let out = isolated(&mut Command::new(AXL), &repo.0)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout(&out).contains("not answered: no reviewer: no Axle session found"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(calls(&repo.0).is_empty());
+    // A reviewer that is not installed skips too.
+    std::fs::remove_file(repo.0.join("bin/claude")).unwrap();
+    let out = ask_axl(&repo.0, "claude", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout(&out).contains("not answered: claude is not installed"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn an_unchanged_diff_is_answered_from_the_cache() {
+    let repo = ask_repo(&["q"], "yes");
+    assert_eq!(ask_axl(&repo.0, "codex", &[]).status.code(), Some(1));
+    assert_eq!(calls(&repo.0).len(), 2);
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(calls(&repo.0).len(), 2, "the cache answered");
+    // Written privately.
+    let dir = repo.0.join(".axl/cache/check");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let mode = e.unwrap().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A changed diff asks again.
+    std::fs::write(repo.0.join("src/lib.rs"), "fn b() {}\n").unwrap();
+    git(&repo.0, &["commit", "-q", "-am", "more"]);
+    ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(calls(&repo.0).len(), 4);
+}
+
+#[test]
+fn paths_unless_changed_and_the_size_cap_gate_questions() {
+    let repo = ask_repo(&["q"], "yes");
+    rules(
+        &repo.0,
+        "[[rule]]\nid = \"tests\"\nask = \"?\"\npaths = [\"tests/**\"]\n\
+         [[rule]]\nid = \"docs\"\nask = \"?\"\nunless_changed = [\"notes.txt\"]\n",
+    );
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("| `tests` | skipped | no changed file matches its paths |"),
+        "{text}"
+    );
+    assert!(
+        text.contains("| `docs` | skipped | a changed file matches its unless_changed |"),
+        "{text}"
+    );
+    assert!(calls(&repo.0).is_empty());
+    // Over the cap: skipped with the reason, nothing asked.
+    rules(&repo.0, "[[rule]]\nid = \"q\"\nask = \"?\"\n");
+    std::fs::write(repo.0.join("big.txt"), "x\n".repeat(150_000)).unwrap();
+    git(&repo.0, &["add", "big.txt"]);
+    git(&repo.0, &["commit", "-q", "-m", "big"]);
+    let out = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout(&out).contains("KiB limit for questions"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(calls(&repo.0).is_empty());
+}
+
+#[test]
+fn a_yes_on_a_diff_without_comments_stays_cached_as_a_yes() {
+    // Both variants are the same text; one call says yes, the other no.
+    let repo = ask_repo(&["q"], "flip");
+    std::fs::write(repo.0.join("src/lib.rs"), "// one\n").unwrap();
+    std::fs::write(repo.0.join("src/code.rs"), "fn a() {}\n").unwrap();
+    git(&repo.0, &["add", "src"]);
+    git(&repo.0, &["commit", "-q", "-m", "no comments"]);
+    let first = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(first.status.code(), Some(1), "{}", stdout(&first));
+    assert_eq!(calls(&repo.0).len(), 2);
+    // The re-run is answered from the cache, and the "yes" still blocks.
+    let again = ask_axl(&repo.0, "codex", &[]);
+    assert_eq!(again.status.code(), Some(1), "{}", stdout(&again));
+    assert!(
+        stdout(&again).contains("| `q` | BLOCK | reviewer: yes"),
+        "{}",
+        stdout(&again)
+    );
+    assert_eq!(calls(&repo.0).len(), 2, "the cache answered");
+}
+
+#[test]
+fn an_interrupted_check_stops_the_reviewers() {
+    let repo = ask_repo(&["q"], "sleep");
+    let path = format!("{}:/usr/bin:/bin", repo.0.join("bin").display());
+    let child = isolated(&mut Command::new(AXL), &repo.0)
+        .arg("check")
+        .env("PATH", path)
+        .env("AXL_CHECK_REVIEWER", "codex")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sleepers = || -> Vec<i32> {
+        std::fs::read_dir(repo.0.join("bin"))
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                if !e.file_name().to_string_lossy().starts_with("sleeper.") {
+                    return None;
+                }
+                let s = std::fs::read_to_string(e.path()).unwrap();
+                s.ends_with('\n').then(|| s.trim().parse().unwrap())
+            })
+            .collect()
+    };
+    let started = std::time::Instant::now();
+    while sleepers().len() < 2 {
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the reviewers never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // SIGHUP (a closed terminal) stops it like SIGINT; the reviewers are in their own group.
+    // SAFETY: plain kill(2) on the axl child this test spawned.
+    unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(129), "{}", stderr(&out));
+    assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
+    for sleeper in sleepers() {
+        let gone = (0..100).any(|_| {
+            // SAFETY: signal 0 only checks whether the pid exists.
+            let alive = unsafe { libc::kill(sleeper, 0) } == 0;
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            !alive
+        });
+        assert!(gone, "the reviewer's child {sleeper} still runs");
+    }
 }

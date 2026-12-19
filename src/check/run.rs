@@ -36,12 +36,13 @@ impl Ran {
     }
 }
 
-/// Runs `rule` in `root`; `files` holds the changed files, one per line (`None` when it
+/// Runs `cmd`, `rule`'s command, in `root`; `files` holds the changed files, one per line (`None` when it
 /// could not be written: the list then always goes in the environment). A command that
 /// cannot start counts as failed, with the error as its output.
 pub async fn run(
     root: &Path,
     rule: &Rule,
+    cmd_line: &str,
     changed: &str,
     files: Option<&Path>,
     stop: &mut Stop,
@@ -57,7 +58,7 @@ pub async fn run(
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         // stderr joins stdout, so the output keeps its order.
-        .arg(format!("exec 2>&1\n{}", rule.run))
+        .arg(format!("exec 2>&1\n{cmd_line}"))
         .current_dir(root)
         .env_remove(CHANGED_FILES_FILE_ENV)
         .env_remove(CHANGED_FILES_ENV);
@@ -152,6 +153,10 @@ pub async fn run(
 pub struct Stop {
     int: Option<Signal>,
     term: Option<Signal>,
+    // A closed terminal (SIGHUP) or Ctrl-\ (SIGQUIT) must not leave a rule or reviewer group
+    // running either: it is no longer in axl's group.
+    hup: Option<Signal>,
+    quit: Option<Signal>,
 }
 
 impl Stop {
@@ -159,11 +164,14 @@ impl Stop {
         Stop {
             int: signal(SignalKind::interrupt()).ok(),
             term: signal(SignalKind::terminate()).ok(),
+            hup: signal(SignalKind::hangup()).ok(),
+            quit: signal(SignalKind::quit()).ok(),
         }
     }
 
-    /// The exit code for the first signal: 130 for SIGINT, 143 for SIGTERM.
-    async fn recv(&mut self) -> i32 {
+    /// The exit code for the first signal: 128 + its number (130 SIGINT, 143 SIGTERM, 129
+    /// SIGHUP, 131 SIGQUIT).
+    pub(super) async fn recv(&mut self) -> i32 {
         async fn on(sig: &mut Option<Signal>) {
             match sig {
                 Some(s) => {
@@ -175,12 +183,14 @@ impl Stop {
         tokio::select! {
             () = on(&mut self.int) => 130,
             () = on(&mut self.term) => 143,
+            () = on(&mut self.hup) => 129,
+            () = on(&mut self.quit) => 131,
         }
     }
 }
 
 /// SIGKILLs the command's process group (its own, from `process_group(0)`).
-fn kill_group(pid: Option<i32>) {
+pub(super) fn kill_group(pid: Option<i32>) {
     if let Some(pid) = pid {
         // SAFETY: kill(2) with a negative pid signals that process group and nothing else.
         unsafe {

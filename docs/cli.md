@@ -484,6 +484,15 @@ pull request body. Each rule is a shell command, given the changed files in the 
 `AXL_CHANGED_FILES_FILE` names (and in `AXL_CHANGED_FILES` up to 64 KiB); a non-zero exit (or a timeout) blocks. See
 [Guardrails](guardrails.md) for the rules file and what a rule sees.
 
+A rule can instead `ask` a yes/no question about the diff. All the questions that apply go
+to the local reviewer (`whoami`'s `review_local.reviewer`, run read-only as `codex exec` or
+`claude -p` without tools, with `AXL_SESSION=off`) in two calls: the diff as it is, and without comment-only lines. A
+"yes" in either blocks; "no" in both passes. With no reviewer allowed, a reviewer that is
+missing or fails, an answer that does not parse, or a diff over 200 KiB, the question is
+`skipped`: neither passed nor blocking. Answers are cached in `~/.axl/cache/check`.
+`AXL_CHECK_REVIEWER=codex|claude|off` overrides the server's choice (for CI). See
+[Guardrails: Questions](guardrails.md#questions).
+
 It then runs the acceptance specs in `.axle/specs/`: by default only the file named for the
 task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
 `feat/axl-1db6f3bf-x`), with `--all` every file. Each spec ends `pass`, `xfail`, `xpass` or
@@ -498,8 +507,8 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
 | `--json` | Print the result as JSON instead of the tables and the blocks; specs are under `specs`. |
 
 - **Exit 1** when a rule blocks and has no reason, or a spec is `xpass` or `fail`; exit 0
-  otherwise. Ctrl-C or SIGTERM
-  stops the running rule (its whole process group) and exits 130 or 143.
+  otherwise. Ctrl-C, SIGTERM, SIGHUP or SIGQUIT stops the running rule or reviewers (their
+  whole process groups) and exits 128 plus the signal's number (130, 143, 129 or 131).
 - **Fails open.** Outside a git repository, with no rules file and no spec file for the
   branch, with an invalid rules or spec file, or on an error in `axl`, it prints one line on
   stderr, skips what it could not check and exits 0.

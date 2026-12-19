@@ -3920,6 +3920,7 @@ async fn session_reads_take_the_header_and_still_the_query() {
         "/v1/leases",
         "/v1/inbox/summary",
         "/v1/tasks",
+        "/v1/review-local",
     ];
     for path in reads {
         // The header alone names the session.
@@ -3965,6 +3966,15 @@ async fn session_reads_take_the_header_and_still_the_query() {
     )
     .await;
     assert_eq!(by_header["session_id"], json!(session));
+    // `axl check`'s reviewer: `whoami`'s `review_local`.
+    let (_, gate) = get(
+        "/v1/review-local".into(),
+        Some(session.to_string()),
+        token.clone(),
+    )
+    .await;
+    assert!(gate["allowed"].is_boolean(), "{gate}");
+    assert!(gate["reason"].is_string(), "{gate}");
 }
 
 /// `POST /v1/models` stores the session's harness's models on its agent, and refuses a list
