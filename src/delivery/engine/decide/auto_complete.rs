@@ -779,7 +779,7 @@ pub fn rule(
                                 "task is past Merged; review findings no longer reopen it".into(),
                             );
                         }
-                        if let Some(a) = reopen(s, marks, &task, n, head) {
+                        if let Some(a) = reopen(s, marks, task, n, head) {
                             return Decision::Act(a);
                         }
                     }
