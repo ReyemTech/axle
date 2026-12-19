@@ -1946,3 +1946,66 @@ store_matrix!(
         assert_eq!(over, None);
     }
 );
+
+store_matrix!(
+    sessions_of_two_spanned_projects_send_one_first_wake,
+    |store: Arc<dyn Store>| async move {
+        // Both busy at the announcement, both free at once, in different projects the task
+        // spans: the stagger is decided under the task's lock, so one first wake goes out.
+        let pausing = common::pausing_store::PausingStore::new(store);
+        let env = Env::new(pausing.clone());
+        let a = env.session_of(PA, "a").await;
+        let b = env.session_of(PB, "b").await;
+        env.busy(&a).await;
+        env.busy(&b).await;
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "spanning task".into(),
+                    extra_projects: vec![b.agent.project_id.unwrap()],
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert_eq!(env.pending(&a).await.len(), 1);
+        assert_eq!(env.pending(&b).await.len(), 1);
+
+        // Their turns end (straight in the store, so nothing fires yet), past the settle.
+        env.advance(Duration::seconds(10));
+        for s in [&a, &b] {
+            env.store
+                .report_turn(
+                    s.session.id,
+                    Some(TurnState::Idle),
+                    Some(WakeChannel::ClaudeSocket),
+                    env.now() - Duration::seconds(6),
+                )
+                .await
+                .unwrap();
+            env.beat(s).await;
+        }
+        // `a` has judged the stagger (nothing sent yet) and is about to reserve: `b` runs
+        // in that window.
+        let mut paused = pausing.pause_at("reserve_session");
+        let wake = env.wake.clone();
+        let (sa, sb) = (a.session.id, b.session.id);
+        let first = tokio::spawn(async move { wake.fire_pending(sa).await });
+        paused.reached().await;
+        let wake = env.wake.clone();
+        let second = tokio::spawn(async move { wake.fire_pending(sb).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        paused.resume();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let sent = env
+            .count(Count {
+                task: Some(task.id),
+                trigger: Some(WakeTrigger::NewTask),
+                ..Count::default()
+            })
+            .await;
+        assert_eq!(sent, 1, "one first wake inside the window");
+    }
+);
