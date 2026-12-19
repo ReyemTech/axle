@@ -1950,20 +1950,22 @@ fn compose_start<'a>(
     (parts.join("\n\n"), shown)
 }
 
-/// The rules, configured Codex opening prompt (when applicable), and agent instructions a
-/// fresh SessionStart can fit before session-specific mail, handoff, notices, and held-task
-/// state are added. Shares `compose_start` and the real serialized hook budget with runtime.
+/// The rules, configured opening prompt, and agent instructions a fresh SessionStart can fit
+/// before session-specific mail, handoff, notices, and held-task state are added. Shares
+/// `compose_start` and the real serialized hook budget with runtime.
 pub fn preview_session_start(
     context: &crate::service::context::Context,
     harness: Harness,
-    codex_startup: Option<&str>,
+    startup_prompt: Option<&str>,
 ) -> (String, Option<String>) {
-    let startup = (harness == Harness::Codex).then(|| {
-        codex_startup
+    // With successful settings and lease reads, a new session with no held work gets this
+    // startup text for both Claude Code and Codex. The UI preview uses that baseline.
+    let startup = Some(
+        startup_prompt
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(CODEX_OPENING_PROMPT)
-            .to_string()
-    });
+            .to_string(),
+    );
     let extra = StartExtra {
         context: Some(context.clone()),
         startup,
@@ -3846,6 +3848,17 @@ mod tests {
             "additionalContext": preview,
         }});
         assert!(output.to_string().len() <= BUDGET);
+
+        let short = Context {
+            instructions: "short bundle".to_string(),
+            bundle_rev: rev("short bundle"),
+        };
+        let (claude_preview, _) = preview_session_start(
+            &short,
+            Harness::ClaudeCode,
+            Some("Configured opening prompt."),
+        );
+        assert!(claude_preview.contains("Configured opening prompt."));
     }
 
     #[test]

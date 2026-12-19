@@ -1655,7 +1655,7 @@ layer, the selected project's layer, and the exact composed bundle produced by t
 project follows the top-bar scope unless the page URL explicitly names a scope. Edit either
 layer from the linked Agent context setting in Settings. The SessionStart previews use the
 same composition path and serialized output budget as the hook, including compiled rules,
-the configured Codex opening prompt, and its `systemMessage`. They assume no
+the configured opening prompt and the Codex `systemMessage`. They assume no
 session-specific handoff, held tasks, notices, or mail; these may use more of the runtime
 budget. Runtime caps serialized hook output at 8,000 bytes; the page also shows the task's
 10,000-character display reference.

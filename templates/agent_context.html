@@ -15,7 +15,7 @@
   <pre class="context-preview">{{ composed }}</pre>
 {% endcall %}
 {% call layout::settings_section("context-hook", "What a fresh SessionStart receives", 2) %}
-  <p>The hook builder composes the compiled rules, instruction bundle, and configured Codex opening prompt. This baseline leaves out session-specific handoffs, held tasks, notices, and mail, which may use more of the runtime budget. Runtime caps the serialized hook output at 8,000 bytes; the 10,000-character figure is a display reference.</p>
+  <p>The hook builder composes the compiled rules, instruction bundle, and configured opening prompt for both hook harnesses. This baseline leaves out session-specific handoffs, held tasks, notices, and mail, which may use more of the runtime budget. Runtime caps the serialized hook output at 8,000 bytes; the 10,000-character figure is a display reference.</p>
   <h3>Claude Code · additionalContext</h3>
   <p data-count="{{ claude_hook_chars }}">{{ claude_hook_chars }} characters in the fresh-session baseline.</p>
   <pre class="context-preview">{{ claude_hook_preview }}</pre>
