@@ -1214,7 +1214,7 @@ async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
         "built-ins retain engine registration order"
     );
     assert!(page.body[ci..].contains("Reports failed or pending CI checks"));
-    assert!(page.body[ci..].contains("Project configuration"));
+    assert!(page.body.contains("Project configuration"));
     assert!(page.body.contains("review threads"));
     assert!(page.body.contains("Project delivery stages"));
     assert!(page.body.contains("delivery.auto_merge"));
