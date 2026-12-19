@@ -46,6 +46,10 @@ use crate::store::{
 pub const SEND_LEASE: time::Duration = time::Duration::minutes(2);
 /// Attempts after which a failing send is given up.
 pub const MAX_SEND_ATTEMPTS: i64 = 6;
+/// A queue may briefly refuse an enqueue while GitHub is still processing it. Keep this
+/// refusal retry bounded even though other auto-merge readiness failures retry indefinitely.
+pub const MAX_QUEUE_PENDING_ATTEMPTS: i64 = 3;
+const QUEUE_PENDING_COUNT_MARKER: &str = "\n[axl:queue_pending_count:v1=";
 /// The wait after the first failure; it doubles per attempt up to `MAX_BACKOFF`.
 pub const FIRST_BACKOFF: time::Duration = time::Duration::minutes(1);
 pub const MAX_BACKOFF: time::Duration = time::Duration::hours(1);
@@ -506,7 +510,7 @@ impl Executor {
                     format!(
                         "attempt {} failed ({}); next attempt at {}",
                         row.attempts,
-                        row.reason,
+                        human_send_reason(&row.reason),
                         row.next_attempt_at.map_or_else(String::new, stamp)
                     ),
                 )
@@ -557,6 +561,21 @@ impl Executor {
             resumed_from,
         };
         let performed = live.performer.perform(a, &target).await;
+        // The send row's `reason` is durable across restarts and scoped by the head-specific
+        // send key. Preserve a queue-only counter there, independent of general retries.
+        let previous_queue_pending = self
+            .store
+            .engine_send(&key)
+            .await?
+            .as_ref()
+            .map(|row| queue_pending_count(&row.reason))
+            .unwrap_or(0);
+        let queue_pending_attempts = previous_queue_pending
+            + if matches!(&performed, Performed::Failed { class, .. } if class == "queue_pending") {
+                1
+            } else {
+                0
+            };
         let refund = matches!(performed, Performed::Deferred(_));
         let (state, class, reason, next, outcome) = match &performed {
             Performed::Deferred(why) => (
@@ -584,6 +603,21 @@ impl Executor {
                 class,
                 message,
                 retry: true,
+            } if class == "queue_pending"
+                && queue_pending_attempts >= MAX_QUEUE_PENDING_ATTEMPTS =>
+            {
+                (
+                    SendState::Skipped,
+                    Some(class.clone()),
+                    format!("gave up after {queue_pending_attempts} queue attempts: {message}"),
+                    None,
+                    ActionOutcome::Failed,
+                )
+            }
+            Performed::Failed {
+                class,
+                message,
+                retry: true,
             } => (
                 SendState::Failed,
                 Some(class.clone()),
@@ -604,6 +638,11 @@ impl Executor {
                 ActionOutcome::Failed,
             ),
         };
+        let ledger_reason = if state == SendState::Failed && queue_pending_attempts > 0 {
+            reason_with_queue_pending_count(&reason, queue_pending_attempts)
+        } else {
+            reason.clone()
+        };
         let owned = self
             .store
             .finish_engine_send(&EngineSendFinish {
@@ -611,7 +650,7 @@ impl Executor {
                 attempt,
                 state,
                 error_class: class.as_deref(),
-                reason: &reason,
+                reason: &ledger_reason,
                 next_attempt_at: next,
                 refund,
                 now,
@@ -645,7 +684,39 @@ impl Executor {
 
 /// What a given-up send is recorded with.
 fn gave_up_reason(send: &EngineSend) -> String {
-    format!("gave up after {} attempts: {}", send.attempts, send.reason)
+    format!(
+        "gave up after {} attempts: {}",
+        send.attempts,
+        human_send_reason(&send.reason)
+    )
+}
+
+fn queue_pending_count(reason: &str) -> i64 {
+    reason
+        .rsplit_once(QUEUE_PENDING_COUNT_MARKER)
+        .and_then(|(_, suffix)| suffix.strip_suffix(']'))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+fn reason_with_queue_pending_count(reason: &str, count: i64) -> String {
+    format!(
+        "{}{}{}]",
+        human_send_reason(reason),
+        QUEUE_PENDING_COUNT_MARKER,
+        count
+    )
+}
+
+fn human_send_reason(reason: &str) -> String {
+    reason
+        .rsplit_once(QUEUE_PENDING_COUNT_MARKER)
+        .filter(|(_, suffix)| {
+            suffix
+                .strip_suffix(']')
+                .is_some_and(|n| n.parse::<i64>().is_ok())
+        })
+        .map_or_else(|| reason.to_string(), |(message, _)| message.to_string())
 }
 
 /// Whether `latest`, the newest recorded row of `send`'s action, already records `send` as
@@ -685,4 +756,23 @@ fn recent_identical_skip<'a>(
 fn stamp(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| t.to_string())
+}
+
+#[cfg(test)]
+mod queue_pending_tests {
+    use super::*;
+
+    #[test]
+    fn queue_pending_count_is_persisted_without_leaking_into_messages() {
+        let message = "GitHub did not add the pull request to its merge queue";
+        let persisted = reason_with_queue_pending_count(message, 2);
+        assert_eq!(queue_pending_count(&persisted), 2);
+        assert_eq!(human_send_reason(&persisted), message);
+
+        let unrelated =
+            reason_with_queue_pending_count("PR is not ready", queue_pending_count(&persisted));
+        assert_eq!(queue_pending_count(&unrelated), 2);
+        assert_eq!(human_send_reason(&unrelated), "PR is not ready");
+        assert_eq!(queue_pending_count("ordinary reason"), 0);
+    }
 }

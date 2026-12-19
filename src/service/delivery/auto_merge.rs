@@ -134,9 +134,9 @@ fn failed(e: MergeError) -> MergeEffect {
             MergeRefused::NotMergeable => ("not_mergeable".to_string(), true),
             MergeRefused::Invalid => ("invalid".to_string(), false),
             MergeRefused::MethodNotAllowed => ("method_not_allowed".to_string(), false),
-            MergeRefused::QueueRequired | MergeRefused::QueueRefused => {
-                ("queue_refused".to_string(), false)
-            }
+            MergeRefused::QueueRequired => ("queue_refused".to_string(), false),
+            MergeRefused::QueuePending => ("queue_pending".to_string(), true),
+            MergeRefused::QueueRefused => ("queue_refused".to_string(), false),
             MergeRefused::NoAccess => ("no_access".to_string(), false),
             MergeRefused::HeadMoved => unreachable!("handled above"),
             MergeRefused::Gh(g) => (gh_class(g), true),

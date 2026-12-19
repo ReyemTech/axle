@@ -190,7 +190,7 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
             "open the PR on GitHub to see what it needs."
         }
         MergeRefused::MethodNotAllowed => "check the repository's enabled merge methods on GitHub.",
-        MergeRefused::QueueRequired | MergeRefused::QueueRefused => {
+        MergeRefused::QueueRequired | MergeRefused::QueueRefused | MergeRefused::QueuePending => {
             "open the PR on GitHub to see what its merge queue needs."
         }
         MergeRefused::Forbidden => {
