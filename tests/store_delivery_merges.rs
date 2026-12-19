@@ -1185,14 +1185,16 @@ store_matrix!(
         let outcomes = store.delivery_merge_outcomes(&filter).await.unwrap();
         assert!(outcomes.iter().any(|o| o.reverted));
         assert!(outcomes.iter().any(|o| o.fixed_forward));
-        let merges: Vec<_> = futures::future::try_join_all((1..60).map(|n| async {
-            store
-                .delivery_merge(REPO, n)
-                .await?
-                .ok_or_else(|| axle::store::StoreError::Corrupt(format!("missing merge {n}")))
-        }))
-        .await
-        .unwrap();
+        let mut merges = Vec::new();
+        for n in 1..60 {
+            merges.push(
+                store
+                    .delivery_merge(REPO, n)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing merge {n}")),
+            );
+        }
         let days = store.delivery_followup_days(&filter).await.unwrap();
         for newer in 0..31 {
             for older in newer + 1..=31 {
