@@ -1317,13 +1317,19 @@ mod shipping {
             }),
         )
         .await;
-        assert_eq!(tags().await, ["Ready to merge · high risk"]);
-        assert_eq!(card_tags().await, ["Ready to merge · high risk"]);
+        assert_eq!(
+            tags().await,
+            ["Ready to merge · high risk · approval needed again"]
+        );
+        assert_eq!(
+            card_tags().await,
+            ["Ready to merge · high risk · approval needed again"]
+        );
         let page = app.get("/ui/board", Some(&cookie)).await;
         let tip = page.tips(&format!("{SHIPPING} [data-chip=ship-ready]"));
         assert_eq!(tip.len(), 1);
         assert!(
-            tip[0].contains("High risk: auto-merge leaves this merge to you"),
+            tip[0].contains("High risk; the owner needs to approve the current changes"),
             "{tip:?}"
         );
 

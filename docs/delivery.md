@@ -1222,7 +1222,11 @@ head does not settle an older thread; no change request, no unanswered request);
 `delivery.auto_merge_tiers` with the presets it names merged in (a renamed file counts with both paths, an incomplete file list is
 high risk); it is not a release PR (`release-plz-*`) unless
 `delivery.auto_merge_release_prs`; and GitHub's merge state is clean, or blocked only because
-the base has a merge queue.
+the base has a merge queue. A high-risk PR stops at gate 6 until you approve its current
+head on the task page. That approval is scoped to its changed files and declared task paths;
+a follow-up push within `delivery.approval_max_growth` (or the 20-line floor) keeps it, while
+an out-of-scope or larger change asks for approval again. You can withdraw an approval there
+at any time. Approval is an owner-only UI action and is never available to agent tokens.
 
 **Stacks.** The bottom PR (the one targeting the default branch) decides for its stack: the
 run is the bottom and each stacked PR above it, in order, while each clears its own gates.

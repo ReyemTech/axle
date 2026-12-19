@@ -342,6 +342,39 @@ async fn pause_needs_csrf_and_auto_merge_on() {
     assert!(!paused(&app).await);
 }
 
+#[tokio::test]
+async fn approval_is_csrf_checked_and_requires_a_complete_snapshot() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    let path = format!("/ui/tasks/{}/approval", task.id);
+    let csrf = csrf_for(&app, &cookie).await;
+    let no_csrf = app
+        .post_form(
+            &path,
+            Some(&cookie),
+            "pr=12&repo=acme%2Fplatform-infra&approved=true",
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    let incomplete = app
+        .post_form(
+            &path,
+            Some(&cookie),
+            &format!("csrf={csrf}&pr=12&repo=acme%2Fplatform-infra&approved=true"),
+        )
+        .await;
+    assert_eq!(incomplete.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let key = key(&app, 12);
+    assert!(
+        app.state
+            .store
+            .engine_marks_of_rule(axle::delivery::engine::approval::APPROVAL_MARK_RULE, &[key])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Records `reason` as PR `number`'s newest auto-merge decision.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
@@ -388,6 +421,7 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(state(&page, 12), ["undecided"], "{}", page.body);
     assert_eq!(state(&page, 13), ["undecided"]);
+    assert!(!page.text().contains("Approve merge"));
 
     // A later gate: high risk, with the globs listed.
     decide(
@@ -414,6 +448,12 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
     .await;
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(state(&page, 12), ["blocked"]);
+    assert!(page.text().contains("Approve merge"), "{}", page.body);
+    assert!(
+        page.text().contains("Approval needed again"),
+        "{}",
+        page.body
+    );
     assert_eq!(
         select_texts(&page, "#auto-merge-12 [data-chip=auto-merge-blocked]"),
         ["Waits"]
@@ -493,6 +533,62 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
         select_texts(&page, "#auto-merge-13 .auto-merge-reason"),
         ["PR #13 added to the merge queue by auto-merge"]
     );
+}
+
+#[tokio::test]
+async fn withdrawal_stays_available_for_a_standing_approval() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    let key = key(&app, 12);
+    decide(
+        &app,
+        &task,
+        12,
+        DecisionKind::Action,
+        Some("note_auto_merge_blocked"),
+        "auto-merge waits: gate 6",
+        ActionOutcome::Done,
+        json!({"reason":"PR #12 is high risk: `src/store/a.rs` matches `src/store/**`"}),
+    )
+    .await;
+    let detail = json!({
+        "approved": true,
+        "at": "2026-12-18T12:00:00Z",
+        "scope": {"head":"aa1", "files":[{"path":"src/store/a.rs", "additions":2, "deletions":0}], "complete":true, "paths":[], "lines":2}
+    });
+    app.state
+        .store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key,
+            head_sha: axle::delivery::engine::approval::APPROVAL_MARK_HEAD,
+            rule: axle::delivery::engine::approval::APPROVAL_MARK_RULE,
+            detail: &detail,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+
+    let path = format!("/ui/tasks/{}", task.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.text().contains("Approval needed again"));
+    assert!(page.text().contains("Withdraw approval"));
+
+    // A newer decision no longer asks for approval, but the owner can still withdraw it.
+    decide(
+        &app,
+        &task,
+        12,
+        DecisionKind::Action,
+        Some("note_auto_merge_blocked"),
+        "auto-merge waits: CI failing",
+        ActionOutcome::Done,
+        json!({"reason":"PR #12 CI is failing"}),
+    )
+    .await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(page.text().contains("Approved"));
+    assert!(page.text().contains("Withdraw approval"));
+    assert!(!page.text().contains("Approve merge"));
 }
 
 /// The store calls of one task page render.

@@ -387,10 +387,17 @@
         <li class="row auto-merge-row" id="auto-merge-{{ r.number }}" data-state="{{ r.state }}"{% if r.paused %} data-paused{% endif %}>
           <a class="pr-chip" href="{{ r.url }}" rel="noopener noreferrer" target="_blank">PR #{{ r.number }}</a>
           {% call ui::chip("auto-merge-" ~ r.state, r.label) %}{% endcall %}
+          {% if !r.approval.is_empty() %}{% call ui::chip("approval", r.approval) %}{% endcall %}{% if let Some(summary) = r.approval_follow_up %}<span class="muted">{{ summary }}</span>{% endif %}{% endif %}
           {% if r.paused %}{% call ui::chip("auto-merge-paused", "Auto-merge paused") %}{% endcall %}{% endif %}
           <span class="auto-merge-reason">{% call ui::reason(r.reason) %}{% endcall %}</span>
           {% if !r.globs.is_empty() %}<ul class="auto-merge-globs" aria-label="High-risk paths and the globs they matched">{% for g in r.globs %}<li class="mono">{{ g }}</li>{% endfor %}</ul>{% endif %}
           {% if let Some(token) = shell.csrf %}
+          {% if r.approval_action %}
+          <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/approval">
+            {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="pr" value="{{ r.number }}"><input type="hidden" name="repo" value="{{ r.repo }}"><input type="hidden" name="approved" value="true"><button type="submit" class="secondary">Approve merge</button>
+          </form>
+          {% endif %}
+          {% if r.can_withdraw_approval %}<form class="inline" method="post" action="/ui/tasks/{{ task.id }}/approval">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="pr" value="{{ r.number }}"><input type="hidden" name="repo" value="{{ r.repo }}"><input type="hidden" name="approved" value="false"><button type="submit" class="secondary">Withdraw approval</button></form>{% endif %}
           <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/auto-merge">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="pr" value="{{ r.number }}">
