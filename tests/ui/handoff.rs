@@ -802,6 +802,7 @@ async fn outdated_and_asked_again_lines() {
             project: a.project.as_ref().unwrap().id,
             trigger: HandoffTrigger::Human,
             by: HandoffBy::Human,
+            origin: None,
             task: None,
             context_percent: None,
             detail: Some(text::REASKED.to_string()),
@@ -855,6 +856,50 @@ async fn outdated_and_asked_again_lines() {
             "Asked again: the last handoff was outdated",
             "Handoff saved by claude-code@mac",
             "Waiting for you to type /clear"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn agent_started_handoff_lines() {
+    use axle::domain::HandoffOrigin;
+    let app = app().await;
+    let cookie = app.login().await;
+    let line = |id| format!("/ui/handoffs/{id}");
+    // At the user's request.
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let (h, _) = app
+        .state
+        .handoff
+        .save_as(a.session.id, "## Goal", Some(HandoffOrigin::User))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app.get(&line(h.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".handoff-line .handoff-line-text"),
+        [
+            "Handoff started by claude-code@mac at your request",
+            "Handoff saved by claude-code@mac"
+        ]
+    );
+    // Its context was full.
+    enable(&app).await;
+    let b = app.agent(INFRA, "linux", "claude-code").await;
+    context_at(&app, &b, 83.2).await;
+    let (h, _) = app
+        .state
+        .handoff
+        .save_as(b.session.id, "## Goal", Some(HandoffOrigin::Context))
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app.get(&line(h.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".handoff-line .handoff-line-text"),
+        [
+            "Handoff started by claude-code@linux: its context was full (83%)",
+            "Handoff saved by claude-code@linux"
         ]
     );
 }

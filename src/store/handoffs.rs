@@ -6,8 +6,8 @@
 use time::OffsetDateTime;
 
 use crate::domain::{
-    AgentId, HandoffBy, HandoffId, HandoffState, HandoffTrigger, PaneDriver, ProjectId, ResetMode,
-    SessionId, TaskId,
+    AgentId, HandoffBy, HandoffId, HandoffOrigin, HandoffState, HandoffTrigger, PaneDriver,
+    ProjectId, ResetMode, SessionId, TaskId,
 };
 
 /// The task statuses a session holds a task in: what re-keying moves.
@@ -50,6 +50,8 @@ pub struct Handoff {
     pub to_session_id: Option<SessionId>,
     pub trigger: HandoffTrigger,
     pub requested_by: HandoffBy,
+    /// Set when the agent started it itself (trigger and requested_by are then `human`).
+    pub origin: Option<HandoffOrigin>,
     /// The finished task (`task_done`).
     pub task_id: Option<TaskId>,
     pub state: HandoffState,
@@ -80,6 +82,8 @@ pub struct NewHandoff {
     pub project: ProjectId,
     pub trigger: HandoffTrigger,
     pub by: HandoffBy,
+    /// The agent started it itself.
+    pub origin: Option<HandoffOrigin>,
     pub task: Option<TaskId>,
     pub context_percent: Option<f64>,
     /// Why it was asked, when that is worth showing (a handoff asked again).

@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
 use axle::domain::{
-    Actor, Address, Adoption, Eligibility, HandoffBy, HandoffId, HandoffState, HandoffTrigger,
-    Importance, Message, MessageId, MessageKind, PaneDriver, ProjectId, ResetMode, SessionId, Task,
-    TaskEventKind, TaskStatus, TurnState, WakeChannel, WakeTrigger,
+    Actor, Address, Adoption, Eligibility, HandoffBy, HandoffId, HandoffOrigin, HandoffState,
+    HandoffTrigger, Importance, Message, MessageId, MessageKind, PaneDriver, ProjectId, ResetMode,
+    SessionId, Task, TaskEventKind, TaskStatus, TurnState, WakeChannel, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, Completion, NewTask, TaskService};
@@ -107,6 +107,7 @@ impl Env {
                 project: project_of(by),
                 trigger,
                 by: HandoffBy::Axle,
+                origin: None,
                 task: None,
                 context_percent: Some(72.0),
                 detail: None,
@@ -222,6 +223,39 @@ store_matrix!(
         assert!(env.request(&a, HandoffTrigger::Human).await.is_some());
     }
 );
+
+store_matrix!(origin_round_trips, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    for origin in [
+        None,
+        Some(HandoffOrigin::User),
+        Some(HandoffOrigin::Context),
+    ] {
+        let a = env.session("mac").await;
+        let h = env
+            .store
+            .create_handoff(&NewHandoff {
+                session: a.session.id,
+                agent: a.agent.id,
+                project: project_of(&a),
+                trigger: HandoffTrigger::Human,
+                by: HandoffBy::Human,
+                origin,
+                task: None,
+                context_percent: None,
+                detail: None,
+                now: env.now(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.origin, origin);
+        let saved = env.save(&h).await;
+        assert_eq!(saved.origin, origin);
+        let read = env.store.get_handoff(h.id).await.unwrap().unwrap();
+        assert_eq!(read.origin, origin);
+    }
+});
 
 store_matrix!(
     session_handoffs_live_index,
@@ -1548,6 +1582,7 @@ store_matrix!(
                 project: project_of(&a),
                 trigger: HandoffTrigger::Human,
                 by: HandoffBy::Human,
+                origin: None,
                 task: None,
                 context_percent: None,
                 detail: Some("Asked again: the last handoff was outdated".into()),

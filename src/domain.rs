@@ -2419,6 +2419,21 @@ text_enum!(HandoffBy {
     Human => "human",
 });
 
+/// Why an agent started a handoff itself, without Axle asking (`session_handoff`'s `reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffOrigin {
+    /// Its user asked for one in the session.
+    User,
+    /// Its context was full.
+    Context,
+}
+
+text_enum!(HandoffOrigin {
+    User => "user",
+    Context => "context",
+});
+
 /// A terminal multiplexer that can clear a session in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2474,6 +2489,9 @@ mod handoff_tests {
         }
         for b in [HandoffBy::Axle, HandoffBy::Human] {
             assert_eq!(b.as_str().parse::<HandoffBy>(), Ok(b));
+        }
+        for o in [HandoffOrigin::User, HandoffOrigin::Context] {
+            assert_eq!(o.as_str().parse::<HandoffOrigin>(), Ok(o));
         }
         for d in [PaneDriver::Herdr, PaneDriver::Tmux] {
             assert_eq!(d.as_str().parse::<PaneDriver>(), Ok(d));

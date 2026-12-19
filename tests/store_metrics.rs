@@ -94,6 +94,7 @@ impl Env {
                 project: project_of(by),
                 trigger: HandoffTrigger::Human,
                 by: HandoffBy::Human,
+                origin: None,
                 task: None,
                 context_percent: None,
                 detail: None,

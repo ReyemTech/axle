@@ -12,7 +12,9 @@ use time::{Duration, OffsetDateTime};
 use super::SessionCtx;
 use super::task_page::Stamp;
 use super::views::{Labels, ProjectLabel, UiError, UiResult, ago, html};
-use crate::domain::{HandoffBy, HandoffId, HandoffState, HandoffTrigger, ResetMode, SessionId};
+use crate::domain::{
+    HandoffBy, HandoffId, HandoffOrigin, HandoffState, HandoffTrigger, ResetMode, SessionId,
+};
 use crate::http::AppState;
 use crate::service::handoff::rules::CONTINUE_WINDOW;
 use crate::service::handoff::text;
@@ -39,6 +41,16 @@ pub fn state_word(state: HandoffState) -> &'static str {
 
 /// Why it was asked for, in words: "context 72%", "task axl-… finished", "asked by you".
 pub fn reason(h: &Handoff) -> String {
+    match h.origin {
+        Some(HandoffOrigin::User) => return "started by the agent at your request".to_string(),
+        Some(HandoffOrigin::Context) => {
+            return match h.context_percent {
+                Some(p) => format!("started by the agent: context {}%", p.round()),
+                None => "started by the agent: context full".to_string(),
+            };
+        }
+        None => {}
+    }
     match h.trigger {
         HandoffTrigger::Context => match h.context_percent {
             Some(p) => format!("context {}%", p.round()),
@@ -71,12 +83,24 @@ pub fn lines(h: &Handoff, agent: &str) -> Vec<(OffsetDateTime, String)> {
     let mut out = Vec::new();
     out.push((
         h.created_at,
-        match h.trigger {
-            HandoffTrigger::Human => match h.requested_by {
-                HandoffBy::Human => "Handoff asked by you".to_string(),
-                HandoffBy::Axle => "Handoff asked by Axle".to_string(),
+        match (h.origin, h.trigger) {
+            (Some(HandoffOrigin::User), _) => {
+                format!("Handoff started by {agent} at your request")
+            }
+            (Some(HandoffOrigin::Context), _) => match h.context_percent {
+                Some(p) => format!(
+                    "Handoff started by {agent}: its context was full ({}%)",
+                    p.round()
+                ),
+                None => format!("Handoff started by {agent}: its context was full"),
             },
-            _ => format!("Handoff asked ({})", reason(h)),
+            (None, trigger) => match trigger {
+                HandoffTrigger::Human => match h.requested_by {
+                    HandoffBy::Human => "Handoff asked by you".to_string(),
+                    HandoffBy::Axle => "Handoff asked by Axle".to_string(),
+                },
+                _ => format!("Handoff asked ({})", reason(h)),
+            },
         },
     ));
     // A handoff asked again keeps that as its detail until something else replaces it.

@@ -15,6 +15,10 @@ pub const COMPOSE_MAX: u32 = 2;
 pub const RESET_CONFIRM: Duration = Duration::minutes(2);
 /// How long after its save a handoff can still be matched to a new session.
 pub const REKEY_WINDOW: Duration = Duration::minutes(30);
+/// An agent may start a handoff for its context (`reason: "context"`) only when the last
+/// reading is at least this full. Low on purpose: readings arrive at the Stop hook, so the
+/// server's number lags a running turn.
+pub const CONTEXT_FLOOR: f64 = 40.0;
 /// A context reading older than this does not trigger a handoff.
 pub const CONTEXT_FRESH: Duration = Duration::minutes(10);
 /// The longest handoff body the agent may save.

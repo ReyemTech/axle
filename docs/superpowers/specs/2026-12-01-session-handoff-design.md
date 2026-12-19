@@ -62,8 +62,10 @@ Outside herdr the human types `/clear` and nothing else.
   still holds this exact harness session; anything else falls back to C.
 - **Killing work.** No reset with a turn running, a subagent open, a background shell or build
   the agent reported, a pending permission prompt or question, or a herdr pane not `idle`.
-- **Agent-initiated resets.** `session_handoff save` without an open request from Axle is
-  refused.
+- **Agent-initiated resets without a reason.** `session_handoff save` without an open request
+  from Axle is refused unless it names one: `reason: "user"` (the user asked in the session)
+  or `reason: "context"` (gated by `handoff.enabled`, `handoff.on_context` and a 40% floor).
+  Added by axl-c05b7e76; the row records it in `origin`.
 - **Loops.** One handoff per session per trigger episode; the context trigger re-arms only
   in the new session; a compose that is not saved expires after one retry.
 - **Losing the handoff.** Injection is at most once, but the body is kept and readable
@@ -222,9 +224,10 @@ time, session, agent, trigger and context % itself.
 
 `session_handoff { action: "save", body }` (new MCP tool, below): the body (≤ 32 KiB,
 trimmed, not empty) is stored, state `composing`/`requested` → `saved`, guarded on the state.
-Without a live handoff for the calling session the call is refused: "No handoff was
-requested for this session. Handoffs start from Axle (context, task done, or the owner's
-Hand off button)." The answer tells the agent what happens next, and so what to say:
+Without a live handoff for the calling session the call is refused unless it names a
+`reason` (`user` or `context`, see the non-goals): "No handoff was requested for this
+session. If your user asked for one, save with `reason: "user"`; if your context is full,
+with `reason: "context"`." The answer tells the agent what happens next, and so what to say:
 
 - A planned (driver available): "Saved. Axle will clear this session and continue in a fresh
   one with this handoff. End your turn now."
