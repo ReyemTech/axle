@@ -41,3 +41,17 @@ Reach Axle locally:
 
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "axle.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
 {{- end }}
+{{- if .Values.embeddings.enabled }}
+
+Findings search by meaning{{ if not (trim .Values.embeddings.externalEndpoint) }} (TEI runs as {{ include "axle.embeddingsName" . }}; its first start downloads {{ .Values.embeddings.model }}){{ end }}.
+Axle keeps it off until you set these once, as the owner, on the web UI's Settings page:
+
+  Findings search embeddings (findings.embeddings_provider) = openai
+  Embeddings endpoint        (findings.embeddings_endpoint) = {{ include "axle.embeddingsEndpoint" . }}
+  Embeddings model           (findings.embeddings_model)    = {{ .Values.embeddings.model }}
+
+and store a key ({{ if trim .Values.embeddings.externalEndpoint }}the endpoint's own{{ else }}TEI checks none, so any placeholder will do{{ end }}). This needs secretKeySecret{{ if not .Values.secretKeySecret.name }}, which is not set{{ end }}:
+
+  curl -X PUT -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" -H 'content-type: application/json' \
+    --data '{"api_key":"tei"}' "$AXL_URL/v1/admin/findings/embeddings/openai/key"
+{{- end }}

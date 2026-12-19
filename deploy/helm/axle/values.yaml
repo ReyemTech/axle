@@ -138,6 +138,56 @@ service:
   type: ClusterIP
   port: 7420
 
+# Findings search by meaning (docs/configuration.md#findings-embeddings). Enabled: the chart
+# runs Hugging Face Text Embeddings Inference (TEI, CPU image) as <fullname>-embeddings, a
+# Deployment and a ClusterIP Service on port 8080, which serves an OpenAI-compatible
+# POST /v1/embeddings. Axle's embeddings are database settings, not environment variables:
+# after install, point them at this service (NOTES.txt prints the exact steps). Disabled:
+# nothing is rendered and findings search stays keyword only.
+embeddings:
+  enabled: true
+  # An OpenAI-compatible endpoint you run elsewhere (e.g. http://tei.ml:8080). Set: the chart
+  # deploys no TEI and the install notes point Axle at this URL instead.
+  externalEndpoint: ""
+  # The model TEI serves and Axle asks for. bge-small-en-v1.5: 33M parameters, 384-dim
+  # vectors, about 130 MB, fast on CPU and strong for its size on English retrieval.
+  # Change it together with the findings.embeddings_model setting: that setting is what
+  # re-embeds every note; changing only this value mixes vectors from two models.
+  model: BAAI/bge-small-en-v1.5
+  image:
+    repository: ghcr.io/huggingface/text-embeddings-inference
+    # The CPU build (amd64 only).
+    tag: cpu-1.10.1
+    pullPolicy: IfNotPresent
+  # TEI's own node selector (not Axle's `nodeSelector`): the CPU image has no arm64 build.
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+  # The model cache (/data). Disabled: an emptyDir, so each new pod downloads the model from
+  # the Hugging Face Hub again. Enabled: a PVC kept across upgrades, Recreate strategy.
+  persistence:
+    enabled: false
+    size: 2Gi
+    # Leave empty for the cluster default storage class.
+    storageClass: ""
+  # GET /health answers once the model is loaded. The startup probe allows the first
+  # download up to periodSeconds x failureThreshold (10 min).
+  probes:
+    startup:
+      periodSeconds: 10
+      failureThreshold: 60
+    liveness:
+      periodSeconds: 10
+      failureThreshold: 3
+    readiness:
+      periodSeconds: 5
+      failureThreshold: 3
+
 # Prometheus metrics (docs/configuration.md#metrics). Enabled: the server opens a second
 # listener on metrics.port (AXL_METRICS_BIND=0.0.0.0:<port>) that serves only GET /metrics,
 # with no sign-in, behind its own <fullname>-metrics Service, always ClusterIP whatever

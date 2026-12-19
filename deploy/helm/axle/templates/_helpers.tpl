@@ -195,3 +195,30 @@ Anything else renders; the API server validates the quantity. A numeric zero is 
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/* The TEI embeddings objects' name: the fullname cut to 52 characters plus -embeddings. */}}
+{{- define "axle.embeddingsName" -}}
+{{- printf "%s-embeddings" (include "axle.fullname" . | trunc 52 | trimSuffix "-") }}
+{{- end }}
+
+{{/* TEI's selector labels: another name, so no Axle Service, PDB or spread selects its pods. */}}
+{{- define "axle.embeddingsSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "axle.name" . | trunc 52 | trimSuffix "-" }}-embeddings
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: embeddings
+{{- end }}
+
+{{- define "axle.embeddingsLabels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "axle.embeddingsSelectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/* The endpoint findings.embeddings_endpoint should name: the external one, else the in-chart TEI Service. */}}
+{{- define "axle.embeddingsEndpoint" -}}
+{{- with trim .Values.embeddings.externalEndpoint -}}
+{{- . -}}
+{{- else -}}
+http://{{ include "axle.embeddingsName" . }}.{{ .Release.Namespace }}.svc:8080
+{{- end -}}
+{{- end }}
