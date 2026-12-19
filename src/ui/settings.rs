@@ -951,6 +951,11 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             1 => "1 preset".into(),
             n => format!("{n} presets"),
         },
+        Kind::Schedules => match v.as_object().map_or(0, |o| o.len()) {
+            0 => "None".into(),
+            1 => "1 schedule".into(),
+            n => format!("{n} schedules"),
+        },
         Kind::LabelPolicy => {
             let mode = str_at(v, "mode").unwrap_or("shadow");
             let names = v
@@ -1272,6 +1277,16 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         // One group per preset, then an empty one: naming it adds a preset, clearing a
         // preset's name removes it.
         Kind::RiskPresets => preset_fields(v, &[]),
+        // Edited as JSON until it has a form of its own.
+        Kind::Schedules => vec![Field {
+            name: "value".into(),
+            label: "Schedules (JSON)",
+            control: "textarea",
+            value: serde_json::to_string_pretty(v).unwrap_or_default(),
+            placeholder: r#"{"triage": {"title": "Triage new issues", "when": "daily 09:00"}}"#,
+            rows: 8,
+            ..Field::default()
+        }],
         Kind::LabelPolicy => {
             let names = v
                 .get("names")
@@ -1580,7 +1595,11 @@ fn row(
         search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
         wide: matches!(
             e.spec.kind,
-            Kind::RiskTiers | Kind::RiskPresets | Kind::LabelPolicy | Kind::PlanningModels
+            Kind::RiskTiers
+                | Kind::RiskPresets
+                | Kind::LabelPolicy
+                | Kind::PlanningModels
+                | Kind::Schedules
         ),
         json: if matches!(
             e.spec.kind,
@@ -1666,7 +1685,8 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::Choice(_)
         | Kind::Text { .. }
         | Kind::Login
-        | Kind::Instructions => "value",
+        | Kind::Instructions
+        | Kind::Schedules => "value",
         // The empty group is always there, so `p0:name` is always posted.
         Kind::RiskPresets => "p0:name",
         Kind::LabelPolicy => "mode",
@@ -1788,6 +1808,11 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             crate::settings::risk_presets_from_fields(&groups)
                 .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?
         }
+        Kind::Schedules => serde_json::from_str(get("value")).map_err(|e| {
+            UiError::Invalid(format!(
+                "Not saved: the schedules are not valid JSON ({e})."
+            ))
+        })?,
         Kind::RiskPresets => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!("Not saved: the presets are not valid JSON ({e})."))
         })?,
