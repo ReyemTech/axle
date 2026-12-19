@@ -746,16 +746,21 @@ types "continue". The flow, one record per handoff, visible in the UI:
      get`, the session id compared hashed) and is not waiting on a prompt, waits for the pane
      to be idle, checks again (the agent must be idle right then), then runs `herdr agent prompt
      <pane> /clear`. The SessionStart
-     of the clear confirms it.
+     of the clear confirms it. Codex fires its SessionStart hook only with the next prompt,
+     so for a Codex pane the driver then waits up to 5 seconds for the pane to be idle and
+     submits the fixed prompt **Axle: continue from the session handoff. Start with its Next
+     steps.**, which loads the handoff and starts the fresh session's first turn.
    - **In a tmux pane**, only with `handoff.driver = tmux` (opt-in, unverified): the pane's
      process must be the harness or one of its ancestors and the hooks must report the turn
-     idle; then `tmux send-keys` types `/clear`, on the tmux server `$TMUX` names (so a
+     idle; then `tmux send-keys` types `/clear` (and for Codex the same follow-up prompt), on
+     the tmux server `$TMUX` names (so a
      `tmux -L <name>` or `-S <path>` server works). tmux started inside a herdr pane counts
      as tmux: the innermost multiplexer is the one the harness runs in.
    - **Otherwise, or whenever anything is in doubt** (the pane holds another session, it is
      blocked on a question, the driver fails, or no new session appears within 2 minutes),
      it is you: Needs you shows **Handoff ready — type /clear in claude-code on mac**; type
-     `/clear` in that session. A driver never types anything but `/clear`.
+     `/clear` in that session. A driver never types anything but `/clear` and, for Codex,
+     that one fixed follow-up prompt.
 4. **Consumed.** The fresh session's SessionStart hook injects the handoff once, framed as the
    agent's words, after the rules; a body over 12 KiB is cut with a pointer to
    `session_handoff read`. Its tasks, leases, open subagents, pending wakes and unread session
@@ -775,8 +780,9 @@ wake runs a turn), the handoff is **outdated**: Axle cancels it ("Outdated: the 
 working") and never loads it into a fresh session, so a later `/clear` starts clean rather
 than from stale notes. It then asks for a new handoff once, while the reason still holds
 (your request always; a full context while it is still over the threshold; a finished task
-while the session still holds no other). A second outdated handoff in a row is only
-cancelled. Clearing a session before its handoff is saved cancels the request.
+while the session still holds no other). The new request shows a context reading only when
+it is newer than the cancelled request (after a Codex `/clear`, the older one is the old
+thread's). A second outdated handoff in a row is only cancelled. Clearing a session before its handoff is saved cancels the request.
 
 ## Findings
 

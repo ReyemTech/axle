@@ -230,11 +230,13 @@ impl HandoffService {
         by: HandoffBy,
         task: Option<TaskId>,
     ) -> StoreResult<Result<Handoff, RequestError>> {
-        self.ask(session, trigger, by, task, None, None).await
+        self.ask(session, trigger, by, task, None, None, None).await
     }
 
     /// [`Self::request`], with the new handoff's `detail`, and its `origin` when the agent
-    /// started it itself.
+    /// started it itself. A context reading taken at or before `fresh_after` is not shown in
+    /// the new handoff (it may predate a clear).
+    #[allow(clippy::too_many_arguments)]
     async fn ask(
         &self,
         session: SessionId,
@@ -243,6 +245,7 @@ impl HandoffService {
         task: Option<TaskId>,
         detail: Option<&str>,
         origin: Option<HandoffOrigin>,
+        fresh_after: Option<OffsetDateTime>,
     ) -> StoreResult<Result<Handoff, RequestError>> {
         let now = self.clock.now();
         let Some(s) = self.store.get_session(session).await? else {
@@ -281,7 +284,9 @@ impl HandoffService {
             .await?
             .into_iter()
             .next()
-            .and_then(|r| r.context.map(|c| c.percent));
+            .and_then(|r| r.context)
+            .filter(|c| fresh_after.is_none_or(|after| c.at > after))
+            .map(|c| c.percent);
         let created = self
             .store
             .create_handoff(&NewHandoff {
@@ -445,6 +450,7 @@ impl HandoffService {
                 None,
                 None,
                 Some(origin),
+                None,
             )
             .await?;
         Ok(match asked {
@@ -1181,6 +1187,15 @@ impl HandoffService {
                     cancelled.task_id,
                     Some(text::REASKED),
                     None,
+                    // A reading from before the cancelled handoff was reset (or saved) may
+                    // be the cleared context's (Codex keeps its Axle session through
+                    // `/clear`): only a newer one is shown.
+                    Some(
+                        cancelled
+                            .reset_at
+                            .or(cancelled.saved_at)
+                            .unwrap_or(cancelled.created_at),
+                    ),
                 )
                 .await?;
         }

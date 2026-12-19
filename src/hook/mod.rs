@@ -667,17 +667,21 @@ pub async fn run(
     // report (heartbeat and delegations) run alongside the event's own work, inside the same
     // budget; only an ambiguous SessionStart binding changes what the hook prints.
     let report = activity_body(event, harness, stdin);
+    // SessionStart decides whether its Codex thread may consume a handoff from the binding,
+    // so it waits for this (`session_start_extra`) instead of reading a file it may race.
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let codex = async {
-        if harness == Harness::Codex
+        let binding = if harness == Harness::Codex
             && matches!(
                 event,
                 Event::SessionStart | Event::PostToolUse | Event::Stop
-            )
-        {
+            ) {
             remember_codex_thread(event, stdin, home, env).await
         } else {
             CodexBinding::NotApplicable
-        }
+        };
+        let _ = bound_tx.send(binding);
+        binding
     };
     // Antigravity's idle wake is a background `axl watch --once` the agent starts: the
     // model call after the watcher is gone is told to start it, once per gap.
@@ -702,7 +706,7 @@ pub async fn run(
         report_activity(harness, stdin, home, env_token, "activity", report).await;
     };
     let (mut out, (), binding, watch, pushed) = tokio::join!(
-        handle(event, harness, stdin, home, env, env_token),
+        handle(event, harness, stdin, home, env, env_token, bound_rx),
         activity,
         codex,
         watch,
@@ -794,6 +798,7 @@ async fn handle(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     env_token: Option<&str>,
+    binding: tokio::sync::oneshot::Receiver<CodexBinding>,
 ) -> Output {
     match event {
         // Activity only (`report_activity`).
@@ -812,7 +817,7 @@ async fn handle(
         // rules file (`trigger: always_on`): SessionStart only registers the session, and
         // mail comes with the PreInvocation just after it.
         Event::SessionStart if harness == Harness::Antigravity => Output::default(),
-        Event::SessionStart => session_start(harness, stdin, home, env, env_token).await,
+        Event::SessionStart => session_start(harness, stdin, home, env, env_token, binding).await,
         Event::PreCompact => Output {
             stdout: None,
             stderr: pre_compact(harness, stdin, home, env_token).await.err(),
@@ -1554,7 +1559,13 @@ async fn remember_codex_thread(
         && several();
     if session.is_none() && probes {
         let bin = crate::bridge::adapters::codex::find_codex(env("PATH").as_deref());
-        if probe_thread(&bin, &thread, PROBE_BUDGET).await {
+        // At SessionStart the probe ends before the handoff consume decision stops waiting
+        // for the binding (`session_start_extra`), so a bound thread is never sent unbound.
+        let limit = match event {
+            Event::SessionStart => PROBE_BUDGET.min(network_budget() * 3 / 5),
+            _ => PROBE_BUDGET,
+        };
+        if probe_thread(&bin, &thread, limit).await {
             session = codex_binding::resolve(home, pid, &thread, &Evidence::MetaOnly);
         }
     }
@@ -1653,12 +1664,13 @@ async fn session_start(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     env_token: Option<&str>,
+    binding: tokio::sync::oneshot::Receiver<CodexBinding>,
 ) -> Output {
     let input = StartInput::read(stdin);
     let full_rules = !matches!(input.source.as_deref(), Some("compact" | "resume"));
     let locator = crate::bridge::drivers::Locator::from_env(&|k| env(k));
     let (found, notices) = tokio::join!(
-        session_start_extra(harness, &input, locator, home, env_token),
+        session_start_extra(harness, &input, locator, home, env_token, binding),
         upgrade_notices(harness, &input, home, env),
     );
     let (mut extra, mut stderr) = match found {
@@ -2000,6 +2012,7 @@ async fn session_start_extra(
     locator: Option<crate::bridge::drivers::Locator>,
     home: Option<&Path>,
     env_token: Option<&str>,
+    binding: tokio::sync::oneshot::Receiver<CodexBinding>,
 ) -> Result<(StartExtra, Option<String>), String> {
     let Some(home) = home else {
         return Ok((StartExtra::default(), None));
@@ -2038,13 +2051,7 @@ async fn session_start_extra(
         locator: locator
             .as_ref()
             .map(|l| json!({"driver": l.driver, "pane_id": l.pane_id})),
-        // Codex threads under one app-server share this pid's session file, which names
-        // whichever bridge wrote it last: only a thread bound to exactly that bridge may
-        // receive its handoff.
-        consume_handoff: harness != Harness::Codex
-            || input.session_id.as_deref().is_some_and(|thread| {
-                crate::bridge::codex_binding::bound_to(home, pid, info.session_id, thread)
-            }),
+        consume_handoff: harness != Harness::Codex,
     };
     // Settings are optional and need the project, so they get what is left of the same
     // budget afterwards: a slow settings read costs only the opening prompt.
@@ -2059,6 +2066,32 @@ async fn session_start_extra(
                 let ws = match input.folder() {
                     Some(f) => Some(crate::bridge::workspace::detect(&f).await),
                     None => None,
+                };
+                // Codex threads under one app-server share this pid's session file, which
+                // names whichever bridge wrote it last: only a thread bound to exactly that
+                // bridge may receive its handoff. The binding (and its bind probe) runs
+                // beside this hook, so wait for it, leaving the resume call part of the
+                // budget; past that, nothing is consumed.
+                let start = if harness == Harness::Codex {
+                    // The probe's own limit at SessionStart is 3/5 of the budget, so this
+                    // outlasts it and leaves the resume call 1/5.
+                    let by = deadline - network_budget() / 5;
+                    let bound = tokio::time::timeout_at(by, binding).await;
+                    let consume_handoff = matches!(bound, Ok(Ok(CodexBinding::Bound)))
+                        && input.session_id.as_deref().is_some_and(|thread| {
+                            crate::bridge::codex_binding::bound_to(
+                                home,
+                                pid,
+                                info.session_id,
+                                thread,
+                            )
+                        });
+                    StartFacts {
+                        consume_handoff,
+                        ..start.clone()
+                    }
+                } else {
+                    start.clone()
                 };
                 match post_resume(&client, &info, &token, ws, input.source.as_deref(), &start).await
                 {
@@ -2398,6 +2431,7 @@ async fn pre_compact(
 
 /// `POST /v1/resume` with the detected workspace; `Ok(None)` for a server without it (404).
 /// What SessionStart tells the server about where the session runs (session handoff).
+#[derive(Clone)]
 struct StartFacts {
     harness_session: Option<String>,
     harness_pid: u32,

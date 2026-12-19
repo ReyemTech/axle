@@ -1,8 +1,10 @@
 //! Pane drivers (session handoff, "Reset"): clear a session in place by typing `/clear`
 //! into the terminal pane its harness runs in. herdr is verified (the pane names the
 //! harness's own session); tmux is opt-in and unverified (only the pane's process ancestry
-//! is checked). A driver types only the fixed `/clear`, and only after it verified the pane
-//! and waited for it to be idle; any doubt is a refusal, and the server asks the human.
+//! is checked). A driver types only fixed texts: `/clear`, and for a harness that starts no
+//! turn by itself after a clear (Codex fires its SessionStart hook only with the next
+//! prompt) the fixed follow-up `text::CLEAR_FOLLOW_UP`. It types only after it verified the
+//! pane and waited for it to be idle; any doubt is a refusal, and the server asks the human.
 
 pub mod herdr;
 pub mod tmux;
@@ -17,6 +19,12 @@ use crate::domain::PaneDriver;
 
 /// How long a driver waits for the pane to go idle before it refuses.
 pub const IDLE_WAIT: Duration = Duration::from_secs(30);
+/// How long the driver waits after `/clear` before it waits for idle again and types the
+/// follow-up: the harness needs a moment to start the fresh session.
+pub const FOLLOW_UP_SETTLE: Duration = Duration::from_millis(500);
+/// How long the driver waits for the cleared pane to be idle before it types the follow-up;
+/// past it the follow-up is skipped (the server falls back to the human).
+pub const FOLLOW_UP_WAIT: Duration = Duration::from_secs(5);
 /// How long one driver command (`pane get`, `send-keys`, …) may take before it counts as
 /// failed and is killed; the idle wait gets its own limit on top.
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(10);
@@ -83,8 +91,12 @@ pub trait Driver: Send + Sync {
     async fn verify_idle(&self, expect: Option<&str>) -> Verify;
     /// Waits up to `limit` for the pane's agent to be idle; whether it is.
     async fn wait_idle(&self, limit: Duration) -> bool;
+    /// Submits the fixed `text` as a prompt in the pane.
+    async fn prompt(&self, text: &str) -> ResetOutcome;
     /// Types `/clear` into the pane.
-    async fn clear(&self) -> ResetOutcome;
+    async fn clear(&self) -> ResetOutcome {
+        self.prompt("/clear").await
+    }
 }
 
 /// Where the harness runs, as its SessionStart hook saw it (`<pid>.pane.json`, 0600). Never
@@ -199,12 +211,15 @@ pub fn locate(
 
 /// Verifies the pane, waits for it to be idle, verifies it again, asks the server whether
 /// the reset is still wanted, then types `/clear`. Nothing is typed unless every step
-/// passed.
+/// passed. With a `follow_up` (a fixed text, for a harness that starts no turn by itself
+/// after a clear), it then waits briefly for the cleared pane to be idle and submits it; a
+/// pane that does not go idle gets no follow-up (it is still `Sent`: the clear happened).
 pub async fn run_reset(
     d: &dyn Driver,
     expect: Option<&str>,
     idle_wait: Duration,
     authorize: &dyn Authorize,
+    follow_up: Option<&str>,
 ) -> ResetOutcome {
     let checked = |v: Verify| match v {
         Verify::Ok => None,
@@ -245,7 +260,20 @@ pub async fn run_reset(
     if !authorize.still_wanted().await {
         return ResetOutcome::Refused("the reset is no longer wanted (handoff cancelled)".into());
     }
-    d.clear().await
+    let cleared = d.clear().await;
+    let Some(text) = follow_up.filter(|_| cleared == ResetOutcome::Sent) else {
+        return cleared;
+    };
+    tokio::time::sleep(FOLLOW_UP_SETTLE).await;
+    if !d.wait_idle(FOLLOW_UP_WAIT).await {
+        return cleared;
+    }
+    match d.prompt(text).await {
+        ResetOutcome::Failed(why) => {
+            ResetOutcome::Failed(format!("cleared, but the follow-up prompt failed: {why}"))
+        }
+        _ => cleared,
+    }
 }
 
 /// Runs `bin args`, with `envs` added, in its own process group (so it finishes even if

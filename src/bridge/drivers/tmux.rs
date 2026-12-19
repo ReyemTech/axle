@@ -1,6 +1,6 @@
 //! tmux (opt-in, unverified): the pane's process must be the harness or one of its
 //! ancestors (tmux cannot name the Claude session), the hooks' turn file must say idle, and
-//! `send-keys` types `/clear` then Enter.
+//! `send-keys` types `/clear` (or the follow-up prompt) then Enter.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -146,8 +146,8 @@ impl Driver for Tmux {
         }
     }
 
-    async fn clear(&self) -> ResetOutcome {
-        for keys in [&["-l", "/clear"][..], &["Enter"][..]] {
+    async fn prompt(&self, text: &str) -> ResetOutcome {
+        for keys in [&["-l", text][..], &["Enter"][..]] {
             let mut args = self.argv(&["send-keys", "-t", self.pane.as_str()]);
             args.extend_from_slice(keys);
             match super::run(&self.bin, &args, &[], self.limit).await {

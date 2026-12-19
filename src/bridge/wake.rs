@@ -1455,7 +1455,8 @@ impl crate::bridge::drivers::Authorize for StillWanted<'_> {
 
 /// Runs one reset through this pane's driver and reports it. Nothing is typed unless the
 /// pane verified as holding this session and went idle; any doubt is a refusal, and the
-/// server asks the human to type `/clear` instead.
+/// server asks the human to type `/clear` instead. A Codex pane also gets the fixed
+/// follow-up prompt after the clear (`text::clear_follow_up`).
 async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
     use crate::bridge::drivers::{IDLE_WAIT, ResetOutcome, run_reset};
     let outcome = match bridge.pane_driver() {
@@ -1467,7 +1468,9 @@ async fn reset(bridge: &Bridge, http: &reqwest::Client, r: &ResetData) {
         )),
         Some(d) => {
             let ask = StillWanted { bridge, http, r };
-            run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT, &ask).await
+            let follow_up =
+                crate::service::handoff::text::clear_follow_up(&bridge.inner.config.harness);
+            run_reset(d.as_ref(), r.expect.as_deref(), IDLE_WAIT, &ask, follow_up).await
         }
     };
     let (name, detail) = outcome.report();

@@ -91,6 +91,17 @@ pub const CLEARED_UNSAVED: &str = "Cleared before the handoff was saved";
 pub const CONTINUE: &str =
     "Axle: you are continuing from the session handoff above. Start with its Next steps.";
 
+/// What a pane driver types right after `/clear` for a harness that starts no turn by itself
+/// after a clear: Codex fires its SessionStart hook (which loads the handoff) only with the
+/// next prompt, so without one the fresh session waits for the human.
+pub const CLEAR_FOLLOW_UP: &str = "Axle: continue from the session handoff. Start with its \
+                                   Next steps.";
+
+/// Whether a pane driver types [`CLEAR_FOLLOW_UP`] after `/clear` for `harness`.
+pub fn clear_follow_up(harness: &str) -> Option<&'static str> {
+    (harness == "codex").then_some(CLEAR_FOLLOW_UP)
+}
+
 /// The line that ends a handoff body cut for injection.
 pub const CONTINUES: &str =
     "The handoff continues: call `session_handoff` with `action: \"read\"` for the full text.";

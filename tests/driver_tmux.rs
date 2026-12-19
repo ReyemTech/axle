@@ -83,7 +83,10 @@ async fn tmux_own_pane_clears() {
     let dir = Dir::new();
     // The pane's process is an ancestor of the harness (this test's parent).
     let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle);
-    assert_eq!(run_reset(&t, None, WAIT, &Yes).await, ResetOutcome::Sent);
+    assert_eq!(
+        run_reset(&t, None, WAIT, &Yes, None).await,
+        ResetOutcome::Sent
+    );
     assert_eq!(
         argv(&dir),
         [
@@ -91,6 +94,28 @@ async fn tmux_own_pane_clears() {
             "display-message -p -t %3 #{pane_pid}",
             "send-keys -t %3 -l /clear",
             "send-keys -t %3 Enter",
+        ]
+    );
+}
+
+// A Codex pane also gets the fixed follow-up prompt after `/clear` (its SessionStart fires
+// only with the next prompt); Claude Code gets `/clear` only (`tmux_own_pane_clears`).
+#[tokio::test]
+async fn tmux_codex_reset_clears_then_submits_the_follow_up() {
+    use axle::service::handoff::text::{CLEAR_FOLLOW_UP, clear_follow_up};
+    let dir = Dir::new();
+    let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle);
+    let out = run_reset(&t, None, WAIT, &Yes, clear_follow_up("codex")).await;
+    assert_eq!(out, ResetOutcome::Sent);
+    assert_eq!(
+        argv(&dir),
+        [
+            "display-message -p -t %3 #{pane_pid}".to_string(),
+            "display-message -p -t %3 #{pane_pid}".to_string(),
+            "send-keys -t %3 -l /clear".to_string(),
+            "send-keys -t %3 Enter".to_string(),
+            format!("send-keys -t %3 -l {CLEAR_FOLLOW_UP}"),
+            "send-keys -t %3 Enter".to_string(),
         ]
     );
 }
@@ -103,7 +128,10 @@ async fn tmux_on_a_named_socket_addresses_that_server() {
         socket: Some("/tmp/tmux-501/work".into()),
         ..tmux(&dir, std::os::unix::process::parent_id(), TurnState::Idle)
     };
-    assert_eq!(run_reset(&t, None, WAIT, &Yes).await, ResetOutcome::Sent);
+    assert_eq!(
+        run_reset(&t, None, WAIT, &Yes, None).await,
+        ResetOutcome::Sent
+    );
     assert_eq!(
         argv(&dir),
         [
@@ -124,14 +152,14 @@ async fn tmux_foreign_pane_refused() {
         .spawn()
         .unwrap();
     let t = tmux(&dir, other.id(), TurnState::Idle);
-    let out = run_reset(&t, None, WAIT, &Yes).await;
+    let out = run_reset(&t, None, WAIT, &Yes, None).await;
     let _ = other.kill();
     let _ = other.wait();
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     // pid 1 is everyone's ancestor: never taken as a match.
     let t = tmux(&dir, 1, TurnState::Idle);
     assert!(matches!(
-        run_reset(&t, None, WAIT, &Yes).await,
+        run_reset(&t, None, WAIT, &Yes, None).await,
         ResetOutcome::Refused(_)
     ));
     assert!(
@@ -145,7 +173,7 @@ async fn tmux_foreign_pane_refused() {
 async fn tmux_busy_turn_waits() {
     let dir = Dir::new();
     let t = tmux(&dir, std::os::unix::process::parent_id(), TurnState::Busy);
-    let out = run_reset(&t, None, WAIT, &Yes).await;
+    let out = run_reset(&t, None, WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(argv(&dir).iter().all(|l| !l.starts_with("send-keys")));
 }
@@ -162,7 +190,7 @@ async fn tmux_busy_after_the_wait_types_nothing() {
     );
     let bin = common::fake_bin::fake_bin(&dir.0, "tmux", &busy_after);
     let t = Tmux { bin, ..t };
-    let out = run_reset(&t, None, WAIT, &Yes).await;
+    let out = run_reset(&t, None, WAIT, &Yes, None).await;
     assert!(matches!(out, ResetOutcome::Refused(_)), "{out:?}");
     assert!(
         argv(&dir).iter().all(|l| !l.starts_with("send-keys")),

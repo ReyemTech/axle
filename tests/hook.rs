@@ -3634,6 +3634,60 @@ async fn codex_session_start_consumes_a_handoff_only_for_its_bound_thread() {
     );
 }
 
+// After Codex's `/clear` the fresh thread's first SessionStart has to bind it (with the bind
+// probe, under a shared daemon with several bridges) before it may consume the handoff: the
+// consume decision waits for that binding instead of racing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_session_start_after_clear_consumes_once_the_probe_binds() {
+    use axle::bridge::session_file::{read_wake, session_wake_path};
+    let (server, bodies) = resume_server().await;
+    let home = TempDir::new();
+    let scratch = ProbeScratch::new();
+    let pid = std::process::id();
+    let (own, other) = (SessionId::new(), SessionId::new());
+    std::fs::create_dir_all(home.0.join(".axl").join("sessions")).unwrap();
+    let mut bridges = [
+        live_bridge(&home.0, pid, own),
+        live_bridge(&home.0, pid, other),
+    ];
+    write_session_for(&home.0, own, &server, "p", "codex");
+    let _stub = StubDaemon::start(
+        &scratch,
+        &home.0,
+        pid,
+        vec![("thr_new", own)],
+        ProbeMode::Route,
+    );
+    let clear = CODEX_SESSION_START
+        .replace("\"startup\"", "\"clear\"")
+        .replace("thr_123", "thr_new");
+    let path = scratch.path_env();
+    let o = tokio::task::spawn_blocking({
+        let h = home.0.clone();
+        move || {
+            hook_envs(
+                &h,
+                &["session-start", "--harness", "codex"],
+                &clear,
+                Some("tok"),
+                &[("PATH", path.as_str()), SLOW_OK[0]],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{o:?}");
+    let wake = read_wake(&session_wake_path(&home.0, pid, own)).expect("bound to own");
+    assert_eq!(wake.codex().unwrap().0, "thr_new");
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["source"], "clear", "{}", sent[0]);
+    assert_eq!(sent[0]["consume_handoff"], true, "{}", sent[0]);
+    for c in &mut bridges {
+        let _ = (c.kill(), c.wait());
+    }
+}
+
 /// A stand-in server: an empty inbox, and `/v1/handoff/check` recorded and answered with a
 /// compose text.
 async fn compose_server() -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
