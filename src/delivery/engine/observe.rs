@@ -1533,6 +1533,7 @@ mod known_tests {
         let k = known_of(&listed);
         let got = k.files.expect("the listed files are carried");
         assert!(!got.complete);
+        assert!(got.hunks.is_none(), "legacy snapshots predate hunk storage");
         assert_eq!(
             got.files,
             vec![ChangedFile {

@@ -159,9 +159,40 @@ store_matrix!(
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].head.as_str(), &rows[0].set), (SHA2, &second));
 
+        // A later PR observation at a new head replaces old hook ranges. PR patch bases
+        // are unknown, so this invalidates the stale set without making ranges comparable.
+        let mut pr_set = set("src/c.rs", &[[2, 5]]);
+        pr_set.base = None;
+        let newer = T0 + Duration::minutes(10);
+        assert!(
+            write(
+                &*store,
+                task,
+                "feat/a",
+                "3333333333333333333333333333333333333333",
+                HunkSource::Pr,
+                &pr_set,
+                newer,
+            )
+            .await
+        );
+        let rows = store.task_branch_hunks(task).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].head.as_str(), rows[0].source, &rows[0].set),
+            (
+                "3333333333333333333333333333333333333333",
+                HunkSource::Pr,
+                &pr_set,
+            )
+        );
+
         // A write observed before the stored one never moves the set back.
         assert!(!write(&*store, task, "feat/a", SHA1, HunkSource::Hook, &first, T0).await);
-        assert_eq!(store.task_branch_hunks(task).await.unwrap()[0].head, SHA2);
+        assert_eq!(
+            store.task_branch_hunks(task).await.unwrap()[0].head,
+            "3333333333333333333333333333333333333333"
+        );
     }
 );
 
@@ -595,16 +626,19 @@ store_matrix!(
         let project = me.project.as_ref().unwrap().id;
         let parent = env.claimed(&me).await.id;
         let child = env.claimed(&me).await.id;
+        let partner = env.claimed(&me).await.id;
         let s = set("src/a.rs", &[[1, 2]]);
         for (t, branch) in [
             (parent, "feat/parent"),
             (parent, "feat/old"),
             (child, "feat/child"),
+            (partner, "feat/partner"),
         ] {
             assert!(write(&*store, t, branch, SHA1, HunkSource::Hook, &s, T0).await);
         }
         pr(&*store, parent, 1, "feat/parent", "main", PrState::Open).await;
         pr(&*store, parent, 2, "feat/old", "main", PrState::Merged).await;
+        pr(&*store, partner, 5, "feat/partner", "main", PrState::Open).await;
         // Stacked on the parent's PR: its lines are against `feat/parent`.
         pr(
             &*store,
@@ -615,14 +649,24 @@ store_matrix!(
             PrState::Open,
         )
         .await;
-        let got: Vec<_> = store
-            .live_branch_hunks(Some(project))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, r)| (r.task, r.branch))
+        let got = store.live_branch_hunks(Some(project)).await.unwrap();
+        let live: Vec<_> = got
+            .iter()
+            .map(|(_, r)| (r.task, r.branch.clone()))
             .collect();
-        assert_eq!(got, vec![(parent, "feat/parent".to_string())]);
+        assert_eq!(
+            live,
+            vec![
+                (parent, "feat/parent".to_string()),
+                (partner, "feat/partner".to_string()),
+            ]
+        );
+        let pairs = axle::service::region_overlap::pairs(&got);
+        assert!(pairs.iter().any(|p| (p.a, p.b) == (parent, partner)));
+        assert!(
+            pairs.iter().all(|p| (p.a, p.b) != (child, partner)),
+            "the stacked child's inherited hunks must not create a child/partner pair"
+        );
         // A branch whose closed PR was followed by an open one from it stays.
         pr(&*store, parent, 4, "feat/old", "main", PrState::Open).await;
         let got: Vec<_> = store
@@ -632,7 +676,14 @@ store_matrix!(
             .into_iter()
             .map(|(_, r)| r.branch)
             .collect();
-        assert_eq!(got, vec!["feat/old".to_string(), "feat/parent".to_string()]);
+        assert_eq!(
+            got,
+            vec![
+                "feat/old".to_string(),
+                "feat/parent".to_string(),
+                "feat/partner".to_string()
+            ]
+        );
     }
 );
 

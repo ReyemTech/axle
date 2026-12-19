@@ -1336,12 +1336,13 @@ impl Projector {
                 )
                 .await?;
         }
-        // NOTE: a PR whose stored snapshot already carried its file list before hunks were
-        // read gets none until its head (or target) moves and the files are read again.
-        // Follow-up: read them once for such PRs.
-        // The branch's changed hunks from the PR's patches (pushes from machines without
-        // the hook), at a new head, a head whose files were not yet applied, or once first
-        // read. The store keeps a newer set, and the hook's over a PR's at the same head.
+        // Older snapshots may have a listed file set without hunks. Re-read those once;
+        // the forge snapshot will then carry the hunks at this same head and target.
+        // PR patch ranges have no known merge-base SHA, so they cannot participate in
+        // range comparisons. Still record them at a new PR head: this replaces a stale
+        // hook set from the previous head when the branch was pushed without the hook.
+        // The unknown base keeps the PR set out of comparisons, and a hook set at this
+        // same head remains preferred if it arrives later.
         if fresh(SnapField::Files)
             && let Some(set) = &snap.change.hunks
             && (new_head || stale || previous.is_none_or(|p| p.change.hunks.is_none()))

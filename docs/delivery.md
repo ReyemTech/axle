@@ -156,11 +156,12 @@ feed it:
   budget left past 1.2 s kept for sending the report, skipped under 300 ms; 64 Rust files
   read, 8 MiB of diff, 300 files and 64 KiB sent) and fail-open: any failure, even a crash
   of the read, sends the report without it.
-- **A linked PR's patches,** for pushes from machines without the hook. When the delivery
-  engine reads a PR's files it derives the ranges from GitHub's per-file patches. No file
-  content is at hand there, so every range, Rust included, widens by 5 lines; a file
-  GitHub shows no patch for (binary or too large) is left out and the set is marked
-  truncated.
+- **A linked PR's patches** are read to refresh its changed-file list and migrate older
+  snapshots that have no patch data. GitHub does not expose the patch's merge-base SHA, so
+  these ranges are not used for region comparisons. When a PR advances to a new head,
+  storing its unknown-base patch set replaces any hook ranges recorded for the previous
+  head; that prevents stale ranges from continuing to trigger overlap warnings. If the hook
+  reports ranges for that same head, the known-base hook set remains preferred.
 
 A newer set (a later read time) replaces the stored one for another head, or for the same
 head from the same source (a retargeted PR's patches change without a new head); at the
@@ -168,14 +169,16 @@ same head the hook's set replaces a PR's whichever was read first, never the rev
 
 ### Region overlap
 
-Each time a task's hunks change (a push report, or a PR's patches read at a new head), Axle
-compares them with the hunks of every other live task in the project: tasks not `done` or
+Each time a task's comparable hunks change (a fresh push report), Axle compares them with the
+hunks of every other live task in the project: tasks not `done` or
 `cancelled`, leaving out a branch whose PR merged or closed, or is stacked on another task's open
 PR (already ordered; its lines are not against the default branch). It compares on read,
-nothing extra is stored. Line numbers are compared as they are: two branches cut from
-different commits of the default branch are compared as if from the same one, which is close
-unless the default branch changed that file in between. Files are matched by their path at the merge base (a rename's old path), and
-for each pair of tasks the worst kind over all their branches counts:
+nothing extra is stored. A comparison is made only when both sets have the same known merge-base
+commit; sets with an unknown or different base are skipped because their line numbers may not
+refer to the same file contents. This means branch overlap warnings need a hook push report
+for each branch whose ranges share a known base. Files are matched by their path at the merge
+base (a rename's old path), and for each pair of tasks the worst kind over all their branches
+counts:
 
 - **Same region:** a range of one branch meets a range of the other (the same `fn` or
   `impl`, or lines within the 5-line widening of each other), or both add the same new file.

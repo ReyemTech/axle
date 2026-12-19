@@ -2746,7 +2746,7 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
         let store = app.state.store.clone();
         async move {
             let set = axle::delivery::hunks::HunkSet {
-                base: None,
+                base: Some("b".repeat(40)),
                 files: vec![axle::delivery::hunks::FileHunks {
                     path: "src/store/mod.rs".into(),
                     old_path: None,
