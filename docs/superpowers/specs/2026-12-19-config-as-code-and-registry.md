@@ -1,6 +1,7 @@
 # Config as code, the extension registry and agent context sources
 
-**Status:** design. This document is step R1; nothing here is built yet. The plan is
+**Status:** design. This document is plan step 1 (Registry 1 + Skills 0, `axl-690b7fec`);
+nothing here is built yet. The plan is
 `docs/superpowers/plans/2026-12-19-config-as-code-and-registry.md`.
 
 It consolidates two approved plans: the registry plan (v5, option A: settings as code first,
@@ -767,7 +768,7 @@ Every "Not checked" item of the two plans and the versions under them. Items ans
 - Any plugin run over Axle; gsd-core's `plugin` branch beyond its top-level tree.
 - Codex's and OpenCode's minimum versions for MCP skills, and whether the other harnesses
   call `whoami` reliably without a hook.
-- An App installation token reading a public repo outside its installation (step R2+3+11; open
+- An App installation token reading a public repo outside its installation (plan step 2; open
   question 3).
 - Non-GitHub forges: out of scope.
 
@@ -791,7 +792,7 @@ Every "Not checked" item of the two plans and the versions under them. Items ans
    repo, which needs `contents: write` on that one repo). The spike shows `sha` is honoured,
    so it would close the "installed commit not approved" gap. Not in this plan; build it
    after S16?
-6. **Price packs.** The price table is fixed at build today. Keep price packs (step R15+16) or cut them?
+6. **Price packs.** The price table is fixed at build today. Keep price packs (plan step 9, Registry 15+16+17) or cut them?
 7. **The personal audience** waits for hosted members. Confirm it stays out until then.
 
 ## Not in scope

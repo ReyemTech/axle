@@ -12,52 +12,48 @@ Postgres row-level security and a scope-led index, `store::PURGE_ORDER`, additiv
 
 ## The consolidated list
 
-The registry plan's 26 steps become 15 PRs. Step ids keep the old numbers, so `R2+3+11` is
-old steps 2, 3 and 11 in one PR. Three stay alone for security review: **R4** (settings
-layers), **R12** (the egress guard) and **R20** (the MCP proxy). Agent-context steps keep
-their v5 numbers as `S<n>`; S0, S4 and S5 are merged into R1 and R2+3+11.
+The registry plan's 26 steps are 15 PRs, each an Axle subtask of `axl-cc1b1e43`. "Registry
+2+3+11" is old steps 2, 3 and 11 in one PR. Three stay alone for security review:
+**Registry 4** (settings layers), **Registry 12** (the egress guard) and **Registry 20** (the
+MCP proxy). Agent-context steps keep their v5 numbers as `S<n>`; Skills 0, 4 and 5 are merged
+into steps 1 and 2.
 
-The grouping of the other steps is this plan's reading of "26 to 15": only the three
-separate PRs and the two merges above were given.
+| # | Step | Task | What | After |
+|---|---|---|---|---|
+| 1 | Registry 1 + Skills 0 | `axl-690b7fec` | Design doc (this PR) | — |
+| 2 | Registry 2+3+11 (+ Skills 4, 5) | `axl-660ff27e` | Store and forge plumbing: read a file and list a tree at a commit; config snapshots, files and blobs, pending changes; registries, approvals, audit log | 1 |
+| 3 | **Registry 4** | `axl-a3647f60` | Workspace and repo layers with locks | 2 |
+| 4 | Registry 5+6+8 | `axl-19a1fdea` | Sync `.axle/config.toml` and the workspace repo from default-branch pushes; bind a workspace config repo; `axl config validate` | 3 |
+| 5 | Registry 7 | `axl-96c580ce` | UI for setting sources, locks, config errors and pending changes | 4 |
+| 6 | Registry 9+10 | `axl-74ce29e8` | Rule descriptions and settings in the engine API; the Registry tab on the Engine page | — |
+| 7 | **Registry 12** | `axl-4da0605b` | `axl registry add\|list\|refresh\|disable\|remove`, with the egress guard | 2 |
+| 8 | Registry 13+14 | `axl-48819abb` | Third-party registries UI (approval, kill switches); registry subscriptions and extension enables from files | 5, 6, 7 |
+| 9 | Registry 15+16+17 | `axl-95e7156c` | Packs: risk-tier presets, prices, settings packs (diff, gated), check-rule and instruction packs as proposed tasks | 8 |
+| 10 | Registry 18+19 | `axl-d79be983` | Declarative registry rules (one compiled-in `registry` rule); repo-local rules and presets in `.axle/` | 8 |
+| 11 | **Registry 20** | `axl-02bbeebc` | Proxied extension tools | 7, 8 |
+| 12 | Registry 21+22 | `axl-a34766b2` | Remote fact providers; remote action handlers | 7, 10 |
+| 13 | Registry 23+25 | `axl-96d6038e` | Outbound event webhooks; extension links on task and PR pages | 7, 8 |
+| 14 | Registry 24 | `axl-668d1ca5` | Remote task-source feeds | 7, 8 |
+| 15 | Registry 26 (later) | `axl-161c73a2` | Open a PR from a UI settings edit | 5 |
 
-| # | Step | Title | After |
-|---|---|---|---|
-| 1 | R1 | `docs: config as code and registry design` (this PR; includes S0) | — |
-| 2 | R2+3+11 | `feat(store): config snapshots, pending changes and registries, with forge file reads` (includes S4, S5) | R1 |
-| 3 | **R4** | `feat(settings): workspace and repo layers with locks` | 2 |
-| 4 | R5+6+8 | `feat(config): bind a workspace repo and sync config files` | 3 |
-| 5 | R7 | `feat(ui): setting sources, locks, config errors and pending changes` | 4 |
-| 6 | R9+10 | `feat(ui): Registry tab with rule descriptions` | — |
-| 7 | **R12** | `feat(registry): axl registry add, list, refresh, disable, remove, behind the egress guard` | 2 |
-| 8 | R13+14 | `feat(registry): approvals, kill switches and enables from files` | 5, 6, 7 |
-| 9 | R15+16 | `feat(registry): preset, price and settings packs` | 8 |
-| 10 | R17 | `feat(registry): check-rule and instruction packs as proposed tasks` | 8 |
-| 11 | R18+19 | `feat(engine): declarative registry rules, registry and repo-local` | 8 |
-| 12 | **R20** | `feat(mcp): proxied extension tools` | 7, 8 |
-| 13 | R21+22 | `feat(engine): remote fact providers and action handlers` | 7, 11 |
-| 14 | R23 | `feat(events): outbound event webhooks` | 7, 8 |
-| 15 | R24+25 | `feat(registry): remote task feeds and extension links` | 7, 8 |
-
-Later, not counted: R26 `feat(config): open a PR from a UI settings edit`.
-
-**Parallel:** 6 beside 2 to 5. 7 beside 3 to 5. 9, 10, 11, 12, 14 and 15 are independent
-once 8 is in. **Can be cut:** the `validate` half of 4, 10, the repo-local half of 11, the
-price half of 9, any of 12 to 15.
+**Parallel:** 6 beside 2 to 5. 7 beside 3 to 5. 9, 10, 11, 13 and 14 are independent once 8
+is in. **Can be cut:** the `validate` part of 4, the price and proposed-task parts of 9, the
+repo-local part of 10, any of 11 to 15.
 
 **Hot files.** `src/settings.rs` (3, then 5, 9), `src/http/forge.rs` (4),
-`src/delivery/engine/rules.rs` and `registry.rs` (6, 11, 13), `src/mcp/mod.rs` (12, S9,
-S11, S16), `src/ui/needs.rs` (5, 8, 14, S8, S16). Steps that share one are serialised in
+`src/delivery/engine/rules.rs` and `registry.rs` (6, 10, 12), `src/mcp/mod.rs` (11, S9,
+S11, S16), `src/ui/needs.rs` (5, 8, 13, S8, S16). Steps that share one are serialised in
 the order above.
 
 ## Registry steps
 
-### 1. R1 — design (this PR)
+### 1. Registry 1 + Skills 0 — design (this PR, `axl-690b7fec`)
 
 - Files: this plan and the spec.
 - Done when: the gated-key list is final (spec section 4), every "Not checked" item is
   settled or listed as an open question, and the spikes are recorded.
 
-### 2. R2+3+11 — store and forge reads
+### 2. Registry 2+3+11 (+ Skills 4, 5) — store and forge plumbing (`axl-660ff27e`)
 
 - **Forge.** `GithubClient`: `file_at(repo, path, commit)` (`GET /repos/{o}/{r}/contents/
   {path}?ref=`), `tree_at(repo, commit)` (`git/trees/{sha}?recursive=1`, as
@@ -80,7 +76,7 @@ the order above.
   prune keeps the live and last good snapshots); `store_scope`, `pg_rls`, `migrations`.
 - Docs: `architecture.md` (store areas).
 
-### 3. R4 — settings layers with locks
+### 3. Registry 4 — workspace and repo layers with locks (`axl-a3647f60`)
 
 - `src/settings.rs`: `Source::{Workspace, Repo}`; `KeySpec` gains `gated` and `from_file`,
   set per spec section 4; `Effective::resolve_layers`; `EffectiveSetting.{workspace, repo,
@@ -100,7 +96,7 @@ the order above.
   locked.
 - Docs: `configuration.md` (layers, locks, the gated list).
 
-### 4. R5+6+8 — bind and sync
+### 4. Registry 5+6+8 — sync, bind and validate (`axl-19a1fdea`)
 
 - `src/delivery/engine/github/webhook.rs`: read `repository.default_branch`; a new hint for
   a default-branch push. `src/http/forge.rs` (`apply_in_scope`): set `pending_commit`.
@@ -116,7 +112,7 @@ the order above.
   never-from-file key is refused whole); `cli` (`config validate` on good and bad files).
 - Docs: `configuration.md`, `cli.md`, `security.md`, `http-api.md`.
 
-### 5. R7 — settings UI
+### 5. Registry 7 — settings UI (`axl-96c580ce`)
 
 - `src/ui/settings.rs`, `templates/`: source per row, lock label, override badge with
   Reset, file error line. `src/ui/needs.rs`: the pending-change card (Approve, Reject) and
@@ -124,17 +120,17 @@ the order above.
 - Tests: `tests/ui/settings.rs`, `tests/ui/needs.rs`; the card count in the top bar.
 - Docs: `web-ui.md`.
 
-### 6. R9+10 — Registry tab
+### 6. Registry 9+10 — engine API and the Registry tab (`axl-74ce29e8`)
 
 - A description per built-in rule, in a table keyed by rule id beside
-  `src/delivery/engine/owners.rs` (no trait method). `RuleView` gains `description`
-  (`src/service/engine_api.rs:138-146`), so `GET /v1/engine/rules` and `axl engine rules`
-  show it.
+  `src/delivery/engine/owners.rs` (no trait method). `RuleView` gains `description` and the
+  settings each rule reads (`src/service/engine_api.rs:138-146`), so `GET /v1/engine/rules`
+  and `axl engine rules` show them.
 - `src/ui/engine.rs`: a third `ENGINE_TABS` entry, Registry, listing the built-ins.
 - Tests: `engine_api` (every registered rule has a description); `tests/ui/engine.rs`.
 - Docs: `engine.md`, `web-ui.md`.
 
-### 7. R12 — registry CLI and the egress guard
+### 7. Registry 12 — registry CLI and the egress guard (`axl-4da0605b`)
 
 - `src/egress.rs`: spec section 9, the only way to build a client for an extension.
 - `src/service/registry.rs`: add (resolve `owner/repo[@rev]` to a commit, read and parse
@@ -150,7 +146,7 @@ the order above.
   changed checksum, a duplicate name); `cli`.
 - Docs: `cli.md`, `security.md`, a new `docs/registry.md`.
 
-### 8. R13+14 — approvals and enables
+### 8. Registry 13+14 — approvals and enables (`axl-48819abb`)
 
 - Registry tab: third-party registries, "untrusted · from owner/repo", the approval screen
   with permissions in words, update and re-approval with the difference, kill switches per
@@ -163,25 +159,21 @@ the order above.
   approved extension).
 - Docs: `registry.md`, `web-ui.md`.
 
-### 9. R15+16 — packs
+### 9. Registry 15+16+17 — packs (`axl-95e7156c`)
 
-- `tier-preset` (writes `delivery.auto_merge_presets` through `service::settings::set`),
-  `settings` (a diff; each key follows the gated and never-from-file lists), `prices`
-  (`PriceTable::with_override`; open question 6).
-- Tests: `registry_packs` (a settings pack naming a never-from-file key is refused; a gated
-  key in a pack waits; a preset pack over 50 presets is refused; prices change no stored
-  cost until `axl usage reprice`).
-- Docs: `registry.md`.
-
-### 10. R17 — proposed tasks
-
+- `tier-preset` (writes `delivery.auto_merge_presets` through `service::settings::set`).
+- `settings` (a diff; each key follows the gated and never-from-file lists).
+- `prices` (`PriceTable::with_override`). **Open question 6: keep price packs or cut them?**
+  The price table is fixed at build today.
 - `check-rules` and `instructions` packs create a task through
   `TaskService::create_from_source`, the text framed as untrusted data, never applied.
-- Tests: `registry_packs` (the task body holds the framed text; a pack over 65,536 bytes is
-  refused; approving twice makes one task).
+- Tests: `registry_packs` (a settings pack naming a never-from-file key is refused; a gated
+  key in a pack waits; a preset pack over 50 presets is refused; prices change no stored
+  cost until `axl usage reprice`; a proposed task's body holds the framed text; a pack over
+  65,536 bytes is refused; approving twice makes one task).
 - Docs: `registry.md`.
 
-### 11. R18+19 — declarative rules
+### 10. Registry 18+19 — declarative rules (`axl-d79be983`)
 
 - `src/delivery/engine/decide/registry_rule.rs`: the one `registry` rule in
   `RuleRegistry::builtin()`; the condition evaluator and the field allow-list.
@@ -197,7 +189,7 @@ the order above.
   `config_sync` (a repo-local `fact` or `net:` permission is refused).
 - Docs: `engine.md`, `registry.md`.
 
-### 12. R20 — the MCP proxy
+### 11. Registry 20 — proxied extension tools (`axl-02bbeebc`)
 
 - `src/mcp/proxy.rs`: an rmcp streamable-HTTP client per extension per replica, built on
   the egress guard; tools as `ext.<extension>.<tool>`; the definition hash checked on
@@ -210,7 +202,7 @@ the order above.
   server; the kill switch stops the next call; a slow server times out).
 - Docs: `mcp-tools.md`, `registry.md`, `security.md`.
 
-### 13. R21+22 — remote facts and actions
+### 12. Registry 21+22 — remote facts and actions (`axl-a34766b2`)
 
 - One `ObserverExtension` with key `registry` (spec section 8); one remote branch in the
   `axle.registry` handler for `action` extensions: the payload and PR key, HMAC-signed,
@@ -220,25 +212,32 @@ the order above.
   `engine_effects` (a remote action is sent once across a retry).
 - Docs: `engine.md`, `registry.md`.
 
-### 14. R23 — event webhooks
+### 13. Registry 23+25 — event webhooks and extension links (`axl-96d6038e`)
 
 - `src/events_public.rs`: the `axle.event/1` mapping (spec section 10).
   `src/service/event_sinks.rs`: a cursor per sink over the outbox, signing, backoff,
   switch-off; the *Needs you* card.
+- `link` extensions: an https URL template on task and PR pages, opening a new tab.
 - Tests: `events` (every `Event` variant is either mapped or listed as internal, so a new
   variant fails the test until it is classified; no mapped payload holds a title, body or
-  path); `event_sinks` (order per sink, retry, switch-off, signature).
-- Docs: `registry.md`, `http-api.md`.
+  path); `event_sinks` (order per sink, retry, switch-off, signature); `tests/ui/tasks.rs`
+  (a link renders with `rel="noopener"`, and a template that is not https is refused at
+  approval).
+- Docs: `registry.md`, `http-api.md`, `web-ui.md`.
 
-### 15. R24+25 — task feeds and links
+### 14. Registry 24 — remote task-source feeds (`axl-668d1ca5`)
 
 - The runner holds a list of `TaskSourceAdapter`s; a `RemoteFeedSource` polled through the
-  egress guard, bound per project in `project_task_sources`. `link` extensions: an https
-  URL template on task and PR pages, opening a new tab.
+  egress guard, bound per project in `project_task_sources`.
 - Tests: `task_sources` (feed text is escaped as data; a removed item changes nothing by
-  itself); `tests/ui/tasks.rs` (a link renders with `rel="noopener"`, and a template that
-  is not https is refused at approval).
+  itself; a feed on a refused address is never polled).
 - Docs: `task-sources.md`, `registry.md`.
+
+### 15. Registry 26 (later) — open a PR from a UI settings edit (`axl-161c73a2`)
+
+- A UI edit can open a PR that changes `axle.toml` or `.axle/config.toml`. Needs
+  `contents: write` on the config path and a PR author identity; neither is designed here.
+- Not started until steps 1 to 5 have been in use.
 
 ## Agent-context steps that remain
 
