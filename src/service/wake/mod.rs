@@ -2182,8 +2182,10 @@ impl WakeService {
         let Some(agent) = self.store.get_agent(session.agent_id).await? else {
             return Ok(());
         };
-        let settings =
-            crate::service::settings::effective(&*self.store, Some(agent.project_id)).await?;
+        let Some(project_id) = agent.project_id else {
+            return Ok(());
+        };
+        let settings = crate::service::settings::effective(&*self.store, Some(project_id)).await?;
         let autonomy = settings.autonomy();
         if autonomy.mode == "off" {
             return Ok(());
@@ -2191,7 +2193,7 @@ impl WakeService {
         let tasks = self
             .store
             .list_tasks(&TaskFilter {
-                project: Some(agent.project_id),
+                project: Some(project_id),
                 status: Some(TaskStatus::Claimed),
                 owner: Some(agent.id),
                 ..TaskFilter::default()
@@ -2224,7 +2226,7 @@ impl WakeService {
         };
         let mut message = Message {
             id: MessageId::new(),
-            project_id: Some(agent.project_id),
+            project_id: Some(project_id),
             from: Actor::Human,
             to: Address::Session(session_id),
             subject: Some("Autonomy: record task progress".into()),

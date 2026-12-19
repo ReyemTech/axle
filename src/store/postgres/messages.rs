@@ -399,23 +399,22 @@ impl PostgresStore {
         }
         let claimed = sqlx::query(
             "INSERT INTO turn_reminders (scope_id, session_id, busy_since, sent_at)
-             SELECT $1, $2, $3, $4
+             SELECT axl_current_scope(), $1, $2, $3
               WHERE NOT EXISTS (SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.owner_session_id
-                WHERE s.id = $2 AND t.id = ANY($5) AND (
-                  t.owner_agent_id <> s.agent_id OR t.status <> 'claimed' OR t.created_at > $3
-                  OR EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.created_at > $3
+                WHERE s.id = $1 AND t.id = ANY($4) AND (
+                  t.owner_agent_id <> s.agent_id OR t.status <> 'claimed' OR t.created_at > $2
+                  OR EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = t.id AND e.created_at > $2
                     AND ((e.actor_agent_id = s.agent_id AND e.actor_session_id = s.id
                           AND e.kind IN ('claimed','blocked','review','done','cancelled','released'))
                       OR e.kind IN ('pr_linked','pr_relinked','pr_unlinked','pr_paths','stage_reached')))
                   OR EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id
                     AND m.from_agent_id = s.agent_id AND m.from_session_id = s.id
-                    AND m.created_at > $3 AND m.kind = 'message')))
+                    AND m.created_at > $2 AND m.kind = 'message')))
              ON CONFLICT (scope_id, session_id) DO UPDATE
                 SET busy_since = EXCLUDED.busy_since, sent_at = EXCLUDED.sent_at
               WHERE turn_reminders.busy_since <> EXCLUDED.busy_since
-                AND turn_reminders.sent_at <= $6",
+                AND turn_reminders.sent_at <= $5",
         )
-        .bind(self.db.scope())
         .bind(session.as_uuid())
         .bind(busy_since)
         .bind(now)

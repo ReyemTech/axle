@@ -60,7 +60,7 @@ use crate::domain::{
 use crate::http::AppState;
 use crate::service::settings;
 use crate::settings::Effective;
-use crate::store::StoreResult;
+use crate::store::{StoreResult, TaskFilter};
 
 /// Most messages of each importance the strip looks at.
 const MESSAGE_LIMIT: u32 = 100;
