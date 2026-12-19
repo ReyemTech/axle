@@ -285,6 +285,11 @@ impl MetricsPage {
         &self.report.ci_causes[..self.checks_shown]
     }
 
+    /// A guardrail rule's row anchor, which the task page's Checks panel links to.
+    fn rule_anchor(&self, id: &str) -> String {
+        super::checks::rule_anchor(id)
+    }
+
     fn rounds_all(&self) -> bool {
         self.rounds_shown > TOP
     }

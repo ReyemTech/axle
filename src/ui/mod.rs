@@ -20,6 +20,7 @@ pub mod admin_health;
 pub mod assets;
 pub mod auto_merge;
 pub mod capabilities;
+mod checks;
 pub mod components;
 pub mod connect;
 pub mod delivery;

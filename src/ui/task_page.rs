@@ -720,6 +720,8 @@ async fn delivery_panel(
 #[template(path = "task.html")]
 struct TaskPage {
     delivery: DeliveryPanel,
+    /// The newest `axl check` run against the pushed head; `None` with neither.
+    checks: Option<super::checks::ChecksPanel>,
     /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
     engine: Vec<EngineDecisionRow>,
     /// "Why this did not auto-merge" and each PR's Pause auto-merge, while auto-merge is
@@ -1619,6 +1621,7 @@ pub(super) async fn render_task_page_with(
     // The project pickers' Recent group: the top bar's ranking.
     let recent = super::views::recent_projects(state, &shell, labels.projects.values()).await?;
     html(&TaskPage {
+        checks: super::checks::panel(state, &task, now).await?,
         engine,
         auto_merge,
         delivery: DeliveryPanel {

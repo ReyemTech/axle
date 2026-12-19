@@ -463,6 +463,12 @@ period. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
 
+**Guardrail rules** lists each [`axl check`](guardrails.md) rule that blocked or was
+overridden in the period: how many runs it **Blocked** (failed with no reason) and how many
+it was **Overridden** (failed with a reason), most blocks first. A rule overridden at least
+as often as it blocks reads **often overridden: may be too strict** in the Reading column.
+Each row's anchor is `#rule-<id>`, which the task page's Checks panel links to.
+
 ## Server health
 
 **Server health** (`/ui/admin/health`, linked from [Settings](#settings)) shows how this
@@ -1101,6 +1107,15 @@ conversation.
   that PR nor any stacked PR above it, and a queued PR (or a queued PR above it in its GitHub
   stack) is taken out of its merge queue. The
   button then reads **Auto-merge paused · Resume**. See [Auto-merge](delivery.md#auto-merge).
+- **Checks** (in the right rail, once the task has a recorded push or an
+  [`axl check`](guardrails.md) result): the newest check of the pushed head, **passed** or
+  **failed**, on which head (against which base), when it ran, and each rule's outcome in
+  words (**passed**, **failed**, **overridden** with the agent's reason, **skipped**). A run
+  with uncommitted changes says so: it never passes its head. **not checked** flags a
+  pushed head with no check, and **older head** a last check that ran on another head than
+  the pushed one (the panel then shows that check). Each rule id links to its row in
+  [Metrics](#metrics)' Guardrail rules for the task's project. Rule ids and reasons are
+  agent-written.
 - **Subtasks** (in the right rail): children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
 - **Paths** (in the right rail, only when the task has some): the files the task touches

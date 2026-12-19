@@ -8,8 +8,8 @@ use crate::delivery::followups::{FOLLOWUP_WINDOW, FollowupCounts};
 use crate::domain::{ProjectId, TaskId};
 use crate::store::{
     DeliveryMergeFilter, DeliveryWaitFilter, FollowupDay, ProcessCiCause, ProcessFlakes,
-    ProcessMetricsFilter, ProcessReviewRounds, ProcessStageMetrics, Store, StoreError, WaitKind,
-    WaitSample,
+    ProcessGuardrailRule, ProcessMetricsFilter, ProcessReviewRounds, ProcessStageMetrics, Store,
+    StoreError, WaitKind, WaitSample,
 };
 
 pub const PERIODS: [u8; 3] = [7, 30, 90];
@@ -49,6 +49,8 @@ pub struct ProcessMetricsReport {
     pub flake_rate: Option<f64>,
     pub stalled_tasks: Vec<ProcessStalledTask>,
     pub refused_wakes: i64,
+    /// Each guardrail rule's blocks and overrides in the period, most blocks first.
+    pub guardrail_rules: Vec<ProcessGuardrailRule>,
     pub delivery: DeliveryHealth,
 }
 
@@ -553,6 +555,7 @@ pub async fn report(
         flake_rate,
         stalled_tasks,
         refused_wakes: metrics.refused_wakes,
+        guardrail_rules: metrics.guardrail_rules,
         delivery: DeliveryHealth {
             followups,
             owner_waits,

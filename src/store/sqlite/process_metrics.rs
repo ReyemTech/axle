@@ -43,6 +43,25 @@ const IN_PROGRESS_PROJECT: &str = in_progress_query!(
     "AND t.project_id = p.project"
 );
 
+/// Each guardrail rule's blocks and overrides in the period, from the `checked` events'
+/// rule results.
+const GUARDRAIL_RULES: &str = "WITH params AS (
+        SELECT CAST(?1 AS TEXT) AS scope_id, CAST(?2 AS TEXT) AS project,
+               CAST(?3 AS TEXT) AS since, CAST(?4 AS TEXT) AS snapshot
+    )
+    SELECT json_extract(r.value, '$.id') AS rule,
+           SUM(json_extract(r.value, '$.status') = 'block') AS blocked,
+           SUM(json_extract(r.value, '$.status') = 'override') AS overridden
+      FROM params p CROSS JOIN task_events e
+      JOIN tasks t ON t.scope_id = ?1 AND t.id = e.task_id
+      CROSS JOIN json_each(e.payload, '$.rules') AS r
+     WHERE e.scope_id = ?1 AND e.kind = 'checked'
+       AND (p.project IS NULL OR t.project_id = p.project)
+       AND e.created_at BETWEEN p.since AND p.snapshot
+       AND json_extract(r.value, '$.status') IN ('block', 'override')
+     GROUP BY 1
+     ORDER BY blocked DESC, overridden DESC, rule";
+
 macro_rules! bind_filter {
     ($query:expr, $scope:expr, $filter:expr) => {
         $query
@@ -147,6 +166,9 @@ impl SqliteStore {
         let refused_wakes = bind_filter!(sqlx::query_scalar(QUERIES.refused_wakes), scope, filter)
             .fetch_one(&mut *tx)
             .await?;
+        let guardrail_rules = bind_filter!(sqlx::query_as(GUARDRAIL_RULES), scope, filter)
+            .fetch_all(&mut *tx)
+            .await?;
         Ok(ProcessMetrics {
             stages: self::stages(stages),
             review_rounds,
@@ -154,6 +176,7 @@ impl SqliteStore {
             flakes,
             claim_activity,
             refused_wakes,
+            guardrail_rules,
         })
     }
 }
