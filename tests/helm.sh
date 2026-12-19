@@ -643,7 +643,7 @@ expect "$(selects "$(tei Service | yq -o=json -I=0 '.spec.selector')" "$axl")" f
 n="$(notes)"
 axle_dep="$(doc Deployment -f "$P")"
 expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_PROVIDER\") | .value")" openai "Axle defaults embeddings provider to TEI"
-expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_ENDPOINT\") | .value")" http://t-axle-embeddings.axle.svc:8080 "Axle defaults embeddings endpoint to TEI"
+expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_ENDPOINT\") | .value")" http://t-axle-embeddings.default.svc:8080 "Axle defaults embeddings endpoint to TEI"
 expect "$(echo "$axle_dep" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_MODEL\") | .value")" BAAI/bge-small-en-v1.5 "Axle defaults embeddings model to TEI"
 ! has "$n" "findings.embeddings" || fail "notes no longer require embeddings setup"
 # persistence: a PVC for the model cache, Recreate
