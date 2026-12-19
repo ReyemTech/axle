@@ -246,6 +246,8 @@ pub struct NewRequest {
 pub struct RequestOutcome {
     pub task: Task,
     pub state: RequestState,
+    /// The request repeated one filed within the dedupe window, which `task` is.
+    pub folded: bool,
 }
 
 /// The request columns of a task being inserted.
@@ -1101,7 +1103,11 @@ impl TaskService {
             .await?
         {
             let state = self.request_state(&task).await?;
-            return Ok(RequestOutcome { task, state });
+            return Ok(RequestOutcome {
+                task,
+                state,
+                folded: true,
+            });
         }
         let since = now - REQUEST_RATE_WINDOW;
         if self.store.count_requests_by(from, since).await? >= REQUESTS_PER_HOUR {
@@ -1162,7 +1168,11 @@ impl TaskService {
             Inserted::New(created) => created.task,
             Inserted::Existing(task) => {
                 let state = self.request_state(&task).await?;
-                return Ok(RequestOutcome { task, state });
+                return Ok(RequestOutcome {
+                    task,
+                    state,
+                    folded: true,
+                });
             }
         };
         let state = if auto_start {
@@ -1176,7 +1186,11 @@ impl TaskService {
             state,
         })
         .await;
-        Ok(RequestOutcome { task, state })
+        Ok(RequestOutcome {
+            task,
+            state,
+            folded: false,
+        })
     }
 
     /// The human approves work request `id` at `version` (the one they read): guarded

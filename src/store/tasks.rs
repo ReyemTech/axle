@@ -866,6 +866,23 @@ pub const LIVE_STATUSES: [TaskStatus; 7] = [
     TaskStatus::Delivering,
 ];
 
+/// A task the duplicate check scores (`Store::duplicate_candidates`): only what scoring and
+/// the warning need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateCandidate {
+    pub id: TaskId,
+    pub title: String,
+    pub status: TaskStatus,
+    pub parent_id: Option<TaskId>,
+}
+
+/// `Store::duplicate_candidates` reads at most this many live tasks of each status, newest
+/// first.
+pub const DUPLICATE_LIVE_PER_STATUS: i64 = 100;
+/// … and the tasks done in this window before now, at most [`DUPLICATE_DONE_CAP`].
+pub const DUPLICATE_DONE_WINDOW: Duration = Duration::days(7);
+pub const DUPLICATE_DONE_CAP: i64 = 30;
+
 /// A request to mark a task and every open task below it `done` in one transaction (see
 /// `Store::mark_done_subtree`).
 #[derive(Debug, Clone)]

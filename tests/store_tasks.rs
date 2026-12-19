@@ -4587,3 +4587,71 @@ store_matrix!(
         assert_eq!(released.owner_session_id, None);
     }
 );
+
+// `duplicate_candidates`: live tasks (at most 100 per status, newest first) and tasks done in
+// the last 7 days (at most 30) of the one project; never cancelled ones.
+store_matrix!(duplicate_candidates_scope_and_caps, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session("mac", "claude-code").await;
+    let other = env
+        .session_in(Some("github.com/acme/other"), "mac", "codex")
+        .await;
+    let create = |by: &Resolved, title: String| {
+        let svc = env.svc.clone();
+        let project = project_of(by);
+        let by = by.clone();
+        async move {
+            svc.create(
+                Caller::Agent(&by),
+                NewTask {
+                    project_id: project,
+                    title,
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let old_done = create(&a, "old done".into()).await;
+    env.svc
+        .mark_done_by_human(old_done.id, None, DoneScope::Only)
+        .await
+        .unwrap();
+    env.set_time(Duration::days(8));
+    let recent_done = create(&a, "recent done".into()).await;
+    env.svc
+        .mark_done_by_human(recent_done.id, None, DoneScope::Only)
+        .await
+        .unwrap();
+    let cancelled = create(&a, "cancelled".into()).await;
+    env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
+    create(&other, "elsewhere".into()).await;
+    let mut open = vec![];
+    for i in 0..101 {
+        env.clock.advance(Duration::seconds(1));
+        open.push(create(&a, format!("open {i}")).await);
+    }
+
+    let got = env
+        .store
+        .duplicate_candidates(project_of(&a), env.clock.now())
+        .await
+        .unwrap();
+    let ids: Vec<TaskId> = got.iter().map(|c| c.id).collect();
+    assert_eq!(got.len(), 101, "{got:?}");
+    assert!(
+        !ids.contains(&open[0].id),
+        "the oldest open task is past the cap"
+    );
+    assert_eq!(ids[0], open[100].id, "newest first");
+    assert!(ids.contains(&recent_done.id));
+    assert!(!ids.contains(&old_done.id) && !ids.contains(&cancelled.id));
+    let done = got.iter().find(|c| c.id == recent_done.id).unwrap();
+    assert_eq!(
+        (done.title.as_str(), done.status, done.parent_id),
+        ("recent done", TaskStatus::Done, None)
+    );
+});

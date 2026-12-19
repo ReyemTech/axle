@@ -1144,6 +1144,18 @@ impl Store for MeteredStore {
         self.timed("get_task", self.inner.get_task(id)).await
     }
 
+    async fn duplicate_candidates(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<DuplicateCandidate>> {
+        self.timed(
+            "duplicate_candidates",
+            self.inner.duplicate_candidates(project, now),
+        )
+        .await
+    }
+
     async fn wake_settings(&self, project: ProjectId) -> StoreResult<ProjectWakeSettings> {
         self.timed("wake_settings", self.inner.wake_settings(project))
             .await
