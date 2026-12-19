@@ -69,7 +69,7 @@ timeout = 120     # seconds; optional, default 600 (10 minutes)
 | `name` | Required, unique in the file. |
 | `run` | Required: a shell command, run as `sh -c` in the repository root. Exit 0 means it passes. |
 | `expect` | Optional: `"fail"` marks a spec not built yet. Without it the spec must pass. |
-| `timeout` | Optional, in seconds, at least 1; default 600. A spec that runs longer is killed and fails. |
+| `timeout` | Optional, in seconds, at least 1; default 600. A spec that runs longer is killed and fails, even one marked `expect = "fail"`. |
 
 [`axl check`](cli.md#axl-check) runs the specs after the guardrail rules. By default it runs
 the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f3bf.toml`);
@@ -80,7 +80,7 @@ the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f
 | `pass` | none | passes | passes |
 | `xfail` | `expect = "fail"` | fails | passes |
 | `xpass` | `expect = "fail"` | passes | **fails**: the mark is stale, remove it |
-| `fail` | none | fails or times out | **fails** |
+| `fail` | none, or any mark when it times out | fails or times out | **fails** |
 
 `xpass` failing the check is strict xfail: a spec can only stop being marked in a diff that
 removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads the test's

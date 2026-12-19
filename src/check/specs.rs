@@ -69,7 +69,7 @@ pub enum Outcome {
     Xfail,
     /// Marked `expect = "fail"`, but it passes: the mark is stale. Fails the check.
     Xpass,
-    /// No mark, and it fails (or times out). Fails the check.
+    /// No mark, and it fails; or it times out, marked or not. Fails the check.
     Fail,
 }
 
@@ -193,7 +193,12 @@ pub async fn check(root: &Path, specs: &[Spec]) -> Vec<SpecResult> {
         };
         let ran = run::run(root, &rule, "", None, &mut stop).await;
         let passed = ran.passed();
-        let outcome = Outcome::of(spec.expect, passed);
+        // A timeout fails whatever the mark: a hung spec must not pass as `xfail`.
+        let outcome = if ran.timed_out {
+            Outcome::Fail
+        } else {
+            Outcome::of(spec.expect, passed)
+        };
         results.push(SpecResult {
             file: spec.file.clone(),
             name: spec.name.clone(),
@@ -365,5 +370,20 @@ mod tests {
         assert_eq!(Outcome::of(Expect::Fail, false), Outcome::Xfail);
         assert_eq!(Outcome::of(Expect::Fail, true), Outcome::Xpass);
         assert!(!Outcome::Xfail.fails() && Outcome::Xpass.fails());
+    }
+
+    #[tokio::test]
+    async fn marked_spec_that_times_out_fails() {
+        let spec = Spec {
+            file: "f".into(),
+            name: "hangs".into(),
+            run: "sleep 5".into(),
+            expect: Expect::Fail,
+            timeout: Duration::from_secs(1),
+        };
+        let results = check(Path::new("."), &[spec]).await;
+        assert_eq!(results[0].outcome, Outcome::Fail);
+        assert!(results[0].timed_out);
+        assert!(failed(&results));
     }
 }
