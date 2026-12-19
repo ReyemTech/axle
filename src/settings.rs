@@ -1992,7 +1992,6 @@ impl Effective {
             .unwrap_or("warn")
     }
 
-    /// `delivery.auto_merge_guard_rate`, follow-ups per 1,000 merges.
     /// `delivery.approval_max_growth`: percent.
     pub fn approval_max_growth(&self) -> i64 {
         self.value("delivery.approval_max_growth")
@@ -2000,6 +1999,7 @@ impl Effective {
             .unwrap_or(25)
     }
 
+    /// `delivery.auto_merge_guard_rate`, follow-ups per 1,000 merges.
     pub fn auto_merge_guard_rate(&self) -> i64 {
         self.value("delivery.auto_merge_guard_rate")
             .as_i64()

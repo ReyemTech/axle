@@ -5,10 +5,11 @@
 //! approve it instead: the approval is an engine mark ([`APPROVAL_MARK_RULE`], one per PR,
 //! head [`APPROVAL_MARK_HEAD`]) holding the PR's [`Scope`] at that moment: its changed files
 //! with their line counts, and the task's declared paths copied then (a later `paths` edit
-//! does not widen it). The latest mark wins; withdrawing writes `{"approved": false}`.
+//! does not widen it). Each write replaces the mark's detail; withdrawing writes
+//! `{"approved": false}`.
 //!
-//! **The scope rule** ([`judge`]). The approval is kept while every changed path (or a
-//! rename's old path) is an approved file or matches an approved glob, and the changed lines
+//! **The scope rule** ([`judge`]). The approval is kept while every changed path (both ends
+//! of a rename) is an approved file or matches an approved glob, and the changed lines
 //! grew by at most `delivery.approval_max_growth` percent of the approved count, or by
 //! [`GROWTH_FLOOR`] lines, whichever is more. An incomplete file list, now or at approval,
 //! lapses it.
@@ -88,8 +89,8 @@ pub enum Judgement {
     /// changed since approval (a small follow-up push, not the approved state or a restack
     /// of it).
     Kept { follow_up: bool },
-    /// The owner is asked again. `outside`: changed paths outside the scope, in the PR's
-    /// order; `incomplete`: a file list (now or at approval) was cut short.
+    /// The owner is asked again. `outside`: changed paths (a rename's old path too) outside
+    /// the scope, in the PR's order; `incomplete`: a file list (now or at approval) was cut short.
     Lapsed {
         outside: Vec<String>,
         incomplete: bool,
@@ -112,8 +113,9 @@ pub fn judge(
     let in_scope = |p: &str| approved.contains(p) || globs.iter().any(|g| g.is_match(p));
     let outside: Vec<String> = files
         .iter()
-        .filter(|f| !in_scope(&f.path) && !f.previous_path.as_deref().is_some_and(in_scope))
-        .map(|f| f.path.clone())
+        .flat_map(|f| std::iter::once(&f.path).chain(&f.previous_path))
+        .filter(|p| !in_scope(p))
+        .cloned()
         .collect();
     let incomplete = !scope.complete || !files_complete;
     let allowed = (scope.lines.saturating_mul(max_growth) / 100).max(GROWTH_FLOOR);
@@ -214,7 +216,33 @@ mod tests {
                 true,
                 kept(true),
             ),
-            ("rename of an approved file", vec![renamed], true, kept(true)),
+            (
+                "rename of an approved file into a declared path",
+                vec![ChangedFile {
+                    previous_path: Some("src/store/a.rs".into()),
+                    ..file("src/delivery/a.rs", 80, 20)
+                }],
+                true,
+                kept(true),
+            ),
+            (
+                "rename of an approved file out of the scope",
+                vec![renamed],
+                true,
+                lapsed(&["src/store/b.rs"], false, 100),
+            ),
+            (
+                "rename into a declared path from outside the scope",
+                vec![
+                    base[0].clone(),
+                    ChangedFile {
+                        previous_path: Some("Cargo.toml".into()),
+                        ..file("docs/c.md", 1, 0)
+                    },
+                ],
+                true,
+                lapsed(&["Cargo.toml"], false, 101),
+            ),
             (
                 "a file outside the scope",
                 vec![base[0].clone(), file("Cargo.toml", 1, 1)],

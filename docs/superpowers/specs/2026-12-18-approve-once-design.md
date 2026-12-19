@@ -30,14 +30,16 @@ applies.
 - `DeliveryService::set_merge_approval(task, key, approved)` writes it, plus a quiet note
   in the task's thread. Approving is refused unless the PR's newest `auto_merge` decision,
   on its current head, is gate 6 asking the owner (high risk, or a lapsed approval).
-  Withdrawing is always allowed. Only the owner's UI calls it: no MCP tool, no `/v1` route.
+  A PR whose changed-file list is incomplete cannot be approved (it would lapse at once).
+  Withdrawing is always allowed. Declared paths come from the task's newest
+  `paths_declared` event: a delivering task's declared reservations are no longer live. Only the owner's UI calls it: no MCP tool, no `/v1` route.
 
 ### The scope rule (`approval::judge`, pure)
 
 `judge(scope, files_now, files_complete, max_growth)` is `Kept { follow_up }` or
 `Lapsed { outside, incomplete, lines_then, lines_now }`:
 
-- **In scope:** each changed path, or a rename's old path, is an approved file or matches
+- **In scope:** each changed path, and a rename's old path too, is an approved file or matches
   an approved glob (the same glob rules as risk tiers: a literal path covers its subtree).
 - **Growth:** changed lines now minus approved lines may be at most
   `delivery.approval_max_growth` percent of the approved lines (default 25), or 20 lines,

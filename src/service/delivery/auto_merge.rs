@@ -1241,6 +1241,13 @@ impl DeliveryService {
                 .ok_or_else(|| {
                     DeliveryError::NotNow(format!("Axle has not read PR #{number} yet"))
                 })?;
+            // judge() lapses an approval of a cut-short list at once: refuse it up front.
+            if !snap.change.files_complete {
+                return Err(DeliveryError::NotNow(format!(
+                    "PR #{number}'s changed-file list is incomplete, so it cannot be approved; \
+                     merge it yourself"
+                )));
+            }
             let head = snap.change.head_sha.as_str();
             let asks = self
                 .store
@@ -1264,7 +1271,9 @@ impl DeliveryService {
                      head, so there is nothing to approve"
                 )));
             }
-            // The declared paths now: later `paths` edits do not widen the approval.
+            // The declared paths now: later `paths` edits do not widen the approval. Read from
+            // the newest `paths_declared` event, not live reservations: a delivering task's
+            // declared rows are no longer live. The note names them for the owner.
             let paths = self
                 .store
                 .task_events_of_kind(&[task.id], TaskEventKind::PathsDeclared)
