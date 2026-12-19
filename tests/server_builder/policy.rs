@@ -2,10 +2,11 @@
 //! and can refuse a release; the guard rails hold against a hostile one.
 
 use super::*;
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::domain::{SessionId, Task, TaskStatus};
 use axle::embed::policy::{
-    LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput, PolicyCtx, ReleaseBy,
+    LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput, PolicyCtx, ReleaseBy, StallDecision,
+    StallInput,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskError};
@@ -181,4 +182,61 @@ async fn a_policy_can_refuse_a_release_but_never_grant_one() {
     let task = open.claimed(&owner).await;
     let r = open.scope.tasks().release(&other, task.id, None).await;
     assert!(matches!(r, Err(TaskError::NotOwner)), "{r:?}");
+}
+
+/// A policy that releases every quiet blocked holder after an hour, whatever the setting.
+struct Eager;
+
+impl LifecyclePolicy for Eager {
+    fn stall(&self, _: &PolicyCtx, input: &StallInput) -> StallDecision {
+        if input.status == TaskStatus::Blocked && input.quiet >= time::Duration::hours(1) {
+            StallDecision::Release
+        } else {
+            StallDecision::Nothing
+        }
+    }
+}
+
+/// Blocks a claimed task, lets two hours pass and runs the stale-holder check once with
+/// `work.stall_release_hours` at 0 (its value until the setting ships). Returns the task.
+async fn stale_pass(env: &Env) -> Task {
+    let a = env.agent().await;
+    let task = env.claimed(&a).await;
+    env.scope
+        .tasks()
+        .block(&a, task.id, "waiting")
+        .await
+        .unwrap();
+    env.clock.advance(time::Duration::hours(2));
+    let store = env.scope.store();
+    let now = env.clock.now();
+    for h in axle::service::stalls::stale_holders(&**store)
+        .await
+        .unwrap()
+    {
+        let decision = env
+            .scope
+            .tasks()
+            .stall_decision(h.task.project_id, &h.input(now, 0));
+        axle::service::stalls::apply(env.scope.tasks(), &h, decision)
+            .await
+            .unwrap();
+    }
+    store.get_task(task.id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_policy_can_release_a_stale_holder() {
+    let env = Env::new(Some(Arc::new(Eager))).await;
+    let task = stale_pass(&env).await;
+    assert_eq!(task.status, TaskStatus::Open);
+    assert_eq!(task.owner_session_id, None);
+
+    let builtin = Env::new(None).await;
+    let kept = stale_pass(&builtin).await;
+    assert_eq!(
+        kept.status,
+        TaskStatus::Blocked,
+        "the built-in does nothing at 0"
+    );
 }

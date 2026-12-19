@@ -33,7 +33,7 @@ pub mod policy {
     pub use crate::service::handoff::rules::{ContextInput, Mode as ResetMode};
     pub use crate::service::lifecycle::{
         BuiltinPolicy, HandoffInput, LifecyclePolicy, MAX_LEASE, MIN_LEASE, PlanGateInput,
-        PolicyCtx, ReleaseBy, TaskDoneInput,
+        PolicyCtx, ReleaseBy, StallDecision, StallInput, TaskDoneInput,
     };
 }
 

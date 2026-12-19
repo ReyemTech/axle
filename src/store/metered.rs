@@ -1723,6 +1723,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn release_stale_holder(
+        &self,
+        guard: &StaleRelease,
+        req: &TransitionRequest,
+    ) -> StoreResult<Option<Transitioned>> {
+        self.timed(
+            "release_stale_holder",
+            self.inner.release_stale_holder(guard, req),
+        )
+        .await
+    }
+
     async fn mark_done_subtree(
         &self,
         req: &SubtreeDoneRequest,

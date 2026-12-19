@@ -356,6 +356,7 @@ behaviour (`BuiltinPolicy`), so a policy overrides only what it changes:
 | `requires_plan(ctx, input)` | whether a new task needs a plan | what the creator asked, else `work.require_plan_default` |
 | `may_auto_complete(ctx, task, pr)` | extra conditions before the engine's auto-complete | always |
 | `may_release(ctx, task, by)` | whether the owner (or the human, for force release) may give a task back | always |
+| `stall(ctx, input)` | what to do about a held `blocked` or `review` task whose agent made no tool call in any session for `input.quiet` (`Nothing` or `Release`) | `stall_decision`: releases a `blocked` task once `input.release_hours` (0: never) have passed and no unpushed work is at stake; nothing asks yet, so it never releases |
 | `handoff(ctx, input)` | whether the context or task-done trigger asks for a handoff; asked with every fresh context reading, below `handoff.context_percent` too | `context_due`, `task_done_due` |
 
 ```rust
@@ -385,4 +386,7 @@ also keeps these guard rails whatever a policy answers:
 - `may_release` can refuse (`TaskError::ReleaseRefused`) but never let a caller release a
   task it does not hold; force release stays human-only; the release applies only while the
   task is still the version the policy saw (`TaskError::TaskChanged` otherwise);
+- a stall `Release` never takes a task that waits on the human or on another task, and is
+  refused once any session of the holder's agent made a tool call after the quiet time the
+  policy saw;
 - a policy cannot add a status or a transition, or write task state.
