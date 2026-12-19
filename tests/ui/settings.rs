@@ -55,7 +55,7 @@ async fn every_key_sits_in_one_of_ten_sections() {
         titles,
         [
             "Interface 5",
-            "Work and wake-ups 12",
+            "Work and wake-ups 13",
             "Autonomy 6",
             "Review 11",
             "Delivery 18",
@@ -2301,5 +2301,73 @@ async fn guardrails_enforce_sits_under_review_and_saves_in_place() {
     assert_eq!(
         stored(&app, SettingScope::User, "guardrails.enforce").await,
         Some(json!("block"))
+    );
+}
+
+/// `work.schedules` is one group of fields per schedule plus an empty group that adds one;
+/// clearing a name removes it, and a bad `when` is refused with its reason.
+#[tokio::test]
+async fn schedules_save_as_named_groups() {
+    const KEY: &str = "work.schedules";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let project = id.to_string();
+    let body = |when: &str, second: &str| {
+        let f = |i: usize, name: &str| format!("{KEY}:s{i}:{name}");
+        let pairs = [
+            ("scope".to_string(), project.as_str()),
+            ("key".to_string(), KEY),
+            (f(0, "name"), "triage"),
+            (f(0, "title"), "Triage new issues"),
+            (f(0, "when"), when),
+            (f(0, "body"), "Label them"),
+            (f(0, "if_open"), "stack"),
+            (f(0, "priority"), "high"),
+            (f(0, "start_now"), "on"),
+            (f(1, "name"), second),
+            (f(1, "title"), ""),
+            (f(1, "when"), ""),
+        ];
+        let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        form(&csrf, &pairs)
+    };
+    let post = |b: String| hx_post(&app, &cookie, "/ui/settings/set", b);
+    let (status, _, html) = post(body("weekly mon 09:00", "")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), KEY).await,
+        Some(
+            json!({"triage": {"title": "Triage new issues", "body": "Label them",
+                               "when": "weekly mon 09:00", "if_open": "stack",
+                               "start_now": true, "priority": "high"}})
+        )
+    );
+    let page = app
+        .get(&format!("/ui/settings?scope={project}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{} fieldset.setting-group legend", row(KEY))
+        ),
+        [
+            "Schedule triage: clear its name to remove it",
+            "New schedule: name it to add it"
+        ]
+    );
+    // A cron expression that cannot parse is refused with its reason; nothing changes.
+    let (_, headers, _) = post(body("61 * * * *", "")).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("minute field"), "{trigger}");
+    // The new group needs a title once it has a name.
+    let (_, headers, _) = post(body("daily 09:00", "bump")).await;
+    let trigger = headers["hx-trigger"].to_str().unwrap();
+    assert!(trigger.contains("schedule bump title"), "{trigger}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), KEY).await.unwrap()["triage"]["when"],
+        "weekly mon 09:00"
     );
 }

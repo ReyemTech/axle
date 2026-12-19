@@ -23,6 +23,7 @@ pub mod install;
 pub mod latest_release;
 pub mod mcp;
 pub mod metrics;
+pub mod schedule;
 pub mod service;
 pub mod session_mode;
 pub mod settings;
