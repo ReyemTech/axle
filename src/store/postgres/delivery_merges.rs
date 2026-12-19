@@ -494,7 +494,7 @@ impl PostgresStore {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<FollowupDay>> {
-        let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+        let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
             "WITH f AS (
                  SELECT repo, followup_of_number AS number,
                         bool_or(followup_kind = 'revert') AS reverted,
@@ -502,8 +502,20 @@ impl PostgresStore {
                    FROM delivery_merges
                   WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
                     AND merged_at >= $1
+                    AND merged_at >= $1
                     AND (followup_kind = 'revert' OR followup_link_of = followup_of_number)
                   GROUP BY repo, followup_of_number),
+             p AS (
+                 SELECT repo, followup_of_number AS number, count(*) AS possible
+                   FROM delivery_merges
+                  WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
+                    AND followup_kind = 'fix_forward' AND followup_link_of IS NULL
+                  GROUP BY repo, followup_of_number),
+             fr AS (
+                 SELECT repo, number
+                   FROM delivery_merge_files
+                  WHERE scope_id = axl_current_scope()
+                  GROUP BY repo, number),
              m AS (
                  SELECT m.repo, m.number,
                         ((extract(epoch FROM ($2 - m.merged_at)) * 1000000)::bigint - 1) / $4
@@ -522,8 +534,12 @@ impl PostgresStore {
                               LIMIT 1),
                             m.project_id))))
              SELECT m.day, count(*), count(f.number),
-                    count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward)
+                    count(*) FILTER (WHERE f.reverted), count(*) FILTER (WHERE f.fixed_forward),
+                    COALESCE(SUM(p.possible), 0)::bigint,
+                    count(*) FILTER (WHERE fr.number IS NOT NULL)
                FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
+                       LEFT JOIN p ON p.repo = m.repo AND p.number = m.number
+                       LEFT JOIN fr ON fr.repo = m.repo AND fr.number = m.number
               GROUP BY m.day ORDER BY m.day",
         )
         .bind(filter.since)
@@ -535,13 +551,23 @@ impl PostgresStore {
         Ok(rows
             .into_iter()
             .map(
-                |(days_before, merges, followed_up, reverted, fixed_forward)| FollowupDay {
+                |(
+                    days_before,
+                    merges,
+                    followed_up,
+                    reverted,
+                    fixed_forward,
+                    possible_followups,
+                    file_records,
+                )| FollowupDay {
                     days_before,
                     counts: crate::delivery::followups::FollowupCounts {
                         merges,
                         followed_up,
                         reverted,
                         fixed_forward,
+                        possible_followups,
+                        file_records,
                     },
                 },
             )

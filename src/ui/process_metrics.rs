@@ -114,11 +114,11 @@ fn tiles(report: &ProcessMetricsReport, flake_share: Option<&str>) -> Vec<Tile> 
     let f = &d.followups;
     let mut tiles = vec![Tile {
         key: "followup-rate",
-        label: "Follow-ups per 1,000 merges".into(),
+        label: "Linked follow-ups per 1,000 merges".into(),
         value: f.current.rate_words(),
         change: f.rate_change_words(),
         trend: Some(Chart::new(
-            "Follow-ups per 1,000 merges, last 12 weeks",
+            "Linked follow-ups per 1,000 merges, last 12 weeks",
             "rate",
             f.weeks
                 .iter()

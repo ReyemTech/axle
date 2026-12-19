@@ -44,6 +44,54 @@ async fn record(store: &dyn Store, number: i64, at: OffsetDateTime, title: &str,
         .unwrap();
 }
 
+/// A fix whose files overlap but whose body has no task or PR link.
+async fn record_file_only_fix(store: &dyn Store, number: i64, target: i64, at: OffsetDateTime) {
+    let title = format!("fix: {target}");
+    let revert: RevertMarks = revert_marks(&title, None, REPO);
+    let files = vec![format!("f{target}.rs")];
+    let sha = format!("{number:0>8}deadbeef");
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: REPO,
+            number,
+            title: &title,
+            merge_sha: Some(&sha),
+            merged_at: at,
+            merged_by: None,
+            is_release: false,
+            revert: &revert,
+            body_read: false,
+            files: &files,
+            observed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn record_revert(store: &dyn Store, number: i64, target: i64, at: OffsetDateTime) {
+    let title = format!("Revert \"feat: {target}\"");
+    let body = format!("Reverts {REPO}#{target}");
+    let revert: RevertMarks = revert_marks(&title, Some(&body), REPO);
+    let files = vec![format!("f{target}.rs")];
+    let sha = format!("{number:0>8}deadbeef");
+    store
+        .record_delivery_merge(&DeliveryMergeWrite {
+            repo: REPO,
+            number,
+            title: &title,
+            merge_sha: Some(&sha),
+            merged_at: at,
+            merged_by: None,
+            is_release: false,
+            revert: &revert,
+            body_read: true,
+            files: &files,
+            observed_at: None,
+        })
+        .await
+        .unwrap();
+}
+
 /// A project on `o/r` with auto-merge on and `guard`, and 20 merges in the last 30 days of
 /// which 5 were fixed forward (250 per 1,000).
 async fn setup(store: &Arc<dyn Store>, guard: &[(&str, Value)]) -> (DeliveryService, ProjectId) {
@@ -127,6 +175,42 @@ store_matrix!(over_threshold_pauses_and_notes_once, |store: Arc<
     // The next pass on the same data acts on nothing.
     assert!(delivery.auto_merge_guard().await.unwrap().is_empty());
     assert_eq!(notes(&*store).await.len(), 1);
+});
+
+store_matrix!(guard_counts_only_linked_fixes_and_reverts, |store: Arc<
+    dyn Store,
+>| async move {
+    let (delivery, project) = setup(
+        &store,
+        &[
+            ("delivery.auto_merge_guard", json!("warn")),
+            ("delivery.auto_merge_guard_rate", json!(270)),
+        ],
+    )
+    .await;
+    // Five linked fixes from `setup` count. This unlinked file-only match does not.
+    record_file_only_fix(
+        &*store,
+        201,
+        6,
+        T0 - Duration::days(19) + Duration::hours(6),
+    )
+    .await;
+    // A revert counts alongside the five linked fixes.
+    record_revert(
+        &*store,
+        202,
+        6,
+        T0 - Duration::days(19) + Duration::hours(7),
+    )
+    .await;
+    assert_eq!(delivery.auto_merge_guard().await.unwrap(), vec![project]);
+    let n = notes(&*store).await;
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(
+        n[0].contains("follow-up rate 273 per 1,000 merges"),
+        "{n:?}"
+    );
 });
 
 store_matrix!(

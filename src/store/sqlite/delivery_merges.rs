@@ -538,7 +538,7 @@ impl SqliteStore {
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<FollowupDay>> {
         let in_scope = self.db.scope();
-        let rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+        let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
             "WITH f AS (
                  SELECT repo, followup_of_number AS number,
                         MAX(followup_kind = 'revert') AS reverted,
@@ -567,6 +567,12 @@ impl SqliteStore {
                             m.project_id))))
              SELECT m.day, COUNT(*), COUNT(f.number),
                     COALESCE(SUM(f.reverted), 0), COALESCE(SUM(f.fixed_forward), 0)
+                    , COALESCE(SUM((SELECT COUNT(*) FROM delivery_merges p
+                         WHERE p.scope_id = ?1 AND p.repo = m.repo AND p.followup_of_number = m.number
+                           AND p.merged_at >= ?2 AND p.followup_kind = 'fix_forward'
+                           AND p.followup_link_of IS NULL)), 0)
+                    , COALESCE(SUM(EXISTS (SELECT 1 FROM delivery_merge_files mf
+                         WHERE mf.scope_id = ?1 AND mf.repo = m.repo AND mf.number = m.number)), 0)
                FROM m LEFT JOIN f ON f.repo = m.repo AND f.number = m.number
               GROUP BY m.day ORDER BY m.day",
         )
@@ -582,7 +588,15 @@ impl SqliteStore {
 }
 
 pub(super) fn followup_day(
-    (days_before, merges, followed_up, reverted, fixed_forward): (i64, i64, i64, i64, i64),
+    (days_before, merges, followed_up, reverted, fixed_forward, possible_followups, file_records): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ),
 ) -> FollowupDay {
     FollowupDay {
         days_before,
@@ -591,6 +605,8 @@ pub(super) fn followup_day(
             followed_up,
             reverted,
             fixed_forward,
+            possible_followups,
+            file_records,
         },
     }
 }

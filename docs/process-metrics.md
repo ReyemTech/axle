@@ -35,7 +35,7 @@ after merges: how many were reverted or fixed forward within a week.
   that merge up.
 - Either one counts when it merged within 7 days after the merge it follows up
   (exactly 7 days still counts). Merges are ordered by merge time, then number.
-- The **follow-up rate** is the number of distinct merges in the period that
+- The **linked follow-up rate** is the number of distinct merges in the period that
   were reverted or fixed forward, per 1,000 merges in the period. A merge with
   both counts once in the rate and once in each of **Merges reverted** and
   **Merges fixed forward**.
@@ -43,10 +43,12 @@ after merges: how many were reverted or fixed forward within a week.
   fix merged. Merges from the last 7 days can still be followed up, so their
   numbers are provisional, and the page says so.
 
-The table compares the selected period with the one before it, and the change
-is written out (`up 12% (worse)`, `down 5% (better)`, `up 2`). Below it, a
-strip shows the last 12 weeks (each ending at the snapshot), with each week's
-rate, follow-ups and merges.
+The table compares the selected period with the one before it. Percent change
+is shown only when the previous period has at least 20 merges and recorded file
+history; otherwise it says **not enough history**. File-only matches appear
+separately as **Possible follow-ups** and do not affect the linked rate. Below
+it, a strip shows the last 12 weeks (each ending at the snapshot), with each
+week's linked rate, follow-ups and merges.
 
 Axle records each merged pull request the delivery engine observes, whether a
 task holds it or not, with who merged it: from the task page, by auto-merge,

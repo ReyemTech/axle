@@ -66,6 +66,7 @@ pub fn p95(values: impl IntoIterator<Item = i64>) -> Option<i64> {
 
 /// Weeks the follow-up strip shows.
 pub const FOLLOWUP_WEEKS: usize = 12;
+pub const FOLLOWUP_HISTORY_MIN_MERGES: i64 = 20;
 
 /// Delivery health: what happened after merges (see `delivery::followups`), how long work
 /// waited on the owner (see `store::delivery_waits`) and how long a change took from its
@@ -305,6 +306,11 @@ fn month_abbr(m: time::Month) -> &'static str {
 impl FollowupReport {
     /// The rate's change in words: `up 12%`, `down 5%`, `no change`, or why there is none.
     pub fn rate_change_words(&self) -> String {
+        if self.previous.counts.merges < FOLLOWUP_HISTORY_MIN_MERGES
+            || self.previous.counts.file_records == 0
+        {
+            return "not enough history".to_string();
+        }
         match (
             self.rate_change_percent,
             self.current.rate_per_1000,
@@ -347,6 +353,11 @@ async fn followups(
     let current = FollowupPeriod::of(&counted, 0, period, now);
     let previous = FollowupPeriod::of(&counted, period, 2 * period, now);
     let rate_change_percent = match (current.rate_per_1000, previous.rate_per_1000) {
+        _ if previous.counts.merges < FOLLOWUP_HISTORY_MIN_MERGES
+            || previous.counts.file_records == 0 =>
+        {
+            None
+        }
         (Some(c), Some(p)) if p > 0.0 => Some((c - p) / p * 100.0),
         _ => None,
     };
@@ -582,6 +593,7 @@ mod tests {
             followed_up: 1,
             reverted: 1,
             fixed_forward: 0,
+            ..FollowupCounts::default()
         };
         s.push_to_deploy = stats(&[90_000]);
         assert_eq!(

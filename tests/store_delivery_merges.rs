@@ -1185,17 +1185,66 @@ store_matrix!(
         let outcomes = store.delivery_merge_outcomes(&filter).await.unwrap();
         assert!(outcomes.iter().any(|o| o.reverted));
         assert!(outcomes.iter().any(|o| o.fixed_forward));
+        let mut merges = Vec::new();
+        for n in 1..60 {
+            merges.push(
+                store
+                    .delivery_merge(REPO, n)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing merge {n}")),
+            );
+        }
         let days = store.delivery_followup_days(&filter).await.unwrap();
         for newer in 0..31 {
             for older in newer + 1..=31 {
+                let (start, end) = (until - Duration::days(older), until - Duration::days(newer));
+                let expected = count(&outcomes, start, end);
+                let window_merges: Vec<_> = merges
+                    .iter()
+                    .filter(|m| !m.is_release && m.merged_at >= start && m.merged_at < end)
+                    .collect();
+                let expected_files =
+                    window_merges.iter().filter(|m| !m.files.is_empty()).count() as i64;
+                let expected_possible = window_merges
+                    .iter()
+                    .map(|target| {
+                        merges
+                            .iter()
+                            .filter(|candidate| {
+                                candidate.followup.is_some_and(|f| {
+                                    f.of == target.number
+                                        && f.kind
+                                            == axle::delivery::followups::FollowupKind::FixForward
+                                        && f.link.is_none()
+                                })
+                            })
+                            .count() as i64
+                    })
+                    .sum::<i64>();
+                let actual = sum_days(&days, newer, older);
                 assert_eq!(
-                    sum_days(&days, newer, older),
-                    count(
-                        &outcomes,
-                        until - Duration::days(older),
-                        until - Duration::days(newer)
+                    (
+                        actual.merges,
+                        actual.followed_up,
+                        actual.reverted,
+                        actual.fixed_forward,
+                    ),
+                    (
+                        expected.merges,
+                        expected.followed_up,
+                        expected.reverted,
+                        expected.fixed_forward,
                     ),
                     "days {newer}..{older}"
+                );
+                assert_eq!(
+                    actual.file_records, expected_files,
+                    "file records {newer}..{older}"
+                );
+                assert_eq!(
+                    actual.possible_followups, expected_possible,
+                    "possible follow-ups {newer}..{older}"
                 );
             }
         }

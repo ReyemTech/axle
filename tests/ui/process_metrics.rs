@@ -204,9 +204,12 @@ async fn delivery_health_followup_rate() {
     assert_eq!(f["current"]["followed_up"], 2);
     assert_eq!(f["current"]["reverted"], 1);
     assert_eq!(f["current"]["fixed_forward"], 1);
+    assert_eq!(f["current"]["possible_followups"], 1);
+    assert_eq!(f["current"]["file_records"], 4);
     assert_eq!(f["current"]["rate_per_1000"], 400.0);
     assert_eq!(f["previous"]["merges"], 2);
     assert_eq!(f["previous"]["rate_per_1000"], 0.0);
+    assert_eq!(f["rate_change_percent"], serde_json::Value::Null);
     assert_eq!(f["weeks"].as_array().unwrap().len(), 12);
     assert_eq!(f["weeks"][11]["provisional"], true);
     assert_eq!(f["weeks"][9]["provisional"], false);
@@ -216,9 +219,11 @@ async fn delivery_health_followup_rate() {
     assert_eq!(ui.status, StatusCode::OK);
     assert!(ui.body.contains("Delivery health"), "{}", ui.body);
     let section = &ui.body[ui.body.find("Delivery health").unwrap()..];
-    assert!(section.contains("Follow-ups per 1,000 merges"));
+    assert!(section.contains("Linked follow-ups per 1,000 merges"));
     assert!(section.contains("400.0"));
-    assert!(section.contains("up from zero (worse)"));
+    assert!(section.contains("not enough history"));
+    assert!(section.contains("Possible follow-ups"));
+    assert!(section.contains("file-only matches; not counted in the linked rate"));
     assert!(section.contains("up 3"), "merges went from 2 to 5");
     assert!(section.contains("(provisional)"));
     assert!(section.find("Delivery health") < section.find("Cycle time by stage"));
@@ -698,7 +703,7 @@ async fn process_metrics_charts_carry_data_and_text() {
     assert_eq!(
         spark.value().attr("aria-label").unwrap(),
         format!(
-            "Follow-ups per 1,000 merges, last 12 weeks: {}.",
+            "Linked follow-ups per 1,000 merges, last 12 weeks: {}.",
             said.join(", ")
         )
     );

@@ -52,6 +52,8 @@ pub fn sum_days(days: &[FollowupDay], newer: i64, older: i64) -> FollowupCounts 
         c.followed_up += d.counts.followed_up;
         c.reverted += d.counts.reverted;
         c.fixed_forward += d.counts.fixed_forward;
+        c.possible_followups += d.counts.possible_followups;
+        c.file_records += d.counts.file_records;
     }
     c
 }
