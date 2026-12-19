@@ -870,6 +870,12 @@ impl Bridge {
         }
     }
 
+    /// Reads the cursor without keeping a mutex guard in an async state machine.
+    fn urgent_notice_cursor(&self, session: SessionId) -> Option<Option<String>> {
+        let states = self.inner.urgent_notices_seen.try_lock().ok()?;
+        Some(states.get(&session).and_then(|state| state.after.clone()))
+    }
+
     /// The identity headers for `session` plus, when given, the workspace headers
     /// (percent-encoded).
     fn headers(
@@ -1671,7 +1677,7 @@ impl Bridge {
     async fn with_urgent_notice(
         &self,
         session: SessionId,
-        mut result: CallToolResult,
+        result: CallToolResult,
     ) -> CallToolResult {
         if hook_delivers_mail(&self.inner.config.harness) {
             return result;
@@ -1686,11 +1692,9 @@ impl Bridge {
         else {
             return result;
         };
-        let Ok(states) = self.inner.urgent_notices_seen.try_lock() else {
+        let Some(start_after) = self.urgent_notice_cursor(session) else {
             return result;
         };
-        let start_after = states.get(&session).and_then(|state| state.after.clone());
-        drop(states);
         let mut items = Vec::new();
         let mut after = start_after.clone();
         for _ in 0..5 {

@@ -3033,7 +3033,12 @@ async fn mail_inner(
             if urgent.is_empty() {
                 return Ok(None);
             }
-            let reason = urgent_mail_notice_block(&urgent.into_iter().cloned().collect::<Vec<_>>());
+            let reason = urgent_mail_notice_block(
+                &urgent
+                    .iter()
+                    .map(|item| (*item).clone())
+                    .collect::<Vec<_>>(),
+            );
             (Some(json!({"decision": "block", "reason": reason})), urgent)
         }
     };
