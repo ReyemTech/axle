@@ -651,7 +651,8 @@ fn a_no_passes() {
     );
     let argv = std::fs::read_to_string(repo.0.join("bin/argv")).unwrap();
     assert_eq!(
-        argv.matches("claude -p AXL_SESSION=off").count(),
+        argv.matches("claude -p --tools  --strict-mcp-config AXL_SESSION=off")
+            .count(),
         2,
         "{argv}"
     );

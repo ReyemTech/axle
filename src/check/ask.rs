@@ -255,7 +255,8 @@ async fn call(
             "--skip-git-repo-check",
             "-",
         ]),
-        Reviewer::Claude => cmd.arg("-p"),
+        // No tools and no MCP servers: the diff is untrusted text, and the answer needs none.
+        Reviewer::Claude => cmd.args(["-p", "--tools", "", "--strict-mcp-config"]),
     };
     let mut child = cmd
         .current_dir(root)
@@ -280,11 +281,17 @@ async fn call(
             drop(stdin);
         };
         let read = async {
+            // Reads to the end, so a chatty reviewer never blocks on a full pipe; keeps the
+            // first OUTPUT_KEEP bytes.
             let mut buf = Vec::new();
-            let _ = (&mut stdout)
-                .take(OUTPUT_KEEP as u64)
-                .read_to_end(&mut buf)
-                .await;
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let room = OUTPUT_KEEP.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
             buf
         };
         let ((), buf) = tokio::join!(write, read);

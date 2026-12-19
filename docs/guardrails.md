@@ -128,7 +128,8 @@ that **"yes" means the rule is broken**.
 - **The reviewer** is `whoami`'s `review_local.reviewer`, read from the server
   (`GET /v1/review-local`) for the session that runs `axl check`. It runs one-shot in the
   repository root with `AXL_SESSION=off`: `codex exec --sandbox read-only
-  --skip-git-repo-check -` or `claude -p`, the prompt on stdin, at most 5 minutes a call.
+  --skip-git-repo-check -` or `claude -p --tools "" --strict-mcp-config` (no tools, no MCP
+  servers: the diff is untrusted text), the prompt on stdin, at most 5 minutes a call.
   It answers one JSON line per question: `{"id": "…", "answer": "yes" or "no", "why": "…"}`.
   `AXL_CHECK_REVIEWER` (`codex`, `claude` or `off`) overrides the server's choice, e.g. in
   CI where there is no session.

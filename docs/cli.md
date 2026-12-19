@@ -485,8 +485,8 @@ pull request body. Each rule is a shell command, given the changed files in the 
 [Guardrails](guardrails.md) for the rules file and what a rule sees.
 
 A rule can instead `ask` a yes/no question about the diff. All the questions that apply go
-to the local reviewer (`whoami`'s `review_local.reviewer`, run as `codex exec` or `claude -p`
-with `AXL_SESSION=off`) in two calls: the diff as it is, and without comment-only lines. A
+to the local reviewer (`whoami`'s `review_local.reviewer`, run read-only as `codex exec` or
+`claude -p` without tools, with `AXL_SESSION=off`) in two calls: the diff as it is, and without comment-only lines. A
 "yes" in either blocks; "no" in both passes. With no reviewer allowed, a reviewer that is
 missing or fails, an answer that does not parse, or a diff over 200 KiB, the question is
 `skipped`: neither passed nor blocking. Answers are cached in `~/.axl/cache/check`.
