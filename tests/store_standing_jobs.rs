@@ -349,3 +349,57 @@ store_matrix_raw!(
         assert_eq!(new.project_id, survivor);
     }
 );
+
+store_matrix_raw!(
+    standing_job_names_stay_unique_across_a_fold,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let survivor = project(&store, "github.com/acme/jobs").await;
+        let folded = project(&store, "github.com/acme/old-jobs").await;
+        saved(
+            store
+                .create_standing_job(&draft(folded, "Issue intake"))
+                .await
+                .unwrap(),
+        );
+        let other = saved(
+            store
+                .create_standing_job(&draft(survivor, "Release captain"))
+                .await
+                .unwrap(),
+        );
+        raw.execute(&format!(
+            "UPDATE projects SET merged_into = '{survivor}' WHERE id = '{folded}'"
+        ))
+        .await;
+        for p in [survivor, folded] {
+            assert_eq!(
+                store
+                    .create_standing_job(&draft(p, "Issue intake"))
+                    .await
+                    .unwrap(),
+                StandingJobWrite::NameTaken
+            );
+        }
+        assert_eq!(
+            store
+                .update_standing_job(&StandingJobDraft {
+                    id: other.id,
+                    ..draft(survivor, "Issue intake")
+                })
+                .await
+                .unwrap(),
+            StandingJobWrite::NameTaken
+        );
+        assert_eq!(store.list_standing_jobs(survivor).await.unwrap().len(), 2);
+        // A job keeps its own name on an edit.
+        saved(
+            store
+                .update_standing_job(&StandingJobDraft {
+                    id: other.id,
+                    ..draft(survivor, "Release captain")
+                })
+                .await
+                .unwrap(),
+        );
+    }
+);

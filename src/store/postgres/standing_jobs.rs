@@ -36,6 +36,33 @@ fn name_taken(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
 }
 
+/// Locks survivor `project`'s row, so job writes under one survivor take turns, then says
+/// whether a job other than `except` named `name` lives in it or in a project folded into
+/// it: the unique index sees only one `project_id`, so a folded project's jobs are checked
+/// here.
+async fn name_in_use(
+    c: &mut sqlx::PgConnection,
+    project: ProjectId,
+    name: &str,
+    except: Option<StandingJobId>,
+) -> StoreResult<bool> {
+    sqlx::query("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE")
+        .bind(project.as_uuid())
+        .execute(&mut *c)
+        .await?;
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM standing_jobs WHERE name = $2 \
+         AND id IS DISTINCT FROM $3 AND (project_id = $1 OR project_id IN \
+         (SELECT id FROM projects WHERE merged_into = $1)))",
+    )
+    .bind(project.as_uuid())
+    .bind(name)
+    .bind(except.map(|e| e.as_uuid()))
+    .fetch_one(&mut *c)
+    .await?;
+    Ok(taken)
+}
+
 impl PostgresStore {
     pub(super) async fn create_standing_job(
         &self,
@@ -43,6 +70,9 @@ impl PostgresStore {
     ) -> StoreResult<StandingJobWrite> {
         let mut tx = begin(&self.db).await?;
         let project = live_project(&mut tx, d.project).await?;
+        if name_in_use(&mut tx, project, d.name, None).await? {
+            return Ok(StandingJobWrite::NameTaken);
+        }
         let row = sqlx::query(concat!(
             "INSERT INTO standing_jobs (scope_id, id, project_id, name, instructions, pin_host, \
              pin_harness, enabled, created_at, updated_at) \
@@ -73,6 +103,18 @@ impl PostgresStore {
         d: &StandingJobDraft<'_>,
     ) -> StoreResult<StandingJobWrite> {
         let mut tx = begin(&self.db).await?;
+        let current: Option<Uuid> =
+            sqlx::query_scalar("SELECT project_id FROM standing_jobs WHERE id = $1")
+                .bind(d.id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current) = current else {
+            return Ok(StandingJobWrite::NotFound);
+        };
+        let project = live_project(&mut tx, current.into()).await?;
+        if name_in_use(&mut tx, project, d.name, Some(d.id)).await? {
+            return Ok(StandingJobWrite::NameTaken);
+        }
         let row = sqlx::query(concat!(
             "UPDATE standing_jobs SET name = $2, instructions = $3, pin_host = $4, \
              pin_harness = $5, updated_at = $6 WHERE id = $1 RETURNING ",
