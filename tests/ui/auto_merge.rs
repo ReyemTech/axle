@@ -342,6 +342,38 @@ async fn pause_needs_csrf_and_auto_merge_on() {
     assert!(!paused(&app).await);
 }
 
+#[tokio::test]
+async fn approval_is_csrf_checked_and_requires_a_complete_snapshot() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    let path = format!("/ui/tasks/{}/approval", task.id);
+    let no_csrf = app
+        .post_form(
+            &path,
+            None,
+            "pr=12&repo=acme%2Fplatform-infra&approved=true",
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    let incomplete = app
+        .post_form(
+            &path,
+            Some(&cookie),
+            "pr=12&repo=acme%2Fplatform-infra&approved=true",
+        )
+        .await;
+    assert_eq!(incomplete.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let key = key(&app, 12);
+    assert!(
+        app.state
+            .store
+            .engine_marks_of_rule(axle::delivery::engine::approval::APPROVAL_MARK_RULE, &[key])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Records `reason` as PR `number`'s newest auto-merge decision.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
@@ -388,6 +420,7 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(state(&page, 12), ["undecided"], "{}", page.body);
     assert_eq!(state(&page, 13), ["undecided"]);
+    assert!(!page.text().contains("Approve merge"));
 
     // A later gate: high risk, with the globs listed.
     decide(
@@ -414,6 +447,12 @@ async fn the_panel_says_why_each_pr_did_or_did_not_auto_merge() {
     .await;
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(state(&page, 12), ["blocked"]);
+    assert!(page.text().contains("Approve merge"), "{}", page.body);
+    assert!(
+        page.text().contains("Approval needed again"),
+        "{}",
+        page.body
+    );
     assert_eq!(
         select_texts(&page, "#auto-merge-12 [data-chip=auto-merge-blocked]"),
         ["Waits"]

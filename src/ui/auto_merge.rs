@@ -42,6 +42,9 @@ pub struct AutoMergeRow {
     pub globs: Vec<String>,
     /// The PR carries a pause mark.
     pub paused: bool,
+    pub approval: &'static str,
+    pub approval_action: bool,
+    pub approval_follow_up: Option<String>,
 }
 
 /// Strips the executor's "already done (…)" wrapper from a repeat of a finished action.
@@ -153,11 +156,17 @@ pub async fn panel(
             number: p.number.unwrap_or_default(),
         })
         .collect();
-    let marks = state
+    let mut marks = state
         .store
         .engine_marks_of_rule(PAUSE_MARK_RULE, &keys)
         .await?;
-    let rows = prs
+    marks.extend(
+        state
+            .store
+            .engine_marks_of_rule(crate::delivery::engine::approval::APPROVAL_MARK_RULE, &keys)
+            .await?,
+    );
+    let mut rows: Vec<AutoMergeRow> = prs
         .iter()
         .zip(&keys)
         .filter(|(p, _)| p.state == PrState::Open || p.state == PrState::Merged)
@@ -175,6 +184,9 @@ pub async fn panel(
                 })
                 .cloned()
                 .collect();
+            let approval = crate::delivery::engine::approval::approval_of(&own);
+            let approval_needed = decision
+                .is_some_and(|_| crate::delivery::engine::approval::asks_approval(&text, k.number));
             AutoMergeRow {
                 number: k.number,
                 repo: p.repo.clone(),
@@ -185,9 +197,60 @@ pub async fn panel(
                 reason: super::reason::ReasonView::of(text.as_str()),
                 text,
                 paused: pause_marked(&own),
+                approval: if approval_needed && approval.is_some() {
+                    "Approval needed again"
+                } else if approval.is_some() {
+                    "Approved"
+                } else if approval_needed {
+                    "Approval needed again"
+                } else {
+                    ""
+                },
+                approval_action: approval_needed,
+                approval_follow_up: None,
             }
         })
         .collect();
+    let growth = effective.approval_max_growth();
+    for ((row, key), pr) in rows.iter_mut().zip(&keys).zip(&prs) {
+        let own: Vec<_> = marks
+            .iter()
+            .filter(|m| {
+                m.key.number == key.number && m.key.repo_path.eq_ignore_ascii_case(&key.repo_path)
+            })
+            .cloned()
+            .collect();
+        let Some(scope) = crate::delivery::engine::approval::approval_of(&own) else {
+            continue;
+        };
+        let Some(stored) = state.store.pr_snapshot(key).await? else {
+            continue;
+        };
+        let Ok(snapshot) = crate::delivery::engine::model::PrSnapshot::from_stored(&stored) else {
+            continue;
+        };
+        if let crate::delivery::engine::approval::Judgement::Kept { follow_up: true } =
+            crate::delivery::engine::approval::judge(
+                &scope,
+                &snapshot.change.files,
+                snapshot.change.files_complete,
+                growth,
+            )
+        {
+            row.approval = "Approved, small follow-up push";
+            row.approval_follow_up = Some(format!(
+                "Approved {} changed lines; current PR has {} changed lines.",
+                scope.lines,
+                snapshot
+                    .change
+                    .files
+                    .iter()
+                    .map(|f| f.additions + f.deletions)
+                    .sum::<i64>()
+            ));
+        }
+        let _ = pr;
+    }
     Ok(Some(AutoMergePanel { mode, rows }))
 }
 
@@ -199,6 +262,10 @@ pub enum MergeRisk {
     High,
     /// It cleared every gate, risk included: auto-merge takes it.
     Low,
+    /// High risk with a current owner approval.
+    Approved,
+    /// High risk whose approval is absent or has lapsed.
+    ApprovalNeededAgain,
 }
 
 impl MergeRisk {
@@ -206,6 +273,8 @@ impl MergeRisk {
         match self {
             Self::High => "high risk",
             Self::Low => "low risk",
+            Self::Approved => "high risk · approved",
+            Self::ApprovalNeededAgain => "high risk · approval needed again",
         }
     }
 }
@@ -525,6 +594,58 @@ pub async fn merge_risks<'a>(
         std::collections::HashMap::new();
     let mut out = std::collections::HashMap::new();
     for (current, keys, tier) in tiers {
+        let mut display_tier = tier;
+        let max_growth = settings::effective_or_defaults(store, Some(current.project_id))
+            .await
+            .approval_max_growth();
+        if tier == MergeRisk::High
+            && let Some((key, head)) = judged
+                .iter()
+                .find(|(p, _, _)| p.url == current.url)
+                .and_then(|(_, _, open)| {
+                    open.iter()
+                        .find(|(k, _)| k.number == current.number.unwrap_or_default())
+                })
+        {
+            let gate_action = newest(key).is_some_and(|a| {
+                crate::delivery::engine::approval::asks_approval(&a.reason, key.number)
+            });
+            if gate_action {
+                let marks = store
+                    .engine_marks_of_rule(
+                        crate::delivery::engine::approval::APPROVAL_MARK_RULE,
+                        std::slice::from_ref(key),
+                    )
+                    .await?;
+                let scope = crate::delivery::engine::approval::approval_of(&marks);
+                let kept = if let Some(scope) = scope {
+                    match store.pr_snapshot(key).await? {
+                        Some(s) => crate::delivery::engine::model::PrSnapshot::from_stored(&s)
+                            .ok()
+                            .is_some_and(|snap| {
+                                matches!(
+                                    crate::delivery::engine::approval::judge(
+                                        &scope,
+                                        &snap.change.files,
+                                        snap.change.files_complete,
+                                        max_growth
+                                    ),
+                                    crate::delivery::engine::approval::Judgement::Kept { .. }
+                                )
+                            }),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                display_tier = if kept {
+                    MergeRisk::Approved
+                } else {
+                    MergeRisk::ApprovalNeededAgain
+                };
+            }
+            let _ = head;
+        }
         if tier == MergeRisk::Low {
             if keys.iter().any(paused) {
                 continue;
@@ -573,7 +694,7 @@ pub async fn merge_risks<'a>(
                 continue;
             }
         }
-        out.insert(current.url.clone(), tier);
+        out.insert(current.url.clone(), display_tier);
     }
     Ok(out)
 }
@@ -636,6 +757,92 @@ pub async fn pause(
         && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
     {
         let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await?;
+    }
+    Ok(Redirect::to(&format!("/ui/tasks/{id}#auto-merge")).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct ApprovalForm {
+    pr: i64,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    approved: String,
+}
+
+/// Records or withdraws an owner's one-time approval for a high-risk PR.
+pub async fn approve(
+    State(state): State<AppState>,
+    Extension(_session): Extension<SessionCtx>,
+    Path(id): Path<String>,
+    Form(form): Form<ApprovalForm>,
+) -> UiResult<Response> {
+    let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    let pr = state
+        .store
+        .task_prs(&[task.id])
+        .await?
+        .into_iter()
+        .find(|p| p.number == Some(form.pr) && (form.repo.is_empty() || p.repo == form.repo))
+        .ok_or(UiError::NotFound("No such PR on this task."))?;
+    let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+    let key = PrKey {
+        forge: "github".into(),
+        host: host.clone(),
+        repo_path: pr.repo.clone(),
+        number: form.pr,
+    };
+    let approved = form.approved == "true";
+    let detail = if approved {
+        use crate::delivery::engine::model::PrSnapshot;
+        let stored = state.store.pr_snapshot(&key).await?.ok_or_else(|| {
+            UiError::Invalid("Axle has no current PR snapshot to approve.".into())
+        })?;
+        let snapshot = PrSnapshot::from_stored(&stored)
+            .map_err(|_| UiError::Invalid("The PR snapshot cannot be read yet.".into()))?;
+        if !snapshot.change.files_complete || !snapshot.change.files_listed {
+            return Err(UiError::Invalid(
+                "The PR file list is incomplete; refresh the PR before approving.".into(),
+            ));
+        }
+        let paths = state
+            .tasks
+            .reservations(&task)
+            .await
+            .map_err(|e| UiError::Invalid(e.to_string()))?
+            .declared;
+        let scope = crate::delivery::engine::approval::Scope::new(
+            &pr.head_sha.clone().unwrap_or_default(),
+            &snapshot.change.files,
+            true,
+            paths,
+        );
+        serde_json::json!({"approved": true, "at": state.clock.now().format(&time::format_description::well_known::Rfc3339).unwrap_or_default(), "scope": scope})
+    } else {
+        serde_json::json!({"approved": false})
+    };
+    state
+        .store
+        .merge_engine_mark(&crate::store::EngineMarkWrite {
+            key: &key,
+            head_sha: crate::delivery::engine::approval::APPROVAL_MARK_HEAD,
+            rule: crate::delivery::engine::approval::APPROVAL_MARK_RULE,
+            detail: &detail,
+            now: state.clock.now(),
+        })
+        .await?;
+    if state.engine_handle.is_some()
+        && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
+    {
         state
             .bus
             .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)

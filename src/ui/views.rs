@@ -754,6 +754,12 @@ impl ShipTag {
                         "{ready}. Low risk: it cleared every auto-merge gate, so auto-merge \
                          takes it"
                     ),
+                    Some(MergeRisk::Approved) => {
+                        format!("{ready}. High risk; the owner has approved the current changes")
+                    }
+                    Some(MergeRisk::ApprovalNeededAgain) => format!(
+                        "{ready}. High risk; the owner needs to approve the current changes"
+                    ),
                 }
             }
             Self::NeedsMerge(None) => "In PR: waiting for you to merge the pull request".into(),
