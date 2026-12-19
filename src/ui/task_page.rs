@@ -1581,7 +1581,7 @@ pub(super) async fn render_task_page_with(
         }
         None => None,
     };
-    let specs = {
+    let specs = if plan.is_some() {
         let approval = store
             .task_events_page(id, Some(TaskEventKind::PlanApproved), None, 1)
             .await?
@@ -1599,29 +1599,29 @@ pub(super) async fn render_task_page_with(
             .as_ref()
             .map(crate::service::specs::of)
             .unwrap_or_default();
-        let mut before = None;
-        let check = loop {
-            const CHECK_PAGE_SIZE: u32 = 32;
-            let page = store
-                .task_events_page(id, Some(TaskEventKind::Checked), before, CHECK_PAGE_SIZE)
-                .await?;
-            let next_before = page.last().map(|event| event.id);
-            let page_len = page.len();
-            if let Some(clean) = page.into_iter().find(|event| {
-                event.payload.as_ref().is_some_and(|p| {
-                    p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true)
-                })
-            }) {
-                break Some(clean);
-            }
-            if page_len < CHECK_PAGE_SIZE as usize {
-                break None;
-            }
-            before = next_before;
-        };
         if approved.is_empty() {
             None
         } else {
+            let mut before = None;
+            let check = loop {
+                const CHECK_PAGE_SIZE: u32 = 32;
+                let page = store
+                    .task_events_page(id, Some(TaskEventKind::Checked), before, CHECK_PAGE_SIZE)
+                    .await?;
+                let next_before = page.last().map(|event| event.id);
+                let page_len = page.len();
+                if let Some(clean) = page.into_iter().find(|event| {
+                    event.payload.as_ref().is_some_and(|p| {
+                        p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true)
+                    })
+                }) {
+                    break Some(clean);
+                }
+                if page_len < CHECK_PAGE_SIZE as usize {
+                    break None;
+                }
+                before = next_before;
+            };
             let statuses = check
                 .as_ref()
                 .map(|event| crate::service::specs::outcomes(&approved, &short_id(id), Some(event)))
@@ -1658,6 +1658,8 @@ pub(super) async fn render_task_page_with(
                     .collect(),
             })
         }
+    } else {
+        None
     };
     let mut addable = project_options(&labels, None);
     addable.retain(|p| {
