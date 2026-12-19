@@ -347,10 +347,11 @@ async fn approval_is_csrf_checked_and_requires_a_complete_snapshot() {
     let stub = GithubStub::start().await;
     let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
     let path = format!("/ui/tasks/{}/approval", task.id);
+    let csrf = csrf_for(&app, &cookie).await;
     let no_csrf = app
         .post_form(
             &path,
-            None,
+            Some(&cookie),
             "pr=12&repo=acme%2Fplatform-infra&approved=true",
         )
         .await;
@@ -359,7 +360,7 @@ async fn approval_is_csrf_checked_and_requires_a_complete_snapshot() {
         .post_form(
             &path,
             Some(&cookie),
-            "pr=12&repo=acme%2Fplatform-infra&approved=true",
+            &format!("csrf={csrf}&pr=12&repo=acme%2Fplatform-infra&approved=true"),
         )
         .await;
     assert_eq!(incomplete.status, StatusCode::UNPROCESSABLE_ENTITY);
