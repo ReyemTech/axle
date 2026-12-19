@@ -455,7 +455,7 @@ pub const TABLES: &[TableSpec] = &[
         "merge_sha" => Text, "merged_at" => Ts, "merged_by_kind" => Text, "is_release" => Bool,
         "is_revert" => Bool, "reverts_sha" => Text, "reverts_number" => Int,
         "followup_of_number" => Int, "followup_kind" => Text, "observed_at" => Ts,
-        "followup_link" => Text, "refs_numbers" => Text,
+        "followup_link" => Text, "followup_link_of" => Int, "refs_numbers" => Text,
     ]),
     export!("delivery_merge_files", key: ["repo", "number", "path"],
         order: "repo, number, path", deferred: [], identity: None, columns: [

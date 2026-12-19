@@ -6,11 +6,15 @@
 -- `Follow-up to #N`. NULL: a revert, or a fix-forward found by a shared file only (a
 -- possible follow-up, not counted). `followup_kind` keeps its values, so an older axl
 -- still reads the rows.
+-- `followup_link_of`: the merge the link names. A link counts only while it equals
+-- `followup_of_number`, so an older axl that relinks the row without these columns
+-- leaves a stale link that no longer counts.
 -- `refs_numbers`: the PR numbers the description names that way, a JSON array; NULL when
 -- the description was never read.
 --
--- Additive only: two nullable columns, no rows written.
+-- Additive only: three nullable columns, no rows written.
 
 ALTER TABLE delivery_merges ADD COLUMN followup_link TEXT
     CHECK (followup_link IN ('task', 'body'));
+ALTER TABLE delivery_merges ADD COLUMN followup_link_of INTEGER;
 ALTER TABLE delivery_merges ADD COLUMN refs_numbers TEXT;

@@ -23,7 +23,7 @@ macro_rules! merge_cols {
     () => {
         "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
          is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
-         followup_link, refs_numbers"
+         followup_link, followup_link_of, refs_numbers"
     };
 }
 
@@ -32,6 +32,7 @@ fn merge_from(row: &SqliteRow) -> StoreResult<DeliveryMerge> {
     let of: Option<i64> = row.try_get("followup_of_number")?;
     let fk: Option<&str> = row.try_get("followup_kind")?;
     let link: Option<&str> = row.try_get("followup_link")?;
+    let link_of: Option<i64> = row.try_get("followup_link_of")?;
     Ok(DeliveryMerge {
         project_id: opt_uuid(row, "project_id")?,
         repo: row.try_get("repo")?,
@@ -49,7 +50,10 @@ fn merge_from(row: &SqliteRow) -> StoreResult<DeliveryMerge> {
             (Some(of), Some(kind)) => Some(FollowUp {
                 of,
                 kind,
-                link: link.and_then(FollowupLink::parse),
+                // A link an older axl's relink left behind names another merge.
+                link: link
+                    .and_then(FollowupLink::parse)
+                    .filter(|_| link_of == Some(of)),
             }),
             _ => None,
         },
@@ -378,7 +382,7 @@ pub(super) async fn record_merge(
         }
         sqlx::query(
             "UPDATE delivery_merges SET followup_of_number = ?4, followup_kind = ?5,
-                    followup_link = ?6
+                    followup_link = ?6, followup_link_of = ?7
               WHERE scope_id = ?1 AND repo = ?2 AND number = ?3",
         )
         .bind(in_scope)
@@ -387,6 +391,7 @@ pub(super) async fn record_merge(
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
         .bind(link.and_then(|l| l.link).map(FollowupLink::as_str))
+        .bind(link.filter(|l| l.link.is_some()).map(|l| l.of))
         .execute(&mut *tx)
         .await?;
     }
@@ -429,7 +434,7 @@ impl SqliteStore {
                              WHERE f.scope_id = ?1 AND f.repo = m.repo
                                AND f.followup_of_number = m.number
                                AND f.followup_kind = 'fix_forward'
-                               AND f.followup_link IS NOT NULL) AS fixed_forward
+                               AND f.followup_link_of = f.followup_of_number) AS fixed_forward
                FROM delivery_merges m
               WHERE m.scope_id = ?1 AND m.is_release = 0
                 AND m.merged_at >= ?2 AND m.merged_at < ?3
@@ -475,11 +480,11 @@ impl SqliteStore {
             "WITH f AS (
                  SELECT repo, followup_of_number AS number,
                         MAX(followup_kind = 'revert') AS reverted,
-                        MAX(followup_kind = 'fix_forward' AND followup_link IS NOT NULL)
+                        MAX(followup_kind = 'fix_forward' AND followup_link_of = followup_of_number)
                             AS fixed_forward
                    FROM delivery_merges
                   WHERE scope_id = ?1 AND followup_of_number IS NOT NULL AND merged_at >= ?2
-                    AND (followup_kind = 'revert' OR followup_link IS NOT NULL)
+                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number)
                   GROUP BY repo, followup_of_number),
              m AS (
                  SELECT m.repo, m.number,

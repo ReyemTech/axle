@@ -27,7 +27,7 @@ macro_rules! merge_cols {
     () => {
         "project_id, repo, number, title, merge_sha, merged_at, merged_by_kind, is_release,
          is_revert, reverts_sha, reverts_number, followup_of_number, followup_kind,
-         followup_link, refs_numbers"
+         followup_link, followup_link_of, refs_numbers"
     };
 }
 
@@ -36,6 +36,7 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
     let of: Option<i64> = row.try_get("followup_of_number")?;
     let fk: Option<&str> = row.try_get("followup_kind")?;
     let link: Option<&str> = row.try_get("followup_link")?;
+    let link_of: Option<i64> = row.try_get("followup_link_of")?;
     Ok(DeliveryMerge {
         project_id: row
             .try_get::<Option<Uuid>, _>("project_id")?
@@ -55,7 +56,10 @@ fn merge_from(row: &PgRow) -> StoreResult<DeliveryMerge> {
             (Some(of), Some(kind)) => Some(FollowUp {
                 of,
                 kind,
-                link: link.and_then(FollowupLink::parse),
+                // A link an older axl's relink left behind names another merge.
+                link: link
+                    .and_then(FollowupLink::parse)
+                    .filter(|_| link_of == Some(of)),
             }),
             _ => None,
         },
@@ -356,7 +360,7 @@ pub(super) async fn record_merge(
         }
         sqlx::query(
             "UPDATE delivery_merges SET followup_of_number = $3, followup_kind = $4,
-                    followup_link = $5
+                    followup_link = $5, followup_link_of = $6
               WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
         )
         .bind(&row.repo)
@@ -364,6 +368,7 @@ pub(super) async fn record_merge(
         .bind(link.map(|l| l.of))
         .bind(link.map(|l| l.kind.as_str()))
         .bind(link.and_then(|l| l.link).map(FollowupLink::as_str))
+        .bind(link.filter(|l| l.link.is_some()).map(|l| l.of))
         .execute(&mut *tx)
         .await?;
     }
@@ -404,7 +409,7 @@ impl PostgresStore {
                              WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
                                AND f.followup_of_number = m.number
                                AND f.followup_kind = 'fix_forward'
-                               AND f.followup_link IS NOT NULL) AS fixed_forward
+                               AND f.followup_link_of = f.followup_of_number) AS fixed_forward
                FROM delivery_merges m
               WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
                 AND m.merged_at >= $1 AND m.merged_at < $2
@@ -452,7 +457,7 @@ impl PostgresStore {
                    FROM delivery_merges
                   WHERE scope_id = axl_current_scope() AND followup_of_number IS NOT NULL
                     AND merged_at >= $1
-                    AND (followup_kind = 'revert' OR followup_link IS NOT NULL)
+                    AND (followup_kind = 'revert' OR followup_link_of = followup_of_number)
                   GROUP BY repo, followup_of_number),
              m AS (
                  SELECT m.repo, m.number,
