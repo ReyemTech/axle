@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use axle::clock::TestClock;
 use axle::domain::{
-    LinkKind, MessageKind, SessionId, Task, TaskEventKind, TaskId, TaskStatus, WaitingOn,
+    LinkKind, MessageKind, Priority, SessionId, Task, TaskEventKind, TaskId, TaskStatus, WaitingOn,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::{BODY_LIMIT, SUBJECT_MAX};
 use axle::service::tasks::{
-    BlockInput, Caller, ClaimOutcome, Completion, MAX_LINKS, NewTask, TaskError, TaskService,
+    BlockInput, Caller, ClaimOutcome, Completion, FollowUp, FollowUpOutcome, MAX_LINKS, NewTask,
+    TaskError, TaskService,
 };
 use axle::store::Store;
 use time::macros::datetime;
@@ -787,5 +789,166 @@ store_matrix!(
             .move_under(Caller::Human, fine.id, parent.id)
             .await
             .unwrap();
+    }
+);
+
+fn followups(titles: &[&str]) -> Vec<FollowUp> {
+    titles
+        .iter()
+        .map(|t| FollowUp {
+            title: (*t).into(),
+            body: "left for later".into(),
+        })
+        .collect()
+}
+
+fn done(summary: &str) -> Completion {
+    Completion {
+        summary: summary.into(),
+        ..Completion::default()
+    }
+}
+
+store_matrix!(
+    complete_files_followups_and_dedupes_open_tasks,
+    |store| async move {
+        let env = Env::new(store);
+        let creator = env.session("mac").await;
+        let worker = env.session("linux").await;
+        let existing = env.task(Caller::Agent(&creator), "Rate-limit signup").await;
+        let work = env.task(Caller::Agent(&creator), "Ship login").await;
+        env.svc.claim(&worker, work.id).await.unwrap();
+        env.clock.advance(Duration::seconds(1));
+        let (completed, filed) = env
+            .svc
+            .complete_with_followups(
+                &worker,
+                work.id,
+                done("shipped"),
+                // The same title as the completed task is not a match: it is done now.
+                followups(&[
+                    "  rate-LIMIT   signup ",
+                    "Add audit log",
+                    "add AUDIT log",
+                    "Ship login",
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Done);
+        assert_eq!(filed.len(), 4);
+        assert_eq!(filed[0].1, FollowUpOutcome::Linked(existing.id));
+        let FollowUpOutcome::Created(audit) = filed[1].1.clone() else {
+            panic!("expected Created, got {:?}", filed[1].1);
+        };
+        // A repeat within one call links the task the call just filed.
+        assert_eq!(filed[2].1, FollowUpOutcome::Linked(audit));
+        assert!(matches!(filed[3].1, FollowUpOutcome::Created(id) if id != work.id));
+
+        let new = env.store.get_task(audit).await.unwrap().unwrap();
+        assert_eq!(new.title, "Add audit log");
+        assert_eq!(new.parent_id, None, "a follow-up is top-level");
+        assert_eq!(new.priority, Priority::Low);
+        assert_eq!(new.project_id, work.project_id);
+        assert_eq!(new.status, TaskStatus::Open);
+
+        // Each follow-up points at the completed task, even one another agent created.
+        for id in [existing.id, audit] {
+            let links = env.svc.related(id).await.unwrap();
+            assert_eq!(links.len(), 1, "{links:?}");
+            assert_eq!(links[0].other.id, work.id);
+            assert_eq!(links[0].link.kind, LinkKind::FollowUp);
+            assert!(links[0].outgoing, "the follow-up holds the link");
+        }
+        assert_eq!(env.svc.related(work.id).await.unwrap().len(), 3);
+    }
+);
+
+store_matrix!(
+    complete_refuses_bad_followups_before_completing,
+    |store| async move {
+        let env = Env::new(store);
+        let worker = env.session("linux").await;
+        let work = env.task(Caller::Agent(&worker), "work").await;
+        env.svc.claim(&worker, work.id).await.unwrap();
+        let long = "x".repeat(SUBJECT_MAX + 1);
+        let huge = FollowUp {
+            title: "fine".into(),
+            body: "x".repeat(BODY_LIMIT + 1),
+        };
+        let bad: Vec<Vec<FollowUp>> = vec![
+            followups(&["a", "b", "c", "d", "e", "f"]),
+            followups(&["ok", "   "]),
+            followups(&[long.as_str()]),
+            vec![huge],
+        ];
+        for list in bad {
+            let err = env
+                .svc
+                .complete_with_followups(&worker, work.id, done("x"), list)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TaskError::InvalidField { .. } | TaskError::Message(_)),
+                "{err:?}"
+            );
+            let now = env.store.get_task(work.id).await.unwrap().unwrap();
+            assert_eq!(now.status, TaskStatus::Claimed, "nothing was completed");
+        }
+        let (_, filed) = env
+            .svc
+            .complete_with_followups(
+                &worker,
+                work.id,
+                done("x"),
+                followups(&["a", "b", "c", "d", "e"]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            filed
+                .iter()
+                .all(|(_, o)| matches!(o, FollowUpOutcome::Created(_))),
+            "{filed:?}"
+        );
+        assert_eq!(env.svc.related(work.id).await.unwrap().len(), 5);
+    }
+);
+
+store_matrix!(
+    followup_keeps_an_existing_link_of_the_pair,
+    |store| async move {
+        let env = Env::new(store);
+        let creator = env.session("mac").await;
+        let worker = env.session("linux").await;
+        let work = env.task(Caller::Agent(&creator), "Ship login").await;
+        let waiter = env.task(Caller::Agent(&creator), "Roll out login").await;
+        env.relate(
+            Caller::Agent(&creator),
+            waiter.id,
+            &[(work.id, LinkKind::BlockedBy)],
+            &[],
+        )
+        .await
+        .unwrap();
+        env.svc.claim(&worker, work.id).await.unwrap();
+        let (_, filed) = env
+            .svc
+            .complete_with_followups(
+                &worker,
+                work.id,
+                done("shipped"),
+                followups(&["roll out login"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filed[0].1, FollowUpOutcome::Linked(waiter.id));
+        let links = env.svc.related(waiter.id).await.unwrap();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].link.kind,
+            LinkKind::BlockedBy,
+            "the dependency stands"
+        );
     }
 );

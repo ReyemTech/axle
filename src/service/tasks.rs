@@ -363,6 +363,28 @@ pub struct Completion {
     pub links: Vec<String>,
 }
 
+/// The most follow-ups one `task_complete` may file.
+pub const MAX_FOLLOWUPS: usize = 5;
+
+/// Work `task_complete` files as it completes a task (see
+/// `TaskService::complete_with_followups`).
+#[derive(Debug, Clone, Default)]
+pub struct FollowUp {
+    pub title: String,
+    pub body: String,
+}
+
+/// What one follow-up became.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FollowUpOutcome {
+    /// A new top-level task, linked `follow-up` to the completed one.
+    Created(TaskId),
+    /// An open task of the project with the same normalised title, now linked instead.
+    Linked(TaskId),
+    /// The task was completed but this follow-up could not be filed (or linked).
+    Failed(String),
+}
+
 // `Claimed` carries the whole task by design (the interface the tools render); outcomes are
 // short-lived values, so boxing would only add noise.
 #[allow(clippy::large_enum_variant)]
@@ -2740,6 +2762,158 @@ impl TaskService {
                 .await?;
         }
         Err(TaskError::LeaseLost)
+    }
+
+    /// `complete`, then files `followups`: each becomes a top-level low-priority task in the
+    /// completed task's project, linked `follow-up` to it, or, when an open task of the
+    /// project already has the same normalised title (`guards::normalise_title`), that task
+    /// is linked instead. Every follow-up is checked before the task is completed, so a
+    /// refused one (no title, too long, more than `MAX_FOLLOWUPS`) completes nothing. A
+    /// failure after the completion is reported per follow-up, not as the call's error.
+    pub async fn complete_with_followups(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        done: Completion,
+        followups: Vec<FollowUp>,
+    ) -> Result<(Task, Vec<(String, FollowUpOutcome)>), TaskError> {
+        if followups.len() > MAX_FOLLOWUPS {
+            return Err(TaskError::InvalidField {
+                field: "followups",
+                reason: "at most 5 entries",
+            });
+        }
+        for f in &followups {
+            if f.title.trim().is_empty() {
+                return Err(TaskError::InvalidField {
+                    field: "followups",
+                    reason: "each follow-up needs a title",
+                });
+            }
+            check_subject("follow-up title", &f.title)?;
+            check_body(&f.body)?;
+        }
+        let task = self.complete(caller, id, done).await?;
+        if followups.is_empty() {
+            return Ok((task, Vec::new()));
+        }
+        let mut open: Vec<(String, TaskId)> = Vec::new();
+        for status in [
+            TaskStatus::Requested,
+            TaskStatus::Open,
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+        ] {
+            let filter = TaskFilter {
+                project: Some(task.project_id),
+                status: Some(status),
+                ..TaskFilter::default()
+            };
+            // The task is done now: a failed read fails the follow-ups, not the completion.
+            let tasks = match self.store.list_tasks(&filter).await {
+                Ok(tasks) => tasks,
+                Err(e) => {
+                    let failed = followups
+                        .into_iter()
+                        .map(|f| (f.title, FollowUpOutcome::Failed(e.to_string())))
+                        .collect();
+                    return Ok((task, failed));
+                }
+            };
+            for t in tasks {
+                if t.id != task.id {
+                    open.push((guards::normalise_title(&t.title), t.id));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(followups.len());
+        for f in followups {
+            let key = guards::normalise_title(&f.title);
+            let outcome = match open.iter().find(|(k, _)| *k == key).map(|(_, id)| *id) {
+                Some(existing) => match self.link_follow_up(caller, existing, task.id).await {
+                    Ok(()) => FollowUpOutcome::Linked(existing),
+                    Err(e) => FollowUpOutcome::Failed(e.to_string()),
+                },
+                None => {
+                    let new = NewTask {
+                        project_id: task.project_id,
+                        title: f.title.trim().to_string(),
+                        body: f.body.clone(),
+                        priority: Some(Priority::Low),
+                        ..NewTask::default()
+                    };
+                    match self.create(Caller::Agent(caller), new).await {
+                        Ok(created) => {
+                            open.push((key, created.id));
+                            match self.link_follow_up(caller, created.id, task.id).await {
+                                Ok(()) => FollowUpOutcome::Created(created.id),
+                                Err(e) => FollowUpOutcome::Failed(format!(
+                                    "created {} but could not link it: {e}",
+                                    short_id(created.id)
+                                )),
+                            }
+                        }
+                        Err(e) => FollowUpOutcome::Failed(e.to_string()),
+                    }
+                }
+            };
+            out.push((f.title, outcome));
+        }
+        Ok((task, out))
+    }
+
+    /// Links `from` as a `follow-up` of `done`, recorded as `caller`'s change. Not held to
+    /// `relate`'s creator-or-holder rule: the caller just completed `done`, and the open task
+    /// a follow-up matched may be another agent's. The link cap still holds. A pair
+    /// already linked, of any kind, keeps its link.
+    async fn link_follow_up(
+        &self,
+        caller: &Resolved,
+        from: TaskId,
+        done: TaskId,
+    ) -> Result<(), TaskError> {
+        // One link per pair: relating would replace an existing one (a `blocked-by`, say)
+        // and drop what it means, so a pair already linked keeps its link.
+        if self
+            .store
+            .task_links(from)
+            .await?
+            .iter()
+            .any(|l| l.task_id == done || l.target_id == done)
+        {
+            return Ok(());
+        }
+        let add = [(done, LinkKind::FollowUp)];
+        let req = RelateRequest {
+            task: from,
+            add: &add,
+            remove: &[],
+            editor: None,
+            token: Some(caller.session.token_id),
+            max_links: MAX_LINKS,
+            until: &[],
+            default_until: &[],
+            event: self.event(from, actor_of(caller), TaskEventKind::Related, None, None),
+            cancel: None,
+        };
+        match self.store.relate_tasks(&req).await? {
+            Related::Applied { task, added, .. } => {
+                if !added.is_empty() {
+                    self.changed(&task, TaskEventKind::Related).await;
+                    if let Some(t) = self.store.get_task(done).await? {
+                        self.changed(&t, TaskEventKind::Related).await;
+                    }
+                }
+                Ok(())
+            }
+            Related::TooMany(t) => Err(TaskError::TooManyLinks(t)),
+            Related::UnknownTarget(t) => Err(TaskError::UnknownLinkTarget(t)),
+            Related::Denied => Err(TaskError::NotFound),
+            Related::DuplicateOfDone => Err(TaskError::DuplicateOfDone),
+            Related::Cycle(t) => Err(TaskError::BlockCycle(t)),
+        }
     }
 
     /// `guardrails.enforce` for the task's project; the push head it was read at
