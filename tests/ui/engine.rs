@@ -221,12 +221,13 @@ async fn engine_tabs_mark_the_current_one() {
         ("/ui/engine", "Health"),
         ("/ui/engine/health", "Health"),
         ("/ui/engine/activity", "Activity"),
+        ("/ui/engine/registry", "Registry"),
     ] {
         let page = app.get(path, Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(
             select_texts(&page, "nav[aria-label='Engine views'] a"),
-            ["Health", "Activity"]
+            ["Health", "Activity", "Registry"]
         );
         assert_eq!(
             select_texts(
@@ -1200,15 +1201,9 @@ async fn engine_registry_lists_builtins_with_descriptions_settings_and_state() {
     let page = app.get("/ui/engine/registry", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(page.body.contains("Registry"));
-    assert!(page.body.contains("class=\"chip\">built-in</span>"));
-    let ci = page
-        .body
-        .find("data-rule=\"ci_note\"")
-        .expect("CI note row");
-    let auto_merge = page
-        .body
-        .find("data-rule=\"auto_merge\"")
-        .expect("auto-merge row");
+    assert!(page.body.contains("ci_note (built-in)"));
+    let ci = page.body.find("ci_note").expect("CI note row");
+    let auto_merge = page.body.find("auto_merge").expect("auto-merge row");
     assert!(
         ci < auto_merge,
         "built-ins retain engine registration order"

@@ -29,8 +29,6 @@
 {% if tab == "registry" %}<section class="engine-registry" aria-labelledby="engine-registry-title">
   <h2 id="engine-registry-title">Built-in rules</h2>
   <p class="muted">Built-in rules are part of Axle. The state column shows which component currently acts for each rule.</p>
-  <table class="engine-table"><thead><tr><th>Rule</th><th>Description</th><th>Settings</th><th>Project configuration</th><th>State</th></tr></thead><tbody>
-  {% for rule in registry_rules %}<tr data-rule="{{ rule.id }}"><th scope="row">{{ rule.label }} <span class="chip">built-in</span><div class="mono muted">{{ rule.id }}</div></th><td>{{ rule.description }}</td><td>{% if rule.settings.is_empty() %}<span class="muted">None</span>{% else %}<ul>{% for setting in rule.settings %}<li><code>{{ setting }}</code></li>{% endfor %}</ul>{% endif %}</td><td>{% if rule.configuration.is_empty() %}<span class="muted">None</span>{% else %}{{ rule.configuration }}{% endif %}</td><td>{{ rule.owner_label }}</td></tr>{% endfor %}
-  </tbody></table>
+  {{ registry_table }}
 </section>{% endif %}
 {% endblock %}

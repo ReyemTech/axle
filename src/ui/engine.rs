@@ -4,7 +4,7 @@
 //! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
 //! runtime for that scope. The old Shadow tab's URL redirects to Activity.
 
-use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
+use super::components::{Cell, Column, DataTable, Nav, PickerOptions, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -126,15 +126,6 @@ pub(super) struct OwnerOverride {
     rules: String,
 }
 
-pub(super) struct RegistryRow {
-    id: &'static str,
-    label: &'static str,
-    description: &'static str,
-    settings: &'static [&'static str],
-    configuration: &'static str,
-    owner_label: &'static str,
-}
-
 /// The listed projects whose stage rules cannot apply for the same reason: the stages
 /// missing (`Released, Deployed`) and why (`Stages end at Merged.`).
 pub(super) struct StageRuleGroup {
@@ -193,7 +184,7 @@ struct EnginePage {
     /// refresh URL.
     health: Option<(String, &'static str, String)>,
     owners: Vec<OwnerRow>,
-    registry_rules: Vec<RegistryRow>,
+    registry_table: DataTable,
     overrides: Vec<OwnerOverride>,
     stage_rules: Option<StageRules>,
     label_permission_notice: bool,
@@ -334,6 +325,51 @@ async fn page(
     } else {
         (Vec::new(), false)
     };
+    let registry_table = if tab == "registry" {
+        state
+            .engine_api()
+            .rule_views(&defaults)
+            .into_iter()
+            .filter(|r| r.builtin)
+            .fold(
+                DataTable::new(
+                    "Built-in engine rules",
+                    vec![
+                        Column::text("Rule"),
+                        Column::mono("ID"),
+                        Column::text("Description"),
+                        Column::text("Settings"),
+                        Column::text("Project configuration"),
+                        Column::text("State"),
+                    ],
+                    "No built-in rules registered.",
+                ),
+                |table, rule| {
+                    table.row(vec![
+                        Cell::new(format!("{} (built-in)", rule.label)),
+                        Cell::new(rule.id),
+                        Cell::new(rule.description),
+                        Cell::new(if rule.settings.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            rule.settings.join(", ")
+                        }),
+                        Cell::new(if rule.configuration.is_empty() {
+                            "None"
+                        } else {
+                            rule.configuration
+                        }),
+                        Cell::new(rule.owner_label),
+                    ])
+                },
+            )
+    } else {
+        DataTable::new(
+            "Built-in engine rules",
+            vec![Column::text("Rule")],
+            "No built-in rules registered.",
+        )
+    };
     html(&EnginePage {
         shell,
         now: state.clock.now(),
@@ -358,24 +394,7 @@ async fn page(
         activity,
         health,
         owners,
-        registry_rules: if tab == "registry" {
-            state
-                .engine_api()
-                .rule_views(&defaults)
-                .into_iter()
-                .filter(|r| r.builtin)
-                .map(|r| RegistryRow {
-                    id: r.id,
-                    label: r.label,
-                    description: r.description,
-                    settings: r.settings,
-                    configuration: r.configuration,
-                    owner_label: r.owner_label,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
+        registry_table,
         overrides,
         stage_rules,
         label_permission_notice,
