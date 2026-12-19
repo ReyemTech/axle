@@ -2017,4 +2017,21 @@ async fn task_page_shows_latest_report_for_approved_specs() {
     );
     assert!(page.body.contains("0123456789abcdef"));
     assert!(page.body.contains("<summary>Given / When / Then</summary>"));
+
+    let dirty = axle::domain::TaskEvent {
+        id: uuid::Uuid::new_v4(),
+        task_id: t.id,
+        at: app.state.clock.now() + time::Duration::seconds(1),
+        actor: Actor::Agent(a.agent.id, a.session.id),
+        kind: axle::domain::TaskEventKind::Checked,
+        note: None,
+        payload: Some(serde_json::json!({ "head": "fedcba9876543210", "dirty": true })),
+    };
+    app.state.store.append_task_event(&dirty).await.unwrap();
+    let page = app.get(&format!("/ui/tasks/{}", t.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#specs .spec-results [data-chip]")[0],
+        "pass"
+    );
+    assert!(page.body.contains("0123456789abcdef"));
 }
