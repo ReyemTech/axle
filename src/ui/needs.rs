@@ -733,8 +733,10 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
         "blocked" => (&[Source::Blocked], ids(subject)),
         "no-progress" => (&[Source::Blocked, Source::PlanningStops], ids(subject)),
         "review" => (&[Source::Reviews], ids(subject)),
-        "ci-failing" | "pr-closed" | "merged-elsewhere" => (&[Source::Delivery], ids(subject)),
-        "pr-conflict" => (&[Source::Conflict], ids(subject)),
+        // With the stale holder a CI failing or conflict card may carry (its fingerprint).
+        "ci-failing" => (&[Source::Delivery, Source::StaleHolders], ids(subject)),
+        "pr-closed" | "merged-elsewhere" => (&[Source::Delivery], ids(subject)),
+        "pr-conflict" => (&[Source::Conflict, Source::StaleHolders], ids(subject)),
         "pr-overlap" => (&[Source::Overlap], ids(subject)),
         "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
         "repeated-dequeue" => (
@@ -1109,6 +1111,8 @@ async fn cards_from(
                 p.about == c.about && matches!(p.need, Need::CiFailing | Need::PrConflict)
             }) {
                 Some(p) => {
+                    // A hide of the PR card alone does not hide the holder's Release.
+                    p.fingerprint = fingerprint(&[&p.fingerprint, "stale-holder"]);
                     p.stall_line = c.stall_line;
                     p.lost_work = c.lost_work;
                     p.stall = c.stall;
@@ -2479,22 +2483,22 @@ async fn stale_holder_needs(
         }));
     }
     let mut cards = Vec::new();
-    for h in holders_among(&*state.store, held).await? {
-        let settings = all.get(Some(h.task.project_id));
+    // Quiet for `work.stall_minutes`, and for the problem grace like every agent-side card.
+    let keep = |h: &crate::service::stalls::StaleHolder| {
         let quiet = now - h.quiet_since;
-        // Quiet for `work.stall_minutes`, and for the problem grace like every agent-side card.
-        if quiet < Duration::minutes(settings.stall_minutes())
-            || !escalated(
+        quiet >= Duration::minutes(all.get(Some(h.task.project_id)).stall_minutes())
+            && escalated(
                 all,
                 h.task.project_id,
                 Need::StaleHolder,
                 h.quiet_since,
                 now,
             )
-            || (h.task.status != TaskStatus::Blocked && !h.pr_needs_work())
-        {
-            continue;
-        }
+            && (h.task.status == TaskStatus::Blocked || h.pr_needs_work())
+    };
+    for h in holders_among(&*state.store, held, keep).await? {
+        let settings = all.get(Some(h.task.project_id));
+        let quiet = now - h.quiet_since;
         let t = &h.task;
         let ws = if h.unpushed {
             unpushed_workspace(&*state.store, t.id, Some(false)).await?

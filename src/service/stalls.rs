@@ -239,12 +239,17 @@ pub async fn stale_holders(store: &dyn Store) -> StoreResult<Vec<StaleHolder>> {
                 }),
         );
     }
-    holders_among(store, held).await
+    holders_among(store, held, |_| true).await
 }
 
 /// `stale_holders`' reading of `held` (chosen by the caller, whatever they wait on): each
-/// holder's quiet time, unpushed work and current PR, the longest-quiet first.
-pub async fn holders_among(store: &dyn Store, held: Vec<Task>) -> StoreResult<Vec<StaleHolder>> {
+/// holder's quiet time, unpushed work and current PR, the longest-quiet first. Only holders
+/// `keep` accepts (asked before `unpushed` is read, so it must not look at it) are returned.
+pub async fn holders_among(
+    store: &dyn Store,
+    held: Vec<Task>,
+    keep: impl Fn(&StaleHolder) -> bool,
+) -> StoreResult<Vec<StaleHolder>> {
     if held.is_empty() {
         return Ok(Vec::new());
     }
@@ -260,19 +265,23 @@ pub async fn holders_among(store: &dyn Store, held: Vec<Task>) -> StoreResult<Ve
     for task in held {
         let pr = prs.remove(&task.id);
         let pr_open = pr.as_ref().is_some_and(|p| p.state == PrState::Open);
-        let unpushed = unpushed_workspace(store, task.id, Some(pr_open))
-            .await?
-            .is_some();
         let quiet_since = activity
             .get(&task.id)
             .and_then(|a| a.agent_tool_call_at)
             .unwrap_or(task.updated_at);
-        out.push(StaleHolder {
+        let mut h = StaleHolder {
             task,
             quiet_since,
-            unpushed,
+            unpushed: false,
             pr,
-        });
+        };
+        if !keep(&h) {
+            continue;
+        }
+        h.unpushed = unpushed_workspace(store, h.task.id, Some(pr_open))
+            .await?
+            .is_some();
+        out.push(h);
     }
     out.sort_by_key(|h| (h.quiet_since, h.task.id));
     Ok(out)
