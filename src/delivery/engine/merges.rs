@@ -5,7 +5,7 @@
 use super::model::{CrState, PrSnapshot, SnapField};
 use super::project::{files_of, row_repo};
 use crate::delivery::followups::{RevertMarks, is_release_branch, revert_marks};
-use crate::store::{DeliveryMergeWrite, Store, StoreResult};
+use crate::store::{DeliveryMergeWrite, Store, StoreResult, counted_files};
 
 /// The branch `snap` names as its repo's default: the change's own, else the one read with
 /// it (`main`).
@@ -42,10 +42,13 @@ impl MergeRecord {
         let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
         // A renamed file names its old path too, so a fix to either path overlaps it.
         let (files, _) = files_of(snap);
+        // Match the path set the store will keep. `merged_row` applies counted_files after
+        // this snapshot is written, so lockfiles and other uncounted paths have no FK row.
+        let persisted_files = counted_files(&files);
         let hunks = c.merge_hunks.as_ref().map(|hunks| {
             hunks
                 .iter()
-                .filter(|h| files.contains(&h.path))
+                .filter(|h| persisted_files.contains(&h.path))
                 .cloned()
                 .collect()
         });

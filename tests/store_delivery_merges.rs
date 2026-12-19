@@ -38,6 +38,33 @@ store_matrix!(
                 end_line: 18,
             },
         ];
+        // The first observation records merge metadata before the commit patch is available.
+        store
+            .record_delivery_merge(&DeliveryMergeWrite {
+                repo: REPO,
+                number: 9001,
+                title: "change",
+                merge_sha: Some("abcdef01"),
+                merged_at: T0,
+                merged_by: Some(MergedByKind::Forge),
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &files,
+                hunks: None,
+                observed_at: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delivery_merge_hunks(REPO, 9001)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // An identical metadata retry with a now available patch must not take the
+        // metadata-only early return and skip backfilling the ranges.
         store
             .record_delivery_merge(&DeliveryMergeWrite {
                 repo: REPO,

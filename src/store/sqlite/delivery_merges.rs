@@ -277,7 +277,7 @@ pub(super) async fn record_merge(
         _ => axle_kind(tx, in_scope, w.repo, w.number).await?,
     };
     let row = merged_row(existing.as_ref(), w, project, kind);
-    if existing.as_ref() == Some(&row) {
+    if existing.as_ref() == Some(&row) && w.hunks.is_none() {
         if let Some(at) = w.observed_at {
             sqlx::query(
                 "UPDATE delivery_merges SET observed_at = ?4
