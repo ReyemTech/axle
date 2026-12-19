@@ -123,7 +123,7 @@ pub fn score(
 
 /// The best [`MAX_HITS`] of `candidates` scoring at least `min_score`, best first (ties
 /// keep the candidates' order); `exclude` (the new task itself) is skipped. A candidate in
-/// `reserved` (why, e.g. "reserves src/a.rs") reserves a path the new task names: it gets
+/// `reserved` (why, e.g. "reserves a path you named: src/a.rs") reserves a path the new task names: it gets
 /// [`PATH_BOOST`], capped at 1.0, and the why.
 pub fn rank(
     title: &str,
@@ -180,10 +180,11 @@ pub async fn possible_duplicates(
     if !paths.is_empty() {
         let live = store.live_reservations(Some(project), now).await?;
         for o in overlaps_with(exclude, project, &paths, &live) {
-            let Some(glob) = o.theirs.first() else {
+            // Name the caller's own path: their glob is peer text, and `why` is not framed.
+            let Some(path) = o.mine.first() else {
                 continue;
             };
-            reserved.insert(o.task.id, format!("reserves {glob}"));
+            reserved.insert(o.task.id, format!("reserves a path you named: {path}"));
             if !candidates.iter().any(|c| c.id == o.task.id) {
                 candidates.push(DuplicateCandidate {
                     id: o.task.id,
