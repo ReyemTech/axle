@@ -7,6 +7,36 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.14](https://github.com/ReyemTech/axle/compare/v0.2.13...v0.2.14) - 2026-12-18
+
+### Added
+
+- *(cli)* axl check runs command rules from .axle/rules.toml
+- *(plans)* acceptance specs on task_propose_plan, shown and approved with the plan
+- *(findings)* embeddings providers and semantic search blend
+- *(hook)* SessionStart findings pointer and a findings rule in the instructions
+- *(findings)* whoami findings summary and GET /v1/findings/summary
+- *(ui)* findings panel on the project page, task-page list, owner pin/resolve/archive
+
+### Fixed
+
+- *(cli)* axl check stops the running rule's process group on SIGINT or SIGTERM
+- *(cli)* axl check writes the file list privately with a final newline, and fails open when it cannot
+- *(cli)* axl check passes a large file list in a file, bounds rule output and kills leftovers
+- *(plans)* refuse invisible characters in spec text
+- *(plans)* refuse control characters in spec text
+- *(findings)* keep the keyword-filtered path and task reads in a semantic search
+- *(findings)* log lock failures, record the probe's error, list the job
+- *(findings)* only provider failures back embeddings off
+- *(findings)* embeddings survive outages, refused notes and several workers
+- *(findings)* keep the pinned rule texts; whoami's summary reuses its held tasks
+- *(ui)* list a task's findings from every project it spans
+- *(findings)* a slow or failing summary costs only the pointer, never whoami or SessionStart
+
+### Other
+
+- Merge pull request #585 from ReyemTech/feat/axl-843863e5-plan-specs
+
 ## [0.2.13](https://github.com/ReyemTech/axle/compare/v0.2.12...v0.2.13) - 2026-12-18
 
 ### Added
