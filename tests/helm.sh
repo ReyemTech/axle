@@ -638,9 +638,10 @@ axl="$(doc Deployment -f "$P" | yq -o=json -I=0 '.spec.template.metadata.labels'
 expect "$(selects "$(doc Service -f "$P" | yq -o=json -I=0 '.spec.selector')" "$teil")" false "the Axle Service does not select TEI pods"
 expect "$(selects "$(tei Service | yq -o=json -I=0 '.spec.selector')" "$axl")" false "the TEI Service does not select Axle pods"
 n="$(notes)"
-has "$n" "findings.embeddings_endpoint) = http://t-axle-embeddings.axle.svc:8080" || fail "notes name the TEI endpoint: $n"
-has "$n" "findings.embeddings_model)    = BAAI/bge-small-en-v1.5" || fail "notes name the model"
-has "$n" "/v1/admin/findings/embeddings/openai/key" || fail "notes say how to store the key"
+expect "$(echo "$d" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_PROVIDER\") | .value")" openai "Axle defaults embeddings provider to TEI"
+expect "$(echo "$d" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_ENDPOINT\") | .value")" http://t-axle-embeddings.axle.svc:8080 "Axle defaults embeddings endpoint to TEI"
+expect "$(echo "$d" | yq "$c.env[] | select(.name == \"AXL_FINDINGS_EMBEDDINGS_MODEL\") | .value")" BAAI/bge-small-en-v1.5 "Axle defaults embeddings model to TEI"
+! has "$n" "findings.embeddings" || fail "notes no longer require embeddings setup"
 # persistence: a PVC for the model cache, Recreate
 d="$(tei Deployment --set embeddings.persistence.enabled=true --set embeddings.persistence.storageClass=fast)"
 expect "$(echo "$d" | yq '.spec.strategy.type')" Recreate "TEI with a cache PVC recreates"

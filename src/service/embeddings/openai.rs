@@ -11,11 +11,11 @@ use super::{Config, EmbedError, Provider, Purpose, checked, client};
 pub struct OpenAi {
     url: String,
     model: String,
-    key: SecretString,
+    key: Option<SecretString>,
 }
 
 impl OpenAi {
-    pub fn new(config: &Config, key: SecretString) -> Self {
+    pub fn new(config: &Config, key: Option<SecretString>) -> Self {
         // A base that already ends in `/v1` is taken as is.
         let base = config.endpoint.trim_end_matches('/');
         let base = base.strip_suffix("/v1").unwrap_or(base);
@@ -42,9 +42,11 @@ struct Item {
 #[async_trait::async_trait]
 impl Provider for OpenAi {
     async fn embed(&self, texts: &[String], _: Purpose) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let res = client()
-            .post(&self.url)
-            .bearer_auth(self.key.expose_secret())
+        let mut request = client().post(&self.url);
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key.expose_secret());
+        }
+        let res = request
             .json(&json!({ "input": texts, "model": self.model }))
             .send()
             .await

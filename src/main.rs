@@ -1103,6 +1103,8 @@ async fn serve(
         );
         axle::settings::set_auto_ack_fallback(days);
     }
+    let [provider, endpoint, model] = axle::settings::embeddings_fallback_from_env_vars();
+    axle::settings::set_embeddings_fallback(provider, endpoint, model);
     let prices = axle::usage::prices::PriceTable::load(config.prices_file.as_deref())?;
     eprintln!(
         "axl: prices: {}, {} models{}",

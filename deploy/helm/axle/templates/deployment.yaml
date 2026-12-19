@@ -136,6 +136,14 @@ spec:
             {{- end }}
             - name: AXL_ALLOWED_HOSTS
               value: {{ include "axle.allowedHosts" . | quote }}
+            {{- if .Values.embeddings.enabled }}
+            - name: AXL_FINDINGS_EMBEDDINGS_PROVIDER
+              value: openai
+            - name: AXL_FINDINGS_EMBEDDINGS_ENDPOINT
+              value: {{ include "axle.embeddingsEndpoint" . | quote }}
+            - name: AXL_FINDINGS_EMBEDDINGS_MODEL
+              value: {{ .Values.embeddings.model | quote }}
+            {{- end }}
             - name: AXL_COOKIE_SECURE
               value: {{ include "axle.cookieSecure" . | quote }}
             {{- with include "axle.publicUrl" . }}

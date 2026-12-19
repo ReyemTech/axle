@@ -275,7 +275,7 @@ never shown back, logged or put in an event. Store or replace it as the owner (t
 secret, or an owner grant); the answer says only that it was stored:
 
 ```sh
-# OpenAI, OpenRouter or TEI (TEI without auth still needs a placeholder key)
+# OpenAI, OpenRouter or TEI (local TEI needs no key)
 curl -X PUT -H "X-Axl-Admin-Secret: $AXL_ADMIN_SECRET" -H 'content-type: application/json' \
   --data @key.json "$AXL_URL/v1/admin/findings/embeddings/openai/key"    # {"api_key": "sk-…"}
 # AWS Bedrock (an IAM user with bedrock:InvokeModel on the model)
@@ -292,11 +292,7 @@ as `openai/text-embedding-3-small`; a TEI container is `openai` with endpoint
 **Helm.** The chart deploys TEI by default (`embeddings.enabled`, CPU image, model
 `BAAI/bge-small-en-v1.5`) as `<fullname>-embeddings` on port 8080; set
 `embeddings.enabled=false` to leave it out, or `embeddings.externalEndpoint` to use your own.
-The settings above stay off until you set them: after install, set the provider to `openai`,
-the endpoint to `http://<fullname>-embeddings.<namespace>.svc:8080` and the model to the
-chart's `embeddings.model` on the Settings page, and store a placeholder key as shown above
-(the install notes print the exact values; see the
-[chart README](../deploy/helm/axle/README.md#findings-embeddings-embeddings)).
+The chart sets the provider, endpoint and model as editable built-in defaults (source `default`); stored settings override them. Local TEI requires no stored placeholder key. See the [chart README](../deploy/helm/axle/README.md#findings-embeddings-embeddings).
 
 Every 30 seconds the worker embeds new and changed notes in batches of 32, each vector
 tagged with its provider, model and dimension; `finding_post` never waits for it. Changing

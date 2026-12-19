@@ -933,7 +933,14 @@ pub static KEYS: [KeySpec; 61] = [
         kind: Kind::Choice(crate::service::embeddings::PROVIDERS),
         per_project: false,
         enforced: true,
-        default: || json!("off"),
+        default: || {
+            json!(
+                EMBEDDINGS_PROVIDER
+                    .get()
+                    .map(String::as_str)
+                    .unwrap_or("off")
+            )
+        },
     },
     KeySpec {
         key: "findings.embeddings_endpoint",
@@ -944,7 +951,14 @@ pub static KEYS: [KeySpec; 61] = [
         kind: Kind::Text { max: 500 },
         per_project: false,
         enforced: true,
-        default: || json!("auto"),
+        default: || {
+            json!(
+                EMBEDDINGS_ENDPOINT
+                    .get()
+                    .map(String::as_str)
+                    .unwrap_or("auto")
+            )
+        },
     },
     KeySpec {
         key: "findings.embeddings_model",
@@ -955,7 +969,7 @@ pub static KEYS: [KeySpec; 61] = [
         kind: Kind::Text { max: 200 },
         per_project: false,
         enforced: true,
-        default: || json!("auto"),
+        default: || json!(EMBEDDINGS_MODEL.get().map(String::as_str).unwrap_or("auto")),
     },
     KeySpec {
         key: "findings.embeddings_region",
@@ -985,6 +999,48 @@ pub fn set_auto_ack_fallback(days: u32) {
 
 fn auto_ack_fallback() -> Option<u32> {
     AUTO_ACK_FALLBACK.get().copied()
+}
+
+static EMBEDDINGS_PROVIDER: OnceLock<String> = OnceLock::new();
+static EMBEDDINGS_ENDPOINT: OnceLock<String> = OnceLock::new();
+static EMBEDDINGS_MODEL: OnceLock<String> = OnceLock::new();
+
+fn embeddings_fallback_from(get: impl FnMut(&str) -> Option<String>) -> [Option<String>; 3] {
+    embeddings_fallback_from_env(get)
+}
+
+fn embeddings_fallback_from_env(
+    mut get: impl FnMut(&str) -> Option<String>,
+) -> [Option<String>; 3] {
+    let provider = get("AXL_FINDINGS_EMBEDDINGS_PROVIDER")
+        .filter(|v| crate::service::embeddings::PROVIDERS.contains(&v.as_str()));
+    let endpoint = get("AXL_FINDINGS_EMBEDDINGS_ENDPOINT").filter(|v| !v.trim().is_empty());
+    let model = get("AXL_FINDINGS_EMBEDDINGS_MODEL").filter(|v| !v.trim().is_empty());
+    [provider, endpoint, model]
+}
+
+/// Read environment-backed defaults for findings embeddings.
+pub fn embeddings_fallback_from_env_vars() -> [Option<String>; 3] {
+    embeddings_fallback_from(|name| std::env::var(name).ok())
+}
+
+/// Set environment-backed built-in defaults for the optional Helm TEI deployment.
+pub fn set_embeddings_fallback(
+    provider: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+) {
+    if let Some(v) =
+        provider.filter(|v| crate::service::embeddings::PROVIDERS.contains(&v.as_str()))
+    {
+        let _ = EMBEDDINGS_PROVIDER.set(v);
+    }
+    if let Some(v) = endpoint.filter(|v| !v.trim().is_empty()) {
+        let _ = EMBEDDINGS_ENDPOINT.set(v);
+    }
+    if let Some(v) = model.filter(|v| !v.trim().is_empty()) {
+        let _ = EMBEDDINGS_MODEL.set(v);
+    }
 }
 
 /// One quiet range, in minutes after midnight; `end` before `start` wraps past midnight.
@@ -1685,6 +1741,14 @@ impl Effective {
     /// values the registry no longer accepts are ignored, and so is a project row for a key
     /// that is set in the owner's defaults only.
     pub fn resolve(user: &[StoredSetting], project: Option<&[StoredSetting]>) -> Self {
+        Self::resolve_with_defaults(user, project, &[])
+    }
+
+    fn resolve_with_defaults(
+        user: &[StoredSetting],
+        project: Option<&[StoredSetting]>,
+        defaults: &[(&str, Value)],
+    ) -> Self {
         let valid = |rows: &[StoredSetting], spec: &KeySpec| {
             rows.iter()
                 .find(|r| r.key == spec.key)
@@ -1700,7 +1764,14 @@ impl Effective {
                 let (value, source) = match (&project, &user) {
                     (Some(v), _) => (v.clone(), Source::Project),
                     (None, Some(v)) => (v.clone(), Source::User),
-                    (None, None) => (spec.default_value(), Source::Default),
+                    (None, None) => (
+                        defaults
+                            .iter()
+                            .find(|(key, _)| *key == spec.key)
+                            .map(|(_, value)| value.clone())
+                            .unwrap_or_else(|| spec.default_value()),
+                        Source::Default,
+                    ),
                 };
                 EffectiveSetting {
                     spec,
@@ -2213,6 +2284,73 @@ mod tests {
             updated_at: time::macros::datetime!(2026-11-28 9:00 UTC),
             updated_by: "human".into(),
         }
+    }
+
+    #[test]
+    fn embeddings_environment_defaults_are_visible_and_user_overridable() {
+        let values = [
+            ("AXL_FINDINGS_EMBEDDINGS_PROVIDER", "openai"),
+            ("AXL_FINDINGS_EMBEDDINGS_ENDPOINT", "http://tei:8080"),
+            ("AXL_FINDINGS_EMBEDDINGS_MODEL", "BAAI/bge-small-en-v1.5"),
+        ];
+        let fallback = embeddings_fallback_from_env(|name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        });
+        let defaults = Effective::resolve_with_defaults(
+            &[],
+            None,
+            &[
+                (
+                    "findings.embeddings_provider",
+                    json!(fallback[0].as_deref().unwrap_or("off")),
+                ),
+                (
+                    "findings.embeddings_endpoint",
+                    json!(fallback[1].as_deref().unwrap_or("auto")),
+                ),
+                (
+                    "findings.embeddings_model",
+                    json!(fallback[2].as_deref().unwrap_or("auto")),
+                ),
+            ],
+        );
+        for (key, value) in [
+            ("findings.embeddings_provider", "openai"),
+            ("findings.embeddings_endpoint", "http://tei:8080"),
+            ("findings.embeddings_model", "BAAI/bge-small-en-v1.5"),
+        ] {
+            let setting = defaults.get(key).unwrap();
+            assert_eq!(setting.source, Source::Default);
+            assert_eq!(setting.value, json!(value));
+        }
+        let unset_env = embeddings_fallback_from_env(|_| None);
+        assert_eq!(unset_env, [None, None, None]);
+        let unset = Effective::resolve_with_defaults(&[], None, &[]);
+        for (key, value) in [
+            ("findings.embeddings_provider", "off"),
+            ("findings.embeddings_endpoint", "auto"),
+            ("findings.embeddings_model", "auto"),
+        ] {
+            let setting = unset.get(key).unwrap();
+            assert_eq!(setting.source, Source::Default);
+            assert_eq!(setting.value, json!(value));
+        }
+        let saved = Effective::resolve_with_defaults(
+            &[row("findings.embeddings_model", json!("custom-model"))],
+            None,
+            &[("findings.embeddings_model", json!(fallback[2]))],
+        );
+        assert_eq!(
+            saved.get("findings.embeddings_model").unwrap().source,
+            Source::User
+        );
+        assert_eq!(
+            saved.get("findings.embeddings_model").unwrap().value,
+            json!("custom-model")
+        );
     }
 
     #[test]
