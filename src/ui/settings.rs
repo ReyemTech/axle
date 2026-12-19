@@ -901,7 +901,12 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             "" => "None".into(),
             t => format!(
                 "{} · {} of {} bytes",
-                t.lines().next().unwrap_or_default(),
+                t.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect::<String>(),
                 t.len(),
                 crate::service::context::MAX_LAYER
             ),

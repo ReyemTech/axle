@@ -590,3 +590,35 @@ store_matrix!(
         assert_eq!(store.reported_models().await.unwrap()[1].models, old);
     }
 );
+
+store_matrix!(
+    session_bundle_rev_is_recorded,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(datetime!(2026-11-27 9:00 UTC));
+        let token = common::token(&*store).await;
+        let r = IdentityService::resolve(
+            &*store,
+            &clock,
+            input(
+                token,
+                Some("github.com/acme/platform-infra"),
+                SessionId::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.session.bundle_rev, None);
+        for rev in ["0123456789abcdef", "fedcba9876543210"] {
+            store
+                .set_session_bundle_rev(r.session.id, rev)
+                .await
+                .unwrap();
+            let s = store.get_session(r.session.id).await.unwrap().unwrap();
+            assert_eq!(s.bundle_rev.as_deref(), Some(rev));
+        }
+        assert!(matches!(
+            store.set_session_bundle_rev(SessionId::new(), "x").await,
+            Err(axle::store::StoreError::NotFound("session"))
+        ));
+    }
+);
