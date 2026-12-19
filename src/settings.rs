@@ -638,8 +638,7 @@ pub static KEYS: [KeySpec; 63] = [
                approved files and declared paths always does.",
         kind: Kind::Int { min: 0, max: 1000 },
         per_project: true,
-        // Stored now; auto-merge's gate 6 reads it once it honours approvals.
-        enforced: false,
+        enforced: true,
         default: || json!(25),
     },
     KeySpec {
