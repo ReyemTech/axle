@@ -3583,3 +3583,60 @@ async fn force_release_warns_when_the_work_is_not_pushed() {
     assert!(!after.is_empty());
     assert!(after.iter().all(|c| !c.contains("not pushed")), "{after:?}");
 }
+
+/// A stale holder card whose PR has an unclaimed follow-up past its grace folds the
+/// follow-up in, and Snooze and Dismiss still match it (`card_by_key` folds it the same way).
+#[tokio::test]
+async fn a_stale_holder_card_with_a_waiting_followup_can_be_snoozed_and_dismissed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let review = claimed_with(&app, &a, "In review", 13).await;
+    pr_read(&app, 13, "feat/x13", "main", None).await;
+    app.state
+        .store
+        .set_ci(&axle::store::CiWrite {
+            task: review.id,
+            repo: "acme/web-app".into(),
+            number: 13,
+            head_sha: "13aa".into(),
+            state: axle::domain::CiState::Failing,
+            failing: vec!["lint".into()],
+            note: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .tasks
+        .to_review(&a, review.id, None)
+        .await
+        .unwrap();
+    followup(&app, &review, "ci", 13).await;
+    app.clock.advance(time::Duration::hours(7));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let preview = select_texts(&page, "[data-need=stale-holder] .need-preview");
+    assert!(
+        preview
+            .iter()
+            .any(|p| p.contains("no agent has claimed it")),
+        "the follow-up folds in: {preview:?}"
+    );
+
+    let card = hide_fields(&app, &cookie, "stale-holder").await;
+    assert_eq!(card.0, format!("stale-holder:{}", review.id));
+    let snoozed = hide(&app, &cookie, &card, "1h").await;
+    assert_eq!(snoozed.status, StatusCode::SEE_OTHER, "{}", snoozed.body);
+    assert!(stale_cards(&app, &cookie).await.is_empty(), "snoozed");
+    let back = unhide(&app, &cookie, &card.0).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+    let dismissed = hide(&app, &cookie, &card, "dismiss").await;
+    assert_eq!(
+        dismissed.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        dismissed.body
+    );
+    assert!(stale_cards(&app, &cookie).await.is_empty(), "dismissed");
+}

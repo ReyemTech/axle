@@ -778,12 +778,13 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
 }
 
 /// The builders whose cards name a PR, which a "PR needs a fixer" reason folds into.
-const PR_SOURCES: [Source; 5] = [
+const PR_SOURCES: [Source; 6] = [
     Source::Delivery,
     Source::Conflict,
     Source::Overlap,
     Source::ReviewCap,
     Source::RepeatedDequeue,
+    Source::StaleHolders,
 ];
 
 /// A reply card's identity, from its message: what `card_by_key` checks for `reply:<id>`.
