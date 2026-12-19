@@ -78,10 +78,20 @@ pub struct DeliveryMergeWrite<'a> {
     /// The PR's changed files; the store keeps the counted ones (`followups::counted_path`).
     /// Empty: keep what is stored.
     pub files: &'a [String],
+    /// The merge commit's changed new-side lines; empty when the patch was not captured.
+    pub hunks: Option<&'a [DeliveryMergeHunkRange]>,
     /// When the observation was taken (`PrSnapshot::taken_at`). A write older than the
     /// stored row's is ignored, as `upsert_pr_snapshot` ignores an older snapshot; `None`
     /// is never ignored and keeps the stored time.
     pub observed_at: Option<OffsetDateTime>,
+}
+
+/// One new-side changed line range in a merged file, inclusive and 1-based.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeliveryMergeHunkRange {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
 }
 
 /// Whether a write observed at `at` is older than the row's stored `seen` and so ignored.

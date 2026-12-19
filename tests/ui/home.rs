@@ -428,6 +428,7 @@ async fn home_delivery_health_line() {
                 revert: &revert,
                 body_read: body.is_some(),
                 files: &[],
+                hunks: None,
                 observed_at: None,
             })
             .await

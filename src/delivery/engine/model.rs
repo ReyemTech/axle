@@ -146,6 +146,9 @@ pub struct ChangeRequest {
     /// list (`delivery::hunks::from_patches`) and carried with it; `None` when not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hunks: Option<crate::delivery::hunks::HunkSet>,
+    /// New-side line ranges read from the merge commit patch; only present for merged PRs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_hunks: Option<Vec<crate::store::DeliveryMergeHunkRange>>,
     pub patch_hash: Option<String>,
     /// When reading this head's patch last failed (a transient or per-PR error, not a patch
     /// unknown by nature such as a missing or truncated file list). Set only while
@@ -1356,6 +1359,7 @@ mod tests {
                 files_complete: true,
                 files_listed: false,
                 hunks: None,
+                merge_hunks: None,
                 patch_hash: Some("deadbeef".into()),
                 patch_failed_at: None,
                 merge_commit_sha: Some("ccc".into()),

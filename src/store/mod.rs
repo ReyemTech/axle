@@ -2308,6 +2308,12 @@ pub trait Store: Send + Sync {
     /// and its counted files, then links again, in the same transaction, every merge of
     /// the repo that may now follow it up (`delivery::followups::relink`).
     async fn record_delivery_merge(&self, w: &DeliveryMergeWrite<'_>) -> StoreResult<()>;
+    /// New-side changed line ranges captured from the merge commit patch.
+    async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<DeliveryMergeHunkRange>>;
     /// One recorded merge, with its counted files.
     async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>>;
     /// The non-release merges in `filter`'s window, oldest first, with whether each was

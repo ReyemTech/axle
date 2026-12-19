@@ -5,7 +5,7 @@
 use super::model::{CrState, PrSnapshot, SnapField};
 use super::project::{files_of, row_repo};
 use crate::delivery::followups::{RevertMarks, is_release_branch, revert_marks};
-use crate::store::{DeliveryMergeWrite, Store, StoreResult};
+use crate::store::{DeliveryMergeWrite, Store, StoreResult, counted_files};
 
 /// The branch `snap` names as its repo's default: the change's own, else the one read with
 /// it (`main`).
@@ -22,6 +22,7 @@ pub struct MergeRecord {
     merged_at: time::OffsetDateTime,
     revert: RevertMarks,
     files: Vec<String>,
+    hunks: Option<Vec<crate::store::DeliveryMergeHunkRange>>,
 }
 
 impl MergeRecord {
@@ -41,11 +42,22 @@ impl MergeRecord {
         let revert = revert_marks(&c.title, c.body.as_deref(), &repo);
         // A renamed file names its old path too, so a fix to either path overlaps it.
         let (files, _) = files_of(snap);
+        // Match the path set the store will keep. `merged_row` applies counted_files after
+        // this snapshot is written, so lockfiles and other uncounted paths have no FK row.
+        let persisted_files = counted_files(&files);
+        let hunks = c.merge_hunks.as_ref().map(|hunks| {
+            hunks
+                .iter()
+                .filter(|h| persisted_files.contains(&h.path))
+                .cloned()
+                .collect()
+        });
         Some(Self {
             repo,
             merged_at,
             revert,
             files,
+            hunks,
         })
     }
 
@@ -64,6 +76,7 @@ impl MergeRecord {
             revert: &self.revert,
             body_read: c.body.is_some(),
             files: &self.files,
+            hunks: self.hunks.as_deref(),
             observed_at: Some(snap.taken_at),
         }
     }

@@ -218,6 +218,9 @@ pub const PATCH_RETRY_AFTER: time::Duration = time::Duration::minutes(10);
 
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
+const MAX_MERGE_PATCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MERGE_HUNK_FILES: usize = 300;
+const MAX_MERGE_HUNK_LINES: u32 = 20_000;
 
 /// One read of a pull request's files.
 struct FilesRead {
@@ -554,6 +557,37 @@ impl GithubForge {
             snap.change.files_complete = listed.complete;
             snap.change.files_listed = true;
             snap.change.hunks = listed.hunks;
+        }
+        if snap.change.state == crate::delivery::engine::model::CrState::Merged
+            && snap.change.default_branch.as_deref() == Some(snap.change.target_branch.as_str())
+            && let Some(sha) = snap.change.merge_commit_sha.as_deref()
+        {
+            let path = format!("/repos/{}/{}/commits/{sha}", r.owner, r.name);
+            if let Ok(patch) = self
+                .transport
+                .rest_text(r, &path, MAX_MERGE_PATCH_BYTES)
+                .await
+            {
+                let parsed = crate::delivery::hunks::new_ranges_by_file(&patch);
+                let line_count = parsed
+                    .iter()
+                    .flat_map(|(_, ranges)| ranges)
+                    .map(|(start, end)| end.saturating_sub(*start).saturating_add(1))
+                    .fold(0u32, u32::saturating_add);
+                if parsed.len() <= MAX_MERGE_HUNK_FILES && line_count <= MAX_MERGE_HUNK_LINES {
+                    let mut ranges = Vec::new();
+                    for (file, file_ranges) in parsed {
+                        for (start_line, end_line) in file_ranges {
+                            ranges.push(crate::store::DeliveryMergeHunkRange {
+                                path: file.clone(),
+                                start_line,
+                                end_line,
+                            });
+                        }
+                    }
+                    snap.change.merge_hunks = Some(ranges);
+                }
+            }
         }
         Ok(snap)
     }

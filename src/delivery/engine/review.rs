@@ -442,6 +442,7 @@ pub(crate) mod tests {
                 files_complete: true,
                 files_listed: false,
                 hunks: None,
+                merge_hunks: None,
                 patch_hash: Some("hash-1".into()),
                 patch_failed_at: None,
                 merge_commit_sha: None,

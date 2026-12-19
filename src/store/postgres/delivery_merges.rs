@@ -262,7 +262,7 @@ pub(super) async fn record_merge(
         _ => axle_kind(tx, w.repo, w.number).await?,
     };
     let row = merged_row(existing.as_ref(), w, project, kind);
-    if existing.as_ref() == Some(&row) {
+    if existing.as_ref() == Some(&row) && w.hunks.is_none() {
         if let Some(at) = w.observed_at {
             sqlx::query(
                 "UPDATE delivery_merges SET observed_at = $3
@@ -305,6 +305,8 @@ pub(super) async fn record_merge(
     .execute(&mut *tx)
     .await?;
     if existing.as_ref().map(|e| &e.files) != Some(&row.files) {
+        sqlx::query("DELETE FROM delivery_merge_hunks WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2")
+            .bind(&row.repo).bind(row.number).execute(&mut *tx).await?;
         sqlx::query(
             "DELETE FROM delivery_merge_files WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2",
         )
@@ -334,6 +336,17 @@ pub(super) async fn record_merge(
     .bind(row.merged_at)
     .execute(&mut *tx)
     .await?;
+    if let Some(hunks) = w.hunks {
+        sqlx::query("DELETE FROM delivery_merge_hunks WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2")
+            .bind(&row.repo).bind(row.number).execute(&mut *tx).await?;
+        for h in hunks {
+            sqlx::query("INSERT INTO delivery_merge_hunks (repo, number, path, start_line, end_line) VALUES ($1, $2, $3, $4, $5)")
+                .bind(&row.repo).bind(row.number).bind(&h.path)
+                .bind(i32::try_from(h.start_line).map_err(|_| StoreError::Corrupt("hunk start_line exceeds storage range".into()))?)
+                .bind(i32::try_from(h.end_line).map_err(|_| StoreError::Corrupt("hunk end_line exceeds storage range".into()))?)
+                .execute(&mut *tx).await?;
+        }
+    }
     relink_window(tx, &row.repo, row.merged_at).await
 }
 
@@ -421,6 +434,27 @@ pub(super) async fn relink_tasks(tx: &mut PgConnection, tasks: &[TaskId]) -> Sto
 }
 
 impl PostgresStore {
+    pub(super) async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<super::super::DeliveryMergeHunkRange>> {
+        let rows = sqlx::query("SELECT path, start_line, end_line FROM delivery_merge_hunks WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2 ORDER BY path, start_line")
+            .bind(repo).bind(number)
+            .fetch_all(&mut *self.db.read().await?).await?;
+        rows.iter()
+            .map(|r| {
+                Ok(super::super::DeliveryMergeHunkRange {
+                    path: r.try_get("path")?,
+                    start_line: u32::try_from(r.try_get::<i32, _>("start_line")?)
+                        .map_err(|_| StoreError::Corrupt("invalid hunk start_line".into()))?,
+                    end_line: u32::try_from(r.try_get::<i32, _>("end_line")?)
+                        .map_err(|_| StoreError::Corrupt("invalid hunk end_line".into()))?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn record_delivery_merge(
         &self,
         w: &DeliveryMergeWrite<'_>,

@@ -681,8 +681,9 @@ pub async fn seed_branch_hunks(raw: &RawDb) {
     .await;
 }
 
-/// Two merges of `acme/web` (one reverting the other), a counted file of the first, and
-/// two wait episodes of task `K1` (a ready stretch the owner merged, a plan still waiting).
+/// Two merges of `acme/web` (one reverting the other), a counted file of the first with a
+/// changed line range, and two wait episodes of task `K1` (a ready stretch the owner merged,
+/// a plan still waiting).
 pub async fn seed_delivery_merges(raw: &RawDb) {
     raw.execute(&format!(
         "INSERT INTO delivery_waits
@@ -713,6 +714,11 @@ pub async fn seed_delivery_merges(raw: &RawDb) {
          VALUES ('acme/web', 7, 'src/a.rs', {})",
         ts(28)
     ))
+    .await;
+    raw.execute(
+        "INSERT INTO delivery_merge_hunks (repo, number, path, start_line, end_line)
+         VALUES ('acme/web', 7, 'src/a.rs', 3, 9)",
+    )
     .await;
 }
 

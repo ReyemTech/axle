@@ -1869,6 +1869,15 @@ impl Store for PausingStore {
         self.inner.record_delivery_merge(w).await
     }
 
+    async fn delivery_merge_hunks(
+        &self,
+        repo: &str,
+        number: i64,
+    ) -> StoreResult<Vec<DeliveryMergeHunkRange>> {
+        self.before("delivery_merge_hunks").await;
+        self.inner.delivery_merge_hunks(repo, number).await
+    }
+
     async fn delivery_merge(&self, repo: &str, number: i64) -> StoreResult<Option<DeliveryMerge>> {
         self.before("delivery_merge").await;
         self.inner.delivery_merge(repo, number).await
