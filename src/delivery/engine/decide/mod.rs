@@ -836,7 +836,7 @@ impl Decision {
 }
 
 /// The task a PR is linked to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskLink {
     pub task_id: Uuid,
     pub status: TaskStatus,
@@ -848,6 +848,10 @@ pub struct TaskLink {
     /// store's `LIVE_STATUSES`, as the parent rule counts open children): auto-complete
     /// leaves a parent with live children alone.
     pub live_children: usize,
+    /// Why the task's approved acceptance specs hold it back at the PR's head ("spec `x`
+    /// is fail at <head>"), read only for a `claimed` task: auto-complete's clean-stack
+    /// branch waits on it. `None`: no approved specs, or each is `pass` or `xfail`.
+    pub specs_pending: Option<String>,
 }
 
 /// One PR of the task's stack, in stack order, with its stored snapshot and its own marks
@@ -1117,6 +1121,7 @@ pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
         return Some(format!("PR is {}", s.change.state.as_str()));
     }
     ctx.task
+        .as_ref()
         .filter(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
         .map(|t| format!("task is {}", t.status.as_str()))
 }
@@ -1228,6 +1233,7 @@ pub(crate) mod tests {
                 stage: None,
                 completed_at: None,
                 live_children: 0,
+                specs_pending: None,
             }),
             review_max_rounds: 3,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
@@ -1497,6 +1503,7 @@ pub(crate) mod tests {
                     stage: None,
                     completed_at: None,
                     live_children: 0,
+                    specs_pending: None,
                 }),
                 ..ctx(TaskStatus::Claimed)
             };

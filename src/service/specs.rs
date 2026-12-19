@@ -1,11 +1,17 @@
 //! Acceptance specs: the behaviours a plan promises, each with the command that checks it.
 //! They ride in the `plan_submitted` event's payload (`{"plan", "model", "specs"}`), so a new
 //! plan replaces them and the human approves them with the plan. No table of their own.
+//!
+//! `axl check` reports each spec's result with the commit it ran on (`POST /v1/checks`,
+//! kept in the `checked` event). [`status`] joins the approved specs with the latest
+//! report for a head; `task_complete` and auto-complete wait until each is `pass` or `xfail`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{MessageId, TaskEvent, TaskEventKind};
+use crate::check::specs::Expect;
+use crate::domain::{MessageId, TaskEvent, TaskEventKind, TaskId};
+use crate::store::{Store, StoreResult};
 
 /// At most this many specs on one plan.
 pub const MAX_SPECS: usize = 20;
@@ -115,6 +121,149 @@ pub fn approved(events: &[TaskEvent]) -> Option<&TaskEvent> {
         .find(|e| e.kind == TaskEventKind::PlanSubmitted)
 }
 
+/// The most spec results one `axl check` report may carry.
+pub const MAX_REPORTED: usize = 200;
+/// The longest reported `run` accepted, in characters.
+const REPORTED_RUN_MAX: usize = 2000;
+
+/// What `axl check` reported for one spec (`POST /v1/checks`'s `specs`). Its outcome is
+/// worked out here from `expect` and `passed`, never taken from the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reported {
+    /// The spec file it came from: a task's short id. Absent: it counts for any task.
+    #[serde(default)]
+    pub file: Option<String>,
+    pub name: String,
+    pub run: String,
+    pub expect: Expect,
+    /// The command exited 0 within its timeout.
+    pub passed: bool,
+    /// It timed out: a fail whatever the mark.
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+/// Why posted spec results are refused (they come from the agent's machine), or `Ok`.
+pub fn validate_reported(specs: &[Reported]) -> Result<(), &'static str> {
+    if specs.len() > MAX_REPORTED {
+        return Err("too many specs");
+    }
+    for s in specs {
+        if s.name.trim().is_empty() || s.name.chars().count() > NAME_MAX {
+            return Err("a spec name is empty or too long");
+        }
+        if s.run.chars().count() > REPORTED_RUN_MAX {
+            return Err("a spec run is too long");
+        }
+        if s.file
+            .as_ref()
+            .is_some_and(|f| f.chars().count() > NAME_MAX)
+        {
+            return Err("a spec file is too long");
+        }
+    }
+    Ok(())
+}
+
+/// An approved spec's state at one head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// No mark, and it passes.
+    Pass,
+    /// Marked `expect = "fail"`, and it fails: not built yet, honestly marked.
+    Xfail,
+    /// Marked, but it passes: the mark is stale.
+    Xpass,
+    /// No mark, and it fails (or it timed out).
+    Fail,
+    /// The reported `run` is not the approved one.
+    Drift,
+    /// No clean `axl check` report of it for this head.
+    Unreported,
+}
+
+impl Status {
+    /// Whether it lets the task complete.
+    pub fn ok(self) -> bool {
+        matches!(self, Status::Pass | Status::Xfail)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Pass => "pass",
+            Status::Xfail => "xfail",
+            Status::Xpass => "xpass",
+            Status::Fail => "fail",
+            Status::Drift => "drift",
+            Status::Unreported => "unreported",
+        }
+    }
+}
+
+/// Each of `approved`'s state from `check`, the task's latest `checked` event for the head
+/// (`Store::latest_check`); `file` is the task's short id. A run on uncommitted changes
+/// reports nothing for the head.
+pub fn outcomes(approved: &[Spec], file: &str, check: Option<&TaskEvent>) -> Vec<(String, Status)> {
+    let payload = check.and_then(|e| e.payload.as_ref());
+    let reported: Vec<Reported> = payload
+        .filter(|p| p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true))
+        .and_then(|p| p.get("specs"))
+        .and_then(|s| serde_json::from_value(s.clone()).ok())
+        .unwrap_or_default();
+    approved
+        .iter()
+        .map(|spec| {
+            let r = reported
+                .iter()
+                .find(|r| r.name == spec.name && r.file.as_deref().is_none_or(|f| f == file));
+            let status = match r {
+                None => Status::Unreported,
+                Some(r) if r.run.trim() != spec.run.trim() => Status::Drift,
+                Some(r) if r.timed_out => Status::Fail,
+                Some(r) => match (r.expect, r.passed) {
+                    (Expect::Pass, true) => Status::Pass,
+                    (Expect::Pass, false) => Status::Fail,
+                    (Expect::Fail, false) => Status::Xfail,
+                    (Expect::Fail, true) => Status::Xpass,
+                },
+            };
+            (spec.name.clone(), status)
+        })
+        .collect()
+}
+
+/// The first spec of `statuses` that holds the task back, as "spec `x` is fail at <head>".
+pub fn pending(statuses: &[(String, Status)], head: &str) -> Option<String> {
+    statuses.iter().find(|(_, s)| !s.ok()).map(|(name, s)| {
+        format!(
+            "spec `{name}` is {} at {}",
+            s.as_str(),
+            crate::service::guardrails::short(head)
+        )
+    })
+}
+
+/// The task's approved specs, each with its state at `head` (empty: no approved specs).
+pub async fn status(
+    store: &dyn Store,
+    task: TaskId,
+    head: &str,
+) -> StoreResult<Vec<(String, Status)>> {
+    let events = store.task_events(task).await?;
+    let approved = approved(&events).map(of).unwrap_or_default();
+    if approved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let head = head.trim().to_ascii_lowercase();
+    let check = store.latest_check(task, &head).await?;
+    Ok(outcomes(
+        &approved,
+        &crate::domain::short_id(task),
+        check.as_ref(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +334,63 @@ mod tests {
         // An event from before specs has none.
         events[1].payload = None;
         assert_eq!(names(approved(&events)), Some(vec![]));
+    }
+
+    #[test]
+    fn outcomes_join_the_approved_specs_with_the_report() {
+        let task = crate::domain::TaskId::new();
+        let mut drifted = spec("drifted");
+        drifted.run = "cargo test other".into();
+        let approved = [
+            spec("a"),
+            spec("b"),
+            spec("c"),
+            spec("d"),
+            spec("e"),
+            drifted,
+            spec("gone"),
+        ];
+        let r = |name: &str, expect: &str, passed: bool| serde_json::json!({"name": name, "run": " cargo test ", "expect": expect, "passed": passed});
+        let mut timed_out = r("e", "fail", false);
+        timed_out["timed_out"] = serde_json::json!(true);
+        let mut other_file = r("gone", "pass", true);
+        other_file["file"] = serde_json::json!("axl-00000000");
+        let check = |dirty: bool| TaskEvent {
+            id: uuid::Uuid::now_v7(),
+            task_id: task,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            actor: crate::domain::Actor::Human,
+            kind: TaskEventKind::Checked,
+            note: None,
+            payload: Some(serde_json::json!({
+                "dirty": dirty,
+                "specs": [r("a", "pass", true), r("b", "fail", false), r("c", "fail", true),
+                          r("d", "pass", false), timed_out, r("drifted", "pass", true), other_file],
+            })),
+        };
+        let file = crate::domain::short_id(task);
+        let got: Vec<Status> = outcomes(&approved, &file, Some(&check(false)))
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        use Status::*;
+        assert_eq!(got, [Pass, Xfail, Xpass, Fail, Fail, Drift, Unreported]);
+        let statuses = outcomes(&approved, &file, Some(&check(false)));
+        assert_eq!(
+            pending(&statuses, &"f".repeat(40)).as_deref(),
+            Some("spec `c` is xpass at ffffffffffff")
+        );
+        assert!(pending(&statuses[..2], "f").is_none());
+        // A dirty run, or none, reports nothing.
+        assert!(
+            outcomes(&approved, &file, Some(&check(true)))
+                .iter()
+                .all(|(_, s)| *s == Unreported)
+        );
+        assert!(
+            outcomes(&approved, &file, None)
+                .iter()
+                .all(|(_, s)| *s == Unreported)
+        );
     }
 }

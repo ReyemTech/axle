@@ -539,7 +539,7 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         ));
     }
     // 2. The task.
-    let Some(task) = p.task else {
+    let Some(task) = p.task.as_ref() else {
         return fail(format!(
             "PR #{n} is not linked to an in-flight task of this project"
         ));
@@ -870,7 +870,7 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     let me = GateInput {
         s,
         marks,
-        task: ctx.task,
+        task: ctx.task.clone(),
         row_head: am.row_head.as_deref(),
         stale: None,
     };
@@ -958,7 +958,7 @@ fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) ->
         let input = GateInput {
             s: &c.snapshot,
             marks: &c.marks,
-            task: c.task,
+            task: c.task.clone(),
             row_head: c.row_head.as_deref(),
             stale: c.stale.as_deref(),
         };
@@ -1198,6 +1198,7 @@ fn early_fail(p: &GateInput, ctx: &RuleContext) -> bool {
         || am.paused
         || pause_marked(p.marks)
         || p.task
+            .as_ref()
             .is_none_or(|t| t.status != TaskStatus::Delivering || t.live_children > 0)
         || p.s.change.state != CrState::Open
         || p.s.change.draft
@@ -1221,7 +1222,7 @@ fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         let input = GateInput {
             s: &c.snapshot,
             marks: &c.marks,
-            task: c.task,
+            task: c.task.clone(),
             row_head: c.row_head.as_deref(),
             stale: c.stale.as_deref(),
         };
@@ -1345,6 +1346,7 @@ mod tests {
             stage: None,
             completed_at: None,
             live_children: 0,
+            specs_pending: None,
         }
     }
 
@@ -1397,11 +1399,11 @@ mod tests {
     fn gate_of(
         s: &PrSnapshot,
         marks: &[EngineMark],
-        task: Option<TaskLink>,
+        task: &Option<TaskLink>,
         am: &AutoMergeContext,
     ) -> Gate {
         let c = RuleContext {
-            task,
+            task: task.clone(),
             auto_merge: am,
             ..ctx(TaskStatus::Delivering)
         };
@@ -1409,7 +1411,7 @@ mod tests {
             &GateInput {
                 s,
                 marks,
-                task,
+                task: task.clone(),
                 row_head: am.row_head.as_deref(),
                 stale: None,
             },
@@ -1437,10 +1439,10 @@ mod tests {
         let s = pr(7, "feat/a", "main");
         let a = am(Mode::Shadow, &s);
         let task = Some(link(TaskStatus::Delivering));
-        assert_eq!(gate_of(&s, &[], task, &a), Gate::Ready { note: None });
+        assert_eq!(gate_of(&s, &[], &task, &a), Gate::Ready { note: None });
         // `on` gates the same way.
         assert_eq!(
-            gate_of(&s, &[], task, &am(Mode::On, &s)),
+            gate_of(&s, &[], &task, &am(Mode::On, &s)),
             Gate::Ready { note: None }
         );
     }
@@ -1450,18 +1452,18 @@ mod tests {
         let s = pr(7, "feat/a", "main");
         let task = Some(link(TaskStatus::Delivering));
         fails(
-            gate_of(&s, &[], task, &am(Mode::Off, &s)),
+            gate_of(&s, &[], &task, &am(Mode::Off, &s)),
             "delivery.auto_merge is off",
         );
         let paused = AutoMergeContext {
             paused: true,
             ..am(Mode::Shadow, &s)
         };
-        fails(gate_of(&s, &[], task, &paused), "paused everywhere");
+        fails(gate_of(&s, &[], &task, &paused), "paused everywhere");
         let a = am(Mode::Shadow, &s);
         let on = mark(&s, PAUSE_MARK_RULE, json!({PAUSED: true}), AT);
         fails(
-            gate_of(&s, std::slice::from_ref(&on), task, &a),
+            gate_of(&s, std::slice::from_ref(&on), &task, &a),
             "paused on PR #7",
         );
         // A later mark lifts it.
@@ -1472,7 +1474,7 @@ mod tests {
             AT + time::Duration::minutes(1),
         );
         assert!(matches!(
-            gate_of(&s, &[on, off], task, &a),
+            gate_of(&s, &[on, off], &task, &a),
             Gate::Ready { .. }
         ));
     }
@@ -1481,16 +1483,16 @@ mod tests {
     fn gate_two_the_task() {
         let s = pr(7, "feat/a", "main");
         let a = am(Mode::Shadow, &s);
-        fails(gate_of(&s, &[], None, &a), "not linked");
+        fails(gate_of(&s, &[], &None, &a), "not linked");
         fails(
-            gate_of(&s, &[], Some(link(TaskStatus::Claimed)), &a),
+            gate_of(&s, &[], &Some(link(TaskStatus::Claimed)), &a),
             "task is claimed, not delivering",
         );
         let parent = TaskLink {
             live_children: 2,
             ..link(TaskStatus::Delivering)
         };
-        fails(gate_of(&s, &[], Some(parent), &a), "2 open subtask(s)");
+        fails(gate_of(&s, &[], &Some(parent), &a), "2 open subtask(s)");
     }
 
     #[test]
@@ -1499,13 +1501,13 @@ mod tests {
         let mut merged = pr(7, "feat/a", "main");
         merged.change.state = CrState::Merged;
         fails(
-            gate_of(&merged, &[], task, &am(Mode::Shadow, &merged)),
+            gate_of(&merged, &[], &task, &am(Mode::Shadow, &merged)),
             "PR #7 is merged",
         );
         let mut draft = pr(7, "feat/a", "main");
         draft.change.draft = true;
         fails(
-            gate_of(&draft, &[], task, &am(Mode::Shadow, &draft)),
+            gate_of(&draft, &[], &task, &am(Mode::Shadow, &draft)),
             "draft",
         );
         let s = pr(7, "feat/a", "main");
@@ -1513,12 +1515,12 @@ mod tests {
             row_head: Some("fffffff99".into()),
             ..am(Mode::Shadow, &s)
         };
-        fails(gate_of(&s, &[], task, &moved), "moved to fffffff");
+        fails(gate_of(&s, &[], &task, &moved), "moved to fffffff");
         let unknown = AutoMergeContext {
             row_head: None,
             ..am(Mode::Shadow, &s)
         };
-        fails(gate_of(&s, &[], task, &unknown), "shows no head");
+        fails(gate_of(&s, &[], &task, &unknown), "shows no head");
         // Queued already: satisfied; removed at this head: not again.
         let mut queued = pr(7, "feat/a", "main");
         queued.merge_queue = Some(MergeQueueView {
@@ -1530,7 +1532,7 @@ mod tests {
             removed: None,
         });
         assert_eq!(
-            gate_of(&queued, &[], task, &am(Mode::Shadow, &queued)),
+            gate_of(&queued, &[], &task, &am(Mode::Shadow, &queued)),
             Gate::Queued
         );
         let mut dequeued = pr(7, "feat/a", "main");
@@ -1546,7 +1548,7 @@ mod tests {
             }),
         });
         fails(
-            gate_of(&dequeued, &[], task, &am(Mode::Shadow, &dequeued)),
+            gate_of(&dequeued, &[], &task, &am(Mode::Shadow, &dequeued)),
             "removed from the merge queue",
         );
     }
@@ -1557,7 +1559,7 @@ mod tests {
         let mut failing = pr(7, "feat/a", "main");
         failing.checks.rollup = CheckRollup::Failing;
         fails(
-            gate_of(&failing, &[], task, &am(Mode::Shadow, &failing)),
+            gate_of(&failing, &[], &task, &am(Mode::Shadow, &failing)),
             "CI is failing",
         );
         // A human's review satisfies auto-complete but is not the configured reviewer's
@@ -1565,14 +1567,14 @@ mod tests {
         let mut human = pr(7, "feat/a", "main");
         human.reviews.items = vec![review(person("rev", false), &head(7), Some(0), AT)];
         fails(
-            gate_of(&human, &[], task, &am(Mode::Shadow, &human)),
+            gate_of(&human, &[], &task, &am(Mode::Shadow, &human)),
             "no clean Codex review",
         );
         // A Codex round with findings is not clean.
         let mut findings = pr(7, "feat/a", "main");
         findings.reviews.items = vec![review(codex(), &head(7), Some(2), AT)];
         fails(
-            gate_of(&findings, &[], task, &am(Mode::Shadow, &findings)),
+            gate_of(&findings, &[], &task, &am(Mode::Shadow, &findings)),
             "no clean Codex review",
         );
     }
@@ -1595,14 +1597,14 @@ mod tests {
         let mut moved = pr(7, "feat/a", "main");
         moved.reviews.items = vec![review(codex(), "0dd00000", Some(0), AT)];
         moved.conversation.comments.push(asked_for("0dd00000"));
-        let g = gate_of(&moved, &[], task, &am(Mode::Shadow, &moved));
+        let g = gate_of(&moved, &[], &task, &am(Mode::Shadow, &moved));
         fails(g.clone(), "has no review on head");
         assert!(!matches!(&g, Gate::Fail(why) if why.contains("not answered")));
         // Reviewed clean on its head: the old request does not hold it back.
         let mut reviewed = pr(7, "feat/a", "main");
         reviewed.conversation.comments.push(asked_for("0dd00000"));
         assert_eq!(
-            gate_of(&reviewed, &[], task, &am(Mode::Shadow, &reviewed)),
+            gate_of(&reviewed, &[], &task, &am(Mode::Shadow, &reviewed)),
             Gate::Ready { note: None }
         );
         // A request for this head that Codex has not answered still holds it.
@@ -1612,7 +1614,7 @@ mod tests {
         c.created_at = AT + time::Duration::minutes(1);
         asked.conversation.comments.push(c);
         fails(
-            gate_of(&asked, &[], task, &am(Mode::Shadow, &asked)),
+            gate_of(&asked, &[], &task, &am(Mode::Shadow, &asked)),
             "not answered yet",
         );
     }
@@ -1632,7 +1634,7 @@ mod tests {
             ),
             AT,
         );
-        fails(gate_of(&s, &[hold], task, &am(Mode::Shadow, &s)), "held");
+        fails(gate_of(&s, &[hold], &task, &am(Mode::Shadow, &s)), "held");
         let mut red = pr(7, "feat/a", "main");
         red.main = Some(MainView {
             branch: "main".into(),
@@ -1651,7 +1653,7 @@ mod tests {
             required: vec![],
         });
         fails(
-            gate_of(&red, &[], task, &am(Mode::Shadow, &red)),
+            gate_of(&red, &[], &task, &am(Mode::Shadow, &red)),
             "main (`main`) is red",
         );
     }
@@ -1662,19 +1664,19 @@ mod tests {
         let mut store = pr(7, "feat/a", "main");
         store.change.files.push(file("src/store/tasks.rs"));
         fails(
-            gate_of(&store, &[], task, &am(Mode::Shadow, &store)),
+            gate_of(&store, &[], &task, &am(Mode::Shadow, &store)),
             "high risk: `src/store/tasks.rs` matches `src/store/**`",
         );
         let mut other = pr(7, "feat/a", "main");
         other.change.files = vec![file("README.md")];
         fails(
-            gate_of(&other, &[], task, &am(Mode::Shadow, &other)),
+            gate_of(&other, &[], &task, &am(Mode::Shadow, &other)),
             "default is high",
         );
         let mut cut = pr(7, "feat/a", "main");
         cut.change.files_complete = false;
         fails(
-            gate_of(&cut, &[], task, &am(Mode::Shadow, &cut)),
+            gate_of(&cut, &[], &task, &am(Mode::Shadow, &cut)),
             "incomplete",
         );
     }
@@ -1700,21 +1702,21 @@ mod tests {
         );
         let context = am(Mode::Shadow, &approved);
         assert!(
-            matches!(gate_of(&approved, std::slice::from_ref(&approval), task, &context), Gate::Ready { note: Some(n) } if n.contains("high risk, approved by the owner at"))
+            matches!(gate_of(&approved, std::slice::from_ref(&approval), &task, &context), Gate::Ready { note: Some(n) } if n.contains("high risk, approved by the owner at"))
         );
 
         let mut follow_up = approved.clone();
         follow_up.change.files[0].additions += 3;
         let context = am(Mode::Shadow, &follow_up);
         assert!(
-            matches!(gate_of(&follow_up, std::slice::from_ref(&approval), task, &context), Gate::Ready { note: Some(n) } if n.contains("small follow-up push (+3 lines)"))
+            matches!(gate_of(&follow_up, std::slice::from_ref(&approval), &task, &context), Gate::Ready { note: Some(n) } if n.contains("small follow-up push (+3 lines)"))
         );
 
         let mut outside = approved.clone();
         outside.change.files[0].path = "src/elsewhere.rs".into();
         let context = am(Mode::Shadow, &outside);
         fails(
-            gate_of(&outside, std::slice::from_ref(&approval), task, &context),
+            gate_of(&outside, std::slice::from_ref(&approval), &task, &context),
             "changed since your approval",
         );
 
@@ -1722,7 +1724,7 @@ mod tests {
         grown.change.files[0].additions = 31; // 21 beyond the 20-line floor.
         let context = am(Mode::Shadow, &grown);
         fails(
-            gate_of(&grown, std::slice::from_ref(&approval), task, &context),
+            gate_of(&grown, std::slice::from_ref(&approval), &task, &context),
             "10 → 31 changed lines",
         );
 
@@ -1730,7 +1732,12 @@ mod tests {
         incomplete.change.files_complete = false;
         let context = am(Mode::Shadow, &incomplete);
         fails(
-            gate_of(&incomplete, std::slice::from_ref(&approval), task, &context),
+            gate_of(
+                &incomplete,
+                std::slice::from_ref(&approval),
+                &task,
+                &context,
+            ),
             "changed since your approval",
         );
 
@@ -1742,7 +1749,7 @@ mod tests {
         );
         let context = am(Mode::Shadow, &approved);
         fails(
-            gate_of(&approved, &[approval, withdrawn], task, &context),
+            gate_of(&approved, &[approval, withdrawn], &task, &context),
             "high risk",
         );
     }
@@ -1751,14 +1758,14 @@ mod tests {
     fn gate_seven_release_prs() {
         let task = Some(link(TaskStatus::Delivering));
         let s = pr(7, "release-plz-2026-12-09", "main");
-        fails(gate_of(&s, &[], task, &am(Mode::Shadow, &s)), "release PR");
+        fails(gate_of(&s, &[], &task, &am(Mode::Shadow, &s)), "release PR");
         let allowed = AutoMergeContext {
             release_prs: true,
             approval_max_growth: 25,
             ..am(Mode::Shadow, &s)
         };
         assert!(matches!(
-            gate_of(&s, &[], task, &allowed),
+            gate_of(&s, &[], &task, &allowed),
             Gate::Ready { .. }
         ));
     }
@@ -1769,12 +1776,12 @@ mod tests {
         let mut behind = pr(7, "feat/a", "main");
         behind.change.merge_state = MergeState::Behind;
         fails(
-            gate_of(&behind, &[], task, &am(Mode::Shadow, &behind)),
+            gate_of(&behind, &[], &task, &am(Mode::Shadow, &behind)),
             "behind on GitHub",
         );
         let mut blocked = pr(7, "feat/a", "main");
         blocked.change.merge_state = MergeState::Blocked;
-        match gate_of(&blocked, &[], task, &am(Mode::Shadow, &blocked)) {
+        match gate_of(&blocked, &[], &task, &am(Mode::Shadow, &blocked)) {
             Gate::Ready { note: Some(n) } => assert!(n.contains("merge queue"), "{n}"),
             g => panic!("{g:?}"),
         }
@@ -2558,7 +2565,7 @@ mod tests {
             gate_of(
                 &s,
                 &[],
-                Some(link(TaskStatus::Delivering)),
+                &Some(link(TaskStatus::Delivering)),
                 &am(Mode::On, &s),
             ),
             "removed from the merge queue",
@@ -2604,7 +2611,7 @@ mod tests {
             gate_of(
                 &s,
                 std::slice::from_ref(&prompt),
-                Some(link(TaskStatus::Delivering)),
+                &Some(link(TaskStatus::Delivering)),
                 &am(Mode::On, &s),
             ),
             "removed from the merge queue",
@@ -2647,7 +2654,7 @@ mod tests {
             gate_of(
                 &later,
                 std::slice::from_ref(&resumed),
-                Some(link(TaskStatus::Delivering)),
+                &Some(link(TaskStatus::Delivering)),
                 &am(Mode::On, &later),
             ),
             "removed from the merge queue",
@@ -2703,7 +2710,7 @@ mod tests {
         let s = reviewed_over_open_threads();
         let task = Some(link(TaskStatus::Delivering));
         fails(
-            gate_of(&s, &[], task, &am(Mode::On, &s)),
+            gate_of(&s, &[], &task, &am(Mode::On, &s)),
             "2 unresolved review thread(s)",
         );
         match decide_with(&s, &[], &am(Mode::On, &s)) {
@@ -2720,7 +2727,7 @@ mod tests {
             t.resolved = true;
         }
         assert_eq!(
-            gate_of(&settled, &[], task, &am(Mode::On, &settled)),
+            gate_of(&settled, &[], &task, &am(Mode::On, &settled)),
             Gate::Ready { note: None }
         );
     }
@@ -2954,7 +2961,7 @@ mod tests {
             &head(1)
         ));
         fails(
-            gate_of(&later, &marks, task, &am(Mode::On, &later)),
+            gate_of(&later, &marks, &task, &am(Mode::On, &later)),
             "removed from the merge queue",
         );
         // Without the later request the same removal would read as Axle's.

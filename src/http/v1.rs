@@ -1905,6 +1905,9 @@ pub struct ChecksRequest {
     /// The run included uncommitted changes, so it does not pass `head` (absent: clean).
     #[serde(default)]
     pub dirty: bool,
+    /// The acceptance specs' results (`axl check`'s `specs`); absent: none ran.
+    #[serde(default)]
+    pub specs: Vec<crate::service::specs::Reported>,
     /// `axl check`'s report (`check::Report`), flattened.
     #[serde(flatten)]
     pub report: crate::check::Report,
@@ -1927,7 +1930,7 @@ async fn checks(
     let r = session_for(&state, token, req.session_id).await?;
     let tasks = state
         .tasks
-        .record_check(&r, &req.branch, &req.report, req.dirty)
+        .record_check(&r, &req.branch, &req.report, &req.specs, req.dirty)
         .await
         .map_err(|e| match e {
             e @ crate::service::tasks::TaskError::InvalidField { .. } => {

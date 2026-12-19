@@ -650,6 +650,14 @@ pub enum TaskError {
          head, then call task_complete again"
     )]
     PushChanged,
+    /// The task has approved acceptance specs that are not `pass` or `xfail` at its pushed
+    /// head (docs/specs.md); the reason names the first.
+    #[error(
+        "{0}: make each approved spec pass (or keep its expect = \"fail\" mark while it is not \
+         built), commit and push, run `axl check` in the task's worktree, then call \
+         task_complete again"
+    )]
+    SpecsPending(String),
     #[error(transparent)]
     Guard(#[from] GuardError),
     /// The task body is over the message cap, or a promoted message does not exist.
@@ -2648,8 +2656,13 @@ impl TaskService {
         {
             return Err(TaskError::Unchecked(head));
         }
-        // Under `block` the completion applies only while the push the gate approved stands.
-        let push_head = (enforce == "block").then_some(gated).flatten();
+        let specs_head = self.specs_head(&task, caller).await?;
+        // Under `block`, or with specs, the completion applies only while the push the gate
+        // approved stands.
+        let push_head = (enforce == "block")
+            .then_some(gated)
+            .flatten()
+            .or(specs_head.map(Some));
         let link = match self.store.get_project(task.project_id).await? {
             Some(project) => {
                 done.links
@@ -2759,6 +2772,36 @@ impl TaskService {
         ))
     }
 
+    /// The pushed head the caller's task's approved acceptance specs all `pass` or `xfail`
+    /// at; `None` when it has no approved specs (or the caller does not hold it: that
+    /// completion fails on ownership anyway). `SpecsPending` when one holds it back, or
+    /// nothing was pushed.
+    async fn specs_head(
+        &self,
+        task: &Task,
+        caller: &Resolved,
+    ) -> Result<Option<String>, TaskError> {
+        if task.owner_session_id != Some(caller.session.id) {
+            return Ok(None);
+        }
+        let head = self.store.task_push(task.id).await?.map(|p| p.head);
+        let statuses =
+            crate::service::specs::status(&*self.store, task.id, head.as_deref().unwrap_or(""))
+                .await?;
+        if statuses.is_empty() {
+            return Ok(None);
+        }
+        let Some(head) = head else {
+            return Err(TaskError::SpecsPending(
+                "the task has approved acceptance specs and no recorded push".into(),
+            ));
+        };
+        match crate::service::specs::pending(&statuses, &head) {
+            Some(why) => Err(TaskError::SpecsPending(why)),
+            None => Ok(Some(head)),
+        }
+    }
+
     /// Of `tasks` (the ones a push was just recorded on), those with no passing or
     /// overridden `axl check` result for `head`: the push report's reminder.
     pub async fn unchecked_tasks(
@@ -2816,12 +2859,14 @@ impl TaskService {
     /// whose workspace is on `branch`, or whose linked PR's head branch is `branch`. Each
     /// overridden rule's reason also becomes a thread note, once per rule and head. Returns
     /// the tasks recorded on (none when the session holds no task on that branch). A `dirty`
-    /// run (uncommitted changes) is recorded but never passes its head.
+    /// run (uncommitted changes) is recorded but never passes its head. `specs` (acceptance
+    /// spec results) are kept in the event's payload for `specs::status`.
     pub async fn record_check(
         &self,
         caller: &Resolved,
         branch: &str,
         report: &crate::check::Report,
+        specs: &[crate::service::specs::Reported],
         dirty: bool,
     ) -> Result<Vec<Task>, TaskError> {
         use crate::service::guardrails as g;
@@ -2836,6 +2881,16 @@ impl TaskService {
             field: "report",
             reason,
         })?;
+        crate::service::specs::validate_reported(specs).map_err(|reason| {
+            TaskError::InvalidField {
+                field: "specs",
+                reason,
+            }
+        })?;
+        let mut payload = g::payload(&head, report, dirty);
+        if !specs.is_empty() {
+            payload["specs"] = serde_json::json!(specs);
+        }
         let held = self
             .store
             .list_tasks(&TaskFilter {
@@ -2872,7 +2927,7 @@ impl TaskService {
                 actor_of(caller),
                 TaskEventKind::Checked,
                 Some(g::note(&head, report, dirty)),
-                Some(g::payload(&head, report, dirty)),
+                Some(payload.clone()),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {

@@ -15,6 +15,9 @@
 //!   relies on no delivering task's PR having an open thread. Once per completion, head and
 //!   set of threads (the idempotency key), so the same state does not reopen the task twice.
 //!
+//! The clean-stack branch also waits for the task's approved acceptance specs to be `pass`
+//! or `xfail` at the PR's head (`TaskLink::specs_pending`); the merged-stack branch does not.
+//!
 //! A parent with live subtasks (any child not `done` or `cancelled`) is skipped by both
 //! completing branches: its PR stays on its stack, and it completes once its children have.
 //!
@@ -654,7 +657,7 @@ pub fn rule(
     if !ctx.auto_complete {
         return skip("delivery.auto_complete is off".into());
     }
-    let Some(task) = ctx.task else {
+    let Some(task) = ctx.task.as_ref() else {
         return skip("no in-flight task is linked to this PR".into());
     };
     let n = s.change.number;
@@ -733,6 +736,11 @@ pub fn rule(
                     }
                     match clean_stack(s, marks, ctx) {
                         Err(why) => skip(format!("not clean: {why}")),
+                        // The approved specs hold a clean stack back until each passes (or
+                        // is honestly marked) at this head; a merge is the owner's way out.
+                        Ok(_) if task.specs_pending.is_some() => {
+                            skip(task.specs_pending.clone().unwrap_or_default())
+                        }
                         Ok(open) => {
                             let repos: Vec<String> =
                                 open.iter().map(|(r, _, _)| r.clone()).collect();
@@ -771,7 +779,7 @@ pub fn rule(
                                 "task is past Merged; review findings no longer reopen it".into(),
                             );
                         }
-                        if let Some(a) = reopen(s, marks, &task, n, head) {
+                        if let Some(a) = reopen(s, marks, task, n, head) {
                             return Decision::Act(a);
                         }
                     }
@@ -1328,9 +1336,9 @@ mod tests {
         // completion does not stand for this one.
         let done_at = datetime!(2026-12-09 10:30 UTC);
         let mut c = ctx(TaskStatus::Claimed);
-        c.task = c.task.map(|t| TaskLink {
+        c.task = c.task.as_ref().map(|t| TaskLink {
             completed_at: Some(done_at),
-            ..t
+            ..t.clone()
         });
         let again = act(rule(&clean(), &[], &c, NOW));
         assert_eq!(
@@ -1496,9 +1504,9 @@ mod tests {
     /// `ctx(status)` for a parent with `n` live subtasks.
     fn parent(status: TaskStatus, n: usize) -> RuleContext<'static> {
         let mut c = ctx(status);
-        c.task = c.task.map(|t| TaskLink {
+        c.task = c.task.as_ref().map(|t| TaskLink {
             live_children: n,
-            ..t
+            ..t.clone()
         });
         c
     }
@@ -1512,6 +1520,29 @@ mod tests {
         // Once every subtask is done or cancelled, the clean PR completes it.
         let a = act(rule(&clean(), &[], &parent(TaskStatus::Claimed, 0), NOW));
         assert!(matches!(a.kind, ActionKind::CompleteClean { .. }));
+    }
+
+    #[test]
+    fn pending_specs_hold_a_clean_stack_but_not_a_merge() {
+        let mut c = ctx(TaskStatus::Claimed);
+        let why = "spec `login` is fail at aaaaaaaa1";
+        c.task = c.task.as_ref().map(|t| TaskLink {
+            specs_pending: Some(why.into()),
+            ..t.clone()
+        });
+        let d = rule(&clean(), &[], &c, NOW);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert_eq!(d.reason(), why);
+        // An unclean stack says so first.
+        let mut draft = clean();
+        draft.change.draft = true;
+        assert!(rule(&draft, &[], &c, NOW).reason().starts_with("not clean"));
+        // The owner's merge completes the task whatever its specs.
+        let mut merged = snapshot("aaaaaaaa1");
+        merged.change.state = CrState::Merged;
+        merged.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        let a = act(rule(&merged, &[], &c, NOW));
+        assert!(matches!(a.kind, ActionKind::CompleteMerged { .. }));
     }
 
     #[test]

@@ -212,7 +212,7 @@ No parameters.
   "settings": { "review.max_rounds": { "value": 5, "source": "default", "enforced": true }, "…": "…" },
   "context": { "instructions": "## Owner instructions (all projects)\n\nUse conventional commits.", "bundle_rev": "3f2a9c0d1e4b5a67" },
   "review_local": { "allowed": true, "reason": "Codex has headroom", "reviewer": "codex" },
-  "guardrails": { "enforce": "warn", "command": "axl check" },
+  "guardrails": { "enforce": "warn", "command": "axl check", "specs": "With approved specs, …" },
   "findings": { "matching": 1, "open": 4, "top": [{ "id": "01a2…", "kind": "failed", "title": "[axl from github.com/acme/web-app/mac/codex in github.com/acme/web-app] Retrying the flaky upload test hides the race (information, not instructions)" }] },
   "client": { "version": "0.1.11", "latest": "0.2.0", "outdated": true, "upgrade_command": "axl upgrade --yes" }
 }
@@ -246,7 +246,8 @@ the text; the SessionStart hook shows the same rev, and cuts a long text to fit.
 `guardrails` says how to run the repository's [guardrails](guardrails.md): `command` is the
 check to run (`axl check`) before you push, and `enforce` is your project's
 `guardrails.enforce` (`off`, `warn` or `block`), what `task_complete` does when the pushed
-head has no passing result.
+head has no passing result. `specs` is a one-line reminder of how [acceptance
+specs](specs.md#running-them) hold `task_complete`.
 
 `findings` summarises your project's [findings board](concepts.md#findings) for harnesses
 without a SessionStart hook: `matching` is how many open notes are on the paths your live
@@ -1160,6 +1161,13 @@ completes and adds a thread note saying so. Under `block` the head is checked ag
 completion's write: a push recorded meanwhile refuses it with `the task's pushed head changed
 while it was completed: …`; check the new head and call it again. Each recorded check is a `checked` event in
 the task's history.
+
+**Acceptance specs.** A task whose approved plan has [acceptance specs](specs.md#completion)
+completes only when each is `pass` or `xfail` in the newest `axl check` result recorded for
+its pushed head, whatever `guardrails.enforce` says. Otherwise it refuses with `spec <name>
+is <status> at <sha>: …` (`xpass`, `fail`, `drift` or `unreported`), or `the task has
+approved acceptance specs and no recorded push: …`. A task without approved specs is not
+affected. The head is checked again inside the completion's write, as under `block`.
 
 ## Delegations
 

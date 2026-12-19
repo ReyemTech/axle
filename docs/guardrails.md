@@ -156,6 +156,11 @@ and posts each reason as a thread note. One line on stderr says what happened:
 - `axl check: not recorded (<why>)`: no session found, no token, a detached `HEAD`, or the
   server unreachable, refusing or slow (3 seconds). Recording never changes the exit code.
 
+The result also carries the branch's own [acceptance spec](specs.md#completion) results. A
+repository with spec files and no rules file still records a result, with an empty rule
+list: with no rules nothing blocks, so it passes `guardrails.enforce`. A rules file that
+does not load is never recorded as "no rules".
+
 The project setting `guardrails.enforce` ([configuration](configuration.md)) then decides
 what `task_complete` does when the task's pushed head has no passing or overridden result:
 

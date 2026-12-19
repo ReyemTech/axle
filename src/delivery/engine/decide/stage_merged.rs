@@ -28,7 +28,12 @@ pub fn open_sibling(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
 /// A PR closed without merging decides nothing about the task's stage: `Satisfied` when the
 /// task reached `stage` through its other PRs, a skip otherwise.
 pub fn closed(id: RuleId, ctx: &RuleContext, stage: DeliveryStage) -> Decision {
-    match ctx.task.and_then(|t| t.stage).filter(|st| *st >= stage) {
+    match ctx
+        .task
+        .as_ref()
+        .and_then(|t| t.stage)
+        .filter(|st| *st >= stage)
+    {
         Some(st) => Decision::satisfied(
             id,
             format!(
@@ -60,7 +65,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     if let Some(o) = open_sibling(s, ctx.stack) {
         return skip(format!("PR #{o} of the task's stack is still open"));
     }
-    let Some(task) = ctx.task else {
+    let Some(task) = ctx.task.as_ref() else {
         return skip("no in-flight task is linked to this PR".into());
     };
     let n = s.change.number;

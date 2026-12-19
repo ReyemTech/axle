@@ -441,8 +441,13 @@ fn pass_and_xfail_exit_0() {
     let out = axl(&repo.0, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(stdout(&out).contains("Specs: 1 pass, 1 xfail, 0 xpass, 0 fail."));
-    // No rules ran, so nothing is posted.
-    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    // No rules file: the spec results are still posted, with an empty rules list (here no
+    // Axle session runs it, so they are not recorded).
+    assert!(
+        stderr(&out).contains("axl check: not recorded (no Axle session found)"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

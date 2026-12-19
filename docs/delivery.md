@@ -1013,10 +1013,12 @@ the engine finishes work its agent left `claimed`:
   review cap.
   The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
   the new head needs its own CI and review. An open PR the engine has no snapshot of, or
-  whose review threads were not all read, keeps the task `claimed`.
+  whose review threads were not all read, keeps the task `claimed`. A task with approved
+  [acceptance specs](specs.md#completion) also waits until each is `pass` or `xfail` at the
+  top PR's head ("spec `login` is fail at <head>").
 - **Merged PR.** A `claimed` or `blocked` task whose last open PR is merged into the default
   branch is completed (into `delivering` at Merged, or `done` at the last stage), with
-  "Auto-completed: PR merged", whatever the review said: the merge is the owner's decision.
+  "Auto-completed: PR merged", whatever the review said or its specs show: the merge is the owner's decision.
   A task whose PRs were all closed unmerged never reaches Merged.
 - **Back to claimed.** A `delivering` task before Merged whose open PR (any of its stack) has
   a review thread that is unresolved and still on the diff goes back to `claimed` for its owner (a fresh lease), with a

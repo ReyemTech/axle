@@ -1010,6 +1010,72 @@ fn clean_snapshot() -> PrSnapshot {
     s
 }
 
+store_matrix!(pass_holds_a_clean_stack_on_pending_specs, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::domain::TaskEventKind;
+    let clock = Arc::new(TestClock::new(T0));
+    let task = linked(&store, &clock).await;
+    store_snapshot(&store, &clean_snapshot()).await;
+    // A plan with one spec, approved.
+    let spec = serde_json::json!({"name": "login", "given": "g", "when": "w", "then": "t",
+                                      "run": "cargo test login"});
+    let plan = MessageId::new();
+    for (kind, payload) in [
+        (
+            TaskEventKind::PlanSubmitted,
+            serde_json::json!({"plan": plan, "specs": [spec]}),
+        ),
+        (
+            TaskEventKind::PlanApproved,
+            serde_json::json!({"plan": plan}),
+        ),
+    ] {
+        store
+            .append_task_event(&old_event(task, T0, kind, payload))
+            .await
+            .unwrap();
+    }
+    let auto_complete = || async {
+        store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("auto_complete".into()),
+                number: Some(9),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    };
+    pass(&store, &clock).run().await;
+    let rows = auto_complete().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].decision, DecisionKind::Skip, "{}", rows[0].reason);
+    assert_eq!(rows[0].reason, "spec `login` is unreported at aaaaaaaa1");
+
+    // `axl check` reports it passing on the head: the clean stack completes.
+    store
+        .append_task_event(&old_event(
+            task,
+            T0,
+            TaskEventKind::Checked,
+            serde_json::json!({"head": "aaaaaaaa1", "dirty": false, "passed": true,
+                    "specs": [{"name": "login", "run": "cargo test login", "expect": "pass",
+                               "passed": true}]}),
+        ))
+        .await
+        .unwrap();
+    clock.advance(Duration::minutes(1));
+    pass(&store, &clock).run().await;
+    assert!(
+        auto_complete()
+            .await
+            .iter()
+            .any(|r| r.action_kind.as_deref() == Some("complete_clean")),
+        "{:?}",
+        auto_complete().await
+    );
+});
+
 fn old_event(
     task: TaskId,
     at: OffsetDateTime,

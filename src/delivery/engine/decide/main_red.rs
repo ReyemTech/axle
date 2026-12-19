@@ -898,6 +898,7 @@ mod tests {
                     stage: None,
                     completed_at: None,
                     live_children: 0,
+                    specs_pending: None,
                 }),
                 ..ctx(TaskStatus::Claimed)
             };

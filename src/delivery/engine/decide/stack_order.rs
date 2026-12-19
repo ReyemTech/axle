@@ -778,7 +778,7 @@ fn decide_set(
         // they share the bottom PR's branch.
         let ready = choices(&set.members);
         // Under the parent PR's task, else this PR's own.
-        let Some(parent_task) = set.parent_task.or(ctx.task.map(|t| t.task_id)) else {
+        let Some(parent_task) = set.parent_task.or(ctx.task.as_ref().map(|t| t.task_id)) else {
             return skip(format!("parent PR #{p} is linked to no task"));
         };
         let recommended = recommend(&set.members);
