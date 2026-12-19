@@ -289,7 +289,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 62] = [
+pub static KEYS: [KeySpec; 63] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
