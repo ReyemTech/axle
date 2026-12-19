@@ -4688,9 +4688,8 @@ store_matrix!(
 
 #[test]
 fn instructions_line_present() {
-    let rule = "Write a session handoff only when Axle or your user asks; save it with \
-                `session_handoff` (unasked by Axle: `reason: \"user\"`, or `reason: \"context\"` \
-                if your context is full).";
+    let rule = "Write a session handoff only when Axle asks, your user asks (`reason: user`) \
+                or context is full (`reason: context`).";
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));
     assert!(axle::install::INSTRUCTIONS.contains(rule));
     let docs = include_str!("../docs/harnesses/claude-code.md");

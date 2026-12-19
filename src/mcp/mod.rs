@@ -71,9 +71,8 @@ pub const INSTRUCTIONS: &str = "Coordination between coding agents: messages and
      thread note: the second task stacks on the first's `branch` (see `overlap_note`) rather \
      than wait; never edit that code in parallel off main. A `paths` overlap (the same files \
      only) needs no stacking: work in parallel and push early. Write a \
-     session handoff only when Axle or your user asks; save it with `session_handoff` \
-     (unasked by Axle: `reason: \"user\"`, or `reason: \"context\"` if your context is \
-     full). After you claim a task, do its work in a \
+     session handoff only when Axle asks, your user asks (`reason: user`) or context is full \
+     (`reason: context`). After you claim a task, do its work in a \
      subagent, in its own git worktree on a branch named with the task's short id. Never edit \
      on main in your main checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's \
      `workspace` to the subagent's worktree. When Axle \
