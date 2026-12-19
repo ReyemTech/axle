@@ -1582,23 +1582,41 @@ pub(super) async fn render_task_page_with(
         None => None,
     };
     let specs = {
-        let history = store.task_events(id).await?;
-        let approved = crate::service::specs::approved(&history)
+        let approval = store
+            .task_events_page(id, Some(TaskEventKind::PlanApproved), None, 1)
+            .await?
+            .into_iter()
+            .next();
+        let submitted = match approval.as_ref() {
+            Some(approval) => store
+                .task_events_page(id, Some(TaskEventKind::PlanSubmitted), Some(approval.id), 1)
+                .await?
+                .into_iter()
+                .next(),
+            None => None,
+        };
+        let approved = submitted
+            .as_ref()
             .map(crate::service::specs::of)
             .unwrap_or_default();
-        let check = history.iter().rev().find(|e| {
-            e.kind == TaskEventKind::Checked
-                && e.payload.as_ref().is_some_and(|p| {
+        let check = store
+            .task_events_page(id, Some(TaskEventKind::Checked), None, 1)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|event| {
+                event.payload.as_ref().is_some_and(|p| {
                     p.get("dirty").and_then(serde_json::Value::as_bool) != Some(true)
                 })
-        });
+            });
         if approved.is_empty() {
             None
         } else {
             let statuses = check
+                .as_ref()
                 .map(|event| crate::service::specs::outcomes(&approved, &short_id(id), Some(event)))
                 .unwrap_or_default();
-            let head = check.and_then(|event| {
+            let head = check.as_ref().and_then(|event| {
                 event
                     .payload
                     .as_ref()?
@@ -1606,7 +1624,7 @@ pub(super) async fn render_task_page_with(
                     .as_str()
                     .map(str::to_owned)
             });
-            let at = check.map(|event| Stamp::new(now, event.at));
+            let at = check.as_ref().map(|event| Stamp::new(now, event.at));
             Some(SpecsView {
                 rows: approved
                     .into_iter()
