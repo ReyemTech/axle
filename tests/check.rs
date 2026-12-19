@@ -512,8 +512,13 @@ fn rules_and_specs_run_together_and_no_report_posts_nothing() {
 }
 
 #[test]
-fn a_bad_spec_file_fails_open() {
-    let repo = spec_repo(&[("axl-1234abcd", "[[spec]]\nname = \"x\"\n")]);
+fn a_bad_spec_file_skips_only_its_own_specs() {
+    let dir = temp_dir();
+    let bad = rule_bin(&dir.0, "bad", "exit 1");
+    let repo = spec_repo(&[
+        ("axl-1234abcd", "[[spec]]\nname = \"x\"\n"),
+        ("axl-99999999", &spec("broken", &bad, "")),
+    ]);
     let out = axl(&repo.0, &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
@@ -521,4 +526,8 @@ fn a_bad_spec_file_fails_open() {
         "{}",
         stderr(&out)
     );
+    // With --all the other file's failing spec still runs and fails the check.
+    let out = axl(&repo.0, &["--all"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stdout(&out).contains("| `broken` |"), "{}", stdout(&out));
 }

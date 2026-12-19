@@ -132,6 +132,9 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Spec>, String> {
             if !seen.insert(name.clone()) {
                 return Err(format!("spec `{name}` appears twice"));
             }
+            if s.timeout == Some(0) {
+                return Err(format!("spec `{name}` has a timeout of 0"));
+            }
             if s.run.trim().is_empty() {
                 return Err(format!("spec `{name}` has an empty run"));
             }
@@ -164,10 +167,15 @@ pub fn select(root: &Path, all: bool, branch: Option<&str>) -> Result<Vec<Spec>,
         .collect();
     files.sort();
     let mut specs = Vec::new();
+    // A bad file skips only its own specs, so the others still run (and can still fail).
     for (stem, path) in files {
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{SPECS_DIR}/{stem}.toml: {e}"))?;
-        specs.extend(parse(&stem, &text).map_err(|e| format!("{SPECS_DIR}/{stem}.toml: {e}"))?);
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| parse(&stem, &text))
+        {
+            Ok(parsed) => specs.extend(parsed),
+            Err(e) => eprintln!("axl check: {SPECS_DIR}/{stem}.toml: {e}; its specs not run"),
+        }
     }
     Ok(specs)
 }
@@ -290,8 +298,8 @@ pub fn markdown(results: &[SpecResult]) -> String {
     for r in results {
         out.push_str(&format!(
             "| `{}` | `{}` | {} | {} |\n",
-            r.name,
-            r.file,
+            cell(&r.name),
+            cell(&r.file),
             r.outcome.word(),
             cell(&note(r))
         ));
@@ -346,6 +354,7 @@ mod tests {
             .is_err()
         );
         assert!(parse("f", "[[spec]]\nname = \"a\"\nrun = \"x\"\ngiven = \"y\"").is_err());
+        assert!(parse("f", "[[spec]]\nname = \"a\"\nrun = \"x\"\ntimeout = 0").is_err());
         assert!(parse("f", "").unwrap().is_empty());
     }
 

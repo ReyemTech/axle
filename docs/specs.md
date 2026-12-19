@@ -69,7 +69,7 @@ timeout = 120     # seconds; optional, default 600 (10 minutes)
 | `name` | Required, unique in the file. |
 | `run` | Required: a shell command, run as `sh -c` in the repository root. Exit 0 means it passes. |
 | `expect` | Optional: `"fail"` marks a spec not built yet. Without it the spec must pass. |
-| `timeout` | Optional, in seconds; default 600. A spec that runs longer is killed and fails. |
+| `timeout` | Optional, in seconds, at least 1; default 600. A spec that runs longer is killed and fails. |
 
 [`axl check`](cli.md#axl-check) runs the specs after the guardrail rules. By default it runs
 the file whose name is in the branch name (`feat/axl-1db6f3bf-x` runs `axl-1db6f3bf.toml`);
@@ -87,5 +87,5 @@ removes the mark, and a mark cannot go stale unnoticed. `axl check` never reads 
 output, only the exit code, so it works for any language.
 
 In CI, run `axl check --all --no-report` as a plain job: it needs no Axle server, and a stale
-mark or a broken spec turns it red. A spec file that does not parse prints one line on stderr
-and its specs do not run (`axl check` fails open on its own problems).
+mark or a failing spec turns it red. A spec file that does not parse prints one line on
+stderr and only its own specs do not run; the other files' specs still run.
