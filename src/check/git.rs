@@ -43,6 +43,12 @@ pub fn branch(root: &Path) -> Option<String> {
         .filter(|b| !b.is_empty())
 }
 
+/// Whether the working tree differs from `HEAD` (changes or untracked files git does not
+/// ignore); `true` when git cannot tell.
+pub fn dirty(root: &Path) -> bool {
+    git(root, &["status", "--porcelain"]).map_or(true, |s| !s.is_empty())
+}
+
 /// The default branch to diff against: `origin/HEAD`'s target, else the first of
 /// `origin/main`, `origin/master`, `main`, `master` that exists.
 pub fn default_branch(root: &Path) -> Result<String, String> {

@@ -16,13 +16,25 @@ pub const MAX_RULES: usize = 200;
 const MAX_ID_CHARS: usize = 100;
 /// The longest override reason accepted.
 const MAX_REASON_CHARS: usize = 2000;
+/// The longest `base_ref` accepted.
+const MAX_REF_CHARS: usize = 200;
+
+fn is_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
 
 /// Why a posted report is refused (a trust boundary: the body comes from the agent's
 /// machine), or `Ok` with its head in lower case.
 pub fn validate(report: &Report) -> Result<String, &'static str> {
     let head = report.head.trim();
-    if !matches!(head.len(), 40 | 64) || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_sha(head) {
         return Err("head must be a full hex commit id");
+    }
+    if !is_sha(report.base.trim()) {
+        return Err("base must be a full hex commit id");
+    }
+    if report.base_ref.chars().count() > MAX_REF_CHARS {
+        return Err("base_ref is too long");
     }
     if report.rules.len() > MAX_RULES {
         return Err("too many rules");
@@ -42,9 +54,10 @@ pub fn validate(report: &Report) -> Result<String, &'static str> {
     Ok(head.to_ascii_lowercase())
 }
 
-/// Whether the run lets `task_complete` through: no rule blocks.
-pub fn passes(report: &Report) -> bool {
-    !report.blocked()
+/// Whether the run lets `task_complete` through: no rule blocks, on a clean tree (a run on
+/// uncommitted changes checked a tree that no push carries).
+pub fn passes(report: &Report, dirty: bool) -> bool {
+    !dirty && !report.blocked()
 }
 
 /// Each overridden rule's reason, by rule id.
@@ -58,7 +71,7 @@ pub fn reasons(report: &Report) -> BTreeMap<&str, &str> {
 }
 
 /// The `checked` event's payload: the report without its changed files and rule output.
-pub fn payload(head: &str, report: &Report) -> Value {
+pub fn payload(head: &str, report: &Report, dirty: bool) -> Value {
     let rules: Vec<Value> = report
         .rules
         .iter()
@@ -77,18 +90,20 @@ pub fn payload(head: &str, report: &Report) -> Value {
         "head": head,
         "base": report.base,
         "base_ref": report.base_ref,
-        "passed": passes(report),
+        "dirty": dirty,
+        "passed": passes(report, dirty),
         "rules": rules,
         "reasons": reasons(report),
     })
 }
 
 /// The `checked` event's note: the result in one line.
-pub fn note(head: &str, report: &Report) -> String {
+pub fn note(head: &str, report: &Report, dirty: bool) -> String {
     let count = |s: Status| report.rules.iter().filter(|r| r.status == s).count();
     format!(
-        "axl check on {}: {} pass, {} overridden, {} blocking, {} skipped",
+        "axl check on {}{}: {} pass, {} overridden, {} blocking, {} skipped",
         short(head),
+        if dirty { " with uncommitted changes" } else { "" },
         count(Status::Pass),
         count(Status::Override),
         count(Status::Block),
@@ -145,19 +160,21 @@ mod tests {
         ]);
         let head = validate(&r).unwrap();
         assert_eq!(head, "a".repeat(40));
-        let p = payload(&head, &r);
+        let p = payload(&head, &r, false);
         assert_eq!(p["passed"], true);
         assert_eq!(p["reasons"], json!({"b": "docs only"}));
         assert_eq!(p["rules"][1]["status"], "override");
         assert!(p["rules"][0].get("output").is_none());
         assert!(
-            note(&head, &r).ends_with("1 pass, 1 overridden, 0 blocking, 0 skipped"),
+            note(&head, &r, false).ends_with("1 pass, 1 overridden, 0 blocking, 0 skipped"),
             "{}",
-            note(&head, &r)
+            note(&head, &r, false)
         );
+        // A run on uncommitted changes never passes its head.
+        assert_eq!(payload(&head, &r, true)["passed"], false);
         let blocked = report(vec![("a", Status::Block, None)]);
-        assert!(!passes(&blocked));
-        assert_eq!(payload(&head, &blocked)["passed"], false);
+        assert!(!passes(&blocked, false));
+        assert_eq!(payload(&head, &blocked, false)["passed"], false);
     }
 
     #[test]
@@ -166,6 +183,9 @@ mod tests {
         assert!(validate(&r).is_err());
         r.rules[0].reason = Some("why".into());
         assert!(validate(&r).is_ok());
+        r.base = "main".into();
+        assert!(validate(&r).is_err());
+        r.base = "b".repeat(40);
         r.head = "abc".into();
         assert!(validate(&r).is_err());
         let r = report(vec![("", Status::Pass, None)]);

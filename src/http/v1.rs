@@ -1785,6 +1785,9 @@ pub struct ChecksRequest {
     pub session_id: SessionId,
     /// The checked branch: the result goes on the tasks the session holds on it.
     pub branch: String,
+    /// The run included uncommitted changes, so it does not pass `head` (absent: clean).
+    #[serde(default)]
+    pub dirty: bool,
     /// `axl check`'s report (`check::Report`), flattened.
     #[serde(flatten)]
     pub report: crate::check::Report,
@@ -1807,7 +1810,7 @@ async fn checks(
     let r = session_for(&state, token, req.session_id).await?;
     let tasks = state
         .tasks
-        .record_check(&r, &req.branch, &req.report)
+        .record_check(&r, &req.branch, &req.report, req.dirty)
         .await
         .map_err(|e| match e {
             e @ crate::service::tasks::TaskError::InvalidField { .. } => {

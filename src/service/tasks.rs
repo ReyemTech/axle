@@ -2770,12 +2770,14 @@ impl TaskService {
     /// caller's session holds (`planning`, `claimed`, `blocked`, `review` or `delivering`)
     /// whose workspace is on `branch`, or whose linked PR's head branch is `branch`. Each
     /// overridden rule's reason also becomes a thread note, once per rule and head. Returns
-    /// the tasks recorded on (none when the session holds no task on that branch).
+    /// the tasks recorded on (none when the session holds no task on that branch). A `dirty`
+    /// run (uncommitted changes) is recorded but never passes its head.
     pub async fn record_check(
         &self,
         caller: &Resolved,
         branch: &str,
         report: &crate::check::Report,
+        dirty: bool,
     ) -> Result<Vec<Task>, TaskError> {
         use crate::service::guardrails as g;
         let branch = branch.trim();
@@ -2824,8 +2826,8 @@ impl TaskService {
                 task.id,
                 actor_of(caller),
                 TaskEventKind::Checked,
-                Some(g::note(&head, report)),
-                Some(g::payload(&head, report)),
+                Some(g::note(&head, report, dirty)),
+                Some(g::payload(&head, report, dirty)),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {

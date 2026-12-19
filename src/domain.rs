@@ -1720,7 +1720,7 @@ pub enum TaskEventKind {
     /// (payload: `card`, `need`).
     NeedsYouRestored,
     /// The holder recorded an `axl check` result (`POST /v1/checks`; payload: `head`,
-    /// `base`, `base_ref`, `passed`, `rules` (each `id`, `status`, `exit_code`,
+    /// `base`, `base_ref`, `dirty`, `passed`, `rules` (each `id`, `status`, `exit_code`,
     /// `timed_out`, `duration_ms`, `reason`) and `reasons` by rule id). Guardrails.
     Checked,
 }

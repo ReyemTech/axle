@@ -122,9 +122,18 @@ async fn post(root: &Path, report: &check::Report) -> Result<Vec<String>, String
         session.server_name(),
     )?;
     let branch = check::git::branch(root).ok_or("not on a branch")?;
-    let mut body = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    // The server stores neither the changed files nor rule output: a large diff must not
+    // push the body past its size limit.
+    let mut slim = report.clone();
+    slim.changed_files.clear();
+    for r in &mut slim.rules {
+        r.output.clear();
+    }
+    let mut body = serde_json::to_value(&slim).map_err(|e| e.to_string())?;
     body["session_id"] = serde_json::json!(session.session_id);
     body["branch"] = serde_json::json!(branch);
+    // A run on uncommitted changes checked a tree no push carries: it never passes `head`.
+    body["dirty"] = serde_json::json!(check::git::dirty(root));
     let client = reqwest::Client::builder()
         .default_headers(session.client_headers())
         .timeout(RECORD_TIMEOUT)

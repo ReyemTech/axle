@@ -5285,6 +5285,13 @@ store_matrix!(
             v1_post(&server, "checks", check_body(&session, &head, "override", None)).await;
         assert_eq!(status, 400);
 
+        // A passing run on uncommitted changes does not count for the pushed head.
+        let mut dirty = check_body(&session, &head, "pass", None);
+        dirty["dirty"] = json!(true);
+        let (status, body) = v1_post(&server, "checks", dirty).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(call(&agent, "task_complete", json!({"id": id, "summary": "x"})).await.0);
+
         // An override with a reason lets it through.
         let (status, body) = v1_post(
             &server,
