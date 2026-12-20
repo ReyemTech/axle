@@ -1,6 +1,6 @@
 # Backlog and project docs
 
-Task `axl-04f8f79c`. Design only; four PRs follow (see [PR breakdown](#pr-breakdown)).
+Task `axl-04f8f79c`. Design only; two parallel PRs follow, then a contract step (see [PR breakdown](#pr-breakdown)).
 
 ## Intent
 
@@ -160,7 +160,7 @@ body is never listed.
   every tab); pages read `snap.pulse.clone()`. The backlog count is one more field of
   `Pulse`, computed in `pulse_with` with the existing `Store::count_tasks(&TaskFilter {
   status: Some(Backlog), .. })`: one indexed `COUNT` per snapshot, no new store method.
-  Check the plan uses an index on both backends; add one in PR 1's additive migration if it
+  Check the plan uses an index on both backends; add one in PR B's migration if it
   scans.
 - The board reads tasks per status (`Labels::tasks_in`), so it never loads backlog rows.
   Add a test that a board render makes no task read for `backlog`.
@@ -180,7 +180,7 @@ Each PR updates the user docs for what it changes, in the same change:
 | 0 | Every page that names the area, the tools, the route or the settings: `docs/concepts.md`, `docs/mcp-tools.md` (new names, the two deprecated aliases, the tool count), `docs/http-api.md`, `docs/configuration.md` (new keys and env names, old ones marked deprecated), `docs/web-ui.md`, `docs/harnesses/claude-code.md`, `docs/embedding.md`, `docs/architecture.md`, `deploy/helm/axle/README.md`, and the tool count in `README.md`, `docs/README.md`, `AGENTS.md` |
 | 3 | `docs/concepts.md` (Knowledge: docs), `docs/mcp-tools.md` (`knowledge_post`, `knowledge_list`, new `knowledge_get`, the tool count), `docs/http-api.md` (`/v1/knowledge`), `docs/web-ui.md` (Docs section and page), `docs/configuration.md` (embeddings: what is embedded for a doc), and the "25 tools" count in `README.md`, `docs/README.md`, `docs/architecture.md`, `AGENTS.md` |
 | 4 | A new `docs/roadmaps.md` (how to bring a roadmap in), linked from `docs/README.md` |
-| 5 | The same pages as PR 0: the deprecated names are removed from them |
+| 5 | The same pages as PR A: the deprecated names are removed from them |
 
 ## Part 0: Findings become Knowledge
 
@@ -190,8 +190,8 @@ short note is still called a **finding**: it is one kind of knowledge, and a doc
 other. So the area, the tools, the route, the settings and the modules are renamed; the
 word for a note, its result fields and its tables are not.
 
-This is its own PR (PR 0), before any feature work, so nothing new lands under the old
-names and no feature PR carries a rename.
+It ships in PR A together with Docs (Part 2), which rewrites the same modules, so the
+findings code is churned once; no other feature PR carries a rename.
 
 ### What is renamed
 
@@ -234,9 +234,9 @@ newer than the rules text, the hook and the bridge on some machines.
 - **Older bridge.** The bridge forwards tool calls by name and lists what the server lists;
   it needs no change.
 
-**Tool counts.** The pinned counts follow the PRs: 25 today; 27 after PR 0 (25 core tools,
-two of them under new names, plus 2 listed aliases); 28 after PR 3 (`knowledge_get`); 26
-after PR 5 removes the aliases. The tests pin the total, and one new test pins the alias
+**Tool counts.** The pinned counts follow the PRs: 25 today; 27 after PR A's rename (25 core tools,
+two of them under new names, plus 2 listed aliases); 28 with PR A's `knowledge_get`; 26
+after PR C removes the aliases. The tests pin the total, and one new test pins the alias
 list itself: exactly `finding_post` and `finding_list`, each dispatching to the same handler
 and carrying the same annotations as its new name. The docs say "25 tools (26 with
 `knowledge_get`), plus two deprecated aliases" and list the aliases in their own short
@@ -796,7 +796,7 @@ agent on creed, no PR). C follows a release later.
 
 ## Left to the builder
 
-- Which `Finding*` type names change in PR 0 (only those that name the area), and the
+- Which `Finding*` type names change in PR A (only those that name the area), and the
   redirects for the old UI anchor.
 - Migration timestamps and the exact column and index list of each SQLite rebuild.
 - Whether `count_tasks` by status needs an index on either backend.
