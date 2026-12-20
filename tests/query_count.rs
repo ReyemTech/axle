@@ -741,7 +741,9 @@ async fn store_calls_per_route() {
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 18);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 32);
+    // Busy-silence cards add three constant reads to the shared top bar: held tasks, live
+    // sessions, and open delegations.
+    budget("activity", &activity, 35);
     budget("activity, all messages", &activity_all, 32);
     // The cross-replica event relay adds one outbox page read on each request.
     budget("activity, finished", &finished, 29);
