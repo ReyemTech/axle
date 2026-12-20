@@ -608,17 +608,16 @@ impl Transport {
                     .map_err(|_| ObserveError::Transient("request failed".into()))?;
                 let status = response.status();
                 let headers = response.headers().clone();
-                if status == reqwest::StatusCode::NOT_MODIFIED {
-                    if let Some(c) = cached {
-                        let next = c
-                            .link
-                            .as_ref()
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(next_page);
-                        let body =
-                            serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
-                        return Ok((body, next));
-                    }
+                if status == reqwest::StatusCode::NOT_MODIFIED
+                    && let Some(c) = cached
+                {
+                    let next = c
+                        .link
+                        .as_ref()
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(next_page);
+                    let body = serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
+                    return Ok((body, next));
                 }
                 let bytes = response
                     .bytes()
