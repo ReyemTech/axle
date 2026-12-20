@@ -442,6 +442,7 @@ impl DeliveryService {
         // The request, recorded before it is sent: should its result arrive only through a
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
+        self.label_auto_merged(client, &repo, task, req).await;
         let previous_request = self.open_request_for_send(req).await;
         let (head, mut method, result) = match self
             .merge_pr(
@@ -533,6 +534,98 @@ impl DeliveryService {
         };
         self.finish_request(client, &repo, task, pr, req, method, result)
             .await
+    }
+
+    /// Just before the request goes: marks each PR of the run as auto-merge's (the
+    /// `auto-merged` label rule reads the mark) and, with `delivery.pr_labels` live, adds the
+    /// label now, as a direct merge closes the PR before the label rule runs again. A request
+    /// that does not merge or queue it gets the label taken off by that rule. Best effort: a
+    /// failure here never stops the merge.
+    async fn label_auto_merged(
+        &self,
+        client: &GithubClient,
+        repo: &RepoRef,
+        task: &Task,
+        req: &AutoMergeRequest<'_>,
+    ) {
+        use crate::delivery::engine::decide::auto_merge::REQUESTED_AT;
+        use crate::delivery::engine::labels::{
+            AUTO_MERGED_HEAD, AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+        };
+        let now = self.clock.now();
+        let at = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let settings =
+            match crate::service::settings::effective(&*self.store, Some(task.project_id)).await {
+                Ok(settings) => settings,
+                Err(e) => {
+                    eprintln!("axl: auto-merged label skipped, settings unread: {e}");
+                    return;
+                }
+            };
+        // The label goes on before the mark: a label pass that reads the mark then finds it.
+        if settings.pr_labels_live() {
+            let name = settings.pr_labels()["names"]["auto-merged"]
+                .as_str()
+                .unwrap_or("auto-merged")
+                .to_string();
+            for (n, _) in req.heads {
+                if let Err(e) = client
+                    .add_pr_labels(repo, *n, std::slice::from_ref(&name))
+                    .await
+                {
+                    eprintln!("axl: auto-merged label on PR #{n} not added: {e}");
+                }
+            }
+        }
+        for (n, head) in req.heads {
+            let key = PrKey {
+                number: *n,
+                ..req.key.clone()
+            };
+            // The head: a request left unanswered holds the label only at the head it was for.
+            let detail = serde_json::json!({
+                REQUESTED_AT: at,
+                AUTO_MERGED_PENDING: true,
+                AUTO_MERGED_HEAD: head,
+            });
+            let mark = EngineMarkWrite {
+                key: &key,
+                head_sha: AUTO_MERGED_MARK_HEAD,
+                rule: AUTO_MERGED_MARK_RULE,
+                detail: &detail,
+                now,
+            };
+            if let Err(e) = self.store.merge_engine_mark(&mark).await {
+                eprintln!("axl: auto-merged label mark on PR #{n} not recorded: {e}");
+            }
+        }
+    }
+
+    /// The request is answered (merged, queued, or refused for certain): each PR of the run
+    /// stops holding the `auto-merged` label on the request alone (`labels::AUTO_MERGED_PENDING`).
+    async fn settle_auto_merged(&self, req: &AutoMergeRequest<'_>) {
+        use crate::delivery::engine::labels::{
+            AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+        };
+        let detail = serde_json::json!({ AUTO_MERGED_PENDING: false });
+        for (n, _) in req.heads {
+            let key = PrKey {
+                number: *n,
+                ..req.key.clone()
+            };
+            let mark = EngineMarkWrite {
+                key: &key,
+                head_sha: AUTO_MERGED_MARK_HEAD,
+                rule: AUTO_MERGED_MARK_RULE,
+                detail: &detail,
+                now: self.clock.now(),
+            };
+            if let Err(e) = self.store.merge_engine_mark(&mark).await {
+                eprintln!("axl: auto-merged label mark on PR #{n} not settled: {e}");
+            }
+        }
     }
 
     /// A merge `merge_pr` refused or could not send. Refused before GitHub could have taken
@@ -734,6 +827,9 @@ impl DeliveryService {
         use crate::delivery::engine::decide::auto_merge::{
             AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
+        if audited {
+            self.settle_auto_merged(req).await;
+        }
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
         let (_, head) = req.heads.iter().find(|(n, _)| *n == req.up_to)?;

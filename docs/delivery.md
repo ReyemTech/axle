@@ -1285,7 +1285,11 @@ in the task's thread listing the heads, CI, the review rounds relied on, the ris
 with the globs that matched and the stack range, and an `auto_merged` or `auto_queued`
 history event. A refused merge is recorded on the Engine page with its class (`forbidden`
 names the credential). While auto-merge is on, a delivering PR that does not clear a later
-gate gets a quiet note in its task's thread, once per distinct reason.
+gate gets a quiet note in its task's thread, once per distinct reason. With
+`delivery.pr_labels` live, auto-merge also adds the `auto-merged` label to each PR just before
+it merges or enqueues it, so merged PRs show which ones Axle merged; a PR that leaves the merge
+queue without merging loses it again, and gets the `dequeued` label (see
+[Pull-request labels](#pull-request-labels)).
 
 **Out of the queue while threads are open.** While auto-merge is `on` (and nothing pauses
 it), a PR that sits in the merge queue with review threads at or above
@@ -1886,7 +1890,11 @@ Releases and deployments read from GitHub come in a later release.
 For every linked task PR, the delivery engine plans an `axle` label, a conventional type
 label, risk tier, the task owner's harness, and `stacked` when the PR targets another PR.
 It also marks breaking changes, security-sensitive changes, release PRs, reverts, and
-dependency updates when their title, commits, or changed paths identify them. Type comes
+dependency updates when their title, commits, or changed paths identify them. `auto-merged`
+marks a PR that auto-merge merged or put in the merge queue (added as it acts, and taken off
+if the PR leaves the queue without merging). `dequeued` marks a PR that left the merge queue
+without merging, whoever removed it; it is a history marker and stays, even if the PR is
+queued again or merges later. Type comes
 from the PR title first and then from commit messages. The project may rename the built-in
 labels in `delivery.pr_labels`.
 

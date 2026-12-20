@@ -1787,7 +1787,8 @@ would apply; Live: create and reconcile labels, which needs Issues: write) and *
 names**, one `key = Name` per line (`feature = type: feature`). A key you do not list keeps
 its default name, which is the key itself; the keys are `axle`, `feature`, `bug`,
 `performance`, `refactor`, `docs`, `tests`, `chore`, `ci`, `build`, `security`, `breaking`,
-`release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked` and `agent` (which
+`release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked`, `auto-merged`,
+`dequeued` and `agent` (which
 renames the prefix of `agent:<harness>`). As you type, a line under the field names an
 unknown key, a line without `=`, an empty name or a key given twice; the save checks again
 and names the line ("Label names line 3: unknown label key "feat"").

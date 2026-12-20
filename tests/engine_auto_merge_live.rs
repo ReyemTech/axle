@@ -2886,3 +2886,98 @@ async fn late_entry_under_a_held_request(store: Arc<dyn Store>, queued_by_reques
         assert!(request.detail.get("queued").is_none(), "{}", request.detail);
     }
 }
+
+/// The `auto-merged` label requests auto-merge sent for PR `n`, as their bodies.
+fn label_adds(f: &Fx, n: i64) -> Vec<Value> {
+    let path = format!("/repos/acme/web/issues/{n}/labels");
+    f.stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path_and_query == path)
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect()
+}
+
+/// PR 9's `auto_merged_label` mark, written just before the request.
+async fn auto_merged_mark(f: &Fx) -> Option<axle::store::EngineMark> {
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number: 9,
+    };
+    f.state
+        .store
+        .engine_marks(&key)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.rule == "auto_merged_label")
+}
+
+store_matrix!(
+    live_labels_add_auto_merged_as_auto_merge_enqueues,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.set(
+            SettingScope::Project(f.project),
+            "delivery.pr_labels",
+            json!({"mode": "live", "names": {"auto-merged": "merged-by-axle"}}),
+        )
+        .await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        f.queue(enqueued(1));
+        f.stub.get(
+            "/repos/acme/web/labels/merged-by-axle",
+            vec![StubResponse::status(404)],
+        );
+        f.stub.on(
+            "POST",
+            "/repos/acme/web/labels",
+            vec![StubResponse::status(201)],
+        );
+        f.stub.on(
+            "POST",
+            "/repos/acme/web/issues/9/labels",
+            vec![StubResponse::ok(json!([]))],
+        );
+        f.pass().await;
+        assert_eq!(f.enqueues().len(), 1);
+        assert_eq!(
+            label_adds(&f, 9),
+            [json!({"labels": ["merged-by-axle"]})],
+            "the renamed label, added before the enqueue"
+        );
+        let m = auto_merged_mark(&f).await.expect("the auto-merged mark");
+        assert!(m.detail["requested_at"].is_string(), "{:?}", m.detail);
+        assert_eq!(
+            m.detail["pending"],
+            json!(false),
+            "the enqueue answered the request: {:?}",
+            m.detail
+        );
+    }
+);
+
+store_matrix!(shadow_labels_only_mark_auto_merged, |store: Arc<
+    dyn Store,
+>| async move {
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.mode("on").await;
+    let mut s = snap(9, "feat-a", "main", &head);
+    s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+    f.store_snap(&s).await;
+    f.live(9, &head, "blocked");
+    f.queue(enqueued(1));
+    f.pass().await;
+    assert_eq!(f.enqueues().len(), 1);
+    assert!(label_adds(&f, 9).is_empty(), "shadow labels: nothing added");
+    // The label rule still plans it from the mark.
+    assert!(auto_merged_mark(&f).await.is_some());
+});
