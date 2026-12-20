@@ -12,14 +12,16 @@ use uuid::Uuid;
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
-    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConversationItem, DeliveryHook,
-    EditRequest, InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest,
-    LinkedTransition, MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor,
-    OutboxRow, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
-    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
-    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome,
-    RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
-    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
+    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConfigBlobWrite, ConfigSnapshot,
+    ConfigSnapshotWrite, ConversationItem, DeliveryHook, EditRequest, ExtensionApprovalWrite,
+    ExtensionAuditWrite, ExtensionRegistry, ExtensionRegistryWrite, InFlight, InboxFilter,
+    InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
+    Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PendingChange,
+    PendingChangeWrite, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
+    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RelateRequest, Related,
+    RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest,
+    Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert,
+    SnapshotFileWrite, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
     TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
     UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
@@ -81,6 +83,7 @@ mod ui_sessions;
 pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
 mod ci_episodes;
 mod projects;
+mod registry;
 mod reservations;
 mod review_jobs;
 pub mod roles;
@@ -2914,6 +2917,40 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         PostgresStore::set_forge_account_status(self, forge, host, external_id, status, now).await
+    }
+
+    async fn put_config_snapshot(&self, x: &ConfigSnapshotWrite) -> StoreResult<ConfigSnapshot> {
+        PostgresStore::put_config_snapshot(self, x).await
+    }
+    async fn put_config_blob(&self, x: &ConfigBlobWrite) -> StoreResult<()> {
+        PostgresStore::put_config_blob(self, x).await
+    }
+    async fn put_snapshot_file(&self, x: &SnapshotFileWrite) -> StoreResult<()> {
+        PostgresStore::put_snapshot_file(self, x).await
+    }
+    async fn create_pending_change(&self, x: &PendingChangeWrite) -> StoreResult<PendingChange> {
+        PostgresStore::create_pending_change(self, x).await
+    }
+    async fn decide_pending_change(
+        &self,
+        id: uuid::Uuid,
+        state: &str,
+        actor: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<PendingChange> {
+        PostgresStore::decide_pending_change(self, id, state, actor, now).await
+    }
+    async fn put_extension_registry(
+        &self,
+        x: &ExtensionRegistryWrite,
+    ) -> StoreResult<ExtensionRegistry> {
+        PostgresStore::put_extension_registry(self, x).await
+    }
+    async fn put_extension_approval(&self, x: &ExtensionApprovalWrite) -> StoreResult<()> {
+        PostgresStore::put_extension_approval(self, x).await
+    }
+    async fn append_extension_audit(&self, x: &ExtensionAuditWrite) -> StoreResult<()> {
+        PostgresStore::append_extension_audit(self, x).await
     }
 
     async fn claim_webhook_delivery(

@@ -577,6 +577,173 @@ impl Transport {
         Ok((body, next))
     }
 
+    /// Reads a public resource with the configured credential when available, otherwise
+    /// anonymously. Anonymous responses share the ETag cache under a distinct identity.
+    pub async fn rest_get_public<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        self.rest_get_public_bounded_inner(repo, path_and_query, None)
+            .await
+    }
+
+    /// Reads a public resource while limiting the response body before it is buffered.
+    pub async fn rest_get_public_bounded<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        max_body_bytes: usize,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        self.rest_get_public_bounded_inner(repo, path_and_query, Some(max_body_bytes))
+            .await
+    }
+
+    async fn rest_get_public_bounded_inner<T: DeserializeOwned>(
+        &self,
+        repo: &RepoRef,
+        path_and_query: &str,
+        max_body_bytes: Option<usize>,
+    ) -> Result<(T, Option<u32>), ObserveError> {
+        let url = format!("{}{}", self.api_url, path_and_query);
+        match self
+            .send(repo, Api::Rest, Some(&url), max_body_bytes, |http| {
+                http.get(&url)
+                    .header("X-GitHub-Api-Version", REST_API_VERSION)
+            })
+            .await
+        {
+            Ok((headers, bytes, _reservation)) => {
+                let next = headers
+                    .get(LINK)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(next_page);
+                let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+                Ok((body, next))
+            }
+            Err(ObserveError::NoCredential) => {
+                let cred_key = "anonymous".to_string();
+                let repo_key = repo_key(repo);
+                self.served_by
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(repo_key.clone(), cred_key.clone());
+                self.served_names
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(repo_key, "anonymous".to_string());
+                let lane = self.lane(&cred_key);
+                let _permit = lane
+                    .permits
+                    .acquire()
+                    .await
+                    .map_err(|_| ObserveError::Transient("transport closed".into()))?;
+                let percent = self.percent_for(&cred_key).percent;
+                let _reservation = lane.precheck(Api::Rest, self.clock.now(), percent)?;
+                let key = ("anonymous".to_string(), url.clone());
+                let cached = self
+                    .etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key);
+                let mut request = self
+                    .http
+                    .get(&url)
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header(USER_AGENT, "axle")
+                    .header("X-GitHub-Api-Version", REST_API_VERSION);
+                if let Some(c) = &cached {
+                    request = request.header(IF_NONE_MATCH, c.etag.clone());
+                    lane.state().conditional += 1;
+                }
+                let response = request.send().await.map_err(|e| {
+                    if !e.is_connect() {
+                        lane.charge(Api::Rest, 1);
+                    }
+                    ObserveError::Transient(
+                        if e.is_timeout() {
+                            "request timed out"
+                        } else if e.is_connect() {
+                            "connection failed"
+                        } else {
+                            "request failed"
+                        }
+                        .into(),
+                    )
+                })?;
+                let status = response.status();
+                let headers = response.headers().clone();
+                if status == reqwest::StatusCode::NOT_MODIFIED
+                    && let Some(c) = cached
+                {
+                    lane.observe_headers(Api::Rest, &headers);
+                    lane.state().free_answers += 1;
+                    if max_body_bytes.is_some_and(|max| c.body.len() > max) {
+                        return Err(ObserveError::Decode);
+                    }
+                    let next = c
+                        .link
+                        .as_ref()
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(next_page);
+                    let body = serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
+                    source::note_read(ReadPath::Rest304);
+                    return Ok((body, next));
+                }
+                lane.observe_rest_rate(&headers);
+                let mut response = response;
+                let bytes = if let Some(max) = max_body_bytes {
+                    if response
+                        .content_length()
+                        .is_some_and(|size| size > max as u64)
+                    {
+                        return Err(ObserveError::Decode);
+                    }
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|_| ObserveError::Transient("response body failed".into()))?
+                    {
+                        if body.len().saturating_add(chunk.len()) > max {
+                            return Err(ObserveError::Decode);
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    bytes::Bytes::from(body)
+                } else {
+                    response
+                        .bytes()
+                        .await
+                        .map_err(|_| ObserveError::Transient("response body failed".into()))?
+                };
+                if !status.is_success() {
+                    let err = classify(status.as_u16(), &headers, &bytes, self.clock.now());
+                    lane.note_limit(&err);
+                    return Err(err);
+                }
+                if let Some(etag) = headers.get(ETAG).cloned() {
+                    self.etags.lock().unwrap_or_else(|e| e.into_inner()).put(
+                        key,
+                        Cached {
+                            etag,
+                            body: bytes.clone(),
+                            link: headers.get(LINK).cloned(),
+                        },
+                    );
+                }
+                let next = headers
+                    .get(LINK)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(next_page);
+                let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+                source::note_read(ReadPath::Rest);
+                Ok((body, next))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// One budget-accounted REST GET for a bounded text patch response.
     pub async fn rest_text(
         &self,
@@ -728,6 +895,9 @@ impl Transport {
         if let Some(c) = cached.filter(|_| not_modified) {
             lane.observe_headers(api, &headers);
             lane.state().free_answers += 1;
+            if max_body_bytes.is_some_and(|max| c.body.len() > max) {
+                return Err(ObserveError::Decode);
+            }
             source::note_read(ReadPath::Rest304);
             // A `Link` or `ETag` on the 304 itself is the current one, and is kept for the
             // next 304; otherwise the kept one stands in for it.

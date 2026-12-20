@@ -203,6 +203,31 @@ impl GithubForge {
     pub fn host(&self) -> &str {
         &self.host
     }
+
+    /// Reads a file from an immutable commit. Public repositories can be read without a
+    /// configured credential; private repositories still require an App or PAT.
+    pub async fn read_file_at(
+        &self,
+        repo: &crate::delivery::links::RepoRef,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<crate::delivery::github::registry::ForgeFile, ObserveError> {
+        crate::delivery::github::registry::read_file(&self.transport, repo, commit, path, max_bytes)
+            .await
+    }
+
+    /// Lists a commit's tree recursively. A truncated or over-limit answer is an error so
+    /// callers never mistake a partial tree for a complete snapshot.
+    pub async fn list_tree_at(
+        &self,
+        repo: &crate::delivery::links::RepoRef,
+        commit: &str,
+        max_entries: usize,
+    ) -> Result<Vec<crate::delivery::github::registry::TreeEntry>, ObserveError> {
+        crate::delivery::github::registry::list_tree(&self.transport, repo, commit, max_entries)
+            .await
+    }
 }
 
 impl super::status::BudgetSource for GithubForge {

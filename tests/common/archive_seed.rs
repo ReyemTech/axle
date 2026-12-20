@@ -638,8 +638,8 @@ pub async fn seed_later(raw: &RawDb) {
 }
 
 /// `seed`, `seed_rest`, `seed_later`, `seed_task_sources`, `seed_forge`, `seed_webhooks`,
-/// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks`, `seed_findings` and
-/// `seed_standing_jobs`: a row in every scoped table.
+/// `seed_rollups`, `seed_delivery_merges`, `seed_branch_hunks`, `seed_findings`,
+/// `seed_standing_jobs` and `seed_registry`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
@@ -652,6 +652,7 @@ pub async fn seed_all(raw: &RawDb) {
     seed_branch_hunks(raw).await;
     seed_findings(raw).await;
     seed_standing_jobs(raw).await;
+    seed_registry(raw).await;
 }
 
 /// A standing job on project `P1` that task `K1` and `P1`'s GitHub source route through
@@ -851,4 +852,61 @@ pub async fn seed_webhooks(raw: &RawDb) {
     for s in stmts {
         raw.execute(&s).await;
     }
+}
+
+/// Rows in the config snapshot and extension registry tables, all linked within scope.
+pub async fn seed_registry(raw: &RawDb) {
+    let blob = "registry-fixture-blob";
+    let snapshot = "01900000-0000-7000-8000-000000002501";
+    let registry = "01900000-0000-7000-8000-000000002502";
+    raw.execute(&format!(
+        "INSERT INTO config_blobs (sha, content, size, created_at) \
+         VALUES ('{blob}', '', 0, {})",
+        ts(40)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO config_snapshots (id, project_id, commit_sha, path, blob_sha, parsed_json, \
+         state, created_at) VALUES ('{snapshot}', '{P1}', '{}', 'axle.toml', '{blob}', \
+         '{{}}', 'ready', {})",
+        "a".repeat(40),
+        ts(40)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO snapshot_files (snapshot_id, path, blob_sha) \
+         VALUES ('{snapshot}', 'axle.toml', '{blob}')"
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO pending_changes (id, kind, subject, snapshot_id, state, created_at) \
+         VALUES ('01900000-0000-7000-8000-000000002503', 'setting', 'registry-fixture', \
+         '{snapshot}', 'open', {})",
+        ts(41)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO extension_registries (id, forge, host, repo, commit_sha, state, \
+         created_at, updated_at) VALUES ('{registry}', 'github', 'github.com', \
+         'acme/extensions', '{}', 'active', {}, {})",
+        "b".repeat(40),
+        ts(42),
+        ts(42)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO extension_approvals (project_id, registry_id, name, version, checksum, \
+         mode, state, created_at, updated_at) VALUES ('{P1}', '{registry}', 'fixture', '1', \
+         'sha256:fixture', 'shadow', 'approved', {}, {})",
+        ts(43),
+        ts(43)
+    ))
+    .await;
+    raw.execute(&format!(
+        "INSERT INTO extension_audit (id, project_id, registry_id, extension_name, action, \
+         outcome, actor, created_at) VALUES ('01900000-0000-7000-8000-000000002504', '{P1}', \
+         '{registry}', 'fixture', 'install', 'ok', 'test', {})",
+        ts(44)
+    ))
+    .await;
 }

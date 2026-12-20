@@ -1,0 +1,120 @@
+//! Registry persistence is scoped and shared by both SQL backends.
+use axle::store::*;
+use serde_json::json;
+use std::sync::Arc;
+use time::macros::datetime;
+
+store_matrix!(
+    registry_plumbing_round_trips,
+    |store: Arc<dyn Store>| async move {
+        let now = datetime!(2026-12-20 4:00 UTC);
+        let snapshot_id = uuid::Uuid::new_v4();
+        let blob = ConfigBlobWrite {
+            sha: "sha256:abc".into(),
+            content: b"{}".to_vec(),
+            created_at: now,
+        };
+        store.put_config_blob(&blob).await.unwrap();
+        let snapshot = ConfigSnapshotWrite {
+            id: snapshot_id,
+            project_id: None,
+            source_id: None,
+            commit_sha: "deadbeef".into(),
+            path: "axle.toml".into(),
+            blob_sha: Some(blob.sha.clone()),
+            parsed_json: Some(json!({"x":1})),
+            errors: json!([]),
+            state: "valid".into(),
+            created_at: now,
+        };
+        let got = store.put_config_snapshot(&snapshot).await.unwrap();
+        assert_eq!(got.id, snapshot_id);
+        store
+            .put_snapshot_file(&SnapshotFileWrite {
+                snapshot_id,
+                path: "axle.toml".into(),
+                blob_sha: blob.sha,
+            })
+            .await
+            .unwrap();
+        let pending = store
+            .create_pending_change(&PendingChangeWrite {
+                id: uuid::Uuid::new_v4(),
+                kind: "config".into(),
+                subject: "x".into(),
+                from_value: None,
+                to_value: Some(json!(1)),
+                snapshot_id: Some(snapshot_id),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .decide_pending_change(pending.id, "open", "owner", now)
+                .await
+                .is_err()
+        );
+        let decided = store
+            .decide_pending_change(pending.id, "approved", "owner", now)
+            .await
+            .unwrap();
+        assert_eq!(decided.state, "approved");
+        let registry = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::new_v4(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: "owner/repo".into(),
+                commit_sha: Some("deadbeef".into()),
+                state: "active".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        let refreshed = store
+            .put_extension_registry(&ExtensionRegistryWrite {
+                id: uuid::Uuid::new_v4(),
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo: "owner/repo".into(),
+                commit_sha: Some("cafebabe".into()),
+                state: "disabled".into(),
+                now: now + time::Duration::seconds(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.id, registry.id);
+        assert_eq!(refreshed.created_at, now);
+        assert_eq!(refreshed.updated_at, now + time::Duration::seconds(5));
+        assert_eq!(refreshed.commit_sha.as_deref(), Some("cafebabe"));
+        assert_eq!(refreshed.state, "disabled");
+        store
+            .put_extension_approval(&ExtensionApprovalWrite {
+                project_id: uuid::Uuid::new_v4(),
+                registry_id: registry.id,
+                name: "sample".into(),
+                version: "1.0.0".into(),
+                checksum: "sha256:abc".into(),
+                permissions: json!([]),
+                mode: "shadow".into(),
+                state: "approved".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        store
+            .append_extension_audit(&ExtensionAuditWrite {
+                id: uuid::Uuid::new_v4(),
+                project_id: None,
+                registry_id: Some(registry.id),
+                extension_name: Some("sample".into()),
+                action: "approved".into(),
+                outcome: Some("ok".into()),
+                actor: Some("owner".into()),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+    }
+);

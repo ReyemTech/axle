@@ -117,6 +117,37 @@ async fn a_304_returns_the_kept_answer_and_costs_no_share() {
     assert_eq!((b.conditional, b.free_answers), (1, 1));
 }
 
+#[tokio::test]
+async fn a_304_cache_hit_still_obeys_the_current_body_limit() {
+    let stub = GithubStub::start().await;
+    let path = "/repos/acme/web/releases";
+    let body = json!([{ "id": 1 }]);
+    let size = serde_json::to_vec(&body).unwrap().len();
+    stub.get(
+        path,
+        vec![StubResponse::ok(body).etag("\"e1\"").conditional()],
+    );
+    let t = transport(&stub.url, Arc::new(TwoTokens::default()));
+    let r = repo();
+    let (first, _) = t
+        .rest_get_public_bounded::<Value>(&r, path, size)
+        .await
+        .unwrap();
+    assert_eq!(first, json!([{ "id": 1 }]));
+
+    let cached = t.rest_get_public_bounded::<Value>(&r, path, size - 1).await;
+    assert!(matches!(
+        cached,
+        Err(axle::delivery::engine::ObserveError::Decode)
+    ));
+    assert_eq!(inm(&stub), [None, Some("\"e1\"".to_string())]);
+    let budget = &t.budgets()[0];
+    assert_eq!(
+        budget.free_answers, 1,
+        "a rejected cached 304 is still free"
+    );
+}
+
 /// A `Link` a 304 brings is kept: a later 304 without one still sees the next page.
 #[tokio::test]
 async fn a_304s_link_is_kept_for_the_next_one() {

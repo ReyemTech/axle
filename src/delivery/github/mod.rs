@@ -11,6 +11,7 @@ pub mod client;
 pub mod credentials;
 pub mod findings;
 pub mod permissions;
+pub mod registry;
 pub mod resolver;
 pub mod stacks;
 pub mod task_sources;
