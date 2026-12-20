@@ -28,7 +28,7 @@
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
+use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD};
 use super::{
     Action, ActionKind, Decision, MAX_REOPEN_NAMES, ReopenFindings, RuleContext, RuleId,
     StackMember, TaskLink, fingerprint, pr_label, short,
@@ -150,12 +150,7 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         return Some(format!("a review request on PR #{n} is not answered yet"));
     }
     // A review carried forward to this head (a rebase-only push after a reviewed head).
-    let carried = marks.iter().any(|m| {
-        m.detail
-            .get(REVIEWED_HEAD)
-            .and_then(|v| v.as_str())
-            .is_some_and(|h| h.eq_ignore_ascii_case(head))
-    });
+    let carried = super::review_round::carried_to(s, marks, &rounds).is_some();
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let by_review = s.reviews.items.iter().any(|r| {
         matches!(r.verdict, Verdict::Approved | Verdict::Commented)
@@ -857,6 +852,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::delivery::engine::decide::marks::REVIEWED_HEAD;
     use crate::delivery::engine::decide::tests::{NOW, ctx};
     use crate::delivery::engine::decide::{StackMember, TaskLink};
     use crate::delivery::engine::model::{Access, Review, Thread};

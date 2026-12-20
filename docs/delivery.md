@@ -1222,8 +1222,10 @@ sends nothing. Once those decisions look right, set it to `on`. `delivery.auto_m
 
 **The gates**, checked on every pass for each PR, the first failing one being the reason:
 `delivery.auto_merge` is not off and nothing pauses it; the task is `delivering` with no open
-subtasks; the PR is open, not a draft and at the head Axle's row shows; the configured
-reviewer (`review.reviewer_login`) has a clean round on that head and the PR is otherwise
+subtasks; the PR is open, not a draft, at the head Axle's row shows and not removed from the
+merge queue at that head; the configured reviewer (`review.reviewer_login`) has a clean round
+on that head, or one [carried](#review-rounds-and-findings) to it by a rebase-only push (the
+same patch), and the PR is otherwise
 clean (no unresolved threads, whatever head they were raised on: a clean round on a newer
 head does not settle an older thread; no change request, no unanswered request); CI is green; no
 "main is red" hold and main is not red; every changed path is low risk under
@@ -1235,6 +1237,13 @@ head on the task page. That approval is scoped to its changed files and declared
 a follow-up push within `delivery.approval_max_growth` (or the 20-line floor) keeps it, while
 an out-of-scope or larger change asks for approval again. You can withdraw an approval there
 at any time. Approval is an owner-only UI action and is never available to agent tokens.
+
+**After the queue removes a PR.** A PR GitHub took out of the merge queue (failing checks, or
+a conflict with its base) is not queued again at that head. Fix it and push: once the new head
+passes the gates, auto-merge queues it again. A rebase that changes no file's patch carries
+the clean review over, so no new round is asked for, and the decision and the audit say "clean
+Codex review carried from `<old head>` (rebase only)". A push that changes the patch waits for
+a new clean round. A high-risk PR still needs your approval (gate 6, as above).
 
 **Stacks.** The bottom PR (the one targeting the default branch) decides for its stack: the
 run is the bottom and each stacked PR above it, in order, while each clears its own gates.
