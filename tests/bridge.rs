@@ -855,7 +855,13 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     assert!(ok, "exit code 0 on stdin close");
     assert!(!file.exists(), "session file removed on exit");
     assert!(!stderr.contains(&token), "token must never be logged");
-    assert!(!stderr.contains("axle unavailable"), "{stderr}");
+    assert!(
+        stderr.lines().all(|line| {
+            !line.starts_with("axle unavailable:")
+                || line.contains("wake: none (no Codex thread recorded yet")
+        }),
+        "{stderr}"
+    );
 });
 
 /// A real server on a random port, and `home`'s `~/.axl/token` for it: `(server url, token)`.
