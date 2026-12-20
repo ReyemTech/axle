@@ -39,7 +39,8 @@ pub fn server_path(exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
 
 /// The command that installs `axl-server` for the `axl` at `exe`, installed with `method`.
 /// Homebrew and the shell installer install it beside `axl` (a dist alias of the full
-/// binary); `cargo install` and a bare archive do not, so their commands put it there.
+/// binary); `cargo install` and a bare archive do not, so their commands put it there
+/// (`--force`: cargo skips a version it already installed, even if `axl` is now thin).
 pub fn install_hint(method: &InstallMethod, exe: &Path) -> String {
     // Next to the canonical `axl`, where `server_path` looks first.
     let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
@@ -48,7 +49,7 @@ pub fn install_hint(method: &InstallMethod, exe: &Path) -> String {
         InstallMethod::Homebrew => "brew upgrade reyemtech/tap/axle".to_string(),
         InstallMethod::Installer => INSTALLER.to_string(),
         InstallMethod::Cargo => {
-            format!("cargo install axle-mcp --locked && ln -sf axl '{dir}/{SERVER_BIN}'")
+            format!("cargo install axle-mcp --locked --force && ln -sf axl '{dir}/{SERVER_BIN}'")
         }
         InstallMethod::Unknown => {
             let (version, target) = (crate::version::VERSION, env!("AXL_TARGET"));
@@ -167,11 +168,17 @@ mod tests {
         let exe = temp().join("axl");
         let dir = exe.parent().unwrap().display();
         for (method, want) in [
-            (InstallMethod::Homebrew, "brew upgrade reyemtech/tap/axle".to_string()),
-            (InstallMethod::Installer, "axle-mcp-installer.sh | sh".to_string()),
+            (
+                InstallMethod::Homebrew,
+                "brew upgrade reyemtech/tap/axle".to_string(),
+            ),
+            (
+                InstallMethod::Installer,
+                "axle-mcp-installer.sh | sh".to_string(),
+            ),
             (
                 InstallMethod::Cargo,
-                format!("cargo install axle-mcp --locked && ln -sf axl '{dir}/axl-server'"),
+                format!("cargo install axle-mcp --locked --force && ln -sf axl '{dir}/axl-server'"),
             ),
             (
                 InstallMethod::Unknown,

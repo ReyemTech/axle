@@ -113,7 +113,7 @@ With no `axl-server` found, the command exits 2 and names the command that insta
 |---|---|
 | Homebrew | `brew upgrade reyemtech/tap/axle` |
 | The shell installer | the installer line from [Getting started](getting-started.md#1-install) |
-| `cargo install` | `cargo install axle-mcp --locked && ln -sf axl '<dir>/axl-server'` |
+| `cargo install` | `cargo install axle-mcp --locked --force && ln -sf axl '<dir>/axl-server'` |
 | Anything else (a release archive) | a `curl … \| tar` line that saves this version's full `axl` (from `axle-mcp-<target>.tar.xz`) as `<dir>/axl-server` |
 
 An `axl-server` that is itself thin refuses ("is not a server build") instead of forwarding
