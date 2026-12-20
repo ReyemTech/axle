@@ -235,7 +235,9 @@ The workspace has two packages dist releases under the one `vX.Y.Z` tag:
   in `crates/axl/Cargo.toml` is what makes dist release it).
 - **`precise-builds = true`** in `dist-workspace.toml`: dist builds each package with its own
   `cargo build --package`, so feature unification can never turn the library's `server`
-  feature on in the thin build. Every target's job builds both, one after the other.
+  feature on in the thin build. Every target's job builds both, one after the other. Cold, on
+  an M-series Mac (`dist build --artifacts=local --target=aarch64-apple-darwin`), the thin
+  build took 1m55s and the full one 4m38s after it (most dependencies are shared).
 - **`axl-server`** is the full `axl` under a second name: `bin-aliases = { axl = ["axl-server"] }`
   in the root `Cargo.toml`. The shell installer and the Homebrew formula make it a symlink to
   `axl` (`ln -sf`, `bin.install_symlink`), so upgrading `axl` upgrades it too and `axl upgrade`
