@@ -308,23 +308,37 @@ on a project for that project; a project's text is added after yours, it does no
 it. Each layer holds at most 4,000 bytes (UTF-8); blank, the default, adds nothing. It works
 on SQLite and needs no repository.
 
-### Findings embeddings
+### Knowledge embeddings
 
-`finding_list` searches findings notes by keyword. Embeddings add search by meaning: a
-worker job embeds each note with a provider you choose, and a `query` is then matched by
-cosine similarity over the project's notes as well as by keyword. They are **off by
+`knowledge_list` searches a project's [knowledge](concepts.md#knowledge) by keyword.
+Embeddings add search by meaning: a worker job embeds each note and doc with a provider you
+choose, and a `query` is then matched by cosine similarity over the project's notes as well
+as by keyword. A note is embedded from its title and body; a doc from its title and the
+first 2,000 characters of its body, so search by meaning sees a doc's opening and keyword
+search sees all of it. They are **off by
 default**; nothing is installed or downloaded. Keys are owner-only settings:
 
 | Key | Values | Default |
 |---|---|---|
-| `findings.embeddings_provider` | `off`, `openai` (any OpenAI-compatible `POST /v1/embeddings`: OpenAI, OpenRouter, Hugging Face TEI), `bedrock` (AWS Bedrock InvokeModel with access keys) | `off` |
-| `findings.embeddings_endpoint` | the base URL, or `auto`: `https://api.openai.com` for `openai`, `https://bedrock-runtime.<region>.amazonaws.com` for `bedrock` | `auto` |
-| `findings.embeddings_model` | the model id, or `auto`: `text-embedding-3-small` for `openai`, `amazon.titan-embed-text-v2:0` for `bedrock` (Titan and Cohere `cohere.embed-*` models work) | `auto` |
-| `findings.embeddings_region` | the AWS region (`bedrock` only) | `us-east-1` |
+| `knowledge.embeddings_provider` | `off`, `openai` (any OpenAI-compatible `POST /v1/embeddings`: OpenAI, OpenRouter, Hugging Face TEI), `bedrock` (AWS Bedrock InvokeModel with access keys) | `off` |
+| `knowledge.embeddings_endpoint` | the base URL, or `auto`: `https://api.openai.com` for `openai`, `https://bedrock-runtime.<region>.amazonaws.com` for `bedrock` | `auto` |
+| `knowledge.embeddings_model` | the model id, or `auto`: `text-embedding-3-small` for `openai`, `amazon.titan-embed-text-v2:0` for `bedrock` (Titan and Cohere `cohere.embed-*` models work) | `auto` |
+| `knowledge.embeddings_region` | the AWS region (`bedrock` only) | `us-east-1` |
+
+**Deprecated names.** These keys were `findings.embeddings_provider`, `_endpoint`, `_model`
+and `_region`. A value stored under an old name is still read when the new key has none
+(the new key wins); the Settings page marks it "set under its old name", saving writes the
+new key, and **Reset** clears both. `settings_get` shows the new keys only. The built-in
+defaults of the provider, endpoint and model come from `AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER`,
+`AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT` and `AXL_KNOWLEDGE_EMBEDDINGS_MODEL`; the old
+`AXL_FINDINGS_EMBEDDINGS_*` names are still read when the new one is unset, and the server
+logs a deprecation line at start. The old names are removed in the release after the one
+that renamed them.
 
 The provider's key is stored sealed with `AXL_SECRET_KEY`, as GitHub credentials are, and is
 never shown back, logged or put in an event. Store or replace it as the owner (the admin
-secret, or an owner grant); the answer says only that it was stored:
+secret, or an owner grant); the answer says only that it was stored. The route keeps its
+`findings` path:
 
 ```sh
 # OpenAI, OpenRouter or TEI (local TEI needs no key)
@@ -344,10 +358,10 @@ as `openai/text-embedding-3-small`; a TEI container is `openai` with endpoint
 **Helm.** The chart deploys TEI by default (`embeddings.enabled`, CPU image, model
 `BAAI/bge-small-en-v1.5`) as `<fullname>-embeddings` on port 8080; set
 `embeddings.enabled=false` to leave it out, or `embeddings.externalEndpoint` to use your own.
-The chart sets the provider, endpoint and model as editable built-in defaults (source `default`); stored settings override them. Local TEI requires no stored placeholder key. See the [chart README](../deploy/helm/axle/README.md#findings-embeddings-embeddings).
+The chart sets the provider, endpoint and model as editable built-in defaults (source `default`); stored settings override them. Local TEI requires no stored placeholder key. See the [chart README](../deploy/helm/axle/README.md#knowledge-embeddings-embeddings).
 
 Every 30 seconds the worker embeds new and changed notes in batches of 32, each vector
-tagged with its provider, model and dimension; `finding_post` never waits for it. Changing
+tagged with its provider, model and dimension; `knowledge_post` never waits for it. Changing
 the provider or model re-embeds every note in the background; until a note has a vector of
 the current model it is matched by keyword only. When the provider fails, the job backs off
 (30 seconds, doubling to 30 minutes) and search uses keywords alone meanwhile; a query also
@@ -358,7 +372,7 @@ model, say) is marked and matched by keyword until its text changes, so it never
 the others. With several worker replicas, one at a time embeds a scope's notes. A note
 matches by meaning from a cosine similarity of 0.3; models whose unrelated texts score
 higher than that (older ones such as `text-embedding-ada-002`) match too broadly. The Engine's Health tab
-shows **Findings embeddings**: off, on (with the model), or unreachable (or rejected) since
+shows **Knowledge embeddings**: off, on (with the model), or unreachable (or rejected) since
 when. Settings take effect at the next run, without a restart.
 
 ### GitHub budget share

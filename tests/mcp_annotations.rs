@@ -43,8 +43,18 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("task_renew", (false, false, false, false)),
     ("task_release", (false, false, false, false)),
     ("task_complete", (false, false, false, false)),
+    ("knowledge_post", (false, false, false, false)),
+    ("knowledge_list", (true, false, true, false)),
+    ("knowledge_get", (true, false, true, false)),
+    // Deprecated aliases: the same hints as their new names (`aliases_are_pinned`).
     ("finding_post", (false, false, false, false)),
     ("finding_list", (true, false, true, false)),
+];
+
+/// The deprecated names, listed for one release, and the tools they stand for.
+const ALIASES: &[(&str, &str)] = &[
+    ("finding_post", "knowledge_post"),
+    ("finding_list", "knowledge_list"),
 ];
 
 const READ_ONLY: &[&str] = &[
@@ -52,6 +62,8 @@ const READ_ONLY: &[&str] = &[
     "delegation_get",
     "delegation_list",
     "finding_list",
+    "knowledge_get",
+    "knowledge_list",
     "project_list",
     "search_messages",
     "settings_get",
@@ -139,5 +151,35 @@ fn no_tool_reaches_an_open_world() {
             Value::Bool(false),
             "{name}"
         );
+    }
+}
+
+/// Exactly `finding_post` and `finding_list` are listed as deprecated, each with a one-line
+/// description naming its new tool, and the new tool's annotations and parameters (the
+/// calls themselves: `knowledge_tools::deprecated_aliases_answer_as_their_new_names`).
+#[test]
+fn aliases_are_pinned() {
+    let listed = listed();
+    let deprecated: Vec<&str> = listed
+        .iter()
+        .filter(|(_, t)| {
+            t["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("Deprecated"))
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(deprecated, ["finding_list", "finding_post"]);
+    for (old, new) in ALIASES {
+        let (o, n) = (&listed[*old], &listed[*new]);
+        assert!(
+            o["description"].as_str().unwrap().ends_with(&format!(
+                "Deprecated: use `{new}`. Removed in the next release."
+            )),
+            "{old}: {}",
+            o["description"]
+        );
+        assert_eq!(o["annotations"], n["annotations"], "{old}");
+        assert_eq!(o["inputSchema"], n["inputSchema"], "{old}");
     }
 }

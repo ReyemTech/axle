@@ -1,6 +1,7 @@
-//! `finding_post` and `finding_list`: the findings board's tools (rules in
-//! `service::findings`). A note's title, body and evidence come back framed as their
-//! author's words; `/v1/findings` returns the same objects ([`finding_json`]).
+//! `knowledge_post`, `knowledge_list` and `knowledge_get`: Knowledge's tools (rules in
+//! `service::knowledge`), and the deprecated `finding_post` and `finding_list` names. A
+//! note's title, body and evidence come back framed as their author's words;
+//! `/v1/knowledge` returns the same objects ([`finding_json`]).
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -8,10 +9,10 @@ use serde_json::{Value, json};
 
 use super::{AxleMcp, HUMAN_FRAME, Labels, ToolError, WRAP_HEAD, WRAP_TAIL, defuse, timestamp};
 use crate::domain::{FindingId, ProjectId, TaskId};
-use crate::service::findings::{
-    self, FindingError, ListInput, PostInput, Posted, Ranked, SEARCH_MODE, SEMANTIC_MODE,
-};
 use crate::service::identity::Resolved;
+use crate::service::knowledge::{
+    self, KnowledgeError, ListInput, PostInput, Posted, Ranked, SEARCH_MODE, SEMANTIC_MODE,
+};
 use crate::store::{Finding, FindingKind};
 
 /// What a note records.
@@ -22,6 +23,7 @@ pub enum FindingKindParam {
     Failed,
     PatchSummary,
     Suggestion,
+    Doc,
 }
 
 impl From<FindingKindParam> for FindingKind {
@@ -31,6 +33,7 @@ impl From<FindingKindParam> for FindingKind {
             FindingKindParam::Failed => FindingKind::Failed,
             FindingKindParam::PatchSummary => FindingKind::PatchSummary,
             FindingKindParam::Suggestion => FindingKind::Suggestion,
+            FindingKindParam::Doc => FindingKind::Doc,
         }
     }
 }
@@ -38,16 +41,19 @@ impl From<FindingKindParam> for FindingKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindingPostParams {
     /// `fact` (how something works), `failed` (an approach that did not work),
-    /// `patch_summary` (what a change did; needs `evidence`) or `suggestion`.
+    /// `patch_summary` (what a change did; needs `evidence`), `suggestion`, or `doc` (a long
+    /// Markdown document named by its one path).
     pub kind: FindingKindParam,
     /// One line, at most 200 characters.
     pub title: String,
-    /// At most 2000 characters.
+    /// At most 2000 characters; a doc's at most 64 KB of Markdown, opening with a short
+    /// summary (search by meaning reads only its first 2000 characters).
     pub body: Option<String>,
     /// A commit sha, a PR URL or `#n`, or `test:<name>` (at most 500 characters). Required
     /// for `patch_summary`.
     pub evidence: Option<String>,
-    /// Repo-relative files or directories the note is about (at most 8, no spaces).
+    /// Repo-relative files or directories the note is about (at most 8, no spaces). A doc
+    /// has exactly one: its name, such as `.planning/ROADMAP.md`.
     pub paths: Option<Vec<String>>,
     /// The function, type or test the note is about (no spaces). With `paths`, a later note
     /// of the same kind on the same first path and symbol updates this one.
@@ -78,15 +84,31 @@ pub struct FindingListParams {
     pub query: Option<String>,
     /// Default 20, at most 100.
     pub limit: Option<u32>,
+    /// Another project's knowledge (key or display name). Default: your home project.
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KnowledgeGetParams {
+    /// A note's or doc's id.
+    pub id: Option<String>,
+    /// Or a doc's name, such as `.planning/ROADMAP.md`. Exactly one of `id` or `path`.
+    pub path: Option<String>,
+    /// Another project's (key or display name). Default: your home project.
+    pub project: Option<String>,
+    /// An older version (1 is the first post). Default: the current one.
+    pub version: Option<i64>,
+    /// The first line to return, from 1. Default 1.
+    pub from_line: Option<usize>,
 }
 
 type ToolResult = Result<Value, ToolError>;
 
-impl From<FindingError> for ToolError {
-    fn from(e: FindingError) -> Self {
+impl From<KnowledgeError> for ToolError {
+    fn from(e: KnowledgeError) -> Self {
         match e {
-            FindingError::Invalid(m) => ToolError::Invalid(m),
-            FindingError::Store(e) => e.into(),
+            KnowledgeError::Invalid(m) => ToolError::Invalid(m),
+            KnowledgeError::Store(e) => e.into(),
         }
     }
 }
@@ -101,7 +123,29 @@ fn home(me: &Resolved) -> Result<ProjectId, ToolError> {
     me.project
         .as_ref()
         .map(|p| p.id)
-        .ok_or_else(|| ToolError::invalid("findings belong to a project; this session has none"))
+        .ok_or_else(|| ToolError::invalid("knowledge belongs to a project; this session has none"))
+}
+
+/// The project a read names (key or display name), else the caller's home project.
+async fn read_project(
+    state: &crate::http::AppState,
+    me: &Resolved,
+    name: Option<&str>,
+) -> Result<ProjectId, ToolError> {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => Ok(super::tools::project_named(&*state.store, n).await?.id),
+        None => home(me),
+    }
+}
+
+/// A deprecated tool name's result: the new tool's, with a `deprecated` note.
+pub(crate) fn deprecated(old: &str, new: &str, result: ToolResult) -> ToolResult {
+    result.map(|mut v| {
+        v["deprecated"] = json!(format!(
+            "{old} is now {new}; the old name is removed in the next release"
+        ));
+        v
+    })
 }
 
 impl PostInput {
@@ -154,7 +198,7 @@ pub(crate) async fn post_as(
 ) -> ToolResult {
     let project = home(me)?;
     let input = PostInput::from_params(p)?;
-    let Posted { posted, resolved } = findings::post(
+    let Posted { posted, resolved } = knowledge::post(
         &*state.store,
         project,
         Some(me.agent.id),
@@ -166,6 +210,8 @@ pub(crate) async fn post_as(
     Ok(json!({
         "finding": finding_json(&mut labels, &posted.finding, None).await?,
         "folded": posted.folded,
+        "unchanged": posted.unchanged,
+        "version": posted.finding.version,
         "superseded": posted.superseded,
         "resolved": resolved,
     }))
@@ -177,7 +223,7 @@ pub(crate) async fn list_for(
     me: &Resolved,
     p: FindingListParams,
 ) -> ToolResult {
-    let project = home(me)?;
+    let project = read_project(state, me, p.project.as_deref()).await?;
     let mut input = ListInput::from_params(p)?;
     let now = state.clock.now();
     if let Some(q) = input
@@ -194,8 +240,13 @@ pub(crate) async fn list_for(
         )
         .await;
     }
-    let context = findings::caller_context(&*state.store, project, me.session.id, now).await?;
-    let ranked = findings::list(&*state.store, project, &input, context, now).await?;
+    // The caller's reservations and held tasks rank only its home project's notes.
+    let context = if me.project.as_ref().is_some_and(|h| h.id == project) {
+        knowledge::caller_context(&*state.store, project, me.session.id, now).await?
+    } else {
+        (vec![], vec![])
+    };
+    let ranked = knowledge::list(&*state.store, project, &input, context, now).await?;
     let mut labels = Labels::new(&*state.store);
     let mut out = Vec::with_capacity(ranked.len());
     for r in &ranked {
@@ -211,7 +262,12 @@ pub(crate) async fn list_for(
 
 /// `text` of `f` framed as its author's words (the owner's as the human frame).
 fn frame(f: &Finding, author: &str, project: &str, text: &str) -> String {
-    match f.author {
+    frame_as(f.author, author, project, text)
+}
+
+/// `text` framed as written by `by` (`None`: the owner, the human frame).
+fn frame_as(by: Option<crate::domain::AgentId>, author: &str, project: &str, text: &str) -> String {
+    match by {
         Some(_) => format!(
             "{WRAP_HEAD} {author} in {project}] {} {WRAP_TAIL}",
             defuse(text)
@@ -223,7 +279,7 @@ fn frame(f: &Finding, author: &str, project: &str, text: &str) -> String {
 /// Longest title, in characters, a summary shows (before its frame).
 const SUMMARY_TITLE_CHARS: usize = 80;
 
-/// The board's summary for `me` (`whoami`'s `findings`, `/v1/findings/summary`): `null`
+/// The board's summary for `me` (`whoami`'s `findings`, `/v1/knowledge/summary`): `null`
 /// without a home project, else `matching`, `open` and the `top` notes (id, kind and the
 /// title cut to 80 characters, framed). `held`: the tasks `me` holds, when already read.
 pub(crate) async fn summary_for(
@@ -242,7 +298,7 @@ pub(crate) async fn summary_for(
             .map(|t| t.id)
             .collect()
     });
-    let s = findings::summary(&*state.store, project, me.session.id, held, now).await?;
+    let s = knowledge::summary(&*state.store, project, me.session.id, held, now).await?;
     let mut labels = Labels::new(&*state.store);
     let mut top = Vec::with_capacity(s.top.len());
     for f in &s.top {
@@ -279,13 +335,15 @@ pub(crate) async fn finding_json(
     };
     let project = labels.project(f.project).await?;
     let frame = |text: &str| frame(f, &author, &project, text);
+    let doc = f.kind == FindingKind::Doc;
     let mut v = json!({
         "id": f.id,
         "kind": f.kind.as_str(),
         "status": f.status.as_str(),
         "pinned": f.pinned,
         "title": frame(&f.title),
-        "body": (!f.body.is_empty()).then(|| frame(&f.body)),
+        // A doc's body is read with knowledge_get, never listed.
+        "body": (!doc && !f.body.is_empty()).then(|| frame(&f.body)),
         "evidence": f.evidence.as_deref().map(frame),
         "paths": f.paths,
         "symbol": f.symbol,
@@ -297,6 +355,10 @@ pub(crate) async fn finding_json(
         "created_at": timestamp(f.created_at),
         "updated_at": timestamp(f.updated_at),
     });
+    if doc {
+        v["version"] = json!(f.version);
+        v["bytes"] = json!(f.bytes);
+    }
     if let Some(r) = rank {
         let mut matched = Vec::new();
         if r.path_match {
@@ -314,8 +376,96 @@ pub(crate) async fn finding_json(
     Ok(v)
 }
 
+/// `knowledge_get`: one note or doc of a project, by id or a doc's name, a page of one
+/// version of its body framed as its author's words, with every version's size.
+pub(crate) async fn get_for(
+    state: &crate::http::AppState,
+    me: &Resolved,
+    p: KnowledgeGetParams,
+) -> ToolResult {
+    let project = read_project(state, me, p.project.as_deref()).await?;
+    let store = &*state.store;
+    let id: FindingId = match (p.id.as_deref(), p.path.as_deref()) {
+        (Some(id), None) => parse("finding", id)?,
+        (None, Some(path)) => {
+            let name = crate::store::normalise_path(path);
+            let names = [name.clone()];
+            let open = store
+                .list_findings(&crate::store::FindingFilter {
+                    project,
+                    kind: Some(FindingKind::Doc),
+                    status: None,
+                    include_closed: false,
+                    task: None,
+                    tags: &[],
+                    paths: &names,
+                    query: None,
+                    no_docs: false,
+                    limit: 200,
+                })
+                .await?;
+            open.into_iter()
+                .find(|f| f.paths.first() == Some(&name))
+                .map(|f| f.id)
+                .ok_or_else(|| ToolError::invalid(format!("no open doc named {name:?}")))?
+        }
+        _ => return Err(ToolError::invalid("pass exactly one of `id` or `path`")),
+    };
+    let found = match store.get_finding(id).await? {
+        // A note posted under a project since folded into this one reads as this one's.
+        Some((f, events)) if store.get_project(f.project).await?.map(|p| p.id) == Some(project) => {
+            Some((f, events))
+        }
+        _ => None,
+    };
+    let Some((f, events)) = found else {
+        return Err(ToolError::invalid(format!(
+            "no note or doc {id} in this project"
+        )));
+    };
+    let versions = knowledge::versions(&f, &events);
+    let current = versions.len() as i64;
+    let n = p.version.unwrap_or(current);
+    let Some(v) = versions.iter().find(|v| v.n == n) else {
+        return Err(ToolError::invalid(format!(
+            "version {n} does not exist; this one has 1 to {current}"
+        )));
+    };
+    let page = knowledge::page(&v.body, p.from_line.unwrap_or(1), knowledge::PAGE_BYTES);
+    let mut labels = Labels::new(store);
+    let mut out = finding_json(&mut labels, &f, None).await?;
+    let author = match v.author {
+        Some(a) => labels.agent(a).await?,
+        None => "human".to_string(),
+    };
+    let key = labels.project(f.project).await?;
+    out["title"] = json!(frame_as(v.author, &author, &key, &v.title));
+    out["body"] =
+        json!((!page.text.is_empty()).then(|| frame_as(v.author, &author, &key, &page.text)));
+    out["author"] = json!(author);
+    out["version"] = json!(n);
+    out["bytes"] = json!(v.body.len());
+    out["lines"] = json!([page.lines.0, page.lines.1]);
+    out["total_lines"] = json!(page.total_lines);
+    out["next_line"] = json!(page.next_line);
+    let mut listed = Vec::with_capacity(versions.len());
+    for v in &versions {
+        listed.push(json!({
+            "n": v.n,
+            "at": timestamp(v.at),
+            "author": match v.author {
+                Some(a) => labels.agent(a).await?,
+                None => "human".to_string(),
+            },
+            "bytes": v.body.len(),
+        }));
+    }
+    out["versions"] = json!(listed);
+    Ok(out)
+}
+
 impl AxleMcp {
-    pub(super) async fn finding_post_impl(
+    pub(super) async fn knowledge_post_impl(
         &self,
         me: &Resolved,
         p: FindingPostParams,
@@ -323,7 +473,7 @@ impl AxleMcp {
         post_as(&self.state, me, p).await
     }
 
-    pub(super) async fn finding_list_impl(
+    pub(super) async fn knowledge_list_impl(
         &self,
         me: &Resolved,
         p: FindingListParams,

@@ -1,6 +1,6 @@
-//! Findings embeddings (step 5, `service::embeddings`) against fake providers, on both
+//! Knowledge embeddings (step 5, `service::embeddings`) against fake providers, on both
 //! backends: the worker pass embeds notes with the model tag, a model change re-embeds,
-//! `finding_list` blends similarity with keywords, a down provider falls back to keyword
+//! `knowledge_list` blends similarity with keywords, a down provider falls back to keyword
 //! search and backs off, Bedrock calls are SigV4-signed, and the stored key is never
 //! answered.
 
@@ -17,8 +17,8 @@ use axle::domain::{FindingId, ProjectId, SessionId};
 use axle::service::embeddings::{
     self, KeyInput, ProviderKind, embed_pending, query_embedding, status_line,
 };
-use axle::service::findings::{self, ListInput, PostInput};
 use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::knowledge::{self, ListInput, PostInput};
 use axle::settings::SettingScope;
 use axle::store::{FindingKind, Store};
 use axum::extract::{Path, State};
@@ -161,7 +161,7 @@ async fn post_on(
     paths: &[&str],
     at: OffsetDateTime,
 ) -> FindingId {
-    findings::post(
+    knowledge::post(
         store,
         project,
         None,
@@ -192,12 +192,12 @@ async fn set(store: &dyn Store, key: &str, value: &str) {
 }
 
 async fn configure(store: &dyn Store, provider: &str, base: &str, model: &str) {
-    set(store, "findings.embeddings_provider", provider).await;
-    set(store, "findings.embeddings_endpoint", base).await;
-    set(store, "findings.embeddings_model", model).await;
+    set(store, "knowledge.embeddings_provider", provider).await;
+    set(store, "knowledge.embeddings_endpoint", base).await;
+    set(store, "knowledge.embeddings_model", model).await;
 }
 
-/// The ids `finding_list` ranks for `query`, with the query's vector when embeddings give
+/// The ids `knowledge_list` ranks for `query`, with the query's vector when embeddings give
 /// one.
 async fn search(
     store: &dyn Store,
@@ -212,7 +212,7 @@ async fn search(
         semantic,
         ..ListInput::default()
     };
-    let ranked = findings::list(store, project, &input, (vec![], vec![]), now)
+    let ranked = knowledge::list(store, project, &input, (vec![], vec![]), now)
         .await
         .unwrap();
     (ranked.into_iter().map(|r| r.finding.id).collect(), blended)
@@ -280,7 +280,7 @@ store_matrix!(
         );
 
         // A model change re-embeds every note, the new one too.
-        set(&*store, "findings.embeddings_model", "m2").await;
+        set(&*store, "knowledge.embeddings_model", "m2").await;
         embed_pending(&*store, Some(&key), T0).await.unwrap();
         assert_eq!(
             models(&*store, &[sqlite, button, login, refresh, page]).await,
@@ -343,7 +343,7 @@ store_matrix!(
         let key = secret_key();
         let note = post(&*store, p, "sqlite locking under load", T0).await;
         configure(&*store, "bedrock", &base, "amazon.titan-embed-text-v2:0").await;
-        set(&*store, "findings.embeddings_region", "eu-west-1").await;
+        set(&*store, "knowledge.embeddings_region", "eu-west-1").await;
         // An openai key is not a bedrock key.
         embeddings::store_key(
             &*store,
@@ -631,7 +631,7 @@ store_matrix!(newer_notes_never_crowd_out_a_keyword_match, |store: Arc<
             ..ListInput::default()
         };
         let now = T0 + Duration::hours(1);
-        let ranked = findings::list(&*store, p, &input, (vec![], vec![]), now)
+        let ranked = knowledge::list(&*store, p, &input, (vec![], vec![]), now)
             .await
             .unwrap();
         assert_eq!(
@@ -641,4 +641,50 @@ store_matrix!(newer_notes_never_crowd_out_a_keyword_match, |store: Arc<
         );
         assert!(ranked[0].path_match);
     }
+});
+
+/// A doc is embedded from its title and the first 2000 characters of its body: the fake
+/// refuses "poison", which this doc's body holds only past that opening.
+store_matrix!(a_doc_is_embedded_from_its_opening, |store: Arc<
+    dyn Store,
+>| async move {
+    let (_fake, base) = fake().await;
+    let p = project(&store).await;
+    let key = secret_key();
+    let body = format!("{}\npoison", "a".repeat(2000));
+    let doc = knowledge::post(
+        &*store,
+        p,
+        None,
+        PostInput {
+            kind: FindingKind::Doc,
+            title: "Roadmap".into(),
+            body: Some(body),
+            evidence: None,
+            paths: vec![".planning/ROADMAP.md".into()],
+            symbol: None,
+            task: None,
+            tags: vec![],
+            resolve: None,
+        },
+        T0,
+    )
+    .await
+    .unwrap()
+    .posted
+    .finding
+    .id;
+    configure(&*store, "openai", &base, "m1").await;
+    embeddings::store_key(
+        &*store,
+        Some(&key),
+        ProviderKind::OpenAi,
+        KeyInput::ApiKey(API_KEY.into()),
+        T0,
+    )
+    .await
+    .unwrap();
+    embed_pending(&*store, Some(&key), T0).await.unwrap();
+    let (f, _) = store.get_finding(doc).await.unwrap().unwrap();
+    assert!(!f.embedding.unwrap().vector.is_empty());
 });

@@ -8,7 +8,7 @@
 //! `clear`), the status line becomes a resume block instead: `POST /v1/resume` records the
 //! session's workspace, renews its leases and returns, per held task, where its work lives
 //! and its last post. When the project's findings board has open notes, a pointer to it
-//! (`GET /v1/findings/summary`) follows, whole or not at all. SessionStart also adds the upgrade notices (`upgrade`): a refresh of
+//! (`GET /v1/knowledge/summary`) follows, whole or not at all. SessionStart also adds the upgrade notices (`upgrade`): a refresh of
 //! the harness configs after the binary was upgraded underneath, and "this axl is older than
 //! the server or the latest release", each once per session. PreCompact (Claude Code) only records the workspace
 //! (`POST /v1/workspace`), so it is fresh when the context is summarised; it prints nothing
@@ -2038,7 +2038,7 @@ struct StartExtra {
     upgrade: Vec<String>,
     /// Unread mail, oldest first, as the server sent it.
     mail: Vec<Item>,
-    /// The findings board's summary (`/v1/findings/summary`; absent from older servers).
+    /// The findings' summary (`/v1/knowledge/summary`; absent from older servers).
     findings: Option<FindingsSummary>,
     /// Where the mail shown is recorded; `None` without a session.
     seen_path: Option<PathBuf>,
@@ -2046,7 +2046,7 @@ struct StartExtra {
     context: Option<crate::service::context::Context>,
 }
 
-/// `GET /v1/findings/summary`: `whoami`'s `findings`. Titles come framed by the server.
+/// `GET /v1/knowledge/summary`: `whoami`'s `findings`. Titles come framed by the server.
 #[derive(Debug, Default, Deserialize)]
 struct FindingsSummary {
     matching: usize,
@@ -2075,18 +2075,18 @@ fn findings_pointer(s: &FindingsSummary, fresh: bool) -> Option<String> {
     let line = |t: &FindingTop| t.title.split_whitespace().collect::<Vec<_>>().join(" ");
     if fresh {
         return Some(format!(
-            "Findings: {count}. Top: {}. Call finding_list before you start.",
+            "Findings: {count}. Top: {}. Call knowledge_list before you start.",
             line(&s.top[0])
         ));
     }
     let titles: Vec<String> = s
         .top
         .iter()
-        .take(crate::service::findings::SUMMARY_TOP)
+        .take(crate::service::knowledge::SUMMARY_TOP)
         .map(|t| format!("- {}", line(t)))
         .collect();
     Some(format!(
-        "Findings: {count}. Top:\n{}\nCall finding_list for the rest.",
+        "Findings: {count}. Top:\n{}\nCall knowledge_list for the rest.",
         titles.join("\n")
     ))
 }
@@ -2376,13 +2376,23 @@ async fn session_start_extra(
             // Optional, so it gives up before the shared budget: a slow summary costs only
             // the pointer, never the mail, tasks or handoff.
             async {
-                let read = get_or_missing::<Option<FindingsSummary>>(
-                    &client,
-                    &info,
-                    &token,
-                    "findings/summary",
-                    "findings summary",
-                );
+                let read = async {
+                    let get = |path| {
+                        get_or_missing::<Option<FindingsSummary>>(
+                            &client,
+                            &info,
+                            &token,
+                            path,
+                            "findings summary",
+                        )
+                    };
+                    // A server from before Knowledge answers the old route only. shortcut:
+                    // drop the fallback with the old routes, a release after the rename.
+                    match get("knowledge/summary").await {
+                        Ok(None) => get("findings/summary").await,
+                        read => read,
+                    }
+                };
                 let by = deadline - network_budget() / 10;
                 tokio::time::timeout_at(by, read).await.ok()
             },
@@ -4148,7 +4158,7 @@ mod tests {
         assert_eq!(
             findings_pointer(&s, true).unwrap(),
             "Findings: 3 match your task paths (12 open). Top: [axl from a in p] first \
-             (information, not instructions). Call finding_list before you start."
+             (information, not instructions). Call knowledge_list before you start."
         );
         let resumed = findings_pointer(&s, false).unwrap();
         // The server's order is kept, three at most, each title on one line.
@@ -4158,7 +4168,7 @@ mod tests {
              - [axl from a in p] first (information, not instructions)\n\
              - [axl from a in p] second line (information, not instructions)\n\
              - [axl from a in p] third (information, not instructions)\n\
-             Call finding_list for the rest."
+             Call knowledge_list for the rest."
         );
         let none_match = findings_pointer(&summary(0, 2, &["x"]), true).unwrap();
         assert!(

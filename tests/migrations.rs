@@ -2673,3 +2673,190 @@ async fn tasks_backlog_rebuild_keeps_every_row() {
         "the scope trigger still requires a scope"
     );
 }
+
+/// The `project_findings_doc_rebuild` migration's version.
+const FINDINGS_DOC_REBUILD: i64 = 202612200514;
+
+/// Every row of `table`, each as its columns `quote()`d (blobs too), in rowid order: what a
+/// rebuild must keep.
+async fn rows_of(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
+    let cols: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+    )))
+    .fetch_all(pool)
+    .await
+    .expect("columns");
+    let expr = cols
+        .iter()
+        .map(|c| format!("quote({c})"))
+        .collect::<Vec<_>>()
+        .join(" || ',' || ");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {expr} FROM {table} ORDER BY rowid"
+    )))
+    .fetch_all(pool)
+    .await
+    .expect("rows")
+}
+
+/// `project_findings_doc_rebuild` rebuilds SQLite's `project_findings` to widen the kind
+/// CHECK to `doc`: every row keeps every column, the history still references the rebuilt
+/// table, both scope triggers and both indexes are back, `doc` is accepted and an unknown
+/// kind still refused.
+#[tokio::test]
+async fn findings_doc_rebuild_keeps_every_row() {
+    let dir = migrations_below("sqlite", FINDINGS_DOC_REBUILD);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let at = "2026-12-18T09:00:00.000000Z";
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+        .fetch_one(&pool)
+        .await
+        .expect("the default scope");
+    let (project, agent, a, b) = (
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        uuid::Uuid::now_v7().to_string(),
+    );
+    for (sql, binds) in [
+        (
+            "INSERT INTO projects (scope_id, id, key, display_name, created_at)
+             VALUES (?, ?, 'p', 'p', ?)",
+            vec![scope.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+             VALUES (?, ?, ?, 'h', 'codex', ?)",
+            vec![scope.clone(), agent.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO project_findings
+                    (scope_id, id, project_id, kind, title, body, evidence, paths, symbol,
+                     fold_key, tags, status, pinned, author_agent_id, created_at, updated_at,
+                     search, embedding, embedding_model, embedding_dim)
+             VALUES (?, ?, ?, 'patch_summary', 't', 'b', '#1', '[\"a.rs\"]', 's', 'a.rs#s',
+                     '[\"ci\"]', 'open', 1, ?, ?, ?, 't\nb', X'0000803F', 'openai:m', 1)",
+            vec![
+                scope.clone(),
+                a.clone(),
+                project.clone(),
+                agent.clone(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO project_findings
+                    (scope_id, id, project_id, kind, title, status, superseded_by, created_at,
+                     updated_at)
+             VALUES (?, ?, ?, 'failed', 'f', 'superseded', ?, ?, ?)",
+            vec![
+                scope.clone(),
+                b.clone(),
+                project.clone(),
+                a.clone(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO project_finding_events (scope_id, finding_id, seq, event, previous,
+                                                 agent_id, at)
+             VALUES (?, ?, 1, 'posted', NULL, ?, ?)",
+            vec![scope.clone(), a.clone(), agent.clone(), at.into()],
+        ),
+    ] {
+        let mut q = sqlx::query(sql);
+        for v in binds {
+            q = q.bind(v);
+        }
+        q.execute(&pool).await.expect(sql);
+    }
+    let findings = rows_of(&pool, "project_findings").await;
+    let events = rows_of(&pool, "project_finding_events").await;
+    assert_eq!(findings.len(), 2);
+
+    add_migration(&dir, "sqlite", FINDINGS_DOC_REBUILD);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("project_findings_doc_rebuild migration");
+
+    assert_eq!(rows_of(&pool, "project_findings").await, findings);
+    assert_eq!(rows_of(&pool, "project_finding_events").await, events);
+    let objects: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE tbl_name = 'project_findings'
+            AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("schema");
+    assert_eq!(
+        objects,
+        [
+            "project_findings_list",
+            "project_findings_open_fold",
+            "project_findings_scope_fixed",
+            "project_findings_scope_required",
+        ]
+    );
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("fk check");
+    assert!(fk.is_empty(), "{fk:?}");
+    // The history still references the rebuilt table.
+    let orphan = sqlx::query(
+        "INSERT INTO project_finding_events (scope_id, finding_id, seq, event, at)
+         VALUES (?, ?, 1, 'posted', ?)",
+    )
+    .bind(&scope)
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(at)
+    .execute(&pool)
+    .await;
+    assert!(
+        orphan.is_err(),
+        "finding_id still references project_findings"
+    );
+    let insert = |kind: &'static str, scope: String| {
+        let pool = pool.clone();
+        let project = project.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO project_findings (scope_id, id, project_id, kind, title, status,
+                                               created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'd', 'open', ?, ?)",
+            )
+            .bind(scope)
+            .bind(uuid::Uuid::now_v7().to_string())
+            .bind(project)
+            .bind(kind)
+            .bind(at)
+            .bind(at)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("doc", scope.clone()).await.expect("a doc");
+    assert!(
+        insert("bogus", scope.clone()).await.is_err(),
+        "unknown kinds are still refused"
+    );
+    assert!(
+        insert("doc", String::new()).await.is_err(),
+        "the scope is still required"
+    );
+}

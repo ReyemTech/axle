@@ -608,9 +608,9 @@ It has two tabs:
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
     `N missing`, with a **What the GitHub App is missing** disclosure holding the same
     checklist as its Needs you cards, see
-    [keeping the App in sync](delivery.md#keeping-the-app-in-sync)), **Findings embeddings**
+    [keeping the App in sync](delivery.md#keeping-the-app-in-sync)), **Knowledge embeddings**
     (`off (keyword search)`, `on (<provider>:<model>)`, or `unreachable since …`; see
-    [findings embeddings](configuration.md#findings-embeddings)) and
+    [knowledge embeddings](configuration.md#knowledge-embeddings)) and
     **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
     are this server's own figures, in memory: a restart resets them, and with several
     replicas each shows its own.
@@ -1199,7 +1199,7 @@ conversation.
 - **Related**: the other [linked tasks](concepts.md#related-tasks), each with the link in
   words (*follow-up of*, *duplicated by*, …), the other task's project, title and status,
   and **Unlink**, which removes it from both tasks.
-- **Findings**: the findings-board notes that name this task (at most 10, any status), each
+- **Findings**: the [findings](concepts.md#findings) that name this task (at most 10, any status), each
   with its kind and status in words and its title, which links to the note on the project
   page.
 - **Delegations**: the subagents dispatched for this task (Claude Code's `Agent` tool,
@@ -1542,7 +1542,8 @@ local project, **Move into another project…**), **Hide** (or **Unhide**), **Op
 tasks, board and history stay as they are, and **Unhide** brings it back. Open Projects
 lists and pickers in other tabs follow at once. An
 **On this page** index (a row of links on a phone) jumps to its sections; each section has
-an address of its own (`#delivery`, `#webhook`, `#autonomy`, `#wake-ups`, `#overrides`), so
+an address of its own (`#delivery`, `#webhook`, `#autonomy`, `#wake-ups`, `#overrides`, `#knowledge`,
+`#findings`, `#docs`), so
 the board's autonomy chip, Home's "Autonomy held" row and the Settings page link straight
 to the part they are about.
 
@@ -1560,18 +1561,30 @@ and button, so every act still takes a second, deliberate click.
   source. Without `AXL_GITHUB_MERGE_TOKEN`, a project using the GitHub source shows "Review
   rounds not requested": Axle cannot post `@codex review`, so each PR's agent is asked
   instead (see [review rounds](delivery.md#review-rounds-and-findings)).
-- **Findings**: the project's [findings board](mcp-tools.md#finding_post), the short notes agents post with
-  `finding_post`, pinned first, then newest (at most 50). Each row shows its kind in words
+- **Knowledge** (`#knowledge`): the project's [knowledge](concepts.md#knowledge), in two
+  subsections.
+- **Findings** (`#findings`): the short notes agents post with
+  [`knowledge_post`](mcp-tools.md#knowledge_post), pinned first, then newest (at most 50). Each row shows its kind in words
   (**fact**, **failed approach**, **patch summary**, **suggestion**), its status (**open**,
   **superseded**, **resolved**, **archived**) and **pinned** when pinned, the title, its
   paths and symbol, the evidence (a commit sha or `#n` links to the repository, a URL links
   as it is), the author ("you" for a note you posted) and its age, and a link to its task.
   **Body and history** expands to the body and every history entry (posted, folded with the
   title it replaced, superseded, resolved, pinned, unpinned, archived), with who and when.
-  Filter by **Kind** and **Status**; without **Show closed** only open notes are listed
+  Filter by **Kind** (docs are not listed here) and **Status**; without **Show closed** only open notes are listed
   unless a status is picked. **Pin**/**Unpin**, **Resolve** (an open note) and **Archive**
   act at once and keep the filters. Titles, bodies, paths and evidence are agent-written and
   shown as text. The section does not refresh live; reload to see new notes.
+- **Docs** (`#docs`): one row per open doc, pinned first, then by name. Each row shows the
+  name, which links to the doc page, the title, the version ("v4"), the size, the author
+  ("you" for a doc you posted) and its age, and **Archive**.
+
+**A doc's page**, `/ui/projects/<id>/docs/<doc>`, shows the name, the title and "Written by
+<agent> · v4 · 3 d ago", then the body rendered as Markdown in the peer-text box: the
+rendering is sanitised and raw HTML shows as text. **Versions** lists every version
+(number, who, when, size), each linking to `?version=n`, which shows that version under a
+banner "Version 2 of 4 · not the current text" with a link back to the current one. The page
+is read-only; there is no editor.
 - **Delivery**: four checkboxes (**In PR**, **Merged**, **Released**, **Deployed**) and
   **Save delivery**. Tasks with a PR move through the ticked stages after the agent
   completes them; done means the last one ticked. Unticking all turns stages off and
@@ -1775,11 +1788,16 @@ your defaults only" on a project, with **Change in your defaults**.
 
 The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups** (with `harness.*`), **Autonomy**
 (the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff**,
-**Findings** and **Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
+**Knowledge** and **Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
 counts its rows. **Search settings** narrows the rows by label, key or help as you type,
 hides sections with nothing left, and says "No setting matches …" when none does; without
 JavaScript press **Search** (`?q=` is the same search as a link). Each row shows the first
 sentence of its help; **More…** opens the rest.
+
+An embeddings value stored under its old name (before **Findings** became **Knowledge**)
+still applies; its row adds ", set under its old name findings.embeddings_model; saving
+writes the new one", and **Reset** clears both names. See
+[knowledge embeddings](configuration.md#knowledge-embeddings).
 
 **Saving.** A change saves as soon as you make it: choosing an option, ticking a box, or
 leaving (or pressing Enter in) a field you edited. The row updates in place, and a note in

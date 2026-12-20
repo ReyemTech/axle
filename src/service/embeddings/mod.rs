@@ -1,5 +1,5 @@
-//! Embeddings for the findings board (step 5): off unless the owner picks a provider
-//! (`findings.embeddings_*` settings) and stores its key, so keyword search stays the
+//! Embeddings for the knowledge store (step 5): off unless the owner picks a provider
+//! (`knowledge.embeddings_*` settings) and stores its key, so keyword search stays the
 //! default and the fallback. Nothing is installed or downloaded.
 //!
 //! - [`Provider`] is the seam: embed a batch of texts, and a probe that also says the
@@ -13,7 +13,7 @@
 //!   another model, in batches, each vector tagged `<provider>:<model>` (the store records
 //!   its dimension). A failure backs off, doubling up to [`MAX_BACKOFF`].
 //! - Its state is the `github_health` row [`HEALTH_SCOPE`], so every process (the web one
-//!   too) reads "unreachable since …"; `finding_list` skips the provider while it backs off
+//!   too) reads "unreachable since …"; `knowledge_list` skips the provider while it backs off
 //!   and falls back to keywords on any error or after [`QUERY_TIMEOUT`].
 
 pub mod bedrock;
@@ -35,7 +35,7 @@ use crate::store::{
     ForgeCredentialStatus, NewForgeCredential, Store, StoreError,
 };
 
-/// `findings.embeddings_provider`'s choices.
+/// `knowledge.embeddings_provider`'s choices.
 pub const PROVIDERS: &[&str] = &["off", "openai", "bedrock"];
 /// The `forge_credentials.forge` embeddings keys are stored under (host: the provider).
 pub const FORGE: &str = "embeddings";
@@ -50,7 +50,7 @@ const BATCHES_PER_RUN: usize = 4;
 const PROBE_EVERY: time::Duration = time::Duration::minutes(5);
 /// The longest a failing provider is left alone.
 pub const MAX_BACKOFF: time::Duration = time::Duration::minutes(30);
-/// How long `finding_list` waits for a query's vector before it ranks by keyword alone.
+/// How long `knowledge_list` waits for a query's vector before it ranks by keyword alone.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -100,14 +100,14 @@ impl Config {
                 .trim()
                 .to_string()
         };
-        let provider = ProviderKind::parse(&text("findings.embeddings_provider"))?;
-        let region = text("findings.embeddings_region");
-        let endpoint = match (text("findings.embeddings_endpoint"), provider) {
+        let provider = ProviderKind::parse(&text("knowledge.embeddings_provider"))?;
+        let region = text("knowledge.embeddings_region");
+        let endpoint = match (text("knowledge.embeddings_endpoint"), provider) {
             (e, _) if e != "auto" => e.trim_end_matches('/').to_string(),
             (_, ProviderKind::OpenAi) => "https://api.openai.com".to_string(),
             (_, ProviderKind::Bedrock) => format!("https://bedrock-runtime.{region}.amazonaws.com"),
         };
-        let model = match (text("findings.embeddings_model"), provider) {
+        let model = match (text("knowledge.embeddings_model"), provider) {
             (m, _) if m != "auto" => m,
             (_, ProviderKind::OpenAi) => "text-embedding-3-small".to_string(),
             (_, ProviderKind::Bedrock) => "amazon.titan-embed-text-v2:0".to_string(),
@@ -427,6 +427,21 @@ pub fn note_text(title: &str, body: &str) -> String {
     }
 }
 
+/// What a stored note is embedded from: its title and body; a doc's body only up to the
+/// note limit ([`crate::service::knowledge::BODY_MAX`] characters), so no provider sees
+/// more than a note's size. Keyword search still reads all of it.
+pub fn embed_text(n: &crate::store::Finding) -> String {
+    if n.kind == crate::store::FindingKind::Doc {
+        let opening: String = n
+            .body
+            .chars()
+            .take(crate::service::knowledge::BODY_MAX)
+            .collect();
+        return note_text(&n.title, &opening);
+    }
+    note_text(&n.title, &n.body)
+}
+
 /// The provider's health row, if any.
 pub async fn health(store: &dyn Store) -> Option<GithubHealth> {
     store
@@ -546,7 +561,7 @@ pub async fn embed_pending(
             }
             return Ok(());
         }
-        let texts: Vec<String> = notes.iter().map(|n| note_text(&n.title, &n.body)).collect();
+        let texts: Vec<String> = notes.iter().map(embed_text).collect();
         match provider.embed(&texts, Purpose::Document).await {
             Ok(vectors) => {
                 for (n, v) in notes.iter().zip(&vectors) {
@@ -586,7 +601,7 @@ pub async fn embed_pending(
     Ok(())
 }
 
-/// The vector of a `finding_list` query, or `None` (keyword search) when embeddings are off,
+/// The vector of a `knowledge_list` query, or `None` (keyword search) when embeddings are off,
 /// the provider backs off, fails or takes longer than [`QUERY_TIMEOUT`]. A failure is
 /// recorded, so the next queries skip the provider while it backs off.
 pub async fn query_embedding(
@@ -712,7 +727,7 @@ mod tests {
         assert_eq!(Config::from_settings(&e), None);
         let rows = |p: &str| {
             vec![crate::settings::StoredSetting {
-                key: "findings.embeddings_provider".into(),
+                key: "knowledge.embeddings_provider".into(),
                 value: serde_json::json!(p),
                 updated_at: OffsetDateTime::UNIX_EPOCH,
                 updated_by: "t".into(),

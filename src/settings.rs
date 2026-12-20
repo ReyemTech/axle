@@ -1063,9 +1063,9 @@ pub static KEYS: [KeySpec; 70] = [
         default: || json!(""),
     },
     KeySpec {
-        key: "findings.embeddings_provider",
-        label: "Findings search embeddings",
-        help: "Which embeddings service ranks finding_list searches by meaning as well as by \
+        key: "knowledge.embeddings_provider",
+        label: "Knowledge search embeddings",
+        help: "Which embeddings service ranks knowledge_list searches by meaning as well as by \
                keyword. Off: keyword search only. openai is any OpenAI-compatible \
                /v1/embeddings endpoint (OpenAI, OpenRouter, TEI); bedrock is AWS Bedrock with \
                access keys. Store the key with PUT /v1/admin/findings/embeddings/<provider>/key.",
@@ -1082,7 +1082,7 @@ pub static KEYS: [KeySpec; 70] = [
         },
     },
     KeySpec {
-        key: "findings.embeddings_endpoint",
+        key: "knowledge.embeddings_endpoint",
         label: "Embeddings endpoint",
         help: "The service's base URL, such as https://openrouter.ai/api or \
                http://tei:8080. auto: https://api.openai.com for openai, \
@@ -1100,18 +1100,18 @@ pub static KEYS: [KeySpec; 70] = [
         },
     },
     KeySpec {
-        key: "findings.embeddings_model",
+        key: "knowledge.embeddings_model",
         label: "Embeddings model",
         help: "The model id the service embeds with. auto: text-embedding-3-small for openai, \
-               amazon.titan-embed-text-v2:0 for bedrock. Changing it re-embeds every note in \
-               the background.",
+               amazon.titan-embed-text-v2:0 for bedrock. Changing it re-embeds every note and doc \
+               in the background.",
         kind: Kind::Text { max: 200 },
         per_project: false,
         enforced: true,
         default: || json!(EMBEDDINGS_MODEL.get().map(String::as_str).unwrap_or("auto")),
     },
     KeySpec {
-        key: "findings.embeddings_region",
+        key: "knowledge.embeddings_region",
         label: "Bedrock region",
         help: "The AWS region Bedrock is called in (bedrock only).",
         kind: Kind::Text { max: 50 },
@@ -1125,6 +1125,46 @@ pub static KEYS: [KeySpec; 70] = [
 pub fn spec(key: &str) -> Option<&'static KeySpec> {
     KEYS.iter().find(|s| s.key == key)
 }
+
+/// Keys renamed with Findings → Knowledge, `(new, old)`: a lookup of the new key that finds
+/// no row reads the old one's. shortcut: the old names go in the release after the rename,
+/// with a migration deleting their rows.
+pub const RENAMED: [(&str, &str); 4] = [
+    (
+        "knowledge.embeddings_provider",
+        "findings.embeddings_provider",
+    ),
+    (
+        "knowledge.embeddings_endpoint",
+        "findings.embeddings_endpoint",
+    ),
+    ("knowledge.embeddings_model", "findings.embeddings_model"),
+    ("knowledge.embeddings_region", "findings.embeddings_region"),
+];
+
+/// The deprecated name `key` was stored under, if it was renamed.
+pub fn old_name(key: &str) -> Option<&'static str> {
+    RENAMED
+        .iter()
+        .find(|(new, _)| *new == key)
+        .map(|(_, old)| *old)
+}
+
+/// The embeddings defaults' environment names, `(new, deprecated)`: the new one wins.
+pub const EMBEDDINGS_ENV: [(&str, &str); 3] = [
+    (
+        "AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER",
+        "AXL_FINDINGS_EMBEDDINGS_PROVIDER",
+    ),
+    (
+        "AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT",
+        "AXL_FINDINGS_EMBEDDINGS_ENDPOINT",
+    ),
+    (
+        "AXL_KNOWLEDGE_EMBEDDINGS_MODEL",
+        "AXL_FINDINGS_EMBEDDINGS_MODEL",
+    ),
+];
 
 /// The deprecated `AXL_DONE_AUTO_ACK_DAYS`, set once at server start.
 static AUTO_ACK_FALLBACK: OnceLock<u32> = OnceLock::new();
@@ -1151,14 +1191,15 @@ fn embeddings_fallback_from(get: impl FnMut(&str) -> Option<String>) -> [Option<
 fn embeddings_fallback_from_env(
     mut get: impl FnMut(&str) -> Option<String>,
 ) -> [Option<String>; 3] {
-    let provider = get("AXL_FINDINGS_EMBEDDINGS_PROVIDER")
+    let mut read = |(new, old): (&str, &str)| get(new).or_else(|| get(old));
+    let provider = read(EMBEDDINGS_ENV[0])
         .filter(|v| crate::service::embeddings::PROVIDERS.contains(&v.as_str()));
-    let endpoint = get("AXL_FINDINGS_EMBEDDINGS_ENDPOINT").filter(|v| !v.trim().is_empty());
-    let model = get("AXL_FINDINGS_EMBEDDINGS_MODEL").filter(|v| !v.trim().is_empty());
+    let endpoint = read(EMBEDDINGS_ENV[1]).filter(|v| !v.trim().is_empty());
+    let model = read(EMBEDDINGS_ENV[2]).filter(|v| !v.trim().is_empty());
     [provider, endpoint, model]
 }
 
-/// Read environment-backed defaults for findings embeddings.
+/// Read environment-backed defaults for knowledge embeddings.
 pub fn embeddings_fallback_from_env_vars() -> [Option<String>; 3] {
     embeddings_fallback_from(|name| std::env::var(name).ok())
 }
@@ -1925,6 +1966,8 @@ pub struct EffectiveSetting {
     pub user: Option<Value>,
     /// The project's own value, when set.
     pub project: Option<Value>,
+    /// The deprecated name the value was read under ([`RENAMED`]); saving writes the new one.
+    pub legacy: Option<&'static str>,
 }
 
 /// Every registered key resolved for the owner, or for one project.
@@ -1989,10 +2032,16 @@ impl Effective {
         project: Option<&[StoredSetting]>,
         defaults: &[(&str, Value)],
     ) -> Self {
+        // `(value, read under the key's old name)`.
         let valid = |rows: &[StoredSetting], spec: &KeySpec| {
-            rows.iter()
-                .find(|r| r.key == spec.key)
-                .and_then(|r| spec.validate(&r.value).ok())
+            let pick = |key: &str| {
+                rows.iter()
+                    .find(|r| r.key == key)
+                    .and_then(|r| spec.validate(&r.value).ok())
+            };
+            pick(spec.key)
+                .map(|v| (v, false))
+                .or_else(|| old_name(spec.key).and_then(pick).map(|v| (v, true)))
         };
         let entries = KEYS
             .iter()
@@ -2001,6 +2050,11 @@ impl Effective {
                 let project = project
                     .filter(|_| spec.per_project)
                     .and_then(|rows| valid(rows, spec));
+                let legacy = match (&project, &user) {
+                    (Some((_, true)), _) | (None, Some((_, true))) => old_name(spec.key),
+                    _ => None,
+                };
+                let (user, project) = (user.map(|(v, _)| v), project.map(|(v, _)| v));
                 let (value, source) = match (&project, &user) {
                     (Some(v), _) => (v.clone(), Source::Project),
                     (None, Some(v)) => (v.clone(), Source::User),
@@ -2019,6 +2073,7 @@ impl Effective {
                     source,
                     user,
                     project,
+                    legacy,
                 }
             })
             .collect();
@@ -2589,9 +2644,11 @@ mod tests {
     #[test]
     fn embeddings_environment_defaults_are_visible_and_user_overridable() {
         let values = [
-            ("AXL_FINDINGS_EMBEDDINGS_PROVIDER", "openai"),
+            ("AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER", "openai"),
+            // The deprecated name is still read, and the new one wins.
             ("AXL_FINDINGS_EMBEDDINGS_ENDPOINT", "http://tei:8080"),
-            ("AXL_FINDINGS_EMBEDDINGS_MODEL", "BAAI/bge-small-en-v1.5"),
+            ("AXL_FINDINGS_EMBEDDINGS_MODEL", "old-model"),
+            ("AXL_KNOWLEDGE_EMBEDDINGS_MODEL", "BAAI/bge-small-en-v1.5"),
         ];
         let fallback = embeddings_fallback_from_env(|name| {
             values
@@ -2604,23 +2661,23 @@ mod tests {
             None,
             &[
                 (
-                    "findings.embeddings_provider",
+                    "knowledge.embeddings_provider",
                     json!(fallback[0].as_deref().unwrap_or("off")),
                 ),
                 (
-                    "findings.embeddings_endpoint",
+                    "knowledge.embeddings_endpoint",
                     json!(fallback[1].as_deref().unwrap_or("auto")),
                 ),
                 (
-                    "findings.embeddings_model",
+                    "knowledge.embeddings_model",
                     json!(fallback[2].as_deref().unwrap_or("auto")),
                 ),
             ],
         );
         for (key, value) in [
-            ("findings.embeddings_provider", "openai"),
-            ("findings.embeddings_endpoint", "http://tei:8080"),
-            ("findings.embeddings_model", "BAAI/bge-small-en-v1.5"),
+            ("knowledge.embeddings_provider", "openai"),
+            ("knowledge.embeddings_endpoint", "http://tei:8080"),
+            ("knowledge.embeddings_model", "BAAI/bge-small-en-v1.5"),
         ] {
             let setting = defaults.get(key).unwrap();
             assert_eq!(setting.source, Source::Default);
@@ -2630,27 +2687,44 @@ mod tests {
         assert_eq!(unset_env, [None, None, None]);
         let unset = Effective::resolve_with_defaults(&[], None, &[]);
         for (key, value) in [
-            ("findings.embeddings_provider", "off"),
-            ("findings.embeddings_endpoint", "auto"),
-            ("findings.embeddings_model", "auto"),
+            ("knowledge.embeddings_provider", "off"),
+            ("knowledge.embeddings_endpoint", "auto"),
+            ("knowledge.embeddings_model", "auto"),
         ] {
             let setting = unset.get(key).unwrap();
             assert_eq!(setting.source, Source::Default);
             assert_eq!(setting.value, json!(value));
         }
         let saved = Effective::resolve_with_defaults(
-            &[row("findings.embeddings_model", json!("custom-model"))],
+            &[row("knowledge.embeddings_model", json!("custom-model"))],
             None,
-            &[("findings.embeddings_model", json!(fallback[2]))],
+            &[("knowledge.embeddings_model", json!(fallback[2]))],
         );
         assert_eq!(
-            saved.get("findings.embeddings_model").unwrap().source,
+            saved.get("knowledge.embeddings_model").unwrap().source,
             Source::User
         );
         assert_eq!(
-            saved.get("findings.embeddings_model").unwrap().value,
+            saved.get("knowledge.embeddings_model").unwrap().value,
             json!("custom-model")
         );
+        // A row under the old name is read while the new key has none; the new key wins.
+        let old = Effective::resolve(
+            &[row("findings.embeddings_model", json!("old-model"))],
+            None,
+        );
+        let e = old.get("knowledge.embeddings_model").unwrap();
+        assert_eq!((e.source, &e.value), (Source::User, &json!("old-model")));
+        assert_eq!(e.legacy, Some("findings.embeddings_model"));
+        let both = Effective::resolve(
+            &[
+                row("findings.embeddings_model", json!("old-model")),
+                row("knowledge.embeddings_model", json!("new-model")),
+            ],
+            None,
+        );
+        let e = both.get("knowledge.embeddings_model").unwrap();
+        assert_eq!((&e.value, e.legacy), (&json!("new-model"), None));
     }
 
     #[test]
@@ -3119,6 +3193,7 @@ mod tests {
                 source: Source::Project,
                 user: None,
                 project: None,
+                legacy: None,
             }],
         };
         let read = eff.schedules();

@@ -63,7 +63,7 @@ id_type!(
     EnrollmentId,
     UsageId,
     DelegationId,
-    /// A note on the findings board (`store::findings`).
+    /// A note on the findings board (`store::knowledge`).
     FindingId,
     /// A standing job: a named, long-lived duty in a project (`store::standing_jobs`).
     StandingJobId,

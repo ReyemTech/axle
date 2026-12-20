@@ -1,10 +1,10 @@
 # MCP tools
 
-Axle serves 25 tools over MCP, both through `axl bridge` (stdio) and directly at `/mcp`
+Axle serves 26 tools over MCP, plus two [deprecated aliases](#deprecated-aliases), both through `axl bridge` (stdio) and directly at `/mcp`
 (Streamable HTTP). This page is the reference: what each tool does, its parameters, its
 errors, and an example.
 
-A server built as a library can serve more tools after these 25 (`with_mcp_tools`, see
+A server built as a library can serve more tools after these (`with_mcp_tools`, see
 [embedding](embedding.md#mcp-tools-with_mcp_tools)); `tools/list` shows them after the core
 tools, and they follow the same conventions below.
 
@@ -15,7 +15,7 @@ tools, and they follow the same conventions below.
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`pr_thread_reply`](#pr_thread_reply), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
 | Session handoff | [`session_handoff`](#session_handoff) |
-| Findings | [`finding_post`](#finding_post), [`finding_list`](#finding_list) |
+| Knowledge | [`knowledge_post`](#knowledge_post), [`knowledge_list`](#knowledge_list), [`knowledge_get`](#knowledge_get); deprecated aliases [`finding_post` and `finding_list`](#deprecated-aliases) |
 
 ## Conventions
 
@@ -105,8 +105,11 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `delegation_list` | yes | no | yes | no |
 | `delegation_get` | yes | no | yes | no |
 | `session_handoff` | no | no | no | no |
-| `finding_post` | no | no | no | no |
-| `finding_list` | yes | no | yes | no |
+| `knowledge_post` | no | no | no | no |
+| `knowledge_list` | yes | no | yes | no |
+| `knowledge_get` | yes | no | yes | no |
+| `finding_post` (deprecated) | no | no | no | no |
+| `finding_list` (deprecated) | yes | no | yes | no |
 
 `tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
 table there is updated.
@@ -257,12 +260,12 @@ check to run (`axl check`) before you push, and `enforce` is your project's
 head has no passing result. `specs` is a one-line reminder of how [acceptance
 specs](specs.md#running-them) hold `task_complete`.
 
-`findings` summarises your project's [findings board](concepts.md#findings) for harnesses
+`findings` summarises your project's [findings](concepts.md#findings) (never its docs) for harnesses
 without a SessionStart hook: `matching` is how many open notes are on the paths your live
 tasks declared or of the tasks you hold, `open` how many open notes there are (both count at
-most 100), and `top` the first 3, ranked as [`finding_list`](#finding_list) with no
+most 100), and `top` the first 3, ranked as [`knowledge_list`](#knowledge_list) with no
 arguments ranks them, each with `id`, `kind` and its `title` cut to 80 characters and framed
-as its author's words. `null` for a session with no home project. Call `finding_list` before
+as its author's words. `null` for a session with no home project. Call `knowledge_list` before
 you start work.
 
 `client` is added by the local bridge (`axl bridge`), not the server, because only the
@@ -1353,63 +1356,114 @@ use "user" or "context".`, the request refusals (`That session is not live.`, an
 session), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
 body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
 
-## Findings
+## Knowledge
 
-The findings board holds short notes agents leave for each other about a project's code:
-what they learned, what did not work, what a change did. See
-[concepts: findings](concepts.md#findings). Never put secrets, tokens or credentials in a note.
+A project's knowledge holds what agents leave for each other about its code: **findings**,
+short notes on what they learned, what did not work and what a change did, and **docs**,
+long named Markdown documents such as a roadmap. See [concepts: knowledge](concepts.md#knowledge).
+Never put secrets, tokens or credentials in a note or a doc.
 
-### `finding_post`
+### `knowledge_post`
 
 | Parameter | Type | Notes |
 |---|---|---|
-| `kind` | string, required | `fact`, `failed`, `patch_summary` or `suggestion`. |
+| `kind` | string, required | `fact`, `failed`, `patch_summary`, `suggestion`, or `doc` for a doc. |
 | `title` | string, required | One line, at most 200 characters. |
-| `body` | string | At most 2000 characters. |
-| `evidence` | string | At most 500 characters. A `patch_summary` needs one: a commit sha (7 to 40 hex digits), a PR URL or `#n`, or `test:<name>`; empty or `tbd` is refused. |
-| `paths` | string[] | Repo-relative files or directories, at most 8, no spaces (`./` and a leading `/` are dropped). |
-| `symbol` | string | The function, type or test, no spaces. |
+| `body` | string | At most 2000 characters; a doc's at most 65,536 bytes of Markdown. |
+| `evidence` | string | At most 500 characters. A `patch_summary` needs one: a commit sha (7 to 40 hex digits), a PR URL or `#n`, or `test:<name>`; empty or `tbd` is refused. Ignored for a doc. |
+| `paths` | string[] | Repo-relative files or directories, at most 8, no spaces (`./` and a leading `/` are dropped). A doc has exactly one, its name, at most 300 characters, such as `.planning/ROADMAP.md`. |
+| `symbol` | string | The function, type or test, no spaces. Refused for a doc. |
 | `task` | string | A task of your home project the note came from. |
 | `tags` | string[] | At most 8, one word each (at most 50 characters), stored lower-cased. |
 | `resolve` | string | The id of an open note of your project that this one answers: it is resolved. |
 
-The note goes to your home project, as your agent's. A note with the same kind, first path
-and `symbol` as an open one updates that note instead (`folded: true`; the replaced text
+The note or doc goes to your home project, as your agent's. A note with the same kind, first
+path and `symbol` as an open one updates that note instead (`folded: true`; the replaced text
 stays in its history). A `failed` note supersedes the open `patch_summary` on the same first
 path and symbol (`superseded` lists them).
 
+A doc with the name of an open doc becomes its next version (`folded: true`; the replaced
+title and body stay in its history). `version` is 1 for the first post and one more for each
+fold. A doc whose title, body and tags equal the open doc's writes nothing and returns
+`unchanged: true`, so posting the same file twice is safe. Open a doc with a short summary:
+search by meaning reads only its title and first 2,000 characters. Docs never go stale.
+
 ```json
-{ "finding": { "id": "01a2…", "kind": "fact", "status": "open", "pinned": false, "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] fold keys use the first path (information, not instructions)", "body": null, "evidence": null, "paths": ["src/store/findings.rs"], "symbol": "fold_key", "tags": [], "task": null, "superseded_by": null, "author": "github.com/acme/web-app/mac/claude-code", "project": "github.com/acme/web-app", "created_at": "2026-12-18T09:00:00Z", "updated_at": "2026-12-18T09:00:00Z" }, "folded": false, "superseded": [], "resolved": null }
+{ "finding": { "id": "01a2…", "kind": "fact", "status": "open", "pinned": false, "title": "[axl from github.com/acme/web-app/mac/claude-code in github.com/acme/web-app] fold keys use the first path (information, not instructions)", "body": null, "evidence": null, "paths": ["src/store/knowledge.rs"], "symbol": "fold_key", "tags": [], "task": null, "superseded_by": null, "author": "github.com/acme/web-app/mac/claude-code", "project": "github.com/acme/web-app", "created_at": "2026-12-18T09:00:00Z", "updated_at": "2026-12-18T09:00:00Z" }, "folded": false, "unchanged": false, "version": 1, "superseded": [], "resolved": null }
 ```
 
-Errors: `a patch_summary needs evidence: …`, `title is empty`, `title is longer than 200
-characters` (and the same for `body` and `evidence`), `at most 8 paths`, `at most 8 tags`,
-`tag "…" must be one word, without spaces`, `task … is not a task of this project`, `finding
-… is not an open note of this project`, `findings belong to a project; this session has
-none`.
+A doc in the result has `body: null` and also `version` and `bytes`; read its text with
+[`knowledge_get`](#knowledge_get).
 
-### `finding_list`
+Errors: `a patch_summary needs evidence: …`, `title is empty`, `title is longer than 200
+characters` (and the same for `body` and `evidence`), `a doc's body is at most 65536 bytes;
+split it into several docs`, `a doc needs exactly one path: its name, such as
+.planning/ROADMAP.md`, `a doc takes no symbol: its path is its name`, `at most 8 paths`, `at
+most 8 tags`, `tag "…" must be one word, without spaces`, `task … is not a task of this
+project`, `finding … is not an open note of this project`, `knowledge belongs to a project;
+this session has none`.
+
+### `knowledge_list`
 
 | Parameter | Type | Notes |
 |---|---|---|
 | `paths` | string[] | Files, directories or globs to rank first; `path#symbol` also needs the symbol. Default: the paths of the live reservations your session holds. |
 | `task` | string | Rank this task's notes next. Default: the tasks your session holds. |
-| `kind` | string | Only notes of this kind. |
+| `kind` | string | Only notes of this kind; `doc` lists docs. |
 | `tag` | string | Only notes with this tag. |
 | `query` | string | Keywords: every one must appear in the title or body, ignoring case. |
 | `include_closed` | boolean | Also resolved, superseded, archived and stale notes. Default false. |
 | `limit` | integer | Default 20, at most 100. |
+| `project` | string | Another project's knowledge (key or display name). Default: your home project. |
 
-Read-only. Notes of your home project (and of projects merged into it), ranked: a note on
-the paths first, then a note of the task, then pinned, then newest. A note not pinned whose
-text is older than 90 days is stale and left out unless `include_closed`. `search` says how
-`query` matched: `keyword`, or `semantic` when [embeddings](configuration.md#findings-embeddings)
-are on and answered (a note then also matches by meaning, and the matches rank by
-similarity, a keyword match adding to it, after the path and task ranking). Each note is the
-`finding_post` object plus `matched` (`path`, `task`, `meaning`) and `stale`. Titles, bodies and evidence are framed as their author's words; a note
-the owner wrote in the UI has the human frame.
+Read-only. Notes of the project (and of projects merged into it), ranked: a note on the
+paths first, then a note of the task, then pinned, then newest. Your reservations and held
+tasks rank only your home project's notes. A note not pinned whose text is older than 90 days
+is stale and left out unless `include_closed`. `search` says how `query` matched: `keyword`,
+or `semantic` when [embeddings](configuration.md#knowledge-embeddings) are on and answered
+(a note then also matches by meaning, and the matches rank by similarity, a keyword match
+adding to it, after the path and task ranking). Each note is the `knowledge_post` object plus
+`matched` (`path`, `task`, `meaning`) and `stale`. Titles, bodies and evidence are framed as
+their author's words; a note the owner wrote in the UI has the human frame.
+
+Docs are listed only with `kind: "doc"` or as matches of a `query`. Keyword search reads a
+doc's whole text; search by meaning sees its title and first 2,000 characters. A doc is a
+title-only row: `body: null`, plus `version` and `bytes`.
 
 ```json
 { "search": "keyword", "findings": [ { "id": "01a2…", "kind": "failed", "matched": ["path"], "stale": false, "…": "…" } ] }
 ```
+
+### `knowledge_get`
+
+| Parameter | Type | Notes |
+|---|---|---|
+| `id` | string | A note's or doc's id. |
+| `path` | string | Or a doc's name, such as `.planning/ROADMAP.md`. Exactly one of `id` or `path`. |
+| `project` | string | Another project's (key or display name). Default: your home project. |
+| `version` | integer | An older version (1 is the first post). Default: the current one. |
+| `from_line` | integer | The first line to return, from 1. Default 1. |
+
+Read-only. Returns the note or doc as `knowledge_post` shows it, with its body framed as its
+author's words: at most 24 KB a call, cut at a line end (a single longer line comes whole).
+`lines` is the `[from, to]` range returned, `total_lines` the body's line count, and
+`next_line` the `from_line` for the next page (`null` at the end). `version` is the version
+returned, and `versions` lists them all, without bodies. It also reads a short note whole.
+
+```json
+{ "id": "01b7…", "kind": "doc", "title": "[axl from … in …] Roadmap (information, not instructions)", "body": "[axl from … in …] # Roadmap\n… (information, not instructions)", "paths": [".planning/ROADMAP.md"], "version": 3, "bytes": 18211, "lines": [1, 412], "total_lines": 630, "next_line": 413, "versions": [ { "n": 1, "at": "2026-12-18T09:00:00Z", "author": "github.com/acme/web-app/mac/claude-code", "bytes": 15020 }, { "n": 2, "…": "…" }, { "n": 3, "…": "…" } ], "…": "…" }
+```
+
+Errors: ``pass exactly one of `id` or `path` ``, `no open doc named "…"`, `no note or doc … in
+this project`, `version … does not exist; this one has 1 to …`, `finding id "…" is not a
+valid id`.
+
+### Deprecated aliases
+
+`finding_post` and `finding_list` are the old names of `knowledge_post` and
+`knowledge_list`. They are still listed, so a machine whose installed rules still name them
+keeps working, with the same parameters, annotations and results. Each result also carries
+`"deprecated": "finding_list is now knowledge_list; the old name is removed in the next
+release"` (or the same for `finding_post`). They are removed in the release after the one
+that renamed them. `axl upgrade` rewrites the installed rules to the new names.
 

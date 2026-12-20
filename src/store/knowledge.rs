@@ -1,8 +1,10 @@
-//! The `findings` area (findings board, step 1): short typed notes agents post per project,
-//! with an append-only history. Both backends hold the same rules, each in one transaction:
+//! The `knowledge` area: short typed notes (findings) and long named documents (`doc`) agents
+//! post per project, with an append-only history. Both backends hold the same rules, each in
+//! one transaction:
 //! - `post_finding` inserts a note, or folds it into the open note of the same project, kind
 //!   and [`fold_key`] (updating it and recording a `folded` event with the replaced values);
-//!   a `failed` note also supersedes the open `patch_summary` with that fold key;
+//!   a `failed` note also supersedes the open `patch_summary` with that fold key; a `doc` post
+//!   whose title, body and tags equal the open doc's writes nothing (`unchanged`);
 //! - `set_finding_status` resolves, archives, pins or unpins, guarded on the current state;
 //! - `set_finding_embedding` stores a vector only while the note's title and body are the
 //!   ones embedded; a fold clears it, so `list_findings_needing_embedding` lists the note
@@ -50,6 +52,7 @@ text_enum!(
         Failed => "failed",
         PatchSummary => "patch_summary",
         Suggestion => "suggestion",
+        Doc => "doc",
     }
 );
 
@@ -117,6 +120,8 @@ pub struct PostedFinding {
     pub folded: bool,
     /// The open `patch_summary` notes a `failed` post superseded.
     pub superseded: Vec<FindingId>,
+    /// A `doc` post equal to the open doc: nothing was written.
+    pub unchanged: bool,
 }
 
 /// A stored note's vector.
@@ -147,6 +152,10 @@ pub struct Finding {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub embedding: Option<FindingEmbedding>,
+    /// 1 for the first post, plus one per fold.
+    pub version: i64,
+    /// The body's length in bytes (a listed doc's `body` is left empty).
+    pub bytes: i64,
 }
 
 /// One history entry of a note.
@@ -176,6 +185,8 @@ pub struct FindingFilter<'a> {
     pub paths: &'a [String],
     /// Every whitespace-separated term, case-insensitive, in title or body.
     pub query: Option<&'a str>,
+    /// Leave `doc` rows out unless `kind` asks for them.
+    pub no_docs: bool,
     pub limit: u32,
 }
 
@@ -217,11 +228,15 @@ pub fn normalise_path(p: &str) -> String {
 
 /// The key notes fold on: the normalised first path, `#`, and the trimmed symbol; `None`
 /// when either is missing or empty. A `%` or `#` in the path is percent-encoded, so no
-/// path and symbol pair spells another's key.
-pub fn fold_key(paths: &[String], symbol: Option<&str>) -> Option<String> {
+/// path and symbol pair spells another's key. A `doc` folds on its name (the first path)
+/// alone, with no `#` part.
+pub fn fold_key(kind: FindingKind, paths: &[String], symbol: Option<&str>) -> Option<String> {
     let path = normalise_path(paths.first()?);
-    let symbol = symbol?.trim();
     let path = path.replace('%', "%25").replace('#', "%23");
+    if kind == FindingKind::Doc {
+        return (!path.is_empty()).then_some(path);
+    }
+    let symbol = symbol?.trim();
     (!path.is_empty() && !symbol.is_empty()).then(|| format!("{path}#{symbol}"))
 }
 
@@ -233,7 +248,16 @@ pub(crate) fn supersedes(kind: FindingKind) -> &'static [FindingKind] {
         FindingKind::Fact => &[FindingKind::Fact],
         FindingKind::PatchSummary => &[FindingKind::PatchSummary],
         FindingKind::Suggestion => &[FindingKind::Suggestion],
+        FindingKind::Doc => &[FindingKind::Doc],
     }
+}
+
+/// A `doc` post that changes nothing of the open doc (title, body, tags) writes nothing.
+pub(crate) fn unchanged(f: &NewProjectFinding<'_>, open: &Finding) -> bool {
+    f.kind == FindingKind::Doc
+        && open.title == f.title
+        && open.body == f.body
+        && open.tags == f.tags
 }
 
 /// The `search` column: title and body, lower-cased as the query terms are.
@@ -334,6 +358,7 @@ mod tests {
     #[test]
     fn fold_key_normalises_the_first_path() {
         let p = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fold_key = |paths: &[String], symbol| fold_key(FindingKind::Fact, paths, symbol);
         assert_eq!(
             fold_key(&p(&["./src\\store/mod.rs", "b"]), Some(" open_store ")),
             Some("src/store/mod.rs#open_store".into())
@@ -347,6 +372,13 @@ mod tests {
             fold_key(&p(&["a#b"]), Some("c")),
             fold_key(&p(&["a"]), Some("b#c"))
         );
+        let doc = |paths: &[String]| super::fold_key(FindingKind::Doc, paths, Some("x"));
+        assert_eq!(
+            doc(&p(&["./.planning/ROADMAP.md"])),
+            Some(".planning/ROADMAP.md".into())
+        );
+        assert_eq!(doc(&p(&["a#b"])), Some("a%23b".into()));
+        assert_eq!(doc(&[]), None);
     }
 
     #[test]

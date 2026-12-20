@@ -1,10 +1,10 @@
-//! The findings board in the UI: the project page's Findings section (kinds and statuses in
-//! words, filters, the owner's Pin, Unpin, Resolve and Archive) and the task page's list.
+//! Knowledge in the UI: the project page's Findings section (kinds and statuses in
+//! words, filters, the owner's Pin, Unpin, Resolve and Archive) and the task page's list. Also its Docs section and the doc page.
 
 use super::*;
 use axle::clock::Clock;
 use axle::domain::{FindingId, ProjectId};
-use axle::service::findings::{PostInput, post};
+use axle::service::knowledge::{PostInput, post};
 use axle::store::{FindingKind, FindingStatus};
 
 async fn note(
@@ -412,4 +412,162 @@ async fn peer_text_is_framed_escaped_and_unstyled() {
         )
         .await;
     assert!(task.attrs(".finding-list [style]", "style").is_empty());
+}
+
+async fn doc(app: &App, by: &Resolved, name: &str, body: &str) -> FindingId {
+    post(
+        &*app.state.store,
+        by.agent.project_id.unwrap(),
+        Some(by.agent.id),
+        PostInput {
+            kind: FindingKind::Doc,
+            title: format!("Title of {name}"),
+            body: Some(body.into()),
+            evidence: None,
+            paths: vec![name.into()],
+            symbol: None,
+            task: None,
+            tags: vec![],
+            resolve: None,
+        },
+        app.clock.now(),
+    )
+    .await
+    .unwrap()
+    .posted
+    .finding
+    .id
+}
+
+#[tokio::test]
+async fn the_docs_section_and_the_doc_page_read_each_version() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let project = a.agent.project_id.unwrap();
+    let empty = app.get(&page_of(project, ""), Some(&cookie)).await;
+    assert!(empty.text().contains("No docs."), "{}", empty.body);
+
+    let id = doc(&app, &a, ".planning/ROADMAP.md", "# Roadmap\n\n- phase one").await;
+    doc(
+        &app,
+        &a,
+        ".planning/ROADMAP.md",
+        "# Roadmap\n\n- phase **two**\n<script>x</script>",
+    )
+    .await;
+    doc(&app, &a, "A.md", "a").await;
+    let page = app.get(&page_of(project, ""), Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    // By name; never among the findings.
+    assert_eq!(
+        select_texts(&page, ".doc-row code"),
+        [".planning/ROADMAP.md", "A.md"]
+    );
+    assert!(rows(&page).is_empty(), "docs are not listed as findings");
+    let meta = select_texts(&page, ".doc-row .finding-meta");
+    assert!(meta[0].starts_with("v2 · "), "{meta:?}");
+    let href = format!("/ui/projects/{project}/docs/{id}");
+    assert!(page.attrs(".doc-row a", "href").contains(&href));
+
+    let current = app.get(&href, Some(&cookie)).await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert!(
+        current.body.contains("<strong>two</strong>"),
+        "markdown rendered"
+    );
+    assert!(
+        !current.body.contains("<script>x</script>"),
+        "raw HTML escaped"
+    );
+    assert!(!current.text().contains("not the current text"));
+    let old = app.get(&format!("{href}?version=1"), Some(&cookie)).await;
+    assert!(
+        old.text().contains("Version 1 of 2 · not the current text"),
+        "{}",
+        old.body
+    );
+    assert!(old.text().contains("phase one"));
+    assert_eq!(
+        app.get(&format!("{href}?version=3"), Some(&cookie))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Not another project's, and not a note.
+    let b = app.agent(WEB_APP, "mac", "codex").await;
+    let other = b.agent.project_id.unwrap();
+    let r = app
+        .get(&format!("/ui/projects/{other}/docs/{id}"), Some(&cookie))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let fact = note(&app, &a, FindingKind::Fact, "a fact", None, None).await;
+    let r = app
+        .get(
+            &format!("/ui/projects/{project}/docs/{fact}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Archive takes it off the list, back to the Docs section.
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{project}/findings/{id}"),
+            Some(&cookie),
+            &form(&csrf, &[("action", "archive")]),
+        )
+        .await;
+    assert_eq!(
+        r.location.as_deref(),
+        Some(format!("/ui/projects/{project}#docs").as_str())
+    );
+    let page = app.get(&page_of(project, ""), Some(&cookie)).await;
+    assert_eq!(select_texts(&page, ".doc-row code"), ["A.md"]);
+}
+
+#[tokio::test]
+async fn a_setting_under_its_old_name_shows_and_reset_clears_it() {
+    use axle::settings::SettingScope;
+    let app = app().await;
+    let cookie = app.login().await;
+    let store = &*app.state.store;
+    store
+        .put_setting(
+            SettingScope::User,
+            "findings.embeddings_model",
+            Some(&serde_json::json!("old-model")),
+            "human",
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    let source = select_texts(
+        &page,
+        "#setting-knowledge\\.embeddings_model .setting-source",
+    );
+    assert_eq!(
+        source,
+        [
+            "Your default, set under its old name findings.embeddings_model; saving writes the new one"
+        ]
+    );
+    axle::service::settings::reset(
+        store,
+        app.clock.now(),
+        SettingScope::User,
+        "knowledge.embeddings_model",
+    )
+    .await
+    .unwrap();
+    let e = axle::service::settings::effective(store, None)
+        .await
+        .unwrap();
+    let m = e.get("knowledge.embeddings_model").unwrap();
+    assert_eq!(
+        (m.source, m.legacy),
+        (axle::settings::Source::Default, None)
+    );
 }

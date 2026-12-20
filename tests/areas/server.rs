@@ -9,10 +9,6 @@ mod common;
 
 #[path = "../events.rs"]
 mod events;
-#[path = "../findings_embeddings.rs"]
-mod findings_embeddings;
-#[path = "../findings_tools.rs"]
-mod findings_tools;
 #[path = "../handoff_service.rs"]
 mod handoff_service;
 #[path = "../heartbeat_calls.rs"]
@@ -39,6 +35,10 @@ mod http_v1;
 mod http_version;
 #[path = "../idle_polls.rs"]
 mod idle_polls;
+#[path = "../knowledge_embeddings.rs"]
+mod knowledge_embeddings;
+#[path = "../knowledge_tools.rs"]
+mod knowledge_tools;
 #[path = "../leader_lease.rs"]
 mod leader_lease;
 #[path = "../mcp_annotations.rs"]

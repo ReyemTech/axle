@@ -1791,9 +1791,9 @@ a.chip:hover { text-decoration: underline; }
 /* Delegations (task page): one row per subagent; the chip's word is the status, its
    outline only echoes it. */
 .finding-filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
-.finding-list { list-style: none; margin: 0; padding: 0; }
-.finding { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--rule); min-width: 0; }
-.finding:last-child { border-bottom: none; }
+.finding-list, .doc-list { list-style: none; margin: 0; padding: 0; }
+.finding, .doc-row { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--rule); min-width: 0; }
+.finding:last-child, .doc-row:last-child { border-bottom: none; }
 .finding-head { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; flex-basis: 100%; min-width: 0; }
 .finding-title { font-weight: 600; }
 .finding-meta { font-size: 12.5px; overflow-wrap: anywhere; }
@@ -2135,3 +2135,8 @@ html:not(.js) [data-js-only] { display: none; }
 .backlog-epic { flex-basis: 100%; margin: 4px 0 0 28px; }
 .backlog-epic > summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); }
 .backlog-children { margin-top: 4px; }
+
+/* Knowledge: the project page's Findings and Docs subsections, and the doc page. */
+.page-index ul ul { padding-left: 10px; }
+.doc-old-version { border: 1px solid var(--rule); border-radius: 3px; padding: 6px 10px; margin: 0 0 8px; }
+.doc-body { overflow-wrap: anywhere; }

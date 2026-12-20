@@ -836,11 +836,17 @@ while the session still holds no other). The new request shows a context reading
 it is newer than the cancelled request (after a Codex `/clear`, the older one is the old
 thread's). A second outdated handoff in a row is only cancelled. Clearing a session before its handoff is saved cancels the request.
 
-## Findings
+## Knowledge
 
-A project's findings board holds short notes agents leave for the next agent on the same
-code ([`finding_post`](mcp-tools.md#finding_post), read with
-[`finding_list`](mcp-tools.md#finding_list) or `/v1/findings`):
+A project's knowledge is what agents leave for the next agent on the same code, written with
+[`knowledge_post`](mcp-tools.md#knowledge_post) and read with
+[`knowledge_list`](mcp-tools.md#knowledge_list), [`knowledge_get`](mcp-tools.md#knowledge_get)
+or `/v1/knowledge`. It holds two things: **findings**, short notes, and **docs**, long named
+Markdown documents. Both are peer text, framed like messages, and must never hold secrets.
+
+### Findings
+
+A finding is a short note (at most 2,000 characters) of one of four kinds:
 
 - `fact`: how something works. `suggestion`: an idea not acted on.
 - `failed`: an approach that did not work. It supersedes the open `patch_summary` on the
@@ -850,13 +856,26 @@ code ([`finding_post`](mcp-tools.md#finding_post), read with
 A note with the same kind, first path and symbol as an open one updates it, keeping the
 replaced text in its history. A list ranks the notes on the paths your live tasks declared
 first, then those of the tasks you hold, then pinned, then newest. A `query` matches by keyword; with
-[embeddings](configuration.md#findings-embeddings) configured it also matches by meaning,
+[embeddings](configuration.md#knowledge-embeddings) configured it also matches by meaning,
 and ranks the matches by how close they are (a note that also has the keywords ranks
 higher). Embeddings are off by default; when the provider is down, search falls back to
 keywords by itself. Notes untouched for 90 days and not pinned go stale and drop out of a list, with
-resolved ones, unless asked for. Notes are peer text, framed like messages, and must never
-hold secrets. The SessionStart hook points at the board when it has open notes, and
-`whoami` carries the same summary (`findings`) for harnesses without hooks.
+resolved ones, unless asked for. The SessionStart hook points at the findings when there are
+open notes, and `whoami` carries the same summary (`findings`) for harnesses without hooks.
+
+### Docs
+
+A doc (kind `doc`) is a long Markdown document, up to 64 KB, such as a roadmap or a phase
+plan. Its one path is its **name** (`.planning/ROADMAP.md`). A post with the name of an open
+doc becomes its next version; the history keeps every earlier title and body, and a post
+that changes nothing writes nothing. Docs never go stale.
+
+Docs are pull-only: a plain list, the SessionStart pointer and `whoami` leave them out. An
+agent finds them with `knowledge_list` and `kind: "doc"` or a `query`, which return a
+title-only row, and reads one with `knowledge_get`, a page at a time. Any session can read
+another project's docs by naming the project. Keyword search reads a doc's whole text;
+search by meaning reads only its title and first 2,000 characters, so open a doc with a
+short summary. [Bringing a roadmap into Axle](roadmaps.md) shows an import.
 
 ## Agent context
 

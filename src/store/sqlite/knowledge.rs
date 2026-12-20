@@ -1,4 +1,4 @@
-//! The findings board (`store::findings` holds the rules).
+//! The findings board (`store::knowledge` holds the rules).
 
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
@@ -6,8 +6,9 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{AgentId, FindingId};
-use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step, supersedes,
+use crate::store::knowledge::{
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
+    supersedes, unchanged,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -18,11 +19,30 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{live_agent, live_project, opt_uuid, ts, uuid_of};
 
+/// Every column but `body` (`body!` or `list_body!` follows), the body's size and the
+/// version (1 plus the folds), of `project_findings f`.
 macro_rules! cols {
     () => {
-        "id, project_id, kind, title, body, evidence, paths, symbol, fold_key, \
-         task_id, tags, status, superseded_by, pinned, author_agent_id, created_at, \
-         updated_at, embedding, embedding_model, embedding_dim"
+        "f.id, f.project_id, f.kind, f.title, f.evidence, f.paths, f.symbol, f.fold_key, \
+         f.task_id, f.tags, f.status, f.superseded_by, f.pinned, f.author_agent_id, \
+         f.created_at, f.updated_at, f.embedding, f.embedding_model, f.embedding_dim, \
+         octet_length(f.body) AS bytes, \
+         (SELECT COUNT(*) FROM project_finding_events e \
+           WHERE e.scope_id = ?1 AND e.finding_id = f.id \
+             AND e.event IN ('posted', 'folded')) AS version, "
+    };
+}
+
+macro_rules! body {
+    () => {
+        "f.body"
+    };
+}
+
+/// A list never reads a doc's body (up to 64 KB each): it comes back empty.
+macro_rules! list_body {
+    () => {
+        "CASE WHEN f.kind = 'doc' THEN '' ELSE f.body END AS body"
     };
 }
 
@@ -59,6 +79,8 @@ fn finding(row: &SqliteRow) -> StoreResult<Finding> {
             row.try_get("embedding_model")?,
             row.try_get("embedding_dim")?,
         )?,
+        version: row.try_get("version")?,
+        bytes: row.try_get("bytes")?,
     })
 }
 
@@ -66,7 +88,8 @@ async fn read(c: &mut SqliteConnection, in_scope: &str, id: &str) -> StoreResult
     sqlx::query(concat!(
         "SELECT ",
         cols!(),
-        " FROM project_findings WHERE scope_id = ?1 AND id = ?2"
+        body!(),
+        " FROM project_findings f WHERE f.scope_id = ?1 AND f.id = ?2"
     ))
     .bind(in_scope)
     .bind(id)
@@ -114,7 +137,7 @@ impl SqliteStore {
     ) -> StoreResult<PostedFinding> {
         let in_scope = self.db.scope();
         let paths: Vec<String> = f.paths.iter().map(|p| normalise_path(p)).collect();
-        let fold = fold_key(&paths, f.symbol);
+        let fold = fold_key(f.kind, &paths, f.symbol);
         let mut tx = self.db.write().await?;
         let project = live_project(&mut tx, in_scope, f.project)
             .await?
@@ -150,6 +173,14 @@ impl SqliteStore {
                 let before = read(&mut tx, in_scope, id)
                     .await?
                     .ok_or_else(|| StoreError::Corrupt(format!("finding {id} vanished")))?;
+                if unchanged(f, &before) {
+                    return Ok(PostedFinding {
+                        finding: before,
+                        folded: false,
+                        superseded: vec![],
+                        unchanged: true,
+                    });
+                }
                 sqlx::query(
                     "UPDATE project_findings
                         SET title = ?3, body = ?4, evidence = ?5, paths = ?6, symbol = ?7,
@@ -265,6 +296,7 @@ impl SqliteStore {
             finding,
             folded: open.is_some(),
             superseded,
+            unchanged: false,
         })
     }
 
@@ -275,11 +307,13 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
+            list_body!(),
             " FROM project_findings f
               WHERE scope_id = ?1
                 AND (project_id = ?2 OR project_id IN
                      (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
                 AND (?3 IS NULL OR kind = ?3)
+                AND (?3 IS NOT NULL OR NOT ?11 OR kind <> 'doc')
                 AND (status = ?4 OR (?4 IS NULL AND (?5 OR status = 'open')))
                 AND (?6 IS NULL OR task_id = ?6)
                 AND (json_array_length(?7) = 0 OR EXISTS
@@ -307,6 +341,7 @@ impl SqliteStore {
         ))
         .bind(json_text(&query_terms(q.query)))
         .bind(i64::from(q.limit))
+        .bind(q.no_docs)
         .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()
@@ -419,7 +454,8 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM project_findings
+            body!(),
+            " FROM project_findings f
               WHERE scope_id = ?1 AND status <> 'archived'
                 AND (embedding_model IS NULL OR embedding_model <> ?2)
               ORDER BY updated_at, id
