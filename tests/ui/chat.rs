@@ -48,7 +48,7 @@ async fn list_shows_agents_with_state_last_line_and_unread() {
     let a = app.agent(INFRA, "mac", "claude-code").await;
     let b = app.agent(INFRA, "linux", "codex").await;
     to_human(&app, &a, "first line from mac", &[]).await;
-    to_human(&app, &a, "second line from mac", &[]).await;
+    to_human(&app, &a, "second **line** from `mac`", &[]).await;
 
     let page = app.get("/ui/chat", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
@@ -61,6 +61,9 @@ async fn list_shows_agents_with_state_last_line_and_unread() {
     );
     assert!(rows[0].contains("2 unread") && rows[0].contains("second line from mac"));
     assert!(rows[0].contains("idle"), "state in words: {rows:?}");
+    // The preview is plain text: no markdown marks.
+    let preview = select_texts(&page, "#chat-rail .chat-row-last");
+    assert_eq!(preview[0], "second line from mac");
     assert!(rows[1].contains("linux · codex") && !rows[1].contains("unread"));
     assert_eq!(
         page.attrs("#chat-rail a", "href")[1],
@@ -388,4 +391,28 @@ async fn the_api_serves_an_agents_own_conversation() {
     assert_eq!(m["options"], serde_json::json!(["Ship", "Wait"]));
     let (status, _) = get(other.agent.id.to_string()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// More than a page of unread: reading the newest page and then Older messages reads them
+/// all, so the counts clear.
+#[tokio::test]
+async fn reading_older_pages_clears_unread() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    for i in 0..51 {
+        to_human(&app, &a, &format!("update {i}"), &[]).await;
+    }
+    assert_eq!(
+        app.state.store.human_unread_counts().await.unwrap().chat,
+        51
+    );
+    let path = format!("/ui/chat/{}", a.agent.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(app.state.store.human_unread_counts().await.unwrap().chat, 1);
+    let older = page.attrs("a[data-chat-older]", "href")[0].clone();
+    let rest = app.get(&older, Some(&cookie)).await;
+    assert_eq!(rest.status, StatusCode::OK, "{}", rest.body);
+    assert!(rest.body.contains("update 0"));
+    assert_eq!(app.state.store.human_unread_counts().await.unwrap().chat, 0);
 }

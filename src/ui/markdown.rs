@@ -293,8 +293,42 @@ fn find_url(s: &str) -> Option<usize> {
     None
 }
 
+/// `src` as one line of plain text: the words markdown renders, without its markup (no
+/// emphasis marks, backticks, link targets or HTML), for previews.
+pub fn plain(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for e in Parser::new_ext(src, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
+        match e {
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            // Blocks end with a space; inline marks (emphasis, links) add nothing.
+            Event::End(
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+            ) => {}
+            Event::End(_) => out.push(' '),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn plain_keeps_the_words_and_drops_the_markup() {
+        assert_eq!(
+            super::plain(
+                "**PR #641** is up: `cargo test` passes.\n\n- [docs](https://x.dev)\n- <b>raw</b>"
+            ),
+            "PR #641 is up: cargo test passes. docs raw"
+        );
+        assert_eq!(
+            super::plain("see [PR](u). un*believ*able"),
+            "see PR. unbelievable"
+        );
+    }
+
     use super::render;
 
     fn r(s: &str) -> String {

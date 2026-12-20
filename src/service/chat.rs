@@ -440,6 +440,16 @@ impl ChatService {
         Ok(self.messages.mark_read(Caller::Human, &ids).await?)
     }
 
+    /// Marks the agent's unread messages among `shown` (a page the human loaded) read;
+    /// returns how many.
+    pub async fn mark_seen(&self, shown: &[ChatMessage]) -> Result<u64, ChatError> {
+        let ids: Vec<MessageId> = shown.iter().filter(|m| m.unread).map(|m| m.id).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.messages.mark_read(Caller::Human, &ids).await?)
+    }
+
     /// Agents' direct messages to the human that are not read yet.
     pub async fn unread(&self) -> Result<u64, ChatError> {
         Ok(self.store.human_unread_counts().await?.chat)

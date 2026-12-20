@@ -71,7 +71,26 @@
     });
   }
 
+  // The chat fits the viewport below the top bar (whose height wraps on a phone): the
+  // log scrolls, the input bar stays on screen, also over the iOS keyboard, which shrinks
+  // the visual viewport but not `100dvh`.
+  function fit() {
+    var chat = document.querySelector(".chat");
+    if (!chat) return;
+    var vv = window.visualViewport;
+    // Pinch-zoom shrinks the visual viewport too: keep the layout height then.
+    var height = vv && vv.scale === 1 ? vv.height : window.innerHeight;
+    var top = chat.getBoundingClientRect().top + window.scrollY;
+    var pad = parseFloat(getComputedStyle(document.getElementById("main")).paddingBottom) || 0;
+    chat.style.setProperty("--chat-fit", Math.max(320, height - top - pad) + "px");
+  }
+  window.addEventListener("resize", fit);
+  // The banners above the page and the wrapping top bar move the chat after load.
+  if (window.ResizeObserver) new ResizeObserver(fit).observe(document.body);
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", fit);
+
   function init() {
+    fit();
     var form = document.querySelector("[data-chat-form]");
     if (form && !form.hasAttribute("data-chat-ready")) {
       form.setAttribute("data-chat-ready", "");
@@ -129,6 +148,7 @@
     }
   });
   document.addEventListener("htmx:afterSettle", function (e) {
+    fit();
     var el = log();
     if (!el) return;
     dedupe();
@@ -141,14 +161,28 @@
     }
   });
 
-  // Sent: clear the box and its draft, then follow the conversation to the new message.
+  // Sent: clear the box and its draft, unless you went on typing while it was sent (then
+  // what you typed since stays, box and draft), and follow the conversation.
+  var sending = {};
+  document.addEventListener("htmx:beforeRequest", function (e) {
+    var form = e.target;
+    if (form.matches && form.matches("[data-chat-form]")) {
+      sending[draftKey(form)] = form.querySelector("[data-chat-body]").value;
+    }
+  });
   document.addEventListener("htmx:afterRequest", function (e) {
     var form = e.target;
-    if (!form.matches || !form.matches("[data-chat-form]") || !e.detail.successful) return;
+    if (!form.matches || !form.matches("[data-chat-form]")) return;
+    var key = draftKey(form);
+    var sent = sending[key];
+    delete sending[key];
+    if (!e.detail.successful) return;
     var body = form.querySelector("[data-chat-body]");
-    body.value = "";
-    grow(body);
-    store(draftKey(form), "");
+    if (body.value === sent) {
+      body.value = "";
+      grow(body);
+      store(key, "");
+    }
     follow = true;
   });
 

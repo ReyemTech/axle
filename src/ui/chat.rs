@@ -224,8 +224,7 @@ async fn rows(
             current: current == Some(s.peer.agent.id),
             peer: peer_view(labels, now, &s.peer),
             last: s.last.as_ref().map(|m| {
-                let flat = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let flat: String = flat.chars().take(90).collect();
+                let flat: String = super::markdown::plain(&m.text).chars().take(90).collect();
                 match m.direction {
                     Direction::ToAgent => format!("You: {flat}"),
                     Direction::FromAgent => flat,
@@ -427,6 +426,12 @@ pub async fn messages(
         )
         .await
         .map_err(chat_error)?;
+    // An older page the human loaded is read too, so more than a page of unread clears.
+    if matches!(page, Page::Before(_))
+        && chat.mark_seen(&conv.messages).await.map_err(chat_error)? > 0
+    {
+        state.ui.pulse.invalidate();
+    }
     let now = state.clock.now();
     let mut labels = Labels::load(&*state.store).await?;
     let peer = peer_view(&labels, now, &peer);
