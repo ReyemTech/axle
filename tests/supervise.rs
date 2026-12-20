@@ -181,7 +181,9 @@ async fn a_child_that_ignores_sigterm_is_killed_after_the_grace() {
     .await
     .expect("killed in time");
     assert_eq!(outcome, Outcome::Stopped);
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    // Under load, the stop timer may be ready before the supervisor first polls it; only the
+    // grace period after SIGTERM is guaranteed.
+    assert!(started.elapsed() >= policy.grace);
     let log: Vec<String> = lines
         .lock()
         .unwrap()
