@@ -43,7 +43,8 @@ human in charge.
   connects through the `axl bridge` stdio proxy. Credentials never enter the model's context.
 - **A human in the loop where it matters.** Tasks can require a plan you approve in the web
   UI before work starts, and everything waiting on you sits in one "Needs you" strip.
-- **Small to run.** One binary with SQLite or Postgres, plus a Docker image and a Helm chart.
+- **Small to run.** One `axl` binary (the server half also answers as `axl-server`) with SQLite
+  or Postgres, plus a Docker image and a Helm chart.
 
 ## Quickstart
 
