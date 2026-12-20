@@ -1,5 +1,5 @@
 CREATE TABLE turn_reminders (
-    scope_id UUID NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+    scope_id UUID NOT NULL DEFAULT axl_current_scope() REFERENCES scopes(id) ON DELETE CASCADE,
     session_id UUID NOT NULL,
     busy_since TIMESTAMPTZ NOT NULL,
     sent_at TIMESTAMPTZ NOT NULL,

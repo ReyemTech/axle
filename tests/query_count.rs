@@ -734,8 +734,9 @@ async fn store_calls_per_route() {
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
     // its agents' sessions and Recent (the shared counts include the unread count). The
     // panel's delivery-health line adds three constant-time reads (follow-ups by day, owner
-    // waits, first push to deployed).
-    budget("home", &overview, 44);
+    // waits, first push to deployed). Busy-silence cards add three constant reads through
+    // the shared top bar: held tasks, live sessions, and open delegations.
+    budget("home", &overview, 47);
     budget("home, boosted", &home_boosted, 19);
     budget("home attention re-fetch", &home_attention, 4);
     budget("home panel re-fetch", &home_panel, 18);

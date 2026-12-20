@@ -118,6 +118,7 @@ pub const PURGE_ORDER: [&str; 83] = [
     "session_handoffs",
     "session_limit_accounts",
     "session_runtime",
+    "turn_reminders",
     "session_tools",
     "setting_events",
     "settings",
