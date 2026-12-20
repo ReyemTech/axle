@@ -1,0 +1,6 @@
+{#- Older messages (with the next "Older messages" link) or the newest ones with the live
+    poll's new cursor out of band (Items, src/ui/chat.rs). -#}
+{% if let Some(o) = older %}<li class="chat-older"><a href="/ui/chat/{{ peer.id }}/messages?before={{ o }}" hx-get="/ui/chat/{{ peer.id }}/messages?before={{ o }}" hx-target="closest li" hx-swap="outerHTML" data-chat-older>Older messages</a></li>{% endif %}
+{% let shell_token = Some(token.clone()) %}{% include "_chat_item_list.html" %}
+{% if let Some(last) = poll %}<div id="chat-poll" hidden hx-swap-oob="true" hx-get="/ui/chat/{{ peer.id }}/messages?after={{ last }}" hx-trigger="sse:inbox delay:200ms, chat-sent from:body, every 30s" hx-target="#chat-log" hx-swap="beforeend"></div>{% endif %}
+{% for (id, r) in receipts %}<p class="chat-receipt muted" id="receipt-{{ id }}" data-receipt="{{ r }}" hx-swap-oob="true">{{ r }}</p>{% endfor %}

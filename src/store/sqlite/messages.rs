@@ -5,12 +5,12 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Actor, Address, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId, TaskId,
-    TokenId,
+    Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId,
+    TaskId, TokenId,
 };
 use crate::store::{
-    AttentionThresholds, InboxFilter, MessageReceipt, PusherNoteRequest, Recipient, StoreError,
-    StoreResult, options_from,
+    AttentionThresholds, ConversationItem, HumanUnread, InboxFilter, MessageReceipt,
+    PusherNoteRequest, Recipient, StoreError, StoreResult, options_from,
 };
 
 use super::SqliteStore;
@@ -783,6 +783,78 @@ impl SqliteStore {
             .iter()
             .map(|row| uuid_of(row.try_get("task_id")?))
             .collect()
+    }
+
+    pub(super) async fn conversation(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConversationItem>> {
+        let in_scope = self.db.scope();
+        // shortcut: walks messages newest first and filters (no index on the sender); fine
+        // for a page, add one if chat reads show up in the store timings. The read state
+        // comes from the message's own recipient rows (the human's, else the agent's).
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            message_cols!(),
+            ", COALESCE(m.from_agent_id, m.to_id) AS conv_agent,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.scope_id = ?1 AND r.message_id = m.id
+                          AND r.recipient_agent_id IS NULL AND r.recipient_session_id IS NULL
+                          AND r.read_at IS NULL AND r.acked_at IS NULL) AS unread,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.scope_id = ?1 AND r.message_id = m.id
+                          AND r.recipient_agent_id IS NOT NULL
+                          AND r.delivered_at IS NOT NULL) AS delivered,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.scope_id = ?1 AND r.message_id = m.id
+                          AND r.recipient_agent_id IS NOT NULL
+                          AND r.acked_at IS NOT NULL) AS acked
+             FROM messages m
+             WHERE m.scope_id = ?1
+               AND ((m.to_kind = 'human' AND m.from_agent_id IS NOT NULL
+                     AND (?2 IS NULL OR m.from_agent_id = ?2))
+                    OR (m.to_kind = 'agent' AND m.from_agent_id IS NULL
+                        AND (?2 IS NULL OR m.to_id = ?2)))
+               AND (?3 IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.scope_id = ?1
+                 AND b.id = ?3))
+             ORDER BY m.seq DESC LIMIT ?4"
+        ))
+        .bind(in_scope)
+        .bind(agent.map(|a| a.to_string()))
+        .bind(before.map(|b| b.to_string()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ConversationItem {
+                    message: message_from(row)?,
+                    agent: uuid_of(row.try_get("conv_agent")?)?,
+                    unread: row.try_get::<i64, _>("unread")? != 0,
+                    delivered: row.try_get::<i64, _>("delivered")? != 0,
+                    acked: row.try_get::<i64, _>("acked")? != 0,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn human_unread_counts(&self) -> StoreResult<HumanUnread> {
+        let (open, chat): (i64, i64) = sqlx::query_as(concat!(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN r.read_at IS NULL AND m.to_kind = 'human'
+                                      THEN 1 ELSE 0 END), 0)",
+            human_open_rows!(),
+            " AND m.from_agent_id IS NOT NULL"
+        ))
+        .bind(self.db.scope())
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(HumanUnread {
+            open: open as u64,
+            chat: chat as u64,
+        })
     }
 
     pub(super) async fn message_receipts(

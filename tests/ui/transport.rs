@@ -1003,9 +1003,9 @@ async fn concurrent_misses_share_one_computation_of_the_counts() {
     let (app, pausing) = app_pausing().await;
     let cookie = app.login().await;
     // No tab open, so nothing is current: every request misses. Hold the first computation
-    // (its unread count, read once per computation) while two more requests arrive.
-    let before = pausing.calls("unread_count");
-    let mut paused = pausing.pause_at("unread_count");
+    // (its unread counts, read once per computation) while two more requests arrive.
+    let before = pausing.calls("human_unread_counts");
+    let mut paused = pausing.pause_at("human_unread_counts");
     let get = || {
         let router = app.router.clone();
         let cookie = cookie.clone();
@@ -1032,9 +1032,13 @@ async fn concurrent_misses_share_one_computation_of_the_counts() {
     for other in others {
         assert_eq!(other.await.unwrap(), StatusCode::OK);
     }
-    assert_eq!(pausing.calls("unread_count") - before, 1, "one computation");
+    assert_eq!(
+        pausing.calls("human_unread_counts") - before,
+        1,
+        "one computation"
+    );
     // A miss after it finished computes again (a finished computation is not reused
     // without a tab open).
     assert_eq!(get().await.unwrap(), StatusCode::OK);
-    assert_eq!(pausing.calls("unread_count") - before, 2);
+    assert_eq!(pausing.calls("human_unread_counts") - before, 2);
 }

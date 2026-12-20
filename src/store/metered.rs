@@ -1975,6 +1975,24 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn conversation(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConversationItem>> {
+        self.timed(
+            "conversation",
+            self.inner.conversation(agent, before, limit),
+        )
+        .await
+    }
+
+    async fn human_unread_counts(&self) -> StoreResult<crate::store::HumanUnread> {
+        self.timed("human_unread_counts", self.inner.human_unread_counts())
+            .await
+    }
+
     async fn human_attention(
         &self,
         limit: u32,

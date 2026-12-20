@@ -12,16 +12,16 @@ use uuid::Uuid;
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CapabilityProfile, CiWrite, CiWritten, ClaimAttempt,
-    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest,
-    InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition,
-    MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow,
-    ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest,
-    ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient, RelateRequest, Related,
-    RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome, RequirementsRequest,
-    Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest, SignalInsert, StageMove,
-    StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert, TaskPush,
-    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
-    UsageWritten, WorkspaceWrite,
+    ClaimRequest, Claimable, Claimant, CompleteRequest, Completed, ConversationItem, DeliveryHook,
+    EditRequest, InFlight, InboxFilter, InsertParentRequest, LinkOutcome, LinkPrRequest,
+    LinkedTransition, MessageReceipt, MoveRequest, Moved, NewEnrollment, NewToken, OutboxCursor,
+    OutboxRow, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer, PriorityOutcome,
+    PriorityRequest, ProjectActivity, ProjectsAdded, PushWrite, RankWrite, Recipient,
+    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, RequirementsOutcome,
+    RequirementsRequest, Reservation, ReviewMarkWrite, ReviewWrite, ReviseTaskEstimateRequest,
+    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
+    TaskFilter, TaskInsert, TaskPush, TransitionRequest, Transitioned, UnblockRule, UsageBatch,
+    UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -2061,6 +2061,19 @@ impl Store for PostgresStore {
 
     async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>> {
         PostgresStore::message_receipts(self, ids).await
+    }
+
+    async fn conversation(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConversationItem>> {
+        PostgresStore::conversation(self, agent, before, limit).await
+    }
+
+    async fn human_unread_counts(&self) -> StoreResult<crate::store::HumanUnread> {
+        PostgresStore::human_unread_counts(self).await
     }
 
     async fn insert_usage(

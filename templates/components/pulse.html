@@ -15,3 +15,9 @@
 {% macro tab_count(p, oob) -%}
 <span id="tab-need-count" class="tab-count"{% if p.need == 0 %} hidden{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{% if p.need > 0 %}{{ p.need }}{% endif %}</span>
 {%- endmacro %}
+
+{#- The Chat tab's count: agents' messages to you not read yet, in words for assistive
+    tech; `oob` swaps it out of band on the pulse's live re-fetch. -#}
+{% macro chat_count(p, oob) -%}
+<span id="tab-chat-count" class="tab-count"{% if p.chat_unread == 0 %} hidden{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{% if p.chat_unread > 0 %}{{ p.chat_unread }}<span class="visually-hidden"> unread</span>{% endif %}</span>
+{%- endmacro %}

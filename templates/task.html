@@ -23,6 +23,7 @@
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}
+      {% if let Some(a) = chat_with %}<a class="chat-link" href="/ui/chat/{{ a }}">Message this agent</a>{% endif %}
       {% if let Some(oh) = owner_handoff %}<span class="owner-handoff">
         {% if let Some(h) = oh.panel %}<span class="agent-handoff">{{ h.chip }}</span> <span class="agent-handoff-why muted">{{ h.why }}</span>{% if h.viewable %} <a class="agent-handoff-view" href="/ui/handoffs/{{ h.id }}">View handoff</a>{% endif %}{% endif %}
         {% if let Some(token) = shell.csrf %}{% if let Some(hid) = oh.live_handoff() %}

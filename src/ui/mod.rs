@@ -21,6 +21,7 @@ pub mod agent_context;
 pub mod assets;
 pub mod auto_merge;
 pub mod capabilities;
+pub mod chat;
 mod checks;
 pub mod components;
 pub mod connect;
@@ -999,6 +1000,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))
         .route("/ui/messages", post(actions::send_message))
+        .route("/ui/chat", get(chat::chat_list))
+        .route("/ui/chat/rail", get(chat::rail))
+        .route("/ui/chat/{agent}", get(chat::chat_page).post(chat::send))
+        .route("/ui/chat/{agent}/head", get(chat::head))
+        .route("/ui/chat/{agent}/messages", get(chat::messages))
         .route("/ui/projects", get(projects::projects))
         .route("/ui/projects/{id}", get(projects::project_page))
         .route("/ui/projects/{id}/rename", post(actions::rename_project))

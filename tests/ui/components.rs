@@ -402,6 +402,7 @@ async fn every_page_renders_through_the_shell() {
         ("/ui/metrics".to_string(), "Metrics"),
         ("/ui/engine".to_string(), "Engine"),
         ("/ui/activity".to_string(), "Activity"),
+        ("/ui/chat".to_string(), "Chat"),
         ("/ui/projects".to_string(), "Projects"),
         ("/ui/tokens".to_string(), "Tokens"),
         ("/ui/settings".to_string(), "Settings"),

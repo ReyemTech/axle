@@ -1,0 +1,15 @@
+{% import "components/ui.html" as ui %}
+{#- The conversation's sticky header (Head, src/ui/chat.rs): who, where, its state in words
+    and its task; the name opens the switcher on a phone. Re-fetched live. -#}
+<header class="chat-head" id="chat-head" hx-get="/ui/chat/{{ peer.id }}/head" hx-trigger="sse:inbox delay:300ms, sse:chat delay:300ms, every 15s" hx-swap="outerHTML">
+  <a class="chat-switch" href="/ui/chat" data-chat-switcher aria-controls="chat-side">All chats</a>
+  <div class="chat-head-who">
+    <h2 class="chat-head-name">{% if let Some(pr) = peer.project %}{% call ui::pill(pr) %}{% endcall %} {% endif %}{{ peer.name }}</h2>
+    <p class="chat-head-meta">
+      <span class="chat-head-state">{% call ui::state(peer.aspect, peer.state) %}{% endcall %}</span>
+      {% if let Some((tid, sid, title)) = peer.task %}{% call ui::chip_nav("task", sid ~ " " ~ title, "/ui/tasks/" ~ tid, "The task this agent holds") %}{% endcall %}{% endif %}
+      {% if let Some(s) = peer.seen %}<span class="muted">seen {{ s }}</span>{% endif %}
+    </p>
+  </div>
+  <p class="chat-working" id="chat-working" aria-live="polite">{% if peer.working %}{{ peer.name }} is working…{% endif %}</p>
+</header>

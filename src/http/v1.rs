@@ -55,6 +55,7 @@ pub fn routes() -> Router<AppState> {
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
         .route("/tasks", get(tasks_list))
+        .route("/conversations/{agent}", get(conversation))
         .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
         .route("/push", post(push))
@@ -81,6 +82,60 @@ pub fn routes() -> Router<AppState> {
             get(super::findings::list).post(super::findings::post),
         )
         .route("/findings/summary", get(super::findings::summary))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationQuery {
+    /// The bearer token's registered session (else the `X-Axl-Session` header).
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// Messages sent before this one (an older page).
+    #[serde(default)]
+    pub before: Option<MessageId>,
+    /// The newest messages after this one.
+    #[serde(default)]
+    pub after: Option<MessageId>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConversationResponse {
+    pub agent: AgentId,
+    /// Oldest first.
+    pub messages: Vec<crate::service::chat::ChatMessage>,
+    /// The `before` cursor of the page before this one.
+    pub older: Option<MessageId>,
+}
+
+/// `GET /v1/conversations/{agent}`: the agent's conversation with the human, in the chat's
+/// neutral shape. An agent reads only its own.
+async fn conversation(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    axum::extract::Path(agent): axum::extract::Path<AgentId>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<ConversationQuery>,
+) -> Result<Json<ConversationResponse>, ApiError> {
+    let caller = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    if caller.agent.id != agent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "a session reads only its own agent's conversation",
+        ));
+    }
+    let page = match (q.before, q.after) {
+        (Some(b), _) => crate::service::chat::Page::Before(b),
+        (None, Some(a)) => crate::service::chat::Page::After(a),
+        (None, None) => crate::service::chat::Page::Latest,
+    };
+    let conv = crate::ui::chat::service(&state)
+        .conversation(agent, page)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(ConversationResponse {
+        agent,
+        messages: conv.messages,
+        older: conv.older,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

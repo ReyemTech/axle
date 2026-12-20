@@ -6,12 +6,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, Address, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId, TaskId,
-    TokenId,
+    Actor, Address, AgentId, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId,
+    TaskId, TokenId,
 };
 use crate::store::{
-    AttentionThresholds, InboxFilter, MessageReceipt, PusherNoteRequest, Recipient, StoreError,
-    StoreResult, options_from,
+    AttentionThresholds, ConversationItem, HumanUnread, InboxFilter, MessageReceipt,
+    PusherNoteRequest, Recipient, StoreError, StoreResult, options_from,
 };
 
 use super::PostgresStore;
@@ -786,6 +786,70 @@ impl PostgresStore {
             .iter()
             .map(|row| Ok(row.try_get::<Uuid, _>("task_id")?.into()))
             .collect()
+    }
+
+    pub(super) async fn conversation(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConversationItem>> {
+        // shortcut: walks messages newest first and filters (no index on the sender); fine
+        // for a page, add one if chat reads show up in the store timings. The read state
+        // comes from the message's own recipient rows (the human's, else the agent's).
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            message_cols!(),
+            ", COALESCE(m.from_agent_id, m.to_id) AS conv_agent,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.message_id = m.id
+                          AND r.recipient_agent_id IS NULL AND r.recipient_session_id IS NULL
+                          AND r.read_at IS NULL AND r.acked_at IS NULL) AS unread,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.message_id = m.id AND r.recipient_agent_id IS NOT NULL
+                          AND r.delivered_at IS NOT NULL) AS delivered,
+               EXISTS (SELECT 1 FROM message_recipients r
+                        WHERE r.message_id = m.id AND r.recipient_agent_id IS NOT NULL
+                          AND r.acked_at IS NOT NULL) AS acked
+             FROM messages m
+             WHERE ((m.to_kind = 'human' AND m.from_agent_id IS NOT NULL
+                     AND ($1::uuid IS NULL OR m.from_agent_id = $1))
+                    OR (m.to_kind = 'agent' AND m.from_agent_id IS NULL
+                        AND ($1::uuid IS NULL OR m.to_id = $1)))
+               AND ($2::uuid IS NULL OR m.seq < (SELECT b.seq FROM messages b WHERE b.id = $2))
+             ORDER BY m.seq DESC LIMIT $3"
+        ))
+        .bind(agent.map(|a| a.as_uuid()))
+        .bind(before.map(|b| b.as_uuid()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ConversationItem {
+                    message: message_from(row)?,
+                    agent: row.try_get::<Uuid, _>("conv_agent")?.into(),
+                    unread: row.try_get("unread")?,
+                    delivered: row.try_get("delivered")?,
+                    acked: row.try_get("acked")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn human_unread_counts(&self) -> StoreResult<HumanUnread> {
+        let (open, chat): (i64, i64) = sqlx::query_as(concat!(
+            "SELECT COUNT(*),
+                    COUNT(*) FILTER (WHERE r.read_at IS NULL AND m.to_kind = 'human')",
+            human_open_rows!(),
+            " AND m.from_agent_id IS NOT NULL"
+        ))
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(HumanUnread {
+            open: open as u64,
+            chat: chat as u64,
+        })
     }
 
     pub(super) async fn message_receipts(

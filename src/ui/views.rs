@@ -3035,6 +3035,8 @@ pub struct Pulse {
     pub live: usize,
     pub blocked: usize,
     pub need: usize,
+    /// Agents' chat messages to the human not read yet (the Chat tab's count).
+    pub chat_unread: u64,
     /// The wake-up kill switch is on.
     pub wake_paused: bool,
     /// Autonomy is on and held in at least one project.
@@ -3112,6 +3114,7 @@ pub(super) async fn pulse_with(
     state: &AppState,
     labels: &mut Labels<'_>,
     need: usize,
+    chat_unread: u64,
 ) -> StoreResult<Pulse> {
     let live_since = state.clock.now() - state.config.presence_stale;
     let live: HashSet<AgentId> = state
@@ -3134,6 +3137,7 @@ pub(super) async fn pulse_with(
         live: live.len(),
         blocked,
         need,
+        chat_unread,
         wake_paused: state.store.server_settings().await?.wake_paused,
         autonomy_held: autonomy.iter().any(|(_, _, held)| *held),
         autonomy,
@@ -3250,14 +3254,17 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 .map(|task| (format!("detail-{task}"), PING.to_string()))
                 .collect());
         }
-        // Wake prompts and their results are for the bridge and the wake log, not a page.
+        // A wake reached a session or its turn settled: an open chat re-reads the agent's
+        // state.
+        Event::WakeResult { .. } | Event::WakeSettled { .. } => {
+            return Ok(vec![("chat".to_string(), PING.to_string())]);
+        }
+        // Wake prompts are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. }
         | Event::AutonomyWakeRequested { .. }
         | Event::WakeCancelled { .. }
-        | Event::WakeResult { .. }
         | Event::ResetRequested { .. }
         | Event::EngineNudge { .. }
-        | Event::WakeSettled { .. }
         | Event::Lagged { .. } => {
             return Ok(Vec::new());
         }

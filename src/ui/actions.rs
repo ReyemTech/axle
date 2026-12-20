@@ -29,7 +29,7 @@ fn see_other(to: &str) -> Response {
     Redirect::to(to).into_response()
 }
 
-fn message_error(e: MessageError) -> UiError {
+pub(super) fn message_error(e: MessageError) -> UiError {
     match e {
         MessageError::BodyTooLarge { limit } => {
             UiError::Invalid(format!("The message is over {limit} bytes."))

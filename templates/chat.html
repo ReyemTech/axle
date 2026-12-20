@@ -1,0 +1,44 @@
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% block title %}{% if let Some(p) = peer %}Chat · {{ p.name }}{% else %}Chat{% endif %}{% endblock %}
+{% block content %}
+{#- Chat (src/ui/chat.rs): the rail of agents, and the open conversation. On a phone the
+    rail is a sheet the header's switcher opens (static/chat.js); without script it is the
+    /ui/chat page. -#}
+<div class="chat{% if peer.is_some() %} has-peer{% endif %}" data-component="chat">
+  <aside class="chat-side" id="chat-side" aria-label="Chats">
+    <div class="chat-side-head">
+      <h1 class="chat-side-title">Chat</h1>
+      <label for="chat-search" class="visually-hidden">Search agents</label>
+      <input id="chat-search" class="chat-search" type="search" placeholder="Search agents" autocomplete="off" data-chat-search>
+      {% if peer.is_some() %}<button type="button" class="secondary chat-side-close" data-chat-switcher-close>Close list</button>{% endif %}
+    </div>
+    {{ rail }}
+  </aside>
+  {% if let Some(p) = peer %}
+  {% let peer = p %}{% let shell_token = shell.csrf.clone() %}
+  <section class="chat-main" aria-label="Conversation with {{ p.name }}" data-chat-agent="{{ p.id }}">
+    {% include "_chat_head.html" %}
+    <ol class="chat-log" id="chat-log" aria-label="Messages">
+      {% if let Some(o) = older %}<li class="chat-older"><a href="/ui/chat/{{ p.id }}/messages?before={{ o }}" hx-get="/ui/chat/{{ p.id }}/messages?before={{ o }}" hx-target="closest li" hx-swap="outerHTML" data-chat-older>Older messages</a></li>{% endif %}
+      {% if items.is_empty() %}<li class="chat-none">{% call ui::empty("No messages with this agent yet. Write the first one below.") %}{% endcall %}</li>{% endif %}
+      {% include "_chat_item_list.html" %}
+    </ol>
+    <div id="chat-poll" hidden hx-get="/ui/chat/{{ p.id }}/messages?after={{ last }}" hx-trigger="sse:inbox delay:200ms, chat-sent from:body, every 30s" hx-target="#chat-log" hx-swap="beforeend"></div>
+    {% if let Some(token) = shell.csrf %}
+    <form class="chat-input" method="post" action="/ui/chat/{{ p.id }}" hx-post="/ui/chat/{{ p.id }}" hx-swap="none" data-chat-form data-chat-draft="{{ p.id }}">
+      {% call ui::csrf(token) %}{% endcall %}
+      <label for="chat-body" class="visually-hidden">Message {{ p.name }}</label>
+      <textarea id="chat-body" name="body" rows="1" required placeholder="Message {{ p.name }}" data-chat-body></textarea>
+      <button type="submit">Send</button>
+    </form>
+    <p class="hint chat-input-hint" data-js-only>Enter sends, Shift+Enter adds a line.{% if p.queues %} {{ p.state }}: your message is queued and delivered at its next step.{% endif %}</p>
+    {% endif %}
+  </section>
+  {% else %}
+  <section class="chat-main chat-pick" aria-label="Conversation">
+    {% call ui::empty("Pick an agent to chat with. Your messages reach every session of it, and wake it when it is idle.") %}{% endcall %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

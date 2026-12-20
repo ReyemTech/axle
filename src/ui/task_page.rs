@@ -84,6 +84,8 @@ pub struct MessageView {
     pub agent_written: bool,
     /// Quick replies the sending agent offered the human (peer text, escaped on render).
     pub options: Vec<String>,
+    /// The agent that wrote it, for "Message this agent".
+    pub from_agent: Option<String>,
 }
 
 impl MessageView {
@@ -131,6 +133,10 @@ pub(super) async fn message_view(
         kind: m.kind.as_str(),
         agent_written: matches!(m.from, Actor::Agent(..)),
         options: m.options.clone(),
+        from_agent: match m.from {
+            Actor::Agent(a, _) => Some(a.to_string()),
+            Actor::Human => None,
+        },
     })
 }
 
@@ -747,6 +753,8 @@ struct TaskPage {
     task: TaskView,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
+    /// The holder's agent, for "Message this agent" (`/ui/chat/{agent}`).
+    chat_with: Option<String>,
     /// What the live region re-fetches: this page, with its pagination cursors.
     refresh: String,
     thread: Vec<MessageView>,
@@ -1745,6 +1753,7 @@ pub(super) async fn render_task_page_with(
                 .hidden("importance", "high")
             }),
         owner_handoff,
+        chat_with: task.owner_agent_id.map(|a| a.to_string()),
         task: view,
         thread,
         events,
