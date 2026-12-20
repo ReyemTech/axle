@@ -300,6 +300,18 @@ pub fn carry_holds(m: &EngineMark, s: &PrSnapshot) -> bool {
         && mark_str(m, CARRIED_TARGET) == Some(s.change.target_branch.as_str())
 }
 
+/// The review carried forward to `s`'s head by a rebase-only push (`record_review_carry`):
+/// the mark that names the head as reviewed and still holds (`carry_holds`), a `CARRY_MARK`
+/// or the old poller's reviewed-head mark. Auto-complete counts it as a review; auto-merge
+/// also needs a clean round on the head it came from (`CARRIED_FROM`).
+pub fn carried_to<'a>(s: &PrSnapshot, marks: &'a [EngineMark]) -> Option<&'a EngineMark> {
+    let head = s.change.head_sha.as_str();
+    marks
+        .iter()
+        .filter(|m| carry_holds(m, s))
+        .find(|m| mark_str(m, REVIEWED_HEAD).is_some_and(|h| same(h, head)))
+}
+
 /// `marks` without the carries that no longer hold for `s` (`carry_holds`).
 pub fn live_marks(s: &PrSnapshot, marks: &[EngineMark]) -> Vec<EngineMark> {
     marks

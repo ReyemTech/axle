@@ -17,7 +17,9 @@
 //! 3. The PR is open, not a draft, and Axle's PR row shows the head the snapshot read.
 //!    Already in the merge queue: satisfied. Removed from the queue at this head: not again.
 //! 4. Proven review: clean as auto-complete reads it (`auto_complete::unclean`), and a clean
-//!    round of the configured reviewer on the head.
+//!    round of the configured reviewer on the head, or one carried to it by a rebase-only
+//!    push (the same patch; `review_round::carried_to`). A PR the queue removed is queued
+//!    again once its new head passes, with no new round after a pure rebase.
 //! 5. No main-red hold on the head, and main is not red.
 //! 6. Low risk (`risk_tiers::classify` on its changed files).
 //! 7. Not a release PR (`release-plz-*`), unless `delivery.auto_merge_release_prs`.
@@ -592,18 +594,14 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     if let Some(why) = unclean(s, p.marks, ctx) {
         return fail(why);
     }
-    let head_lc = head.to_ascii_lowercase();
-    let clean_round =
-        ctx.reviewer.rounds(s).iter().any(|r| {
-            r.clean && !r.sha.is_empty() && head_lc.starts_with(&r.sha.to_ascii_lowercase())
-        });
-    if !clean_round {
+    let Some((review, carried)) = clean_review(s, p.marks, ctx) else {
         return fail(format!(
             "PR #{n} has no clean {} review on head {}",
             ctx.reviewer.name(),
             short(head)
         ));
-    }
+    };
+    let carried = carried.then_some(review);
     // 5. Main.
     if held_on(p.marks, head).is_some() {
         return fail(format!("PR #{n} is held: main was red when its CI failed"));
@@ -709,19 +707,21 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         ));
     }
     // 8. GitHub's merge state.
-    match s.change.merge_state {
-        MergeState::Clean => Gate::Ready {
-            note: approval_evidence,
-        },
-        MergeState::Blocked => Gate::Ready {
-            note: approval_evidence.or_else(|| {
-                Some(format!(
-                    "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
-                ))
-            }),
-        },
-        other => fail(format!("PR #{n} is {} on GitHub", other.as_str())),
-    }
+    let note = match s.change.merge_state {
+        MergeState::Clean => approval_evidence,
+        MergeState::Blocked => approval_evidence.or_else(|| {
+            Some(format!(
+                "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
+            ))
+        }),
+        other => return fail(format!("PR #{n} is {} on GitHub", other.as_str())),
+    };
+    // A carried review is named in the decision, so the audit says why no round was spent.
+    let note = match (carried, note) {
+        (Some(c), Some(n)) => Some(format!("{c}; {n}")),
+        (c, n) => c.or(n),
+    };
+    Gate::Ready { note }
 }
 
 /// `#7, #8, #9`.
@@ -1125,17 +1125,42 @@ fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
     m.members.get(at..at + prefix.len()) == Some(prefix) && unmerged_below(s, ctx).is_none()
 }
 
+/// The reviewer's clean review that proves `s`'s head (gate 4), in words, and whether it was
+/// carried: a clean round on the head, or a clean round carried to it by a
+/// rebase-only push (the same patch, `review_round::carried_to`, as auto-complete reads it).
+/// `None` when there is neither.
+fn clean_review(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<(String, bool)> {
+    let name = ctx.reviewer.name();
+    let rounds = ctx.reviewer.rounds(s);
+    let clean_on = |head: &str| {
+        let head = head.to_ascii_lowercase();
+        rounds
+            .iter()
+            .find(|r| r.clean && !r.sha.is_empty() && head.starts_with(&r.sha.to_ascii_lowercase()))
+    };
+    if let Some(r) = clean_on(&s.change.head_sha) {
+        return Some((format!("clean {name} round on {}", short(&r.sha)), false));
+    }
+    let from = super::review_round::carried_to(s, marks)?
+        .detail
+        .get(super::review_round::CARRIED_FROM)?
+        .as_str()?;
+    clean_on(from)?;
+    Some((
+        format!(
+            "clean {name} review carried from {} (rebase only)",
+            short(from)
+        ),
+        true,
+    ))
+}
+
 /// What the gates read on PR `s`, for the audit: its head, CI, the reviewer's clean round on
 /// it, and the risk verdict with the globs that matched (at most five paths named).
 pub fn evidence(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> String {
     let head = s.change.head_sha.as_str();
-    let head_lc = head.to_ascii_lowercase();
-    let review = ctx
-        .reviewer
-        .rounds(s)
-        .iter()
-        .find(|r| r.clean && !r.sha.is_empty() && head_lc.starts_with(&r.sha.to_ascii_lowercase()))
-        .map(|r| format!("clean {} round on {}", ctx.reviewer.name(), short(&r.sha)))
+    let review = clean_review(s, marks, ctx)
+        .map(|(words, _)| words)
         .unwrap_or_else(|| format!("no clean {} round on the head", ctx.reviewer.name()));
     let verdict = classify(
         &ctx.auto_merge.tiers,
@@ -1576,6 +1601,95 @@ mod tests {
         fails(
             gate_of(&findings, &[], &task, &am(Mode::Shadow, &findings)),
             "no clean Codex review",
+        );
+    }
+
+    #[test]
+    fn gate_four_accepts_a_clean_round_carried_across_a_rebase_after_a_dequeue() {
+        use crate::delivery::engine::decide::review_round::carry_from;
+        let task = Some(link(TaskStatus::Delivering));
+        let (old, new) = ("aaaaaaaa1", "cccccccc3");
+        // Codex reviewed `old` clean (patch `h`), then the queue removed it for a conflict.
+        let mut s = pr(7, "feat/a", "main");
+        s.reviews.items = vec![review(codex(), old, Some(0), AT)];
+        s.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "R1".into(),
+                at: AT,
+                reason: Some("MERGE_CONFLICT".into()),
+                head_sha: Some(old.into()),
+                failed_jobs: vec![],
+                failed_test: None,
+            }),
+        });
+        // The author rebases onto main: a new head, the same patch.
+        s.change.head_sha = new.into();
+        s.change.patch_hash = Some("h".into());
+        let patch = |h: &str, hash: &str, at| {
+            let mut m = mark(
+                &s,
+                "review_round.patch#0",
+                json!({"patch_head": h, "patch_target": "main", "patch_hash": hash,
+                       "patch_seq": 0}),
+                at,
+            );
+            m.head_sha = h.into();
+            m
+        };
+        let before = AT - time::Duration::minutes(1);
+        let marks = vec![patch(old, "h", before), patch(new, "h", AT)];
+        let c = ctx(TaskStatus::Delivering);
+        let carry = carry_from(&s, &c.reviewer.rounds(&s), &marks).expect("a pure rebase carries");
+        let carried = mark(
+            &s,
+            "review_round.carry#0",
+            json!({"reviewed_head": new, "carried_from": carry.from, "carried_at": "x",
+                   "carried_target": "main", "carried_hash": carry.hash}),
+            AT,
+        );
+        let mut with_carry = marks.clone();
+        with_carry.push(carried.clone());
+        let a = am(Mode::Shadow, &s);
+        // No new round: the clean round on `old` carries, and the decision says so.
+        match gate_of(&s, &with_carry, &task, &a) {
+            Gate::Ready { note: Some(n) } => {
+                assert_eq!(n, "clean Codex review carried from aaaaaaa (rebase only)",)
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+        let c = RuleContext {
+            auto_merge: &a,
+            ..ctx(TaskStatus::Delivering)
+        };
+        let audit = evidence(&s, &with_carry, &c);
+        assert!(
+            audit.contains("; clean Codex review carried from aaaaaaa (rebase only);"),
+            "{audit}"
+        );
+        // Without the carry (the engine did not record one) the head waits for a round.
+        fails(gate_of(&s, &marks, &task, &a), "review on head ccccccc");
+        // A carried round with findings is not clean.
+        let mut dirty = s.clone();
+        dirty.reviews.items = vec![review(codex(), old, Some(2), AT)];
+        fails(
+            gate_of(&dirty, &with_carry, &task, &am(Mode::Shadow, &dirty)),
+            "no clean Codex review",
+        );
+        // A push that also changes the patch carries nothing, and a carry recorded for the
+        // old patch no longer holds: it waits for a new clean round.
+        let mut changed = s.clone();
+        changed.change.patch_hash = Some("h2".into());
+        let changed_marks = vec![patch(old, "h", before), patch(new, "h2", AT)];
+        assert_eq!(
+            carry_from(&changed, &c.reviewer.rounds(&changed), &changed_marks),
+            None
+        );
+        let mut stale = changed_marks.clone();
+        stale.push(carried);
+        fails(
+            gate_of(&changed, &stale, &task, &am(Mode::Shadow, &changed)),
+            "review on head ccccccc",
         );
     }
 

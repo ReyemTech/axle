@@ -169,7 +169,7 @@ async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
             draft: s.change.draft,
             ci: s.checks.rollup.as_str(),
             merge_state: s.change.merge_state.as_str(),
-            patch_hash: None,
+            patch_hash: s.change.patch_hash.as_deref(),
             snapshot: &json,
             credential: &s.observed_with,
             taken_at: s.taken_at,
@@ -443,5 +443,81 @@ store_matrix_raw!(
             }
             other => panic!("expected the threads to block, got {other:?}"),
         }
+    }
+);
+
+store_matrix_raw!(
+    a_rebase_only_push_after_a_dequeue_is_queued_again_without_a_new_round,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, _) = stacked(&store, &raw, &clock, &[9]).await;
+        shadow_on(&store, T0, project).await;
+        // Codex reviewed `aaaaaaaa1` clean (patch `hash-a`), and the queue removed it for a
+        // conflict with main.
+        let at = |head: &str, hash: &str, now: OffsetDateTime| {
+            let mut s = snapshot(9, "feat-a", "main", head);
+            s.reviews.items[0].head_sha = Some("aaaaaaaa1".into());
+            s.change.patch_hash = Some(hash.into());
+            s.merge_queue = serde_json::from_value(json!({"entry": null, "removed": {
+                "id": "R1", "at": "2026-12-09T09:01:00Z", "reason": "MERGE_CONFLICT",
+                "head_sha": "aaaaaaaa1"}}))
+            .unwrap();
+            s.taken_at = now;
+            s
+        };
+        store_snapshot(&store, &at("aaaaaaaa1", "hash-a", T0)).await;
+        pass(&store, &clock).run().await;
+        let row = newest(&store, 9).await;
+        assert!(
+            row.reason
+                .contains("removed from the merge queue at this head"),
+            "{}",
+            row.reason
+        );
+        // The author rebases onto main (the same patch) and CI goes green: auto-merge
+        // would queue it again, carrying the clean round; no new round is asked for.
+        clock.advance(Duration::minutes(10));
+        let now = T0 + Duration::minutes(10);
+        raw.execute("UPDATE task_prs SET head_sha = 'cccccccc3' WHERE number = 9")
+            .await;
+        store_snapshot(&store, &at("cccccccc3", "hash-a", now)).await;
+        pass(&store, &clock).run().await;
+        let row = newest(&store, 9).await;
+        assert!(
+            row.reason.starts_with("shadow: would merge #9 (up to #9)")
+                && row
+                    .reason
+                    .contains("clean Codex review carried from aaaaaaa (rebase only)"),
+            "{}",
+            row.reason
+        );
+        let rounds = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("review_round".into()),
+                head_sha: Some("cccccccc3".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !rounds.is_empty()
+                && rounds
+                    .iter()
+                    .all(|r| r.action_kind.is_none() && r.reason.contains("carried forward")),
+            "{rounds:?}"
+        );
+        // A push that also changes the patch waits for a new clean round.
+        clock.advance(Duration::minutes(10));
+        let now = now + Duration::minutes(10);
+        raw.execute("UPDATE task_prs SET head_sha = 'dddddddd4' WHERE number = 9")
+            .await;
+        store_snapshot(&store, &at("dddddddd4", "hash-d", now)).await;
+        pass(&store, &clock).run().await;
+        let row = newest(&store, 9).await;
+        assert!(
+            row.reason.contains("review on head ddddddd"),
+            "{}",
+            row.reason
+        );
     }
 );
