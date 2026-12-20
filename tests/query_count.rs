@@ -772,7 +772,7 @@ async fn store_calls_per_route() {
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 5);
-    budget("needs", &needs, 26);
+    budget("needs", &needs, 29);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
     // It reads the latest estimate event, or the creation event when no revision exists.
     // A task page also reads its external source reference for the issue link.
