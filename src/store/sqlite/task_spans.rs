@@ -9,9 +9,11 @@ use uuid::Uuid;
 
 use crate::domain::{DelegationId, TaskEvent, TaskId};
 use crate::store::{
-    CiStep, NewSpan, SPAN_LABEL_MAX, SpanEnd, SpanLane, SpanPage, SpanStep, SpanTaskState,
-    StoreError, StoreResult, TaskSpan, WaitKind, cap_chars, ci_step, pr_head_ref, pr_ref_prefix,
-    ref_head, same_commit, short_sha, span_follows, span_kind, stage_label, task_span_steps,
+    CiStep, NewSpan, RebuiltSpan, ReplayEnd, SPAN_BACKFILL, SPAN_BACKFILL_VERSION, SPAN_LABEL_MAX,
+    SpanBackfill, SpanEnd, SpanLane, SpanPage, SpanStep, SpanTaskState, StoreError, StoreResult,
+    TaskSpan, WaitKind, cap_chars, ci_step, pr_head_ref, pr_ref_prefix, ref_head,
+    replay_task_events, same_commit, short_sha, span_follows, span_kind, stage_label,
+    task_span_steps,
 };
 
 use super::SqliteStore;
@@ -504,7 +506,200 @@ pub(super) async fn reviews_seen(
     Ok(())
 }
 
+/// Ends the open span `s` names at its source's end (a source end the span missed).
+async fn end_open(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    s: &RebuiltSpan,
+) -> StoreResult<()> {
+    let Some(end) = s.ended_at else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE task_spans SET ended_at = ?6
+          WHERE scope_id = ?1 AND task_id = ?2 AND lane = ?3 AND kind = ?4 AND ref = ?5
+            AND ended_at IS NULL",
+    )
+    .bind(in_scope)
+    .bind(task.to_string())
+    .bind(s.lane.as_str())
+    .bind(&s.kind)
+    .bind(&s.source_ref)
+    .bind(ts::enc(end))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// Rebuilds `task`'s spans from its history (see `Store::backfill_task_spans`). The write
+/// transaction is the database's single writer, so no live writer interleaves.
+async fn backfill_task(c: &mut SqliteConnection, in_scope: &str, task: TaskId) -> StoreResult<()> {
+    let id = task.to_string();
+    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT status, waiting_kind, updated_at FROM tasks WHERE scope_id = ?1 AND id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some((status, waiting, updated)) = row else {
+        return Ok(());
+    };
+    let events = sqlx::query(
+        "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note, payload, created_at
+           FROM task_events WHERE scope_id = ?1 AND task_id = ?2 ORDER BY created_at, id",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *c)
+    .await?
+    .iter()
+    .map(super::tasks::event_from)
+    .collect::<StoreResult<Vec<_>>>()?;
+    let end = ReplayEnd {
+        state: SpanTaskState {
+            status: &status,
+            waiting_kind: waiting.as_deref(),
+        },
+        updated_at: ts::dec(&updated)?,
+    };
+    for s in replay_task_events(&events, Some(end)) {
+        insert(c, in_scope, &s.as_new(task)).await?;
+    }
+    let mut sourced = Vec::new();
+    let waits: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, kind, started_at, ended_at FROM delivery_waits
+          WHERE scope_id = ?1 AND task_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *c)
+    .await?;
+    for (wid, kind, started, ended) in waits {
+        let kind = WaitKind::parse(&kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("delivery wait kind {kind}")))?;
+        let ended = ended.as_deref().map(ts::dec).transpose()?;
+        sourced.push(RebuiltSpan::wait(&wid, kind, ts::dec(&started)?, ended));
+    }
+    let delegations: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, description, created_at, finished_at FROM delegations
+          WHERE scope_id = ?1 AND task_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *c)
+    .await?;
+    for (did, description, started, ended) in delegations {
+        let ended = ended.as_deref().map(ts::dec).transpose()?;
+        sourced.push(RebuiltSpan::delegation(
+            &did,
+            &description,
+            ts::dec(&started)?,
+            ended,
+        ));
+    }
+    let stages: Vec<(String, String)> = sqlx::query_as(
+        "SELECT stage, reached_at FROM task_stages WHERE scope_id = ?1 AND task_id = ?2",
+    )
+    .bind(in_scope)
+    .bind(&id)
+    .fetch_all(&mut *c)
+    .await?;
+    for (stage, at) in stages {
+        sourced.push(RebuiltSpan::stage(&stage, ts::dec(&at)?));
+    }
+    for s in &sourced {
+        insert(c, in_scope, &s.as_new(task)).await?;
+        end_open(c, in_scope, task, s).await?;
+    }
+    Ok(())
+}
+
 impl SqliteStore {
+    pub(super) async fn backfill_task_spans(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<SpanBackfill> {
+        let in_scope = self.db.scope();
+        let batch = {
+            let mut c = self.db.read().await?;
+            let state: Option<(i64, Option<String>)> = sqlx::query_as(
+                "SELECT version, cursor FROM rollup_state WHERE scope_id = ?1 AND domain = ?2",
+            )
+            .bind(in_scope)
+            .bind(SPAN_BACKFILL)
+            .fetch_optional(&mut *c)
+            .await?;
+            let after = match state {
+                Some((SPAN_BACKFILL_VERSION, None)) => {
+                    return Ok(SpanBackfill {
+                        tasks: 0,
+                        done: true,
+                    });
+                }
+                Some((SPAN_BACKFILL_VERSION, cursor)) => cursor,
+                _ => None,
+            };
+            let mut batch: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, created_at FROM tasks
+                  WHERE scope_id = ?1 AND (?2 IS NULL OR created_at > ?2)
+                  ORDER BY created_at, id LIMIT ?3",
+            )
+            .bind(in_scope)
+            .bind(&after)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *c)
+            .await?;
+            // The cursor is a time: the last task's ties join this batch.
+            if let Some((last_id, last_at)) = batch.last().cloned() {
+                let ties: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT id, created_at FROM tasks
+                      WHERE scope_id = ?1 AND created_at = ?2 AND id > ?3 ORDER BY id",
+                )
+                .bind(in_scope)
+                .bind(&last_at)
+                .bind(&last_id)
+                .fetch_all(&mut *c)
+                .await?;
+                batch.extend(ties);
+            }
+            batch
+        };
+        for (id, _) in &batch {
+            let mut tx = self.db.write().await?;
+            backfill_task(&mut tx, in_scope, uuid_of(id)?).await?;
+            tx.commit().await?;
+        }
+        let done = batch.len() < limit as usize;
+        let cursor = if done {
+            None
+        } else {
+            batch.last().map(|(_, at)| at.clone())
+        };
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO rollup_state (scope_id, domain, version, cursor, rebuilt_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (scope_id, domain) DO UPDATE SET
+                 version = excluded.version, cursor = excluded.cursor,
+                 rebuilt_at = excluded.rebuilt_at",
+        )
+        .bind(in_scope)
+        .bind(SPAN_BACKFILL)
+        .bind(SPAN_BACKFILL_VERSION)
+        .bind(cursor)
+        .bind(ts::enc(now))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(SpanBackfill {
+            tasks: batch.len() as u64,
+            done,
+        })
+    }
+
     pub(super) async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>> {
         let rows = sqlx::query(
             "SELECT id, task_id, lane, kind, started_at, ended_at, ref, label

@@ -647,3 +647,193 @@ store_matrix!(pages_of_several_tasks_newest_first, |store: Arc<
     assert_eq!(late, vec![(b, Agent, "work".to_string(), min(5))]);
     assert_eq!(page(&[], None, None, None, 1).await.len(), 1);
 });
+/// Every span of `task`, keyed by source, with its id: what a rerun must leave alone.
+type Full = (
+    uuid::Uuid,
+    SpanLane,
+    String,
+    Option<String>,
+    String,
+    OffsetDateTime,
+    Option<OffsetDateTime>,
+);
+
+async fn full(store: &Arc<dyn Store>, tasks: &[TaskId]) -> Vec<Full> {
+    let mut out = Vec::new();
+    for t in tasks {
+        for s in store.task_spans(*t).await.unwrap() {
+            out.push((
+                s.id,
+                s.lane,
+                s.kind,
+                s.source_ref,
+                s.label,
+                s.started_at,
+                s.ended_at,
+            ));
+        }
+    }
+    out
+}
+
+/// `full` without ids: rebuilt spans get new ones.
+fn shapes(spans: &[Full]) -> Vec<Full> {
+    let mut out: Vec<Full> = spans
+        .iter()
+        .map(|s| {
+            (
+                uuid::Uuid::nil(),
+                s.1,
+                s.2.clone(),
+                s.3.clone(),
+                s.4.clone(),
+                s.5,
+                s.6,
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| (a.5, &a.3).cmp(&(b.5, &b.3)));
+    out
+}
+
+/// Runs the backfill one task per batch until it is done; returns the tasks it read.
+async fn backfill(store: &Arc<dyn Store>) -> u64 {
+    let mut tasks = 0;
+    for _ in 0..20 {
+        let b = store.backfill_task_spans(1, min(500)).await.unwrap();
+        tasks += b.tasks;
+        if b.done {
+            return tasks;
+        }
+    }
+    panic!("the backfill never finished");
+}
+
+store_matrix_raw!(
+    backfill_rebuilds_history_once,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let f = fixture(&store).await;
+        // A planned task that shipped, with two delegations.
+        let shipped = f.task(true).await;
+        f.claim(shipped).await;
+        f.clock.advance(Duration::minutes(5));
+        let (_, plan) = f
+            .service
+            .propose_plan(&f.owner, shipped, "The plan".into(), None)
+            .await
+            .unwrap();
+        f.clock.advance(Duration::minutes(25));
+        f.service.approve_plan(shipped, plan.id).await.unwrap();
+        let hints = [TaskHint::Full(shipped)];
+        for (call, at) in [("c1", 31), ("c2", 32)] {
+            store
+                .record_delegation(&DelegationDispatch {
+                    session: f.owner.session.id,
+                    agent: f.owner.agent.id,
+                    project: None,
+                    call_id: Some(call),
+                    description: "Build the thing",
+                    brief: "brief",
+                    model: None,
+                    subagent_type: None,
+                    isolation: None,
+                    task_hints: &hints,
+                    launch: Some(DelegationLaunch {
+                        harness_agent_id: Some(call),
+                        output_path: None,
+                        completed: false,
+                    }),
+                    now: min(at),
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .delegation_activity(&DelegationActivity {
+                session: f.owner.session.id,
+                harness_agent_id: "c1",
+                agent_type: None,
+                tool: None,
+                start: false,
+                reopen: false,
+                finish: true,
+                output_path: None,
+                now: min(34),
+            })
+            .await
+            .unwrap()
+            .expect("known");
+        f.delivery
+            .link_pr(Caller::Human, shipped, "https://github.com/o/r/pull/7")
+            .await
+            .unwrap();
+        f.clock.advance(Duration::minutes(10));
+        f.service
+            .complete(
+                &f.owner,
+                shipped,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .advance_stage(&StageMove {
+                task: shipped,
+                to: DeliveryStage::Merged,
+                implied: vec![],
+                signal_id: None,
+                detail: None,
+                actor: Actor::Human,
+                token: None,
+                now: min(50),
+                unblock: None,
+            })
+            .await
+            .unwrap();
+        // A task blocked on the owner, then on a vendor, and still being worked.
+        let working = f.task(false).await;
+        f.claim(working).await;
+        f.clock.advance(Duration::minutes(10));
+        f.block(working, WaitingOn::Human).await;
+        f.clock.advance(Duration::minutes(10));
+        f.claim(working).await;
+        f.clock.advance(Duration::minutes(5));
+        f.block(working, WaitingOn::External("vendor".into())).await;
+        f.clock.advance(Duration::minutes(5));
+        f.claim(working).await;
+        // A task nobody touched has no spans.
+        let idle = f.task(false).await;
+        let tasks = [shipped, working, idle];
+
+        let live = full(&store, &tasks).await;
+        let lanes = |l: SpanLane| live.iter().filter(|s| s.1 == l).count();
+        assert_eq!(
+            [SpanLane::Delegation, SpanLane::Delivery, SpanLane::Owner].map(lanes),
+            [2, 2, 3],
+            "{live:?}"
+        );
+        assert!(live.iter().any(|s| s.1 == SpanLane::Agent && s.6.is_none()));
+        // Beside the live writers' spans, the backfill writes nothing.
+        assert_eq!(backfill(&store).await, 3);
+        assert_eq!(full(&store, &tasks).await, live);
+        let again = store.backfill_task_spans(1, min(600)).await.unwrap();
+        assert_eq!((again.tasks, again.done), (0, true));
+
+        // History from before the writers: the same spans, rebuilt.
+        raw.execute("DELETE FROM task_spans").await;
+        raw.execute("DELETE FROM rollup_state WHERE domain = 'task_spans'")
+            .await;
+        assert_eq!(backfill(&store).await, 3);
+        let rebuilt = full(&store, &tasks).await;
+        assert_eq!(shapes(&rebuilt), shapes(&live));
+
+        // Run again from the start: every span is kept as it is.
+        raw.execute("DELETE FROM rollup_state WHERE domain = 'task_spans'")
+            .await;
+        assert_eq!(backfill(&store).await, 3);
+        assert_eq!(full(&store, &tasks).await, rebuilt);
+    }
+);

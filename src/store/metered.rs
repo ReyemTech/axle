@@ -2501,6 +2501,17 @@ impl Store for MeteredStore {
     async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>> {
         self.timed("task_spans", self.inner.task_spans(task)).await
     }
+    async fn backfill_task_spans(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<SpanBackfill> {
+        self.timed(
+            "backfill_task_spans",
+            self.inner.backfill_task_spans(limit, now),
+        )
+        .await
+    }
 
     async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
         self.timed("task_spans_page", self.inner.task_spans_page(q))

@@ -31,8 +31,15 @@ pub(crate) const LIFECYCLE_STALLS: &str = "lifecycle-stalls";
 /// How often `LIFECYCLE_STALLS` runs.
 const STALLS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// Rebuilds the task timeline's spans from history (`Store::backfill_task_spans`).
+pub(crate) const TASK_SPANS_BACKFILL: &str = "task-spans-backfill";
+/// How often `TASK_SPANS_BACKFILL` checks for work; once done, a run is one read.
+const SPANS_BACKFILL_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Tasks per backfill batch.
+const SPANS_BACKFILL_BATCH: u32 = 200;
+
 /// Names an extension cannot register.
-pub(crate) const RESERVED: [&str; 9] = [
+pub(crate) const RESERVED: [&str; 10] = [
     HANDOFF,
     SETTINGS_CACHE,
     GITHUB_APP_CHECKS,
@@ -42,6 +49,7 @@ pub(crate) const RESERVED: [&str; 9] = [
     GITHUB_REPOSITORIES,
     FINDINGS_EMBEDDINGS,
     LIFECYCLE_STALLS,
+    TASK_SPANS_BACKFILL,
 ];
 
 /// The built-in subscribers, registered by `ServerBuilder::new`.
@@ -140,6 +148,37 @@ impl Job for Stalls {
     }
 }
 
+/// Per scope, on workers, in the background: never holds up startup. Each batch's writes
+/// are idempotent, so workers that run it together write each span once; progress is
+/// stored, so a restart resumes.
+struct SpansBackfill;
+
+#[async_trait::async_trait]
+impl Job for SpansBackfill {
+    async fn run(&self, ctx: JobContext) -> Result<(), JobError> {
+        let Some(scope) = ctx.scope else {
+            return Ok(());
+        };
+        let s = &scope.state;
+        let mut tasks = 0;
+        while !ctx.cancel.is_triggered() {
+            let batch = s
+                .store
+                .backfill_task_spans(SPANS_BACKFILL_BATCH, s.clock.now())
+                .await?;
+            tasks += batch.tasks;
+            if batch.done {
+                if tasks > 0 {
+                    eprintln!("axl: task spans: rebuilt from the history of {tasks} task(s); done");
+                }
+                break;
+            }
+            eprintln!("axl: task spans: rebuilt from the history of {tasks} task(s) so far");
+        }
+        Ok(())
+    }
+}
+
 /// What the startup steps found: the built-in jobs to run and the one-off work to start.
 pub(crate) struct Startup {
     pub(crate) jobs: Vec<JobSpec>,
@@ -181,6 +220,15 @@ pub(crate) async fn startup(state: &AppState) -> Startup {
         JobSpec::every(LIFECYCLE_STALLS, STALLS_EVERY, Arc::new(Stalls))
             .on_workers()
             .per_scope(),
+    );
+    jobs.push(
+        JobSpec::every(
+            TASK_SPANS_BACKFILL,
+            SPANS_BACKFILL_EVERY,
+            Arc::new(SpansBackfill),
+        )
+        .on_workers()
+        .per_scope(),
     );
     Startup { jobs, repositories }
 }

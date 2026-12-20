@@ -58,6 +58,7 @@ the App's installations (at most 15 s), then starts under one supervisor:
 | `github-app-checks` | job, daily | a GitHub credential can exist (token, App or `AXL_SECRET_KEY`) |
 | `forge-webhook-prune` | job, hourly | forge webhooks can be verified |
 | `findings-embeddings` | job, every 30 s, on workers, per scope | always; it does nothing until [knowledge embeddings](configuration.md#knowledge-embeddings) are configured |
+| `task-spans-backfill` | job, every 10 min, on workers, per scope | always; rebuilds the task timeline's spans from history written before the timeline existed, 200 tasks a batch, resuming where it stopped, then only checks that it is done |
 | your jobs | job | always |
 | `metrics` | server task | `Server::with_metrics_listener` was given |
 | `leader` | server task | always: the leader campaign; while this replica leads, the wake, handoff and autonomy ticks, the autonomy snapshot publisher, the stats reconciler, the hourly credential refresh and the delivery engine |

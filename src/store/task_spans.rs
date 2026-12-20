@@ -19,11 +19,20 @@
 //!
 //! A span with a `ref` (its source identity) is written once (a unique index); closing a span
 //! only sets its `ended_at` (and, for a CI episode or review round, its label to the result).
+//!
+//! **Backfill** (`Store::backfill_task_spans`): a per-scope worker job rebuilds the spans of
+//! history written before the writers, a batch of tasks per call, each task in its own
+//! transaction under its row lock. It replays the task's events through the same rule
+//! (`replay_task_events`), copies its `delivery_waits`, delegations and `task_stages`, and
+//! writes each span with its live `ref`, so a span a writer already wrote is kept and a rerun
+//! writes nothing. Pushes, CI episodes and review rounds are not rebuilt: no durable per-head
+//! history keys them as the writers do. Progress is a `rollup_state` row (`SPAN_BACKFILL`).
 
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{TaskEvent, TaskEventKind, TaskId};
+use crate::store::WaitKind;
 
 /// A timeline lane: visual grouping, not a task state; lanes overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -309,6 +318,224 @@ fn blocked_label(waiting: Option<&str>) -> String {
     }
 }
 
+/// The `rollup_state.domain` that records the backfill's progress (`Store::backfill_task_spans`):
+/// `cursor` is the `created_at` of the last task read, `NULL` once every task was.
+pub const SPAN_BACKFILL: &str = "task_spans";
+/// The backfill's version: a stored progress of another version starts it over.
+pub const SPAN_BACKFILL_VERSION: i64 = 1;
+
+/// What one backfill batch did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpanBackfill {
+    /// Tasks whose history this call read.
+    pub tasks: u64,
+    /// Every task was read; later calls do nothing.
+    pub done: bool,
+}
+
+/// A span the backfill rebuilt from history, written once by its `source_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuiltSpan {
+    pub lane: SpanLane,
+    pub kind: String,
+    pub source_ref: String,
+    pub label: String,
+    pub started_at: OffsetDateTime,
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+impl RebuiltSpan {
+    pub fn as_new(&self, task: TaskId) -> NewSpan<'_> {
+        NewSpan {
+            task,
+            lane: self.lane,
+            kind: &self.kind,
+            source_ref: Some(&self.source_ref),
+            label: &self.label,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+        }
+    }
+
+    /// A `delivery_waits` episode, as `mirror_waits` writes it. A ready-to-merge wait
+    /// starts when the delivery engine first saw the PR ready, not when it became so.
+    pub fn wait(
+        id: &str,
+        kind: WaitKind,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) -> Self {
+        let label = match kind {
+            WaitKind::ReadyToMerge => "Ready to merge (from when Axle first saw it)",
+            k => k.label(),
+        };
+        Self {
+            lane: SpanLane::Owner,
+            kind: kind.as_str().to_string(),
+            source_ref: id.to_string(),
+            label: label.to_string(),
+            started_at,
+            ended_at,
+        }
+    }
+
+    /// A delegation linked to the task; open while its stop was never seen.
+    pub fn delegation(
+        id: &str,
+        description: &str,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) -> Self {
+        Self {
+            lane: SpanLane::Delegation,
+            kind: span_kind::SUBAGENT.to_string(),
+            source_ref: id.to_string(),
+            label: description.to_string(),
+            started_at,
+            ended_at,
+        }
+    }
+
+    /// A delivery stage's first `task_stages` row, as `stage_reached` writes it.
+    pub fn stage(stage: &str, at: OffsetDateTime) -> Self {
+        Self {
+            lane: SpanLane::Delivery,
+            kind: stage.to_string(),
+            source_ref: stage.to_string(),
+            label: stage_label(stage),
+            started_at: at,
+            ended_at: Some(at),
+        }
+    }
+}
+
+/// The task row the replay ends at: spans it no longer supports end at `updated_at`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayEnd<'a> {
+    pub state: SpanTaskState<'a>,
+    pub updated_at: OffsetDateTime,
+}
+
+/// The suffix of a rebuilt span whose end is the task's last change, not an event.
+pub const END_ESTIMATED: &str = " (end estimated)";
+
+/// The `agent` and block spans `events` (one task's history, in `(created_at, id)` order)
+/// write when replayed through `task_span_steps`, the live writers' rule, so each span has
+/// the `ref` and label the live writer gives it. Events store no status, so each event's
+/// status is the one its kind moves the task to (`replayed_state`). A span still open after
+/// the last event that `end` (the task row now) does not support ends at the row's last
+/// change, labelled as estimated.
+pub fn replay_task_events(events: &[TaskEvent], end: Option<ReplayEnd<'_>>) -> Vec<RebuiltSpan> {
+    let mut out: Vec<RebuiltSpan> = Vec::new();
+    let mut state = ("open", None);
+    let mut last = None;
+    for event in events.iter().filter(|e| span_follows(e.kind)) {
+        state = replayed_state(event, state);
+        let st = SpanTaskState {
+            status: state.0,
+            waiting_kind: state.1,
+        };
+        let steps = task_span_steps(event, Some(st), &open_agent(&out));
+        apply_steps(&mut out, steps, event.at, "");
+        last = Some(event);
+    }
+    if let (Some(end), Some(last)) = (end, last) {
+        // A renewal-like step at the row's state: only its closes apply.
+        let probe = TaskEvent {
+            kind: TaskEventKind::Renewed,
+            ..last.clone()
+        };
+        let closes = task_span_steps(&probe, Some(end.state), &open_agent(&out))
+            .into_iter()
+            .filter(|s| matches!(s, SpanStep::Close { .. }))
+            .collect();
+        apply_steps(&mut out, closes, end.updated_at, END_ESTIMATED);
+    }
+    out
+}
+
+fn open_agent(spans: &[RebuiltSpan]) -> Vec<(SpanLane, String)> {
+    spans
+        .iter()
+        .filter(|s| s.lane == SpanLane::Agent && s.ended_at.is_none())
+        .map(|s| (s.lane, s.kind.clone()))
+        .collect()
+}
+
+fn apply_steps(out: &mut Vec<RebuiltSpan>, steps: Vec<SpanStep>, at: OffsetDateTime, suffix: &str) {
+    for step in steps {
+        match step {
+            SpanStep::Point {
+                lane,
+                kind,
+                source_ref,
+                label,
+            } => out.push(RebuiltSpan {
+                lane,
+                kind,
+                source_ref,
+                label,
+                started_at: at,
+                ended_at: Some(at),
+            }),
+            SpanStep::Open {
+                lane,
+                kind,
+                source_ref,
+                label,
+            } => out.push(RebuiltSpan {
+                lane,
+                kind: kind.to_string(),
+                source_ref,
+                label,
+                started_at: at,
+                ended_at: None,
+            }),
+            SpanStep::Close { lane, kind } => {
+                for s in out
+                    .iter_mut()
+                    .filter(|s| s.lane == lane && s.kind == kind && s.ended_at.is_none())
+                {
+                    s.ended_at = Some(at.max(s.started_at));
+                    s.label.push_str(suffix);
+                }
+            }
+        }
+    }
+}
+
+/// The status and wait kind `event` leaves its task in, from `prev`: what each kind's
+/// transition writes (`service::tasks`, `store::tasks`). Kinds that move nothing keep `prev`.
+fn replayed_state(
+    event: &TaskEvent,
+    prev: (&'static str, Option<&'static str>),
+) -> (&'static str, Option<&'static str>) {
+    use TaskEventKind as K;
+    let payload = |key: &str| event.payload.as_ref().and_then(|p| p.get(key));
+    let waiting = || {
+        let w = payload("waiting_on")?.as_object()?;
+        ["human", "task", "external"]
+            .into_iter()
+            .find(|k| w.contains_key(*k))
+    };
+    match event.kind {
+        K::Created | K::Released | K::ForceReleased | K::RequestApproved => ("open", None),
+        K::Claimed | K::LeaseExpiredTakeover | K::PlanApproved | K::Reopened => ("claimed", None),
+        K::PlanSubmitted | K::PlanChangesRequested => ("planning", None),
+        K::Blocked => ("blocked", waiting()),
+        K::BlockUpdated => ("blocked", waiting().or(prev.1)),
+        // A live holder keeps the task (`reopened: false`); otherwise it reopens.
+        K::Unblocked if payload("reopened").and_then(|v| v.as_bool()) == Some(false) => {
+            ("claimed", None)
+        }
+        K::Unblocked => ("open", None),
+        K::Review | K::ChildrenComplete => ("review", None),
+        K::Done | K::Delivered => ("done", None),
+        K::Cancelled | K::RequestDeclined => ("cancelled", None),
+        _ => prev,
+    }
+}
+
 /// What a CI change on one PR head does to its episode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiStep {
@@ -444,6 +671,117 @@ mod tests {
                 ("close", Agent, "blocked".into())
             ]
         );
+    }
+
+    fn at(e: TaskEvent, m: i64) -> TaskEvent {
+        TaskEvent {
+            at: datetime!(2026-12-19 10:00 UTC) + time::Duration::minutes(m),
+            ..e
+        }
+    }
+
+    fn rebuilt(spans: &[RebuiltSpan]) -> Vec<(SpanLane, &str, i64, Option<i64>, &str)> {
+        let m = |t: OffsetDateTime| (t - datetime!(2026-12-19 10:00 UTC)).whole_minutes();
+        spans
+            .iter()
+            .map(|s| {
+                (
+                    s.lane,
+                    s.kind.as_str(),
+                    m(s.started_at),
+                    s.ended_at.map(m),
+                    s.label.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn replay_rebuilds_work_and_blocks() {
+        use SpanLane::*;
+        use TaskEventKind as K;
+        let human = Some(serde_json::json!({"waiting_on": {"human": true}}));
+        let task = Some(serde_json::json!({"waiting_on": {"task": "t"}}));
+        let events = [
+            at(ev(K::Created, None), 0),
+            at(ev(K::Claimed, None), 1),
+            at(ev(K::Blocked, human), 5),
+            at(ev(K::Claimed, None), 10),
+            at(ev(K::Renewed, None), 12),
+            at(ev(K::Blocked, task), 15),
+            // A live holder gets the task back.
+            at(
+                ev(K::Unblocked, Some(serde_json::json!({"reopened": false}))),
+                20,
+            ),
+            at(ev(K::Review, None), 30),
+        ];
+        let end = ReplayEnd {
+            state: SpanTaskState {
+                status: "review",
+                waiting_kind: None,
+            },
+            updated_at: datetime!(2026-12-19 11:00 UTC),
+        };
+        let spans = replay_task_events(&events, Some(end));
+        assert_eq!(
+            rebuilt(&spans),
+            [
+                (Agent, "work", 1, Some(5), "Agent working"),
+                (Owner, "block", 5, Some(5), "Blocked on the owner"),
+                (Agent, "work", 10, Some(15), "Agent working"),
+                (Agent, "blocked", 15, Some(20), "Blocked on task"),
+                (Agent, "block", 15, Some(15), "Blocked on task"),
+                (Agent, "work", 20, Some(30), "Agent working"),
+            ]
+        );
+        // Each span keeps the live writer's key: the event that opened it.
+        assert_eq!(spans[0].source_ref, events[1].id.to_string());
+        assert_eq!(spans[5].source_ref, events[6].id.to_string());
+    }
+
+    #[test]
+    fn replay_ends_what_the_row_no_longer_supports_as_estimated() {
+        use TaskEventKind as K;
+        let events = [at(ev(K::Created, None), 0), at(ev(K::Claimed, None), 1)];
+        let state = |status| ReplayEnd {
+            state: SpanTaskState {
+                status,
+                waiting_kind: None,
+            },
+            updated_at: datetime!(2026-12-19 10:30 UTC),
+        };
+        // Still claimed: the work stays open.
+        let open = replay_task_events(&events, Some(state("claimed")));
+        assert_eq!(
+            rebuilt(&open),
+            [(SpanLane::Agent, "work", 1, None, "Agent working")]
+        );
+        // Open now with no event saying so: the work ends at the row's last change.
+        let ended = replay_task_events(&events, Some(state("open")));
+        assert_eq!(
+            rebuilt(&ended),
+            [(
+                SpanLane::Agent,
+                "work",
+                1,
+                Some(30),
+                "Agent working (end estimated)"
+            )]
+        );
+    }
+
+    #[test]
+    fn sourced_spans_match_their_writers() {
+        let t = datetime!(2026-12-19 10:00 UTC);
+        let r = RebuiltSpan::wait("w", WaitKind::ReadyToMerge, t, None);
+        assert!(r.label.starts_with("Ready to merge (") && r.lane == SpanLane::Owner);
+        assert_eq!(
+            RebuiltSpan::wait("w", WaitKind::PlanApproval, t, None).label,
+            "Plan approval"
+        );
+        let s = RebuiltSpan::stage("in_pr", t);
+        assert_eq!((s.source_ref.as_str(), s.ended_at), ("in_pr", Some(t)));
     }
 
     #[test]

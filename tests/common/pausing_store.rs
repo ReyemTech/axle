@@ -1964,6 +1964,14 @@ impl Store for PausingStore {
         self.before("task_spans").await;
         self.inner.task_spans(task).await
     }
+    async fn backfill_task_spans(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<SpanBackfill> {
+        self.before("backfill_task_spans").await;
+        self.inner.backfill_task_spans(limit, now).await
+    }
 
     async fn task_spans_page(&self, q: &SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
         self.before("task_spans_page").await;

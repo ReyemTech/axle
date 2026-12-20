@@ -30,7 +30,10 @@ use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{
     DeliveryMerge, DeliveryMergeFilter, DeliveryMergeHunkRange, DeliveryMergeWrite, MergeOutcome,
 };
-use super::{DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, TaskSpan, WaitSample};
+use super::{
+    DeliveryWait, DeliveryWaitFilter, FlowSample, ReadyWaitWrite, SpanBackfill, TaskSpan,
+    WaitSample,
+};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
@@ -2427,6 +2430,13 @@ impl Store for PostgresStore {
 
     async fn task_spans(&self, task: TaskId) -> StoreResult<Vec<TaskSpan>> {
         PostgresStore::task_spans(self, task).await
+    }
+    async fn backfill_task_spans(
+        &self,
+        limit: u32,
+        now: OffsetDateTime,
+    ) -> StoreResult<SpanBackfill> {
+        PostgresStore::backfill_task_spans(self, limit, now).await
     }
 
     async fn task_spans_page(&self, q: &crate::store::SpanPage<'_>) -> StoreResult<Vec<TaskSpan>> {
