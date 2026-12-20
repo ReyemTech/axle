@@ -56,7 +56,7 @@ These are failures, not omissions. Tests must pin each one.
   wake, the wake queue, autonomy pick up and chain, an unblock announcement, and a plan
   approval that leaves the planner holding the task.
 - **Any path that pushes a doc's body into a session that did not ask for it.** Not at
-  SessionStart, not in `whoami`, not in the ranked `finding_list`, not in `task_get`.
+  SessionStart, not in `whoami`, not in the ranked `knowledge_list`, not in `task_get`.
 
 ## Approaches considered
 
@@ -99,7 +99,7 @@ working against the new server. The migration carries `-- axl:rebuild <why>` and
 
 Findings already fold a note onto the open note with the same kind, first path and symbol,
 keep the replaced text in `project_finding_events.previous`, hold an embedding per note, and
-have a UI panel, `/v1/findings` and two MCP tools. A doc is the same thing with a longer
+have a UI panel, `/v1/knowledge` and two MCP tools. A doc is the same thing with a longer
 body and a name. The cost is one `CHECK` widening, a second body limit, and a rule that the
 body is never listed.
 
@@ -177,8 +177,114 @@ Each PR updates the user docs for what it changes, in the same change:
 |---|---|
 | 1 | `docs/concepts.md` (status table, state diagram, new "Backlog" section, the plan gate, pick up and wake sections say backlog is excluded), `docs/mcp-tools.md` (`task_create`, `task_claim` errors, `task_list`, the task object), `docs/http-api.md` (`GET /v1/tasks` status values) |
 | 2 | `docs/web-ui.md` (Backlog page, nav, task page actions, New task), `DESIGN.md` (Navigation, the backlog row, the quiet tab count), `PRODUCT.md` (surfaces, vocabulary) |
-| 3 | `docs/concepts.md` (Findings: docs), `docs/mcp-tools.md` (`finding_post`, `finding_list`, new `finding_get`, the tool count), `docs/http-api.md` (`/v1/findings`), `docs/web-ui.md` (Docs section and page), `docs/configuration.md` (embeddings: what is embedded for a doc), and the "25 tools" count in `README.md`, `docs/README.md`, `docs/architecture.md`, `AGENTS.md` |
+| 0 | Every page that names the area, the tools, the route or the settings: `docs/concepts.md`, `docs/mcp-tools.md` (new names, the two deprecated aliases, the tool count), `docs/http-api.md`, `docs/configuration.md` (new keys and env names, old ones marked deprecated), `docs/web-ui.md`, `docs/harnesses/claude-code.md`, `docs/embedding.md`, `docs/architecture.md`, `deploy/helm/axle/README.md`, and the tool count in `README.md`, `docs/README.md`, `AGENTS.md` |
+| 3 | `docs/concepts.md` (Knowledge: docs), `docs/mcp-tools.md` (`knowledge_post`, `knowledge_list`, new `knowledge_get`, the tool count), `docs/http-api.md` (`/v1/knowledge`), `docs/web-ui.md` (Docs section and page), `docs/configuration.md` (embeddings: what is embedded for a doc), and the "25 tools" count in `README.md`, `docs/README.md`, `docs/architecture.md`, `AGENTS.md` |
 | 4 | A new `docs/roadmaps.md` (how to bring a roadmap in), linked from `docs/README.md` |
+| 5 | The same pages as PR 0: the deprecated names are removed from them |
+
+## Part 0: Findings become Knowledge
+
+The owner chose the full rename over a second section under the old name. With docs in it,
+the store holds more than findings, and the name agents and the owner see should say so. A
+short note is still called a **finding**: it is one kind of knowledge, and a doc is the
+other. So the area, the tools, the route, the settings and the modules are renamed; the
+word for a note, its result fields and its tables are not.
+
+This is its own PR (PR 0), before any feature work, so nothing new lands under the old
+names and no feature PR carries a rename.
+
+### What is renamed
+
+| Surface | Old | New | Old name during the alias release |
+|---|---|---|---|
+| MCP tools | `finding_post`, `finding_list` | `knowledge_post`, `knowledge_list` (and `knowledge_get` in PR 3) | Listed and working, as deprecated aliases |
+| `/v1` | `/v1/findings`, `/v1/findings/summary` | `/v1/knowledge`, `/v1/knowledge/summary` | Served by the same handlers |
+| Settings | `findings.embeddings_provider`, `_endpoint`, `_model`, `_region` | `knowledge.embeddings_*` | Still read; the new key wins |
+| Environment defaults | `AXL_FINDINGS_EMBEDDINGS_PROVIDER`, `_ENDPOINT`, `_MODEL` | `AXL_KNOWLEDGE_EMBEDDINGS_*` | Still read; the new name wins |
+| UI | **Findings** section of the project page | **Knowledge**, with **Findings** and (PR 3) **Docs** | The old anchor and URLs redirect |
+| Installed text | `finding_*` in `src/install/instructions.md`, the skill text, the hook's SessionStart pointer | `knowledge_*` | Older installs keep their text; the aliases serve it |
+| Code | `service::findings`, `store::findings` and both backends' `findings.rs`, `mcp::findings`, `ui::findings`, `http::findings`, `tests/findings_*.rs` | `…::knowledge`, `tests/knowledge_*.rs` | n/a |
+
+**Not renamed:**
+
+- **Tables and columns.** `project_findings` and `project_finding_events` keep their names.
+  No migration in this PR.
+- **The row types.** `Finding`, `FindingKind`, `FindingStatus` and the rest stay: the row is
+  a finding or a doc, in a table of that name. Rename a type only where it names the area
+  and the change is mechanical (the service's error type, the UI panel struct).
+- **Result fields.** `finding` and `findings` in tool results, and `findings` in `whoami`
+  and the summary route, keep their names: they hold findings. Old and new tool names return
+  the same shape, so nothing that reads a result changes.
+- **Task events, statuses, kinds.** Stored text values are unchanged.
+
+### Aliases, and how an older client keeps working
+
+An agent machine upgrades on its own schedule (`axl upgrade`), so for a while the server is
+newer than the rules text, the hook and the bridge on some machines.
+
+- **Older rules text, newer server.** The installed rules on that machine still say
+  `finding_list`. A harness only lets a model call a tool that `tools/list` returns, so the
+  aliases must be **listed**, not merely accepted. Each alias is a real tool whose
+  description is one line ("Deprecated: use `knowledge_list`. Removed in the next
+  release.") and whose handler is the new tool's.
+- **Older hook, newer server.** The hook reads `/v1/findings/summary`. The alias route
+  answers it.
+- **Newer hook, older server.** The hook asks `/v1/knowledge/summary`; on `404` it falls
+  back to `/v1/findings/summary` for the alias release. Hooks are fail-open either way.
+- **Older bridge.** The bridge forwards tool calls by name and lists what the server lists;
+  it needs no change.
+
+**Tool counts.** The pinned counts follow the PRs: 25 today; 27 after PR 0 (25 core tools,
+two of them under new names, plus 2 listed aliases); 28 after PR 3 (`knowledge_get`); 26
+after PR 5 removes the aliases. The tests pin the total, and one new test pins the alias
+list itself: exactly `finding_post` and `finding_list`, each dispatching to the same handler
+and carrying the same annotations as its new name. The docs say "25 tools (26 with
+`knowledge_get`), plus two deprecated aliases" and list the aliases in their own short
+section. The aliases cost every session two one-line descriptions for one release.
+
+**How the deprecation is surfaced.**
+
+- A call through an alias succeeds and its result carries
+  `"deprecated": "finding_list is now knowledge_list; the old name is removed in the next release"`.
+- A request to an alias route succeeds with a `Deprecation: true` header.
+- A stored old settings key shows on the Settings page as "set under its old name
+  `findings.embeddings_model`"; saving writes the new key.
+- An old environment name is logged once at start, as `AXL_DONE_AUTO_ACK_DAYS` is today.
+- `docs/mcp-tools.md`, `docs/http-api.md` and `docs/configuration.md` mark each old name
+  deprecated and name the release that removes it. The changelog entry comes from the
+  commit.
+
+### Settings and environment
+
+Settings are a registry in `src/settings.rs` (one entry per key) with values stored as rows
+keyed by the key text, per project or as the owner's default. The four embeddings entries
+are renamed in the registry. The old keys are not registry entries any more; a lookup of a
+`knowledge.embeddings_*` key that finds no row reads the row of its old name before the
+default. No data migration: reading both is enough, an older pod mid-rollout still finds
+its rows, and PR 5 deletes the leftovers. `settings_get` returns the new keys only.
+
+The defaults come from the environment at start (`AXL_FINDINGS_EMBEDDINGS_PROVIDER`,
+`_ENDPOINT`, `_MODEL`, read into `EMBEDDINGS_*` in `src/settings.rs`). The new names are
+read first and the old ones as a fallback. The Helm chart sets them in
+`deploy/helm/axle/templates/deployment.yaml` and `worker-deployment.yaml`, from the chart's
+`embeddings.*` values (the bundled TEI service). For the alias release the chart sets
+**both** names, so a newer chart with an older image, or the reverse, still wires TEI. The
+chart's values keep their names (`embeddings.*`): they never said "findings".
+`tests/helm.sh` and the chart README follow.
+
+### Installed instructions and fixtures
+
+`src/install/instructions.md`, the Claude Code skill text and the hook's pointer text switch
+to `knowledge_*`. The harness fixtures under `tests/fixtures/harness/**` are regenerated in
+the same PR (they hold the installed text verbatim). A machine that has not upgraded keeps
+the old text and works through the aliases; `axl upgrade` rewrites it.
+
+### Commit type
+
+**`refactor:`, without `!`.** With listed aliases, alias routes, old settings keys and old
+environment names all still honoured, nothing stops working for an older client or an
+existing deployment. (`refactor` starts a release, which is wanted: the alias release must
+be a real release.) PR 5, which removes the old names, is the breaking one: `refactor!:`.
 
 ## Part 1: Backlog
 
@@ -510,11 +616,11 @@ about 3 MB of history, which is acceptable; add pruning if a doc outgrows that.
 
 ### Pull-only
 
-- **SessionStart and `whoami`.** The findings summary (`service::findings::summary`) is
+- **SessionStart and `whoami`.** The findings summary (`service::knowledge::summary`) is
   built from the default list, which excludes docs, so it is unchanged and adds no query.
   Docs are not mentioned at session start. An agent learns of a doc from the task it works
   on (`task_get` lists the task's `docs` by name) or by asking.
-- **`finding_list`.** Without `kind: "doc"` and without `query`, docs are not listed. With
+- **`knowledge_list`.** Without `kind: "doc"` and without `query`, docs are not listed. With
   `kind: "doc"`, or as matches of a `query`, a doc is a title-only row: `id`, `kind`, name
   (`paths`), framed `title`, `tags`, `author`, `updated_at`, `version`, `bytes`, `matched`,
   and `body: null`. The store query must not read doc bodies from the database for a list
@@ -524,12 +630,12 @@ about 3 MB of history, which is acceptable; add pruning if a doc outgrows that.
 
 ### MCP tools
 
-**Writing: `finding_post` with `kind: "doc"`.** No new write tool. The post already
+**Writing: `knowledge_post` with `kind: "doc"`.** No new write tool. The post already
 validates, folds, records history, resets the embedding and frames the result; a `doc_put`
 would be the same call under another name. The `body` limit is by kind. The result carries
 `version` and `unchanged`.
 
-**Reading: one new tool, `finding_get`.** A read needs things `finding_list` should not
+**Reading: one new tool, `knowledge_get`.** A read needs things `knowledge_list` should not
 grow: one finding by id or name, a version, and paging.
 
 | Parameter | Type | Notes |
@@ -545,23 +651,24 @@ Read-only. Returns the finding object with its body, framed as its author's word
 (null at the end), `version`, and `versions` (`[{ n, at, author, bytes }]`, no bodies). It
 also reads a short note whole, which nothing does today except the list.
 
-Why a new tool and not a parameter on `finding_list`: a list that sometimes returns one
+Why a new tool and not a parameter on `knowledge_list`: a list that sometimes returns one
 long paged body is two tools in one schema, and its description would have to explain both
 to every session. Why not a `doc_get`/`doc_put` pair: two tools for what one does.
 
-**Cost of the 26th tool.** The count is pinned in two tests (`tool_count_unchanged` in
+**Cost of the new tool.** The tool count is pinned in two tests (`tool_count_unchanged` in
 `tests/mcp_tools.rs`, and `tests/server_builder/mcp.rs`), in `tests/mcp_annotations.rs`
 (the new tool needs its read-only annotation), and in prose in five files (see Docs to
 update). Every session pays for one more tool description, so keep it to two sentences.
-Do not edit `src/install/instructions.md` for it: that text is installed into every harness
-and has fixtures under `tests/fixtures/harness/`; the tool descriptions are enough.
+The counts through the rename are under [Part 0](#part-0-findings-become-knowledge).
+`knowledge_get` ships under its new name only: it never existed as `finding_get`, so it
+needs no alias.
 
 **Why `project` on the read.** Docs must be readable from any machine. A session's home
 project comes from its folder, and a machine without the checkout has no session there.
 Reads by project name are already how such a session reads tasks. Writes stay home-project
-only, as for all findings. `finding_list` gains the same optional `project`.
+only, as for all knowledge. `knowledge_list` gains the same optional `project`.
 
-`/v1/findings` follows the same service: `POST` takes `kind: "doc"`, `GET` follows the list
+`/v1/knowledge` follows the same service: `POST` takes `kind: "doc"`, `GET` follows the list
 rule. No new route.
 
 ### Linking tasks to docs
@@ -595,10 +702,8 @@ block it: the roadmap view can read it with a scan or normalise it then.
   already gets the human frame (author `None`), so an editor later is a form that posts a
   fold as the owner to a `POST` on the same path. Nothing in this design stores rendered
   HTML or assumes the author is an agent.
-- **Naming.** The area keeps the name **Findings**; **Docs** is a second section. A rename
-  to "Knowledge" is not cheap enough to be worth it: Findings is not a nav item, only a
-  section title, and renaming it touches `web-ui.md`, tests and anchors for no gain. The MCP
-  tools keep the `finding_` prefix.
+- **Naming.** The area is **Knowledge**, with two sections, **Findings** (the short notes)
+  and **Docs**. See [Part 0](#part-0-findings-become-knowledge).
 
 ## Part 3: The first import
 
@@ -614,7 +719,7 @@ first agent. Every machine with a clone lands on the same project; no pin
 its files exist only on `creed` and why they go to Axle as docs.
 
 **Docs.** For each file under `.planning/` worth keeping (PROJECT.md, ROADMAP.md, STATE.md,
-requirements, research, each phase's context and plans), the agent calls `finding_post`
+requirements, research, each phase's context and plans), the agent calls `knowledge_post`
 with `kind: "doc"`, the file's path as the name, its first heading as the title, the file
 as the body, and tags such as `gsd`, `roadmap`, `phase-03`. It checks each file for secrets
 first: findings must never hold them. A file over 64 KB is split at top-level headings into
@@ -645,6 +750,13 @@ version.
 
 Each PR is mergeable on its own and useful without the next.
 
+0. **Knowledge rename** (`refactor`). Part 0, and nothing else: new tool names with two
+   listed aliases, `/v1/knowledge` with the old route as an alias, the settings and
+   environment fallbacks, the chart setting both names, the UI area name, the installed text
+   and its fixtures, the module renames, the docs. No migration, no behaviour change. Tests:
+   the alias list and its dispatch; an old settings row and an old environment name are
+   read, and the new one wins; the hook's `404` fallback; `tests/helm.sh`.
+
 1. **Backlog status and gates** (`feat`). Both rebuild migrations and `tasks.plan_only`;
    `TaskStatus::Backlog`; `task_create { backlog }`; the inherit and move rules;
    `ClaimOutcome::InBacklog`; the `plan_only` claim rule and the plan-only approval;
@@ -664,19 +776,29 @@ Each PR is mergeable on its own and useful without the next.
    the epic rows, the New task checkbox, the Plan only marks on the board and Needs you.
    UI tests in `tests/ui/backlog.rs`; the board-reads-no-backlog test; `bench_ui` updated.
 3. **Docs** (`feat`). `FindingKind::Doc` and its rules (key, cap, no staleness, unchanged
-   post, title-only lists, embedding input); `finding_get`; `project` on the reads;
+   post, title-only lists, embedding input); `knowledge_get`; `project` on the reads;
    `tasks.docs` with `task_create`/`task_update`/`task_get`; the Docs section, the doc page
    and the task page row. Store-matrix tests for the fold, the unchanged post, versions and
    the body-less list; a test that `whoami`'s summary and the default list never carry a
    doc.
 4. **Roadmap notes** (`docs`). `docs/roadmaps.md`, then the `mcp-canada` import as its own
    Axle task.
+5. **Remove the old names** (`refactor!`, a contract step). At least one release after
+   PR 0's release, and after every agent machine has run `axl upgrade`: the two alias tools,
+   the `/v1/findings` routes, the hook's fallback, the old settings keys (their fallback
+   read, and a migration that deletes their leftover rows, marked `-- axl:contract` with
+   `contract` in its file name), the old environment names in the binary and the chart.
+   The tool count test goes to 26.
 
-PR 2 needs PR 1. PR 3 needs only PR 1's `CHECK` widening, and is otherwise independent of
+Order: 0, 1, 2, 3, 4, then 5 a release later. PR 0 touches the findings modules and PR 1
+the task modules, so they can be built in parallel, but PR 0 merges first so PR 3 builds on
+the new names. PR 2 needs PR 1. PR 3 needs PR 0 and PR 1's `CHECK` widening, and is otherwise independent of
 1 and 2 (the Backlog page shows doc names once both are in). PR 4 needs 1 and 3 deployed.
 
 ## Left to the builder
 
+- Which `Finding*` type names change in PR 0 (only those that name the area), and the
+  redirects for the old UI anchor.
 - Migration timestamps and the exact column and index list of each SQLite rebuild.
 - Whether `count_tasks` by status needs an index on either backend.
 - How `task_list` leaves backlog tasks out by default (a `TaskFilter` field is the obvious
@@ -690,7 +812,7 @@ PR 2 needs PR 1. PR 3 needs only PR 1's `CHECK` widening, and is otherwise indep
   is right).
 - The wording of every new message, error and label, within the rules of `DESIGN.md`.
 - The page size of the Backlog page (suggest 200 items a project with **Show more**).
-- Line-based paging in `finding_get` for a single line longer than a page.
+- Line-based paging in `knowledge_get` for a single line longer than a page.
 
 ## Future work
 
