@@ -622,6 +622,24 @@ impl Transport {
                 Ok((body, next))
             }
             Err(ObserveError::NoCredential) => {
+                let cred_key = "anonymous".to_string();
+                let repo_key = repo_key(repo);
+                self.served_by
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(repo_key.clone(), cred_key.clone());
+                self.served_names
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(repo_key, "anonymous".to_string());
+                let lane = self.lane(&cred_key);
+                let _permit = lane
+                    .permits
+                    .acquire()
+                    .await
+                    .map_err(|_| ObserveError::Transient("transport closed".into()))?;
+                let percent = self.percent_for(&cred_key).percent;
+                let _reservation = lane.precheck(Api::Rest, self.clock.now(), percent)?;
                 let key = ("anonymous".to_string(), url.clone());
                 let cached = self
                     .etags
@@ -636,16 +654,30 @@ impl Transport {
                     .header("X-GitHub-Api-Version", REST_API_VERSION);
                 if let Some(c) = &cached {
                     request = request.header(IF_NONE_MATCH, c.etag.clone());
+                    lane.state().conditional += 1;
                 }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|_| ObserveError::Transient("request failed".into()))?;
+                let response = request.send().await.map_err(|e| {
+                    if !e.is_connect() {
+                        lane.charge(Api::Rest, 1);
+                    }
+                    ObserveError::Transient(
+                        if e.is_timeout() {
+                            "request timed out"
+                        } else if e.is_connect() {
+                            "connection failed"
+                        } else {
+                            "request failed"
+                        }
+                        .into(),
+                    )
+                })?;
                 let status = response.status();
                 let headers = response.headers().clone();
                 if status == reqwest::StatusCode::NOT_MODIFIED
                     && let Some(c) = cached
                 {
+                    lane.observe_headers(Api::Rest, &headers);
+                    lane.state().free_answers += 1;
                     if max_body_bytes.is_some_and(|max| c.body.len() > max) {
                         return Err(ObserveError::Decode);
                     }
@@ -655,8 +687,10 @@ impl Transport {
                         .and_then(|v| v.to_str().ok())
                         .and_then(next_page);
                     let body = serde_json::from_slice(&c.body).map_err(|_| ObserveError::Decode)?;
+                    source::note_read(ReadPath::Rest304);
                     return Ok((body, next));
                 }
+                lane.observe_rest_rate(&headers);
                 let mut response = response;
                 let bytes = if let Some(max) = max_body_bytes {
                     if response
@@ -684,12 +718,9 @@ impl Transport {
                         .map_err(|_| ObserveError::Transient("response body failed".into()))?
                 };
                 if !status.is_success() {
-                    return Err(classify(
-                        status.as_u16(),
-                        &headers,
-                        &bytes,
-                        self.clock.now(),
-                    ));
+                    let err = classify(status.as_u16(), &headers, &bytes, self.clock.now());
+                    lane.note_limit(&err);
+                    return Err(err);
                 }
                 if let Some(etag) = headers.get(ETAG).cloned() {
                     self.etags.lock().unwrap_or_else(|e| e.into_inner()).put(
@@ -706,6 +737,7 @@ impl Transport {
                     .and_then(|v| v.to_str().ok())
                     .and_then(next_page);
                 let body = serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+                source::note_read(ReadPath::Rest);
                 Ok((body, next))
             }
             Err(error) => Err(error),

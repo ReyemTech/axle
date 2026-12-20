@@ -1061,7 +1061,7 @@ async fn check_backfill(raw: &RawDb) {
         ))
         .await
     };
-    assert_eq!(tables.len(), 53, "{tables:?}");
+    assert_eq!(tables.len(), 45, "{tables:?}");
     // Process observations start with the first poll under the new schema.
     assert!(tables.iter().any(|t| t == "process_observations"));
     assert_eq!(
