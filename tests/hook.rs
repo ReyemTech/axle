@@ -583,11 +583,15 @@ store_matrix!(
             .await
             .unwrap();
         let rearmed = run(home.0.clone(), l.token.clone()).await;
-        let output: Value = serde_json::from_str(&rearmed.stdout).unwrap();
-        let context = output["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(!context.contains("Usage warning"), "{context}");
+        assert_eq!(
+            (
+                rearmed.code,
+                rearmed.stdout.as_str(),
+                rearmed.stderr.as_str()
+            ),
+            (0, "", ""),
+            "{rearmed:?}"
+        );
 
         l.send("deploy", "staging is frozen", Importance::Normal)
             .await;
