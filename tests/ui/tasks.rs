@@ -2227,3 +2227,64 @@ async fn timeline_pages_older_spans() {
             .any(|t| t == "Newest spans")
     );
 }
+
+#[tokio::test]
+async fn timeline_chart_is_hidden_until_scripted_and_has_labelled_controls() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Charted", None).await;
+    let href = format!("/ui/tasks/{}/timeline", task.id);
+
+    // No spans: no chart, only the empty line.
+    let empty = hx_from(&app, "GET", &href, &cookie, &href, None).await;
+    assert!(!empty.body.contains("data-timeline-chart"));
+
+    app.claim(&infra, task.id).await;
+    app.clock.advance(time::Duration::minutes(7));
+    let frag = hx_from(&app, "GET", &href, &cookie, &href, None).await;
+    let doc = frag.html();
+    // The figure ships hidden: without JavaScript no control shows that cannot work, and the
+    // table is the whole record. timeline.js reads the rows' times and words.
+    let fig = Selector::parse(
+        "#timeline-body[data-timeline][data-task] figure[data-timeline-chart][hidden]",
+    )
+    .unwrap();
+    assert!(doc.select(&fig).next().is_some(), "{}", frag.body);
+    let row =
+        Selector::parse(".timeline-rows tbody tr[data-lane][data-start][data-end][data-open]")
+            .unwrap();
+    assert!(doc.select(&row).next().is_some(), "{}", frag.body);
+    // Real buttons, each with a verb label, none submitting a form.
+    let buttons = Selector::parse("[data-timeline-chart] button[data-act]").unwrap();
+    let found: Vec<_> = doc
+        .select(&buttons)
+        .map(|b| {
+            assert_eq!(b.value().attr("type"), Some("button"));
+            b.text().collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        found,
+        ["Zoom in", "Zoom out", "Pan earlier", "Pan later", "Reset"]
+    );
+    // The shown range is text in a live region; the plot is focusable and says its keys.
+    assert_eq!(
+        select_texts(&frag, ".timeline-range[aria-live]"),
+        ["Showing every span"]
+    );
+    let plot = Selector::parse(".timeline-plot[tabindex=\"0\"][aria-label]").unwrap();
+    assert!(doc.select(&plot).next().is_some());
+    // A legend in words: no meaning by colour alone.
+    let legend = select_texts(&frag, "[data-timeline-chart] .timeline-note").join(" ");
+    assert!(
+        legend.contains("still live") && legend.contains("a moment"),
+        "{legend}"
+    );
+    assert!(!frag.body.contains("style="));
+
+    // The full page loads the chart's script from 'self', never inline.
+    let page = app.get(&href, Some(&cookie)).await;
+    assert!(page.body.contains(&axle::ui::assets::url("timeline.js")));
+    assert!(!page.body.contains("<script>"));
+}

@@ -1231,6 +1231,15 @@ list. One-line previews stay plain text.
   task changes. With scripts off, **Open the timeline** shows the same table on its own page
   (`/ui/tasks/{id}/timeline`). The data comes from `task_spans`; History stays the
   authoritative record.
+  With scripts on, a chart sits above the table: one row per span, each named in words (task,
+  lane, kind and label; hover for its exact times), on a UTC time axis. **Zoom in**, **Zoom
+  out**, **Pan earlier**, **Pan later** and **Reset** change the window, which the chart
+  names in text (*Showing … to … UTC*); with the chart focused, the left and right arrows pan,
+  `+` and `-` zoom and `0` resets. A solid bar is a finished span, an outlined dashed bar is
+  still live and a short upright mark is a moment, as the chart's legend says. Zoom and pan
+  apply at once, with no animation, and survive the panel's live refresh. The chart covers
+  the spans loaded on the page; the table stays the full record, and without scripts the
+  chart and its buttons are not shown.
 - **History**: the append-only event log, paged. Wakes show here too: *wake deferred* with
   the note *busy* when your post or decision reached the agent mid-turn (or a peer/task cap
   that held it, such as *session cap: 1 wake per minute*), then *wake sent* once its session

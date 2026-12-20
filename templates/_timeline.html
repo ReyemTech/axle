@@ -25,6 +25,22 @@
   {% endcall %}
   <p class="muted timeline-note">Overlapping intervals each count, so totals can exceed the time shown.</p>
   {% endif %}
+  {#- The zoomable chart (static/timeline.js): hidden until the script draws it, so without
+      JavaScript no control shows that cannot work; the table below stays the full record. -#}
+  <figure class="timeline-chart" data-timeline-chart hidden>
+    <figcaption class="timeline-chart-head">
+      <span class="timeline-range" aria-live="polite">Showing every span</span>
+      <span class="timeline-controls" role="group" aria-label="Timeline view">
+        <button type="button" class="secondary" data-act="in">Zoom in</button>
+        <button type="button" class="secondary" data-act="out">Zoom out</button>
+        <button type="button" class="secondary" data-act="earlier">Pan earlier</button>
+        <button type="button" class="secondary" data-act="later">Pan later</button>
+        <button type="button" class="secondary" data-act="reset">Reset</button>
+      </span>
+    </figcaption>
+    <p class="muted timeline-note">Solid bar: a finished span. Outlined dashed bar: still live. Short upright mark: a moment. Times are UTC.</p>
+    <div class="timeline-plot" tabindex="0" role="group" aria-label="Timeline chart. Left and right arrows pan, plus and minus zoom, 0 resets. The table below lists every span."></div>
+  </figure>
   <p class="muted timeline-note">Each bar places a span in the shown range; a thin mark is a moment.</p>
   {% call layout::table("Timeline spans, oldest first", "timeline-rows") %}
     <thead><tr>{% if many %}<th scope="col">Task</th>{% endif %}<th scope="col">Lane</th><th scope="col">Span</th><th scope="col">Start</th><th scope="col">End</th><th scope="col" class="num">Duration</th><th scope="col" class="timeline-bar-col"><span class="visually-hidden">Position</span></th></tr></thead>
