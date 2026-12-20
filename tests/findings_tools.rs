@@ -542,12 +542,7 @@ store_matrix!(
             let paths: Vec<String> = (0..20)
                 .map(|file| format!("src/held/{group}/{file}.rs"))
                 .collect();
-            ok(
-                &a,
-                "task_claim",
-                json!({"id": task["id"], "paths": paths}),
-            )
-            .await;
+            ok(&a, "task_claim", json!({"id": task["id"], "paths": paths})).await;
         }
 
         let listed = ok(&a, "finding_list", json!({})).await;
