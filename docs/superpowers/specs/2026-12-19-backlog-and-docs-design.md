@@ -419,8 +419,13 @@ An epic is a parent task with children, as everywhere else in Axle. Nothing new 
 
 **Starting an epic** (Start on a backlog task that has children) is one transaction:
 
-- Every descendant in the backlog becomes `open` and `sanctioned`. Ungated ones are queued;
-  gated ones wait for their blockers.
+- Every **leaf** descendant in the backlog (one with no children) becomes `open` and
+  `sanctioned`. Ungated ones are queued; gated ones wait for their blockers.
+- Every descendant that has children of its own (a nested epic) becomes `open` and **not**
+  sanctioned, like the root: the container rule applies at every level, not only to the
+  task Start was pressed on. Otherwise `list_queued` and `place_queued`, which take
+  sanctioned open tasks without checking for unfinished children, would wake a coordinator
+  for each nested epic while its children run.
 - The epic itself becomes `open` and **not** sanctioned. It is a container. Nobody is woken
   to coordinate it while its children run: pick up skips a parent with unfinished subtasks,
   and the wake queue only takes sanctioned tasks. A coordinator holding the epic for its
@@ -431,7 +436,7 @@ An epic is a parent task with children, as everywhere else in Axle. Nothing new 
   coordinator that holds the epic.
 - One `started` event on each task; the children's payload names the epic.
 
-**Starting a child alone** is allowed. The child becomes `open` and sanctioned. Its
+**Starting a child alone** is allowed. A leaf child becomes `open` and sanctioned; a child with children of its own is started as an epic, by the rules above. Its
 ancestors still in the backlog become `open`, not sanctioned, as containers. Its siblings
 stay in the backlog. The Backlog page keeps listing those siblings under their epic, which
 is now marked "started".
@@ -779,7 +784,9 @@ B. **Backlog** (`feat`). Part 1 whole, plus follow-ups landing in the backlog:
      and the doc-links row (names only until A is in);
    - every store-matrix test listed under Part 1 (no hand-out path sees a backlog task;
      plan approval never leaves a plan-only task `open` or `claimed`; Start with an approved
-     plan claims straight to `claimed`; epics; the rebuild keeps every row), UI tests in
+     plan claims straight to `claimed`; epics, including a three-level tree where Start on the
+     root sanctions only leaves and `list_queued` never returns a nested epic; the rebuild
+     keeps every row), UI tests in
      `tests/ui/backlog.rs`, the board-reads-no-backlog test, `bench_ui`.
 
 C. **Remove the old names** (`refactor!`, a contract step). At least one release after A's
