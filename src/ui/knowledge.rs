@@ -217,6 +217,7 @@ pub async fn panel(
             paths: &[],
             query: None,
             no_docs: true,
+            fold_key: None,
             limit: PANEL_LIMIT + 1,
         })
         .await?;
@@ -328,6 +329,7 @@ pub async fn docs(
             paths: &[],
             query: None,
             no_docs: false,
+            fold_key: None,
             limit: DOCS_LIMIT,
         })
         .await?;
@@ -486,6 +488,7 @@ pub async fn for_task(
                 paths: &[],
                 query: None,
                 no_docs: true,
+                fold_key: None,
                 limit: TASK_LIMIT,
             })
             .await?;

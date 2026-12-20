@@ -309,6 +309,7 @@ impl PostgresStore {
                      (SELECT id FROM projects WHERE merged_into = $1))
                 AND ($2::text IS NULL OR kind = $2)
                 AND ($2::text IS NOT NULL OR NOT $10 OR kind <> 'doc')
+                AND ($11::text IS NULL OR fold_key = $11)
                 AND (status = $3 OR ($3::text IS NULL AND ($4 OR status = 'open')))
                 AND ($5::uuid IS NULL OR task_id = $5)
                 AND (cardinality($6::text[]) = 0 OR f.tags ?| $6::text[])
@@ -330,6 +331,7 @@ impl PostgresStore {
         .bind(query_terms(q.query))
         .bind(i64::from(q.limit))
         .bind(q.no_docs)
+        .bind(q.fold_key)
         .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()

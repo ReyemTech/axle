@@ -428,6 +428,7 @@ pub async fn list(
         query,
         // Docs are pull-only: listed when asked for by kind, or as a query's matches.
         no_docs: query.is_none(),
+        fold_key: None,
         limit: CANDIDATES,
     };
     // The newest, and separately the ones under the asked paths and of the asked tasks, so

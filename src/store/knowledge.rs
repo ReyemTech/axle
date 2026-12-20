@@ -187,6 +187,8 @@ pub struct FindingFilter<'a> {
     pub query: Option<&'a str>,
     /// Leave `doc` rows out unless `kind` asks for them.
     pub no_docs: bool,
+    /// Only the row with this fold key (a doc's: its encoded name).
+    pub fold_key: Option<&'a str>,
     pub limit: u32,
 }
 

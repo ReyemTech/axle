@@ -314,6 +314,7 @@ impl SqliteStore {
                      (SELECT id FROM projects WHERE scope_id = ?1 AND merged_into = ?2))
                 AND (?3 IS NULL OR kind = ?3)
                 AND (?3 IS NOT NULL OR NOT ?11 OR kind <> 'doc')
+                AND (?12 IS NULL OR fold_key = ?12)
                 AND (status = ?4 OR (?4 IS NULL AND (?5 OR status = 'open')))
                 AND (?6 IS NULL OR task_id = ?6)
                 AND (json_array_length(?7) = 0 OR EXISTS
@@ -342,6 +343,7 @@ impl SqliteStore {
         .bind(json_text(&query_terms(q.query)))
         .bind(i64::from(q.limit))
         .bind(q.no_docs)
+        .bind(q.fold_key)
         .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()

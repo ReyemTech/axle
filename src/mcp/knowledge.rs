@@ -389,7 +389,7 @@ pub(crate) async fn get_for(
         (Some(id), None) => parse("finding", id)?,
         (None, Some(path)) => {
             let name = crate::store::normalise_path(path);
-            let names = [name.clone()];
+            let key = crate::store::fold_key(FindingKind::Doc, std::slice::from_ref(&name), None);
             let open = store
                 .list_findings(&crate::store::FindingFilter {
                     project,
@@ -398,14 +398,16 @@ pub(crate) async fn get_for(
                     include_closed: false,
                     task: None,
                     tags: &[],
-                    paths: &names,
+                    paths: &[],
                     query: None,
                     no_docs: false,
-                    limit: 200,
+                    // The open doc of that name, exactly: at most one row.
+                    fold_key: Some(key.as_deref().unwrap_or_default()),
+                    limit: 1,
                 })
                 .await?;
             open.into_iter()
-                .find(|f| f.paths.first() == Some(&name))
+                .next()
                 .map(|f| f.id)
                 .ok_or_else(|| ToolError::invalid(format!("no open doc named {name:?}")))?
         }

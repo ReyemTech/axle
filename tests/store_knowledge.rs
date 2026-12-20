@@ -93,6 +93,7 @@ impl Env {
             paths: &[],
             query: None,
             no_docs: false,
+            fold_key: None,
             limit: 50,
         }
     }
@@ -960,5 +961,41 @@ store_matrix!(
         // A read by id has the body.
         let (whole, _) = env.store.get_finding(doc.id).await.unwrap().unwrap();
         assert_eq!(whole.body, "the whole roadmap text");
+    }
+);
+
+store_matrix!(
+    a_doc_is_found_by_its_exact_name,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let names: Vec<Vec<String>> = ["a.md", "a.md.part-1.md", "a.md.part-2.md"]
+            .iter()
+            .map(|n| strings(&[n]))
+            .collect();
+        let mut ids = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // Each newer than the last: the prefix-sharing names come first in a list.
+            let f = env
+                .store
+                .post_finding(&note(&env, FindingKind::Doc, "doc", name, None, i as i64))
+                .await
+                .unwrap()
+                .finding;
+            ids.push(f.id);
+        }
+        // The exact name is matched before the limit, so newer names sharing its prefix never
+        // crowd it out.
+        let exact = |key| FindingFilter {
+            kind: Some(FindingKind::Doc),
+            fold_key: Some(key),
+            limit: 1,
+            ..env.filter()
+        };
+        assert_eq!(list_ids(&*env.store, exact("a.md")).await, vec![ids[0]]);
+        assert_eq!(
+            list_ids(&*env.store, exact("a.md.part-2.md")).await,
+            vec![ids[2]]
+        );
+        assert!(list_ids(&*env.store, exact("b.md")).await.is_empty());
     }
 );
