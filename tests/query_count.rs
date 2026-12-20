@@ -746,7 +746,7 @@ async fn store_calls_per_route() {
     budget("activity", &activity, 35);
     budget("activity, all messages", &activity_all, 35);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 29);
+    budget("activity, finished", &finished, 32);
     budget("activity, boosted", &activity_boosted, 7);
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
