@@ -707,7 +707,7 @@ block it: the roadmap view can read it with a scan or normalise it then.
 
 ## Part 3: The first import
 
-`docs/roadmaps.md` (PR 4) describes the procedure for any project; the `mcp-canada` import
+`docs/roadmaps.md` (PR A) describes the procedure for any project; the `mcp-canada` import
 is an Axle task in that project, done by an agent on `creed` once PRs 1 and 3 are deployed.
 No code.
 
