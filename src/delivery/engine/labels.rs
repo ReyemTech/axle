@@ -27,6 +27,45 @@ pub struct LabelInputs<'a> {
     pub risk: &'a str,
     pub harness: Option<&'a str>,
     pub stacked: bool,
+    /// Axle's auto-merge put the PR in the merge queue (or is merging it).
+    pub auto_merged: bool,
+    /// The PR left the merge queue without merging at least once.
+    pub dequeued: bool,
+}
+
+/// The mark auto-merge writes on each PR of a run just before it merges or enqueues it
+/// (head [`AUTO_MERGED_MARK_HEAD`], detail `{"requested_at": <RFC 3339>}`): the
+/// `auto-merged` label holds while the PR's queue entry is that request's.
+pub const AUTO_MERGED_MARK_RULE: &str = "auto_merged_label";
+pub const AUTO_MERGED_MARK_HEAD: &str = "any";
+
+/// The request time on the PR's latest [`AUTO_MERGED_MARK_RULE`] mark, as written.
+fn auto_merged_request(marks: &[EngineMark]) -> Option<&serde_json::Value> {
+    marks
+        .iter()
+        .filter(|m| m.rule == AUTO_MERGED_MARK_RULE)
+        .max_by_key(|m| m.created_at)?
+        .detail
+        .get(super::decide::auto_merge::REQUESTED_AT)
+}
+
+/// Whether `snapshot` is auto-merge's: its queue entry was made by the request on its
+/// latest [`AUTO_MERGED_MARK_RULE`] mark, or the snapshot was read before that request (so
+/// it cannot show the entry yet). A PR out of the queue after it, or queued by a human, is not.
+fn auto_merged(snapshot: &PrSnapshot, marks: &[EngineMark]) -> bool {
+    let Some(request) = auto_merged_request(marks) else {
+        return false;
+    };
+    let requested = request.as_str().and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    });
+    if requested.is_some_and(|r| snapshot.read_from() < r) {
+        return true;
+    }
+    snapshot.queued().is_some_and(|entry| {
+        let detail = serde_json::json!({ super::decide::auto_merge::REQUESTED_AT: request });
+        super::decide::auto_merge::entry_of_request(&detail, entry.enqueued_at)
+    })
 }
 
 /// The conventional type prefix and the managed labels it implies.
@@ -180,6 +219,12 @@ pub fn desired_labels(input: &LabelInputs<'_>) -> Vec<String> {
     if input.stacked {
         labels.insert("stacked".to_string());
     }
+    if input.auto_merged {
+        labels.insert("auto-merged".to_string());
+    }
+    if input.dequeued {
+        labels.insert("dequeued".to_string());
+    }
     labels.into_iter().collect()
 }
 
@@ -229,7 +274,19 @@ impl Rule for PullRequestLabels {
         if ctx.task.is_none() || snapshot.change.state != super::model::CrState::Open {
             return Decision::skip(rule, "labels apply to open pull requests linked to a task");
         }
+        // A history marker: once a pr_labels mark recorded it, it stays.
+        let dequeued = snapshot.dequeued().is_some()
+            || marks.iter().any(|mark| {
+                mark.rule == "pr_labels"
+                    && mark
+                        .detail
+                        .get("dequeued")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+            });
         let desired = desired_labels(&LabelInputs {
+            auto_merged: auto_merged(snapshot, marks),
+            dequeued,
             title: &snapshot.change.title,
             commits: &snapshot
                 .change
@@ -279,7 +336,17 @@ impl Rule for PullRequestLabels {
             .and_then(|mark| mark.detail.get("action_key"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("initial");
-        let idempotency_key = if latest_head_is_current && latest.as_ref() == Some(&desired) {
+        // Auto-merge adds its label on GitHub itself: a request the last reconciliation did
+        // not account for reconciles again, so a failed merge's label comes off.
+        let auto_request = auto_merged_request(marks).cloned().unwrap_or_default();
+        let unchanged = latest_head_is_current
+            && latest.as_ref() == Some(&desired)
+            && latest_mark
+                .and_then(|mark| mark.detail.get("auto_merged_request"))
+                .cloned()
+                .unwrap_or_default()
+                == auto_request;
+        let idempotency_key = if unchanged {
             previous_key.to_string()
         } else {
             let previous = Sha256::digest(previous_key.as_bytes())
@@ -298,12 +365,16 @@ impl Rule for PullRequestLabels {
             rule,
             kind: ActionKind::Custom {
                 kind: "axle.pr_labels".to_string(),
-                payload: serde_json::json!({ "labels": desired }),
+                payload: serde_json::json!({
+                    "labels": desired,
+                    "dequeued": dequeued,
+                    "auto_merged_request": auto_request,
+                }),
             },
             idempotency_key,
             reason: "reconcile Axle-managed pull-request labels".to_string(),
         };
-        if latest_head_is_current && latest.as_ref() == Some(&desired) {
+        if unchanged {
             Decision::satisfied_replaying(rule, "the desired Axle labels are unchanged", action)
         } else {
             Decision::Act(action)
@@ -359,7 +430,14 @@ impl ActionHandler for PullRequestLabelHandler {
         };
         match self.client.reconcile_pr_labels(&repo, target.key.number, &labels).await {
             Ok(changed) => {
-                let detail = serde_json::json!({"labels": labels, "action_key": action.idempotency_key});
+                let planned = action.kind.detail();
+                let dequeued = planned.get("dequeued").and_then(serde_json::Value::as_bool) == Some(true);
+                let detail = serde_json::json!({
+                    "labels": labels,
+                    "action_key": action.idempotency_key,
+                    "dequeued": dequeued,
+                    "auto_merged_request": planned.get("auto_merged_request").cloned().unwrap_or_default(),
+                });
                 let mark = EngineMarkWrite {
                     key: target.key,
                     head_sha: target.head_sha,
@@ -416,6 +494,8 @@ mod tests {
             risk: "high",
             harness: Some("codex"),
             stacked: true,
+            auto_merged: false,
+            dequeued: false,
         };
         assert_eq!(
             desired_labels(&input),
@@ -443,6 +523,8 @@ mod tests {
             risk: "low",
             harness: None,
             stacked: false,
+            auto_merged: false,
+            dequeued: false,
         };
         let labels = desired_labels(&input);
         assert!(labels.contains(&"bug".to_string()));
@@ -479,6 +561,8 @@ mod tests {
             risk: &context.delivery.risk_tier,
             harness: None,
             stacked: false,
+            auto_merged: false,
+            dequeued: false,
         });
         let first_mark = mark(&snapshot, first_labels, first_key.clone(), NOW);
 
@@ -492,6 +576,8 @@ mod tests {
             risk: &context.delivery.risk_tier,
             harness: None,
             stacked: false,
+            auto_merged: false,
+            dequeued: false,
         });
         let second_mark = mark(
             &snapshot,
@@ -518,6 +604,8 @@ mod tests {
                 risk: &context.delivery.risk_tier,
                 harness: None,
                 stacked: false,
+                auto_merged: false,
+                dequeued: false,
             }),
             reversed_key,
             NOW + time::Duration::seconds(2),
@@ -548,6 +636,8 @@ mod tests {
             risk: &context.delivery.risk_tier,
             harness: None,
             stacked: false,
+            auto_merged: false,
+            dequeued: false,
         });
         let mark = EngineMark {
             key: snapshot.key(),

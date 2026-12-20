@@ -281,6 +281,8 @@ pub const PR_LABEL_KEYS: &[&str] = &[
     "risk:low",
     "agent",
     "stacked",
+    "auto-merged",
+    "dequeued",
 ];
 /// The `high` globs of `delivery.auto_merge_tiers` when nothing sets it: schema, store,
 /// credentials, auth, CI, dependencies, release and deployment.
@@ -640,7 +642,9 @@ pub static KEYS: [KeySpec; 68] = [
                names. On this page, one key = Name per line; a key not listed keeps its default name, \
                which is the key itself: axle, feature, bug, performance, refactor, docs, \
                tests, chore, ci, build, security, breaking, release, revert, dependencies, \
-               risk:high, risk:low, stacked, and agent, the prefix of agent:<harness>.",
+               risk:high, risk:low, stacked, auto-merged (on a PR auto-merge merges or \
+               queues; removed if it leaves the queue unmerged), dequeued (kept once a PR \
+               leaves the merge queue unmerged), and agent, the prefix of agent:<harness>.",
         kind: Kind::LabelPolicy,
         per_project: true,
         enforced: true,

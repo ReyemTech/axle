@@ -15,7 +15,7 @@ use axle::delivery::engine::review::Codex;
 use axle::delivery::github::client::{GhError, GithubClient};
 use axle::delivery::github::credentials::{ByPurpose, GithubProviders, SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
-use axle::store::PrKey;
+use axle::store::{EngineMark, PrKey};
 use common::github_stub::{GithubStub, StubResponse};
 use std::sync::Arc;
 use time::macros::datetime;
@@ -30,6 +30,8 @@ fn title_then_snapshot_commits_determine_type_and_metadata_labels() {
         risk: "high",
         harness: Some("codex"),
         stacked: true,
+        auto_merged: false,
+        dequeued: false,
     });
     assert_eq!(
         labels,
@@ -51,6 +53,8 @@ fn title_then_snapshot_commits_determine_type_and_metadata_labels() {
         risk: "low",
         harness: None,
         stacked: false,
+        auto_merged: false,
+        dequeued: false,
     });
     assert!(title_wins.contains(&"bug".to_string()));
     assert!(!title_wins.contains(&"feature".to_string()));
@@ -383,5 +387,190 @@ async fn live_reconciliation_surfaces_a_github_permission_refusal() {
             .reconcile_pr_labels(&repo, 4, &["bug".to_string()])
             .await,
         Err(GhError::Unexpected(403))
+    );
+}
+
+/// The labels `PullRequestLabels` plans for `snapshot` under `marks` (a linked task in
+/// review), and the `dequeued` flag it hands the handler; `None` when it skips.
+fn planned(snapshot: &PrSnapshot, marks: &[EngineMark]) -> Option<(Vec<String>, bool)> {
+    decided(snapshot, marks).map(|(labels, dequeued, _)| (labels, dequeued))
+}
+
+/// [`planned`], and whether the rule acts (not satisfied).
+fn decided(snapshot: &PrSnapshot, marks: &[EngineMark]) -> Option<(Vec<String>, bool, bool)> {
+    let delivery = DeliveryContext::default();
+    let context = RuleContext {
+        task: Some(TaskLink {
+            task_id: Uuid::nil(),
+            status: axle::domain::TaskStatus::Review,
+            stage: None,
+            completed_at: None,
+            live_children: 0,
+            specs_pending: None,
+        }),
+        review_max_rounds: 0,
+        review_timeout: time::Duration::minutes(30),
+        first_round_wait: time::Duration::minutes(15),
+        can_write: true,
+        reviewer: &Codex,
+        auto_complete: false,
+        retarget_stacked: false,
+        register_stacks: false,
+        stack: &[],
+        parents: &[],
+        unlinked_parents: &[],
+        unread_bases: &[],
+        siblings: &[],
+        unlinked_siblings: &[],
+        stack_members: &[],
+        delivery: &delivery,
+        extensions: &Default::default(),
+        auto_merge: auto_merge::off(),
+        stack_order: stack_order::none(),
+    };
+    let (action, acts) = match PullRequestLabels.decide(
+        snapshot,
+        marks,
+        &context,
+        datetime!(2026-12-15 10:05 UTC),
+    ) {
+        Decision::Act(action) => (action, true),
+        Decision::Satisfied {
+            replay: Some(action),
+            ..
+        } => (*action, false),
+        _ => return None,
+    };
+    let detail = action.kind.detail();
+    let labels = serde_json::from_value(detail["labels"].clone()).unwrap();
+    Some((labels, detail["dequeued"] == serde_json::json!(true), acts))
+}
+
+fn queue_snapshot(state: &str, merge_queue: serde_json::Value) -> PrSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "repo": {"forge":"github", "host":"github.com", "path":"acme/web"},
+        "change": {
+            "number":4, "state":state, "draft":false, "title":"fix: endpoint",
+            "author":{"login":"octo","bot":false}, "source_branch":"feature",
+            "target_branch":"main", "default_branch":"main", "head_sha":"head",
+            "base_sha":"base", "mergeable":true, "merge_state":"clean",
+            "commits":[], "commits_complete":true, "files":[], "files_complete":true,
+            "patch_hash":null, "merge_commit_sha":null, "merged_at":null,
+            "merge_method":null
+        },
+        "checks":{"rollup":"passing","complete":true,"items":[]},
+        "reviews":{"items":[],"complete":true},
+        "threads":{"items":[],"complete":true},
+        "conversation":{"comments":[],"complete":true},
+        "taken_at":"2026-12-15T10:02:00Z", "observed_with":"test",
+        "merge_queue": merge_queue
+    }))
+    .unwrap()
+}
+
+fn mark(rule: &str, detail: serde_json::Value) -> EngineMark {
+    EngineMark {
+        key: PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 4,
+        },
+        head_sha: "head".into(),
+        rule: rule.into(),
+        detail,
+        created_at: datetime!(2026-12-15 10:00 UTC),
+    }
+}
+
+#[test]
+fn auto_merged_follows_auto_merges_queue_entry_and_dequeued_sticks() {
+    let requested = mark(
+        "auto_merged_label",
+        serde_json::json!({"requested_at": "2026-12-15T10:00:00Z"}),
+    );
+    let queued = serde_json::json!({"entry": {
+        "state": "queued", "position": 1, "enqueued_at": "2026-12-15T10:00:03Z"
+    }});
+    let has = |labels: &[String], name: &str| labels.iter().any(|l| l == name);
+
+    // Auto-merge's request made the entry: labelled.
+    let (labels, dequeued) = planned(
+        &queue_snapshot("open", queued.clone()),
+        std::slice::from_ref(&requested),
+    )
+    .unwrap();
+    assert!(has(&labels, "auto-merged"), "{labels:?}");
+    assert!(!has(&labels, "dequeued") && !dequeued);
+
+    // A snapshot read before the request cannot show the entry yet: the label holds.
+    let mut early = queue_snapshot("open", serde_json::json!({"entry": null}));
+    early.taken_at = datetime!(2026-12-15 9:59 UTC);
+    let (labels, _) = planned(&early, std::slice::from_ref(&requested)).unwrap();
+    assert!(has(&labels, "auto-merged"), "{labels:?}");
+
+    // Out of the queue without merging: auto-merged comes off, dequeued goes on.
+    let removed = serde_json::json!({"entry": null, "removed": {
+        "id": "R1", "at": "2026-12-15T10:01:00Z", "reason": "CI failed"
+    }});
+    let (labels, dequeued) = planned(
+        &queue_snapshot("open", removed),
+        std::slice::from_ref(&requested),
+    )
+    .unwrap();
+    assert!(!has(&labels, "auto-merged"), "{labels:?}");
+    assert!(has(&labels, "dequeued") && dequeued, "{labels:?}");
+
+    // Queued again (by a person, an hour later): dequeued stays once a mark recorded it, and
+    // the person's entry is not auto-merge's.
+    let recorded = mark(
+        "pr_labels",
+        serde_json::json!({"labels": ["axle", "bug", "dequeued"], "dequeued": true}),
+    );
+    let requeued = serde_json::json!({"entry": {
+        "state": "queued", "position": 1, "enqueued_at": "2026-12-15T11:00:00Z"
+    }});
+    let mut later = queue_snapshot("open", requeued);
+    later.taken_at = datetime!(2026-12-15 11:01 UTC);
+    let (labels, dequeued) = planned(&later, &[requested.clone(), recorded]).unwrap();
+    assert!(has(&labels, "dequeued") && dequeued, "{labels:?}");
+    assert!(!has(&labels, "auto-merged"), "{labels:?}");
+}
+
+#[test]
+fn a_failed_auto_merge_request_reconciles_its_label_away() {
+    // The last reconciliation predates the request, and auto-merge added its label on
+    // GitHub itself; the request failed, so the PR is open and out of the queue.
+    let requested = mark(
+        "auto_merged_label",
+        serde_json::json!({"requested_at": "2026-12-15T10:00:00Z"}),
+    );
+    let snapshot = queue_snapshot("open", serde_json::json!({"entry": null}));
+    let (labels, _, _) = decided(&snapshot, &[]).unwrap();
+    let before = mark(
+        "pr_labels",
+        serde_json::json!({"labels": labels, "action_key": "earlier"}),
+    );
+    let (_, _, acts) = decided(&snapshot, std::slice::from_ref(&before)).unwrap();
+    assert!(!acts, "unchanged without a request");
+    let (labels, _, acts) = decided(&snapshot, &[before, requested]).unwrap();
+    assert!(acts, "the request's label is reconciled off");
+    assert!(!labels.iter().any(|l| l == "auto-merged"), "{labels:?}");
+}
+
+#[test]
+fn a_pr_queued_or_merged_by_hand_is_never_labelled_auto_merged() {
+    let queued = serde_json::json!({"entry": {
+        "state": "queued", "position": 1, "enqueued_at": "2026-12-15T10:00:03Z"
+    }});
+    let (labels, _) = planned(&queue_snapshot("open", queued), &[]).unwrap();
+    assert!(!labels.iter().any(|l| l == "auto-merged"), "{labels:?}");
+    // A merged PR is not relabelled at all: auto-merge adds its label as it acts.
+    assert_eq!(
+        planned(
+            &queue_snapshot("merged", serde_json::json!({"entry": null})),
+            &[]
+        ),
+        None
     );
 }

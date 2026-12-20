@@ -37,6 +37,8 @@ const REST_API_VERSION: &str = "2022-11-28";
 /// Maximum pages read when reconciling labels. Exceeding the cap fails closed so a partial
 /// label listing can never cause Axle to leave stale labels behind unnoticed.
 const MAX_LABEL_PAGES: u32 = 30;
+/// The description that marks a repository label as Axle-owned.
+const AXLE_LABEL_MARKER: &str = "Managed by Axle (delivery engine).";
 /// Maximum pages read when reconciling issues and Projects v2 items.
 const MAX_TASK_SOURCE_PAGES: u32 = 30;
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
@@ -1202,6 +1204,68 @@ impl GithubClient {
             .map_err(|_| StackError::Gh(GhError::Decode))
     }
 
+    /// Adds `labels` to a pull request (creating each as an Axle-owned repository label when
+    /// missing) without touching its other labels.
+    pub async fn add_pr_labels(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        labels: &[String],
+    ) -> Result<(), GhError> {
+        if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(GhError::NotFound);
+        }
+        self.ensure_axle_labels(repo, labels).await?;
+        self.label_request(
+            repo,
+            reqwest::Method::POST,
+            &format!("/issues/{number}/labels"),
+            Some(serde_json::json!({ "labels": labels })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Creates each of `desired` that the repository lacks, as an Axle-owned label.
+    /// Whether any was created.
+    async fn ensure_axle_labels(
+        &self,
+        repo: &RepoRef,
+        desired: &[String],
+    ) -> Result<bool, GhError> {
+        let mut created = false;
+        for name in desired {
+            let path = format!("/labels/{}", path_segment(name));
+            match self
+                .get_fresh_for_merge::<WireIssueLabel>(repo, &path)
+                .await
+            {
+                Ok(Fetched::Fresh { .. }) => {}
+                Ok(Fetched::NotModified) => return Err(GhError::Decode),
+                Err(GhError::Unexpected(404) | GhError::NotFound) => {
+                    let body = serde_json::json!({
+                        "name": name,
+                        "color": label_color(name),
+                        "description": AXLE_LABEL_MARKER,
+                    });
+                    match self
+                        .label_request(repo, reqwest::Method::POST, "/labels", Some(body))
+                        .await
+                    {
+                        Ok(_) => created = true,
+                        // A concurrent creator or an existing manual label is a collision.
+                        // Keep it untouched and let the issue label operation use its name.
+                        Err(GhError::Unexpected(422)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(created)
+    }
+
     /// Reconciles Axle's desired labels on a pull request while preserving every label that
     /// Axle did not create. Axle-owned repository labels carry a fixed description marker;
     /// labels with the same name but without that marker are treated as manual.
@@ -1211,7 +1275,6 @@ impl GithubClient {
         number: i64,
         desired: &[String],
     ) -> Result<bool, GhError> {
-        const MARKER: &str = "Managed by Axle (delivery engine).";
         if number <= 0 || !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
@@ -1237,35 +1300,7 @@ impl GithubClient {
             }
         }
 
-        let mut created = false;
-        for name in desired {
-            let path = format!("/labels/{}", path_segment(name));
-            match self
-                .get_fresh_for_merge::<WireIssueLabel>(repo, &path)
-                .await
-            {
-                Ok(Fetched::Fresh { .. }) => {}
-                Ok(Fetched::NotModified) => return Err(GhError::Decode),
-                Err(GhError::Unexpected(404) | GhError::NotFound) => {
-                    let body = serde_json::json!({
-                        "name": name,
-                        "color": label_color(name),
-                        "description": MARKER,
-                    });
-                    match self
-                        .label_request(repo, reqwest::Method::POST, "/labels", Some(body))
-                        .await
-                    {
-                        Ok(_) => created = true,
-                        // A concurrent creator or an existing manual label is a collision.
-                        // Keep it untouched and let the issue label operation use its name.
-                        Err(GhError::Unexpected(422)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let created = self.ensure_axle_labels(repo, desired).await?;
 
         let current_names: std::collections::HashSet<&str> =
             current.iter().map(|label| label.name.as_str()).collect();
@@ -1288,7 +1323,7 @@ impl GithubClient {
         let mut changed = created || !add.is_empty();
         for label in current
             .iter()
-            .filter(|label| label.description.as_deref() == Some(MARKER))
+            .filter(|label| label.description.as_deref() == Some(AXLE_LABEL_MARKER))
             .filter(|label| !desired_names.contains(label.name.as_str()))
         {
             self.label_request(
