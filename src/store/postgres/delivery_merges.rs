@@ -398,7 +398,7 @@ pub(super) async fn record_merge(
     if let Some(hunks) = w.hunks {
         sqlx::query("DELETE FROM delivery_merge_hunks WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2")
             .bind(&row.repo).bind(row.number).execute(&mut *tx).await?;
-        for h in hunks {
+        for h in crate::store::delivery_merges::unique_hunk_ranges(hunks) {
             sqlx::query("INSERT INTO delivery_merge_hunks (repo, number, path, start_line, end_line) VALUES ($1, $2, $3, $4, $5)")
                 .bind(&row.repo).bind(row.number).bind(&h.path)
                 .bind(i32::try_from(h.start_line).map_err(|_| StoreError::Corrupt("hunk start_line exceeds storage range".into()))?)

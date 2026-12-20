@@ -435,7 +435,7 @@ pub(super) async fn record_merge(
         .bind(row.number)
         .execute(&mut *tx)
         .await?;
-        for h in hunks {
+        for h in crate::store::delivery_merges::unique_hunk_ranges(hunks) {
             sqlx::query("INSERT INTO delivery_merge_hunks (scope_id, repo, number, path, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
                 .bind(in_scope).bind(&row.repo).bind(row.number).bind(&h.path)
                 .bind(i64::from(h.start_line)).bind(i64::from(h.end_line))

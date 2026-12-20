@@ -638,19 +638,23 @@ fn merge_base_hunks(patch: &str) -> Option<Vec<crate::store::DeliveryMergeHunkRa
     if files.len() > MAX_MERGE_HUNK_FILES || lines > MAX_MERGE_HUNK_LINES {
         return None;
     }
-    Some(
-        files
-            .into_iter()
-            .flat_map(|f| {
-                let path = f.old_path.unwrap_or(f.path);
-                f.ranges.into_iter().map(move |(start_line, end_line)| {
-                    crate::store::DeliveryMergeHunkRange {
-                        path: path.clone(),
-                        start_line,
-                        end_line,
-                    }
-                })
+    let ranges: Vec<_> = files
+        .into_iter()
+        .flat_map(|f| {
+            let path = f.old_path.unwrap_or(f.path);
+            f.ranges.into_iter().map(move |(start_line, end_line)| {
+                crate::store::DeliveryMergeHunkRange {
+                    path: path.clone(),
+                    start_line,
+                    end_line,
+                }
             })
+        })
+        .collect();
+    Some(
+        crate::store::unique_hunk_ranges(&ranges)
+            .into_iter()
+            .cloned()
             .collect(),
     )
 }
@@ -1083,5 +1087,26 @@ mod tests {
         };
         assert!(known_files_have_hunks(Some(&backfilled)));
         assert!(known_files_have_hunks(None));
+    }
+
+    #[test]
+    fn merge_base_ranges_collapse_repeated_file_sections() {
+        let patch = "diff --git a/src/a.rs b/src/a.rs\n@@ -4,2 +4,2 @@\n-old\n+new\ndiff --git a/src/b.rs b/src/b.rs\n@@ -9 +9 @@\n-old\n+new\ndiff --git a/src/a.rs b/src/a.rs\n@@ -4,2 +4,2 @@\n-old\n+new\n";
+        let got = merge_base_hunks(patch).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                crate::store::DeliveryMergeHunkRange {
+                    path: "src/a.rs".into(),
+                    start_line: 4,
+                    end_line: 5,
+                },
+                crate::store::DeliveryMergeHunkRange {
+                    path: "src/b.rs".into(),
+                    start_line: 9,
+                    end_line: 9,
+                },
+            ]
+        );
     }
 }
