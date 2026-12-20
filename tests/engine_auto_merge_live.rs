@@ -2955,6 +2955,12 @@ store_matrix!(
         );
         let m = auto_merged_mark(&f).await.expect("the auto-merged mark");
         assert!(m.detail["requested_at"].is_string(), "{:?}", m.detail);
+        assert_eq!(
+            m.detail["pending"],
+            json!(false),
+            "the enqueue answered the request: {:?}",
+            m.detail
+        );
     }
 );
 

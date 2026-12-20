@@ -549,12 +549,13 @@ impl DeliveryService {
         req: &AutoMergeRequest<'_>,
     ) {
         use crate::delivery::engine::decide::auto_merge::REQUESTED_AT;
-        use crate::delivery::engine::labels::{AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE};
+        use crate::delivery::engine::labels::{
+            AUTO_MERGED_HEAD, AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+        };
         let now = self.clock.now();
         let at = now
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        let detail = serde_json::json!({ REQUESTED_AT: at });
         let settings =
             match crate::service::settings::effective(&*self.store, Some(task.project_id)).await {
                 Ok(settings) => settings,
@@ -578,6 +579,37 @@ impl DeliveryService {
                 }
             }
         }
+        for (n, head) in req.heads {
+            let key = PrKey {
+                number: *n,
+                ..req.key.clone()
+            };
+            // The head: a request left unanswered holds the label only at the head it was for.
+            let detail = serde_json::json!({
+                REQUESTED_AT: at,
+                AUTO_MERGED_PENDING: true,
+                AUTO_MERGED_HEAD: head,
+            });
+            let mark = EngineMarkWrite {
+                key: &key,
+                head_sha: AUTO_MERGED_MARK_HEAD,
+                rule: AUTO_MERGED_MARK_RULE,
+                detail: &detail,
+                now,
+            };
+            if let Err(e) = self.store.merge_engine_mark(&mark).await {
+                eprintln!("axl: auto-merged label mark on PR #{n} not recorded: {e}");
+            }
+        }
+    }
+
+    /// The request is answered (merged, queued, or refused for certain): each PR of the run
+    /// stops holding the `auto-merged` label on the request alone (`labels::AUTO_MERGED_PENDING`).
+    async fn settle_auto_merged(&self, req: &AutoMergeRequest<'_>) {
+        use crate::delivery::engine::labels::{
+            AUTO_MERGED_MARK_HEAD, AUTO_MERGED_MARK_RULE, AUTO_MERGED_PENDING,
+        };
+        let detail = serde_json::json!({ AUTO_MERGED_PENDING: false });
         for (n, _) in req.heads {
             let key = PrKey {
                 number: *n,
@@ -588,10 +620,10 @@ impl DeliveryService {
                 head_sha: AUTO_MERGED_MARK_HEAD,
                 rule: AUTO_MERGED_MARK_RULE,
                 detail: &detail,
-                now,
+                now: self.clock.now(),
             };
             if let Err(e) = self.store.merge_engine_mark(&mark).await {
-                eprintln!("axl: auto-merged label mark on PR #{n} not recorded: {e}");
+                eprintln!("axl: auto-merged label mark on PR #{n} not settled: {e}");
             }
         }
     }
@@ -795,6 +827,9 @@ impl DeliveryService {
         use crate::delivery::engine::decide::auto_merge::{
             AUDITED, QUEUED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
         };
+        if audited {
+            self.settle_auto_merged(req).await;
+        }
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
         let (_, head) = req.heads.iter().find(|(n, _)| *n == req.up_to)?;
