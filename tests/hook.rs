@@ -854,12 +854,13 @@ store_matrix!(urgent_behind_a_full_page_still_wakes, |store: Arc<
 });
 
 /// The session reads the hooks make, which name the session.
-const SESSION_READS: [&str; 5] = [
+const SESSION_READS: [&str; 6] = [
     "/v1/session",
     "/v1/project",
     "/v1/leases",
     "/v1/inbox/summary",
     "/v1/tasks",
+    "/v1/session/usage-warnings",
 ];
 
 /// Each request's method, path and query, and its `X-Axl-Session` header.

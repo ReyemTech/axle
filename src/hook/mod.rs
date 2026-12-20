@@ -678,10 +678,7 @@ pub async fn append_usage_warning(
     token: &str,
     client: &reqwest::Client,
 ) -> Option<String> {
-    let url = format!(
-        "{}/v1/session/usage-warnings?session={}",
-        info.server_url, info.session_id
-    );
+    let url = format!("{}/v1/session/usage-warnings", info.server_url);
     let response = match tokio::time::timeout(
         http_timeout(),
         client
@@ -765,6 +762,7 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Output {
+    let run_started = tokio::time::Instant::now();
     // `AXL_SESSION=off`, or a one-shot Codex run (`codex exec`, `codex review`): not an
     // agent session, so nothing is printed or sent. A one-shot run's hooks would otherwise
     // walk past it to the session of the agent that started it (`crate::session_mode`).
@@ -943,8 +941,14 @@ pub async fn run(
         && let Some((_pid, info)) = find_session(home, harness)
         && let (Ok(token), Ok(client)) = (token(home, env_token, &info), client(&info))
     {
-        out.stdout =
-            append_usage_warning(out.stdout.take(), event, home, &info, &token, &client).await;
+        let left = network_budget().saturating_sub(run_started.elapsed());
+        let original_stdout = out.stdout.clone();
+        out.stdout = tokio::time::timeout(
+            left,
+            append_usage_warning(out.stdout.take(), event, home, &info, &token, &client),
+        )
+        .await
+        .unwrap_or(original_stdout);
     }
     if harness == Harness::Gemini {
         out.stdout = format::gemini::format(event, out.stdout.as_deref());

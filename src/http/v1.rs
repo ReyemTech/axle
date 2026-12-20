@@ -983,11 +983,10 @@ pub struct LimitsWritten {
 async fn usage_warnings(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Option<crate::service::autonomy::limits::UsageWarningSnapshot>>, ApiError> {
-    let session = q
-        .session
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "session is required"))?;
+    let session = named_session(q.session, &headers)?;
     let caller = session_for(&state, token, session).await?;
     let billing = state
         .store

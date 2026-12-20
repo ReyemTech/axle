@@ -43,6 +43,7 @@ fn locked<T>(path: &Path, f: impl FnOnce(&mut State) -> std::io::Result<T>) -> s
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(lock_path(path))?;
     // SAFETY: flock operates on this open lock-file descriptor.

@@ -1714,10 +1714,7 @@ impl Bridge {
         else {
             return result;
         };
-        let url = format!(
-            "{}/v1/session/usage-warnings?session={session}",
-            self.inner.config.server_url
-        );
+        let url = format!("{}/v1/session/usage-warnings", self.inner.config.server_url);
         let Ok(response) = http
             .get(url)
             .headers(self.identity_headers(session).into_iter().collect())
