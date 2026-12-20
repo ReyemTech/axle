@@ -3393,8 +3393,8 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::DependencyReady => "the task your task waited on is ready",
         WakeTrigger::Dequeued => {
             "your task's PR was removed from its merge queue; fix what removed it and push. With \
-             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise add it \
-             to the merge queue again"
+             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise tell \
+             the owner it is ready and let them decide. Never add it to the queue yourself"
         }
     }
 }
@@ -3907,8 +3907,8 @@ mod tests {
         assert_eq!(
             reason(WakeTrigger::Dequeued),
             "your task's PR was removed from its merge queue; fix what removed it and push. With \
-             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise add it \
-             to the merge queue again"
+             auto-merge on, Axle re-queues it once the new head passes the gates; otherwise tell \
+             the owner it is ready and let them decide. Never add it to the queue yourself"
         );
     }
 
