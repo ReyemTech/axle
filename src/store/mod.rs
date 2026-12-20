@@ -1646,7 +1646,8 @@ pub trait Store: Send + Sync {
     /// still in the backlog becomes `open` and unsanctioned too, so no started task has a
     /// backlog ancestor. Each moved task clears `plan_only`, bumps `version` and gets one
     /// `started` event (`started_payload`). Returns the moved tasks (empty: nothing in that
-    /// subtree was in the backlog).
+    /// subtree was in the backlog, or an ancestor is being planned only, whose approval
+    /// returns it to the backlog).
     async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>>;
     /// Applies `req` (a stale holder's release, `blocked` / `review` / `delivering` → `open`, or its escalation, which keeps the status) only while
     /// `guard` holds, read in the same transaction as the write: `guard.owner` still holds the

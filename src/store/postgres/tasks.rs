@@ -805,7 +805,8 @@ impl PostgresStore {
                     OR (t.owner_session_id = $3::uuid
                         AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
                AND p.status NOT IN ('planning', 'done', 'cancelled')
-               AND (p.status <> 'backlog' OR t.status = 'backlog')
+               AND ((p.status <> 'backlog' AND NOT (p.plan_only AND p.status = 'open'))
+                    OR t.status = 'backlog')
                AND (p.project_id = t.project_id
                     OR EXISTS (SELECT 1 FROM task_projects x
                                WHERE x.task_id = p.id AND x.project_id = t.project_id))
@@ -1418,6 +1419,27 @@ impl PostgresStore {
 
     pub(super) async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
         let mut tx = begin(&self.db).await?;
+        // Before any row lock (see `TASK_LOCK`): a concurrent child insert commits first, so
+        // the leaf test below sees it.
+        task_lock(&mut tx).await?;
+        // Not under a task being planned only: its approval returns it to the backlog, which
+        // a started child would block.
+        let planned: bool = sqlx::query_scalar(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT parent_id FROM tasks WHERE id = $1 AND parent_id IS NOT NULL
+                 UNION
+                 SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id
+                  WHERE t.parent_id IS NOT NULL)
+             SELECT EXISTS (SELECT 1 FROM tasks
+                             WHERE id IN (SELECT id FROM up) AND plan_only
+                               AND status IN ('open', 'planning'))",
+        )
+        .bind(req.task.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if planned {
+            return Ok(Vec::new());
+        }
         // The subtree, the task included: a leaf is sanctioned, a task with children of its
         // own is a container at every level (the wake queue never takes it).
         let mut moved: Vec<Task> = sqlx::query(concat!(

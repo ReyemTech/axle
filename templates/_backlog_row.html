@@ -79,10 +79,12 @@
             <button type="submit" class="secondary" aria-label="Plan this: {{ child.title }}">Plan this</button>
           </form>
           {% endif %}
+{% if child.starts > 0 %}
           <form method="post" action="/ui/tasks/{{ child.id }}/start">
             {% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="back" value="/ui/backlog?project={{ project }}">
             <button type="submit" class="secondary" aria-label="Start: {{ child.title }}">Start{% if child.starts > 1 %} ({{ child.starts }} tasks){% endif %}</button>
           </form>
+          {% endif %}
           {% if let Some((after, before)) = child.up %}
           <form method="post" action="/ui/tasks/{{ child.id }}/rank" hx-post="/ui/tasks/{{ child.id }}/rank" hx-target="#backlog-{{ section.id }}" hx-swap="outerHTML">
             {% call ui::csrf(token) %}{% endcall %}

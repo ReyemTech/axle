@@ -967,7 +967,8 @@ impl SqliteStore {
                     OR (t.owner_session_id = ?4
                         AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
                AND p.status NOT IN ('planning', 'done', 'cancelled')
-               AND (p.status <> 'backlog' OR t.status = 'backlog')
+               AND ((p.status <> 'backlog' AND NOT (p.plan_only = 1 AND p.status = 'open'))
+                    OR t.status = 'backlog')
                AND (p.project_id = t.project_id
                     OR EXISTS (SELECT 1 FROM task_projects x
                                WHERE x.scope_id = ?1 AND x.task_id = p.id
@@ -1541,6 +1542,26 @@ impl SqliteStore {
     pub(super) async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
+        // Not under a task being planned only: its approval returns it to the backlog, which
+        // a started child would block.
+        let planned: bool = sqlx::query_scalar(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT parent_id FROM tasks
+                  WHERE scope_id = ?1 AND id = ?2 AND parent_id IS NOT NULL
+                 UNION
+                 SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id
+                  WHERE t.scope_id = ?1 AND t.parent_id IS NOT NULL)
+             SELECT EXISTS (SELECT 1 FROM tasks
+                             WHERE scope_id = ?1 AND id IN (SELECT id FROM up)
+                               AND plan_only = 1 AND status IN ('open', 'planning'))",
+        )
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if planned {
+            return Ok(Vec::new());
+        }
         let now = ts::enc(req.now);
         // The subtree, the task included: a leaf is sanctioned, a task with children of its
         // own is a container at every level (the wake queue never takes it).

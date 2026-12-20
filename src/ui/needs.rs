@@ -2465,7 +2465,7 @@ async fn busy_silence_needs(
             href: format!("/ui/tasks/{}", task.id), project: Some(labels.project(task.project_id)),
             agent, task_title: None,
             preview: Some(format!("Session remains busy but has made no tool call for {} minutes. This is informational; autonomy will continue its normal nudge policy.", threshold.busy_minutes)),
-            plan_html: None, plan_model: None, plan_specs: Vec::new(),
+            plan_html: None, plan_only: false, plan_model: None, plan_specs: Vec::new(),
             waited: waited(now, silent_since), since: silent_since.format(&Rfc3339).unwrap_or_default(),
             task_id: Some(task.id.to_string()), plan_id: None, message_id: None, importance: "normal",
             options: Vec::new(), reply: None, reply_task: None, request_head: None, request_version: None,

@@ -780,3 +780,42 @@ store_matrix!(
         assert_eq!(sub.status, TaskStatus::Backlog);
     }
 );
+
+store_matrix!(
+    nothing_starts_under_a_task_being_planned_only,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let planner = env.session("mac").await;
+        let p = project_of(&planner);
+        let epic = env.create(Caller::Human, p, "epic", None, true).await;
+        let step = env
+            .create(Caller::Human, p, "step", Some(epic.id), true)
+            .await;
+        env.svc.plan_this(epic.id).await.unwrap();
+        // Start on a parked child is refused while the epic is planned only.
+        assert!(matches!(
+            env.svc.start(step.id).await,
+            Err(TaskError::BacklogAction(_))
+        ));
+        assert_eq!(env.task(step.id).await.status, TaskStatus::Backlog);
+        // Neither can a started task move under it.
+        let loose = env
+            .create(Caller::Agent(&planner), p, "loose", None, false)
+            .await;
+        assert!(matches!(
+            env.svc
+                .move_under(Caller::Agent(&planner), loose.id, epic.id)
+                .await,
+            Err(TaskError::ParentInBacklog)
+        ));
+        // So the approval still returns the epic to the backlog.
+        env.claim(&planner, epic.id).await;
+        let (_, plan) = env
+            .svc
+            .propose_plan(&planner, epic.id, "split".into(), None)
+            .await
+            .unwrap();
+        let back = env.svc.approve_plan(epic.id, plan.id).await.unwrap();
+        assert_eq!(back.status, TaskStatus::Backlog);
+    }
+);

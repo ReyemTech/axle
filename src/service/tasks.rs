@@ -3763,6 +3763,9 @@ impl TaskService {
             TaskStatus::Backlog if task.status != TaskStatus::Backlog => {
                 return Err(TaskError::ParentInBacklog);
             }
+            TaskStatus::Open if p.plan_only && task.status != TaskStatus::Backlog => {
+                return Err(TaskError::ParentInBacklog);
+            }
             _ => {}
         }
         // The parent and its ancestors, bounded so a corrupt hierarchy cannot hang this.
@@ -4157,7 +4160,10 @@ impl TaskService {
         };
         let mut moved = self.store.start_backlog(&req).await?;
         if moved.is_empty() {
-            return Err(TaskError::BacklogAction("nothing here is in the backlog"));
+            return Err(TaskError::BacklogAction(
+                "nothing here is in the backlog, or it sits under a task being planned only: \
+                 decide that plan first",
+            ));
         }
         moved.sort_by_key(|t| t.id != id);
         for task in &moved {

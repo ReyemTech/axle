@@ -345,6 +345,12 @@ impl Builder<'_> {
             rows.push(self.row(labels, c).await?);
         }
         neighbours(&mut rows);
+        // Under a task being planned only nothing starts: its approval returns it here.
+        if t.plan_only {
+            for r in &mut rows {
+                r.starts = 0;
+            }
+        }
         row.children = rows;
         Ok(row)
     }

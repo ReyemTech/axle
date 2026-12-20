@@ -1643,7 +1643,13 @@ pub(super) async fn transition_in(
     // Finishing or cancelling may unblock and release other tasks (`unblock_done`).
     let finishing = matches!(req.to, Some(TaskStatus::Done | TaskStatus::Cancelled));
     // The lock order (see `TASK_LOCK`): before any row lock.
-    if finishing || waiting.and_then(|w| w.task()).is_some() || is_subtask(conn, req.task).await? {
+    // A move to the backlog checks for started children: under the lock a concurrent child
+    // insert has committed before this statement takes its snapshot.
+    if finishing
+        || req.to == Some(TaskStatus::Backlog)
+        || waiting.and_then(|w| w.task()).is_some()
+        || is_subtask(conn, req.task).await?
+    {
         task_lock(conn).await?;
     }
     // A decision on a named plan: lock the row first, then read the newest plan in a
