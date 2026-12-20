@@ -137,6 +137,13 @@ spec:
             - name: AXL_ALLOWED_HOSTS
               value: {{ include "axle.allowedHosts" . | quote }}
             {{- if .Values.embeddings.enabled }}
+            - name: AXL_KNOWLEDGE_EMBEDDINGS_PROVIDER
+              value: openai
+            - name: AXL_KNOWLEDGE_EMBEDDINGS_ENDPOINT
+              value: {{ include "axle.embeddingsEndpoint" . | quote }}
+            - name: AXL_KNOWLEDGE_EMBEDDINGS_MODEL
+              value: {{ .Values.embeddings.model | quote }}
+            # The names before Knowledge, for an older image (removed a release later).
             - name: AXL_FINDINGS_EMBEDDINGS_PROVIDER
               value: openai
             - name: AXL_FINDINGS_EMBEDDINGS_ENDPOINT

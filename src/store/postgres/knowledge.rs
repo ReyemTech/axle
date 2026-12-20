@@ -1,4 +1,4 @@
-//! The findings board (`store::findings` holds the rules).
+//! The findings board (`store::knowledge` holds the rules).
 
 use serde_json::Value;
 use sqlx::postgres::PgRow;
@@ -7,8 +7,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{AgentId, FindingId};
-use crate::store::findings::{
-    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step, supersedes,
+use crate::store::knowledge::{
+    embedding_bytes, embedding_of, fold_previous, query_terms, search_text, status_step,
+    supersedes, unchanged,
 };
 use crate::store::{
     Finding, FindingEmbeddingWrite, FindingEvent, FindingEventKind, FindingFilter, FindingKind,
@@ -19,11 +20,29 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, live_agent, live_project};
 
+/// Every column but `body` (`body!` or `list_body!` follows), the body's size and the
+/// version (1 plus the folds), of `project_findings f`.
 macro_rules! cols {
     () => {
-        "id, project_id, kind, title, body, evidence, paths, symbol, fold_key, \
-         task_id, tags, status, superseded_by, pinned, author_agent_id, created_at, \
-         updated_at, embedding, embedding_model, embedding_dim"
+        "f.id, f.project_id, f.kind, f.title, f.evidence, f.paths, f.symbol, f.fold_key, \
+         f.task_id, f.tags, f.status, f.superseded_by, f.pinned, f.author_agent_id, \
+         f.created_at, f.updated_at, f.embedding, f.embedding_model, f.embedding_dim, \
+         octet_length(f.body)::bigint AS bytes, \
+         (SELECT COUNT(*) FROM project_finding_events e \
+           WHERE e.finding_id = f.id AND e.event IN ('posted', 'folded')) AS version, "
+    };
+}
+
+macro_rules! body {
+    () => {
+        "f.body"
+    };
+}
+
+/// A list never reads a doc's body (up to 64 KB each): it comes back empty.
+macro_rules! list_body {
+    () => {
+        "CASE WHEN f.kind = 'doc' THEN '' ELSE f.body END AS body"
     };
 }
 
@@ -61,6 +80,8 @@ fn finding(row: &PgRow) -> StoreResult<Finding> {
             row.try_get::<Option<i32>, _>("embedding_dim")?
                 .map(i64::from),
         )?,
+        version: row.try_get("version")?,
+        bytes: row.try_get("bytes")?,
     })
 }
 
@@ -68,7 +89,8 @@ async fn read(c: &mut PgConnection, id: Uuid) -> StoreResult<Option<Finding>> {
     sqlx::query(concat!(
         "SELECT ",
         cols!(),
-        " FROM project_findings WHERE id = $1"
+        body!(),
+        " FROM project_findings f WHERE f.id = $1"
     ))
     .bind(id)
     .fetch_optional(&mut *c)
@@ -113,7 +135,7 @@ impl PostgresStore {
         f: &NewProjectFinding<'_>,
     ) -> StoreResult<PostedFinding> {
         let paths: Vec<String> = f.paths.iter().map(|p| normalise_path(p)).collect();
-        let fold = fold_key(&paths, f.symbol);
+        let fold = fold_key(f.kind, &paths, f.symbol);
         let mut tx = begin(&self.db).await?;
         let project = live_project(&mut tx, f.project).await?.as_uuid();
         let author = match f.author {
@@ -150,6 +172,14 @@ impl PostgresStore {
                 let Some(before) = read(&mut tx, open).await? else {
                     continue;
                 };
+                if unchanged(f, &before) {
+                    return Ok(PostedFinding {
+                        finding: before,
+                        folded: false,
+                        superseded: vec![],
+                        unchanged: true,
+                    });
+                }
                 let done = sqlx::query(
                     "UPDATE project_findings
                         SET title = $2, body = $3, evidence = $4, paths = $5, symbol = $6,
@@ -262,6 +292,7 @@ impl PostgresStore {
             finding,
             folded,
             superseded,
+            unchanged: false,
         })
     }
 
@@ -272,10 +303,13 @@ impl PostgresStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
+            list_body!(),
             " FROM project_findings f
               WHERE (project_id = $1 OR project_id IN
                      (SELECT id FROM projects WHERE merged_into = $1))
                 AND ($2::text IS NULL OR kind = $2)
+                AND ($2::text IS NOT NULL OR NOT $10 OR kind <> 'doc')
+                AND ($11::text IS NULL OR fold_key = $11)
                 AND (status = $3 OR ($3::text IS NULL AND ($4 OR status = 'open')))
                 AND ($5::uuid IS NULL OR task_id = $5)
                 AND (cardinality($6::text[]) = 0 OR f.tags ?| $6::text[])
@@ -296,6 +330,8 @@ impl PostgresStore {
         .bind(&paths)
         .bind(query_terms(q.query))
         .bind(i64::from(q.limit))
+        .bind(q.no_docs)
+        .bind(q.fold_key)
         .fetch_all(&mut *c)
         .await?;
         rows.iter().map(finding).collect()
@@ -399,7 +435,8 @@ impl PostgresStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             cols!(),
-            " FROM project_findings
+            body!(),
+            " FROM project_findings f
               WHERE status <> 'archived'
                 AND (embedding_model IS NULL OR embedding_model <> $1)
               ORDER BY updated_at, id

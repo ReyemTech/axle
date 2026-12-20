@@ -1,20 +1,25 @@
-//! The findings board in the UI (findings step 3): the project page's Findings section (each
-//! note's kind, title, paths, evidence, author, age and status in words, filters by kind and
-//! status, a row expanding to its body and history) with the owner's Pin, Unpin, Resolve and
-//! Archive, and the task page's short list of the notes linked to the task. Titles, bodies,
-//! paths and evidence are agent-written: the templates frame them as peer text, askama
-//! escapes them.
+//! Knowledge in the UI: the project page's Knowledge section, with **Findings** (each note's
+//! kind, title, paths, evidence, author, age and status in words, filters by kind and status,
+//! a row expanding to its body and history; the owner's Pin, Unpin, Resolve and Archive) and
+//! **Docs** (one row per open doc, by name, with Archive), the doc page (a doc's Markdown
+//! rendered, any version), and the task page's short list of the notes linked to the task.
+//! Titles, bodies, paths and evidence are agent-written: the templates frame them as peer
+//! text, askama escapes them, and Markdown goes through the sanitising renderer.
 //!
 //! No live refresh: a post or curation step publishes no event yet, so the section shows
 //! what was there when the page loaded.
 
-use axum::extract::{Path, State};
+use askama::Template;
+use axum::Extension;
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
+use super::SessionCtx;
+use super::components::{Nav, Shell};
 use super::task_page::Stamp;
-use super::views::{Labels, UiError, UiResult};
+use super::views::{Labels, UiError, UiResult, html};
 use crate::domain::{FindingId, ProjectId, TaskId};
 use crate::http::AppState;
 use crate::store::{
@@ -47,6 +52,7 @@ pub fn kind_label(k: FindingKind) -> &'static str {
         FindingKind::Failed => "failed approach",
         FindingKind::PatchSummary => "patch summary",
         FindingKind::Suggestion => "suggestion",
+        FindingKind::Doc => "doc",
     }
 }
 
@@ -66,6 +72,8 @@ impl FindingsQuery {
         self.kind
             .as_deref()
             .and_then(|k| FindingKind::parse(k).ok())
+            // Docs have their own section.
+            .filter(|k| *k != FindingKind::Doc)
     }
 
     fn status(&self) -> Option<FindingStatus> {
@@ -178,7 +186,12 @@ pub struct FindingsPanel {
 }
 
 async fn author(labels: &mut Labels<'_>, f: &Finding) -> StoreResult<String> {
-    match f.author {
+    who(labels, f.author).await
+}
+
+/// An author in words: the agent's label, or "you" for the owner.
+async fn who(labels: &mut Labels<'_>, a: Option<crate::domain::AgentId>) -> StoreResult<String> {
+    match a {
         Some(a) => labels.agent_label(a).await,
         None => Ok("you".into()),
     }
@@ -203,6 +216,8 @@ pub async fn panel(
             tags: &[],
             paths: &[],
             query: None,
+            no_docs: true,
+            fold_key: None,
             limit: PANEL_LIMIT + 1,
         })
         .await?;
@@ -272,6 +287,166 @@ pub async fn panel(
     })
 }
 
+/// Docs the project page lists.
+const DOCS_LIMIT: u32 = 200;
+
+/// One open doc on the project page.
+pub struct DocRow {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub version: i64,
+    pub size: String,
+    pub author: String,
+    pub age: Stamp,
+    pub pinned: bool,
+}
+
+/// A size in words: bytes under 1 KB, else KB with one decimal.
+pub fn size_text(bytes: i64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// The Docs section of `project`'s page: its open docs, pinned first, then by name; one list
+/// read, no bodies.
+pub async fn docs(
+    store: &dyn Store,
+    project: ProjectId,
+    now: OffsetDateTime,
+) -> StoreResult<Vec<DocRow>> {
+    let mut found = store
+        .list_findings(&FindingFilter {
+            project,
+            kind: Some(FindingKind::Doc),
+            status: None,
+            include_closed: false,
+            task: None,
+            tags: &[],
+            paths: &[],
+            query: None,
+            no_docs: false,
+            fold_key: None,
+            limit: DOCS_LIMIT,
+        })
+        .await?;
+    found.sort_by(|a, b| (b.pinned, &a.paths).cmp(&(a.pinned, &b.paths)));
+    let mut labels = Labels::load(store).await?;
+    let mut rows = Vec::with_capacity(found.len());
+    for f in found {
+        rows.push(DocRow {
+            id: f.id.to_string(),
+            author: author(&mut labels, &f).await?,
+            name: f.paths.first().cloned().unwrap_or_default(),
+            title: f.title,
+            version: f.version,
+            size: size_text(f.bytes),
+            age: Stamp::new(now, f.updated_at),
+            pinned: f.pinned,
+        });
+    }
+    Ok(rows)
+}
+
+/// One version in the doc page's Versions list.
+pub struct VersionRow {
+    pub n: i64,
+    pub by: String,
+    pub at: Stamp,
+    pub size: String,
+}
+
+#[derive(Template)]
+#[template(path = "doc.html")]
+struct DocPage {
+    shell: Shell,
+    project_id: String,
+    project_name: String,
+    id: String,
+    name: String,
+    title: String,
+    body: String,
+    author: String,
+    at: Stamp,
+    /// The version shown, and the current one.
+    version: i64,
+    current: i64,
+    status: &'static str,
+    versions: Vec<VersionRow>,
+}
+
+impl DocPage {
+    /// The body as safe HTML from its Markdown (raw HTML shows as text).
+    fn body_html(&self) -> String {
+        super::markdown::render(&self.body, Some(&format!("doc-{}", self.id)))
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct DocQuery {
+    #[serde(default)]
+    version: Option<i64>,
+}
+
+/// `GET /ui/projects/{id}/docs/{finding}` (`?version=n`): one doc of this project, its
+/// Markdown rendered, read-only, with its versions.
+pub async fn doc_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path((id, finding)): Path<(String, String)>,
+    Query(q): Query<DocQuery>,
+) -> UiResult<Response> {
+    let project = super::projects::project_of(&state, &id).await?;
+    let fid: FindingId = finding
+        .parse()
+        .map_err(|_| UiError::NotFound("No such doc."))?;
+    let Some((f, events)) = state.store.get_finding(fid).await? else {
+        return Err(UiError::NotFound("No such doc."));
+    };
+    let home = state.store.get_project(f.project).await?.map(|p| p.id);
+    if f.kind != FindingKind::Doc || home != Some(project.id) {
+        return Err(UiError::NotFound("No such doc."));
+    }
+    let versions = crate::service::knowledge::versions(&f, &events);
+    let current = versions.len() as i64;
+    let Some(shown) = versions
+        .iter()
+        .find(|v| v.n == q.version.unwrap_or(current))
+    else {
+        return Err(UiError::NotFound("No such version of this doc."));
+    };
+    let now = state.clock.now();
+    let mut labels = Labels::load(&*state.store).await?;
+    let mut rows = Vec::with_capacity(versions.len());
+    for v in versions.iter().rev() {
+        rows.push(VersionRow {
+            n: v.n,
+            by: who(&mut labels, v.author).await?,
+            at: Stamp::new(now, v.at),
+            size: size_text(v.body.len() as i64),
+        });
+    }
+    let page = DocPage {
+        shell: Shell::load(&state, &session, Nav::Projects).await?,
+        project_id: project.id.to_string(),
+        project_name: project.display_name.clone(),
+        id: f.id.to_string(),
+        name: f.paths.first().cloned().unwrap_or_default(),
+        title: shown.title.clone(),
+        body: shown.body.clone(),
+        author: who(&mut labels, shown.author).await?,
+        at: Stamp::new(now, shown.at),
+        version: shown.n,
+        current,
+        status: f.status.as_str(),
+        versions: rows,
+    };
+    html(&page)
+}
+
 /// One note on the task page.
 pub struct TaskFindingRow {
     pub id: String,
@@ -312,6 +487,8 @@ pub async fn for_task(
                 tags: &[],
                 paths: &[],
                 query: None,
+                no_docs: true,
+                fold_key: None,
                 limit: TASK_LIMIT,
             })
             .await?;
@@ -379,6 +556,9 @@ pub async fn act(
             now: state.clock.now(),
         })
         .await?;
+    if f.kind == FindingKind::Doc {
+        return Ok(Redirect::to(&format!("/ui/projects/{}#docs", project.id)).into_response());
+    }
     Ok(Redirect::to(&format!(
         "/ui/projects/{}{}#finding-{fid}",
         project.id,

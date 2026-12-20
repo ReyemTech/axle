@@ -1103,6 +1103,11 @@ async fn serve(
         );
         axle::settings::set_auto_ack_fallback(days);
     }
+    for (new, old) in axle::settings::EMBEDDINGS_ENV {
+        if std::env::var_os(old).is_some() && std::env::var_os(new).is_none() {
+            eprintln!("axl: {old} is deprecated: set {new} instead (read until the next release).");
+        }
+    }
     let [provider, endpoint, model] = axle::settings::embeddings_fallback_from_env_vars();
     axle::settings::set_embeddings_fallback(provider, endpoint, model);
     let prices = axle::usage::prices::PriceTable::load(config.prices_file.as_deref())?;

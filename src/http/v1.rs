@@ -79,10 +79,11 @@ pub fn routes() -> Router<AppState> {
         .route("/handoff/check", post(handoff_check))
         .route("/handoff/reset", post(handoff_reset))
         .route(
-            "/findings",
-            get(super::findings::list).post(super::findings::post),
+            "/knowledge",
+            get(super::knowledge::list).post(super::knowledge::post),
         )
-        .route("/findings/summary", get(super::findings::summary))
+        .route("/knowledge/summary", get(super::knowledge::summary))
+        .merge(super::knowledge::deprecated_routes())
 }
 
 #[derive(Debug, Deserialize)]

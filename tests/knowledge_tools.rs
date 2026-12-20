@@ -1,5 +1,5 @@
-//! The findings board's tools (step 2): `finding_post` and `finding_list` over `/mcp`, and
-//! `/v1/findings`, on both backends: validation and the evidence rule, folding and
+//! Knowledge's tools: `knowledge_post`, `knowledge_list` and `knowledge_get` over `/mcp`, and
+//! `/v1/knowledge`, on both backends: validation and the evidence rule, folding and
 //! superseding through the tool, `resolve`, ranking (paths or reservations, then task, then
 //! pinned, then newest), staleness and `include_closed`, and the peer-text frame.
 
@@ -151,7 +151,7 @@ store_matrix!(post_and_list_frame_the_author_words, |store: Arc<
     let a = server.agent("claude-code", &session()).await;
     let posted = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({
             "kind": "fact",
             "title": "the store folds on path and symbol",
@@ -179,7 +179,7 @@ store_matrix!(post_and_list_frame_the_author_words, |store: Arc<
     assert_eq!(body.matches(WRAP_TAIL).count(), 1, "{body}");
     assert!(!body[1..].contains("[axl from"), "{body}");
 
-    let list = ok(&a, "finding_list", json!({})).await;
+    let list = ok(&a, "knowledge_list", json!({})).await;
     assert_eq!(list["search"], "keyword");
     assert_eq!(list["findings"].as_array().unwrap().len(), 1);
     assert_eq!(list["findings"][0]["id"], f["id"]);
@@ -196,7 +196,7 @@ store_matrix!(
             if let Some(e) = evidence {
                 args["evidence"] = json!(e);
             }
-            let text = refused(&a, "finding_post", args).await;
+            let text = refused(&a, "knowledge_post", args).await;
             assert!(text.contains("needs evidence"), "{text}");
         }
         for evidence in [
@@ -207,7 +207,7 @@ store_matrix!(
         ] {
             ok(
                 &a,
-                "finding_post",
+                "knowledge_post",
                 json!({"kind": "patch_summary", "title": "fixed", "evidence": evidence}),
             )
             .await;
@@ -249,7 +249,7 @@ store_matrix!(
                 "not an open note",
             ),
         ] {
-            let text = refused(&a, "finding_post", args).await;
+            let text = refused(&a, "knowledge_post", args).await;
             assert!(text.contains(says), "{says}: {text}");
         }
     }
@@ -263,13 +263,13 @@ store_matrix!(fold_supersede_and_resolve_through_the_tool, |store: Arc<
     let on = json!(["src/a.rs"]);
     let first = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "fact", "title": "v1", "paths": on, "symbol": "f"}),
     )
     .await;
     let again = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "fact", "title": "v2", "paths": on, "symbol": "f"}),
     )
     .await;
@@ -278,13 +278,13 @@ store_matrix!(fold_supersede_and_resolve_through_the_tool, |store: Arc<
 
     let patch = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "patch_summary", "title": "patched f", "evidence": "#3", "paths": on, "symbol": "f"}),
     )
     .await;
     let failed = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "failed", "title": "the patch broke g", "paths": on, "symbol": "f"}),
     )
     .await;
@@ -293,15 +293,15 @@ store_matrix!(fold_supersede_and_resolve_through_the_tool, |store: Arc<
     // A fix resolves the failed note.
     let fix = ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "fact", "title": "g works again", "resolve": failed["finding"]["id"]}),
     )
     .await;
     assert_eq!(fix["resolved"], failed["finding"]["id"]);
-    let open = titles(&ok(&a, "finding_list", json!({})).await);
+    let open = titles(&ok(&a, "knowledge_list", json!({})).await);
     assert_eq!(open.len(), 2, "{open:?}");
     assert!(open.contains(&"v2".to_string()) && open.contains(&"g works again".to_string()));
-    let all = ok(&a, "finding_list", json!({"include_closed": true})).await;
+    let all = ok(&a, "knowledge_list", json!({"include_closed": true})).await;
     assert_eq!(all["findings"].as_array().unwrap().len(), 4);
 });
 
@@ -321,7 +321,7 @@ store_matrix!(
                 for (k, v) in extra.as_object().unwrap() {
                     args[k] = v.clone();
                 }
-                ok(a, "finding_post", args).await["finding"]["id"]
+                ok(a, "knowledge_post", args).await["finding"]["id"]
                     .as_str()
                     .unwrap()
                     .to_string()
@@ -343,13 +343,13 @@ store_matrix!(
             .unwrap();
 
         // No reservations yet: pinned, then newest.
-        let plain = titles(&ok(&a, "finding_list", json!({})).await);
+        let plain = titles(&ok(&a, "knowledge_list", json!({})).await);
         assert_eq!(plain, ["pinned", "newest", "on path", "on task"]);
 
         // Asked paths and task.
         let asked = ok(
             &a,
-            "finding_list",
+            "knowledge_list",
             json!({"paths": ["src/store/**"], "task": task_id}),
         )
         .await;
@@ -358,7 +358,7 @@ store_matrix!(
         assert_eq!(asked["findings"][1]["matched"], json!(["task"]));
 
         // A directory matches what is under it.
-        let dir = titles(&ok(&a, "finding_list", json!({"paths": ["src"]})).await);
+        let dir = titles(&ok(&a, "knowledge_list", json!({"paths": ["src"]})).await);
         assert_eq!(dir[0], "on path");
 
         // No args: the session's claimed task and its declared paths rank.
@@ -368,18 +368,18 @@ store_matrix!(
             json!({"id": task_id, "paths": ["src/store/**"]}),
         )
         .await;
-        let mine = titles(&ok(&a, "finding_list", json!({})).await);
+        let mine = titles(&ok(&a, "knowledge_list", json!({})).await);
         assert_eq!(mine, ["on path", "on task", "pinned", "newest"]);
 
         // Filters: kind, tag, query, limit.
         post("tagged gotcha", json!({"tags": ["gotcha"]})).await;
-        let tagged = titles(&ok(&a, "finding_list", json!({"tag": "GOTCHA"})).await);
+        let tagged = titles(&ok(&a, "knowledge_list", json!({"tag": "GOTCHA"})).await);
         assert_eq!(tagged, ["tagged gotcha"]);
-        let q = titles(&ok(&a, "finding_list", json!({"query": "PATH"})).await);
+        let q = titles(&ok(&a, "knowledge_list", json!({"query": "PATH"})).await);
         assert_eq!(q, ["on path"]);
-        let failed = ok(&a, "finding_list", json!({"kind": "failed"})).await;
+        let failed = ok(&a, "knowledge_list", json!({"kind": "failed"})).await;
         assert_eq!(failed["findings"], json!([]));
-        let one = ok(&a, "finding_list", json!({"limit": 1})).await;
+        let one = ok(&a, "knowledge_list", json!({"limit": 1})).await;
         assert_eq!(one["findings"].as_array().unwrap().len(), 1);
     }
 );
@@ -389,10 +389,15 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let server = start(store).await;
         let a = server.agent("claude-code", &session()).await;
-        let old = ok(&a, "finding_post", json!({"kind": "fact", "title": "old"})).await;
+        let old = ok(
+            &a,
+            "knowledge_post",
+            json!({"kind": "fact", "title": "old"}),
+        )
+        .await;
         let kept = ok(
             &a,
-            "finding_post",
+            "knowledge_post",
             json!({"kind": "fact", "title": "old pinned"}),
         )
         .await;
@@ -407,11 +412,11 @@ store_matrix!(
             .await
             .unwrap();
         server.clock.advance(time::Duration::days(89));
-        assert_eq!(titles(&ok(&a, "finding_list", json!({})).await).len(), 2);
+        assert_eq!(titles(&ok(&a, "knowledge_list", json!({})).await).len(), 2);
         server.clock.advance(time::Duration::days(2));
-        let fresh = ok(&a, "finding_list", json!({})).await;
+        let fresh = ok(&a, "knowledge_list", json!({})).await;
         assert_eq!(titles(&fresh), ["old pinned"]);
-        let all = ok(&a, "finding_list", json!({"include_closed": true})).await;
+        let all = ok(&a, "knowledge_list", json!({"include_closed": true})).await;
         let stale: Vec<_> = all["findings"]
             .as_array()
             .unwrap()
@@ -432,7 +437,7 @@ store_matrix!(v1_findings_post_and_list_need_the_token, |store: Arc<
     let a = server.agent("claude-code", &s).await;
     ok(&a, "whoami", json!({})).await;
     let http = reqwest::Client::new();
-    let url = format!("{}/v1/findings", server.base);
+    let url = format!("{}/v1/knowledge", server.base);
     let body = json!({"kind": "fact", "title": "via v1", "paths": ["src/x.rs"]});
 
     for token in [None, Some("not-a-token")] {
@@ -496,25 +501,25 @@ store_matrix!(
         let task = ok(&a, "task_create", json!({"title": "work", "body": "b"})).await;
         let note = ok(
             &a,
-            "finding_post",
+            "knowledge_post",
             json!({"kind": "failed", "title": "secret-ish"}),
         )
         .await;
         let b = server
             .agent_in("github.com/reyemtech/other", "codex", &session())
             .await;
-        let list = ok(&b, "finding_list", json!({"include_closed": true})).await;
+        let list = ok(&b, "knowledge_list", json!({"include_closed": true})).await;
         assert_eq!(list["findings"], json!([]));
         let text = refused(
             &b,
-            "finding_post",
+            "knowledge_post",
             json!({"kind": "fact", "title": "t", "resolve": note["finding"]["id"]}),
         )
         .await;
         assert!(text.contains("not an open note"), "{text}");
         let text = refused(
             &b,
-            "finding_post",
+            "knowledge_post",
             json!({"kind": "fact", "title": "t", "task": task["id"]}),
         )
         .await;
@@ -558,23 +563,23 @@ store_matrix!(a_held_task_without_paths_still_ranks, |store: Arc<
     let task = ok(&a, "task_create", json!({"title": "work", "body": "b"})).await;
     ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "fact", "title": "of the task", "task": task["id"]}),
     )
     .await;
     server.clock.advance(time::Duration::minutes(1));
     ok(
         &a,
-        "finding_post",
+        "knowledge_post",
         json!({"kind": "fact", "title": "newer"}),
     )
     .await;
     assert_eq!(
-        titles(&ok(&a, "finding_list", json!({})).await),
+        titles(&ok(&a, "knowledge_list", json!({})).await),
         ["newer", "of the task"]
     );
     ok(&a, "task_claim", json!({"id": task["id"]})).await;
-    let listed = ok(&a, "finding_list", json!({})).await;
+    let listed = ok(&a, "knowledge_list", json!({})).await;
     assert_eq!(titles(&listed), ["of the task", "newer"]);
     assert_eq!(listed["findings"][0]["matched"], json!(["task"]));
 });
@@ -599,11 +604,11 @@ store_matrix!(
         .await
         .unwrap();
         let local_project = local.project.as_ref().unwrap().id;
-        let old = axle::service::findings::post(
+        let old = axle::service::knowledge::post(
             &*server.store,
             local_project,
             Some(local.agent.id),
-            axle::service::findings::PostInput {
+            axle::service::knowledge::PostInput {
                 kind: axle::store::FindingKind::Failed,
                 title: "from the local project".into(),
                 body: None,
@@ -635,16 +640,19 @@ store_matrix!(
             .move_project(local_project, target, datetime!(2026-12-18 9:30 UTC))
             .await
             .unwrap();
-        let listed = titles(&ok(&a, "finding_list", json!({})).await);
+        let listed = titles(&ok(&a, "knowledge_list", json!({})).await);
         assert_eq!(listed, ["from the local project"]);
         let fix = ok(
             &a,
-            "finding_post",
+            "knowledge_post",
             json!({"kind": "fact", "title": "fixed", "resolve": old.to_string()}),
         )
         .await;
         assert_eq!(fix["resolved"], json!(old));
-        assert_eq!(titles(&ok(&a, "finding_list", json!({})).await), ["fixed"]);
+        assert_eq!(
+            titles(&ok(&a, "knowledge_list", json!({})).await),
+            ["fixed"]
+        );
     }
 );
 
@@ -665,7 +673,7 @@ store_matrix!(
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            ok(&a, "finding_post", args)
+            ok(&a, "knowledge_post", args)
         };
         post(long.clone(), json!({"paths": ["src/hook/mod.rs"]})).await;
         server.clock.advance(time::Duration::minutes(1));
@@ -713,11 +721,11 @@ store_matrix!(
         assert!(top[1].contains("] of the task ("), "{}", top[1]);
         assert!(top[2].contains("] pinned ("), "{}", top[2]);
         // The same order as `finding_list` with no arguments.
-        let listed = ok(&a, "finding_list", json!({})).await;
+        let listed = ok(&a, "knowledge_list", json!({})).await;
         assert_eq!(titles(&listed)[1..3], ["of the task", "pinned"]);
 
         let http = reqwest::Client::new();
-        let url = format!("{}/v1/findings/summary", server.base);
+        let url = format!("{}/v1/knowledge/summary", server.base);
         let get = server.http(http.get(&url), None, &s).send().await.unwrap();
         assert_eq!(get.status(), 401);
         let get = server
@@ -729,3 +737,217 @@ store_matrix!(
         assert_eq!(get.json::<Value>().await.unwrap(), who["findings"]);
     }
 );
+
+store_matrix!(
+    deprecated_aliases_answer_as_their_new_names,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let s = session();
+        let a = server.agent("claude-code", &s).await;
+        let posted = ok(
+            &a,
+            "finding_post",
+            json!({"kind": "fact", "title": "via the old name"}),
+        )
+        .await;
+        assert_eq!(
+            posted["deprecated"],
+            "finding_post is now knowledge_post; the old name is removed in the next release"
+        );
+        let old = ok(&a, "finding_list", json!({})).await;
+        assert_eq!(
+            old["deprecated"],
+            "finding_list is now knowledge_list; the old name is removed in the next release"
+        );
+        let new = ok(&a, "knowledge_list", json!({})).await;
+        assert!(new.get("deprecated").is_none());
+        assert_eq!(old["findings"], new["findings"]);
+        assert_eq!(titles(&new), ["via the old name"]);
+
+        // The old routes answer as the new ones, marked deprecated.
+        let http = reqwest::Client::new();
+        for (old, new) in [
+            ("/v1/findings", "/v1/knowledge"),
+            ("/v1/findings/summary", "/v1/knowledge/summary"),
+        ] {
+            let get = |path: &str| {
+                server
+                    .http(
+                        http.get(format!("{}{path}", server.base)),
+                        Some(&server.token),
+                        &s,
+                    )
+                    .send()
+            };
+            let (o, n) = (get(old).await.unwrap(), get(new).await.unwrap());
+            assert_eq!(
+                (o.status().as_u16(), n.status().as_u16()),
+                (200, 200),
+                "{old}"
+            );
+            assert_eq!(o.headers()["deprecation"], "true", "{old}");
+            assert!(n.headers().get("deprecation").is_none(), "{new}");
+            assert_eq!(
+                o.json::<Value>().await.unwrap(),
+                n.json::<Value>().await.unwrap()
+            );
+        }
+    }
+);
+
+/// A body of `lines` numbered lines of about 60 bytes each.
+fn long_body(lines: usize) -> String {
+    (1..=lines)
+        .map(|i| format!("line {i:04} {}\n", "x".repeat(50)))
+        .collect()
+}
+
+store_matrix!(docs_fold_by_name_and_are_pull_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let s = session();
+    let a = server.agent("claude-code", &s).await;
+    let doc = |body: &str| {
+        json!({"kind": "doc", "title": "Roadmap", "body": body,
+               "paths": ["./.planning/ROADMAP.md"], "tags": ["gsd"]})
+    };
+    let v1 = ok(&a, "knowledge_post", doc("# Roadmap\n\nPhase 1: tokens.\n")).await;
+    assert_eq!(
+        (v1["version"].clone(), v1["unchanged"].clone()),
+        (json!(1), json!(false))
+    );
+    let id = v1["finding"]["id"].clone();
+    assert_eq!(v1["finding"]["paths"], json!([".planning/ROADMAP.md"]));
+    // The same text again writes nothing.
+    let again = ok(&a, "knowledge_post", doc("# Roadmap\n\nPhase 1: tokens.\n")).await;
+    assert_eq!(
+        (
+            again["finding"]["id"].clone(),
+            again["version"].clone(),
+            again["unchanged"].clone()
+        ),
+        (id.clone(), json!(1), json!(true))
+    );
+    let v2 = ok(
+        &a,
+        "knowledge_post",
+        doc("# Roadmap\n\nPhase 1: billing.\n"),
+    )
+    .await;
+    assert_eq!(
+        (
+            v2["finding"]["id"].clone(),
+            v2["version"].clone(),
+            v2["folded"].clone()
+        ),
+        (id.clone(), json!(2), json!(true))
+    );
+    ok(
+        &a,
+        "knowledge_post",
+        json!({"kind": "fact", "title": "a note"}),
+    )
+    .await;
+
+    // Pull-only: not in the default list, nor in whoami's summary.
+    assert_eq!(
+        titles(&ok(&a, "knowledge_list", json!({})).await),
+        ["a note"]
+    );
+    assert_eq!(ok(&a, "whoami", json!({})).await["findings"]["open"], 1);
+    // Asked for by kind, or matched by a query (in its body): a title-only row.
+    for args in [json!({"kind": "doc"}), json!({"query": "billing"})] {
+        let list = ok(&a, "knowledge_list", args.clone()).await;
+        let rows = list["findings"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{args}: {list}");
+        let row = &rows[0];
+        assert_eq!(row["id"], id, "{args}");
+        assert_eq!(row["body"], Value::Null, "{args}");
+        assert_eq!(row["version"], 2, "{args}");
+        assert_eq!(
+            row["bytes"],
+            "# Roadmap\n\nPhase 1: billing.".len(),
+            "{args}"
+        );
+    }
+
+    // Read whole, by name or id, and an older version.
+    let got = ok(&a, "knowledge_get", json!({"path": ".planning/ROADMAP.md"})).await;
+    let body = got["body"].as_str().unwrap();
+    assert!(
+        body.starts_with("[axl from ")
+            && body.contains("Phase 1: billing.")
+            && body.ends_with(WRAP_TAIL),
+        "{body}"
+    );
+    assert_eq!(got["version"], 2);
+    assert_eq!(got["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        (got["lines"].clone(), got["total_lines"].clone()),
+        (json!([1, 3]), json!(3))
+    );
+    assert_eq!(got["next_line"], Value::Null);
+    let old = ok(&a, "knowledge_get", json!({"id": id, "version": 1})).await;
+    assert!(old["body"].as_str().unwrap().contains("Phase 1: tokens."));
+    refused(&a, "knowledge_get", json!({"id": id, "version": 3})).await;
+    refused(&a, "knowledge_get", json!({})).await;
+    refused(&a, "knowledge_get", json!({"path": "nope.md"})).await;
+
+    // Paged at 24 KB, cut at line ends.
+    let big = long_body(600);
+    ok(
+        &a,
+        "knowledge_post",
+        json!({"kind": "doc", "title": "Big", "body": big, "paths": ["big.md"]}),
+    )
+    .await;
+    let first = ok(&a, "knowledge_get", json!({"path": "big.md"})).await;
+    let next = first["next_line"].as_u64().unwrap();
+    assert_eq!(first["lines"], json!([1, next - 1]));
+    assert_eq!(first["total_lines"], 600);
+    let second = ok(
+        &a,
+        "knowledge_get",
+        json!({"path": "big.md", "from_line": next}),
+    )
+    .await;
+    assert_eq!(second["lines"][0], next);
+    assert_eq!(second["next_line"], Value::Null);
+
+    // The rules of a doc.
+    for bad in [
+        json!({"kind": "doc", "title": "t", "body": "b"}),
+        json!({"kind": "doc", "title": "t", "paths": ["a.md", "b.md"]}),
+        json!({"kind": "doc", "title": "t", "paths": ["a.md"], "symbol": "x"}),
+        json!({"kind": "doc", "title": "t", "paths": ["a.md"], "body": "x".repeat(65_537)}),
+    ] {
+        refused(&a, "knowledge_post", bad).await;
+    }
+    ok(
+        &a,
+        "knowledge_post",
+        json!({"kind": "doc", "title": "t", "paths": ["max.md"], "body": "x".repeat(65_536)}),
+    )
+    .await;
+
+    // Another project's session reads it by project.
+    let b = server
+        .agent_in("github.com/reyemtech/other", "codex", &session())
+        .await;
+    refused(&b, "knowledge_get", json!({"path": ".planning/ROADMAP.md"})).await;
+    let read = ok(
+        &b,
+        "knowledge_get",
+        json!({"path": ".planning/ROADMAP.md", "project": PROJECT}),
+    )
+    .await;
+    assert_eq!(read["id"], id);
+    let listed = ok(
+        &b,
+        "knowledge_list",
+        json!({"kind": "doc", "project": PROJECT}),
+    )
+    .await;
+    assert_eq!(listed["findings"].as_array().unwrap().len(), 3);
+});

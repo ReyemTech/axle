@@ -29,14 +29,14 @@ mod store_cache;
 mod store_chat;
 #[path = "../store_enroll.rs"]
 mod store_enroll;
-#[path = "../store_findings.rs"]
-mod store_findings;
 #[path = "../store_hosts.rs"]
 mod store_hosts;
 #[path = "../store_identity.rs"]
 mod store_identity;
 #[path = "../store_isolation/main.rs"]
 mod store_isolation;
+#[path = "../store_knowledge.rs"]
+mod store_knowledge;
 #[path = "../store_leader.rs"]
 mod store_leader;
 #[path = "../store_limits.rs"]

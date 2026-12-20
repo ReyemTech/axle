@@ -427,7 +427,7 @@
     "embeddings": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Hugging Face TEI for findings search embeddings (on by default)",
+      "description": "Hugging Face TEI for knowledge search embeddings (on by default)",
       "properties": {
         "enabled": {
           "type": "boolean"

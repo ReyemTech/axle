@@ -29,11 +29,11 @@ mod delivery_merges;
 mod delivery_waits;
 mod engine;
 mod events;
-mod findings;
 mod forge;
 mod github;
 mod handoffs;
 mod hosts;
+mod knowledge;
 mod leader;
 mod limits;
 mod links;
@@ -75,11 +75,11 @@ pub use delivery_merges::*;
 pub use delivery_waits::*;
 pub use engine::*;
 pub use events::*;
-pub use findings::*;
 pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
+pub use knowledge::*;
 pub use leader::*;
 pub use limits::*;
 pub use links::*;
@@ -1761,7 +1761,7 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
 
-    // ---- findings board (`store::findings` holds the rules) ----
+    // ---- findings board (`store::knowledge` holds the rules) ----
 
     /// Posts a note, or folds it into the open note of its project, kind and fold key; a
     /// `failed` note supersedes the open `patch_summary` with its fold key.

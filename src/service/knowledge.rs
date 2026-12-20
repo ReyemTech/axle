@@ -1,5 +1,9 @@
-//! The findings board's rules (step 2): what `finding_post` accepts, and how `finding_list`
-//! ranks. The store folds and supersedes (`store::findings`); this module validates a post
+//! Knowledge's rules: what `knowledge_post` accepts, how `knowledge_list` ranks, and how
+//! `knowledge_get` pages one note or doc and rebuilds its older versions. A `doc` is a note
+//! with a name (its one path), a body up to [`DOC_BODY_MAX`] bytes, no staleness, and a
+//! title-only row in lists, which leave docs out unless asked for by kind or a query.
+//!
+//! The store folds and supersedes (`store::knowledge`); this module validates a post
 //! (limits, the evidence a `patch_summary` needs, the task and the note it resolves) and
 //! orders a read: a note on the asked paths (or the caller's live reservations) first, then
 //! one of the asked task (or the caller's held tasks), then the query's relevance, then
@@ -16,13 +20,17 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::{AgentId, FindingId, ProjectId, SessionId, TaskId, TaskStatus};
 use crate::store::{
-    Finding, FindingAction, FindingEmbedding, FindingFilter, FindingKind, FindingStatus,
-    FindingStatusChange, NewProjectFinding, PostedFinding, Store, StoreError, TaskFilter,
-    globs_overlap, normalise_path,
+    Finding, FindingAction, FindingEmbedding, FindingEvent, FindingEventKind, FindingFilter,
+    FindingKind, FindingStatus, FindingStatusChange, NewProjectFinding, PostedFinding, Store,
+    StoreError, TaskFilter, globs_overlap, normalise_path,
 };
 
 pub const TITLE_MAX: usize = 200;
 pub const BODY_MAX: usize = 2000;
+/// Longest `doc` body, in bytes (the limit task bodies and plans have).
+pub const DOC_BODY_MAX: usize = 65_536;
+/// Most of a body `knowledge_get` returns in one call, in bytes, cut at a line end.
+pub const PAGE_BYTES: usize = 24 * 1024;
 pub const EVIDENCE_MAX: usize = 500;
 pub const PATHS_MAX: usize = 8;
 pub const TAGS_MAX: usize = 8;
@@ -37,7 +45,7 @@ pub const LIST_LIMIT: u32 = 20;
 pub const LIST_MAX: u32 = 100;
 /// Candidates read per store query before ranking (newest and pinned first).
 const CANDIDATES: u32 = 200;
-/// What `finding_list` reports as its search mode without a query vector.
+/// What `knowledge_list` reports as its search mode without a query vector.
 pub const SEARCH_MODE: &str = "keyword";
 /// ... and with one.
 pub const SEMANTIC_MODE: &str = "semantic";
@@ -47,7 +55,7 @@ pub const MIN_SIMILARITY: f32 = 0.3;
 pub const KEYWORD_WEIGHT: f32 = 0.2;
 
 #[derive(Debug, thiserror::Error)]
-pub enum FindingError {
+pub enum KnowledgeError {
     /// Bad input the caller can fix.
     #[error("{0}")]
     Invalid(String),
@@ -55,8 +63,8 @@ pub enum FindingError {
     Store(#[from] StoreError),
 }
 
-fn invalid<T>(m: impl Into<String>) -> Result<T, FindingError> {
-    Err(FindingError::Invalid(m.into()))
+fn invalid<T>(m: impl Into<String>) -> Result<T, KnowledgeError> {
+    Err(KnowledgeError::Invalid(m.into()))
 }
 
 /// A note to post, as the caller sent it.
@@ -103,7 +111,7 @@ pub fn has_evidence(evidence: &str) -> bool {
 
 /// A path, symbol or tag: one token (no whitespace or control characters), so it cannot
 /// carry prose into a reader's context unframed.
-fn token(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
+fn token(what: &str, s: &str, max: usize) -> Result<(), KnowledgeError> {
     if s.is_empty() {
         return invalid(format!("{what} is empty"));
     }
@@ -119,7 +127,7 @@ fn token(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
     Ok(())
 }
 
-fn limit(what: &str, s: &str, max: usize) -> Result<(), FindingError> {
+fn limit(what: &str, s: &str, max: usize) -> Result<(), KnowledgeError> {
     if s.chars().count() > max {
         return invalid(format!("{what} is longer than {max} characters"));
     }
@@ -140,19 +148,34 @@ pub async fn post(
     author: Option<AgentId>,
     p: PostInput,
     now: OffsetDateTime,
-) -> Result<Posted, FindingError> {
+) -> Result<Posted, KnowledgeError> {
     let title = p.title.trim();
     if title.is_empty() {
         return invalid("title is empty");
     }
     limit("title", title, TITLE_MAX)?;
+    let doc = p.kind == FindingKind::Doc;
     let body = p.body.as_deref().map(str::trim).unwrap_or_default();
-    limit("body", body, BODY_MAX)?;
+    if doc {
+        if body.len() > DOC_BODY_MAX {
+            return invalid(format!(
+                "a doc's body is at most {DOC_BODY_MAX} bytes; split it into several docs"
+            ));
+        }
+        if p.paths.len() != 1 {
+            return invalid("a doc needs exactly one path: its name, such as .planning/ROADMAP.md");
+        }
+        if p.symbol.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return invalid("a doc takes no symbol: its path is its name");
+        }
+    } else {
+        limit("body", body, BODY_MAX)?;
+    }
     let evidence = p
         .evidence
         .as_deref()
         .map(str::trim)
-        .filter(|e| !e.is_empty());
+        .filter(|e| !doc && !e.is_empty());
     if let Some(e) = evidence {
         limit("evidence", e, EVIDENCE_MAX)?;
     }
@@ -359,7 +382,7 @@ pub async fn list(
     input: &ListInput,
     context: (Vec<String>, Vec<TaskId>),
     now: OffsetDateTime,
-) -> Result<Vec<Ranked>, FindingError> {
+) -> Result<Vec<Ranked>, KnowledgeError> {
     if !input.paths.is_empty() && input.paths.len() > 50 {
         return invalid("at most 50 paths");
     }
@@ -403,6 +426,9 @@ pub async fn list(
         tags: &tags,
         paths: &[],
         query,
+        // Docs are pull-only: listed when asked for by kind, or as a query's matches.
+        no_docs: query.is_none(),
+        fold_key: None,
         limit: CANDIDATES,
     };
     // The newest, and separately the ones under the asked paths and of the asked tasks, so
@@ -435,16 +461,20 @@ pub async fn list(
         &[query]
     };
     let mut found = Vec::new();
+    // A listed doc has no body to match in Rust: the keyword read's rows matched in the store.
+    let mut keyword_ids = HashSet::new();
     for read in &reads {
         for q in queries {
-            found.extend(
-                store
-                    .list_findings(&FindingFilter {
-                        query: *q,
-                        ..read.clone()
-                    })
-                    .await?,
-            );
+            let rows = store
+                .list_findings(&FindingFilter {
+                    query: *q,
+                    ..read.clone()
+                })
+                .await?;
+            if q.is_some() {
+                keyword_ids.extend(rows.iter().map(|f| f.id));
+            }
+            found.extend(rows);
         }
     }
     let stale_before = now - Duration::days(STALE_AFTER_DAYS);
@@ -457,7 +487,8 @@ pub async fn list(
             let (mut semantic_match, mut relevance) = (false, 0.0);
             if let Some(q) = semantic {
                 let text = crate::store::search_text(&f.title, &f.body);
-                let keyword = terms.iter().all(|t| text.contains(t.as_str()));
+                let keyword =
+                    keyword_ids.contains(&f.id) || terms.iter().all(|t| text.contains(t.as_str()));
                 let similarity = f
                     .embedding
                     .as_ref()
@@ -473,7 +504,8 @@ pub async fn list(
             Some(Ranked {
                 path_match: on_paths(&f, &asked),
                 task_match: f.task.is_some_and(|t| tasks.contains(&t)),
-                stale: !f.pinned && f.updated_at < stale_before,
+                // A roadmap nobody touched is still the roadmap.
+                stale: !f.pinned && f.kind != FindingKind::Doc && f.updated_at < stale_before,
                 semantic_match,
                 relevance,
                 finding: f,
@@ -502,7 +534,7 @@ pub const SUMMARY_TOP: usize = 3;
 
 /// What SessionStart and `whoami` say about the board: how many open notes match the
 /// session's reservations or held tasks, how many are open, and the top ones, ranked as
-/// `finding_list` with no arguments ranks them.
+/// `knowledge_list` with no arguments ranks them.
 #[derive(Debug, Clone)]
 pub struct Summary {
     pub matching: usize,
@@ -518,7 +550,7 @@ pub async fn summary(
     session: SessionId,
     held: Option<Vec<TaskId>>,
     now: OffsetDateTime,
-) -> Result<Summary, FindingError> {
+) -> Result<Summary, KnowledgeError> {
     let (mut paths, tasks) = match held {
         None => caller_context(store, project, session, now).await?,
         Some(held) => {
@@ -554,6 +586,85 @@ pub async fn summary(
     })
 }
 
+/// One page of a body, cut at line ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub text: String,
+    /// The first and last line returned, from 1 (`to < from` for an empty body).
+    pub lines: (usize, usize),
+    pub total_lines: usize,
+    /// The line the next page starts at; `None` at the end.
+    pub next_line: Option<usize>,
+}
+
+/// The lines of `body` from `from_line` (1-based) that fit in `max` bytes, cut at a line
+/// end; always at least one line, so a line longer than `max` comes whole (a body is at most
+/// [`DOC_BODY_MAX`]).
+pub fn page(body: &str, from_line: usize, max: usize) -> Page {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let total_lines = lines.len();
+    let from = from_line.max(1);
+    let mut text = String::new();
+    let mut to = from - 1;
+    for line in lines.iter().skip(from - 1) {
+        if to >= from && text.len() + line.len() > max {
+            break;
+        }
+        text.push_str(line);
+        to += 1;
+    }
+    Page {
+        text,
+        lines: (from, to),
+        total_lines,
+        next_line: (to < total_lines).then_some(to + 1),
+    }
+}
+
+/// One version of a note or doc: 1 for the first post, plus one per fold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Version {
+    pub n: i64,
+    pub title: String,
+    pub body: String,
+    pub at: OffsetDateTime,
+    /// `None`: the owner.
+    pub author: Option<AgentId>,
+}
+
+/// Every version of `f`, oldest first, rebuilt from its history: each fold's `previous`
+/// holds the text it replaced, the current row the last.
+pub fn versions(f: &Finding, events: &[FindingEvent]) -> Vec<Version> {
+    let writes: Vec<&FindingEvent> = events
+        .iter()
+        .filter(|e| matches!(e.event, FindingEventKind::Posted | FindingEventKind::Folded))
+        .collect();
+    let mut out: Vec<Version> = Vec::with_capacity(writes.len());
+    for (i, e) in writes.iter().enumerate() {
+        let text = match writes.get(i + 1) {
+            Some(next) => {
+                let prev = next.previous.as_ref();
+                let field = |k: &str| {
+                    prev.and_then(|p| p.get(k))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                (field("title"), field("body"))
+            }
+            None => (f.title.clone(), f.body.clone()),
+        };
+        out.push(Version {
+            n: i as i64 + 1,
+            title: text.0,
+            body: text.1,
+            at: e.at,
+            author: e.agent,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,7 +675,7 @@ mod tests {
             "abc1234",
             "fixed in #42",
             "https://github.com/acme/web/pull/7",
-            "test:store_findings::fold",
+            "test:store_knowledge::fold",
             "commits 0123456789abcdef0123456789abcdef01234567.",
         ] {
             assert!(has_evidence(ok), "{ok}");
@@ -581,6 +692,25 @@ mod tests {
         ] {
             assert!(!has_evidence(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn pages_cut_at_line_ends_and_keep_a_long_line_whole() {
+        let p = page("a\nbb\nccc\n", 1, 5);
+        assert_eq!(
+            (p.text.as_str(), p.lines, p.next_line),
+            ("a\nbb\n", (1, 2), Some(3))
+        );
+        let p = page("a\nbb\nccc\n", 3, 1);
+        assert_eq!(
+            (p.text.as_str(), p.lines, p.next_line),
+            ("ccc\n", (3, 3), None)
+        );
+        assert_eq!(page("a\nbb\nccc\n", 1, 100).total_lines, 3);
+        let p = page("", 1, 10);
+        assert_eq!((p.lines, p.total_lines, p.next_line), ((1, 0), 0, None));
+        let p = page("a\n", 9, 10);
+        assert_eq!((p.text.as_str(), p.next_line), ("", None));
     }
 
     #[test]

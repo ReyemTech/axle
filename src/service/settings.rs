@@ -146,7 +146,12 @@ pub async fn reset(
     key: &str,
 ) -> Result<bool, SettingsError> {
     let spec = check_key(scope, key)?;
-    Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await?)
+    // A row under the key's old name would otherwise come back as its value.
+    let old = match crate::settings::old_name(spec.key) {
+        Some(old) => store.put_setting(scope, old, None, HUMAN, now).await?,
+        None => false,
+    };
+    Ok(store.put_setting(scope, spec.key, None, HUMAN, now).await? || old)
 }
 
 /// Every project's effective settings at once, from one read: projects that set nothing

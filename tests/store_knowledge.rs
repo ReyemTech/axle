@@ -1,4 +1,4 @@
-//! The findings board's store (`store::findings`, step 1): a post with the same project, kind
+//! The findings board's store (`store::knowledge`, step 1): a post with the same project, kind
 //! and fold key folds into the open note and keeps the replaced values as history; racing
 //! posts leave one open note; a `failed` note supersedes the `patch_summary` it contradicts;
 //! curation steps are guarded and recorded; keyword, tag and path filters; embeddings.
@@ -92,6 +92,8 @@ impl Env {
             tags: &[],
             paths: &[],
             query: None,
+            no_docs: false,
+            fold_key: None,
             limit: 50,
         }
     }
@@ -838,5 +840,162 @@ store_matrix!(
             list_ids(&*env.store, env.filter()).await,
             vec![old.id, target_b.id]
         );
+    }
+);
+
+store_matrix!(a_doc_folds_by_name_and_counts_versions, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    let name = strings(&["./.planning/ROADMAP.md"]);
+    let tags = strings(&["gsd"]);
+    let doc = |body: &'static str, minutes| NewProjectFinding {
+        body,
+        tags: &tags,
+        ..note(&env, FindingKind::Doc, "Roadmap", &name, None, minutes)
+    };
+    let v1 = env.store.post_finding(&doc("phase 1", 0)).await.unwrap();
+    let f = &v1.finding;
+    assert_eq!(f.fold_key.as_deref(), Some(".planning/ROADMAP.md"));
+    assert_eq!((f.version, f.bytes, v1.unchanged), (1, 7, false));
+    // A note on the same path never folds with it: the kind is part of the key.
+    let other = env
+        .store
+        .post_finding(&note(
+            &env,
+            FindingKind::Fact,
+            "a fact",
+            &name,
+            Some("x"),
+            1,
+        ))
+        .await
+        .unwrap();
+    assert_ne!(other.finding.id, f.id);
+
+    // The same title, body and tags: nothing written, not even an event.
+    let same = env.store.post_finding(&doc("phase 1", 2)).await.unwrap();
+    assert!(same.unchanged && !same.folded);
+    assert_eq!((same.finding.id, same.finding.version), (f.id, 1));
+    assert_eq!(same.finding.updated_at, T0);
+    let (_, events) = env.store.get_finding(f.id).await.unwrap().unwrap();
+    assert_eq!(events.len(), 1);
+
+    let v2 = env
+        .store
+        .post_finding(&doc("phase 1 and 2", 3))
+        .await
+        .unwrap();
+    assert!(v2.folded && !v2.unchanged);
+    assert_eq!((v2.finding.id, v2.finding.version), (f.id, 2));
+    let (_, events) = env.store.get_finding(f.id).await.unwrap().unwrap();
+    assert_eq!(events[1].event, FindingEventKind::Folded);
+    assert_eq!(events[1].previous.as_ref().unwrap()["body"], "phase 1");
+});
+
+store_matrix!(
+    a_list_reads_no_doc_body_and_leaves_docs_out_when_asked,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let name = strings(&["ROADMAP.md"]);
+        let doc = env
+            .store
+            .post_finding(&NewProjectFinding {
+                body: "the whole roadmap text",
+                ..note(&env, FindingKind::Doc, "Roadmap", &name, None, 0)
+            })
+            .await
+            .unwrap()
+            .finding;
+        let fact = env
+            .store
+            .post_finding(&NewProjectFinding {
+                body: "a note body",
+                ..note(&env, FindingKind::Fact, "fact", &[], None, 1)
+            })
+            .await
+            .unwrap()
+            .finding;
+        let listed = env.store.list_findings(&env.filter()).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        let d = listed.iter().find(|f| f.id == doc.id).unwrap();
+        assert_eq!((d.body.as_str(), d.bytes, d.version), ("", 22, 1));
+        let n = listed.iter().find(|f| f.id == fact.id).unwrap();
+        assert_eq!(n.body, "a note body");
+        // The keyword search still reads a doc's whole text.
+        assert_eq!(
+            list_ids(
+                &*env.store,
+                FindingFilter {
+                    query: Some("roadmap TEXT"),
+                    ..env.filter()
+                }
+            )
+            .await,
+            vec![doc.id]
+        );
+        assert_eq!(
+            list_ids(
+                &*env.store,
+                FindingFilter {
+                    no_docs: true,
+                    ..env.filter()
+                }
+            )
+            .await,
+            vec![fact.id]
+        );
+        // `kind` asks for them even so.
+        assert_eq!(
+            list_ids(
+                &*env.store,
+                FindingFilter {
+                    no_docs: true,
+                    kind: Some(FindingKind::Doc),
+                    ..env.filter()
+                }
+            )
+            .await,
+            vec![doc.id]
+        );
+        // A read by id has the body.
+        let (whole, _) = env.store.get_finding(doc.id).await.unwrap().unwrap();
+        assert_eq!(whole.body, "the whole roadmap text");
+    }
+);
+
+store_matrix!(
+    a_doc_is_found_by_its_exact_name,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let names: Vec<Vec<String>> = ["a.md", "a.md.part-1.md", "a.md.part-2.md"]
+            .iter()
+            .map(|n| strings(&[n]))
+            .collect();
+        let mut ids = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // Each newer than the last: the prefix-sharing names come first in a list.
+            let f = env
+                .store
+                .post_finding(&note(&env, FindingKind::Doc, "doc", name, None, i as i64))
+                .await
+                .unwrap()
+                .finding;
+            ids.push(f.id);
+        }
+        // The exact name is matched before the limit, so newer names sharing its prefix never
+        // crowd it out.
+        let exact = |key| FindingFilter {
+            kind: Some(FindingKind::Doc),
+            fold_key: Some(key),
+            limit: 1,
+            ..env.filter()
+        };
+        assert_eq!(list_ids(&*env.store, exact("a.md")).await, vec![ids[0]]);
+        assert_eq!(
+            list_ids(&*env.store, exact("a.md.part-2.md")).await,
+            vec![ids[2]]
+        );
+        assert!(list_ids(&*env.store, exact("b.md")).await.is_empty());
     }
 );

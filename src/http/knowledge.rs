@@ -1,12 +1,15 @@
-//! `/v1/findings` (behind the `/v1` bearer auth): `GET` lists the findings board as
-//! `finding_list` does, `POST` posts as `finding_post` does, and `GET /v1/findings/summary`
-//! answers `whoami`'s `findings`, for the session the token registered (`?session=` or
-//! `X-Axl-Session`). Same objects as the tools, texts framed.
+//! `/v1/knowledge` (behind the `/v1` bearer auth): `GET` lists as `knowledge_list` does,
+//! `POST` posts as `knowledge_post` does, and `GET /v1/knowledge/summary` answers `whoami`'s
+//! `findings`, for the session the token registered (`?session=` or `X-Axl-Session`). Same
+//! objects as the tools, texts framed. The old `/v1/findings` routes are served by the same
+//! handlers with a `Deprecation: true` header for one release.
 
-use axum::Extension;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Extension, Router};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -14,7 +17,7 @@ use super::v1::{named_session, session_for};
 use super::{ApiError, AppState, AuthToken};
 use crate::domain::SessionId;
 use crate::mcp::ToolError;
-use crate::mcp::findings::{FindingKindParam, FindingListParams, FindingPostParams};
+use crate::mcp::knowledge::{FindingKindParam, FindingListParams, FindingPostParams};
 
 #[derive(Debug, Deserialize)]
 pub struct SessionQuery {
@@ -22,7 +25,21 @@ pub struct SessionQuery {
     pub session: Option<SessionId>,
 }
 
-/// `finding_list`'s parameters as a query; `paths` comma-separated.
+/// `/v1/findings` and `/v1/findings/summary`, the names before Knowledge, answered with
+/// `Deprecation: true`. shortcut: removed in the release after the rename.
+pub(super) fn deprecated_routes() -> Router<AppState> {
+    async fn mark(mut res: Response) -> Response {
+        res.headers_mut()
+            .insert("deprecation", axum::http::HeaderValue::from_static("true"));
+        res
+    }
+    Router::new()
+        .route("/findings", get(list).post(post))
+        .route("/findings/summary", get(summary))
+        .layer(axum::middleware::map_response(mark))
+}
+
+/// `knowledge_list`'s parameters as a query; `paths` comma-separated.
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     #[serde(default)]
@@ -41,6 +58,8 @@ pub struct ListQuery {
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 fn api_error(e: ToolError) -> ApiError {
@@ -48,7 +67,7 @@ fn api_error(e: ToolError) -> ApiError {
         ToolError::Invalid(m) | ToolError::Coded { message: m, .. } => {
             ApiError::new(StatusCode::BAD_REQUEST, m)
         }
-        ToolError::Internal => ApiError::internal("findings"),
+        ToolError::Internal => ApiError::internal("knowledge"),
     }
 }
 
@@ -74,8 +93,9 @@ pub(super) async fn list(
         include_closed: q.include_closed,
         query: q.query,
         limit: q.limit,
+        project: q.project,
     };
-    crate::mcp::findings::list_for(&state, &me, params)
+    crate::mcp::knowledge::list_for(&state, &me, params)
         .await
         .map(Json)
         .map_err(api_error)
@@ -89,7 +109,7 @@ pub(super) async fn summary(
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let me = session_for(&state, token, named_session(q.session, &headers)?).await?;
-    crate::mcp::findings::summary_for(&state, &me, None)
+    crate::mcp::knowledge::summary_for(&state, &me, None)
         .await
         .map(Json)
         .map_err(api_error)
@@ -103,7 +123,7 @@ pub(super) async fn post(
     Json(p): Json<FindingPostParams>,
 ) -> Result<Json<Value>, ApiError> {
     let me = session_for(&state, token, named_session(q.session, &headers)?).await?;
-    crate::mcp::findings::post_as(&state, &me, p)
+    crate::mcp::knowledge::post_as(&state, &me, p)
         .await
         .map(Json)
         .map_err(api_error)

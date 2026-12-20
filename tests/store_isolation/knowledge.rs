@@ -34,6 +34,8 @@ pg_scope_matrix!(
             tags: &[],
             paths: &[],
             query: None,
+            no_docs: false,
+            fold_key: None,
             limit: 10,
         };
         let in_a = w.a.get_finding(f.id).await.unwrap();

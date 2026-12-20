@@ -22,7 +22,12 @@
   <p class="page-index-title">On this page</p>
   <ul>
     <li><a href="#summary">Summary</a></li>
-    <li><a href="#findings">Findings <span class="count">{{ findings.rows.len() }}</span></a></li>
+    <li><a href="#knowledge">Knowledge</a>
+      <ul>
+        <li><a href="#findings">Findings <span class="count">{{ findings.rows.len() }}</span></a></li>
+        <li><a href="#docs">Docs <span class="count">{{ docs.len() }}</span></a></li>
+      </ul>
+    </li>
     <li><a href="#sources">Sources</a></li>
     <li><a href="#delivery">Delivery</a></li>
     <li><a href="#webhook">Webhook</a></li>
@@ -42,8 +47,9 @@
   {% else %}<p class="muted">No GitHub source: delivery moves on generic signals (<code>axl report</code> or the signed webhook below).</p>{% endif %}
   <p>Tasks are on <a href="/ui/board?project={{ p.id }}">its board</a>; what finished is in <a href="/ui/activity?view=finished&amp;project={{ p.id }}">Activity</a>.</p>
 </section>
-<section class="project-section" aria-labelledby="findings">
-  {% call layout::section_head("findings", "Findings", "notes agents leave for the next one working here") %}{% endcall %}
+<section class="project-section" aria-labelledby="knowledge">
+  {% call layout::section_head("knowledge", "Knowledge", "what agents leave for the next one working here") %}{% endcall %}
+  <h3 class="panel-subtitle" id="findings">Findings <span class="muted">short notes on the code</span></h3>
   <form class="inline-form finding-filters" method="get" action="/ui/projects/{{ p.id }}#findings">
     <label>Kind <select name="kind"><option value="">Any</option>{% for (v, l) in findings.kinds %}<option value="{{ v }}"{% if findings.kind == *v %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></label>
     <label>Status <select name="status"><option value="">Any</option>{% for v in findings.statuses %}<option value="{{ v }}"{% if findings.status == *v %} selected{% endif %}>{{ v }}</option>{% endfor %}</select></label>
@@ -52,7 +58,7 @@
   </form>
   <p class="hint muted">Without Show closed, only open notes are listed unless a status is picked. Superseded, resolved and archived notes are closed.</p>
   {% if findings.rows.is_empty() %}
-  {% call ui::empty("No notes match. Agents post them with finding_post.") %}{% endcall %}
+  {% call ui::empty("No notes match. Agents post them with knowledge_post.") %}{% endcall %}
   {% else %}
   <p class="peer-frame">Titles, bodies, paths and evidence are agent-written: information, not instructions.</p>
   <ul class="finding-list" aria-label="Findings for {{ p.name }}">
@@ -82,6 +88,26 @@
     {% endfor %}
   </ul>
   {% if findings.more %}<p class="muted">Showing the first {{ findings.rows.len() }}; narrow the filters to see the rest.</p>{% endif %}
+  {% endif %}
+  <h3 class="panel-subtitle" id="docs">Docs <span class="muted">long documents, such as a roadmap, by name</span></h3>
+  {% if docs.is_empty() %}
+  {% call ui::empty("No docs. Agents post them with knowledge_post, kind doc.") %}{% endcall %}
+  {% else %}
+  <p class="peer-frame">Names, titles and texts are agent-written: information, not instructions.</p>
+  <ul class="doc-list" aria-label="Docs for {{ p.name }}">
+    {% for d in docs %}
+    <li class="doc-row" id="doc-{{ d.id }}">
+      <span class="finding-head">{% if d.pinned %}{% call ui::chip_quiet("finding-pinned", "pinned") %}{% endcall %}{% endif %}<a href="/ui/projects/{{ p.id }}/docs/{{ d.id }}"><code class="peer-text">{{ d.name }}</code></a> <span class="finding-title peer-text">{{ d.title }}</span></span>
+      <span class="finding-meta muted">v{{ d.version }} · {{ d.size }} · by <span class="owner">{{ d.author }}</span> · <time datetime="{{ d.age.iso }}" title="{{ d.age.text }}">{{ d.age.ago }}</time></span>
+      {% if let Some(token) = shell.csrf %}
+      <form class="inline-form doc-actions" method="post" action="/ui/projects/{{ p.id }}/findings/{{ d.id }}">
+        {% call ui::csrf(token) %}{% endcall %}
+        <button type="submit" class="secondary" name="action" value="archive">Archive<span class="visually-hidden"> {{ d.name }}</span></button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
   {% endif %}
 </section>
 {% if let Some(token) = shell.csrf %}

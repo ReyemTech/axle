@@ -1,0 +1,31 @@
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% block title %}{{ name }} · {{ project_name }}{% endblock %}
+{% block content %}
+<div class="task-page doc-page">
+  <header class="task-head">
+    <p class="breadcrumb"><a href="/ui/projects/{{ project_id }}#docs">← {{ project_name }}: Docs</a></p>
+    <h1 class="task-title"><code class="peer-text">{{ name }}</code></h1>
+    <p class="task-meta"><span class="peer-text doc-title">{{ title }}</span></p>
+    <p class="muted">Written by <span class="owner">{{ author }}</span> · v{{ version }} · <time datetime="{{ at.iso }}" title="{{ at.text }}">{{ at.ago }}</time>{% if status != "open" %} · {% call ui::chip("finding-" ~ status, status) %}{% endcall %}{% endif %}</p>
+  </header>
+  {% if version != current %}
+  <p class="doc-old-version" role="status">Version {{ version }} of {{ current }} · not the current text. <a href="/ui/projects/{{ project_id }}/docs/{{ id }}">Read the current version</a></p>
+  {% endif %}
+  <section class="panel" aria-label="Doc">
+    <h2 class="panel-title">Text</h2>
+    <p class="muted"><span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text.</p>
+    {% if body.is_empty() %}{% call ui::empty("This version has no text.") %}{% endcall %}{% else %}
+    <div class="peer-text md doc-body">{{ self.body_html()|safe }}</div>
+    {% endif %}
+  </section>
+  <section class="panel" aria-label="Versions">
+    <h2 class="panel-title">Versions <span class="count">{{ versions.len() }}</span></h2>
+    <ol class="events doc-versions" reversed>
+      {% for v in versions %}
+      <li class="event">{% if v.n == version %}<strong>Version {{ v.n }}</strong> (shown){% else %}<a href="/ui/projects/{{ project_id }}/docs/{{ id }}?version={{ v.n }}">Version {{ v.n }}</a>{% endif %} · by <span class="owner">{{ v.by }}</span> · <time datetime="{{ v.at.iso }}" title="{{ v.at.text }}">{{ v.at.ago }}</time> · {{ v.size }}</li>
+      {% endfor %}
+    </ol>
+  </section>
+</div>
+{% endblock %}

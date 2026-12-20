@@ -134,7 +134,7 @@ pub const SECTIONS: [(&str, &str); 10] = [
     ("delivery", "Delivery"),
     ("needs-you", "Needs you"),
     ("handoff", "Handoff"),
-    ("findings", "Findings"),
+    ("knowledge", "Knowledge"),
     ("done", "Done"),
     ("agent", "Agent context"),
 ];
@@ -149,7 +149,7 @@ pub fn section_of(key: &str) -> &'static str {
         "delivery" => "delivery",
         "needs_you" => "needs-you",
         "handoff" => "handoff",
-        "findings" => "findings",
+        "knowledge" => "knowledge",
         "agent" => "agent",
         _ => "done",
     }
@@ -1634,6 +1634,10 @@ fn row(
         (Source::User, false) => "Your default".to_string(),
         (Source::Default, true) => "Inherited: built-in default".to_string(),
         (Source::Default, false) => "Built-in default".to_string(),
+    };
+    let source = match e.legacy {
+        Some(old) => format!("{source}, set under its old name {old}; saving writes the new one"),
+        None => source,
     };
     let overridden = editable
         && match scope {

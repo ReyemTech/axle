@@ -138,12 +138,12 @@ service:
   type: ClusterIP
   port: 7420
 
-# Findings search by meaning (docs/configuration.md#findings-embeddings). Enabled: the chart
+# Knowledge search by meaning (docs/configuration.md#knowledge-embeddings). Enabled: the chart
 # runs Hugging Face Text Embeddings Inference (TEI, CPU image) as <fullname>-embeddings, a
 # Deployment and a ClusterIP Service on port 8080, which serves an OpenAI-compatible
 # POST /v1/embeddings. Axle's embeddings are database settings, not environment variables:
 # after install, point them at this service (NOTES.txt prints the exact steps). Disabled:
-# nothing is rendered and findings search stays keyword only.
+# nothing is rendered and knowledge search stays keyword only.
 embeddings:
   enabled: true
   # An OpenAI-compatible endpoint you run elsewhere (e.g. http://tei.ml:8080). Set: the chart
@@ -151,7 +151,7 @@ embeddings:
   externalEndpoint: ""
   # The model TEI serves and Axle asks for. bge-small-en-v1.5: 33M parameters, 384-dim
   # vectors, about 130 MB, fast on CPU and strong for its size on English retrieval.
-  # Change it together with the findings.embeddings_model setting: that setting is what
+  # Change it together with the knowledge.embeddings_model setting: that setting is what
   # re-embeds every note; changing only this value mixes vectors from two models.
   model: BAAI/bge-small-en-v1.5
   image:

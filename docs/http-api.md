@@ -170,7 +170,7 @@ are `Cache-Control: no-store`.
 | `POST /v1/admin/host/rename` `{"token","host","reclaim"}` | Renames the machine whose agent token is `token` to `host` ([machine names](cli.md#machine-names)): 200 `{"host","agents","shared","local_projects","released","released_to"}`; 409 `host_taken` (another machine uses the name). With `"reclaim":true` (`axl host rename --reclaim`), a reservation left by another machine's rename is released first (`released` agents, which led to `released_to`); a name another machine actively uses is still 409, and 409 `reclaim_refused` (nothing changed) when the renamed machine would lose its route to a local project; 404 for a token that is not live; 400 `invalid_host`. Accepts a `host-rename` or `move` grant, or the admin secret. |
 | `POST /v1/admin/import` | Loads an export into an empty server in one transaction: 200 `{"mode":"fresh","imported":{table: n},"manifest_counts":{table: n},"verified":"before_commit"}` (the counts are checked in the transaction, before it commits); 409 `not_empty`, `version_mismatch` or `conflict` (a row clashes on a key; the table and key are named); 400 `invalid_archive` (malformed or truncated). On any error nothing is written. |
 | `POST /v1/admin/import?merge=true[&dry_run=true]` | Merges an export into a server that may hold data ([merging](cli.md#merging-into-a-server-that-has-data)), in one transaction; `dry_run=true` runs it and rolls it back. 200 `{"mode":"merge","dry_run","imported","matched","added","manifest_counts","verified":"before_commit","message_seq_offset","setting_seq_offset","notes":[{"table","key","action","detail"}],"notes_truncated"}`: `imported[t] + matched[t]` is the archive's count for each table, `added` the history rows the merge wrote, `action` is `matched`, `kept_target` or `took_source`. 400 for `dry_run` without `merge` or an unknown parameter; otherwise the same errors as above, minus `not_empty`. |
-| `PUT /v1/admin/findings/embeddings/{openai\|bedrock}/key` | Owner (admin secret or a `move` grant). Seals and stores the [findings embeddings](configuration.md#findings-embeddings) key: `{"api_key"}` for `openai`, `{"access_key_id","secret_access_key"}` for `bedrock`. 200 `{"stored":true,"provider"}`; 409 without `AXL_SECRET_KEY`. The key is never answered. `DELETE` revokes it: `{"revoked":bool,"provider"}`. |
+| `PUT /v1/admin/findings/embeddings/{openai\|bedrock}/key` | Owner (admin secret or a `move` grant). Seals and stores the [knowledge embeddings](configuration.md#knowledge-embeddings) key (the route keeps its old path): `{"api_key"}` for `openai`, `{"access_key_id","secret_access_key"}` for `bedrock`. 200 `{"stored":true,"provider"}`; 409 without `AXL_SECRET_KEY`. The key is never answered. `DELETE` revokes it: `{"revoked":bool,"provider"}`. |
 
 The archive is newline-delimited JSON: a `manifest` line (format version, Axle version,
 migration versions, record counts, `created_at`, the source's highest outbox seq,
@@ -1109,20 +1109,27 @@ clear; no wake being delivered), the handoff moves to
 Otherwise `{}`. An unknown session is 404, another token's 403. The hook fails open: any
 error, a 404 from an older server or a bad answer is no block.
 
-## `GET /v1/findings` and `POST /v1/findings`
+## `GET /v1/knowledge` and `POST /v1/knowledge`
 
-The findings board for the session the token registered (named as in [naming the
+The project knowledge for the session the token registered (named as in [naming the
 session](#naming-the-session)), with the same rules and objects as the
-[`finding_list`](mcp-tools.md#finding_list) and [`finding_post`](mcp-tools.md#finding_post)
+[`knowledge_list`](mcp-tools.md#knowledge_list) and [`knowledge_post`](mcp-tools.md#knowledge_post)
 tools; texts come back framed. `GET` takes the list parameters as a query (`paths`
-comma-separated, so no `{a,b}` globs, `task`, `kind`, `tag`, `query`, `include_closed`, `limit`) and returns
-`{"search","findings"}`. `POST` takes the post parameters as a JSON body and returns
-`{"finding","folded","superseded","resolved"}`. 400 with `{"error"}` for a refused post or
-list, 401 without a valid token.
+comma-separated, so no `{a,b}` globs, `task`, `kind`, `tag`, `query`, `include_closed`, `limit`,
+`project`) and returns `{"search","findings"}`; as in the tool, docs are listed only with
+`kind=doc` or as matches of `query`, title-only. `POST` takes the post parameters as a JSON
+body, `kind: "doc"` included, and returns
+`{"finding","folded","unchanged","version","superseded","resolved"}`. 400 with `{"error"}`
+for a refused post or list, 401 without a valid token.
 
-`GET /v1/findings/summary` returns the [`whoami`](mcp-tools.md#whoami) `findings` object
-(`{"matching","open","top"}`, or `null` without a home project). The SessionStart hook
-turns it into its findings pointer; a 404 from an older server means no pointer.
+`GET /v1/knowledge/summary` returns the [`whoami`](mcp-tools.md#whoami) `findings` object
+(`{"matching","open","top"}`, or `null` without a home project; never docs). The SessionStart
+hook turns it into its findings pointer.
+
+**Deprecated:** `GET`/`POST /v1/findings` and `GET /v1/findings/summary` are the old paths of
+these routes. They answer the same, with the header `Deprecation: true`, and are removed in
+the release after the one that renamed them. A hook that gets a 404 from
+`/v1/knowledge/summary` (a server from before Knowledge) asks `/v1/findings/summary` instead.
 
 ## `GET /v1/project`
 

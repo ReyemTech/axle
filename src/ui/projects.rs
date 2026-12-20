@@ -497,7 +497,8 @@ struct ProjectDetailPage {
     /// "GitHub token expires 2026-12-31" and whether that is within 7 days.
     token_expiry: Option<(String, bool)>,
     sources: super::task_sources::SourceView,
-    findings: super::findings::FindingsPanel,
+    findings: super::knowledge::FindingsPanel,
+    docs: Vec<super::knowledge::DocRow>,
 }
 
 pub(super) async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
@@ -516,7 +517,7 @@ pub async fn project_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
-    Query(q): Query<super::findings::FindingsQuery>,
+    Query(q): Query<super::knowledge::FindingsQuery>,
 ) -> UiResult<Response> {
     let project = project_of(&state, &id).await?;
     render_detail(&state, &session, &project, None, &q).await
@@ -528,7 +529,7 @@ pub async fn render_detail(
     session: &SessionCtx,
     p: &Project,
     fresh: Option<&FreshSecret>,
-    findings: &super::findings::FindingsQuery,
+    findings: &super::knowledge::FindingsQuery,
 ) -> UiResult<Response> {
     let now = state.clock.now();
     let all = state.store.list_projects().await?;
@@ -670,7 +671,7 @@ pub async fn render_detail(
         delete,
         token_expiry,
         sources: super::task_sources::view(state, p.id).await?,
-        findings: super::findings::panel(
+        findings: super::knowledge::panel(
             &*state.store,
             p.id,
             repo_url(&p.key).as_deref(),
@@ -678,6 +679,7 @@ pub async fn render_detail(
             now,
         )
         .await?,
+        docs: super::knowledge::docs(&*state.store, p.id, now).await?,
     })
 }
 
