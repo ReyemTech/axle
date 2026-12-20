@@ -684,6 +684,7 @@ pub async fn append_usage_warning(
         client
             .get(url)
             .headers(info.client_headers())
+            .header(crate::mcp::SESSION_HEADER, info.session_id.to_string())
             .bearer_auth(token)
             .send(),
     )

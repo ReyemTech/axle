@@ -742,6 +742,7 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     })
     .unwrap();
     let state = AppState::new(store.clone(), Arc::new(SystemClock), config);
+    let warning_store = state.store.clone();
     let token = state.auth.create("bridge").await.unwrap().1;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
@@ -812,7 +813,7 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     );
 
     let now = OffsetDateTime::now_utc();
-    store
+    warning_store
         .record_account_limits(&LimitReport {
             key: AccountKey {
                 host: "bridge-budget-e2e".into(),
