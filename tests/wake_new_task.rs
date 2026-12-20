@@ -16,7 +16,9 @@ use axle::domain::{
 use axle::events::{Event, EventBus};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::{MessageService, NewMessage};
-use axle::service::tasks::{Caller, ClaimOutcome, NewRequest, NewTask, TaskService};
+use axle::service::tasks::{
+    Caller, ClaimOutcome, Completion, FollowUp, FollowUpOutcome, NewRequest, NewTask, TaskService,
+};
 use axle::service::wake::WakeService;
 use axle::store::{AttemptQuery, PendingWake, Store};
 use time::macros::datetime;
@@ -553,6 +555,83 @@ store_matrix!(the_setting_turns_new_task_wakes_off, |store: Arc<
     env.human_task(PB, "loud one").await;
     assert_eq!(env.woken(&other, WakeTrigger::NewTask).await, 1);
 });
+
+store_matrix!(
+    followups_from_task_complete_are_not_announced,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let worker = env.session_of(PA, "w").await;
+        let peer = env.session_of(PA, "p").await;
+        env.idle(&worker).await;
+        let work = env.human_task(PA, "ship login").await;
+        env.tasks.claim(&worker, work.id).await.unwrap();
+        env.idle(&peer).await;
+        let follow_up = |title: &str| FollowUp {
+            title: title.into(),
+            body: "left for later".into(),
+        };
+        let (_, filed) = env
+            .tasks
+            .complete_with_followups(
+                &worker,
+                work.id,
+                Completion {
+                    summary: "shipped".into(),
+                    ..Completion::default()
+                },
+                vec![follow_up("add audit log"), follow_up("rate-limit signup")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(filed.len(), 2);
+        for (_, outcome) in filed {
+            let FollowUpOutcome::Created(id) = outcome else {
+                panic!("expected Created, got {outcome:?}");
+            };
+            let t = env.store.get_task(id).await.unwrap().unwrap();
+            assert_eq!(t.status, axle::domain::TaskStatus::Open, "still claimable");
+            let c = Count {
+                task: Some(id),
+                trigger: Some(WakeTrigger::NewTask),
+                ..Count::default()
+            };
+            assert_eq!(env.count(c).await, 0);
+            assert_eq!(
+                env.count(Count {
+                    outcome: Some(WakeOutcome::Deferred),
+                    ..c
+                })
+                .await,
+                0
+            );
+        }
+        assert_eq!(env.woken(&peer, WakeTrigger::NewTask).await, 0);
+        assert!(env.pending(&peer).await.is_empty());
+
+        // A low task from `task_create` still announces.
+        let low = env
+            .create(
+                Caller::Agent(&worker),
+                PA,
+                NewTask {
+                    title: "low but announced".into(),
+                    priority: Some(axle::domain::Priority::Low),
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            env.count(Count {
+                task: Some(low.id),
+                session: Some(peer.session.id),
+                trigger: Some(WakeTrigger::NewTask),
+                ..Count::default()
+            })
+            .await,
+            1
+        );
+    }
+);
 
 store_matrix!(
     a_work_request_awaiting_approval_wakes_nobody,

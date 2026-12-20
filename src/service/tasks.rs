@@ -225,6 +225,9 @@ pub struct NewTask {
     /// Size, rationale and explicit requirements; validated by `sizing::NewEstimate::check`.
     /// The default is a legacy create: size `M`, no requirements.
     pub estimate: crate::service::sizing::NewEstimate,
+    /// Created without the new-task wake (`WakeService::announce_new_task`): a follow-up
+    /// filed by `task_complete` waits in `available_tasks` for a pull.
+    pub quiet: bool,
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -1597,7 +1600,7 @@ impl TaskService {
             let gated = self.gated(&task, &new.blocked_by).await;
             if let Some(trigger) = trigger.filter(|_| !gated) {
                 self.route(&task, trigger, by.actor().ids().0).await;
-            } else if request.is_none() && !gated {
+            } else if request.is_none() && !gated && !new.quiet {
                 self.announce(&task, by).await;
             }
             return Ok(Inserted::New(Created { task, placement }));
@@ -2938,6 +2941,8 @@ impl TaskService {
                         title: f.title.trim().to_string(),
                         body: f.body.clone(),
                         priority: Some(Priority::Low),
+                        // shortcut: follow-ups are only kept quiet (no new-task wake); they move to the backlog once it exists.
+                        quiet: true,
                         ..NewTask::default()
                     };
                     match self.create(Caller::Agent(caller), new).await {
