@@ -545,6 +545,8 @@ pub struct CardView {
     pub compact: bool,
     /// The task's thread holds unarchived urgent mail for the human (set by the board).
     pub urgent: bool,
+    /// Sent from the backlog to be planned only (`Task::plan_only`).
+    pub plan_only: bool,
     /// Whether a compact card names its project (not when the board shows one project).
     pub show_project: bool,
     /// `axl-` and the last eight hex digits of the id.
@@ -1198,6 +1200,7 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
             .is_some_and(|b| b.waiting_on == Some(crate::domain::WaitingOn::Human)),
         compact: false,
         urgent: false,
+        plan_only: task.plan_only,
         priority: task.priority.as_str(),
         priority_label: task.priority.label(),
         show_project: true,
@@ -3037,6 +3040,8 @@ pub struct Pulse {
     pub need: usize,
     /// Agents' chat messages to the human not read yet (the Chat tab's count).
     pub chat_unread: u64,
+    /// Tasks in the backlog, across all projects (the Backlog tab's quiet count).
+    pub backlog: u64,
     /// The wake-up kill switch is on.
     pub wake_paused: bool,
     /// Autonomy is on and held in at least one project.
@@ -3125,6 +3130,14 @@ pub(super) async fn pulse_with(
         .map(|(a, _)| a.id)
         .collect();
     let blocked = labels.tasks_in(TaskStatus::Blocked).await?.len();
+    // One indexed COUNT per snapshot (`tasks_scope_status`), shared by every tab.
+    let backlog = state
+        .store
+        .count_tasks(&TaskFilter {
+            status: Some(TaskStatus::Backlog),
+            ..TaskFilter::default()
+        })
+        .await?;
     let snap = state.autonomy.current_snapshot().await?;
     let autonomy: Vec<(ProjectId, String, bool)> = snap
         .projects
@@ -3138,6 +3151,7 @@ pub(super) async fn pulse_with(
         blocked,
         need,
         chat_unread,
+        backlog,
         wake_paused: state.store.server_settings().await?.wake_paused,
         autonomy_held: autonomy.iter().any(|(_, _, held)| *held),
         autonomy,

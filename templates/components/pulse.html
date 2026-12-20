@@ -11,6 +11,12 @@
 {% if p.autonomy_held %}{% call(tid) ui::tipped("Autonomy is on but held in a project: a limit, the API budget, quiet hours or a missing limit reading. Open Projects for why.") %}<a class="pulse-item is-alert" href="/ui/projects" aria-describedby="{{ tid }}"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>autonomy held</a>{% endcall %}{% endif %}
 {%- endmacro %}
 
+{#- The Backlog tab's count: quiet, never the alert treatment (a full backlog is not a
+    problem). The tab's word says what it counts; the tip says why nothing starts. -#}
+{% macro backlog_count(p, oob) -%}
+{% call(tid) ui::tipped("Tasks parked in the backlog: agents do not start them until you press Start") %}<span id="tab-backlog-count" class="tab-count is-quiet" aria-describedby="{{ tid }}"{% if p.backlog == 0 %} hidden{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{% if p.backlog > 0 %}{{ p.backlog }}{% endif %}</span>{% endcall %}
+{%- endmacro %}
+
 {#- The Needs you tab's count; `oob` swaps it out of band on the pulse's live re-fetch. -#}
 {% macro tab_count(p, oob) -%}
 <span id="tab-need-count" class="tab-count"{% if p.need == 0 %} hidden{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{% if p.need > 0 %}{{ p.need }}{% endif %}</span>

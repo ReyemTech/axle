@@ -17,10 +17,10 @@ use crate::store::{
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
     RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
     SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
-    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    StartRequest, TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
     eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
     priority_note, priority_payload, projects_added_note, projects_added_payload,
-    requirements_payload, subtree_step,
+    requirements_payload, started_payload, subtree_step,
 };
 
 use super::PostgresStore;
@@ -110,7 +110,9 @@ macro_rules! task_where {
                AND ($9::text IS NULL OR priority = $9)
                AND ($10::bigint IS NULL OR ",
             priority_rank!(),
-            " >= $10)"
+            " >= $10)
+               AND (NOT $11::bool OR status <> 'backlog')
+               AND (NOT $12::bool OR plan_only)"
         )
     };
 }
@@ -298,12 +300,16 @@ async fn claim_locked(
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
             SET owner_session_id = $2, owner_agent_id = $3,
-                status = CASE WHEN status = 'open' AND requires_plan
-                                   AND plan_state <> 'approved' THEN 'planning'
+                status = CASE WHEN status = 'open'
+                                   AND (plan_only
+                                        OR (requires_plan AND plan_state <> 'approved'))
+                                   THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
                               ELSE 'claimed' END,
-                plan_state = CASE WHEN status = 'open' AND requires_plan
-                                       AND plan_state <> 'approved' THEN 'drafting'
+                plan_state = CASE WHEN status = 'open'
+                                       AND (plan_only
+                                            OR (requires_plan AND plan_state <> 'approved'))
+                                       THEN 'drafting'
                                   ELSE plan_state END,
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
                                         THEN NULL ELSE $4 END,
@@ -793,6 +799,7 @@ impl PostgresStore {
                     OR (t.owner_session_id = $3::uuid
                         AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
                AND p.status NOT IN ('planning', 'done', 'cancelled')
+               AND (p.status <> 'backlog' OR t.status = 'backlog')
                AND (p.project_id = t.project_id
                     OR EXISTS (SELECT 1 FROM task_projects x
                                WHERE x.task_id = p.id AND x.project_id = t.project_id))
@@ -957,10 +964,10 @@ impl PostgresStore {
         }
         macro_rules! created {
             () => {
-                " AND ($11::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
+                " AND ($13::uuid IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $13))
                  ORDER BY created_at, id
-                 LIMIT $12"
+                 LIMIT $14"
             };
         }
         let done_only = filter.status == Some(TaskStatus::Done);
@@ -972,14 +979,14 @@ impl PostgresStore {
         ) {
             (TaskOrder::DoneNewest, _, _, _) => list_sql!(
                 "status = 'done' AND ",
-                " AND ($11::uuid IS NULL
-                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $11))
+                " AND ($13::uuid IS NULL
+                    OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $13))
                  ORDER BY done_at DESC, id DESC
-                 LIMIT $12"
+                 LIMIT $14"
             ),
             (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
                 "status IN ('done', 'cancelled') AND ",
-                " AND ($11::uuid IS NULL
+                " AND ($13::uuid IS NULL
                     OR (COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                             WHERE e.scope_id = tasks.scope_id
                                               AND e.task_id = tasks.id
@@ -993,14 +1000,14 @@ impl PostgresStore {
                                             ORDER BY e.created_at DESC, e.id DESC LIMIT 1)),
                                  cursor_task.id
                             FROM tasks cursor_task WHERE cursor_task.scope_id = tasks.scope_id
-                              AND cursor_task.id = $11))
+                              AND cursor_task.id = $13))
                  ORDER BY COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                               WHERE e.scope_id = tasks.scope_id
                                                 AND e.task_id = tasks.id
                                                 AND e.kind IN ('cancelled', 'request_declined')
                                               ORDER BY e.created_at DESC, e.id DESC LIMIT 1)) DESC,
                           id DESC
-                 LIMIT $12"
+                 LIMIT $14"
             ),
             (TaskOrder::Created, _, true, _) => list_sql!("parent_id = $4 AND ", created!()),
             (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
@@ -1020,6 +1027,8 @@ impl PostgresStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.priority.map(|p| p.as_str()))
             .bind(filter.min_priority.map(|p| p.rank()))
+            .bind(filter.hide_backlog)
+            .bind(filter.plan_only)
             .bind(filter.after.map(|t| t.as_uuid()))
             .bind(filter.limit.map(i64::from))
             .fetch_all(&mut *self.db.read().await?)
@@ -1036,6 +1045,12 @@ impl PostgresStore {
                 "SELECT COUNT(*) FROM tasks WHERE status = 'done' AND ",
                 task_where!()
             )
+        } else if filter.status.is_some() {
+            // A plain `status = $2` in front keeps `tasks_scope_status` usable in a generic plan.
+            concat!(
+                "SELECT COUNT(*) FROM tasks WHERE status = $2 AND ",
+                task_where!()
+            )
         } else {
             concat!("SELECT COUNT(*) FROM tasks WHERE ", task_where!())
         };
@@ -1050,6 +1065,8 @@ impl PostgresStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.priority.map(|p| p.as_str()))
             .bind(filter.min_priority.map(|p| p.rank()))
+            .bind(filter.hide_backlog)
+            .bind(filter.plan_only)
             .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
@@ -1393,6 +1410,66 @@ impl PostgresStore {
         })
     }
 
+    pub(super) async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
+        let mut tx = begin(&self.db).await?;
+        // The subtree, the task included: a leaf is sanctioned, a task with children of its
+        // own is a container at every level (the wake queue never takes it).
+        let mut moved: Vec<Task> = sqlx::query(concat!(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT id FROM tasks WHERE id = $1
+                 UNION
+                 SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)
+             UPDATE tasks
+                SET status = 'open', plan_only = false,
+                    sanctioned = NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = tasks.id),
+                    version = version + 1, updated_at = $2
+              WHERE status = 'backlog' AND id IN (SELECT id FROM sub)
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(req.task.as_uuid())
+        .bind(req.now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect::<StoreResult<_>>()?;
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        // Ancestors still in the backlog become open containers.
+        let ancestors: Vec<Task> = sqlx::query(concat!(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT parent_id FROM tasks WHERE id = $1 AND parent_id IS NOT NULL
+                 UNION
+                 SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id
+                  WHERE t.parent_id IS NOT NULL)
+             UPDATE tasks
+                SET status = 'open', plan_only = false, sanctioned = false,
+                    version = version + 1, updated_at = $2
+              WHERE status = 'backlog' AND id IN (SELECT id FROM up)
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(req.task.as_uuid())
+        .bind(req.now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect::<StoreResult<_>>()?;
+        moved.extend(ancestors);
+        for task in &moved {
+            let mut event = req.event.clone();
+            event.id = Uuid::now_v7();
+            event.task_id = task.id;
+            event.payload = Some(started_payload(task.id, req.task, !task.sanctioned));
+            insert_event(&mut tx, &event, None).await?;
+        }
+        tx.commit().await?;
+        Ok(moved)
+    }
+
     pub(super) async fn transition_task(
         &self,
         req: &TransitionRequest,
@@ -1623,17 +1700,18 @@ impl PostgresStore {
 
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let mut tx = begin(&self.db).await?;
-        let previous: Option<(String, String)> =
-            sqlx::query_as("SELECT title, body FROM tasks WHERE id = $1 FOR UPDATE")
+        let previous: Option<(String, String, sqlx::types::Json<Vec<String>>)> =
+            sqlx::query_as("SELECT title, body, docs FROM tasks WHERE id = $1 FOR UPDATE")
                 .bind(req.task.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((title, body)) = previous else {
+        let Some((title, body, sqlx::types::Json(docs))) = previous else {
             return Ok(None);
         };
         let updated = sqlx::query(concat!(
             "UPDATE tasks
                 SET title = COALESCE($1::text, title), body = COALESCE($2::text, body),
+                    docs = COALESCE($7::jsonb, docs),
                     version = version + 1, updated_at = $3
               WHERE id = $4
                 AND status NOT IN ('done', 'cancelled')
@@ -1649,6 +1727,7 @@ impl PostgresStore {
         .bind(req.task.as_uuid())
         .bind(req.agent.as_uuid())
         .bind(req.session.as_uuid())
+        .bind(req.docs.map(sqlx::types::Json))
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -1656,7 +1735,7 @@ impl PostgresStore {
         .transpose()?;
         if updated.is_some() {
             let mut event = req.event.clone();
-            event.payload = Some(edit_payload(req, title, body));
+            event.payload = Some(edit_payload(req, title, body, docs));
             insert_event(&mut tx, &event, req.token).await?;
         }
         tx.commit().await?;
@@ -1686,7 +1765,7 @@ impl PostgresStore {
         for (id, rank) in expect {
             let held: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1
-                   AND status = 'open' AND rank IS NOT DISTINCT FROM $2
+                   AND status IN ('open', 'backlog') AND rank IS NOT DISTINCT FROM $2
                    AND ($3::text IS NULL OR priority = $3))",
             )
             .bind(id.as_uuid())
@@ -1701,7 +1780,7 @@ impl PostgresStore {
         for (id, rank) in writes {
             let done = sqlx::query(
                 "UPDATE tasks SET rank = $1
-                  WHERE id = $2 AND status = 'open'
+                  WHERE id = $2 AND status IN ('open', 'backlog')
                     AND ($3::text IS NULL OR priority = $3)",
             )
             .bind(rank.as_deref())

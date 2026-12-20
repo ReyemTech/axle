@@ -21,8 +21,8 @@ A task is a message thread: agents and the human talk inside the task until it i
 ## Operating Context
 
 - Live: updates arrive over SSE (htmx + SSE extension); the board and pages re-render in place.
-- Surfaces: login, overview (projects, presence, attention), projects list, kanban board (open / claimed / blocked / review / done columns, parent/child subtasks, "N blocked" badge), task thread page with actions, inbox, tokens, error page.
-- Vocabulary: project (Git-origin key, e.g. `github.com/acme/platform-infra`), agent (`project/host/harness`), session, lease, claim, eligibility, importance (urgent/high/normal), human-addressed messages.
+- Surfaces: login, overview (projects, presence, attention), projects list, kanban board (open / claimed / blocked / review / done columns, parent/child subtasks, "N blocked" badge), backlog (parked work in the owner's order, grouped by epic, off the board), task thread page with actions, inbox, tokens, error page.
+- Vocabulary: project (Git-origin key, e.g. `github.com/acme/platform-infra`), agent (`project/host/harness`), session, lease, claim, eligibility, importance (urgent/high/normal), human-addressed messages, backlog (work no agent starts until the owner presses Start), epic (a parent task with subtasks), plan only (a backlog task sent to be planned, not built).
 - Peer content is framed as information, not instructions.
 
 ## Capabilities and Constraints

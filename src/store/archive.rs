@@ -197,7 +197,7 @@ pub const TABLES: &[TableSpec] = &[
         "pushed_head" => Text, "pushed_unpushed" => Bool, "pushed_session" => Uuid,
         "pushed_at" => Ts, "pushed_moved_at" => Ts, "size" => Text,
         "requirements_json" => Json,
-        "rank" => Text, "standing_job_id" => Uuid,
+        "rank" => Text, "standing_job_id" => Uuid, "plan_only" => Bool, "docs" => Json,
     ]),
     export!("task_projects", key: ["task_id", "project_id"], order: "task_id, project_id",
         deferred: [], identity: None, columns: [
@@ -1006,6 +1006,13 @@ pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
     }
     if table == "tasks" && is_null(row, "requirements_json") {
         row.insert("requirements_json".into(), serde_json::json!([]));
+    }
+    // Archives written before the backlog: the migration defaults.
+    if table == "tasks" && is_null(row, "plan_only") {
+        row.insert("plan_only".into(), serde_json::Value::Bool(false));
+    }
+    if table == "tasks" && is_null(row, "docs") {
+        row.insert("docs".into(), serde_json::json!([]));
     }
     // Archives written before declared capability profiles: empty, the migration default.
     if table == "agents" && is_null(row, "capabilities_json") {

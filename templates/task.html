@@ -22,6 +22,8 @@
       {% call(tid) ui::tipped("Task priority: agents pick higher priority work first") %}<span class="priority" data-priority="{{ task.priority }}" tabindex="0" aria-describedby="{{ tid }}">priority: {{ task.priority }}</span>{% endcall %}
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
       {% if task.requires_plan %}<span class="plan-flag">plan first: {{ task.plan_words }}</span>{% endif %}
+      {% if task.plan_only %}{% call ui::chip_quiet("plan-only", "Plan only", "Sent from the backlog for a plan only: the approved plan returns it to the backlog") %}{% endcall %}{% endif %}
+      {% if !task.docs.is_empty() %}<span class="task-docs">docs: {% for d in task.docs %}<code>{{ d }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}
       {% if let Some(a) = chat_with %}<a class="chat-link" href="/ui/chat/{{ a }}">Message this agent</a>{% endif %}
       {% if let Some(oh) = owner_handoff %}<span class="owner-handoff">
@@ -60,7 +62,7 @@
 
   {% if task.requires_plan || plan.is_some() %}
   <section id="plan" class="panel plan{% if task.can_decide %} is-waiting{% endif %}" aria-label="Plan">
-    <h2 class="panel-title">{% if task.can_decide %}{% call ui::state("plan-submitted", "Plan awaiting your approval") %}{% endcall %}{% else %}Plan <span class="muted">{{ task.plan_words }}</span>{% endif %}</h2>
+    <h2 class="panel-title">{% if task.can_decide %}{% call ui::state("plan-submitted", "Plan awaiting your approval") %}{% endcall %}{% else if task.status == "backlog" && task.plan_words == "approved" %}Approved plan <span class="muted">· kept for when you start it</span>{% else %}Plan <span class="muted">{{ task.plan_words }}</span>{% endif %}</h2>
     {% if plan_changed %}<p class="error" role="alert">The plan changed while you were reading it — review the new version below. Nothing was decided.</p>{% endif %}
     {% if let Some(p) = plan %}
     <p class="muted">Latest plan from <span class="owner">{{ p.from }}</span>, <time datetime="{{ p.at.iso }}" title="{{ p.at.text }}">{{ p.at.ago }}</time>. <span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text; earlier plans stay in the thread.</p>
@@ -88,7 +90,7 @@
       <form method="post" action="/ui/tasks/{{ task.id }}/plan/approve">
         {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="plan" value="{{ p.id }}">
-        {% if p.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
+        {% if task.plan_only %}<button type="submit"{% if !p.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if p.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
       </form>
       <form class="stack plan-changes" method="post" action="/ui/tasks/{{ task.id }}/plan/changes">
         {% call ui::csrf(token) %}{% endcall %}
@@ -224,6 +226,9 @@
         <a class="secondary task-post-link" href="#task-composer">Post to the thread</a>
         {% if task.can_mark_done && open_children == 0 %}<span>{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</span>{% endif %}
         {% if task.can_release %}<span>{% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}</span>{% endif %}
+        {% if task.can_plan_this %}<form method="post" action="/ui/tasks/{{ task.id }}/plan-this">{% call ui::csrf(token) %}{% endcall %}<button type="submit" class="secondary">Plan this</button></form>{% endif %}
+        {% if task.starts.0 == 1 %}<form method="post" action="/ui/tasks/{{ task.id }}/start">{% call ui::csrf(token) %}{% endcall %}<button type="submit">Start</button></form>{% else if task.starts.0 > 1 %}<span>{% call confirm::dialog("task-start", "Start…", "Start " ~ task.starts.0 ~ " tasks?", self.start_consequence(), "/ui/tasks/" ~ task.id ~ "/start", "Start", token) %}{% endcall %}</span>{% endif %}
+        {% if task.can_move_to_backlog %}<span>{% call confirm::dialog("task-backlog", "Move to backlog…", "Move this task to the backlog?", "No agent claims, is woken for or is offered it until you press Start. A plan being written is dropped; an approved plan is kept.", "/ui/tasks/" ~ task.id ~ "/backlog", "Move to backlog", token) %}{% endcall %}</span>{% endif %}
         {% if task.can_cancel %}<span>{% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}</span>{% endif %}
       </div>
       {% if task.can_mark_done && open_children > 0 %}

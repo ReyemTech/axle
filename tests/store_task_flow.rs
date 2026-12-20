@@ -248,6 +248,7 @@ impl Flow {
                 unblock: None,
                 version: None,
                 sanctioned: None,
+                plan_only: None,
             })
             .await
             .unwrap()

@@ -591,6 +591,7 @@ store_matrix!(
             unblock: None,
             version: None,
             sanctioned: None,
+            plan_only: None,
         };
         store.transition_task(&transition).await.unwrap().unwrap();
         store
@@ -676,6 +677,7 @@ store_matrix!(
             unblock: None,
             version: None,
             sanctioned: None,
+            plan_only: None,
         };
         let started = store
             .transition_task(&transition(

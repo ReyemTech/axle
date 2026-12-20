@@ -397,6 +397,17 @@ pub struct TaskView {
     pub estimate_rationale: Option<String>,
     /// Not done or cancelled: the human can change the priority.
     pub can_set_priority: bool,
+    /// Sent from the backlog to be planned only.
+    pub plan_only: bool,
+    /// Plan this applies: in the backlog without an approved plan.
+    pub can_plan_this: bool,
+    /// How many tasks Start moves (0: it does not apply), and how many of them wait on a
+    /// blocker still in the backlog.
+    pub starts: (u32, u32),
+    /// Move to backlog applies: open, or being planned from the backlog.
+    pub can_move_to_backlog: bool,
+    /// The doc names the task links (names only).
+    pub docs: Vec<String>,
 }
 
 /// The task page's Workspace line (display only). Path and branch are agent-reported text.
@@ -822,6 +833,23 @@ impl TaskPage {
         }
     }
 
+    /// What Start does, for its confirm dialog (a Start that moves more than this task).
+    fn start_consequence(&self) -> String {
+        let (n, gated) = self.task.starts;
+        let mut s = format!(
+            "Starts {n} tasks: each subtask without subtasks of its own becomes work agents can \
+             claim, as the wake queue places it under the usual caps; a task with subtasks \
+             waits as their container."
+        );
+        if gated > 0 {
+            s.push_str(&format!(
+                " {gated} {} blocked by tasks still in the backlog and wait for them.",
+                if gated == 1 { "is" } else { "are" }
+            ));
+        }
+        s
+    }
+
     /// What Force release does, for its confirm dialog.
     fn release_consequence(&self) -> String {
         let base = match &self.task.owner {
@@ -1001,6 +1029,9 @@ fn lease_text(now: OffsetDateTime, task: &Task, owner: Option<&str>) -> String {
     let owner = owner.unwrap_or("nobody");
     match task.status {
         TaskStatus::Open => "Not claimed.".into(),
+        TaskStatus::Backlog => {
+            "In the backlog: no agent starts it until you press Start.".into()
+        }
         TaskStatus::Planning => match (task.plan_state, task.lease_expires_at) {
             (PlanState::Submitted, _) => format!(
                 "Held by {owner} for planning; the lease does not expire while the plan awaits \
@@ -1269,6 +1300,23 @@ pub(super) async fn render_task_page_with(
             .collect(),
         estimate_rationale,
         can_set_priority: open,
+        plan_only: task.plan_only,
+        can_plan_this: task.status == TaskStatus::Backlog
+            && task.plan_state != PlanState::Approved,
+        starts: if task.status == TaskStatus::Backlog
+            || (task.status == TaskStatus::Open
+                && kids.iter().any(|k| k.status == TaskStatus::Backlog))
+        {
+            state.tasks.start_preview(id).await.map_err(|e| match e {
+                crate::service::tasks::TaskError::Store(e) => UiError::from(e),
+                _ => UiError::NotFound("No such task."),
+            })?
+        } else {
+            (0, 0)
+        },
+        can_move_to_backlog: task.status == TaskStatus::Open
+            || (task.status == TaskStatus::Planning && task.plan_only),
+        docs: task.docs.clone(),
         usage: usage_line(state, id, task.project_id, !kids.is_empty()).await?,
         workspace: match store.task_workspace(id).await? {
             Some(w) => Some(WorkspaceView {

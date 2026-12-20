@@ -147,6 +147,7 @@ impl Fx {
                 unblock: None,
                 version: Some(task.version),
                 sanctioned: None,
+                plan_only: None,
             },
             link: None,
             push_head: None,
@@ -182,6 +183,7 @@ impl Fx {
             unblock: None,
             version: Some(task.version),
             sanctioned: None,
+            plan_only: None,
         }
     }
 

@@ -483,6 +483,9 @@ pub struct NeedCard {
     pub preview: Option<String>,
     /// For plan cards: the plan rendered from markdown (safe HTML), shown clipped.
     pub plan_html: Option<String>,
+    /// For plan cards: the task was sent from the backlog for a plan only, so approving
+    /// returns it there.
+    pub plan_only: bool,
     /// For plan cards: the model it was written on, in words (`plan_model_words`).
     pub plan_model: Option<String>,
     /// For plan cards: the plan's acceptance specs (agent-written).
@@ -818,6 +821,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         task_title: None,
         preview: None,
         plan_html: None,
+        plan_only: false,
         plan_model: None,
         plan_specs: Vec::new(),
         waited: String::new(),
@@ -889,6 +893,7 @@ async fn cards_from(
                 task_title: None,
                 preview: Some(peer_line(&t.body, PREVIEW)),
                 plan_html: None,
+                plan_only: false,
                 plan_model: None,
                 plan_specs: Vec::new(),
                 waited,
@@ -979,6 +984,7 @@ async fn cards_from(
                 plan_html: plan
                     .as_ref()
                     .map(|p| super::markdown::render(&p.body, None)),
+                plan_only: t.plan_only,
                 plan_model: plan
                     .as_ref()
                     .map(|p| plan_model_words(submitted.get(&t.id), p)),
@@ -1057,6 +1063,7 @@ async fn cards_from(
                 task_title: None,
                 preview: None,
                 plan_html: None,
+                plan_only: false,
                 plan_model: None,
                 plan_specs: Vec::new(),
                 waited: waited(now, at),
@@ -1192,6 +1199,7 @@ async fn cards_from(
                 task_title,
                 preview: Some(clip(&m.body)),
                 plan_html: None,
+                plan_only: false,
                 plan_model: None,
                 plan_specs: Vec::new(),
                 waited: waited(now, m.created_at),
@@ -1418,6 +1426,7 @@ async fn repeated_dequeue_needs(
                 removal.key.number, removal.count
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, removal.latest_at),
@@ -1538,6 +1547,7 @@ async fn fixer_needs(
             },
             preview: Some(reason),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, t.created_at),
@@ -1713,6 +1723,7 @@ async fn delivery_needs(
             task_title: pr.number.map(|n| format!("PR #{n}")),
             preview,
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),
@@ -1874,6 +1885,7 @@ async fn conflict_needs(
                 waited(now, at)
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),
@@ -2088,6 +2100,7 @@ async fn overlap_needs(
                 files.join(", ")
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, since),
@@ -2153,6 +2166,7 @@ async fn github_app_needs(state: &AppState, now: OffsetDateTime) -> Vec<NeedCard
         task_title: None,
         preview: None,
         plan_html: None,
+        plan_only: false,
         plan_model: None,
         plan_specs: Vec::new(),
         waited: waited(now, drift.since),
@@ -2298,6 +2312,7 @@ async fn review_cap_needs(
                 pr.review_rounds
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),
@@ -2348,6 +2363,7 @@ async fn review_cap_needs(
                 pr.review_rounds + 1
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),
@@ -2527,6 +2543,7 @@ async fn stalled_needs(
             task_title,
             preview: Some(preview),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, st.since),
@@ -2677,6 +2694,7 @@ async fn stale_holder_needs(
                 waited(now, h.quiet_since)
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, h.quiet_since),
@@ -2786,6 +2804,7 @@ async fn handoff_needs(
                 "Axle loads the handoff in the new session and asks it to continue.".to_string(),
             ),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, since_at),
@@ -2844,6 +2863,7 @@ async fn handoff_needs(
                 "The new session has the handoff but no prompt reached it to continue.".to_string(),
             ),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, since_at),
@@ -2940,6 +2960,7 @@ async fn blocked_on_you(
             task_title: None,
             preview: Some(preview),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),
@@ -3006,6 +3027,7 @@ async fn waiting_needs(
                 w.reason
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, w.since),
@@ -3071,6 +3093,7 @@ async fn planning_stops(
                 if n.nudge == 1 { "" } else { "s" }
             )),
             plan_html: None,
+            plan_only: false,
             plan_model: None,
             plan_specs: Vec::new(),
             waited: waited(now, at),

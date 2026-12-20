@@ -32,7 +32,7 @@ use crate::store::{
     ExternalRefDraft, InsertParentRequest, LeaseUpdate, LinkOutcome, LinkPrRequest,
     LinkedTransition, MoveRequest, Moved, NewTaskPr, Overlap, ParentInserted, PathError,
     PathsDeclaration, PathsDeclared, PriorityOutcome, PriorityRequest, PushWrite, RelateRequest,
-    Related, RequestAdmission, RequestInsert, ReservationSource, Store, StoreError,
+    Related, RequestAdmission, RequestInsert, ReservationSource, StartRequest, Store, StoreError,
     SubtreeDoneRequest, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
     WorkspaceWrite, claim_event, normalize_paths, overlaps_except, overlaps_with, paths_of,
     pr_file_globs, source_paths, stackable_branch,
@@ -225,9 +225,47 @@ pub struct NewTask {
     /// Size, rationale and explicit requirements; validated by `sizing::NewEstimate::check`.
     /// The default is a legacy create: size `M`, no requirements.
     pub estimate: crate::service::sizing::NewEstimate,
-    /// Created without the new-task wake (`WakeService::announce_new_task`): a follow-up
-    /// filed by `task_complete` waits in `available_tasks` for a pull.
-    pub quiet: bool,
+    /// Park it in the backlog: written `backlog`, never announced, routed, claimed or
+    /// offered until the human presses Start. A task under a backlog parent is created there
+    /// whatever this says.
+    pub backlog: bool,
+    /// The names of the project docs it comes from (`check_docs`).
+    pub docs: Vec<String>,
+}
+
+/// The most doc names a task links.
+pub const MAX_DOCS: usize = 8;
+
+/// The longest doc name, as for a finding's path.
+const DOC_NAME_MAX: usize = 300;
+
+/// `docs` as stored: each name trimmed, `\` as `/`, without a leading `./` or `/`, one word
+/// of at most 300 characters; at most `MAX_DOCS`; a repeated name counts once.
+pub fn check_docs(docs: &[String]) -> Result<Vec<String>, TaskError> {
+    let bad = |reason| Err(TaskError::InvalidField { field: "docs", reason });
+    let mut out: Vec<String> = Vec::with_capacity(docs.len());
+    for d in docs {
+        let name = crate::store::normalise_path(d);
+        if name.is_empty() {
+            return bad("a doc name is empty");
+        }
+        if name.chars().count() > DOC_NAME_MAX {
+            return bad("a doc name is at most 300 characters");
+        }
+        if name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || crate::mcp::invisible(c))
+        {
+            return bad("a doc name is one word, without spaces");
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    if out.len() > MAX_DOCS {
+        return bad("at most 8 doc names");
+    }
+    Ok(out)
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -408,6 +446,8 @@ pub enum ClaimOutcome {
     Closed(TaskStatus),
     /// The task is a work request the human has not approved yet.
     AwaitingApproval,
+    /// The task is in the backlog: only the human's Start moves it on.
+    InBacklog,
 }
 
 /// How far a parent's direct children have got.
@@ -654,6 +694,11 @@ pub enum TaskError {
     AlreadyAChild,
     #[error("the parent task is {0}")]
     ParentClosed(TaskStatus),
+    #[error("the parent is in the backlog: start it, or move this task to the backlog first")]
+    ParentInBacklog,
+    /// Start, Plan this or Move to backlog on a task that is not where the action applies.
+    #[error("{0}")]
+    BacklogAction(&'static str),
     #[error("the parent is a subtask of this task, which would make a cycle")]
     ParentIsDescendant,
     /// Moving would make a blocked task wait on its own ancestor.
@@ -911,8 +956,9 @@ fn first_message(task: &Task, reply_to: Option<MessageId>) -> Message {
 
 /// The statuses a task can be cancelled from (a pending request included, so its requester
 /// can withdraw it).
-const CANCELLABLE: [TaskStatus; 7] = [
+const CANCELLABLE: [TaskStatus; 8] = [
     TaskStatus::Requested,
+    TaskStatus::Backlog,
     TaskStatus::Open,
     TaskStatus::Planning,
     TaskStatus::Claimed,
@@ -1309,6 +1355,7 @@ impl TaskService {
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
         new.estimate = new.estimate.check()?;
+        new.docs = check_docs(&new.docs)?;
         let mut blockers: Vec<TaskId> = Vec::with_capacity(new.blocked_by.len());
         for b in &new.blocked_by {
             if !blockers.contains(b) {
@@ -1400,6 +1447,10 @@ impl TaskService {
                     }
                     checked => checked?,
                 }
+                // Nothing started sits under a backlog parent: its subtasks are parked too.
+                if p.status == TaskStatus::Backlog {
+                    new.backlog = true;
+                }
                 parent = Some(p);
             }
             // What routes the task once it is written (spec "Trigger rules"): the human's Start
@@ -1409,6 +1460,8 @@ impl TaskService {
             // is pull-only.
             let mut trigger = match (&request, by, &parent) {
                 (Some(_), _, _) => None,
+                // A backlog task waits for the human's Start: nothing routes it.
+                (None, _, _) if new.backlog => None,
                 (None, Caller::Human, _) => new.start_now.then_some(WakeTrigger::StartNow),
                 (None, Caller::Agent(r), Some(p)) if covers_children(p, r) => {
                     Some(WakeTrigger::ChildOfSanctioned)
@@ -1598,9 +1651,11 @@ impl TaskService {
             // A task its blockers gate is neither routed nor announced: it is announced when
             // its last blocker is satisfied.
             let gated = self.gated(&task, &new.blocked_by).await;
-            if let Some(trigger) = trigger.filter(|_| !gated) {
+            if task.status == TaskStatus::Backlog {
+                // Parked: no new-task wake, no route, whatever `work.wake_on_new_task` says.
+            } else if let Some(trigger) = trigger.filter(|_| !gated) {
                 self.route(&task, trigger, by.actor().ids().0).await;
-            } else if request.is_none() && !gated && !new.quiet {
+            } else if request.is_none() && !gated {
                 self.announce(&task, by).await;
             }
             return Ok(Inserted::New(Created { task, placement }));
@@ -1664,7 +1719,11 @@ impl TaskService {
             parent_id: parent,
             title: new.title.clone(),
             body: new.body.clone(),
-            status: TaskStatus::Open,
+            status: if new.backlog {
+                TaskStatus::Backlog
+            } else {
+                TaskStatus::Open
+            },
             owner_session_id: None,
             owner_agent_id: None,
             lease_expires_at: None,
@@ -1687,6 +1746,8 @@ impl TaskService {
             request_chain: Vec::new(),
             request_dedupe_key: None,
             rank: None,
+            plan_only: false,
+            docs: new.docs.clone(),
             priority: new.priority.unwrap_or_default(),
             size: new.estimate.size_or_default(),
             requirements: new.estimate.checked_requirements(),
@@ -1883,7 +1944,9 @@ impl TaskService {
         }
         self.message_created(&note).await;
         let gated = self.gated(&child, &new.blocked_by).await;
-        if child.sanctioned
+        if child.status == TaskStatus::Backlog {
+            // Parked: nothing routes or announces it.
+        } else if child.sanctioned
             && !gated
             && let Some(trigger) = how.trigger
         {
@@ -1915,6 +1978,7 @@ impl TaskService {
             None => match (previous.status, previous.owner_agent_id) {
                 (s @ (TaskStatus::Done | TaskStatus::Cancelled), _) => ClaimOutcome::Closed(s),
                 (TaskStatus::Requested, _) => ClaimOutcome::AwaitingApproval,
+                (TaskStatus::Backlog, _) => ClaimOutcome::InBacklog,
                 _ if !attempt.eligible => ClaimOutcome::NotEligible,
                 // Open work, or a lapsed claim, that its blockers gate (read under the lock).
                 (status, _)
@@ -2183,11 +2247,19 @@ impl TaskService {
         }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
-        let mut body = format!(
-            "The human approved your plan for \"{}\". The task is claimed by you now: go ahead \
-             with the work as planned.",
-            task.title
-        );
+        let mut body = if task.plan_only {
+            format!(
+                "The human approved your plan for \"{}\". The task is back in the backlog and \
+                 no longer yours. Stop here; do not start the work.",
+                task.title
+            )
+        } else {
+            format!(
+                "The human approved your plan for \"{}\". The task is claimed by you now: go \
+                 ahead with the work as planned.",
+                task.title
+            )
+        };
         if let Some(c) = choice {
             body.push_str(&format!("\n\nTheir choice: {c}"));
         }
@@ -2203,7 +2275,10 @@ impl TaskService {
                 ("plan approved", body, MessageKind::System),
             )
             .await?;
-        self.wake_owner(&task, WakeTrigger::HumanDecision).await;
+        // A plan-only task went back to the backlog: its planner has nothing left to do.
+        if task.status != TaskStatus::Backlog {
+            self.wake_owner(&task, WakeTrigger::HumanDecision).await;
+        }
         Ok(task)
     }
 
@@ -2835,6 +2910,7 @@ impl TaskService {
                     unblock: Some(self.unblock_rule()),
                     version: None,
                     sanctioned: None,
+                    plan_only: None,
                 },
                 link: link.clone(),
                 push_head: push_head.clone(),
@@ -2899,6 +2975,7 @@ impl TaskService {
         let mut open: Vec<(String, TaskId)> = Vec::new();
         for status in [
             TaskStatus::Requested,
+            TaskStatus::Backlog,
             TaskStatus::Open,
             TaskStatus::Planning,
             TaskStatus::Claimed,
@@ -2941,8 +3018,8 @@ impl TaskService {
                         title: f.title.trim().to_string(),
                         body: f.body.clone(),
                         priority: Some(Priority::Low),
-                        // shortcut: follow-ups are only kept quiet (no new-task wake); they move to the backlog once it exists.
-                        quiet: true,
+                        // Found while finishing other work: parked for the human to start.
+                        backlog: true,
                         ..NewTask::default()
                     };
                     match self.create(Caller::Agent(caller), new).await {
@@ -3247,16 +3324,31 @@ impl TaskService {
         title: Option<String>,
         body: Option<String>,
     ) -> Result<Task, TaskError> {
+        self.edit_with_docs(caller, id, title, body, None).await
+    }
+
+    /// `edit`, also replacing the doc names the task links (`None` keeps them; the event
+    /// records the previous list).
+    pub async fn edit_with_docs(
+        &self,
+        caller: &Resolved,
+        id: TaskId,
+        title: Option<String>,
+        body: Option<String>,
+        docs: Option<Vec<String>>,
+    ) -> Result<Task, TaskError> {
         if let Some(body) = &body {
             check_body(body)?;
         }
         if let Some(title) = &title {
             check_subject("title", title)?;
         }
+        let docs = docs.map(|d| check_docs(&d)).transpose()?;
         let req = EditRequest {
             task: id,
             title: title.as_deref(),
             body: body.as_deref(),
+            docs: docs.as_deref(),
             agent: caller.agent.id,
             session: caller.session.id,
             token: Some(caller.session.token_id),
@@ -3653,6 +3745,9 @@ impl TaskService {
             s @ (TaskStatus::Done | TaskStatus::Cancelled) => {
                 return Err(TaskError::ParentClosed(s));
             }
+            TaskStatus::Backlog if task.status != TaskStatus::Backlog => {
+                return Err(TaskError::ParentInBacklog);
+            }
             _ => {}
         }
         // The parent and its ancestors, bounded so a corrupt hierarchy cannot hang this.
@@ -3966,6 +4061,218 @@ impl TaskService {
         Ok(open)
     }
 
+    /// The human's **Plan this** on a backlog task whose plan is not approved: `backlog →
+    /// open`, sanctioned (so the wake queue places it) and `plan_only` (so a claim plans it
+    /// and never builds it). Approving the plan returns it to the backlog
+    /// (`approve_plan_with`). Only the web UI calls it.
+    pub async fn plan_this(&self, id: TaskId) -> Result<Task, TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        if task.status != TaskStatus::Backlog {
+            return Err(TaskError::BacklogAction("only a backlog task can be sent to plan"));
+        }
+        if task.plan_state == PlanState::Approved {
+            return Err(TaskError::BacklogAction(
+                "its plan is already approved: press Start to build it",
+            ));
+        }
+        let req = TransitionRequest {
+            task: id,
+            from: vec![TaskStatus::Backlog],
+            to: Some(TaskStatus::Open),
+            owner: None,
+            lease: LeaseUpdate::Clear,
+            clear_owner: true,
+            now: self.clock.now(),
+            token: None,
+            event: self.event(
+                id,
+                Actor::Human,
+                TaskEventKind::PlanRequested,
+                Some("the human wants a plan, not the work; queued for planning".into()),
+                None,
+            ),
+            plan_from: Some(vec![
+                PlanState::None,
+                PlanState::Drafting,
+                PlanState::Submitted,
+                PlanState::ChangesRequested,
+            ]),
+            plan_to: None,
+            message: None,
+            latest_plan: None,
+            archive_plans: false,
+            block: None,
+            unblock: None,
+            version: Some(task.version),
+            sanctioned: Some(true),
+            plan_only: Some(true),
+        };
+        let Some(done) = self.store.transition_task(&req).await? else {
+            return Err(TaskError::TaskChanged);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        Ok(done.task)
+    }
+
+    /// The human's **Start** on a backlog task (or on a started epic with children still in
+    /// the backlog): every backlog task in its subtree becomes `open`, leaves sanctioned and
+    /// tasks with children left as unsanctioned containers, and its backlog ancestors become
+    /// containers too (`Store::start_backlog`). Nobody is woken directly: the wake queue
+    /// places the sanctioned leaves under the usual caps. Returns every task it moved, the
+    /// one Start was pressed on first when it moved. Only the web UI calls it.
+    pub async fn start(&self, id: TaskId) -> Result<Vec<Task>, TaskError> {
+        if self.store.get_task(id).await?.is_none() {
+            return Err(TaskError::NotFound);
+        }
+        let req = StartRequest {
+            task: id,
+            now: self.clock.now(),
+            event: self.event(
+                id,
+                Actor::Human,
+                TaskEventKind::Started,
+                Some(
+                    "started by the human; the wake queue places it on the next idle session"
+                        .into(),
+                ),
+                None,
+            ),
+        };
+        let mut moved = self.store.start_backlog(&req).await?;
+        if moved.is_empty() {
+            return Err(TaskError::BacklogAction("nothing here is in the backlog"));
+        }
+        moved.sort_by_key(|t| t.id != id);
+        for task in &moved {
+            self.changed(task, TaskEventKind::Started).await;
+        }
+        Ok(moved)
+    }
+
+    /// The backlog tasks a Start on `id` would move, and how many of them are blocked by a
+    /// task still in the backlog (for the Start confirmation).
+    pub async fn start_preview(&self, id: TaskId) -> Result<(u32, u32), TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let mut parked: Vec<TaskId> = Vec::new();
+        if task.status == TaskStatus::Backlog {
+            parked.push(task.id);
+        }
+        parked.extend(
+            self.open_descendants(id)
+                .await?
+                .into_iter()
+                .filter(|t| t.status == TaskStatus::Backlog)
+                .map(|t| t.id),
+        );
+        let pairs = self.store.unsatisfied_blockers_of(&parked).await?;
+        let ids: Vec<TaskId> = pairs.iter().map(|(_, b)| b.id).collect();
+        let parked_blockers: Vec<TaskId> = self
+            .store
+            .get_tasks(&ids)
+            .await?
+            .into_iter()
+            .filter(|b| b.status == TaskStatus::Backlog && !parked.contains(&b.id))
+            .map(|b| b.id)
+            .collect();
+        let mut blocked: Vec<TaskId> = pairs
+            .iter()
+            .filter(|(_, b)| parked_blockers.contains(&b.id))
+            .map(|(t, _)| *t)
+            .collect();
+        blocked.dedup();
+        Ok((parked.len() as u32, blocked.len() as u32))
+    }
+
+    /// The human's **Move to backlog**: an `open` task nobody holds, or a plan-only task
+    /// being planned (`open` or `planning`, which ends the planning claim and tells the
+    /// planner), goes to the backlog, unsanctioned and no longer `plan_only`. An approved
+    /// plan is kept. Refused for a task with a child that is not in the backlog (nothing
+    /// started sits under a backlog task). Only the web UI calls it.
+    pub async fn move_to_backlog(&self, id: TaskId) -> Result<Task, TaskError> {
+        let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let from = match (task.status, task.plan_only) {
+            (TaskStatus::Open, _) => TaskStatus::Open,
+            (TaskStatus::Planning, true) => TaskStatus::Planning,
+            _ => {
+                return Err(TaskError::BacklogAction(
+                    "only an open task nobody holds, or one being planned from the backlog, \
+                     moves to the backlog; release held work first",
+                ));
+            }
+        };
+        let children = self
+            .store
+            .list_tasks(&TaskFilter {
+                parent: Some(id),
+                ..TaskFilter::default()
+            })
+            .await?;
+        if children
+            .iter()
+            .any(|c| !matches!(c.status, TaskStatus::Backlog | TaskStatus::Done | TaskStatus::Cancelled))
+        {
+            return Err(TaskError::BacklogAction(
+                "it has a started subtask: a started task never sits under a backlog task",
+            ));
+        }
+        let now = self.clock.now();
+        let message = task.owner_session_id.map(|owner| Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to: Address::Session(owner),
+            subject: Some("moved to the backlog".into()),
+            body: format!(
+                "The human moved \"{}\" back to the backlog. It is no longer yours: stop \
+                 planning it.",
+                task.title
+            ),
+            importance: Importance::High,
+            task_id: Some(id),
+            reply_to: None,
+            created_at: now,
+            kind: MessageKind::System,
+            options: Vec::new(),
+        });
+        let req = TransitionRequest {
+            task: id,
+            from: vec![from],
+            to: Some(TaskStatus::Backlog),
+            owner: None,
+            lease: LeaseUpdate::Clear,
+            clear_owner: true,
+            now,
+            token: None,
+            event: self.event(
+                id,
+                Actor::Human,
+                TaskEventKind::Backlogged,
+                Some("moved to the backlog by the human".into()),
+                Some(serde_json::json!({ "reason": "human" })),
+            ),
+            plan_from: None,
+            // A plan in progress is dropped; an approved one is kept (`PlanState::None` keeps
+            // it).
+            plan_to: Some(PlanState::None),
+            message: message.clone(),
+            latest_plan: None,
+            archive_plans: true,
+            block: None,
+            unblock: None,
+            version: Some(task.version),
+            sanctioned: Some(false),
+            plan_only: Some(false),
+        };
+        let Some(done) = self.store.transition_task(&req).await? else {
+            return Err(TaskError::TaskChanged);
+        };
+        self.after_transition(&done, &req.event, None).await;
+        if let Some(m) = &message {
+            self.message_created(m).await;
+        }
+        Ok(done.task)
+    }
+
     /// Human only: takes the task away from its owner and reopens it. A sanctioned task is
     /// routed again.
     pub async fn force_release(&self, id: TaskId) -> Result<Task, TaskError> {
@@ -4261,6 +4568,7 @@ impl TaskService {
             unblock: Some(self.unblock_rule()),
             version: Some(version),
             sanctioned: None,
+            plan_only: None,
         };
         // The progress and re-arm marks are checked in the write's own transaction: a path
         // declaration or a human post that lands after the pass's read makes it miss.
@@ -4977,6 +5285,7 @@ impl TaskService {
             unblock: Some(self.unblock_rule()),
             version: Some(version),
             sanctioned,
+            plan_only: None,
         };
         let Some(done) = self.store.transition_task(&req).await? else {
             return Err(TaskError::RequestChanged);
@@ -5353,6 +5662,7 @@ impl TaskService {
                 unblock: Some(self.unblock_rule()),
                 version: g.version,
                 sanctioned: None,
+                plan_only: None,
             };
             let applied = match link {
                 None => self
@@ -5469,16 +5779,32 @@ impl TaskService {
                 kind: message_kind,
                 options: Vec::new(),
             };
+            // Plan approval never moves a plan-only task to `open` or `claimed`: it returns
+            // to the backlog, unowned and unsanctioned, keeping the approved plan. Guarded on
+            // the version read, and the store refuses `claimed` for a `plan_only` row anyway.
+            let back = plan_to == PlanState::Approved && current.plan_only;
             let req = TransitionRequest {
                 task: id,
                 from: vec![TaskStatus::Planning],
-                to: Some(to),
+                to: Some(if back { TaskStatus::Backlog } else { to }),
                 owner: Some(owner),
-                lease,
-                clear_owner: false,
+                lease: if back { LeaseUpdate::Clear } else { lease },
+                clear_owner: back,
                 now,
                 token: None,
-                event: self.event(id, Actor::Human, kind, note.clone(), None),
+                event: if back {
+                    self.event(
+                        id,
+                        Actor::Human,
+                        TaskEventKind::Backlogged,
+                        Some(note.clone().unwrap_or_else(|| {
+                            "plan approved; back in the backlog until the human starts it".into()
+                        })),
+                        Some(serde_json::json!({ "reason": "plan_approved" })),
+                    )
+                } else {
+                    self.event(id, Actor::Human, kind, note.clone(), None)
+                },
                 plan_from: Some(vec![PlanState::Submitted]),
                 plan_to: Some(plan_to),
                 message: Some(message.clone()),
@@ -5486,9 +5812,15 @@ impl TaskService {
                 archive_plans: true,
                 block: None,
                 unblock: None,
-                version: None,
-                // Approving the plan is the human saying go: the task's children route.
-                sanctioned: (plan_to == PlanState::Approved).then_some(true),
+                version: back.then_some(current.version),
+                // Approving the plan is the human saying go: the task's children route. Not
+                // for a plan-only task: the approval does not start it.
+                sanctioned: if back {
+                    Some(false)
+                } else {
+                    (plan_to == PlanState::Approved).then_some(true)
+                },
+                plan_only: back.then_some(false),
             };
             if let Some(done) = self.store.transition_task(&req).await? {
                 self.after_transition(&done, &req.event, None).await;
@@ -5648,6 +5980,7 @@ impl TaskService {
             unblock: Some(self.unblock_rule()),
             version: None,
             sanctioned: None,
+            plan_only: None,
         }
     }
 }

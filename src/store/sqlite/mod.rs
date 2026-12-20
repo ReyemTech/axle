@@ -1679,6 +1679,10 @@ impl Store for SqliteStore {
         SqliteStore::claimable_tasks(self, project, claimant, now, limit).await
     }
 
+    async fn start_backlog(&self, req: &crate::store::StartRequest) -> StoreResult<Vec<Task>> {
+        SqliteStore::start_backlog(self, req).await
+    }
+
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         SqliteStore::transition_task(self, req).await
     }

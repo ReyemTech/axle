@@ -78,6 +78,8 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),
@@ -500,6 +502,8 @@ async fn delivering_task(
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),
@@ -956,6 +960,7 @@ impl Fx {
                 unblock: None,
                 version: None,
                 sanctioned: None,
+                plan_only: None,
             },
             link,
             push_head: None,
@@ -1002,6 +1007,7 @@ impl Fx {
                 unblock: None,
                 version: None,
                 sanctioned: None,
+                plan_only: None,
             })
             .await
             .unwrap()

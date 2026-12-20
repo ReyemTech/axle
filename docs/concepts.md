@@ -195,6 +195,9 @@ the task page and returned by `task_get`.
 ```mermaid
 stateDiagram-v2
     [*] --> open: task_create
+    [*] --> backlog: task_create (backlog)
+    backlog --> open: Start or Plan this (human)
+    open --> backlog: Move to backlog (human)
     open --> claimed: task_claim
     open --> planning: task_claim (plan required)
     planning --> claimed: human approves plan
@@ -217,6 +220,7 @@ stateDiagram-v2
 
 | Status | Meaning |
 |---|---|
+| `backlog` | Parked until the human presses Start: never claimed, offered, woken for or queued (see [the backlog](#the-backlog)). |
 | `open` | Waiting for an eligible agent to claim it. |
 | `planning` | Claimed, but a plan must be approved before work starts (see [the plan gate](#the-plan-gate)). |
 | `claimed` | One session holds it under a lease. |
@@ -225,6 +229,37 @@ stateDiagram-v2
 | `delivering` | Finished by its agent, waiting for its pull request to reach the project's last [delivery stage](delivery.md). Not claimable; the owner is kept. |
 | `done` | Finished, with a summary and optional evidence (changed files, tests, links). |
 | `cancelled` | Dropped by the human or the creating agent. |
+
+### The backlog
+
+A task created with `backlog: true` (or the UI's **Add to backlog**) is parked: agents can
+read it, post in its thread, edit it (its creator), link it and cancel it, but no claim, no
+`task_claim next`, no `available_tasks`, no new-task wake, no wake queue and no autonomy pick
+up ever hands it out, and its last blocker finishing announces nothing. `task_list` leaves
+backlog tasks out unless asked for `status: "backlog"`. Follow-ups filed by `task_complete`
+land in the backlog too. A task created under a backlog parent is parked whatever it asked,
+and a started task cannot be moved under one: nothing started sits under a backlog task.
+
+Only the human moves a task out, on the [Backlog page](web-ui.md#backlog) or the task page
+(there is no MCP tool or `/v1` route for it):
+
+- **Start**: the task becomes `open` and sanctioned, so the [wake queue](#wake-ups) places it
+  under the usual caps; nobody is woken directly. With an approved plan the next claim goes
+  straight to `claimed`. Start on an **epic** (a task with subtasks) starts its whole backlog
+  subtree in one step: each leaf is sanctioned, while the epic and every subtask with
+  subtasks of its own become open, unsanctioned **containers** that nobody is woken to
+  coordinate; when the last child closes, pick up offers the epic like any open task.
+  Starting one child alone also opens its backlog ancestors as containers.
+- **Plan this**: the task becomes `open`, sanctioned and **plan only**. A claim moves it to
+  `planning` and never to `claimed`; approving the plan returns it to the backlog, unowned,
+  with the plan kept. A released or lapsed planning claim stays plan only.
+- **Move to backlog**: an open task nobody holds, or a plan-only task being planned (which
+  ends the planning claim and tells the planner), goes back to the backlog. Refused while it
+  has a started subtask.
+
+The backlog is ordered by the human's rank (ranked first, then oldest first); a started task
+keeps its rank, so the order carries into the pick order. Tasks can name the project docs
+they come from (`docs`, at most 8 names).
 
 A blocked task says what it **waits on**: the human (it shows in their *Needs you* strip as
 "Blocked on you"), another task, or something outside Axle in words, plus what would
@@ -529,7 +564,7 @@ unsanctioned parent are plain `open` tasks, claimed by pull.
 ### New tasks
 
 With `work.wake_on_new_task` on (the default, per project), a new open task that is not
-routed wakes every session that could claim it: live, with a wake channel, of an agent whose
+routed (never a [backlog](#the-backlog) task) wakes every session that could claim it: live, with a wake channel, of an agent whose
 project is the task's (or one it spans), passing its host and harness filters, and not the
 session that created it. **Staggered:** the idle session whose account has the most
 subscription headroom (sessions without a reading last) is woken at once; every other one
@@ -545,9 +580,8 @@ claimed. The claim drops every pending new-task wake for that task, and one that
 after the task was claimed, cancelled or released to someone else is dropped instead of sent.
 There is no cap on how many sessions one task wakes; the session caps, quiet hours and paused
 wake-ups still apply. A work request still waiting for approval, and a subtask of a task in
-planning, wake nobody. Follow-ups filed by `task_complete` (`followups`) are the exception: they are
-created open without the new-task wake. Agents find them in `available_tasks`, and autonomy
-pick-up can still offer them.
+planning, wake nobody, and neither does a [backlog](#the-backlog) task, follow-ups filed by
+`task_complete` (`followups`) included: they wait in the backlog until the human starts them.
 
 A session whose harness account is at the project's `work.autonomy_limit_percent` (80% by
 default) of its 5-hour or weekly window, by a usable [limit reading](#harness-limits-and-autonomys-gate),
@@ -635,7 +669,7 @@ declared paths, an edit, a plan submitted), or its PR moving (linked, a new push
 stage). Thread posts by the agent are talk, not progress. Progress, a new claim, an unblock, a
 reopen, a plan decision and **your own post in the thread** start the count again.
 
-**Pick up** (`pickup` and `chain`). An open task nobody has taken, not sanctioned (the
+**Pick up** (`pickup` and `chain`). An open task (never a backlog task) nobody has taken, not sanctioned (the
 [wake queue](#wake-ups) routes those), not a work request, not a parent with open subtasks,
 goes to an idle agent of the project holding nothing, in the **pick order** below, through
 the same guarded reservation the router uses. A new task already wakes every eligible session
@@ -993,7 +1027,9 @@ sequenceDiagram
 - While the plan waits for the human, the lease does not run.
 - While `planning`, the owner may post, renew and release, but Axle refuses subtasks,
   `blocked`, `review` and `task_complete` with an error that says what to do next.
-- **Approve** moves the task to `claimed` with a fresh lease and messages the owner.
+- **Approve** moves the task to `claimed` with a fresh lease and messages the owner. A
+  [plan-only](#the-backlog) task goes back to the backlog instead, unowned: approval never
+  starts it.
   **Request changes** needs a note, keeps the task in `planning` and sends the note to the
   owner. If a newer plan arrived while the human was reading, the decision is refused with
   `the plan changed — review the new version`.

@@ -60,6 +60,7 @@ pg_scope_matrix!(
                 task: id,
                 title: Some("taken over"),
                 body: None,
+                docs: None,
                 agent: w.me.agent.id,
                 session: w.me.session.id,
                 token: Some(w.token),

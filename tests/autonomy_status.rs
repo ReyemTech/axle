@@ -388,6 +388,8 @@ fn task_in(a: &Resolved, status: TaskStatus) -> Task {
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),

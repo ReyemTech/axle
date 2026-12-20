@@ -2461,3 +2461,210 @@ async fn tolerates_newer_additive_migrations_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The `rebuild_tasks_backlog` migration's version.
+const TASKS_BACKLOG: i64 = 202612200510;
+
+/// `rebuild_tasks_backlog` rebuilds SQLite's `tasks` to widen the `status` CHECK with
+/// `backlog`: every row keeps every column, every index and both scope triggers come back,
+/// references from other tables still bind, `backlog` is accepted and an unknown status is
+/// still refused.
+#[tokio::test]
+async fn tasks_backlog_rebuild_keeps_every_row() {
+    let dir = migrations_below("sqlite", TASKS_BACKLOG);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+
+    let at = "2026-12-20T00:00:00.000000Z";
+    let id = || uuid::Uuid::now_v7().to_string();
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("the default scope");
+    let (project, token, agent, session, parent, child) = (id(), id(), id(), id(), id(), id());
+    for (sql, binds) in [
+        (
+            "INSERT INTO projects (scope_id, id, key, display_name, created_at)
+             VALUES (?, ?, 'p', 'p', ?)",
+            vec![scope.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO tokens (id, label, hash, created_at) VALUES (?, 't', 'h', ?)",
+            vec![token.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+             VALUES (?, ?, ?, 'h', 'codex', ?)",
+            vec![scope.clone(), agent.clone(), project.clone(), at.into()],
+        ),
+        (
+            "INSERT INTO sessions (scope_id, id, agent_id, token_id, started_at,
+                                   last_heartbeat_at, last_tool_call_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                scope.clone(),
+                session.clone(),
+                agent.clone(),
+                token.clone(),
+                at.into(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO tasks (scope_id, id, project_id, title, body, status, owner_session_id,
+                                owner_agent_id, lease_expires_at, lease_ttl_secs, lease_epoch,
+                                eligible_harness, eligible_host, created_by_agent_id,
+                                created_by_session_id, token_id, created_at, updated_at,
+                                version, requires_plan, plan_state, sanctioned, request_depth,
+                                request_chain, request_dedupe_key, delivery_stage, auto_parent,
+                                priority, pushed_branch, pushed_head, pushed_unpushed,
+                                pushed_session, pushed_at, rank, size, requirements_json)
+             VALUES (?, ?, ?, 'parent', 'b', 'claimed', ?, ?, ?, 60, 3, 'codex', 'h', ?, ?, ?,
+                     ?, ?, 7, 1, 'approved', 1, 2, '[\"x\"]', 'k', 'in_pr', 1, 'high',
+                     'feat/x', 'abc', 0, 's', ?, 'V', 'L', '[\"rust\"]')",
+            vec![
+                scope.clone(),
+                parent.clone(),
+                project.clone(),
+                session.clone(),
+                agent.clone(),
+                at.into(),
+                agent.clone(),
+                session.clone(),
+                token.clone(),
+                at.into(),
+                at.into(),
+                at.into(),
+            ],
+        ),
+        (
+            "INSERT INTO tasks (scope_id, id, project_id, parent_id, title, status, created_at,
+                                updated_at, block_reason, blocked_at, waiting_kind,
+                                waiting_task_id, waiting_text, unblock_text, waiting_until,
+                                origin_task_id, done_at, acked_at)
+             VALUES (?, ?, ?, ?, 'child', 'blocked', ?, ?, 'r', ?, 'task', ?, NULL, 'u',
+                     'released', ?, NULL, NULL)",
+            vec![
+                scope.clone(),
+                child.clone(),
+                project.clone(),
+                parent.clone(),
+                at.into(),
+                at.into(),
+                at.into(),
+                parent.clone(),
+                parent.clone(),
+            ],
+        ),
+        (
+            "INSERT INTO task_events (scope_id, id, task_id, kind, created_at)
+             VALUES (?, ?, ?, 'created', ?)",
+            vec![scope.clone(), id(), child.clone(), at.into()],
+        ),
+    ] {
+        let mut q = sqlx::query(sql);
+        for b in binds {
+            q = q.bind(b);
+        }
+        q.execute(&pool).await.expect(sql);
+    }
+
+    // Every column of every row, as SQL literals, and the table's indexes and triggers.
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
+        .fetch_all(&pool)
+        .await
+        .expect("columns");
+    let rows_sql = format!(
+        "SELECT {} FROM tasks ORDER BY id",
+        columns
+            .iter()
+            .map(|c| format!("quote({c})"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ")
+    );
+    let schema_sql = "SELECT type || ' ' || name FROM sqlite_master
+                       WHERE tbl_name = 'tasks' AND type IN ('index', 'trigger') ORDER BY name";
+    let rows_before: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(rows_sql.clone()))
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    let schema_before: Vec<String> = sqlx::query_scalar(schema_sql)
+        .fetch_all(&pool)
+        .await
+        .expect("schema");
+
+    add_migration(&dir, "sqlite", TASKS_BACKLOG);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("rebuild migration");
+
+    let columns_after: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
+            .fetch_all(&pool)
+            .await
+            .expect("columns");
+    assert_eq!(columns_after, columns, "a pure copy: the same columns, in order");
+    let rows_after: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(rows_sql.clone()))
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    assert_eq!(rows_after, rows_before);
+    assert_eq!(rows_after.len(), 2);
+    let schema_after: Vec<String> = sqlx::query_scalar(schema_sql)
+        .fetch_all(&pool)
+        .await
+        .expect("schema");
+    assert_eq!(schema_after, schema_before, "every index and trigger is back");
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("fk check");
+    assert!(fk.is_empty(), "{fk:?}");
+    let joined: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("join");
+    assert_eq!(joined, 1);
+
+    sqlx::query("UPDATE tasks SET status = 'backlog' WHERE id = ?")
+        .bind(&child)
+        .execute(&pool)
+        .await
+        .expect("backlog is a status");
+    assert!(
+        sqlx::query("UPDATE tasks SET status = 'parked' WHERE id = ?")
+            .bind(&child)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "an unknown status is still refused"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, title, created_at, updated_at)
+             VALUES ('x', ?, 't', ?, ?)",
+        )
+        .bind(&project)
+        .bind(at)
+        .bind(at)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "the scope trigger still requires a scope"
+    );
+}

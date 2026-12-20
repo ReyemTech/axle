@@ -165,6 +165,25 @@ pub(super) async fn set_rank(
         ),
     };
     let clear = !form.clear.trim().is_empty();
+    // A backlog task ranks among its siblings on the Backlog page, whatever its priority.
+    if state
+        .store
+        .get_task(id)
+        .await?
+        .is_some_and(|t| t.status == crate::domain::TaskStatus::Backlog)
+    {
+        return super::backlog::set_rank(
+            &state,
+            session,
+            &headers,
+            id,
+            opt_task(&form.after)?,
+            opt_task(&form.before)?,
+            clear,
+            form.project.trim(),
+        )
+        .await;
+    }
     let result = if clear {
         rank::clear(&*state.store, id).await
     } else {

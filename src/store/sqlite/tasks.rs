@@ -16,10 +16,10 @@ use crate::store::{
     PriorityOutcome, PriorityRequest, ProjectsAdded, RankWrite, RequirementsOutcome,
     RequirementsRequest, ReviseTaskEstimateRequest, StaleRelease, StoreError, StoreResult,
     SubtreeDone, SubtreeDoneRequest, TaskActivity, TaskFilter, TaskInsert, TaskOrder,
-    TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
+    StartRequest, TaskRequirements, TransitionRequest, Transitioned, UnblockRule, claim_event, edit_payload,
     eligible, incapable_requirements, like_pattern, parent_above_rows, parent_sweep_source,
     priority_note, priority_payload, projects_added_note, projects_added_payload,
-    requirements_payload, subtree_step,
+    requirements_payload, started_payload, subtree_step,
 };
 
 use super::SqliteStore;
@@ -128,7 +128,9 @@ macro_rules! task_where {
                AND (?10 IS NULL OR priority = ?10)
                AND (?11 IS NULL OR ",
             priority_rank!(),
-            " >= ?11)"
+            " >= ?11)
+               AND (?12 = 0 OR status <> 'backlog')
+               AND (?13 = 0 OR plan_only = 1)"
         )
     };
 }
@@ -215,11 +217,11 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
     }
     macro_rules! created {
         () => {
-            " AND (?12 IS NULL
+            " AND (?14 IS NULL
                     OR (created_at, id) > (SELECT created_at, id FROM tasks
-                                            WHERE scope_id = ?1 AND id = ?12))
+                                            WHERE scope_id = ?1 AND id = ?14))
                  ORDER BY created_at, id
-                 LIMIT ?13"
+                 LIMIT ?15"
         };
     }
     let done = filter.status == Some(TaskStatus::Done);
@@ -231,15 +233,15 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
     ) {
         (TaskOrder::DoneNewest, _, _, _) => list_sql!(
             "status = 'done' AND ",
-            " AND (?12 IS NULL
+            " AND (?14 IS NULL
                     OR (done_at, id) < (SELECT done_at, id FROM tasks
-                                         WHERE scope_id = ?1 AND id = ?12))
+                                         WHERE scope_id = ?1 AND id = ?14))
                  ORDER BY done_at DESC, id DESC
-                 LIMIT ?13"
+                 LIMIT ?15"
         ),
         (TaskOrder::FinishedNewest, _, _, _) => list_sql!(
             "status IN ('done', 'cancelled') AND ",
-            " AND (?12 IS NULL
+            " AND (?14 IS NULL
                     OR (COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                             WHERE e.scope_id = ?1
                                               AND e.task_id = tasks.id
@@ -253,14 +255,14 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                                             ORDER BY e.created_at DESC, e.id DESC LIMIT 1)),
                                  cursor_task.id
                             FROM tasks cursor_task WHERE cursor_task.scope_id = ?1
-                              AND cursor_task.id = ?12))
+                              AND cursor_task.id = ?14))
                  ORDER BY COALESCE(done_at, (SELECT e.created_at FROM task_events e
                                               WHERE e.scope_id = ?1
                                                 AND e.task_id = tasks.id
                                                 AND e.kind IN ('cancelled', 'request_declined')
                                               ORDER BY e.created_at DESC, e.id DESC LIMIT 1)) DESC,
                           id DESC
-                 LIMIT ?13"
+                 LIMIT ?15"
         ),
         (TaskOrder::Created, _, true, _) => list_sql_by_parent!(created!()),
         (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
@@ -278,6 +280,14 @@ pub fn count_tasks_sql(filter: &TaskFilter) -> &'static str {
             // the planner may take another one that matches the scope alone.
             "SELECT COUNT(*) FROM tasks INDEXED BY tasks_done
               WHERE scope_id = ?1 AND status = 'done' AND ",
+            task_where!()
+        )
+    } else if filter.status.is_some() {
+        // The Pulse counts backlog tasks once a snapshot: a plain `status = ?3` in front lets
+        // it use `tasks_scope_status`.
+        concat!(
+            "SELECT COUNT(*) FROM tasks INDEXED BY tasks_scope_status
+              WHERE scope_id = ?1 AND status = ?3 AND ",
             task_where!()
         )
     } else {
@@ -422,12 +432,16 @@ async fn claim_locked(
     let claimed = sqlx::query(concat!(
         "UPDATE tasks
             SET owner_session_id = ?2, owner_agent_id = ?3,
-                status = CASE WHEN status = 'open' AND requires_plan
-                                   AND plan_state <> 'approved' THEN 'planning'
+                status = CASE WHEN status = 'open'
+                                   AND (plan_only = 1
+                                        OR (requires_plan AND plan_state <> 'approved'))
+                                   THEN 'planning'
                               WHEN status = 'planning' THEN 'planning'
                               ELSE 'claimed' END,
-                plan_state = CASE WHEN status = 'open' AND requires_plan
-                                       AND plan_state <> 'approved' THEN 'drafting'
+                plan_state = CASE WHEN status = 'open'
+                                       AND (plan_only = 1
+                                            OR (requires_plan AND plan_state <> 'approved'))
+                                       THEN 'drafting'
                                   ELSE plan_state END,
                 lease_expires_at = CASE WHEN status = 'planning' AND plan_state = 'submitted'
                                         THEN NULL ELSE ?4 END,
@@ -946,6 +960,7 @@ impl SqliteStore {
                     OR (t.owner_session_id = ?4
                         AND t.status IN ('planning', 'claimed', 'blocked', 'review')))
                AND p.status NOT IN ('planning', 'done', 'cancelled')
+               AND (p.status <> 'backlog' OR t.status = 'backlog')
                AND (p.project_id = t.project_id
                     OR EXISTS (SELECT 1 FROM task_projects x
                                WHERE x.scope_id = ?1 AND x.task_id = p.id
@@ -1119,6 +1134,8 @@ impl SqliteStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.priority.map(|p| p.as_str()))
             .bind(filter.min_priority.map(|p| p.rank()))
+            .bind(filter.hide_backlog)
+            .bind(filter.plan_only)
             .bind(filter.after.map(|t| t.to_string()))
             .bind(filter.limit.map_or(-1, i64::from))
             .fetch_all(&mut *self.db.read().await?)
@@ -1143,6 +1160,8 @@ impl SqliteStore {
             .bind(filter.title.as_deref().map(like_pattern))
             .bind(filter.priority.map(|p| p.as_str()))
             .bind(filter.min_priority.map(|p| p.rank()))
+            .bind(filter.hide_backlog)
+            .bind(filter.plan_only)
             .fetch_one(&mut *self.db.read().await?)
             .await?;
         Ok(n as u64)
@@ -1512,6 +1531,75 @@ impl SqliteStore {
         })
     }
 
+    pub(super) async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let now = ts::enc(req.now);
+        // The subtree, the task included: a leaf is sanctioned, a task with children of its
+        // own is a container at every level (the wake queue never takes it).
+        let mut moved: Vec<Task> = sqlx::query(concat!(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT id FROM tasks WHERE scope_id = ?1 AND id = ?2
+                 UNION
+                 SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id
+                  WHERE t.scope_id = ?1)
+             UPDATE tasks
+                SET status = 'open', plan_only = 0,
+                    sanctioned = CASE WHEN EXISTS (SELECT 1 FROM tasks c
+                                                    WHERE c.scope_id = ?1
+                                                      AND c.parent_id = tasks.id)
+                                      THEN 0 ELSE 1 END,
+                    version = version + 1, updated_at = ?3
+              WHERE scope_id = ?1 AND status = 'backlog' AND id IN (SELECT id FROM sub)
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .bind(&now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect::<StoreResult<_>>()?;
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        // Ancestors still in the backlog become open containers.
+        let ancestors: Vec<Task> = sqlx::query(concat!(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT parent_id FROM tasks
+                  WHERE scope_id = ?1 AND id = ?2 AND parent_id IS NOT NULL
+                 UNION
+                 SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id
+                  WHERE t.scope_id = ?1 AND t.parent_id IS NOT NULL)
+             UPDATE tasks
+                SET status = 'open', plan_only = 0, sanctioned = 0,
+                    version = version + 1, updated_at = ?3
+              WHERE scope_id = ?1 AND status = 'backlog' AND id IN (SELECT id FROM up)
+              RETURNING ",
+            task_cols!()
+        ))
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .bind(&now)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect::<StoreResult<_>>()?;
+        moved.extend(ancestors);
+        for task in &moved {
+            let mut event = req.event.clone();
+            event.id = uuid::Uuid::now_v7();
+            event.task_id = task.id;
+            event.payload = Some(started_payload(task.id, req.task, !task.sanctioned));
+            insert_event(&mut tx, in_scope, &event, None).await?;
+        }
+        tx.commit().await?;
+        Ok(moved)
+    }
+
     pub(super) async fn transition_task(
         &self,
         req: &TransitionRequest,
@@ -1742,18 +1830,22 @@ impl SqliteStore {
     pub(super) async fn edit_task(&self, req: &EditRequest<'_>) -> StoreResult<Option<Task>> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let previous: Option<(String, String)> =
-            sqlx::query_as("SELECT title, body FROM tasks WHERE scope_id = ?1 AND id = ?2")
-                .bind(in_scope)
-                .bind(req.task.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((title, body)) = previous else {
+        let previous: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT title, body, docs FROM tasks WHERE scope_id = ?1 AND id = ?2",
+        )
+        .bind(in_scope)
+        .bind(req.task.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((title, body, docs)) = previous else {
             return Ok(None);
         };
+        let docs: Vec<String> = serde_json::from_str(&docs)
+            .map_err(|e| StoreError::Corrupt(format!("task docs: {e}")))?;
         let updated = sqlx::query(concat!(
             "UPDATE tasks
                 SET title = COALESCE(?2, title), body = COALESCE(?3, body),
+                    docs = COALESCE(?8, docs),
                     version = version + 1, updated_at = ?4
               WHERE scope_id = ?1 AND id = ?5
                 AND status NOT IN ('done', 'cancelled')
@@ -1770,6 +1862,7 @@ impl SqliteStore {
         .bind(req.task.to_string())
         .bind(req.agent.to_string())
         .bind(req.session.to_string())
+        .bind(req.docs.map(|d| serde_json::Value::from(d.to_vec()).to_string()))
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()
@@ -1777,7 +1870,7 @@ impl SqliteStore {
         .transpose()?;
         if updated.is_some() {
             let mut event = req.event.clone();
-            event.payload = Some(edit_payload(req, title, body));
+            event.payload = Some(edit_payload(req, title, body, docs));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         tx.commit().await?;
@@ -1796,7 +1889,7 @@ impl SqliteStore {
         for (id, rank) in expect {
             let held: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
-                   AND status = 'open' AND rank IS ?3 AND (?4 IS NULL OR priority = ?4))",
+                   AND status IN ('open', 'backlog') AND rank IS ?3 AND (?4 IS NULL OR priority = ?4))",
             )
             .bind(in_scope)
             .bind(id.to_string())
@@ -1811,7 +1904,7 @@ impl SqliteStore {
         for (id, rank) in writes {
             let done = sqlx::query(
                 "UPDATE tasks SET rank = ?2
-                  WHERE scope_id = ?1 AND id = ?3 AND status = 'open'
+                  WHERE scope_id = ?1 AND id = ?3 AND status IN ('open', 'backlog')
                     AND (?4 IS NULL OR priority = ?4)",
             )
             .bind(in_scope)

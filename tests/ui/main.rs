@@ -30,6 +30,7 @@ mod admin_health;
 mod auth;
 mod auto_merge;
 mod autonomy;
+mod backlog;
 mod blocked;
 mod board;
 mod brand;

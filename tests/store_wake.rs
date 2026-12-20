@@ -67,6 +67,8 @@ fn task_in(project: ProjectId, title: &str, now: OffsetDateTime) -> Task {
         request_chain: Vec::new(),
         request_dedupe_key: None,
         rank: None,
+        plan_only: false,
+        docs: Vec::new(),
         priority: axle::domain::Priority::Normal,
         size: axle::store::TaskSize::default(),
         requirements: axle::store::TaskRequirements::default(),
@@ -503,6 +505,7 @@ fn transition(id: TaskId, version: Option<i64>, sanctioned: Option<bool>) -> Tra
         sanctioned,
         block: None,
         unblock: None,
+        plan_only: None,
     }
 }
 

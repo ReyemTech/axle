@@ -1761,6 +1761,10 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn start_backlog(&self, req: &StartRequest) -> StoreResult<Vec<Task>> {
+        self.timed("start_backlog", self.inner.start_backlog(req))
+            .await
+    }
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.timed("transition_task", self.inner.transition_task(req))
             .await

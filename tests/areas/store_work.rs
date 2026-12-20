@@ -13,6 +13,8 @@ mod store_archive;
 mod store_auto_complete;
 #[path = "../store_autonomy.rs"]
 mod store_autonomy;
+#[path = "../store_backlog.rs"]
+mod store_backlog;
 #[path = "../store_batch_reads.rs"]
 mod store_batch_reads;
 #[path = "../store_blocked.rs"]

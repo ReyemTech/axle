@@ -117,6 +117,9 @@ pub(super) fn task_from(row: &PgRow) -> StoreResult<Task> {
             .map_err(|e| StoreError::Corrupt(format!("task size: {e}")))?,
         requirements: serde_json::from_value(row.try_get("requirements_json")?)
             .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?,
+        plan_only: row.try_get("plan_only")?,
+        docs: serde_json::from_value(row.try_get("docs")?)
+            .map_err(|e| StoreError::Corrupt(format!("task docs: {e}")))?,
     })
 }
 
@@ -282,7 +285,7 @@ macro_rules! task_cols {
          requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
          waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
          origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority,
-         waiting_until, rank, size, requirements_json"
+         waiting_until, rank, size, requirements_json, plan_only, docs"
     };
 }
 
@@ -1729,8 +1732,11 @@ pub(super) async fn transition_in(
                 unblock_text = CASE WHEN COALESCE($1::text, status) <> 'blocked' THEN NULL
                                     ELSE COALESCE($17::text, unblock_text) END,
                 delivery_stage = COALESCE($20::text, delivery_stage),
+                plan_only = COALESCE($22::boolean, plan_only),
                 version = version + 1, updated_at = $5
           WHERE id = $6
+            AND NOT (COALESCE($22::boolean, plan_only)
+                     AND COALESCE($1::text, status) = 'claimed')
             AND status = ANY($7::text[])
             AND ($8::uuid IS NULL OR owner_session_id = $8)
             AND ($10::text[] IS NULL OR plan_state = ANY($10::text[]))
@@ -1760,6 +1766,7 @@ pub(super) async fn transition_in(
     .bind(req.version)
     .bind(stage.map(|st| st.as_str()))
     .bind(waiting.and_then(|w| w.task()).map(|_| until.as_str()))
+    .bind(req.plan_only)
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()
@@ -1828,9 +1835,11 @@ pub(super) async fn insert_task_row(
               eligible_harness, eligible_host, created_by_agent_id, created_by_session_id,
               token_id, created_at, updated_at, version, requires_plan, plan_state,
               sanctioned, request_depth, origin_task_id, request_chain,
-              request_dedupe_key, delivery_stage, priority, rank, size, requirements_json)
+              request_dedupe_key, delivery_stage, priority, rank, size, requirements_json,
+              plan_only, docs)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                 $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)",
+                 $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
+                 $32, $33)",
     )
     .bind(task.id.as_uuid())
     .bind(task.project_id.as_uuid())
@@ -1877,6 +1886,8 @@ pub(super) async fn insert_task_row(
         serde_json::to_value(&task.requirements)
             .map_err(|e| StoreError::Corrupt(format!("task requirements: {e}")))?,
     ))
+    .bind(task.plan_only)
+    .bind(sqlx::types::Json(&task.docs))
     .execute(&mut *tx)
     .await?;
     Ok(())

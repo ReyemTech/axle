@@ -414,6 +414,7 @@ store_matrix!(sanctioned_tasks_left_to_the_queue, |store: Arc<
             unblock: None,
             version: None,
             sanctioned: Some(true),
+            plan_only: None,
         })
         .await
         .unwrap();
@@ -828,6 +829,7 @@ store_matrix!(chain_window_reads_entry_into_delivering, |store: Arc<
             unblock: None,
             version: None,
             sanctioned: None,
+            plan_only: None,
         })
         .await
         .unwrap()

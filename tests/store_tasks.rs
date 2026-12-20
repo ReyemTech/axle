@@ -4489,6 +4489,7 @@ async fn to_delivering(env: &Env, t: &Task, by: &Resolved) -> Task {
             unblock: None,
             version: Some(t.version),
             sanctioned: None,
+            plan_only: None,
         })
         .await
         .unwrap()

@@ -1,0 +1,17 @@
+{#- The Backlog (src/ui/backlog.rs): tasks parked until the human presses Start, per project. -#}
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
+{% block title %}Backlog{% endblock %}
+{% block content %}
+{% let csrf = shell.csrf %}
+{% call layout::page_head("Backlog") %}<p class="lede">Work parked until you press Start: no agent claims it, is woken for it or is offered it. Plan this asks an agent for a plan only; the approved plan stays with the task, which comes back here.</p>{% endcall %}
+<div id="queue-status" class="visually-hidden" role="status" aria-live="polite"></div>
+{#- Live like the Queue: a task change re-reads this region (static/queue.js holds it back
+    while a drag is in progress). -#}
+<div id="backlog-projects" hx-get="/ui/backlog?project={{ project }}{% if all %}&amp;all=1{% endif %}" hx-select="#backlog-projects"
+     hx-trigger="sse:board delay:300ms, every 60s" hx-swap="outerHTML" hx-disinherit="*">
+{% if sections.is_empty() %}{% call ui::empty_with() %}Nothing in the backlog. Create a task with <strong>Add to backlog</strong>, or have an agent bring a roadmap in (<a href="https://github.com/ReyemTech/axle/blob/main/docs/roadmaps.md" rel="noopener noreferrer" target="_blank">how</a>).{% endcall %}{% endif %}
+{% for section in sections %}{% include "_backlog_project.html" %}{% endfor %}
+</div>
+{% endblock %}
