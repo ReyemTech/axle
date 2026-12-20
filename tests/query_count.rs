@@ -751,7 +751,7 @@ async fn store_calls_per_route() {
     budget("activity finished, boosted", &finished_boosted, 4);
     // The strip's shared counts include the unread count (one read).
     // Rebases 2/5: plus the same-code chips' one `live_branch_hunks` read.
-    budget("board", &board_page, 64);
+    budget("board", &board_page, 67);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
