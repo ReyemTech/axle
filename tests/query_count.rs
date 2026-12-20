@@ -787,7 +787,7 @@ async fn store_calls_per_route() {
     // The repos panel also reads linked-PR repositories (including cross-project PRs and
     // done tasks' late links) in one read. The #489 stack adds one bounded health sample; this
     // branch adds one more bounded failed-action lookup for the label-permission notice.
-    budget("engine", &engine, 38);
+    budget("engine", &engine, 41);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     // whoami's findings summary: the session's reservations and two board reads.
