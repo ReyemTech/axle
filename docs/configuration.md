@@ -2,7 +2,9 @@
 
 Axle is configured with environment variables. The server reads them at start; the bridge
 and hooks read theirs each time they start. `axl serve` flags override the matching
-variables.
+variables. In the Docker image, `axl` is the thin client and these commands run in
+`axl-server` beside it with the same environment ([Server commands and
+`axl-server`](cli.md#server-commands-and-axl-server)).
 
 ## Server (`axl serve`)
 

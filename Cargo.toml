@@ -35,6 +35,12 @@ include = [
     "/LICENSE",
 ]
 
+# `axl-server` is the full `axl` under a second name: the thin `axl` (crates/axl) forwards
+# server commands to it. dist installs it as an alias (a link or copy) beside `axl`, in the
+# shell installer and the Homebrew formula alike.
+[package.metadata.dist]
+bin-aliases = { axl = ["axl-server"] }
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/axle-mcp-{ target }.tar.xz"
 bin-dir = "axle-mcp-{ target }/{ bin }{ binary-ext }"

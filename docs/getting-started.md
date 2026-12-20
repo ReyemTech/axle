@@ -6,7 +6,9 @@ everything on your machine with SQLite.
 
 ## 1. Install
 
-Every channel installs the same `axl` binary (macOS and Linux, x86_64 and arm64).
+Every channel installs the same full `axl` binary (macOS and Linux, x86_64 and arm64).
+Homebrew and the shell installer also link `axl-server` to it, the name a thin `axl` hands its
+server commands to (see below).
 
 | Channel | Command |
 |---|---|
@@ -19,7 +21,12 @@ Every channel installs the same `axl` binary (macOS and Linux, x86_64 and arm64)
 
 Release archives on the [releases page](https://github.com/ReyemTech/axle/releases) ship
 `.sha256` checksums, a CycloneDX SBOM and signed build provenance; see
-[Verifying a release](security.md#verifying-a-release). The binary channels serve tagged releases; if none is published yet,
+[Verifying a release](security.md#verifying-a-release). Each release also has
+`axl-<target>.tar.xz`, the **thin `axl`** (its binary is `axl-thin`; install it as `axl`):
+every client command, without the server's code. It runs `serve`, `migrate`, `token`, `usage`
+and `stats` by handing them to an `axl-server` next to it or on `PATH`; see
+[Server commands and `axl-server`](cli.md#server-commands-and-axl-server). The Docker image
+runs it that way. The binary channels serve tagged releases; if none is published yet,
 build from source:
 
 ```sh

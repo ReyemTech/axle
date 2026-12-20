@@ -237,7 +237,7 @@ jobs:
       # The restored cache can hold an axl from an older commit; the fallback builds below
       # must never mistake it for this checkout's.
       - name: Drop a cached axl
-        run: rm -f target/debug/axl
+        run: rm -f target/debug/axl target/debug/axl-thin
       - name: Archive the test binaries
         if: ${{ needs.changes.outputs.code == 'true' }}
         env:
@@ -257,10 +257,16 @@ jobs:
       - name: Build axl for smoke when the archive did not
         if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
         run: '[[ -x target/debug/axl ]] || cargo build --locked --features pg-tests --bin axl'
+      # The smoke image runs the thin `axl` (crates/axl), which forwards `serve` and `token`
+      # to the full one installed as `axl-server`. Its own build: building it together with
+      # axle-mcp would unify the library's `server` feature into it.
+      - name: Build the thin axl for smoke
+        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
+        run: cargo build --locked -p axl
       - run: ls -l nextest.tar.zst
         if: ${{ needs.changes.outputs.code == 'true' }}
-      - run: ls -l target/debug/axl
-        if: ${{ needs.changes.outputs.docker == 'true' }}
+      - run: ls -l target/debug/axl target/debug/axl-thin
+        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ needs.changes.outputs.code == 'true' }}
         with:
@@ -273,7 +279,9 @@ jobs:
         if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
         with:
           name: smoke-binary
-          path: target/debug/axl
+          path: |
+            target/debug/axl
+            target/debug/axl-thin
           retention-days: 1
 
   # `shards` is [1,2,3,4] off pull requests and for a full run; a smaller affected subset
@@ -386,7 +394,7 @@ jobs:
       # The restored cache can hold an axl from an older commit; the fallback build below
       # must never mistake it for this checkout's.
       - name: Drop a cached axl
-        run: rm -f target/debug/axl
+        run: rm -f target/debug/axl target/debug/axl-thin
       - name: Run the affected tests
         env:
           TESTS: ${{ needs.changes.outputs.tests }}
@@ -404,11 +412,17 @@ jobs:
       - name: Build axl for smoke when the tests did not
         if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' }}
         run: '[[ -x target/debug/axl ]] || cargo build --locked --bin axl'
+      # The thin `axl` the smoke image runs; its own build (see build-tests).
+      - name: Build the thin axl for smoke
+        if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' }}
+        run: cargo build --locked -p axl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && needs.changes.outputs.docker == 'true' }}
         with:
           name: smoke-binary
-          path: target/debug/axl
+          path: |
+            target/debug/axl
+            target/debug/axl-thin
           retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -451,7 +465,7 @@ jobs:
           path: target/debug
       - name: Build thin smoke image from the test binary
         run: |
-          chmod +x target/debug/axl
+          chmod +x target/debug/axl target/debug/axl-thin
           docker build --file Dockerfile --target smoke --tag axle-smoke:ci .
       - run: bash tests/smoke.sh
         env:

@@ -219,6 +219,42 @@ Ubuntu 22.04 runners (glibc 2.35, see above).
   check with `dist plan --output-format=json | jq -c '.ci.github.artifacts_matrix.include[] | {targets, runner}'`.
   Also drop the self-hosted note in [security.md](security.md#verifying-a-release).
 
+### Two apps: the full and the thin `axl`
+
+The workspace has two packages dist releases under the one `vX.Y.Z` tag:
+
+| Package | Archive | Installers | What it is |
+|---|---|---|---|
+| `axle-mcp` (root) | `axle-mcp-<target>.tar.xz` (binary `axl`) | shell installer, Homebrew formula `axle`, crates.io | the full `axl`; what every installer ships |
+| `axl` (`crates/axl`) | `axl-<target>.tar.xz` (binary `axl-thin`) | none (`installers = []`) | the thin client, built without the `server` feature; the Docker image's `axl` |
+
+- **One version.** `version` lives in `[workspace.package]` in the root `Cargo.toml`, and both
+  packages inherit it. release-plz bumps it with `axle-mcp`; its `[[package]] name = "axl"`
+  entry in `release-plz.toml` has no changelog, tag or release of its own. Only `axle-mcp`
+  publishes to crates.io (`axl` is `publish = false`, so `[package.metadata.dist] dist = true`
+  in `crates/axl/Cargo.toml` is what makes dist release it).
+- **`precise-builds = true`** in `dist-workspace.toml`: dist builds each package with its own
+  `cargo build --package`, so feature unification can never turn the library's `server`
+  feature on in the thin build. Every target's job builds both, one after the other. Cold, on
+  an M-series Mac (`dist build --artifacts=local --target=aarch64-apple-darwin`), the thin
+  build took 1m55s and the full one 4m38s after it (most dependencies are shared).
+- **`axl-server`** is the full `axl` under a second name: `bin-aliases = { axl = ["axl-server"] }`
+  in the root `Cargo.toml`. The shell installer and the Homebrew formula make it a symlink to
+  `axl` (`ln -sf`, `bin.install_symlink`), so upgrading `axl` upgrades it too and `axl upgrade`
+  needs nothing new. The archives hold `axl` only. Check both after a dist upgrade:
+  `dist build --artifacts=global`, then look for `axl-server` in `target/distrib/axle.rb` and
+  `target/distrib/axle-mcp-installer.sh`. If a dist release ever drops alias support, the
+  fallback is a second binary: `[[bin]] name = "axl-server" path = "src/bin/axl-server.rs"`
+  containing `include!("../main.rs");` (a second full link in the archive, and `cargo install`
+  would install it too).
+- **Docker.** `docker.yml` downloads both Linux archives: `axl-thin` goes in the image as
+  `/usr/local/bin/axl`, the full `axl` as `/usr/local/bin/axl-server`. A manual rebuild of a
+  tag from before the split (its `Dockerfile.release` has no `axl-server`) packages the full
+  `axl` alone, as before.
+
+`dist plan` lists both apps; `dist generate --check` stays clean (the matrix is per target,
+not per app, so `release.yml` needs no edit).
+
 ## Man pages
 
 `axl man --out <dir>` (a hidden command) writes `axl.1`, whose COMMANDS section uses the same

@@ -4,6 +4,7 @@ target/*
 !target/debug/
 target/debug/*
 !target/debug/axl
+!target/debug/axl-thin
 .git
 .superpowers
 .concord

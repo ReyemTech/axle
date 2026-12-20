@@ -120,16 +120,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The image runs the thin `axl` (archive `axl-<target>`, binary `axl-thin`) and the
+          # full one as `axl-server`, which the thin one forwards `serve`, `migrate` and
+          # `token` to. A manual rebuild of a tag from before the split (its
+          # Dockerfile.release has no axl-server) still packages just the full `axl`.
+          thin=false
+          if grep -q axl-server Dockerfile.release; then thin=true; fi
+          fetch() {
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dl -p "$1" -p "$1.sha256"
+            (cd dl && sha256sum -c "$1.sha256")
+            tar -xJf "dl/$1" -C dl
+          }
           for pair in amd64:x86_64-unknown-linux-gnu arm64:aarch64-unknown-linux-gnu; do
             arch="${pair%%:*}"; target="${pair#*:}"
-            archive="axle-mcp-${target}.tar.xz"
-            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dl -p "$archive" -p "$archive.sha256"
-            (cd dl && sha256sum -c "$archive.sha256")
             mkdir -p "bin/$arch"
-            tar -xJf "dl/$archive" -C dl
-            install -m 755 "$(find dl -type f -name axl -path "*${target}*" | head -n1)" "bin/$arch/axl"
+            fetch "axle-mcp-${target}.tar.xz"
+            full="$(find "dl/axle-mcp-${target}" -type f -name axl | head -n1)"
+            if [[ $thin == true ]]; then
+              fetch "axl-${target}.tar.xz"
+              install -m 755 "$(find "dl/axl-${target}" -type f -name axl-thin | head -n1)" "bin/$arch/axl"
+              install -m 755 "$full" "bin/$arch/axl-server"
+            else
+              install -m 755 "$full" "bin/$arch/axl"
+            fi
           done
-          file bin/*/axl
+          file bin/*/*
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3

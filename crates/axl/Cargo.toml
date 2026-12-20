@@ -1,6 +1,7 @@
 # The thin `axl`: the same CLI as `axle-mcp`'s `axl` (it builds the same src/main.rs), built
 # from the library's client half only. Server commands (`serve`, `migrate`, `token`, `usage`,
-# `stats`) exec `axl-server` (src/cli/forward.rs). Not published or shipped yet.
+# `stats`) exec `axl-server` (src/cli/forward.rs). Not on crates.io; dist ships it as the
+# `axl-<target>.tar.xz` archive (no installer, no formula) and the Docker image installs it.
 [package]
 name = "axl"
 version.workspace = true
@@ -10,7 +11,9 @@ license = "Elastic-2.0"
 publish = false
 
 [package.metadata.dist]
-dist = false
+# dist skips `publish = false` packages unless told otherwise.
+dist = true
+installers = []
 
 # `axl-thin`, not `axl`: two packages writing `target/<profile>/axl` would overwrite each
 # other in a shared target directory.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the image, runs it, and checks the basics end to end. Exits non-zero on any failure.
-# Set AXL_SMOKE_IMAGE to test a prebuilt image; CI builds one from the archived axl binary.
+# Set AXL_SMOKE_IMAGE to test a prebuilt image; CI builds one from the archived axl binaries
+# (the thin `axl` and the full one as `axl-server`).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -47,6 +48,23 @@ token="$(docker exec "$NAME" axl token create --label smoke)" \
   || fail "token creation failed"
 [ -n "$token" ] || fail "empty token"
 echo "ok token created"
+
+# The image's `axl` is the thin client: it exec'd `axl-server` for `serve` (same PID 1) and
+# for `token create` above; both report one version.
+procs="$(docker top "$NAME")" || fail "docker top failed"
+case "$procs" in
+  *"axl-server serve"*) ;;
+  *) fail "axl serve did not become axl-server serve: $procs" ;;
+esac
+echo "ok serve forwarded to axl-server"
+v_thin="$(docker exec "$NAME" axl --version)" || fail "axl --version failed"
+v_server="$(docker exec "$NAME" axl-server --version)" || fail "axl-server --version failed"
+[ "$v_thin" = "$v_server" ] || fail "axl is $v_thin but axl-server is $v_server"
+echo "ok axl and axl-server are $v_thin"
+# Helm's init container runs `axl migrate`.
+docker run --rm -e DATABASE_URL=sqlite:///data/migrate.db "$IMAGE" migrate >/dev/null \
+  || fail "axl migrate failed"
+echo "ok migrate forwarded"
 
 session="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 status="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/v1/register" \

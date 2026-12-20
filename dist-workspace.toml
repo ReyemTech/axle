@@ -40,6 +40,9 @@ targets = [
 tap = "reyemtech/homebrew-tap"
 formula = "axle"
 checksum = "sha256"
+# Two apps (axle-mcp and the thin axl): build each with its own `--package`, so cargo's
+# feature unification can't turn the library's `server` feature on in the thin build.
+precise-builds = true
 install-path = "CARGO_HOME"
 install-updater = false
 # No release.yml run on pull requests: `dist generate` then leaves out the pull_request

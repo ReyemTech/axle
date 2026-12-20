@@ -37,16 +37,27 @@ pub fn server_path(exe: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
         })
 }
 
-/// The command that installs `axl-server` for an `axl` installed with `method`.
-pub fn install_hint(method: &InstallMethod) -> String {
+/// The command that installs `axl-server` for the `axl` at `exe`, installed with `method`.
+/// Homebrew and the shell installer install it beside `axl` (a dist alias of the full
+/// binary); `cargo install` and a bare archive do not, so their commands put it there
+/// (`--force`: cargo skips a version it already installed, even if `axl` is now thin).
+pub fn install_hint(method: &InstallMethod, exe: &Path) -> String {
+    // Next to the canonical `axl`, where `server_path` looks first.
+    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let dir = exe.parent().unwrap_or(Path::new(".")).display();
     match method {
-        InstallMethod::Homebrew => "brew install reyemtech/tap/axle".to_string(),
+        InstallMethod::Homebrew => "brew upgrade reyemtech/tap/axle".to_string(),
         InstallMethod::Installer => INSTALLER.to_string(),
-        InstallMethod::Cargo => "cargo install axle-mcp --locked".to_string(),
+        InstallMethod::Cargo => {
+            format!("cargo install axle-mcp --locked --force && ln -sf axl '{dir}/{SERVER_BIN}'")
+        }
         InstallMethod::Unknown => {
-            "the axle-mcp release archive for this platform, or run the server from the \
-             Docker image ghcr.io/reyemtech/axle"
-                .to_string()
+            let (version, target) = (crate::version::VERSION, env!("AXL_TARGET"));
+            format!(
+                "curl --proto '=https' --tlsv1.2 -LsSf \
+                 https://github.com/ReyemTech/axle/releases/download/v{version}/axle-mcp-{target}.tar.xz \
+                 | tar -xJOf - axle-mcp-{target}/axl > '{dir}/{SERVER_BIN}' && chmod +x '{dir}/{SERVER_BIN}'"
+            )
         }
     }
 }
@@ -73,7 +84,7 @@ pub fn target(
             "axl: `axl {cmd}` runs in {SERVER_BIN}, which is not next to {} or on PATH. \
              Install it with: {}",
             exe.display(),
-            install_hint(&method())
+            install_hint(&method(), exe)
         )
     })
 }
@@ -155,15 +166,32 @@ mod tests {
     #[test]
     fn not_found_names_the_install_command_per_method() {
         let exe = temp().join("axl");
+        let dir = exe.parent().unwrap().display();
         for (method, want) in [
-            (InstallMethod::Homebrew, "brew install reyemtech/tap/axle"),
-            (InstallMethod::Installer, "axle-mcp-installer.sh | sh"),
-            (InstallMethod::Cargo, "cargo install axle-mcp --locked"),
-            (InstallMethod::Unknown, "ghcr.io/reyemtech/axle"),
+            (
+                InstallMethod::Homebrew,
+                "brew upgrade reyemtech/tap/axle".to_string(),
+            ),
+            (
+                InstallMethod::Installer,
+                "axle-mcp-installer.sh | sh".to_string(),
+            ),
+            (
+                InstallMethod::Cargo,
+                format!("cargo install axle-mcp --locked --force && ln -sf axl '{dir}/axl-server'"),
+            ),
+            (
+                InstallMethod::Unknown,
+                format!(
+                    "/download/v{}/axle-mcp-{t}.tar.xz | tar -xJOf - axle-mcp-{t}/axl > '{dir}/axl-server'",
+                    crate::version::VERSION,
+                    t = env!("AXL_TARGET")
+                ),
+            ),
         ] {
             let e = target("serve", &exe, None, false, || method.clone()).unwrap_err();
             assert!(e.contains("`axl serve` runs in axl-server"), "{e}");
-            assert!(e.contains(want), "{method:?}: {e}");
+            assert!(e.contains(&want), "{method:?}: {e}");
         }
     }
 

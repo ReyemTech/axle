@@ -93,6 +93,32 @@ The words carry the result; the glyphs and colours only repeat them, and `NO_COL
 plain lines on stdout exactly as before, so scripts that read them see no change. An error
 ends the flow with the error and "Did not finish"; the exit code is the same either way.
 
+## Server commands and `axl-server`
+
+The full `axl` (Homebrew, the shell installer, `cargo install`, `cargo binstall`) runs every
+command itself. Homebrew and the shell installer also install `axl-server`, a link to that
+same binary.
+
+The thin `axl` (the Docker image, and the `axl-<target>.tar.xz` release archive) has no server
+code. For `serve`, `migrate`, `token`, `usage` and `stats` it runs `axl-server` in its place
+with the same arguments and environment (Unix `exec`: the same process, so its PID, signals
+and exit status are the server's). `docker exec … axl token create`, `kubectl exec … axl token
+create`, the Helm chart's `axl migrate` and the service units work unchanged. It looks for
+`axl-server` next to the `axl` it runs as (links resolved), then on `PATH`. On a thin `axl`,
+`axl install` creates the local service's token with `axl-server token create`.
+
+With no `axl-server` found, the command exits 2 and names the command that installs one:
+
+| `axl` installed by | The message's install command |
+|---|---|
+| Homebrew | `brew upgrade reyemtech/tap/axle` |
+| The shell installer | the installer line from [Getting started](getting-started.md#1-install) |
+| `cargo install` | `cargo install axle-mcp --locked --force && ln -sf axl '<dir>/axl-server'` |
+| Anything else (a release archive) | a `curl … \| tar` line that saves this version's full `axl` (from `axle-mcp-<target>.tar.xz`) as `<dir>/axl-server` |
+
+An `axl-server` that is itself thin refuses ("is not a server build") instead of forwarding
+again.
+
 ## `axl install`
 
 ```sh
