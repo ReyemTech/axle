@@ -566,14 +566,21 @@ impl PostgresStore {
             return Ok(RequestInsert::ProjectFull);
         }
         if let Some(parent) = task.parent_id {
-            let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1 FOR SHARE")
-                    .bind(parent.as_uuid())
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT CASE WHEN plan_only AND status = 'open' THEN 'backlog'
+                                 ELSE status END
+                       FROM tasks WHERE id = $1 FOR SHARE",
+            )
+            .bind(parent.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?;
             if status.as_deref() == Some("planning") {
                 tx.commit().await?;
                 return Ok(RequestInsert::ParentPlanning);
+            }
+            if status.as_deref() == Some("backlog") {
+                tx.commit().await?;
+                return Ok(RequestInsert::ParentBacklog);
             }
         }
         write_task_rows(&mut tx, task, &[], token, event, first_message).await?;

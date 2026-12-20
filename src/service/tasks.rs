@@ -1639,6 +1639,7 @@ impl TaskService {
                 {
                     RequestInsert::Inserted => true,
                     RequestInsert::ParentPlanning => false,
+                    RequestInsert::ParentBacklog => return Err(TaskError::ParentInBacklog),
                     RequestInsert::Existing(existing) => {
                         return Ok(Inserted::Existing(*existing));
                     }

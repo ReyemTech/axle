@@ -30,6 +30,9 @@ pub enum RequestInsert {
     ProjectFull,
     /// The parent is `planning`; nothing was written.
     ParentPlanning,
+    /// The parent is in the backlog (or open to be planned only): approving the request
+    /// would put open work under it, so nothing was written.
+    ParentBacklog,
 }
 
 /// How many wake-log rows one statement of `Store::prune_wake_attempts` deletes at most.

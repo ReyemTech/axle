@@ -606,7 +606,7 @@ a free session if there is one, else queued (also during the project's quiet hou
 | `body` | string, required | At most 64 KB. |
 | `eligibility` | object | `harness` and/or `host` allowed to claim it. |
 | `importance` | string | `normal` (default), `high` or `urgent`; applies to the first message. |
-| `parent` | string | Parent task id, to make the request a child task. |
+| `parent` | string | Parent task id, to make the request a child task. Refused under a [backlog](concepts.md#the-backlog) task, or one open to be planned only: `the parent is in the backlog: start it, or move this task to the backlog first`. |
 | `priority` | string | The requested task's: how soon it should be worked on, `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
 
 ```json

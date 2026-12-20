@@ -819,3 +819,78 @@ store_matrix!(
         assert_eq!(back.status, TaskStatus::Backlog);
     }
 );
+
+store_matrix!(
+    a_work_request_never_puts_open_work_under_a_backlog_task,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let peer = IdentityService::resolve(
+            &*env.store,
+            &*env.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/other".to_string()),
+                folder: None,
+                host: "peer".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(&*env.store).await,
+            },
+        )
+        .await
+        .unwrap();
+        let owner = env.session("mac").await;
+        let p = project_of(&owner);
+        let ask = |parent: TaskId, title: &str| axle::service::tasks::NewRequest {
+            project_id: p,
+            title: title.into(),
+            body: "please".into(),
+            eligibility: Default::default(),
+            importance: Default::default(),
+            parent_id: Some(parent),
+            priority: Default::default(),
+        };
+        // Refused under the lock (the store's guard): no requested child under a backlog parent,
+        // nor under one open to be planned only, so no approval can open one there.
+        let parked = env.create(Caller::Human, p, "parked", None, true).await;
+        let planned = env.create(Caller::Human, p, "planned", None, true).await;
+        env.svc.plan_this(planned.id).await.unwrap();
+        for parent in [parked.id, planned.id] {
+            assert!(matches!(
+                env.svc.request(&peer, ask(parent, "a piece")).await,
+                Err(TaskError::ParentInBacklog)
+            ));
+            let kids = env
+                .svc
+                .list(TaskFilter {
+                    parent: Some(parent),
+                    ..TaskFilter::default()
+                })
+                .await
+                .unwrap();
+            assert!(kids.is_empty(), "{kids:?}");
+        }
+        // A request under an open parent pins it: the parent cannot go to the backlog while the
+        // request waits, so its approval always opens the child under started work.
+        let open = env
+            .create(Caller::Human, p, "open parent", None, false)
+            .await;
+        let asked = env
+            .svc
+            .request(&peer, ask(open.id, "piece"))
+            .await
+            .unwrap()
+            .task;
+        assert_eq!(asked.status, TaskStatus::Requested);
+        assert!(matches!(
+            env.svc.move_to_backlog(open.id).await,
+            Err(TaskError::BacklogAction(_))
+        ));
+        let (approved, _) = env
+            .svc
+            .approve_request(asked.id, asked.version)
+            .await
+            .unwrap();
+        assert_eq!(approved.status, TaskStatus::Open);
+        assert_eq!(env.task(open.id).await.status, TaskStatus::Open);
+    }
+);
