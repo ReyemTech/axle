@@ -3214,7 +3214,14 @@ pub async fn needs_page(
     let shell = if session.partial {
         Shell::content_only(&session, Nav::Needs)
     } else {
-        let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
+        // The Chat tab's count from the shared snapshot when it is fresh, with no read of
+        // its own; otherwise the live stream's first pulse fills it.
+        let chat_unread = state
+            .ui
+            .pulse
+            .fresh(&state)
+            .map_or(0, |s| s.pulse.chat_unread);
+        let pulse = super::views::pulse_with(&state, &mut labels, needs.len(), chat_unread).await?;
         Shell::with_pulse(&session, Nav::Needs, pulse)
     };
     let scope_key = scope.map(|p| p.key).unwrap_or_default();

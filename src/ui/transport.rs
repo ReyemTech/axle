@@ -419,12 +419,10 @@ async fn compute(state: &AppState, live: Option<StampedLive>) -> UiResult<Snapsh
     let clock_at = state.clock.now();
     let mut labels = Labels::load(&*state.store).await?.with_live(live);
     let needs = Needs::load(state, &mut labels).await?;
-    let pulse = pulse_with(state, &mut labels, needs.len()).await?;
-    let unread = state
-        .messages
-        .human_unread_count(None)
-        .await
-        .map_err(|e| crate::ui::views::UiError::Internal(e.to_string()))?;
+    // The inbox's unread count and the Chat tab's, in one read.
+    let counts = state.store.human_unread_counts().await?;
+    let pulse = pulse_with(state, &mut labels, needs.len(), counts.chat).await?;
+    let unread = u32::try_from(counts.open).unwrap_or(u32::MAX);
     let count = needs.count();
     let strip = NeedsFragment::summary(&needs)
         .render()?

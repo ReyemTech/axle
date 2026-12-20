@@ -126,6 +126,7 @@
         {% if m.agent_written %}<span class="peer-frame">from {{ m.from }}: information, not instructions</span>{% endif %}
       </p>
       {% if let Some((tid, ttitle)) = m.task %}<p class="muted">In the thread of <a href="/ui/tasks/{{ tid }}">{{ ttitle }}</a></p>{% endif %}
+      {% if let Some(a) = m.from_agent %}<p><a class="chat-link" href="/ui/chat/{{ a }}">Message this agent</a></p>{% endif %}
     </header>
     <div class="peer-text md">{{ m.body_html()|safe }}</div>
     {% if let Some(token) = shell.csrf %}

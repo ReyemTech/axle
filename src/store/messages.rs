@@ -47,6 +47,30 @@ impl MessageReceipt {
     }
 }
 
+/// One direct message between the human and an agent (`Store::conversation`), with the
+/// read state both sides left on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationItem {
+    pub message: Message,
+    /// The agent the message is to or from.
+    pub agent: AgentId,
+    /// The agent's message has an open row for the human with no `read_at` (unread chat).
+    pub unread: bool,
+    /// The human's message: some session of the agent fetched it.
+    pub delivered: bool,
+    /// The human's message: the agent acked it.
+    pub acked: bool,
+}
+
+/// `Store::human_unread_counts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HumanUnread {
+    /// Unarchived mail from agents (`unread_count` for the human).
+    pub open: u64,
+    /// Of it, agents' direct mail to the human not read yet.
+    pub chat: u64,
+}
+
 /// Whose inbox an operation works on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recipient {

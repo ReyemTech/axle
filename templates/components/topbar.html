@@ -11,7 +11,7 @@
   {{ self.project_scope() }}
   {% endif %}{% endif %}
   <nav class="tabs" aria-label="Sections" preload="mousedown" data-component="nav">
-    {% for item in self.primary() %}<a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>
+    {% for item in self.primary() %}<a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}{% if item.nav == Nav::Chat %}{% if let Some(p) = shell.pulse %} {% call pulse::chat_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>
     {% endfor %}
     <details class="more" data-component="nav-more">
       <summary{% if self.more_current().is_some() %} data-current{% endif %}>More<span class="more-current" data-more-current>{% if let Some(label) = self.more_current() %}: {{ label }}{% endif %}</span><span class="caret" aria-hidden="true"></span></summary>

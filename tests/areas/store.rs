@@ -25,6 +25,8 @@ mod sqlite_scope_lint;
 mod store_admin_grants;
 #[path = "../store_cache.rs"]
 mod store_cache;
+#[path = "../store_chat.rs"]
+mod store_chat;
 #[path = "../store_enroll.rs"]
 mod store_enroll;
 #[path = "../store_findings.rs"]

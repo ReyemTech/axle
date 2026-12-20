@@ -1,0 +1,18 @@
+{% import "components/ui.html" as ui %}
+{#- The chat rail (Rail, src/ui/chat.rs): agents, the most recent conversation first, each
+    with its state in words, its task, its last line and its unread count. -#}
+<ul class="chat-rail" id="chat-rail" aria-label="Agents" hx-get="/ui/chat/rail?current={{ current }}" hx-trigger="sse:inbox delay:400ms, every 30s" hx-swap="outerHTML">
+{% for r in rows %}
+  <li class="chat-row{% if r.current %} is-current{% endif %}{% if r.unread > 0 %} is-unread{% endif %}" data-chat-row data-label="{{ r.peer.name }}">
+    <a href="/ui/chat/{{ r.peer.id }}"{% if r.current %} aria-current="page"{% endif %}>
+      <span class="chat-row-name">{% if let Some(pr) = r.peer.project %}{% call ui::pill(pr) %}{% endcall %} {% endif %}<span class="chat-row-who">{{ r.peer.name }}</span></span>
+      <span class="chat-row-state">{% call ui::state(r.peer.aspect, r.peer.state) %}{% endcall %}</span>
+      {% if r.unread > 0 %}<span class="chat-row-unread">{% call ui::chip("unread", r.unread ~ " unread") %}{% endcall %}</span>{% endif %}
+      {% if let Some((_, sid, title)) = r.peer.task %}<span class="chat-row-task muted"><span class="short-id">{{ sid }}</span> {{ title }}</span>{% endif %}
+      {% if let Some(l) = r.last %}<span class="chat-row-last">{{ l }}</span>{% endif %}
+      {% if let Some(a) = r.last_ago %}<span class="chat-row-ago muted">{{ a }}</span>{% endif %}
+    </a>
+  </li>
+{% endfor %}
+{% if rows.is_empty() %}<li>{% call ui::empty("No agents yet. Agents show here once a session connects.") %}{% endcall %}</li>{% endif %}
+</ul>

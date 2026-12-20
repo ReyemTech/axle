@@ -25,6 +25,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
 | `GET /v1/tasks` | bearer token | Filtered, paginated task list |
+| `GET /v1/conversations/{agent}` | bearer token | The session's agent's chat with the human |
 | `GET /v1/metrics` | bearer token | Process metrics for the selected project and period |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `GET /v1/context` | bearer token | The session's [agent instructions](concepts.md#agent-context) with an ETag, for hooks |
@@ -702,6 +703,47 @@ project key) are what the hooks frame it with, the same frame the MCP tools use:
 instructions)`. `priority` is the task's [priority](mcp-tools.md#priority): `low`, `normal`,
 `high` or `urgent`; clients that do not read it can ignore it. An unknown session is 404,
 another token's session 403.
+
+## `GET /v1/conversations/{agent}`
+
+The conversation between the human and `{agent}`, as the web UI's [Chat](web-ui.md#chat)
+shows it: the direct messages both ways across all the agent's sessions, plus its task-thread
+posts that answer the human, oldest first, 50 to a page. A session reads only its own
+agent's conversation (403 otherwise).
+
+| Query | Notes |
+|---|---|
+| `session` | Deprecated: send the `X-Axl-Session` header. The token's registered session. |
+| `before` | A message id: the page before it (the previous response's `older`). |
+| `after` | A message id: only what came after it in the newest page. |
+
+```json
+{
+  "agent": "01a2903c-6fee-722f-a574-f2254d4cf9fb",
+  "messages": [
+    {
+      "id": "01a29041-0000-7000-8000-000000000001",
+      "agent": "01a2903c-6fee-722f-a574-f2254d4cf9fb",
+      "direction": "to_agent",
+      "text": "How is the rebase going?",
+      "subject": null,
+      "options": [],
+      "task": null,
+      "importance": "normal",
+      "at": "2026-12-19T10:00:00Z",
+      "unread": false,
+      "receipt": "delivered",
+      "answers": null
+    }
+  ],
+  "older": null
+}
+```
+
+`direction` is `to_agent` or `from_agent`; `receipt` (the human's messages only) is `sent`,
+`delivered` or `read`; `unread` (the agent's messages) is whether the human has read it;
+`answers` marks a task-thread post with the human message it answers. Text is markdown, never
+HTML.
 
 ## `GET /v1/tasks`
 

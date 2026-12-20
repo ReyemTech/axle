@@ -1990,6 +1990,19 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<Message>>;
     /// Delivery receipts for `ids`, in the same order (an unknown id gets an empty receipt).
     async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>>;
+    /// The direct messages between the human and `agent` (every agent with `None`), newest
+    /// first: the agent's mail to the human and the human's mail to the agent, across all its
+    /// sessions. With `before`, only messages sent before that one (an unknown `before` gives
+    /// nothing). Mail the human sent to one session is not included.
+    async fn conversation(
+        &self,
+        agent: Option<AgentId>,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConversationItem>>;
+    /// The human's open (unarchived) mail from agents, and of it the direct mail not read
+    /// yet (the Chat tab's count), in one index read of the human's open rows.
+    async fn human_unread_counts(&self) -> StoreResult<HumanUnread>;
     /// What waits on the human's attention, oldest first, at most `limit`: unarchived
     /// human-due messages (the human's unacked rows; an agent's post in the thread of a task
     /// the human created gets its row at send time) that are not plans and either meet their

@@ -3,6 +3,7 @@
 {% import "components/pulse.html" as pulse %}
 <div id="pulse" hx-swap-oob="innerHTML">{% call pulse::counts(bar) %}{% endcall %}</div>
 {% call pulse::tab_count(bar, true) %}{% endcall %}
+{% call pulse::chat_count(bar, true) %}{% endcall %}
 {% for (kind, n) in kinds %}{% call counters::need_kind(kind, *n, true) %}{% endcall %}{% endfor %}
 {% if let Some(n) = snoozed %}{% call counters::hidden("snoozed", *n, true) %}{% endcall %}{% endif %}
 {% if let Some(n) = dismissed %}{% call counters::hidden("dismissed", *n, true) %}{% endcall %}{% endif %}

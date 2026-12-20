@@ -6,6 +6,7 @@
     <span class="agent-project">{% if let Some(p) = a.project %}{% call ui::pill(p) %}{% endcall %}{% else %}<span class="muted">no project</span>{% endif %}</span>
     <span class="agent-task">{% if let Some(t) = a.current_task %}<span class="visually-hidden">Working on </span>{{ t }}{% else %}<span class="muted">No task</span>{% endif %}{% if !a.activity.is_empty() %}<span class="agent-activity">{{ a.activity }}</span>{% endif %}</span>
     {% if let Some(w) = a.woken %}<span class="agent-woken">{{ w }}</span>{% endif %}
+    <a class="agent-chat chat-link" href="/ui/chat/{{ a.id }}">Message this agent</a>
     <span class="agent-seen">seen <time datetime="{{ a.last_seen_at }}" title="{{ a.last_seen_at }}">{{ a.last_seen }}</time></span>
     {% if a.action.is_some() || a.handoff.is_some() || a.context.is_some() %}<div class="agent-handoff-row">
     {% if let Some(c) = a.context %}{% if c.high %}{% call ui::chip("context-high", c.text, c.title) %}{% endcall %}{% else %}{% call ui::chip("context", c.text, c.title) %}{% endcall %}{% endif %}{% endif %}

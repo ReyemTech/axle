@@ -113,7 +113,7 @@ async fn pages_link_hashed_immutable_assets() {
     let cookie = app.login().await;
     let page = app.get("/ui/", Some(&cookie)).await;
     let urls = asset_urls(&page);
-    assert_eq!(urls.len(), 14, "{urls:?}");
+    assert_eq!(urls.len(), 15, "{urls:?}");
     for (url, plain) in urls.iter().zip([
         "uplot.min.css",
         "app.css",
@@ -129,6 +129,7 @@ async fn pages_link_hashed_immutable_assets() {
         "queue.js",
         "highlight.min.js",
         "code.js",
+        "chat.js",
     ]) {
         assert_eq!(*url, axle::ui::assets::url(plain));
         let (stem, ext) = plain.rsplit_once('.').unwrap();
@@ -196,7 +197,8 @@ async fn pages_link_hashed_immutable_assets() {
             "sortable.min.js",
             "queue.js",
             "highlight.min.js",
-            "code.js"
+            "code.js",
+            "chat.js"
         ]
         .map(axle::ui::assets::url),
         "{}",

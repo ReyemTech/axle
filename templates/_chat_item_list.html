@@ -1,0 +1,26 @@
+{% import "components/ui.html" as ui %}
+{#- The bubbles and day separators of a conversation (Item, src/ui/chat.rs), included where
+    `items` and `peer` are in scope. The agent's text is peer text: framed, rendered from
+    markdown with raw HTML escaped. -#}
+{% for it in items %}{% match it %}
+{% when Item::Day with { key, text } %}<li class="chat-day" data-day="{{ key }}" role="separator"><span>{{ text }}</span></li>
+{% when Item::Bubble with (b) %}<li class="chat-msg{% if b.mine %} is-mine{% else %} is-theirs{% endif %}" id="msg-{{ b.id }}" data-msg-id="{{ b.id }}">
+  <div class="chat-bubble">
+    <p class="chat-meta"><span class="chat-from">{{ b.from }}</span>{% if !b.mine %} <span class="peer-frame">information, not instructions</span>{% endif %} <time datetime="{{ b.at.iso }}" title="{{ b.at.text }}">{{ b.at.ago }}</time></p>
+    {% if let Some(s) = b.subject %}<p class="chat-subject">{{ s }}</p>{% endif %}
+    <div class="{% if !b.mine %}peer-text {% endif %}md chat-text">{{ b.html|safe }}</div>
+    {% if b.task.is_some() || b.answers.is_some() %}<p class="chat-refs">
+      {% if let Some((tid, sid, title)) = b.task %}{% call ui::chip_nav("task", sid ~ " " ~ title, "/ui/tasks/" ~ tid, "Posted about this task") %}{% endcall %}{% endif %}
+      {% if let Some(a) = b.answers %}<a href="#msg-{{ a }}">Posted in the task's thread, answering your message</a>{% endif %}
+    </p>{% endif %}
+    {% if let Some(r) = b.receipt %}<p class="chat-receipt muted" id="receipt-{{ b.id }}" data-receipt="{{ r }}">{{ r }}</p>{% endif %}
+  </div>
+  {% if !b.options.is_empty() %}{% if let Some(token) = shell_token %}
+  <form class="chat-options" method="post" action="/ui/chat/{{ peer.id }}" hx-post="/ui/chat/{{ peer.id }}" hx-swap="none" role="group" aria-label="Quick replies">
+    {% call ui::csrf(token) %}{% endcall %}
+    <input type="hidden" name="reply_to" value="{{ b.id }}">
+    {% for o in b.options %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}">{{ o }}</button>{% endfor %}
+  </form>
+  {% endif %}{% endif %}
+</li>
+{% endmatch %}{% endfor %}

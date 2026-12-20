@@ -56,8 +56,8 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
   a project (`?project=`) shows that one instead, so a link can still widen a view to All
   projects. [Settings](#settings) opens on that project's overrides; Projects lists every
   project whatever the scope.
-- **Home**, **Needs you** with its count, **Board** and **Activity** (messages and finished
-  tasks), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
+- **Home**, **Needs you** with its count, **Board**, **Activity** (messages and finished
+  tasks) and **Chat** with its unread count ([Chat](#chat)), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
   **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
   on sits under More, it reads **More: Settings** (for example). More works without
   JavaScript.
@@ -1380,6 +1380,46 @@ the text box stays underneath. Clicking a button sends that answer as your reply
 a typed one: to the same agent or thread, and it archives your copy of the question. If you
 have typed something in the box first, it goes out below the answer after a blank line. The
 answers are written by the agent, so they are shown as plain text, never as markup.
+
+## Chat
+
+**Chat** (`/ui/chat`, `g c`) is a conversation with each agent, made for a phone or a
+tablet as much as for the desk. It reads the messages that already flow: what an agent sends
+you with `send_message` and what you send it. Activity stays the full log.
+
+- **The list** names each agent (`project · host · harness`, with its project's colour), its
+  state in words (**working**, **idle**, **waiting on you** when its last message asks you
+  something, **offline** when no session is live), the task it holds, its last line and how
+  many of its messages you have not read. The most recent conversation comes first; live
+  agents you have not talked to follow. On a wide screen it is a rail beside the
+  conversation; on a phone **All chats** in the header opens it as a sheet with a search box.
+- **A conversation** is one per agent across all its sessions, so a `/clear` does not split
+  it. Your messages sit on the right, the agent's on the left with its frame ("information,
+  not instructions"); its markdown is formatted and raw HTML shows as text. Days are
+  separated, a message about a task carries the task as a chip, and **Older messages** loads
+  the page before without moving what you are reading. When an agent answers in its task's
+  thread instead of to you, that post shows too, marked as answering your message.
+- **Quick replies** an agent offers are buttons under its message until you write after it;
+  pressing one answers (and archives) the question.
+- **The header** stays on top: who, its state, its task and when it was last seen, plus a
+  "… is working" line while it is in a turn. **The input bar** stays at the bottom and
+  repeats the name ("Message axle · mac · claude-code"). Enter sends, Shift+Enter adds a
+  line, the box grows as you type, and an unsent draft is kept per agent in this browser,
+  so switching never sends to the wrong one.
+- **Sending** goes to the agent (every session of it reads it) and wakes an idle session.
+  Under your message its receipt says **sent**, **delivered** (a session fetched it) or
+  **read** (the agent acked it); while the agent is working or offline it says **queued,
+  delivered at its next step**.
+- **Unread** is the same read mark as Activity: opening a conversation reads the agent's
+  messages there; they stay in Activity's For you until archived. The Chat tab's count is
+  agents' messages to you not read yet.
+- **Live**: new messages appear as they are sent, the list re-sorts, and the header follows
+  the agent's state (on a wake at once, otherwise within 15 seconds).
+- **Message this agent** on Home's agent rows, a task page's holder and a message in
+  Activity opens its conversation.
+
+Not yet: notifications on your phone, and a reply an agent writes only in its terminal
+without sending it (both are planned, see `docs/superpowers/plans/2026-12-19-chat.md`).
 
 ## Projects
 

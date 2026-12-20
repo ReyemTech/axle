@@ -33,6 +33,7 @@ mod autonomy;
 mod blocked;
 mod board;
 mod brand;
+mod chat;
 mod components;
 mod compression;
 mod contrast;
