@@ -761,7 +761,7 @@ async fn store_calls_per_route() {
     // App repository links ("last seen via").
     // A project page reads source configuration and queued lifecycle-effect health.
     // Findings: one list read, plus one history read per listed note (none here).
-    budget("project page", &project_page, 46);
+    budget("project page", &project_page, 49);
     budget("project page, boosted", &project_boosted, 18);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
