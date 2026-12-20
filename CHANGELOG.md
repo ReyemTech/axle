@@ -7,6 +7,41 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/ReyemTech/axle/compare/v0.2.16...v0.3.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] the server half answers as axl-server
+- zoomable timeline chart over the task's spans table
+- ship axl-server and a thin axl in the Docker image
+- backfill task timeline spans from existing history
+- task timeline read API and Timeline panel
+- add bounded forge registry reads
+- add registry persistence plumbing
+
+### Fixed
+
+- agents never enqueue or merge pull requests
+- keep timeline chart focus across a live refresh
+- force the cargo install in the axl-server hint
+- replay parents, plans and legacy claims as the writers record them
+- keep other projects' subtasks out of a session's timeline rollup
+- enforce cached response bounds
+- align registry CI fixtures
+- bound registry responses and decisions
+- align registry store CI checks
+- persist registry writes and purge children first
+- use scoped SQLite connections for registry writes
+- remove stale rebase markers
+- align dequeued wake with auto-merge requeue
+
+### Other
+
+- Merge pull request #653 from ReyemTech/feat/axl-4d64648d-client-server-split
+- split axle-mcp into client and server halves
+- Merge pull request #645 from ReyemTech/axl-660ff27e
+- collapse cached 304 conditional
+
 ## [0.2.16](https://github.com/ReyemTech/axle/compare/v0.2.15...v0.2.16) - 2026-12-20
 
 ### Added
