@@ -619,6 +619,12 @@ pub async fn seed_later(raw: &RawDb) {
             ts(38),
             ts(38)
         ),
+        format!(
+            "INSERT INTO turn_reminders (session_id, busy_since, sent_at) VALUES \
+             ('{S1}', {}, {})",
+            ts(20),
+            ts(35)
+        ),
         // Skipped by the archive; seeded so a purge has a ledger row to delete.
         format!(
             "INSERT INTO dependency_notices (dependent_id, blocker_id, stage, kind, version, \
