@@ -10,6 +10,13 @@ as written.
 
 Tags: `latest` and the release version (for example `0.1.0`).
 
+**Upgrading from 0.2.** Since 0.3.0 the image's `axl` is the thin client and the server is
+`axl-server`. The default command, `kubectl exec … axl token create` and the other documented
+commands work unchanged. A script that copies `/usr/local/bin/axl` out of the image to run a
+server elsewhere copies `/usr/local/bin/axl-server` instead. A database migrated by 0.2.16 or
+later can't be served by an older release again (its rebuild migrations), so roll back by
+restoring a backup, not by pinning an older tag.
+
 How many agents one server carries, per database, and what to tune: [supported
 scale](../configuration.md#supported-scale).
 
